@@ -449,10 +449,15 @@ impl BlockPruner {
 
         if prune_result.keep {
             if let Some(virtual_column_pruner) = virtual_column_pruner {
+                let base_col_metas = block_meta
+                    .column_groups
+                    .first()
+                    .map_or(&block_meta.col_metas, |g| &g.leaf_column_metas);
                 prune_result.virtual_block_meta = virtual_column_pruner
-                    .prune_virtual_columns(
+                    .prune_virtual_columns_for_block(
                         &block_meta.virtual_block_meta,
                         projected_virtual_schema.as_deref(),
+                        Some(base_col_metas),
                     )
                     .await?;
             }

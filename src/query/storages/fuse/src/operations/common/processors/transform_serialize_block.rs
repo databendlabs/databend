@@ -712,6 +712,29 @@ impl Processor for TransformSerializeBlock {
     }
 }
 
+/// Applies `_cg/` column-group schema and paired Bloom/HLL index settings to `builder`.
+fn configure_column_group_builder(
+    builder: &mut BlockBuilder,
+    table: &FuseTable,
+    source_schema: Arc<TableSchema>,
+) -> Result<()> {
+    builder.bloom_columns_map = table
+        .bloom_index_cols
+        .restrict_to_schema(&source_schema)
+        .bloom_index_fields(source_schema.clone(), BloomIndex::supported_type)?;
+    builder.ndv_columns_map = table
+        .approx_distinct_cols
+        .restrict_to_schema(&source_schema)
+        .distinct_column_fields(source_schema.clone(), RangeIndex::supported_table_type)?;
+    builder.block_index_specs = create_column_group_index_specs(table, source_schema.clone())?;
+    builder.top_n = None;
+    builder.virtual_column_builder = None;
+    builder.json_path_statistics_builder = None;
+    builder.source_schema = source_schema;
+    builder.column_group_file = true;
+    Ok(())
+}
+
 /// `builder` changed to write `fields` of `table.schema_with_stream()` as a column group file,
 /// with the Bloom index of those fields and no other index.
 fn column_group_builder(
@@ -728,21 +751,7 @@ fn column_group_builder(
     source_schema
         .fields
         .retain(|field| column_ids.contains(&field.column_id()));
-    let source_schema = Arc::new(source_schema);
-    builder.bloom_columns_map = table
-        .bloom_index_cols
-        .restrict_to_schema(&source_schema)
-        .bloom_index_fields(source_schema.clone(), BloomIndex::supported_type)?;
-    builder.ndv_columns_map = table
-        .approx_distinct_cols
-        .restrict_to_schema(&source_schema)
-        .distinct_column_fields(source_schema.clone(), RangeIndex::supported_table_type)?;
-    builder.block_index_specs = create_column_group_index_specs(table, source_schema.clone())?;
-    builder.top_n = None;
-    builder.virtual_column_builder = None;
-    builder.json_path_statistics_builder = None;
-    builder.source_schema = source_schema;
-    builder.column_group_file = true;
+    configure_column_group_builder(&mut builder, table, Arc::new(source_schema))?;
     Ok(builder)
 }
 
@@ -768,32 +777,25 @@ pub(crate) fn create_column_group_block_builder(
         fields,
         ..schema.as_ref().clone()
     });
-    let bloom_columns_map = table
-        .bloom_index_cols
-        .restrict_to_schema(&source_schema)
-        .bloom_index_fields(source_schema.clone(), BloomIndex::supported_type)?;
-    let ndv_columns_map = table
-        .approx_distinct_cols
-        .restrict_to_schema(&source_schema)
-        .distinct_column_fields(source_schema.clone(), RangeIndex::supported_table_type)?;
-    let block_index_specs = create_column_group_index_specs(table, source_schema.clone())?;
-    Ok(BlockBuilder {
+    let mut builder = BlockBuilder {
         ctx,
         operator: table.get_operator(),
         meta_locations: table.meta_location_generator().clone(),
-        source_schema,
+        source_schema: source_schema.clone(),
         write_settings: table.get_write_settings(),
         cluster_stats_gen: ClusterStatsGenerator::default(),
-        bloom_columns_map,
-        ndv_columns_map,
+        bloom_columns_map: Default::default(),
+        ndv_columns_map: Default::default(),
         top_n: None,
-        block_index_specs,
+        block_index_specs: Vec::new(),
         virtual_column_builder: None,
         json_path_statistics_builder: None,
         table_meta_timestamps,
         serialize_hll: true,
         column_group_file: true,
-    })
+    };
+    configure_column_group_builder(&mut builder, table, source_schema)?;
+    Ok(builder)
 }
 
 /// The column group file that `written` describes, as a block of only the written columns.

@@ -696,7 +696,6 @@ impl SegmentPlanner {
                 segment.segment_idx,
                 segment.info.summary.virtual_segment_schema.as_ref(),
                 &block_metas,
-                &selected,
                 sample_workers,
             )
             .await?;
@@ -712,7 +711,6 @@ impl SegmentPlanner {
         segment_idx: usize,
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
-        _selected: &[(usize, Arc<BlockMeta>)],
         sample_workers: usize,
     ) -> Result<Option<VirtualColumnLayout>> {
         let mut planner = VirtualColumnLayoutPlanner::create(self.layout_policy);

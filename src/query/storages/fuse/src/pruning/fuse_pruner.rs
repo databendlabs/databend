@@ -312,12 +312,7 @@ impl PruningContext {
         let virtual_column_pruner = if lightweight_pruning {
             None
         } else {
-            VirtualColumnPruner::try_create_with_schema(
-                dal.clone(),
-                ctx.cache_policy(),
-                push_down,
-                Some(&table_schema),
-            )?
+            VirtualColumnPruner::try_create(dal.clone(), ctx.cache_policy(), push_down)?
         };
 
         let virtual_column_paths: Option<Arc<[(ColumnId, ProjectedVirtualPath)]>> = push_down

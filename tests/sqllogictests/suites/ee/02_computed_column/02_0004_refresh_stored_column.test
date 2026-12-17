@@ -304,7 +304,13 @@ statement ok
 ALTER TABLE t1 RECLUSTER FINAL
 
 statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
 CREATE TABLE t1_clone CLONE t1
+
+statement ok
+SET enable_experimental_clone_table = 0
 
 statement ok
 OPTIMIZE TABLE t1 COMPACT
@@ -366,10 +372,8 @@ REFRESH STORED COLUMN ON t_vc
 ----
 1
 
-query I
-REFRESH VIRTUAL COLUMN ON t_vc
-----
-1
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc OVERWRITE
 
 query ITITI
 SELECT id, v['a']::STRING, b_stored, pair:a, pair:b FROM t_vc ORDER BY id
@@ -492,10 +496,8 @@ INSERT INTO t_vc_stored_var (id, s) VALUES
     (1, '{"a": "hello"}'),
     (2, '{"a": "world"}')
 
-query I
-REFRESH VIRTUAL COLUMN ON t_vc_stored_var
-----
-1
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc_stored_var OVERWRITE
 
 query IT
 SELECT id, v['a']::STRING FROM t_vc_stored_var ORDER BY id
@@ -508,7 +510,7 @@ statement ok
 CREATE TABLE t_bloom_subset (
     id INT,
     payload VARIANT
-) BLOOM_INDEX_COLUMNS = 'id', APPROX_DISTINCT_COLUMNS = 'id'
+) BLOOM_INDEX_COLUMNS = 'id' APPROX_DISTINCT_COLUMNS = 'id'
 
 statement ok
 INSERT INTO t_bloom_subset VALUES (1, '{"k": "p"}'), (2, '{"k": "q"}')
@@ -540,10 +542,8 @@ INSERT INTO t_vc_pre_add VALUES
     (1, '{"a": "v1"}'),
     (2, '{"a": "v2"}')
 
-query I
-REFRESH VIRTUAL COLUMN ON t_vc_pre_add
-----
-1
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc_pre_add OVERWRITE
 
 statement ok
 ALTER TABLE t_vc_pre_add ADD COLUMN derived VARIANT AS (payload) STORED
@@ -566,6 +566,15 @@ SELECT id, derived['a']::STRING FROM t_vc_pre_add ORDER BY id
 2 v2
 
 statement ok
+ALTER TABLE t_vc_pre_add MODIFY COLUMN derived DROP STORED
+
+query IT
+SELECT id, derived['a']::STRING FROM t_vc_pre_add ORDER BY id
+----
+1 v1
+2 v2
+
+statement ok
 CREATE TABLE t_vc_unmat_stored_var (
     id INT,
     s STRING NOT NULL
@@ -579,10 +588,8 @@ INSERT INTO t_vc_unmat_stored_var VALUES
 statement ok
 ALTER TABLE t_vc_unmat_stored_var ADD COLUMN v VARIANT NOT NULL AS (parse_json(s)) STORED
 
-query I
-REFRESH VIRTUAL COLUMN ON t_vc_unmat_stored_var
-----
-1
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc_unmat_stored_var OVERWRITE
 
 query IT
 SELECT id, v['a']::STRING FROM t_vc_unmat_stored_var ORDER BY id

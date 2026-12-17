@@ -22,8 +22,6 @@ use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
-use databend_common_expression::ComputedExpr;
-use databend_common_expression::TableSchema;
 use databend_common_expression::format_runtime_keypaths;
 use databend_common_expression::types::DataType;
 use databend_storages_common_cache::CachePolicy;
@@ -39,6 +37,7 @@ use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_pruner::VirtualFieldReadPlan;
 use databend_storages_common_pruner::VirtualReadSlot;
 use databend_storages_common_pruner::VirtualReadSlotId;
+use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::VirtualBlockMeta;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use jsonb::keypath::OwnedKeyPath;
@@ -53,9 +52,6 @@ pub struct VirtualColumnPruner {
     cache_policy: CachePolicy,
     // Source columns that the scan does not need for their own values.
     ignorable_source_column_ids: HashSet<ColumnId>,
-    // Source columns backed by a STORED computed expression; pre-ADD sidecars that lack
-    // a root entry for such a column must fall back to the source column rather than NULL.
-    stored_source_column_ids: HashSet<ColumnId>,
     // Cache path matching info once to avoid repeated parsing per block.
     virtual_column_fields: Vec<VirtualColumnFieldMatch>,
     // Query-time column ID of the typed virtual field used by single-column ORDER BY ... LIMIT.
@@ -73,15 +69,6 @@ impl VirtualColumnPruner {
         dal: Operator,
         cache_policy: CachePolicy,
         push_down: &Option<PushDownInfo>,
-    ) -> Result<Option<Arc<VirtualColumnPruner>>> {
-        Self::try_create_with_schema(dal, cache_policy, push_down, None)
-    }
-
-    pub fn try_create_with_schema(
-        dal: Operator,
-        cache_policy: CachePolicy,
-        push_down: &Option<PushDownInfo>,
-        table_schema: Option<&TableSchema>,
     ) -> Result<Option<Arc<VirtualColumnPruner>>> {
         let Some(push_down) = push_down.as_ref() else {
             return Ok(None);
@@ -102,21 +89,10 @@ impl VirtualColumnPruner {
                 encoded_path: field.key_paths.to_canonical_path(),
             });
         }
-        let stored_source_column_ids = table_schema
-            .map(|schema| {
-                schema
-                    .fields()
-                    .iter()
-                    .filter(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))))
-                    .map(|f| f.column_id())
-                    .collect()
-            })
-            .unwrap_or_default();
         Ok(Some(Arc::new(VirtualColumnPruner {
             dal,
             cache_policy,
             ignorable_source_column_ids: virtual_column.ignorable_source_column_ids.clone(),
-            stored_source_column_ids,
             virtual_column_fields,
             top_n_query_column_id,
         })))
@@ -127,6 +103,17 @@ impl VirtualColumnPruner {
         &self,
         virtual_block_meta: &Option<VirtualBlockMeta>,
         projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
+    ) -> Result<Option<VirtualBlockMetaIndex>> {
+        self.prune_virtual_columns_for_block(virtual_block_meta, projected_virtual_schema, None)
+            .await
+    }
+
+    #[async_backtrace::framed]
+    pub async fn prune_virtual_columns_for_block(
+        &self,
+        virtual_block_meta: &Option<VirtualBlockMeta>,
+        projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
+        base_col_metas: Option<&HashMap<ColumnId, ColumnMeta>>,
     ) -> Result<Option<VirtualBlockMetaIndex>> {
         let Some(virtual_block_meta) = virtual_block_meta else {
             return Ok(None);
@@ -140,9 +127,11 @@ impl VirtualColumnPruner {
             return Ok(None);
         }
 
-        if let Some(index) =
-            self.try_prune_from_block_meta(virtual_block_meta, projected_virtual_schema)
-        {
+        if let Some(index) = self.try_prune_from_block_meta(
+            virtual_block_meta,
+            projected_virtual_schema,
+            base_col_metas,
+        ) {
             return Ok(Some(index));
         }
 
@@ -266,14 +255,14 @@ impl VirtualColumnPruner {
             if let Some(plan) = coalesce_read_plans(plans) {
                 fields.insert(field.query_column_id, plan);
             } else if starts_with_index
-                || (self.stored_source_column_ids.contains(&source_column_id)
-                    && !virtual_meta
-                        .virtual_column_nodes
-                        .contains_key(&source_column_id))
+                || !virtual_meta
+                    .virtual_column_nodes
+                    .contains_key(&source_column_id)
             {
-                // Root-array paths and newly added STORED VARIANT columns not covered by a
-                // pre-ADD sidecar must fall back to the authoritative source column instead of
-                // returning NULL as `Missing`.
+                // Root-array paths and VARIANT columns absent from the sidecar root map
+                // (e.g. columns added after a pre-ADD sidecar was written, whether still
+                // STORED, materialized in `_cg/`, or converted via `DROP STORED`) must fall
+                // back to the authoritative source column instead of returning NULL as `Missing`.
                 fallback_source_column_ids.insert(source_column_id);
             } else {
                 // The virtual column file was generated from the observed paths in this block.
@@ -308,6 +297,7 @@ impl VirtualColumnPruner {
         &self,
         virtual_block_meta: &VirtualBlockMeta,
         projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
+        base_col_metas: Option<&HashMap<ColumnId, ColumnMeta>>,
     ) -> Option<VirtualBlockMetaIndex> {
         // Incomplete block metadata may omit shared ancestors/descendants from
         // the bounded segment schema. The sidecar footer trie is authoritative.
@@ -331,11 +321,10 @@ impl VirtualColumnPruner {
             if projected_field.has_related_paths() {
                 return None;
             }
+            let absent_from_base =
+                base_col_metas.is_some_and(|metas| !metas.contains_key(&field.source_column_id));
             let Some(column_id) = projected_field.column_id else {
-                if self
-                    .stored_source_column_ids
-                    .contains(&field.source_column_id)
-                {
+                if absent_from_base {
                     return None;
                 }
                 fields.insert(field.query_column_id, VirtualFieldReadPlan::Missing);
@@ -357,10 +346,7 @@ impl VirtualColumnPruner {
                     }
                 }
                 None => {
-                    if self
-                        .stored_source_column_ids
-                        .contains(&field.source_column_id)
-                    {
+                    if absent_from_base {
                         return None;
                     }
                     fields.insert(field.query_column_id, VirtualFieldReadPlan::Missing);

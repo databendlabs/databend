@@ -40,7 +40,6 @@ use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
 use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::TableSchema;
-use databend_common_expression::type_check::check_cast;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::sources::PrefetchAsyncSource;
@@ -48,7 +47,6 @@ use databend_common_pipeline_transforms::AsyncTransform;
 use databend_common_pipeline_transforms::processors::BlockMetaTransform;
 use databend_common_pipeline_transforms::processors::UnknownMode;
 use databend_common_sql::StreamContext;
-use databend_common_sql::parse_computed_field_index_expr;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use log::debug;
@@ -61,6 +59,7 @@ use crate::io::BlockBuilder;
 use crate::io::BlockReadContext;
 use crate::io::BlockReader;
 use crate::io::BlockWriter;
+use crate::io::StoredColumnFallback;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
 use crate::operations::create_column_group_block_builder;
@@ -116,29 +115,11 @@ impl CompiledStoredColumns {
         for (field_idx, field) in schema.fields().iter().enumerate() {
             field_index_by_col_id.insert(field.column_id(), field_idx);
             leaf_ids_by_field_idx.push(field.leaf_column_ids());
-            let Some(ComputedExpr::Stored(sql)) = field.computed_expr() else {
+            if !matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))) {
                 continue;
-            };
-            let bound = parse_computed_field_index_expr(ctx.clone(), data_schema.clone(), sql)?;
-            let output_type: DataType = field.data_type().into();
-            let bound = check_cast(None, false, bound, &output_type, &BUILTIN_FUNCTIONS)?;
-            let dep_field_indices: Vec<FieldIndex> = bound
-                .column_refs()
-                .keys()
-                .copied()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let local_map: HashMap<FieldIndex, usize> = dep_field_indices
-                .iter()
-                .enumerate()
-                .map(|(local, &orig)| (orig, local))
-                .collect();
-            let expr = bound.project_column_ref(|orig| {
-                local_map.get(orig).copied().ok_or_else(|| {
-                    ErrorCode::Internal(format!("Missing stored column dep index {orig}"))
-                })
-            })?;
+            }
+            let (dep_field_indices, expr, output_type) =
+                StoredColumnFallback::compile_expr(ctx, &data_schema, field)?;
             by_col_id.insert(field.column_id(), CompiledStoredColumn {
                 dep_field_indices,
                 expr,

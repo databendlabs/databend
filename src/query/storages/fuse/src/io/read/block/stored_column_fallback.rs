@@ -208,26 +208,14 @@ impl StoredColumnFallback {
 
         for (proj_idx, root_idx, inner_path, stored_leaf_ids) in root_slots {
             let root_field = &original_schema.fields[root_idx];
-            let Some(ComputedExpr::Stored(sql)) = root_field.computed_expr() else {
+            let Some(ComputedExpr::Stored(_)) = root_field.computed_expr() else {
                 continue;
             };
-            let bound = parse_computed_field_index_expr(ctx.clone(), data_schema.clone(), sql)?;
-            let root_type: DataType = root_field.data_type().into();
-            let bound = check_cast(None, false, bound, &root_type, &BUILTIN_FUNCTIONS)?;
-
-            let referenced: Vec<FieldIndex> = bound
-                .column_refs()
-                .keys()
-                .copied()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let mut local_map = HashMap::with_capacity(referenced.len());
+            let (referenced, expr, _) = Self::compile_expr(ctx, &data_schema, root_field)?;
             let mut dep_fields = Vec::with_capacity(referenced.len());
             let mut dep_leaf_ids = Vec::new();
-            for (local_idx, orig_idx) in referenced.into_iter().enumerate() {
+            for orig_idx in referenced {
                 dep_orig_indices.insert(orig_idx);
-                local_map.insert(orig_idx, local_idx);
                 let field = &original_schema.fields[orig_idx];
                 let leaves = field.leaf_column_ids();
                 dep_leaf_ids.extend_from_slice(&leaves);
@@ -239,14 +227,6 @@ impl StoredColumnFallback {
                     proj_idx: top_level_proj_slot.get(&orig_idx).copied(),
                 });
             }
-
-            let expr = bound.project_column_ref(|orig_idx| {
-                local_map.get(orig_idx).copied().ok_or_else(|| {
-                    ErrorCode::Internal(format!(
-                        "Missing stored column dependency index {orig_idx}"
-                    ))
-                })
-            })?;
 
             dep_entries_for_parts.push((stored_leaf_ids.clone(), dep_leaf_ids));
             targets.push(StoredColumnTarget {
@@ -285,6 +265,42 @@ impl StoredColumnFallback {
                 entries: dep_entries_for_parts,
             },
         })))
+    }
+
+    /// Parses, casts, and locally re-indexes a `STORED` computed column expression against
+    /// `data_schema`, returning `(sorted_dep_field_indices, local_expr, output_type)`.
+    pub(crate) fn compile_expr(
+        ctx: &Arc<dyn TableContext>,
+        data_schema: &Arc<DataSchema>,
+        field: &databend_common_expression::TableField,
+    ) -> Result<(Vec<FieldIndex>, Expr<FieldIndex>, DataType)> {
+        let Some(ComputedExpr::Stored(sql)) = field.computed_expr() else {
+            return Err(ErrorCode::Internal(format!(
+                "Column '{}' is not a STORED computed column",
+                field.name()
+            )));
+        };
+        let bound = parse_computed_field_index_expr(ctx.clone(), data_schema.clone(), sql)?;
+        let output_type: DataType = field.data_type().into();
+        let bound = check_cast(None, false, bound, &output_type, &BUILTIN_FUNCTIONS)?;
+        let dep_field_indices: Vec<FieldIndex> = bound
+            .column_refs()
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let local_map: HashMap<FieldIndex, usize> = dep_field_indices
+            .iter()
+            .enumerate()
+            .map(|(local, &orig)| (orig, local))
+            .collect();
+        let expr = bound.project_column_ref(|orig_idx| {
+            local_map.get(orig_idx).copied().ok_or_else(|| {
+                ErrorCode::Internal(format!("Missing stored column dependency index {orig_idx}"))
+            })
+        })?;
+        Ok((dep_field_indices, expr, output_type))
     }
 
     pub fn deps(&self) -> &StoredColumnDeps {
@@ -457,29 +473,6 @@ impl StoredColumnFallback {
                 }));
             }
             entries[target.proj_idx] = self.eval_target(target, dep_entries, batch_rows)?;
-        }
-        Ok(())
-    }
-
-    /// Evaluates all stored targets from table default values (when a block stores none of them).
-    pub fn fill_default_entries(
-        &self,
-        entries: &mut [BlockEntry],
-        all_field_default_vals: &[Scalar],
-        num_rows: usize,
-    ) -> Result<()> {
-        for target in &self.targets {
-            let dep_entries = target
-                .dep_fields
-                .iter()
-                .map(|dep| {
-                    BlockEntry::new(
-                        Value::Scalar(all_field_default_vals[dep.orig_field_idx].clone()),
-                        || (dep.data_type.clone(), num_rows),
-                    )
-                })
-                .collect();
-            entries[target.proj_idx] = self.eval_target(target, dep_entries, num_rows)?;
         }
         Ok(())
     }
