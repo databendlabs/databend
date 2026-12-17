@@ -497,7 +497,7 @@ statement ok
 INSERT INTO t_stream VALUES (1, '{"x": 10}'), (2, '{"x": 20}')
 
 statement ok
-CREATE STREAM s_std ON TABLE t_stream
+CREATE STREAM s_std ON TABLE t_stream APPEND_ONLY = false
 
 statement ok
 CREATE STREAM s_app ON TABLE t_stream APPEND_ONLY = true
@@ -549,7 +549,7 @@ statement ok
 INSERT INTO t_stream_ow (id, ts) VALUES (1, '2026-01-01 00:00:00')
 
 statement ok
-CREATE STREAM s_ow ON TABLE t_stream_ow
+CREATE STREAM s_ow ON TABLE t_stream_ow APPEND_ONLY = false
 
 statement ok
 SET timezone = 'Asia/Shanghai'
