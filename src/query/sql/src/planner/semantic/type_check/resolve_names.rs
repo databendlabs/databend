@@ -38,6 +38,7 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
+use databend_common_ast::ast::Identifier;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use smallvec::SmallVec;
@@ -106,13 +107,77 @@ pub(crate) struct ClauseScope<'s> {
     pub(crate) lambda_params: Vec<Vec<String>>,
 }
 
+/// A name in the body of a compatible definition that is no parameter of it,
+/// which stands for the column of that name of the table the definition is
+/// applied to: an implicit parameter, see `ImplicitParams`. The names are
+/// normalized as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImplicitParam {
+    pub(crate) database: Option<String>,
+    pub(crate) table: Option<String>,
+    pub(crate) name: String,
+}
+
+/// The implicit parameters of a compatible definition, whose body may name
+/// columns of the table it is applied to, as before definitions read only
+/// their parameters. They follow the declared parameters, in the order their
+/// names are first written.
+pub(crate) struct ImplicitParams<'s> {
+    /// How the names are normalized: as the session does, as they were when
+    /// a body was resolved where it was applied.
+    names: &'s NameResolutionContext,
+    params: Vec<ImplicitParam>,
+    /// Whether the parameters are known: in an expression built while the
+    /// body is bound, a name that is none of them is an error.
+    known: bool,
+}
+
+impl<'s> ImplicitParams<'s> {
+    /// The implicit parameters of a body that is resolved.
+    pub(crate) fn collect(names: &'s NameResolutionContext) -> Self {
+        Self {
+            names,
+            params: Vec::new(),
+            known: false,
+        }
+    }
+
+    /// The implicit parameters `params` of a body being bound.
+    pub(crate) fn known(names: &'s NameResolutionContext, params: Vec<ImplicitParam>) -> Self {
+        Self {
+            names,
+            params,
+            known: true,
+        }
+    }
+
+    /// The position of the implicit parameter `column` among them.
+    fn position(&mut self, column: &ColumnRef, name: &Identifier) -> Option<usize> {
+        let normalize = |ident: &Identifier| normalize_identifier(ident, self.names).name;
+        let param = ImplicitParam {
+            database: column.database.as_ref().map(normalize),
+            table: column.table.as_ref().map(normalize),
+            name: normalize(name),
+        };
+        if let Some(position) = self.params.iter().position(|p| *p == param) {
+            return Some(position);
+        }
+        if self.known {
+            return None;
+        }
+        self.params.push(param);
+        Some(self.params.len() - 1)
+    }
+}
+
 /// Where a name that is no lambda parameter comes from.
 #[derive(Clone, Copy)]
 enum Namespace<'s> {
     /// The input columns and the SELECT aliases of a clause of a query block.
     Query(&'s ClauseScope<'s>),
     /// The parameters, by normalized name, of the definition whose body is
-    /// resolved, see `resolve_definition`: the only other names it sees.
+    /// resolved, see `resolve_definition`: the only other names it sees,
+    /// but for the implicit parameters of a compatible definition.
     Definition(&'s [String]),
 }
 
@@ -122,6 +187,9 @@ struct Resolver<'s> {
     order: NameOrder,
     aliases: AliasLookup<'s>,
     lambda_params: Vec<Vec<String>>,
+    /// The implicit parameters of a compatible definition, see
+    /// `ImplicitParams`.
+    implicit: Option<ImplicitParams<'s>>,
 }
 
 /// Where a node that binds an expression built while binding it was
@@ -159,6 +227,7 @@ impl<'a> CoreExprArena<'a> {
             order: scope.order,
             aliases: scope.aliases,
             lambda_params: scope.lambda_params.clone(),
+            implicit: None,
         };
         self.resolve_node(&mut resolver, root);
     }
@@ -170,14 +239,18 @@ impl<'a> CoreExprArena<'a> {
     /// body sees no other name: what it reads is given by its parameters
     /// where it is applied. `names` is how the definition normalizes its
     /// names, which the arena is lowered with too, never those of the session
-    /// that applies it.
+    /// that applies it. The body of a compatible definition also names the
+    /// columns of the table it is applied to, its `implicit` parameters,
+    /// which are returned: a parameter is matched by name whatever its
+    /// qualifier, as when parameters were replaced by name.
     pub(crate) fn resolve_definition(
         &mut self,
         root: CoreExprId,
         params: &[String],
+        implicit: Option<ImplicitParams<'_>>,
         lambda_params: Vec<Vec<String>>,
         names: &NameResolutionContext,
-    ) {
+    ) -> Vec<ImplicitParam> {
         // A definition names no window.
         self.lower_window_references(&Default::default(), names);
         let mut resolver = Resolver {
@@ -187,8 +260,13 @@ impl<'a> CoreExprArena<'a> {
             order: NameOrder::ColumnsOnly,
             aliases: AliasLookup::all(&[]),
             lambda_params,
+            implicit,
         };
         self.resolve_node(&mut resolver, root);
+        resolver
+            .implicit
+            .map(|implicit| implicit.params)
+            .unwrap_or_default()
     }
 
     #[recursive::recursive]
@@ -417,7 +495,7 @@ impl<'s> Resolver<'s> {
     /// What `column` refers to where the resolver is. An unqualified name
     /// is a lambda parameter before it is anything else; other names come
     /// from the namespace of the resolver.
-    fn resolve_reference(&self, column: &ColumnRef) -> Result<ResolvedRef> {
+    fn resolve_reference(&mut self, column: &ColumnRef) -> Result<ResolvedRef> {
         let names = self.name_resolution_ctx;
         let ColumnRef {
             database,
@@ -446,11 +524,22 @@ impl<'s> Resolver<'s> {
                         self.aliases,
                         names,
                     ),
-                    Namespace::Definition(params) => params
-                        .iter()
-                        .position(|param| unqualified && *param == name.name)
-                        .map(|position| ResolvedRef::Parameter(ParamId::new(position)))
-                        .ok_or_else(|| undefined_name(column, ident.span)),
+                    Namespace::Definition(params) => {
+                        let compatible = self.implicit.is_some();
+                        if let Some(position) = params
+                            .iter()
+                            .position(|param| (unqualified || compatible) && *param == name.name)
+                        {
+                            return Ok(ResolvedRef::Parameter(ParamId::new(position)));
+                        }
+                        self.implicit
+                            .as_mut()
+                            .and_then(|implicit| implicit.position(column, ident))
+                            .map(|position| {
+                                ResolvedRef::Parameter(ParamId::new(params.len() + position))
+                            })
+                            .ok_or_else(|| undefined_name(column, ident.span))
+                    }
                 }
             }
             ColumnID::Position(pos) => match self.namespace {
@@ -524,7 +613,7 @@ mod tests {
         let mut arena = CoreExprArena::new(&ast_pool, 0, names);
         let root = arena.lower_ast_expr(&expr).unwrap();
         let params = params.iter().map(|p| p.to_string()).collect::<Vec<_>>();
-        arena.resolve_definition(root, &params, Vec::new(), names);
+        arena.resolve_definition(root, &params, None, Vec::new(), names);
         let mut refs = (0..arena.nodes.len())
             .map(|index| CoreExprId { index })
             .filter_map(|id| {

@@ -53,6 +53,8 @@ use super::CoreExprId;
 use super::NameEnv;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use super::resolve_names::ImplicitParam;
+use super::resolve_names::ImplicitParams;
 use super::window::CoreWindow;
 use crate::ColumnBinding;
 use crate::NameResolutionContext;
@@ -70,6 +72,10 @@ pub(crate) struct DefinitionSignature {
     kind: &'static str,
     params: Arc<[String]>,
     names: &'static NameResolutionContext,
+    /// For a compatible definition, how the names of its body that are no
+    /// parameter are normalized, which stand for the columns of the table it
+    /// is applied to, see `ImplicitParams`.
+    implicit_names: Option<NameResolutionContext>,
 }
 
 impl DefinitionSignature {
@@ -82,7 +88,21 @@ impl DefinitionSignature {
             kind,
             params,
             names,
+            implicit_names: None,
         }
+    }
+
+    /// The signature of a compatible definition, whose body may name the
+    /// columns of the table it is applied to, normalized as `names`.
+    pub(crate) fn with_implicit_params(self, names: NameResolutionContext) -> Self {
+        Self {
+            implicit_names: Some(names),
+            ..self
+        }
+    }
+
+    pub(super) fn implicit_names(&self) -> Option<&NameResolutionContext> {
+        self.implicit_names.as_ref()
     }
 
     pub(super) fn params(&self) -> &[String] {
@@ -100,6 +120,9 @@ pub(crate) struct CoreDefinition<'a> {
     arena: CoreExprArena<'a>,
     root: CoreExprId,
     signature: DefinitionSignature,
+    /// The implicit parameters of a compatible definition, after the
+    /// declared ones, see `ImplicitParams`.
+    implicit: Vec<ImplicitParam>,
 }
 
 impl<'a> CoreDefinition<'a> {
@@ -132,12 +155,25 @@ impl<'a> CoreDefinition<'a> {
             ))
             .set_span(span));
         }
-        arena.resolve_definition(root, &signature.params, Vec::new(), names);
+        let implicit = arena.resolve_definition(
+            root,
+            &signature.params,
+            signature.implicit_names().map(ImplicitParams::collect),
+            Vec::new(),
+            names,
+        );
         Ok(Self {
             arena,
             root,
             signature,
+            implicit,
         })
+    }
+
+    /// The implicit parameters of a compatible definition, which stand for
+    /// the columns of the table it is applied to, after the declared ones.
+    pub(crate) fn implicit_params(&self) -> &[ImplicitParam] {
+        &self.implicit
     }
 
     /// Check that the body, of the definition `what`, reads only its
@@ -198,6 +234,7 @@ pub(super) enum ScopeKind {
 /// parameters by position.
 pub(super) struct DefinitionBinding {
     pub(super) signature: DefinitionSignature,
+    pub(super) implicit: Vec<ImplicitParam>,
     /// The input columns that the parameters stand for, read as they are and
     /// not masked again, or the error finding one, reported where the
     /// parameter is bound.
@@ -245,6 +282,7 @@ where A: TypeCheckAdapter
         let scope = BindingScope {
             kind: ScopeKind::Definition(DefinitionBinding {
                 signature: definition.signature.clone(),
+                implicit: definition.implicit.clone(),
                 arguments,
             }),
             written_at: None,

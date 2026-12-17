@@ -113,13 +113,24 @@ CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> 
 
 # With `enable_compatible_masking_policy`, a policy is created with the
 # compatible syntax and checked as before: only the types of its signature,
-# so its body may name other columns or have a subquery. How such a policy is
-# applied is decided separately.
+# so its body may name other columns or have a subquery.
 statement ok
 SET enable_compatible_masking_policy = 1
 
 statement ok
 CREATE MASKING POLICY masking_identity_compat AS (val STRING) RETURNS STRING -> if(visible, val, '***')
+
+statement ok
+CREATE MASKING POLICY masking_identity_compat_qualified AS (val STRING) RETURNS STRING -> if(masking_identity_compat_t.VISIBLE, masking_identity_compat_t.VAL, '***')
+
+statement ok
+CREATE MASKING POLICY masking_identity_compat_other AS (val STRING) RETURNS STRING -> if(masking_identity_compat_u.visible, val, '***')
+
+statement ok
+CREATE MASKING POLICY masking_identity_compat_quoted AS (val STRING) RETURNS STRING -> if("Visible", val, '***')
+
+statement ok
+CREATE MASKING POLICY masking_identity_compat_missing AS (val STRING) RETURNS STRING -> if(missing, val, '***')
 
 statement ok
 CREATE MASKING POLICY masking_identity_compat_subquery AS (val STRING) RETURNS STRING -> (SELECT val)
@@ -131,7 +142,137 @@ statement ok
 UNSET enable_compatible_masking_policy
 
 statement ok
+CREATE OR REPLACE TABLE masking_identity_compat_t(secret STRING, visible BOOLEAN, other STRING)
+
+statement ok
+INSERT INTO masking_identity_compat_t VALUES ('a', true, 'x'), ('b', false, 'y'), ('c', false, 'z')
+
+statement ok
+CREATE OR REPLACE TABLE masking_identity_compat_u(k STRING, visible BOOLEAN)
+
+statement ok
+INSERT INTO masking_identity_compat_u VALUES ('x', false), ('y', true), ('z', true)
+
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_compat
+
+# A name of the body that is no parameter is the column of that name of the
+# masked table, an implicit parameter read unmasked, as before.
+query TT
+SELECT secret, other FROM masking_identity_compat_t ORDER BY other
+----
+a x
+*** y
+*** z
+
+# The column of the masked table, whatever the query names it, and of each
+# instance of the table.
+query TT
+SELECT u.s, u.o FROM masking_identity_compat_t AS u(s, v, o) ORDER BY u.o
+----
+a x
+*** y
+*** z
+
+query TT
+SELECT l.secret, r.secret FROM masking_identity_compat_t l CROSS JOIN masking_identity_compat_t r WHERE l.other = 'x' ORDER BY r.other
+----
+a a
+a ***
+a ***
+
+# Not a column of another table of the query, nor a SELECT alias, even in a
+# clause where aliases come first.
+query TTB
+SELECT t.secret, t.other, u.visible FROM masking_identity_compat_t t JOIN masking_identity_compat_u u ON t.other = u.k ORDER BY t.other
+----
+a x 0
+*** y 1
+*** z 1
+
+query TB
+SELECT other, NOT visible AS visible FROM masking_identity_compat_t ORDER BY secret, other
+----
+y 1
+z 1
+x 0
+
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+# A name qualified by the masked table is its column, and a parameter is
+# matched by name whatever its qualifier, as before. Names compare as the
+# session normalizes them: `VISIBLE` is `visible`.
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_compat_qualified
+
+query T
+SELECT secret FROM masking_identity_compat_t ORDER BY other
+----
+a
+***
+***
+
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+# A name qualified by another table, a quoted `"Visible"`, which the session
+# keeps as written, and a name no column has are no column of the masked
+# table.
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_compat_other
+
+query error (?s)1065.*masking_identity_compat_u\.visible in the body of masking policy is no column of table masking_identity_compat_t
+SELECT secret FROM masking_identity_compat_t t JOIN masking_identity_compat_u ON t.other = masking_identity_compat_u.k
+
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_compat_quoted
+
+query error (?s)1065.*Visible in the body of masking policy is no column of table masking_identity_compat_t
+SELECT secret FROM masking_identity_compat_t
+
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_compat_missing
+
+query error (?s)1065.*missing in the body of masking policy is no column of table masking_identity_compat_t
+SELECT * FROM masking_identity_compat_t
+
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+# A subquery is still rejected where the policy is applied.
+statement ok
+ALTER TABLE masking_identity_compat_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_compat_subquery
+
+query error (?s)1065.*subqueries are not supported in the body of a masking policy
+SELECT secret FROM masking_identity_compat_t
+
+statement ok
+DROP TABLE masking_identity_compat_t
+
+statement ok
+DROP TABLE masking_identity_compat_u
+
+statement ok
 DROP MASKING POLICY masking_identity_compat
+
+statement ok
+DROP MASKING POLICY masking_identity_compat_qualified
+
+statement ok
+DROP MASKING POLICY masking_identity_compat_other
+
+statement ok
+DROP MASKING POLICY masking_identity_compat_quoted
+
+statement ok
+DROP MASKING POLICY masking_identity_compat_missing
 
 statement ok
 DROP MASKING POLICY masking_identity_compat_subquery

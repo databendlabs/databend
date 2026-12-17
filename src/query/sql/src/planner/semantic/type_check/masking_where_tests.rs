@@ -89,6 +89,7 @@ impl TypeCheckAdapter for MaskingAdapter {
         Ok(Some(Arc::new(CachedSecurityPolicy {
             expr: ast("object_delete(val, 'secret')")?,
             args: vec![("val".into(), "VARIANT".into())],
+            strict: true,
         })))
     }
 }

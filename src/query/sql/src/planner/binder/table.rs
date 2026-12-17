@@ -583,6 +583,8 @@ impl Binder {
                     Ok(RawPolicyDef {
                         body: meta.body,
                         args: meta.args,
+                        // Only a data mask has a compatible syntax.
+                        strict: true,
                     })
                 },
             )

@@ -534,6 +534,7 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
                 Ok(RawPolicyDef {
                     body: meta.body,
                     args: meta.args,
+                    strict: meta.strict,
                 })
             },
         ))?;

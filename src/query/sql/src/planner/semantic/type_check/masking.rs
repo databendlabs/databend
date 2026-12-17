@@ -33,6 +33,7 @@ use super::AstPool;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
 use super::definition::DefinitionSignature;
+use super::resolve_names::ImplicitParam;
 use crate::ColumnBinding;
 use crate::ColumnEntry;
 use crate::IndexType;
@@ -155,15 +156,73 @@ where A: TypeCheckAdapter
             )));
         }
         // Parameter names are normalized to lowercase when the policy is
-        // created, see `data_mask.rs`.
-        let arguments = policy.using_columns[..cached.args.len()]
+        // created, see `data_mask.rs`. The body of a policy created with the
+        // compatible syntax may name the columns of the masked table, which
+        // are normalized as the session does, as they were when the body was
+        // resolved where the policy was applied.
+        let ast_pool = AstPool::new();
+        let mut signature =
+            masking_policy_signature(cached.args.iter().map(|(name, _)| name.clone()));
+        if !cached.strict {
+            signature = signature.with_implicit_params(self.session_names.clone());
+        }
+        let definition = self.lower_definition(&ast_pool, &cached.expr, signature)?;
+        let mut arguments = policy.using_columns[..cached.args.len()]
             .iter()
             .map(|column_id| self.resolve_input_column(policy.table_index, *column_id))
-            .collect();
-        let ast_pool = AstPool::new();
-        let signature = masking_policy_signature(cached.args.iter().map(|(name, _)| name.clone()));
-        let definition = self.lower_definition(&ast_pool, &cached.expr, signature)?;
+            .collect::<Vec<_>>();
+        for param in definition.implicit_params() {
+            let argument = self
+                .masked_table_column(policy.table_index, param)
+                .and_then(|column_id| self.resolve_input_column(policy.table_index, column_id));
+            arguments.push(argument);
+        }
         self.apply_definition(&definition, arguments).map(Some)
+    }
+
+    /// The column of the masked table `table_index` that `param`, an implicit
+    /// parameter of a compatible policy, names: the column of its name, of
+    /// the table if it names one, by the name of the table, not of an alias of
+    /// it in the query, nor of another table. Names compare as written,
+    /// normalized as the session does.
+    fn masked_table_column(
+        &self,
+        table_index: IndexType,
+        param: &ImplicitParam,
+    ) -> Result<ColumnId> {
+        let metadata = self.metadata.read();
+        let table_entry = metadata.table(table_index);
+        let written = [param.database.as_deref(), param.table.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain([param.name.as_str()])
+            .collect::<Vec<_>>()
+            .join(".");
+        let table_matches = param
+            .table
+            .as_ref()
+            .is_none_or(|table| table == table_entry.name())
+            && param
+                .database
+                .as_ref()
+                .is_none_or(|database| database == table_entry.database());
+        let field = table_matches
+            .then(|| {
+                table_entry
+                    .table()
+                    .schema()
+                    .fields()
+                    .iter()
+                    .find(|field| field.name == param.name)
+                    .map(|field| field.column_id)
+            })
+            .flatten();
+        field.ok_or_else(|| {
+            ErrorCode::SemanticError(format!(
+                "column {written} in the body of masking policy is no column of table {}",
+                table_entry.name()
+            ))
+        })
     }
 
     /// The input column that is the column `column_id` of the table

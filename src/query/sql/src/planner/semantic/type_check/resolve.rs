@@ -36,6 +36,7 @@ use super::TypeChecker;
 use super::definition::BindingScope;
 use super::definition::ScopeKind;
 use super::resolve_names::ClauseScope;
+use super::resolve_names::ImplicitParams;
 use super::rewrite_function;
 use crate::BindContext;
 use crate::MetadataRef;
@@ -258,9 +259,13 @@ where A: TypeCheckAdapter
         // definition, see `CoreExprArena::resolve_definition`.
         if let ScopeKind::Definition(binding) = &self.scope.kind {
             let signature = binding.signature.clone();
+            let implicit = signature
+                .implicit_names()
+                .map(|names| ImplicitParams::known(names, binding.implicit.clone()));
             arena.resolve_definition(
                 root,
                 signature.params(),
+                implicit,
                 env.lambda_params.clone(),
                 signature.names(),
             );
