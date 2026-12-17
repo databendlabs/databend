@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::plan::DataSourcePlan;
@@ -26,6 +27,7 @@ use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::DistributionLevel;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_exception::ResultExt;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::TableIdent;
@@ -247,7 +249,7 @@ where T: SimpleTableFunc
         };
         let (func, ctx, plan) = (self.func.clone(), self.ctx.clone(), self.plan.clone());
         let handle = rt.runtime().spawn_named(
-            async move { func.apply(&ctx, &plan).await },
+            CatchUnwindFuture::create(async move { func.apply(&ctx, &plan).await }),
             "table-function".to_string(),
         );
         Runtime::try_join_all([handle])
@@ -255,5 +257,7 @@ where T: SimpleTableFunc
             .map_err(|e| ErrorCode::Internal(format!("table function task failed: {e}")))?
             .pop()
             .unwrap()
+            .with_context(|| "table function task panicked")
+            .flatten()
     }
 }

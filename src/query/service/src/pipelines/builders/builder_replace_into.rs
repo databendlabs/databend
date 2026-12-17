@@ -17,8 +17,12 @@ use std::sync::Arc;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::parser::parse_values;
 use databend_common_ast::parser::tokenize_sql;
+use databend_common_base::runtime::CatchUnwindFuture;
+use databend_common_base::runtime::GlobalQueryRuntime;
+use databend_common_base::runtime::Runtime;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_exception::ResultExt;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
@@ -131,19 +135,8 @@ impl RawValueSource {
             is_finished: false,
         }
     }
-}
 
-#[async_trait::async_trait]
-impl AsyncSource for RawValueSource {
-    const NAME: &'static str = "RawValueSource";
-    const SKIP_EMPTY_DATA_BLOCK: bool = true;
-
-    #[async_backtrace::framed]
-    async fn generate(&mut self) -> Result<Option<DataBlock>> {
-        if self.is_finished {
-            return Ok(None);
-        }
-
+    async fn parse_block(&self) -> Result<Option<DataBlock>> {
         let format = self.ctx.get_input_format_settings()?;
         let mut field_decoder = FastFieldDecoderValues::create_for_insert(format);
 
@@ -163,9 +156,46 @@ impl AsyncSource for RawValueSource {
             .into_iter()
             .map(|col| col.build())
             .collect::<Vec<_>>();
-        let block = DataBlock::new_from_columns(columns);
+        Ok(Some(DataBlock::new_from_columns(columns)))
+    }
+}
+
+#[async_trait::async_trait]
+impl AsyncSource for RawValueSource {
+    const NAME: &'static str = "RawValueSource";
+    const SKIP_EMPTY_DATA_BLOCK: bool = true;
+
+    #[async_backtrace::framed]
+    async fn generate(&mut self) -> Result<Option<DataBlock>> {
+        if self.is_finished {
+            return Ok(None);
+        }
         self.is_finished = true;
-        Ok(Some(block))
+
+        let Some(rt) = GlobalQueryRuntime::try_instance() else {
+            return self.parse_block().await;
+        };
+        let worker = RawValueSource {
+            data: std::mem::take(&mut self.data),
+            ctx: self.ctx.clone(),
+            name_resolution_ctx: self.name_resolution_ctx.clone(),
+            bind_context: self.bind_context.clone(),
+            schema: self.schema.clone(),
+            metadata: self.metadata.clone(),
+            start: self.start,
+            is_finished: true,
+        };
+        let handle = rt.runtime().spawn_named(
+            CatchUnwindFuture::create(async move { worker.parse_block().await }),
+            "raw-value-source".to_string(),
+        );
+        Runtime::try_join_all([handle])
+            .await
+            .map_err(|e| ErrorCode::Internal(format!("raw value source task failed: {e}")))?
+            .pop()
+            .unwrap()
+            .with_context(|| "raw value source task panicked")
+            .flatten()
     }
 }
 
