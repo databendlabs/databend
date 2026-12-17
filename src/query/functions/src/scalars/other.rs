@@ -211,6 +211,8 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_1_arg_core::<NullableType<GenericType<0>>, GenericType<0>, _, _>(
         "assume_not_null",
         // The result on a NULL row is unspecified: the domain is the one of the other rows.
+        // A NULL row evaluates to the default value, which the domain may not cover, so a
+        // filter on such a row can be pruned by its domain and yet match when evaluated.
         |_, domain| {
             domain
                 .value

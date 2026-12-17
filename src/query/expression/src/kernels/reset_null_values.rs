@@ -161,7 +161,9 @@ fn reset_binary_values(
     if null_indices(nulls).all(|row| value(row).is_empty() || Some(value(row)) == placeholder) {
         return col;
     }
-    let mut new_data = Vec::with_capacity(data.len());
+    // A sliced column keeps the whole data buffer: reserve only the bytes of its rows.
+    let len = offsets.len() - 1;
+    let mut new_data = Vec::with_capacity((offsets[len] - offsets[0]) as usize);
     let mut new_offsets = Vec::with_capacity(offsets.len());
     new_offsets.push(0);
     for (row, is_null) in nulls.iter().enumerate() {
