@@ -53,5 +53,33 @@ SELECT count(*) FROM (
 ----
 1000
 
+# A cast to a wider or nullable integer keeps how a key hashes: the input partitioned by u1.a
+# is not partitioned again, and equal keys, negative ones included, meet on one node.
+statement ok
+CREATE OR REPLACE TABLE u1(a INT NOT NULL)
+
+statement ok
+CREATE OR REPLACE TABLE u2(b INT NOT NULL)
+
+statement ok
+CREATE OR REPLACE TABLE u3(c BIGINT NULL)
+
+statement ok
+INSERT INTO u1 SELECT number - 500 FROM numbers(1000)
+
+statement ok
+INSERT INTO u2 SELECT number - 500 FROM numbers(1000)
+
+statement ok
+INSERT INTO u3 SELECT number - 500 FROM numbers(1000)
+
+statement ok
+INSERT INTO u3 VALUES (NULL)
+
+query I
+SELECT count(*) FROM u1 JOIN u2 ON u1.a = u2.b JOIN u3 ON u1.a = u3.c
+----
+1000
+
 statement ok
 DROP DATABASE shuffle_key_cast

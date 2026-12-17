@@ -133,6 +133,34 @@ pub fn has_exact_equality(data_type: &DataType) -> bool {
     }
 }
 
+/// Whether hash-partitioning rows by `required` puts each row where hash-partitioning by
+/// `delivered` does. A shuffle hashes integers as their value as `u64` and a nullable value as
+/// the value, so a change of nullability and a cast between integer types, which keep the
+/// value, do not move a row. This lets an input partitioned by a key serve a join that compares
+/// the key as a wider or nullable type.
+pub fn same_hash_partitioning(required: &[ScalarExpr], delivered: &[ScalarExpr]) -> bool {
+    required.len() == delivered.len()
+        && required.iter().zip(delivered).all(|(required, delivered)| {
+            strip_hash_preserving_casts(required) == strip_hash_preserving_casts(delivered)
+        })
+}
+
+fn strip_hash_preserving_casts(key: &ScalarExpr) -> &ScalarExpr {
+    let ScalarExpr::CastExpr(cast) = key else {
+        return key;
+    };
+    let source = cast.argument.data_type();
+    let (source, target) = (source.remove_nullable(), cast.target_type.remove_nullable());
+    let preserves_hash = source == target
+        || matches!((&source, &target), (DataType::Number(source), DataType::Number(target))
+            if source.is_integer() && target.is_integer());
+    // A TRY_CAST may turn a value into NULL, which hashes differently.
+    match !cast.is_try && preserves_hash {
+        true => strip_hash_preserving_casts(&cast.argument),
+        false => key,
+    }
+}
+
 /// The two keys of one equi condition of a join, probe side first.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JoinKeyPair {

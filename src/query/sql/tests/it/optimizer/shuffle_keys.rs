@@ -468,6 +468,45 @@ async fn test_shuffle_keys_are_cast_to_compare_type() -> Result<()> {
     Ok(())
 }
 
+// A cast to a wider or nullable integer keeps how a key hashes, so an input partitioned by the
+// uncast key is not partitioned again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_integer_shuffle_keys_keep_their_partitioning() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(2);
+    ctx.get_settings()
+        .set_setting("enforce_shuffle_join".to_string(), "1".to_string())?;
+    let integer = DataType::Number(NumberDataType::Int32);
+    let nullable_bigint = DataType::Number(NumberDataType::Int64).wrap_nullable();
+    let join = PhysicalJoin::new(Join {
+        equi_conditions: vec![pair(
+            column(3, integer.clone()),
+            column(6, nullable_bigint.clone()),
+        )],
+        join_type: JoinType::Inner,
+        ..Default::default()
+    });
+    let plan = PExpr::create_binary(
+        join.clone(),
+        PExpr::create_unary(
+            Exchange::GlobalHash(vec![column(3, integer.clone())]),
+            PExpr::create_leaf(Scan::default()),
+        ),
+        PExpr::create_leaf(Scan::default()),
+    );
+    let rel = RelExpr::with_p_expr(&plan);
+    let required = RequiredProperty {
+        distribution: Distribution::Any,
+    };
+    let probe = join.compute_required_prop_child(ctx, &rel, 0, &required)?;
+    assert_eq!(
+        probe.distribution,
+        Distribution::GlobalHash(vec![cast(column(3, integer), nullable_bigint, false)])
+    );
+    assert!(probe.satisfied_by(&rel.derive_physical_prop_child(0)?));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_derived_shuffle_keys_sql_plan() -> Result<()> {
     let ctx = LiteTableContext::create().await?;
