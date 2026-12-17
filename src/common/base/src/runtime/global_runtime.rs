@@ -14,9 +14,31 @@
 
 #[cfg(debug_assertions)]
 use std::cell::Cell;
+#[cfg(debug_assertions)]
+use std::cell::RefCell;
+#[cfg(debug_assertions)]
+use std::future::Future;
+#[cfg(debug_assertions)]
+use std::panic::Location;
+#[cfg(debug_assertions)]
+use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(debug_assertions)]
+use std::sync::LazyLock;
+#[cfg(debug_assertions)]
+use std::sync::atomic::AtomicU64;
+#[cfg(debug_assertions)]
+use std::sync::atomic::Ordering;
+#[cfg(debug_assertions)]
+use std::task::Context;
+#[cfg(debug_assertions)]
+use std::task::Poll;
+#[cfg(debug_assertions)]
+use std::time::Duration;
 
 use databend_common_exception::Result;
+#[cfg(debug_assertions)]
+use pin_project_lite::pin_project;
 
 use crate::base::GlobalInstance;
 use crate::runtime::Runtime;
@@ -24,13 +46,224 @@ use crate::runtime::Runtime;
 pub(super) const IO_WORKER_NAME: &str = "IO-worker";
 
 #[cfg(debug_assertions)]
+const DEFAULT_IO_POLL_WARN_THRESHOLD_MS: u64 = 50;
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug)]
+struct IoPollThresholds {
+    warn: Option<Duration>,
+    panic: Option<Duration>,
+}
+
+#[cfg(debug_assertions)]
+static IO_POLL_THRESHOLDS: LazyLock<IoPollThresholds> = LazyLock::new(|| IoPollThresholds {
+    warn: parse_ms_env(
+        "DATABEND_IO_POLL_WARN_MS",
+        Some(DEFAULT_IO_POLL_WARN_THRESHOLD_MS),
+    ),
+    panic: parse_ms_env("DATABEND_IO_POLL_PANIC_MS", None),
+});
+
+#[cfg(debug_assertions)]
+static SLOW_IO_POLL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(debug_assertions)]
 thread_local! {
     static IN_IO_RUNTIME: Cell<bool> = const { Cell::new(false) };
+    static IN_IO_POLL_GUARD: Cell<bool> = const { Cell::new(false) };
+    static IO_POLL_DETAIL: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
 }
 
 #[cfg(debug_assertions)]
 pub(super) fn mark_io_worker_thread() {
     IN_IO_RUNTIME.with(|flag| flag.set(true));
+}
+
+#[cfg(debug_assertions)]
+fn parse_ms_env(var: &str, default_ms: Option<u64>) -> Option<Duration> {
+    match std::env::var(var) {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(ms) => Some(Duration::from_millis(ms)),
+            Err(_) => default_ms.map(Duration::from_millis),
+        },
+        Err(_) => default_ms.map(Duration::from_millis),
+    }
+}
+
+#[cfg(all(debug_assertions, unix))]
+fn thread_cpu_time() -> Option<Duration> {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+    // SAFETY: `ts` points to a valid `libc::timespec` buffer; `CLOCK_THREAD_CPUTIME_ID`
+    // only writes to `ts` and returns 0 on success.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `clock_gettime` returned 0, so `ts` is initialized.
+    let ts = unsafe { ts.assume_init() };
+    let secs = u64::try_from(ts.tv_sec).ok()?;
+    let nanos = u32::try_from(ts.tv_nsec).ok()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    Some(Duration::new(secs, nanos))
+}
+
+#[cfg(all(debug_assertions, not(unix)))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
+}
+
+#[cfg(debug_assertions)]
+struct IoPollScope;
+
+#[cfg(debug_assertions)]
+impl IoPollScope {
+    fn enter(thresholds: IoPollThresholds) -> Option<Self> {
+        if thresholds.warn.is_none() && thresholds.panic.is_none() {
+            return None;
+        }
+        if !IN_IO_RUNTIME.with(Cell::get) {
+            return None;
+        }
+        if IN_IO_POLL_GUARD.with(|active| active.replace(true)) {
+            return None;
+        }
+        IO_POLL_DETAIL.with(|slot| *slot.borrow_mut() = None);
+        Some(Self)
+    }
+
+    fn take_detail(&self) -> Option<Arc<str>> {
+        IO_POLL_DETAIL.with(|slot| slot.borrow_mut().take())
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for IoPollScope {
+    fn drop(&mut self) {
+        IO_POLL_DETAIL.with(|slot| *slot.borrow_mut() = None);
+        IN_IO_POLL_GUARD.with(|active| active.set(false));
+    }
+}
+
+#[cfg(debug_assertions)]
+pin_project! {
+    /// Measures single-poll thread CPU time on `GlobalIORuntime` (`IO-worker`) threads in
+    /// debug/CI builds so unannotated CPU-bound code that fails to yield is caught automatically.
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    pub(super) struct IoPollGuardFuture<F> {
+        #[pin]
+        inner: F,
+        task_name: String,
+        location: &'static Location<'static>,
+        thresholds: IoPollThresholds,
+        slow_polls: u32,
+    }
+}
+
+#[cfg(debug_assertions)]
+impl<F> IoPollGuardFuture<F> {
+    fn new(inner: F, task_name: String, location: &'static Location<'static>) -> Self {
+        Self::with_thresholds(inner, task_name, location, *IO_POLL_THRESHOLDS)
+    }
+
+    fn with_thresholds(
+        inner: F,
+        task_name: String,
+        location: &'static Location<'static>,
+        thresholds: IoPollThresholds,
+    ) -> Self {
+        Self {
+            inner,
+            task_name,
+            location,
+            thresholds,
+            slow_polls: 0,
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl<F: Future> Future for IoPollGuardFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let Some(scope) = IoPollScope::enter(*this.thresholds) else {
+            return this.inner.poll(cx);
+        };
+
+        let start = thread_cpu_time();
+        let res = this.inner.poll(cx);
+        let cpu_time = start.and_then(|s| thread_cpu_time().map(|e| e.saturating_sub(s)));
+        let detail = scope.take_detail();
+        drop(scope);
+
+        if let Some(cpu_time) = cpu_time {
+            report_slow_io_poll(
+                cpu_time,
+                *this.thresholds,
+                this.slow_polls,
+                this.task_name,
+                detail.as_deref(),
+                this.location,
+            );
+        }
+
+        res
+    }
+}
+
+#[cfg(debug_assertions)]
+fn report_slow_io_poll(
+    cpu_time: Duration,
+    thresholds: IoPollThresholds,
+    slow_polls: &mut u32,
+    task_name: &str,
+    detail: Option<&str>,
+    location: &'static Location<'static>,
+) {
+    if let Some(panic_threshold) = thresholds.panic
+        && cpu_time >= panic_threshold
+    {
+        SLOW_IO_POLL_COUNT.fetch_add(1, Ordering::Relaxed);
+        panic!(
+            "Long poll on GlobalIORuntime ({IO_WORKER_NAME}): cpu_ms={:.2}, panic_threshold_ms={}, task={:?}, detail={:?}, location={}",
+            cpu_time.as_secs_f64() * 1000.0,
+            panic_threshold.as_millis(),
+            task_name,
+            detail.unwrap_or("-"),
+            location,
+        );
+    }
+
+    if let Some(warn_threshold) = thresholds.warn
+        && cpu_time >= warn_threshold
+    {
+        SLOW_IO_POLL_COUNT.fetch_add(1, Ordering::Relaxed);
+        *slow_polls = slow_polls.saturating_add(1);
+        if slow_polls.is_power_of_two() {
+            log::warn!(
+                "Long poll on GlobalIORuntime ({IO_WORKER_NAME}): cpu_ms={:.2}, threshold_ms={}, slow_polls={}, task={:?}, detail={:?}, location={}",
+                cpu_time.as_secs_f64() * 1000.0,
+                warn_threshold.as_millis(),
+                *slow_polls,
+                task_name,
+                detail.unwrap_or("-"),
+                location,
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn wrap_io_poll_guard<F: Future>(
+    future: F,
+    task_name: String,
+    location: &'static Location<'static>,
+) -> IoPollGuardFuture<F> {
+    IoPollGuardFuture::new(future, task_name, location)
 }
 
 pub struct GlobalIORuntime;
@@ -80,18 +313,31 @@ impl GlobalIORuntime {
         GlobalInstance::get()
     }
 
-    /// Asserts in debug/CI builds that the current thread is not a `GlobalIORuntime` worker.
+    /// Asserts in debug/CI builds that the current thread is not on `GlobalIORuntime`
+    /// (including its blocking pool).
     #[inline]
     #[track_caller]
     pub fn debug_assert_not_on_io_runtime(operation: &str) {
         #[cfg(debug_assertions)]
-        debug_assert!(
+        assert!(
             !IN_IO_RUNTIME.with(Cell::get),
             "CPU-intensive operation `{operation}` must not run on GlobalIORuntime ({IO_WORKER_NAME}); \
              move it to Processor::process (Event::Sync on QueryWorkerPool) or a dedicated runtime."
         );
         #[cfg(not(debug_assertions))]
         let _ = operation;
+    }
+
+    /// Attaches a human-readable detail label (such as a pipeline processor name) to the
+    /// active `GlobalIORuntime` poll in debug/CI builds.
+    #[inline]
+    pub fn set_poll_detail(detail: &Arc<str>) {
+        #[cfg(debug_assertions)]
+        if IN_IO_POLL_GUARD.with(Cell::get) {
+            IO_POLL_DETAIL.with(|slot| *slot.borrow_mut() = Some(Arc::clone(detail)));
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = detail;
     }
 }
 
@@ -135,12 +381,20 @@ impl GlobalQueryRuntime {
 mod tests {
     use super::*;
 
+    fn ensure_io_runtime() -> Arc<Runtime> {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            GlobalInstance::init_production();
+            if GlobalInstance::try_get::<Arc<Runtime>>().is_none() {
+                GlobalIORuntime::init(2).unwrap();
+            }
+        });
+        GlobalIORuntime::instance()
+    }
+
     #[test]
     fn test_debug_assert_not_on_io_runtime() -> Result<()> {
-        GlobalInstance::init_production();
-        if GlobalInstance::try_get::<Arc<Runtime>>().is_none() {
-            GlobalIORuntime::init(2)?;
-        }
+        let io_rt = ensure_io_runtime();
 
         // Main thread and another runtime are allowed.
         GlobalIORuntime::debug_assert_not_on_io_runtime("main");
@@ -156,7 +410,6 @@ mod tests {
         // Tasks spawned on GlobalIORuntime panic in debug/CI builds.
         #[cfg(debug_assertions)]
         {
-            let io_rt = GlobalIORuntime::instance();
             let err = io_rt.block_on(async {
                 let msg = io_rt
                     .spawn(async {
@@ -172,6 +425,154 @@ mod tests {
             })?;
             assert!(err.contains("cpu op") && err.contains("GlobalIORuntime"));
         }
+        #[cfg(not(debug_assertions))]
+        let _ = io_rt;
+        Ok(())
+    }
+
+    #[cfg(all(debug_assertions, unix))]
+    fn burn_thread_cpu(target: Duration) {
+        let start = thread_cpu_time().expect("CLOCK_THREAD_CPUTIME_ID should work");
+        let mut acc = 0u64;
+        while thread_cpu_time()
+            .expect("CLOCK_THREAD_CPUTIME_ID should work")
+            .saturating_sub(start)
+            < target
+        {
+            for i in 0..10_000u64 {
+                acc = acc.wrapping_mul(6364136223846793005).wrapping_add(i);
+            }
+            std::hint::black_box(acc);
+        }
+    }
+
+    #[cfg(all(debug_assertions, unix))]
+    #[test]
+    fn test_io_poll_guard_thread_cpu_time() -> Result<()> {
+        let io_rt = ensure_io_runtime();
+        let other = Runtime::with_worker_threads(1, Some("other".to_owned()))?;
+        let warn_only = IoPollThresholds {
+            warn: Some(Duration::from_millis(5)),
+            panic: None,
+        };
+        let panic_on_5ms = IoPollThresholds {
+            warn: Some(Duration::from_millis(5)),
+            panic: Some(Duration::from_millis(5)),
+        };
+
+        // 1. CPU spin on a non-IO runtime does not trigger the IO poll guard (even with panic_on_5ms).
+        other.block_on(async {
+            let loc = Location::caller();
+            other
+                .spawn(IoPollGuardFuture::with_thresholds(
+                    async { burn_thread_cpu(Duration::from_millis(10)) },
+                    "non-io-task".to_string(),
+                    loc,
+                    panic_on_5ms,
+                ))
+                .await
+                .unwrap();
+            Ok::<_, databend_common_exception::ErrorCode>(())
+        })?;
+
+        // 2. Async sleep on GlobalIORuntime yields (wall time > 20ms, CPU time ~0ms) -> no panic.
+        io_rt.block_on(async {
+            let loc = Location::caller();
+            #[expect(clippy::disallowed_methods)]
+            io_rt
+                .inner()
+                .spawn(IoPollGuardFuture::with_thresholds(
+                    async { tokio::time::sleep(Duration::from_millis(20)).await },
+                    "io-sleep-task".to_string(),
+                    loc,
+                    panic_on_5ms,
+                ))
+                .await
+                .unwrap();
+            Ok::<_, databend_common_exception::ErrorCode>(())
+        })?;
+
+        // 3. Long synchronous CPU spin inside a single poll on GlobalIORuntime triggers warn.
+        let before = SLOW_IO_POLL_COUNT.load(Ordering::Relaxed);
+        io_rt.block_on(async {
+            let loc = Location::caller();
+            // Run via raw inner handle so only our explicit test-threshold guard is active.
+            #[expect(clippy::disallowed_methods)]
+            io_rt
+                .inner()
+                .spawn(IoPollGuardFuture::with_thresholds(
+                    async { burn_thread_cpu(Duration::from_millis(10)) },
+                    "io-warn-task".to_string(),
+                    loc,
+                    warn_only,
+                ))
+                .await
+                .unwrap();
+            Ok::<_, databend_common_exception::ErrorCode>(())
+        })?;
+        assert!(SLOW_IO_POLL_COUNT.load(Ordering::Relaxed) > before);
+
+        // 4. Panic threshold panics with task name, processor detail, and spawn location.
+        let err = io_rt.block_on(async {
+            let loc = Location::caller();
+            let detail: Arc<str> = Arc::from("TestAsyncProcessor");
+            #[expect(clippy::disallowed_methods)]
+            let join_err = io_rt
+                .inner()
+                .spawn(IoPollGuardFuture::with_thresholds(
+                    async move {
+                        GlobalIORuntime::set_poll_detail(&detail);
+                        burn_thread_cpu(Duration::from_millis(10));
+                    },
+                    "io-panic-task".to_string(),
+                    loc,
+                    panic_on_5ms,
+                ))
+                .await
+                .expect_err("expected panic on long IO poll");
+            let panic_msg = join_err
+                .into_panic()
+                .downcast::<String>()
+                .map(|s| *s)
+                .unwrap_or_default();
+            Ok::<String, databend_common_exception::ErrorCode>(panic_msg)
+        })?;
+        assert!(err.contains("GlobalIORuntime"), "{err}");
+        assert!(err.contains("io-panic-task"), "{err}");
+        assert!(err.contains("TestAsyncProcessor"), "{err}");
+        assert!(err.contains("global_runtime.rs"), "{err}");
+
+        // 5. Inner poll panic cleans up TLS scope/detail on unwind on the same IO-worker thread.
+        io_rt.block_on(async {
+            let loc = Location::caller();
+            #[expect(clippy::disallowed_methods)]
+            io_rt
+                .inner()
+                .spawn(async move {
+                    let detail: Arc<str> = Arc::from("PanickingProcessor");
+                    let mut fut = std::pin::pin!(IoPollGuardFuture::with_thresholds(
+                        async move {
+                            GlobalIORuntime::set_poll_detail(&detail);
+                            panic!("inner poll boom");
+                        },
+                        "io-unwind-task".to_string(),
+                        loc,
+                        warn_only,
+                    ));
+                    let waker = futures::task::noop_waker();
+                    let mut cx = Context::from_waker(&waker);
+                    let res = crate::runtime::catch_unwind(|| {
+                        let _ = fut.as_mut().poll(&mut cx);
+                    });
+                    assert!(res.is_err());
+                    assert!(!IN_IO_POLL_GUARD.with(Cell::get));
+                    assert!(IO_POLL_DETAIL.with(|slot| slot.borrow().is_none()));
+                })
+                .await
+                .unwrap();
+            Ok::<_, databend_common_exception::ErrorCode>(())
+        })?;
+
         Ok(())
     }
 }

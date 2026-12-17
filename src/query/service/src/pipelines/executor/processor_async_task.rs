@@ -21,6 +21,8 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(debug_assertions)]
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::catch_unwind;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
@@ -50,6 +52,8 @@ pub struct ProcessorAsyncTask {
     instant: Instant,
     last_nanos: usize,
     graph: Arc<RunningGraph>,
+    #[cfg(debug_assertions)]
+    processor_name: Arc<str>,
     inner: BoxFuture<'static, Result<()>>,
 }
 
@@ -77,7 +81,9 @@ impl ProcessorAsyncTask {
         };
 
         let processor_id = unsafe { processor.id() };
-        let processor_name = unsafe { processor.name() };
+        let processor_name: Arc<str> = unsafe { processor.name() }.into();
+        #[cfg(debug_assertions)]
+        let poll_processor_name = Arc::clone(&processor_name);
         let queue_clone = queue.clone();
         let graph_clone = graph.clone();
         let inner = async move {
@@ -127,6 +133,8 @@ impl ProcessorAsyncTask {
             last_nanos: instant.elapsed().as_nanos() as usize,
             instant,
             graph,
+            #[cfg(debug_assertions)]
+            processor_name: poll_processor_name,
             inner: inner.boxed(),
         }
     }
@@ -139,6 +147,9 @@ impl Future for ProcessorAsyncTask {
         if self.queue.is_finished() {
             return Poll::Ready(());
         }
+
+        #[cfg(debug_assertions)]
+        GlobalIORuntime::set_poll_detail(&self.processor_name);
 
         let last_nanos = self.last_nanos;
         let last_instant = self.instant;
