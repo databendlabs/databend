@@ -91,6 +91,11 @@ impl TableMeta {
             || self.row_access_policy_columns_ids.is_some()
     }
 
+    /// Whether a row access policy is attached.
+    pub fn has_row_access_policy(&self) -> bool {
+        self.row_access_policy_columns_ids.is_some()
+    }
+
     /// Check if a column reference a security policy.
     pub fn is_column_reference_policy(&self, column_id: &ColumnId) -> bool {
         self.column_mask_policy_columns_ids.contains_key(column_id)

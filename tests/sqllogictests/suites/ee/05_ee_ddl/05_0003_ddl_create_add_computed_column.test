@@ -24,6 +24,19 @@ USE test_ddl_computed_column
 statement ok
 create table t1(a string null default 'a', b string null as (concat(a, '-', c)) stored, c string null default 'c', d string null as (reverse(a)) virtual)
 
+# Reject nested expressions at bind time, even on an empty table with no backfill.
+statement error 1065
+alter table t1 add column g string null as (d) stored
+
+statement error 1065
+alter table t1 add column g string null as (upper(b)) virtual
+
+statement error 1065
+alter table t1 add column g string null as (b) stored
+
+statement error 1065
+alter table t1 add column g string null as (d) virtual
+
 statement ok
 insert into t1 values ('A1', 'C1'), ('A2', 'C2')
 
