@@ -114,7 +114,6 @@ fn collect_rows(
             _ => unreachable!(),
         }
     }
-    // The other tables are loaded from the batches of `log_history`, starting from batch 0.
     if let Some(head) = rows.get(SOURCE_TABLE).and_then(|row| row.batch_number) {
         for (table_name, row) in rows.iter_mut() {
             if table_name != SOURCE_TABLE {

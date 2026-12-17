@@ -302,8 +302,7 @@ impl GlobalHistoryLog {
             };
             self.execute_sql(&create_table).await?;
 
-            // CREATE TABLE IF NOT EXISTS keeps an existing table or view as is. Leave it
-            // alone: failing to alter it would also stop the log collection of this node.
+            // Failing to alter an existing view would also stop the log collection of this node.
             if !self.is_history_table(&table.name).await? {
                 warn!(
                     "system_history.{} is not a history log table on the configured storage, its log transform will not run",
@@ -432,7 +431,6 @@ impl GlobalHistoryLog {
         Ok(())
     }
 
-    /// Returns whether more batches were already waiting beyond the ones it read.
     async fn transform(
         &self,
         table: &HistoryTable,
@@ -491,8 +489,6 @@ impl GlobalHistoryLog {
         Ok(batch_number_end < batch_number_head)
     }
 
-    /// The end of the batches that other history tables can read. It does not depend on
-    /// where those tables keep their own checkpoints.
     fn log_history_batch_number_key(&self) -> String {
         format!(
             "{}/history_log_transform/log_history/batch_number",
@@ -622,7 +618,6 @@ impl GlobalHistoryLog {
                     Ok(has_more) => {
                         backoff.reset();
                         transform_cnt += 1;
-                        // The sleep waits for new batches, so skip it while catching up.
                         if !has_more {
                             sleep(self.transform_sleep_duration()).await;
                         }
@@ -840,7 +835,6 @@ mod tests {
         Ok(())
     }
 
-    /// A newer version may have replaced a history table with a view that has fewer columns.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_prepare_leaves_views_alone() -> Result<()> {
         let mut config = ConfigBuilder::create().config();
