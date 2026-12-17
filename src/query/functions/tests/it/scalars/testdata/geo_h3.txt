@@ -5,8 +5,8 @@ error:
   | ^^^^^^^^^^^^^ no function matches signature `h3_to_geo(Int8)`, you might need to add explicit type casts.
 
 candidate functions:
-  h3_to_geo(UInt64) :: Tuple(Float64, Float64)            : unable to unify `Int8` with `UInt64`
-  h3_to_geo(UInt64 NULL) :: Tuple(Float64, Float64) NULL  : unable to unify `Int8` with `UInt64`
+  h3_to_geo(UInt64) :: Tuple(Float64, Float64)
+  h3_to_geo(UInt64 NULL) :: Tuple(Float64, Float64) NULL
 
 
 
@@ -64,8 +64,8 @@ error:
   | ^^^^^^^^^^^^^^^^^^^^^^ no function matches signature `h3_to_geo_boundary(Int8)`, you might need to add explicit type casts.
 
 candidate functions:
-  h3_to_geo_boundary(UInt64) :: Array(Tuple(Float64, Float64))            : unable to unify `Int8` with `UInt64`
-  h3_to_geo_boundary(UInt64 NULL) :: Array(Tuple(Float64, Float64)) NULL  : unable to unify `Int8` with `UInt64`
+  h3_to_geo_boundary(UInt64) :: Array(Tuple(Float64, Float64))
+  h3_to_geo_boundary(UInt64 NULL) :: Array(Tuple(Float64, Float64)) NULL
 
 
 
@@ -124,8 +124,8 @@ error:
   | ^^^^^^^^^^^^^^^^ no function matches signature `h3_k_ring(Int8, UInt8)`, you might need to add explicit type casts.
 
 candidate functions:
-  h3_k_ring(UInt64, UInt32) :: Array(UInt64)                 : unable to unify `Int8` with `UInt64`
-  h3_k_ring(UInt64 NULL, UInt32 NULL) :: Array(UInt64) NULL  : unable to unify `Int8` with `UInt64`
+  h3_k_ring(UInt64, UInt32) :: Array(UInt64)
+  h3_k_ring(UInt64 NULL, UInt32 NULL) :: Array(UInt64) NULL
 
 
 
@@ -144,8 +144,8 @@ error:
   | ^^^^^^^^^^^^^^^^ no function matches signature `h3_k_ring(UInt8, Int8)`, you might need to add explicit type casts.
 
 candidate functions:
-  h3_k_ring(UInt64, UInt32) :: Array(UInt64)                 : unable to unify `Int8` with `UInt32`
-  h3_k_ring(UInt64 NULL, UInt32 NULL) :: Array(UInt64) NULL  : unable to unify `Int8` with `UInt32`
+  h3_k_ring(UInt64, UInt32) :: Array(UInt64)
+  h3_k_ring(UInt64 NULL, UInt32 NULL) :: Array(UInt64) NULL
 
 
 
@@ -156,8 +156,8 @@ error:
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no function matches signature `h3_k_ring(UInt64, Int8)`, you might need to add explicit type casts.
 
 candidate functions:
-  h3_k_ring(UInt64, UInt32) :: Array(UInt64)                 : unable to unify `Int8` with `UInt32`
-  h3_k_ring(UInt64 NULL, UInt32 NULL) :: Array(UInt64) NULL  : unable to unify `Int8` with `UInt32`
+  h3_k_ring(UInt64, UInt32) :: Array(UInt64)
+  h3_k_ring(UInt64 NULL, UInt32 NULL) :: Array(UInt64) NULL
 
 
 

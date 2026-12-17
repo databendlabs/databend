@@ -147,6 +147,15 @@ impl Aggregate {
             .collect()
     }
 
+    /// The stats of the group keys among `column_stats`. Of the input columns, only the group
+    /// keys are output, see `derive_relational_prop`, so the stats of the others are not carried.
+    fn group_key_stats(&self, column_stats: &ColumnStatSet) -> ColumnStatSet {
+        self.group_items
+            .iter()
+            .filter_map(|item| Some((item.index, column_stats.get(&item.index)?.clone())))
+            .collect()
+    }
+
     pub fn derive_agg_stats(&self, stat_info: Arc<StatInfo>) -> Result<Arc<StatInfo>> {
         let column_stats = &stat_info.statistics.column_stats;
         if self.group_items.is_empty() {
@@ -154,7 +163,7 @@ impl Aggregate {
                 cardinality: 1.0,
                 statistics: Statistics {
                     precise_cardinality: Some(1),
-                    column_stats: column_stats.clone(),
+                    column_stats: Default::default(),
                     top_n: Default::default(),
                     count_min_sketch: Default::default(),
                 },
@@ -174,14 +183,14 @@ impl Aggregate {
                 cardinality: fallback_group_count(column_stats, keys(), stat_info.cardinality),
                 statistics: Statistics {
                     precise_cardinality: None,
-                    column_stats: column_stats.clone(),
+                    column_stats: self.group_key_stats(column_stats),
                     top_n: Default::default(),
                     count_min_sketch: Default::default(),
                 },
             }));
         };
 
-        let mut column_stats = stat_info.statistics.column_stats.clone();
+        let mut column_stats = self.group_key_stats(column_stats);
         for item in self.group_items.iter() {
             let item_stat = column_stats.get_mut(&item.index).unwrap();
             if self.group_items.len() == 1 {
@@ -227,7 +236,7 @@ impl Aggregate {
             .collect::<Vec<_>>();
         let cardinality = set_cardinalities.iter().sum::<f64>();
 
-        let mut column_stats = input_stats.clone();
+        let mut column_stats = self.group_key_stats(input_stats);
         for item in self.group_items.iter() {
             if is_grouping_id_item(item, grouping_sets.grouping_id_index) {
                 continue;
