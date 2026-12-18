@@ -61,7 +61,7 @@ pub struct HashJoinDesc {
     pub(crate) marker_join_desc: MarkJoinDesc,
     /// Whether the Join are derived from correlated subquery.
     pub(crate) from_correlated_subquery: bool,
-    /// See [`mark_nulls_from_key`].
+    /// Whether NULL keys make the marks of this mark join NULL: an uncorrelated `x IN (subquery)`.
     pub(crate) mark_nulls_from_key: bool,
     /// The condition of a mark join, three-valued: a pair whose condition is NULL makes the
     /// mark NULL unless another pair makes it true.
@@ -143,20 +143,6 @@ pub(crate) fn probes_all_pairs(
     }
 }
 
-/// Whether the NULL keys of a mark join make marks NULL rather than false.
-///
-/// Only the join of an uncorrelated `x IN (subquery)` compares in its key. A row without a match is
-/// then NULL when its key is NULL or the subquery has a NULL key, unless the subquery is empty.
-/// Other mark joins join on the correlation of the subquery, or compare in their condition, and
-/// find NULL marks only from the condition of their pairs. The plan does not record which subquery
-/// a mark join comes from, so it is told by the shape decorrelation gives the join.
-fn mark_nulls_from_key(join: &HashJoin) -> bool {
-    join.join_type.is_mark_join()
-        && !join.from_correlated_subquery
-        && join.non_equi_conditions.is_empty()
-        && join.build_keys.len() == 1
-}
-
 impl HashJoinDesc {
     pub(crate) fn probes_all_pairs(&self) -> bool {
         probes_all_pairs(
@@ -167,6 +153,10 @@ impl HashJoinDesc {
     }
 
     pub fn create(join: &HashJoin) -> Result<HashJoinDesc> {
+        debug_assert!(
+            !join.mark_nulls_from_key
+                || (join.build_keys.len() == 1 && join.non_equi_conditions.is_empty())
+        );
         let other_predicate = Self::join_predicate(&join.join_type, &join.non_equi_conditions)?;
 
         let build_keys: Vec<Expr> = join
@@ -191,7 +181,7 @@ impl HashJoinDesc {
                 // marker_index: join.marker_index,
             },
             from_correlated_subquery: join.from_correlated_subquery,
-            mark_nulls_from_key: mark_nulls_from_key(join),
+            mark_nulls_from_key: join.mark_nulls_from_key,
             mark_condition: match join.join_type.is_mark_join() {
                 true => Self::join_predicate(&JoinType::RightMark, &join.non_equi_conditions)?,
                 false => None,

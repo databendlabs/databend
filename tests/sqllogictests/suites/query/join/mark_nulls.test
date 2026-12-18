@@ -156,5 +156,104 @@ NULL 1 0
 4 7 1
 6 NULL NULL
 
+# A mark join inside another correlated subquery is rebuilt when the outer
+# subquery is decorrelated, and keeps its NULL-safe correlation.
+statement ok
+create or replace table na(x int null)
+
+statement ok
+insert into na values (null), (6), (8)
+
+statement ok
+create or replace table nm(k int null)
+
+statement ok
+insert into nm values (null)
+
+statement ok
+create or replace table ni(y int null)
+
+statement ok
+insert into ni values (7)
+
+query IB
+select x, (select na.x > any (select y from ni where nm.k is null) from nm) from na order by x nulls first
+----
+NULL NULL
+6 0
+8 1
+
+statement ok
+create or replace table nm_not_null(k int null)
+
+statement ok
+insert into nm_not_null values (1)
+
+query IB
+select x, (select na.x > any (select y from ni where nm_not_null.k is null) from nm_not_null) from na order by x nulls first
+----
+NULL 0
+6 0
+8 0
+
+# A nested uncorrelated IN keeps its NULL marks.
+query IB
+select x, (select na.x in (select y from ni) from nm) from na order by x nulls first
+----
+NULL NULL
+6 0
+8 0
+
+query IB
+select x, (select na.x in (select y from ni where y < 0) from nm) from na order by x nulls first
+----
+NULL 0
+6 0
+8 0
+
+statement ok
+create or replace table ni_null(y int null)
+
+statement ok
+insert into ni_null values (7), (null)
+
+statement ok
+create or replace table nb(x int null)
+
+statement ok
+insert into nb values (6), (7)
+
+query IB
+select x, (select nb.x in (select y from ni_null) from nm) from nb order by x
+----
+6 NULL
+7 1
+
+# A nested correlated EXISTS is never NULL.
+statement ok
+create or replace table ea(id int)
+
+statement ok
+insert into ea values (1), (2), (3)
+
+statement ok
+create or replace table em(id int, k int null)
+
+statement ok
+insert into em values (1, null), (2, 5), (3, 7)
+
+statement ok
+create or replace table ei(y int null)
+
+statement ok
+insert into ei values (5), (null)
+
+query IB
+select id, (select exists (select 1 from ei where ei.y = em.k) from em where em.id = ea.id) from ea order by id
+----
+1 0
+2 1
+3 0
+
 statement ok
 drop database mark_join_nulls

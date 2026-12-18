@@ -337,6 +337,10 @@ pub struct Join {
     // marker_index is for MarkJoin only.
     pub marker_index: Option<Symbol>,
     pub from_correlated_subquery: bool,
+    /// The mark join of an uncorrelated `x IN (subquery)`, which compares in its only key: a row
+    /// without a match is NULL when its key or a key of the subquery is NULL, unless the subquery
+    /// is empty.
+    pub mark_nulls_from_key: bool,
     pub is_lateral: bool,
     // When left/right single join converted to inner join, record the original join type
     // and do some special processing during runtime.
@@ -359,6 +363,7 @@ impl Default for Join {
             join_type: JoinType::Cross,
             marker_index: None,
             from_correlated_subquery: false,
+            mark_nulls_from_key: false,
             is_lateral: false,
             single_to_inner: None,
             build_side_cache_info: None,

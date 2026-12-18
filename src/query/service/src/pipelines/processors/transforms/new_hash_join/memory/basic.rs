@@ -630,6 +630,7 @@ mod tests {
             join_type: JoinType::Inner,
             marker_index: None,
             from_correlated_subquery: false,
+            mark_nulls_from_key: false,
             probe_to_build: vec![],
             output_schema: Arc::new(DataSchema::empty()),
             stat_info: None,

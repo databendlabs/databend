@@ -115,6 +115,7 @@ pub struct HashJoin {
     pub join_type: JoinType,
     pub marker_index: Option<Symbol>,
     pub from_correlated_subquery: bool,
+    pub mark_nulls_from_key: bool,
     // Use the column of probe side to construct build side column.
     // (probe index, (is probe column nullable, is build column nullable))
     pub probe_to_build: Vec<(usize, (bool, bool))>,
@@ -155,6 +156,7 @@ impl HashJoin {
             join_type: self.join_type,
             marker_index: self.marker_index,
             from_correlated_subquery: self.from_correlated_subquery,
+            mark_nulls_from_key: self.mark_nulls_from_key,
             probe_to_build: self.probe_to_build.clone(),
             output_schema: self.output_schema.clone(),
             stat_info: self.stat_info.clone(),
@@ -1281,6 +1283,7 @@ impl PhysicalPlanBuilder {
             marker_index: join.marker_index,
             meta: PhysicalPlanMeta::new("HashJoin"),
             from_correlated_subquery: join.from_correlated_subquery,
+            mark_nulls_from_key: join.mark_nulls_from_key,
             probe_to_build,
             output_schema,
             stat_info: Some(stat_info),
@@ -1336,6 +1339,7 @@ mod tests {
             join_type: JoinType::Cross,
             marker_index: None,
             from_correlated_subquery: false,
+            mark_nulls_from_key: false,
             probe_to_build: vec![],
             output_schema: DataSchemaRefExt::create(vec![DataField::new("build", int64_type())]),
             stat_info: None,
