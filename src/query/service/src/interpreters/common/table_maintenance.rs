@@ -27,6 +27,7 @@ use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::core::ExecutionInfo;
+use databend_common_pipeline::core::always_callback;
 use databend_common_sql::DefaultExprBinder;
 use databend_common_sql::Planner;
 use databend_common_sql::RewriteItem;
@@ -60,6 +61,9 @@ pub(crate) async fn execute_pipeline(
 ) -> Result<()> {
     build_res.set_max_threads(ctx.get_settings().get_max_threads()? as usize);
     let executor_settings = ExecutorSettings::try_create(ctx.clone())?;
+    build_res.main_pipeline.set_on_finished(always_callback(
+        QueryFinishHooks::nested_with_hooks().into_callback(ctx.clone()),
+    ));
     let mut pipelines = build_res.sources_pipelines;
     pipelines.push(build_res.main_pipeline);
     let executor = PipelineCompleteExecutor::from_pipelines(pipelines, executor_settings)?;
