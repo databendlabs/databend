@@ -34,7 +34,7 @@ use databend_common_expression::types::variant::JSONB_NULL;
 #[test]
 fn test_reset_null_values() {
     // One NULL row, whose value is reset.
-    let reset = |col: Column| {
+    let reset_null_row = |col: Column| {
         let col = Column::Nullable(Box::new(NullableColumn::new(
             col,
             Bitmap::from(vec![false]),
@@ -48,24 +48,24 @@ fn test_reset_null_values() {
         float.clone(),
     ))));
     for col in [float, encoded] {
-        let reset = reset(col);
+        let reset = reset_null_row(col);
         let values = reset.as_number().unwrap().as_float64().unwrap();
         assert_eq!(values[0].0.to_bits(), 0);
     }
 
     // The same instant as the default, in another time zone.
     let col = Column::TimestampTz(vec![timestamp_tz::new(0, 3600)].into());
-    let reset = reset(col);
+    let reset = reset_null_row(col);
     assert_eq!(reset.as_timestamp_tz().unwrap()[0].0, 0);
 
     // As long as the default: one month less thirty days.
     let col = Column::Interval(vec![months_days_micros::new(1, -30, 0)].into());
-    let reset = reset(col);
+    let reset = reset_null_row(col);
     assert_eq!(reset.as_interval().unwrap()[0].0, 0);
 
     // A VARIANT value becomes a JSON null, which is valid JSONB.
     let value = jsonb::parse_value(b"{\"a\":1}").unwrap().to_vec().unwrap();
-    let reset = reset(VariantType::from_data(vec![value]));
+    let reset = reset_null_row(VariantType::from_data(vec![value]));
     assert_eq!(reset.as_variant().unwrap().index(0), Some(JSONB_NULL));
 }
 

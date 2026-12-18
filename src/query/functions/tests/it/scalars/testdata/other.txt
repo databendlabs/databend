@@ -180,6 +180,27 @@ evaluation (internal):
 +--------+-----------------------------------------------------------------------------+
 
 
+ast            : __sanitize_nullable(a)
+raw expr       : __sanitize_nullable(a::String NULL)
+checked expr   : __sanitize_nullable<String NULL>(a)
+evaluation:
++--------+------------------------------+------------------------------+
+|        | a                            | Output                       |
++--------+------------------------------+------------------------------+
+| Type   | String NULL                  | String NULL                  |
+| Domain | {"shown"..="shown"} ∪ {NULL} | {"shown"..="shown"} ∪ {NULL} |
+| Row 0  | 'shown'                      | 'shown'                      |
+| Row 1  | NULL                         | NULL                         |
++--------+------------------------------+------------------------------+
+evaluation (internal):
++--------+---------------------------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                                                |
++--------+---------------------------------------------------------------------------------------------------------------------+
+| a      | Column(NullableColumn { column: StringColumn[shown, hidden, longer than an inlined view], validity: [0b______01] }) |
+| Output | NullableColumn { column: StringColumn[shown, ], validity: [0b______01] }                                            |
++--------+---------------------------------------------------------------------------------------------------------------------+
+
+
 ast            : inet_aton('1.2.3.4')
 raw expr       : inet_aton('1.2.3.4')
 checked expr   : inet_aton<String>("1.2.3.4")
