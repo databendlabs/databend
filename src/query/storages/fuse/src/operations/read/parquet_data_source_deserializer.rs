@@ -254,7 +254,7 @@ impl DeserializeDataTransform {
                     read_res.virtual_data,
                     bitmap_selection
                         .as_ref()
-                        .map(|bitmap| RowSelection::from(bitmap).selection),
+                        .map(|bitmap| RowSelection::from(bitmap).to_parquet()),
                     Some(&mut self.virtual_schema_cache),
                 )
                 .inspect_err(|error| {

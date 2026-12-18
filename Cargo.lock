@@ -10831,7 +10831,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "58.4.0"
-source = "git+https://github.com/datafuse-extras/arrow-rs.git?rev=8ea9852#8ea985265e2fd97c924cd4f0cb61c7462e9ee524"
+source = "git+https://github.com/datafuse-extras/arrow-rs.git?rev=6cfabec#6cfabec600429490433f31b6eb9e8ea8d882c9cb"
 dependencies = [
  "ahash 0.8.12",
  "arrow-array",
