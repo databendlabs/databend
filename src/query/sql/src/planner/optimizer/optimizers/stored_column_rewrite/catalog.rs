@@ -52,6 +52,7 @@ use crate::planner::expression::bind_table;
 use crate::planner::semantic::NameResolutionContext;
 use crate::planner::semantic::PersistedTypeCheckAdapter;
 use crate::planner::semantic::TypeChecker;
+use crate::plans::LambdaFunc;
 use crate::plans::Operator;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
@@ -539,6 +540,13 @@ fn probe_strict_null_preserving(
     temp_md: &Metadata,
     func_ctx: &FunctionContext,
 ) -> bool {
+    // `ScalarExpr::type_check_in` reuses a compiled `lambda_expr` body verbatim, so wrapping
+    // captured NOT NULL columns as Nullable would mismatch the body's types during evaluation.
+    // Conservatively treat lambda expressions as non-strict above outer joins.
+    if contains_lambda(scalar_expr) {
+        return false;
+    }
+
     let used = scalar_expr.used_columns();
     let mut fields = Vec::with_capacity(used.len());
     let mut entries = Vec::with_capacity(used.len());
@@ -565,4 +573,21 @@ fn probe_strict_null_preserving(
             .is_some_and(|v| matches!(v, databend_common_expression::ScalarRef::Null)),
         _ => false,
     }
+}
+
+fn contains_lambda(scalar_expr: &ScalarExpr) -> bool {
+    struct LambdaFinder {
+        found: bool,
+    }
+
+    impl<'a> ScalarExprVisitor<'a> for LambdaFinder {
+        fn visit_lambda_function(&mut self, _lambda: &'a LambdaFunc) -> Result<()> {
+            self.found = true;
+            Ok(())
+        }
+    }
+
+    let mut finder = LambdaFinder { found: false };
+    let _ = finder.visit(scalar_expr);
+    finder.found
 }

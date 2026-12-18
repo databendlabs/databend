@@ -273,6 +273,12 @@ mod tests {
         }
         assert_eq!(
             canonicalize_sql("v['arr'][0]::STRING")?,
+            canonicalize_sql("get_by_keypath_string(v, '{\"arr\",0}')")?
+        );
+        // Integer `get`/`get_string` is array-only (NULL on `{"0":"x"}`), whereas keypath
+        // `v[0]` also resolves object key `"0"`, so they must remain distinct.
+        assert_ne!(
+            canonicalize_sql("v['arr'][0]::STRING")?,
             canonicalize_sql("get_string(v['arr'], 0)")?
         );
 

@@ -757,5 +757,42 @@ ORDER BY a;
 10 30 0
 20 30 10
 
+# Lambda STORED column capturing a NOT NULL column must not panic during catalog probing
+statement ok
+CREATE TABLE lambda_capture_not_null (
+    x BIGINT NOT NULL,
+    c ARRAY(BIGINT NOT NULL) NOT NULL AS (array_transform([1], p -> x)) STORED
+);
+
+statement ok
+INSERT INTO lambda_capture_not_null (x) VALUES (42);
+
+query ITT
+SELECT x, c, array_transform([1], q -> x) FROM lambda_capture_not_null;
+----
+42 [42] [42]
+
+query TT
+SELECT r.c, array_transform([1], q -> r.x)
+FROM (SELECT 99 AS k) l
+LEFT JOIN lambda_capture_not_null r ON l.k = r.x;
+----
+NULL [NULL]
+
+# Integer get_string(v, 0) is array-only and must NOT be rewritten to keypath v[0]::STRING
+statement ok
+CREATE TABLE obj_zero_key (
+    v VARIANT,
+    s STRING AS (v[0]::STRING) STORED
+);
+
+statement ok
+INSERT INTO obj_zero_key (v) VALUES (parse_json('{"0":"x"}'));
+
+query TT
+SELECT v[0]::STRING, get_string(v, 0) FROM obj_zero_key;
+----
+x NULL
+
 statement ok
 DROP DATABASE test_stored_col_rewrite;

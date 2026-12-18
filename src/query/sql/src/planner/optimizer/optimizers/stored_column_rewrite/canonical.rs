@@ -365,12 +365,15 @@ fn canonicalize_function_call<I: ColumnIndex>(
             }
         }
         "get" | "get_string" if call.args.len() == 2 => {
+            // Only fold string field keys; integer `get(v, i)` uses array-only `get_by_index`
+            // (NULL on JSON objects like `{"0":"x"}`), whereas keypath `v[0]` also resolves
+            // object key `"0"`.
             if call.args[0].data_type().remove_nullable() == DataType::Variant
-                && let Some(scalar) = eval_const_scalar(&call.args[1], func_ctx, registry)
-                && let Some(segment) = path_segment_from_scalar(&scalar)
+                && let Some(Scalar::String(key)) =
+                    eval_const_scalar(&call.args[1], func_ctx, registry)
             {
                 let base = canonicalize_expr(&call.args[0], func_ctx, registry, resolve_col)?;
-                let path_node = CanonicalExpr::variant_path(base, vec![segment]);
+                let path_node = CanonicalExpr::variant_path(base, vec![PathSegment::Name(key)]);
                 return Some(if name == "get_string" {
                     CanonicalExpr::VariantToString(Box::new(path_node))
                 } else {
@@ -556,20 +559,6 @@ fn unwrap_to_nullable_bool<I: ColumnIndex>(expr: &Expr<I>) -> &Expr<I> {
         &cast.expr
     } else {
         expr
-    }
-}
-
-fn path_segment_from_scalar(scalar: &Scalar) -> Option<PathSegment> {
-    match scalar {
-        Scalar::String(name) => Some(PathSegment::Name(name.clone())),
-        Scalar::Number(number) => {
-            let index = number.integer_to_i128()?;
-            if index < 0 {
-                return None;
-            }
-            Some(PathSegment::Index(i32::try_from(index).ok()?))
-        }
-        _ => None,
     }
 }
 
