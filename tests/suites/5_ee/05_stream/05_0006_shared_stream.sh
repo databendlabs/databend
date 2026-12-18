@@ -55,10 +55,15 @@ echo "shared stream creation requires target CREATE"
 bendsql_connect_root_null <<SQL
 grant create on stream_api_local.* to role stream_api_role;
 SQL
-# Match ordinary stream creation: source SELECT is not required.
+# Match ordinary stream creation: source SELECT is required.
 expect_denied "select a from stream_api_shared.t"
+expect_denied "create stream stream_api_local.s on table stream_api_shared.t"
+echo "shared stream creation requires source SELECT"
+bendsql_connect_root_null <<SQL
+grant select on stream_api_shared.t to role stream_api_role;
+SQL
 printf '%s\n' "create stream stream_api_local.s on table stream_api_shared.t" | bendsql_connect_user stream_api_user 123 --output null
-echo "shared stream creation does not require source SELECT"
+echo "shared stream creation with source SELECT"
 bendsql_connect_root_null <<SQL
 grant select on stream_api_local.s to role stream_api_role;
 SQL
@@ -78,6 +83,17 @@ revoke select on table stream_api_provider.t from share stream_api_share;
 SQL
 expect_denied "select a from stream_api_local.s"
 echo "provider revocation prevents stream reads"
+
+bendsql_connect_root_null <<SQL
+set sandbox_tenant = 'shared_stream_api_provider';
+grant select on table stream_api_provider.t to share stream_api_share;
+SQL
+printf '%s\n' "select a from stream_api_local.s" | bendsql_connect_user stream_api_user 123 --quote-style=never
+bendsql_connect_root_null <<SQL
+revoke select on stream_api_shared.t from role stream_api_role;
+SQL
+expect_denied "select a from stream_api_local.s"
+echo "consumer revocation prevents stream reads"
 
 bendsql_connect_root_null <<SQL
 drop database stream_api_local;

@@ -52,6 +52,7 @@ pub use compact::CompactOptions;
 pub use merge_into::*;
 pub use mutation::*;
 pub use mutation_source::*;
+pub use navigate::SnapshotSchema;
 pub use read::BlockPartitionMeta;
 pub use read::BlockScanStats;
 pub use read::DeserializeDataTransform;
