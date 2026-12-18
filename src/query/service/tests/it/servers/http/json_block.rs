@@ -50,6 +50,7 @@ use databend_common_expression::types::geometry::extract_geo_and_srid;
 use databend_common_expression::types::number::Float64Type;
 use databend_common_expression::types::number::Int32Type;
 use databend_common_expression::types::timestamp::timestamp_to_string;
+use databend_common_expression::types::timestamp_ntz::TimestampNtzType;
 use databend_common_io::GEOGRAPHY_SRID;
 use databend_common_io::GeometryDataType;
 use databend_common_io::geo_to_ewkb;
@@ -127,10 +128,16 @@ fn test_driver_mode_data_block() -> anyhow::Result<()> {
         DateType::from_data(vec![1_i32]),
         TimestampType::from_data(vec![1_000_000_i64]),
         TimestampTzType::from_data(vec![ts_tz]),
+        TimestampNtzType::from_data(vec![-1_i64]),
+        Column::Array(Box::new(ArrayColumn::new(
+            TimestampNtzType::from_data(vec![-1_i64]),
+            vec![0_u64, 1].into(),
+        ))),
         BinaryType::from_data(vec![b"x".as_slice()]),
     ];
 
     let display = OutputFormatSettings {
+        timezone: chrono_tz::Tz::Asia__Shanghai,
         binary_format: BinaryDisplayFormat::Base64,
         ..Default::default()
     };
@@ -152,6 +159,8 @@ fn test_driver_mode_data_block() -> anyhow::Result<()> {
             date_to_string(1),
             timestamp_to_string(1_000_000, &display.timezone).to_string(),
             ts_tz.to_string(),
+            "1969-12-31 23:59:59.999999",
+            r#"["1969-12-31 23:59:59.999999"]"#,
             "eA=="
         ]])
     );
@@ -161,6 +170,8 @@ fn test_driver_mode_data_block() -> anyhow::Result<()> {
             "1",
             "1000000",
             format!("{} {}", ts_tz.timestamp(), ts_tz.seconds_offset()),
+            "-1",
+            r#"["-1"]"#,
             "78"
         ]])
     );
