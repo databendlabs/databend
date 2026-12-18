@@ -204,6 +204,7 @@ impl Default for MetaConfig {
             admin: AdminConfig {
                 api_address: "127.0.0.1:28002".to_string(),
                 tls: TlsConfig::default(),
+                auth: None,
             },
             service: MetaServiceConfig::default(),
         }
@@ -285,6 +286,7 @@ impl TryFrom<Config> for MetaConfig {
                     cert: outer.admin_tls_server_cert,
                     key: outer.admin_tls_server_key,
                 },
+                auth: None,
             },
             service: MetaServiceConfig {
                 grpc: GrpcConfig {

@@ -84,7 +84,7 @@ pub struct BloomRuntimeFilterRef {
     pub sample_rows: u64,
 }
 
-fn project_rf(
+pub(super) fn project_rf(
     e: &RuntimeFilterEntry,
     use_exact: bool,
     sc: &DataSchema,

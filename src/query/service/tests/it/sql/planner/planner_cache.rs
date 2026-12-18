@@ -354,6 +354,61 @@ async fn test_planner_cache_reuses_plans_for_other_literals() -> Result<()> {
     Ok(())
 }
 
+// A statement that reads CTEs, views, or functions the binder rewrites, such as `coalesce`, is
+// cached, and is cached again once a table or a view it reads changes. That a changed table or
+// view is read is checked in `20_0020_planner_cache.test`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_planner_cache_caches_ctes_and_views() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+    for sql in [
+        format!("CREATE TABLE {db}.t (n INT)"),
+        format!("INSERT INTO {db}.t VALUES (1), (2)"),
+        format!("CREATE VIEW {db}.v AS SELECT n FROM {db}.t WHERE n > 0"),
+        format!("CREATE VIEW {db}.vv AS SELECT n FROM {db}.v"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    let statements = [
+        format!("WITH c AS (SELECT n FROM {db}.t) SELECT n FROM c"),
+        // A CTE read twice is materialized.
+        format!("WITH c AS (SELECT n FROM {db}.t) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n"),
+        format!("SELECT n FROM {db}.v"),
+        format!("SELECT n FROM {db}.vv"),
+        format!("WITH c AS (SELECT n FROM {db}.v) SELECT n FROM c"),
+        // The plan does not read the view of an unused CTE.
+        format!("WITH u AS (SELECT n FROM {db}.v) SELECT n FROM {db}.t"),
+        format!("SETTINGS (max_threads = 2) WITH c AS (SELECT n FROM {db}.t) SELECT n FROM c"),
+        format!(
+            "WITH RECURSIVE r AS (SELECT max(n) AS n FROM {db}.t \
+             UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r"
+        ),
+        format!("SELECT n, coalesce(nullif(n, 1), 0) FROM {db}.t"),
+    ];
+    let changes = [
+        None,
+        Some(format!("INSERT INTO {db}.t VALUES (3)")),
+        Some(format!(
+            "CREATE OR REPLACE VIEW {db}.v AS SELECT n + 10 AS n FROM {db}.t"
+        )),
+    ];
+    for (step, change) in changes.iter().enumerate() {
+        if let Some(change) = change {
+            fixture.execute_command(change).await?;
+        }
+        for sql in &statements {
+            let root = plan_root(&fixture, sql).await?;
+            assert!(
+                Arc::ptr_eq(&root, &plan_root(&fixture, sql).await?),
+                "{sql} must be cached at step {step}"
+            );
+        }
+    }
+    Ok(())
+}
+
 // A plan is reused only while the names of the statement are the tables it was planned with, and
 // holds those names, which the access check reads. What such a statement returns is tested by
 // `20_0020_planner_cache.test`; whether the plan is reused, and its names, show only here.

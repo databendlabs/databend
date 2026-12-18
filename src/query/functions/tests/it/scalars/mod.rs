@@ -454,9 +454,9 @@ fn list_all_builtin_functions() {
         .funcs
         .values()
         .flatten()
-        .map(|(func, id)| {
+        .map(|(id, func)| {
             (
-                (func.signature.name.clone(), *id),
+                (func.signature.name.clone(), id.id()),
                 format!("{}", func.signature),
             )
         })

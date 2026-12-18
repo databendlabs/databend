@@ -91,6 +91,7 @@ mod search;
 mod set_returning;
 mod special_function;
 pub(crate) use special_function::is_context_function;
+pub(crate) use special_function::is_value_function;
 mod string;
 mod subquery;
 mod udf;

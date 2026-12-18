@@ -1,0 +1,88 @@
+statement ok
+DROP TABLE IF EXISTS rf_two_phase_probe;
+
+statement ok
+DROP TABLE IF EXISTS rf_two_phase_build;
+
+statement ok
+CREATE TABLE rf_two_phase_probe (k INT, payload VARCHAR) BLOOM_INDEX_COLUMNS = '';
+
+statement ok
+CREATE TABLE rf_two_phase_build (k INT);
+
+# Block 1: min(k)=1, max(k)=1000 so min/max cannot prune k=500, yet k=500 is absent.
+# High-entropy payload ensures compressed remain_bytes > rf_bytes so two-phase IO is eligible.
+statement ok
+INSERT INTO rf_two_phase_probe
+SELECT
+  CASE WHEN number % 2 = 0 THEN 1 ELSE 1000 END,
+  CONCAT(to_string(number), '_', md5(to_string(number)), '_', sha2(to_string(number), 256))
+FROM numbers(500);
+
+# Block 2: contains the matching key k=500.
+statement ok
+INSERT INTO rf_two_phase_probe
+SELECT
+  500,
+  CONCAT(to_string(number), '_', md5(to_string(number)), '_', sha2(to_string(number), 256))
+FROM numbers(10);
+
+statement ok
+INSERT INTO rf_two_phase_build VALUES (500);
+
+query TTT
+SELECT name, value, default FROM system.settings WHERE name = 'enable_runtime_filter_two_phase_read';
+----
+enable_runtime_filter_two_phase_read 1 1
+
+query IB
+SELECT count(*), sum(length(p.payload)) > 0
+FROM rf_two_phase_probe p
+JOIN rf_two_phase_build b ON p.k = b.k;
+----
+10 1
+
+query T
+EXPLAIN ANALYZE
+SELECT count(*), sum(length(p.payload))
+FROM rf_two_phase_probe p
+JOIN rf_two_phase_build b ON p.k = b.k;
+----
+<slt:ignore>HashJoin
+<slt:ignore>── table: default.default.rf_two_phase_build
+<slt:ignore>── runtime filter two-phase skipped blocks: 1
+<slt:ignore>── runtime filter two-phase skipped bytes: <slt:ignore>
+<slt:ignore>── table: default.default.rf_two_phase_probe
+<slt:ignore>
+
+statement ok
+SET enable_runtime_filter_two_phase_read = 0;
+
+query IB
+SELECT count(*), sum(length(p.payload)) > 0
+FROM rf_two_phase_probe p
+JOIN rf_two_phase_build b ON p.k = b.k;
+----
+10 1
+
+query T
+EXPLAIN ANALYZE
+SELECT count(*), sum(length(p.payload))
+FROM rf_two_phase_probe p
+JOIN rf_two_phase_build b ON p.k = b.k;
+----
+<slt:ignore>HashJoin
+<slt:ignore>── table: default.default.rf_two_phase_build
+<slt:ignore>── runtime filter bloom time: <slt:ignore>
+                ├── runtime filter inlist/min-max time: <slt:ignore>
+                ├── table: default.default.rf_two_phase_probe
+<slt:ignore>
+
+statement ok
+UNSET enable_runtime_filter_two_phase_read;
+
+statement ok
+DROP TABLE rf_two_phase_probe;
+
+statement ok
+DROP TABLE rf_two_phase_build;

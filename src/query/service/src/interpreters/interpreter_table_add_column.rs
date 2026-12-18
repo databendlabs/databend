@@ -49,6 +49,7 @@ use log::info;
 use crate::interpreters::Interpreter;
 use crate::interpreters::MutationInterpreter;
 use crate::interpreters::common::QueryFinishHooks;
+use crate::interpreters::common::check_computed_mask_dependencies;
 use crate::interpreters::interpreter_table_create::is_valid_column;
 use crate::interpreters::interpreter_table_modify_column::build_select_insert_plan;
 use crate::pipelines::PipelineBuildResult;
@@ -129,6 +130,16 @@ impl Interpreter for AddTableColumnInterpreter {
                     .check_enterprise_enabled(self.ctx.get_license_key(), ComputedColumn)?;
             }
 
+            let masks = &table_info.meta.column_mask_policy_columns_ids;
+            if !masks.is_empty() {
+                check_computed_mask_dependencies(
+                    self.ctx.clone(),
+                    &table_info.meta.schema,
+                    &field,
+                    |input| masks.contains_key(&input.column_id),
+                )?;
+            }
+
             let num_rows = table_info.meta.statistics.number_of_rows;
             if self.plan.is_nextval && num_rows > 0 {
                 return Err(ErrorCode::AlterTableError(format!(
@@ -190,6 +201,15 @@ impl Interpreter for AddTableColumnInterpreter {
             }
 
             let need_update = num_rows > 0 && !self.plan.is_deterministic;
+            // The UPDATE below that fills the column is planned as the caller, so a row
+            // access policy would leave the rows the caller cannot see without a value.
+            // A default reads no column, so a masking policy does not change it.
+            if need_update && table_info.meta.has_row_access_policy() {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Cannot add column with non-deterministic default to table '{}' with a row access policy attached",
+                    table_info.desc
+                )));
+            }
             if need_update && tbl.change_tracking_enabled() {
                 // Rebuild table while change tracking is active may break the consistency
                 // of tracked changes, leading to incorrect change records.

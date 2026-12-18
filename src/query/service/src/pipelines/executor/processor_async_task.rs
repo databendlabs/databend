@@ -21,6 +21,8 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(debug_assertions)]
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::catch_unwind;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
@@ -50,6 +52,10 @@ pub struct ProcessorAsyncTask {
     instant: Instant,
     last_nanos: usize,
     graph: Arc<RunningGraph>,
+    #[cfg(debug_assertions)]
+    processor_name: Arc<str>,
+    #[cfg(debug_assertions)]
+    slow_polls: u32,
     inner: BoxFuture<'static, Result<()>>,
 }
 
@@ -77,7 +83,12 @@ impl ProcessorAsyncTask {
         };
 
         let processor_id = unsafe { processor.id() };
+        #[cfg(not(debug_assertions))]
         let processor_name = unsafe { processor.name() };
+        #[cfg(debug_assertions)]
+        let processor_name: Arc<str> = unsafe { processor.name() }.into();
+        #[cfg(debug_assertions)]
+        let poll_processor_name = Arc::clone(&processor_name);
         let queue_clone = queue.clone();
         let graph_clone = graph.clone();
         let inner = async move {
@@ -127,6 +138,10 @@ impl ProcessorAsyncTask {
             last_nanos: instant.elapsed().as_nanos() as usize,
             instant,
             graph,
+            #[cfg(debug_assertions)]
+            processor_name: poll_processor_name,
+            #[cfg(debug_assertions)]
+            slow_polls: 0,
             inner: inner.boxed(),
         }
     }
@@ -135,20 +150,34 @@ impl ProcessorAsyncTask {
 impl Future for ProcessorAsyncTask {
     type Output = ();
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.queue.is_finished() {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.queue.is_finished() {
             return Poll::Ready(());
         }
 
-        let last_nanos = self.last_nanos;
-        let last_instant = self.instant;
-        let inner = self.inner.as_mut();
+        let last_nanos = this.last_nanos;
+        let last_instant = this.instant;
+        let inner = this.inner.as_mut();
+        #[cfg(debug_assertions)]
+        let processor_name = &this.processor_name;
+        #[cfg(debug_assertions)]
+        let slow_polls = &mut this.slow_polls;
 
         let before_poll_nanos = elapsed_nanos(last_instant);
         let wait_nanos = before_poll_nanos - last_nanos;
         Profile::record_usize_profile(ProfileStatisticsName::WaitTime, wait_nanos);
 
-        let poll_res = catch_unwind(move || inner.poll(cx));
+        let poll_res = catch_unwind(move || {
+            #[cfg(debug_assertions)]
+            {
+                GlobalIORuntime::guard_poll_cpu(processor_name, slow_polls, || inner.poll(cx))
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                inner.poll(cx)
+            }
+        });
 
         let after_poll_nanos = elapsed_nanos(last_instant);
         Profile::record_usize_profile(
@@ -158,29 +187,29 @@ impl Future for ProcessorAsyncTask {
 
         match poll_res {
             Ok(Poll::Pending) => {
-                self.last_nanos = after_poll_nanos;
+                this.last_nanos = after_poll_nanos;
                 Poll::Pending
             }
             Ok(Poll::Ready(res)) => {
-                self.queue.completed_async_task(
-                    self.workers_condvar.clone(),
+                this.queue.completed_async_task(
+                    this.workers_condvar.clone(),
                     CompletedAsyncTask::create(
-                        self.processor_id,
-                        self.worker_id,
+                        this.processor_id,
+                        this.worker_id,
                         res,
-                        self.graph.clone(),
+                        this.graph.clone(),
                     ),
                 );
                 Poll::Ready(())
             }
             Err(cause) => {
-                self.queue.completed_async_task(
-                    self.workers_condvar.clone(),
+                this.queue.completed_async_task(
+                    this.workers_condvar.clone(),
                     CompletedAsyncTask::create(
-                        self.processor_id,
-                        self.worker_id,
+                        this.processor_id,
+                        this.worker_id,
                         Err(cause),
-                        self.graph.clone(),
+                        this.graph.clone(),
                     ),
                 );
 

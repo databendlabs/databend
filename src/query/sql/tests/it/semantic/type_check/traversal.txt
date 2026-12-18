@@ -55,9 +55,9 @@ code: 1065
 message: no function matches signature `eq(Int64 NULL, Tuple(UInt8, UInt8))`, you might need to add explicit type casts.
 
 candidate functions:
-  eq(Variant, Variant) :: Boolean                               : unable to unify `Int64 NULL` with `Variant`
-  eq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Int64` with `Variant`
-  eq(String, String) :: Boolean                                 : unable to unify `Int64 NULL` with `String`
+  eq(Variant, Variant) :: Boolean
+  eq(Variant NULL, Variant NULL) :: Boolean NULL
+  eq(String, String) :: Boolean
 ... and 79 more
 
 === dictionary_lookup_precedes_key_binding ===

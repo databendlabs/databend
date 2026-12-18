@@ -73,6 +73,7 @@ impl SerialProducerRedistributor {
     fn is_constant_union_input(expr: &PExpr) -> bool {
         match expr.plan() {
             PhysicalRelOperator::DummyTableScan(scan) => scan.source_table_indexes.is_empty(),
+            PhysicalRelOperator::Filter(_) => Self::is_constant_union_input(expr.unary_child()),
             PhysicalRelOperator::EvalScalar(eval) => {
                 eval.items.iter().all(|item| {
                     matches!(

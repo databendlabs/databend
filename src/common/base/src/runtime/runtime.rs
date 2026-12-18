@@ -126,6 +126,8 @@ impl Runtime {
     #[allow(unused_mut)]
     fn create_runtime(workers: Option<usize>, mut thread_name: Option<String>) -> Result<Self> {
         let mut builder = Builder::new_multi_thread();
+        #[cfg(debug_assertions)]
+        let is_io_runtime = thread_name.as_deref() == Some(super::global_runtime::IO_WORKER_NAME);
 
         #[cfg(debug_assertions)]
         {
@@ -149,7 +151,13 @@ impl Runtime {
 
         Self::create(
             thread_name,
-            builder.enable_all().on_thread_start(ThreadTracker::init),
+            builder.enable_all().on_thread_start(move || {
+                ThreadTracker::init();
+                #[cfg(debug_assertions)]
+                if is_io_runtime {
+                    super::global_runtime::mark_io_worker_thread();
+                }
+            }),
         )
     }
 
@@ -218,6 +226,8 @@ impl Runtime {
         Fut: Future + Send + 'static,
         Fut::Output: Send + 'static,
     {
+        #[cfg(debug_assertions)]
+        let spawn_location = std::panic::Location::caller();
         let iter = futures.into_iter();
         let (lower, upper) = iter.size_hint();
         // Waiting for a permit, the caller may go away with tasks spawned.
@@ -233,12 +243,19 @@ impl Runtime {
             })?;
             let task_location_name =
                 self.task_location_name("Runtime::try_spawn_batch task".to_string());
+            let task_future = async move {
+                // take the ownership of the permit, (implicitly) drop it when task is done
+                fut(permit).await
+            };
+            #[cfg(debug_assertions)]
+            let task_future = super::global_runtime::wrap_io_poll_guard(
+                task_future,
+                task_location_name.clone(),
+                spawn_location,
+            );
             #[expect(clippy::disallowed_methods)]
             let handler = self.handle.spawn(ThreadTracker::tracking_future(
-                async_backtrace::location!(task_location_name).frame(async move {
-                    // take the ownership of the permit, (implicitly) drop it when task is done
-                    fut(permit).await
-                }),
+                async_backtrace::location!(task_location_name).frame(task_future),
             ));
             handlers.0.push(handler)
         }
@@ -433,6 +450,10 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
+    #[cfg(debug_assertions)]
+    let location = std::panic::Location::caller();
+    #[cfg(debug_assertions)]
+    let f = move || super::global_runtime::guard_io_blocking_cpu(location, f);
     #[expect(clippy::disallowed_methods)]
     tokio::runtime::Handle::current().spawn_blocking(ThreadTracker::tracking_function(f))
 }
@@ -445,8 +466,14 @@ where
 {
     match tokio::runtime::Handle::try_current() {
         Err(_) => Err(f),
-        #[expect(clippy::disallowed_methods)]
-        Ok(handler) => Ok(handler.spawn_blocking(ThreadTracker::tracking_function(f))),
+        Ok(handler) => {
+            #[cfg(debug_assertions)]
+            let location = std::panic::Location::caller();
+            #[cfg(debug_assertions)]
+            let f = move || super::global_runtime::guard_io_blocking_cpu(location, f);
+            #[expect(clippy::disallowed_methods)]
+            Ok(handler.spawn_blocking(ThreadTracker::tracking_function(f)))
+        }
     }
 }
 
@@ -521,14 +548,18 @@ where
     // Frame name: https://play.rust-lang.org/?version=nightly&mode=debug&edition=2021&gist=689fbc84ab4be894c0cdd285bea24845
     // Frame location: https://play.rust-lang.org/?version=nightly&mode=debug&edition=2021&gist=3ae3a2295607628ce95f0a34a566847b
 
-    // TODO: tracking payload
-    let future = ThreadTracker::tracking_future(future);
-
     let frame_name = frame_name.unwrap_or_else(|| {
         std::any::type_name::<F>()
             .trim_end_matches("::{{closure}}")
             .to_string()
     });
+
+    #[cfg(debug_assertions)]
+    let future =
+        super::global_runtime::wrap_io_poll_guard(future, frame_name.clone(), frame_location);
+
+    // TODO: tracking payload
+    let future = ThreadTracker::tracking_future(future);
 
     async_backtrace::location!(
         frame_name,
