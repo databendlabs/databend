@@ -193,7 +193,6 @@ impl DeserializeDataTransform {
         read_res: ParquetDataSource,
     ) -> Result<()> {
         let start = Instant::now();
-        let ignored_column_ids = read_res.data.ignored_column_ids();
         let mut columns_chunks = read_res.data.columns_chunks()?;
         let part = FuseBlockPartInfo::from_part(&part_info)?;
 
@@ -230,16 +229,13 @@ impl DeserializeDataTransform {
             block: mut data_block,
             bitmap_selection,
             mut scan_stats,
-        } = self
-            .read_state_mut(all_true)
-            .deserialize_and_filter_with_ignored(
-                columns_chunks,
-                part,
-                no_output_columns,
-                read_res.condition.as_ref(),
-                read_res.io_skipped,
-                ignored_column_ids,
-            )?;
+        } = self.read_state_mut(all_true).deserialize_and_filter(
+            columns_chunks,
+            part,
+            no_output_columns,
+            read_res.condition.as_ref(),
+            read_res.io_skipped,
+        )?;
 
         // Virtual columns are read in addition to the columns `ReadState`
         // accounted for, so add them to the scan statistics.

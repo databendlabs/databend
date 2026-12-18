@@ -826,8 +826,19 @@ SELECT id, s2 FROM t_inv_overwrite_tz WHERE match(s2, 'tag1')
 ----
 1 tag1
 
+## Overwriting `s` invalidates only `idx_inv_s` while keeping untouched `idx_inv_s2` intact.
 statement ok
 SET timezone = 'UTC'
+
+query I
+REFRESH STORED COLUMN s ON t_inv_overwrite_tz OVERWRITE
+----
+1
+
+query IT
+SELECT id, s2 FROM t_inv_overwrite_tz WHERE match(s2, 'tag1')
+----
+1 tag1
 
 ## 14. REFRESH STORED COLUMN rejects in-place rewrite of PARTITION BY and CLUSTER BY columns,
 ## while still allowing refresh of non-key STORED columns on the same tables.

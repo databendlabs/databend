@@ -86,7 +86,7 @@ impl FuseTable {
         let processed = Arc::new(AtomicUsize::new(0));
         let all_fields: Vec<usize> = specs
             .iter()
-            .flat_map(|spec| spec.fields.iter().copied())
+            .flat_map(|s| s.fields.iter().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -95,21 +95,12 @@ impl FuseTable {
             Projection::Columns(all_fields),
             CachePolicy::READ_ONLY,
         )?;
-        let read_ctx = base_reader.read_context();
-        let leaf_ids_by_field_idx = Arc::new(
-            self.schema()
-                .fields()
-                .iter()
-                .map(|f| f.leaf_column_ids())
-                .collect::<Vec<_>>(),
-        );
 
         // Stage 1 (Async I/O): prefetch compressed Parquet column chunks for projected index columns.
         pipeline.add_source(
             |output| {
                 let source = TableIndexRefreshSource::create(
-                    read_ctx.clone(),
-                    leaf_ids_by_field_idx.clone(),
+                    base_reader.clone(),
                     part_source.clone(),
                     specs.clone(),
                     read_settings,
@@ -124,7 +115,6 @@ impl FuseTable {
         pipeline.add_block_meta_transformer(|| {
             BuildTableIndexTransform::create(
                 ctx.clone(),
-                base_reader.clone(),
                 specs.clone(),
                 operator.clone(),
                 locations.clone(),

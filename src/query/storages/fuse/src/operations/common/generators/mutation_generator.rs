@@ -21,9 +21,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
-use databend_common_expression::ORIGIN_BLOCK_ID_COLUMN_ID;
-use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COLUMN_ID;
-use databend_common_expression::ORIGIN_VERSION_COLUMN_ID;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::is_materialized_view_engine;
@@ -115,20 +112,16 @@ impl SnapshotGenerator for MutationGenerator {
                 )));
             }
         }
-        for (col_id, expected_expr) in &self.expected_stored_columns {
-            let unchanged = table_info
-                .meta
-                .schema
-                .fields()
-                .iter()
-                .find(|f| f.column_id() == *col_id)
-                .is_some_and(|f| {
-                    matches!(f.computed_expr(), Some(ComputedExpr::Stored(expr)) if expr == expected_expr)
-                });
-            if !unchanged {
-                return Err(ErrorCode::AlterTableError(format!(
+        for (col_id, expected) in &self.expected_stored_columns {
+            let ok = table_info.meta.schema.fields().iter().any(|f| {
+                f.column_id() == *col_id
+                    && matches!(f.computed_expr(), Some(ComputedExpr::Stored(e)) if e == expected)
+            });
+            if !ok {
+                let msg = format!(
                     "Stored computed column (id={col_id}) definition changed during refresh"
-                )));
+                );
+                return Err(ErrorCode::AlterTableError(msg));
             }
         }
         Ok(())
@@ -184,28 +177,20 @@ impl SnapshotGenerator for MutationGenerator {
                 new_summary.virtual_col_stats = None;
                 new_summary.spatial_stats = None;
                 if !self.expected_stored_columns.is_empty() {
-                    // Refreshing (especially with `OVERWRITE`) can replace stored column values
-                    // whose snapshot-level `col_stats` (min/max/sum) are not recomputed by
-                    // `RefreshSegmentChange`; drop those entries so snapshot-level folding and
-                    // pruning never read stale statistics.
+                    use databend_common_expression as expr;
                     let schema = table_info.schema();
-                    for &(col_id, _) in &self.expected_stored_columns {
-                        if let Some(field) =
-                            schema.fields().iter().find(|f| f.column_id() == col_id)
-                        {
-                            for leaf_id in field.leaf_column_ids() {
-                                new_summary.col_stats.remove(&leaf_id);
-                            }
-                        }
-                    }
-                    // Stream-origin columns may also be materialized during REFRESH STORED COLUMN
-                    // on CHANGE_TRACKING tables (replacing all-NULL stats with non-NULL origins).
-                    for col_id in [
-                        ORIGIN_VERSION_COLUMN_ID,
-                        ORIGIN_BLOCK_ID_COLUMN_ID,
-                        ORIGIN_BLOCK_ROW_NUM_COLUMN_ID,
-                    ] {
-                        new_summary.col_stats.remove(&col_id);
+                    let stale = self
+                        .expected_stored_columns
+                        .iter()
+                        .filter_map(|&(c, _)| schema.fields().iter().find(|f| f.column_id() == c))
+                        .flat_map(expr::TableField::leaf_column_ids)
+                        .chain([
+                            expr::ORIGIN_VERSION_COLUMN_ID,
+                            expr::ORIGIN_BLOCK_ID_COLUMN_ID,
+                            expr::ORIGIN_BLOCK_ROW_NUM_COLUMN_ID,
+                        ]);
+                    for id in stale {
+                        new_summary.col_stats.remove(&id);
                     }
                 }
                 for (latest_pos, change) in surviving {

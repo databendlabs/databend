@@ -182,7 +182,7 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
     )?
     .expect("virtual column pruner");
     let virtual_block_meta_index = pruner
-        .prune_virtual_columns(&Some(virtual_block_meta), None)
+        .prune_virtual_columns(&Some(virtual_block_meta), None, None)
         .await?
         .expect("virtual block meta index");
 
@@ -464,7 +464,11 @@ async fn test_virtual_column_pruner_reads_block_meta_direct() -> anyhow::Result<
     )?
     .unwrap();
     let index = pruner
-        .prune_virtual_columns(&Some(virtual_block_meta), Some(&projected_segment_schema))
+        .prune_virtual_columns(
+            &Some(virtual_block_meta),
+            Some(&projected_segment_schema),
+            None,
+        )
         .await?
         .unwrap();
     let VirtualFieldReadPlan::Direct { slot } = &index.fields[&query_column_id] else {

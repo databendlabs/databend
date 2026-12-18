@@ -152,45 +152,22 @@ impl LogicalChangeCounters {
 }
 
 impl TableSnapshot {
-    /// The version of a snapshot whose schema contains a `STORED` computed column added
-    /// metadata-only and not yet confirmed materialized in every block. Its layout is that of
-    /// version 4. Older binaries without read-time `StoredColumnFallback` do not know version 5,
-    /// so they fail to read, mutate, or vacuum the table instead of silently reading or
-    /// persisting NULLs. Once all `STORED` columns are materialized (or dropped, or the table
-    /// becomes empty), subsequent snapshots automatically return to version 4.
     pub const UNMATERIALIZED_STORED_VERSION: FormatVersion = 5;
 
-    pub fn version_for(
-        prev_version: Option<FormatVersion>,
-        schema: &TableSchema,
-        summary: &Statistics,
-    ) -> FormatVersion {
-        if prev_version == Some(Self::UNMATERIALIZED_STORED_VERSION)
-            && Self::may_have_unmaterialized_stored_columns(schema, summary)
-        {
+    pub fn refresh_format_version(&mut self) {
+        let keep_v5 = self.format_version == Self::UNMATERIALIZED_STORED_VERSION
+            && self.summary.block_count > 0
+            && self.schema.fields().iter().any(|f| {
+                matches!(f.computed_expr(), Some(ComputedExpr::Stored(_)))
+                    && f.leaf_column_ids()
+                        .iter()
+                        .any(|id| !self.summary.col_stats.contains_key(id))
+            });
+        self.format_version = if keep_v5 {
             Self::UNMATERIALIZED_STORED_VERSION
         } else {
             Self::VERSION
-        }
-    }
-
-    pub fn may_have_unmaterialized_stored_columns(
-        schema: &TableSchema,
-        summary: &Statistics,
-    ) -> bool {
-        summary.block_count > 0
-            && schema.fields().iter().any(|field| {
-                matches!(field.computed_expr(), Some(ComputedExpr::Stored(_)))
-                    && field
-                        .leaf_column_ids()
-                        .iter()
-                        .any(|id| !summary.col_stats.contains_key(id))
-            })
-    }
-
-    pub fn refresh_format_version(&mut self) {
-        self.format_version =
-            Self::version_for(Some(self.format_version), &self.schema, &self.summary);
+        };
     }
 
     /// Note that table_meta_timestamps is not always equal to prev_timestamp.
@@ -267,15 +244,10 @@ impl TableSnapshot {
         let segment_zone_map = prev_snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.segment_zone_map.clone());
-        let format_version = Self::version_for(
-            prev_snapshot
+        let mut snapshot = Self {
+            format_version: prev_snapshot
                 .as_ref()
-                .map(|snapshot| snapshot.format_version),
-            &schema,
-            &summary,
-        );
-        Ok(Self {
-            format_version,
+                .map_or(Self::VERSION, |s| s.format_version),
             snapshot_id: uuid_from_date_time(snapshot_timestamp_adjusted),
             timestamp: Some(snapshot_timestamp_adjusted),
             prev_table_seq,
@@ -288,7 +260,9 @@ impl TableSnapshot {
             table_statistics_location,
             logical_change_counters: Some(counters),
             segment_zone_map,
-        })
+        };
+        snapshot.refresh_format_version();
+        Ok(snapshot)
     }
 
     pub fn try_from_previous(

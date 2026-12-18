@@ -249,7 +249,6 @@ pub fn create_column_group_index_specs(
 ) -> Result<Vec<Arc<dyn BlockIndexSpec>>> {
     let columns = table
         .bloom_index_cols
-        .restrict_to_schema(&schema)
         .bloom_index_fields(schema, BloomIndex::supported_type)?;
     Ok(vec![Arc::new(BloomIndexWriteSpec::new(columns, vec![]))])
 }

@@ -344,7 +344,6 @@ impl FuseTable {
             .collect::<Vec<_>>();
 
         let (stats, parts) = self.read_partitions_with_metas(
-            &ctx,
             table_schema,
             push_downs,
             &block_metas,

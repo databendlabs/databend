@@ -32,7 +32,6 @@ use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
-use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
@@ -654,30 +653,18 @@ impl Recluster {
     }
 }
 
-/// Returns true if any input block in `parts` lacks a `STORED` computed column's physical data.
-///
-/// Multiway merge reads blocks via `FuseLowLevelBlockReader`, which fills missing columns with
-/// static scalar defaults rather than evaluating stored expressions. Tasks with unmaterialized
-/// legacy blocks fall back to the standard `BlockReader` path so `StoredColumnFallback` computes
-/// and materializes the `STORED` column cleanly into the reclustered output blocks.
+/// Returns true if any input block in `parts` lacks a `STORED` column's physical data.
 pub(super) fn has_unmaterialized_stored_column(schema: &TableSchema, parts: &Partitions) -> bool {
-    let stored_leaf_ids: Vec<ColumnId> = schema
-        .fields()
-        .iter()
-        .filter(|field| matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))))
-        .flat_map(|field| field.leaf_column_ids())
-        .collect();
-    if stored_leaf_ids.is_empty() {
-        return false;
-    }
-    parts.partitions.iter().any(|part| {
-        FuseBlockPartInfo::from_part(part).is_ok_and(|part| {
-            let files = part.data_files();
-            stored_leaf_ids
-                .iter()
-                .any(|id| !files.iter().any(|f| f.col_metas.contains_key(id)))
+    let leaves = databend_common_storages_fuse::operations::stored_leaf_column_ids(schema);
+    !leaves.is_empty()
+        && parts.partitions.iter().any(|p| {
+            FuseBlockPartInfo::from_part(p).is_ok_and(|p| {
+                let files = p.data_files();
+                leaves
+                    .iter()
+                    .any(|id| !files.iter().any(|f| f.col_metas.contains_key(id)))
+            })
         })
-    })
 }
 
 impl Recluster {

@@ -166,24 +166,12 @@ impl BlockReader {
         selection: Option<&RowSelection>,
         field_levels: Option<&mut FieldLevelsCache>,
     ) -> databend_common_exception::Result<DataBlock> {
-        self.deserialize_part_with_ignored(part, column_chunks, selection, field_levels, None)
-    }
-
-    pub fn deserialize_part_with_ignored(
-        &self,
-        part: &FuseBlockPartInfo,
-        column_chunks: HashMap<ColumnId, DataItem>,
-        selection: Option<&RowSelection>,
-        field_levels: Option<&mut FieldLevelsCache>,
-        ignored_column_ids: Option<&HashSet<ColumnId>>,
-    ) -> databend_common_exception::Result<DataBlock> {
-        self.deserialize_parquet_files_with_ignored(
+        self.deserialize_parquet_files(
             part.nums_rows,
             &part.data_files(),
             column_chunks,
             selection,
             field_levels,
-            ignored_column_ids,
         )
     }
 
@@ -207,6 +195,14 @@ impl BlockReader {
     /// Deserializes the column chunks a block read from `files`. Each chunk is decompressed
     /// with the codec of the file that stores its column. `field_levels` is a cache from
     /// [`Self::field_levels_cache`], if the caller keeps one.
+    fn missing_stored_info(&self, files: &DataFileLookup) -> (Vec<usize>, HashSet<ColumnId>) {
+        self.stored_fallback
+            .as_deref()
+            .map_or_else(Default::default, |fb| {
+                fb.missing_with_deps(|id| files.contains_column(*id))
+            })
+    }
+
     pub fn deserialize_parquet_files(
         &self,
         num_rows: usize,
@@ -214,25 +210,6 @@ impl BlockReader {
         column_chunks: HashMap<ColumnId, DataItem>,
         selection: Option<&RowSelection>,
         field_levels: Option<&mut FieldLevelsCache>,
-    ) -> databend_common_exception::Result<DataBlock> {
-        self.deserialize_parquet_files_with_ignored(
-            num_rows,
-            files,
-            column_chunks,
-            selection,
-            field_levels,
-            None,
-        )
-    }
-
-    fn deserialize_parquet_files_with_ignored(
-        &self,
-        num_rows: usize,
-        files: &[BlockDataFile<'_>],
-        column_chunks: HashMap<ColumnId, DataItem>,
-        selection: Option<&RowSelection>,
-        field_levels: Option<&mut FieldLevelsCache>,
-        ignored_column_ids: Option<&HashSet<ColumnId>>,
     ) -> databend_common_exception::Result<DataBlock> {
         let files = DataFileLookup::new(files);
         let result_rows = selection.map(|s| s.selected_rows).unwrap_or(num_rows);
@@ -245,20 +222,7 @@ impl BlockReader {
             return Ok(DataBlock::empty_with_schema(&self.data_schema()));
         }
 
-        let missing_stored = self
-            .stored_fallback
-            .as_deref()
-            .map(|fb| {
-                fb.missing_targets(|id| {
-                    files.contains_column(*id)
-                        || ignored_column_ids.is_some_and(|ignored| ignored.contains(id))
-                })
-            })
-            .unwrap_or_default();
-        let exclude_length_only = match (&self.stored_fallback, missing_stored.is_empty()) {
-            (Some(fb), false) => fb.missing_dep_column_ids(&missing_stored),
-            _ => HashSet::new(),
-        };
+        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files);
 
         // The dictionary encoded chunks of the string columns kept as dictionaries, and the
         // chunks of the columns of which only the lengths are read, are read without the arrow
@@ -333,48 +297,16 @@ impl BlockReader {
     pub(crate) fn parquet_batches(
         self: &Arc<Self>,
         part: &FuseBlockPartInfo,
-        column_chunks: HashMap<ColumnId, Buffer>,
-        selection: Option<&RowSelection>,
-        batch_rows: usize,
-        field_levels: &mut FieldLevelsCache,
-    ) -> databend_common_exception::Result<ParquetBatches> {
-        self.parquet_batches_with_ignored(
-            part,
-            column_chunks,
-            selection,
-            batch_rows,
-            field_levels,
-            None,
-        )
-    }
-
-    pub(crate) fn parquet_batches_with_ignored(
-        self: &Arc<Self>,
-        part: &FuseBlockPartInfo,
         mut column_chunks: HashMap<ColumnId, Buffer>,
         selection: Option<&RowSelection>,
         batch_rows: usize,
         field_levels: &mut FieldLevelsCache,
-        ignored_column_ids: Option<&HashSet<ColumnId>>,
     ) -> databend_common_exception::Result<ParquetBatches> {
         debug_assert!(self.column_encodings.is_empty());
         let data_files = part.data_files();
         let files = DataFileLookup::new(&data_files);
         let rows = selection.map_or(part.nums_rows, |s| s.selected_rows);
-        let missing_stored = self
-            .stored_fallback
-            .as_deref()
-            .map(|fb| {
-                fb.missing_targets(|id| {
-                    files.contains_column(*id)
-                        || ignored_column_ids.is_some_and(|ignored| ignored.contains(id))
-                })
-            })
-            .unwrap_or_default();
-        let exclude_length_only = match (&self.stored_fallback, missing_stored.is_empty()) {
-            (Some(fb), false) => fb.missing_dep_column_ids(&missing_stored),
-            _ => HashSet::new(),
-        };
+        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files);
         // The columns of which only the lengths are read are read whole, for the selected rows,
         // and sliced as the batches of the others.
         let lengths = self.length_columns(
@@ -580,14 +512,16 @@ impl BlockReader {
             };
             entries.push(BlockEntry::new(value, || (data_type, result_rows)));
         }
-        if !missing_stored.is_empty()
-            && let Some(fallback) = self.stored_fallback.as_deref()
+        if let Some(fb) = self
+            .stored_fallback
+            .as_deref()
+            .filter(|_| !missing_stored.is_empty())
         {
-            fallback.fill_missing_entries(
+            fb.fill_missing_entries(
                 missing_stored,
                 &mut entries,
                 record_batch,
-                column_chunks,
+                |id| column_chunks.get(id).cloned(),
                 &self.all_field_default_vals,
                 result_rows,
                 selection,
@@ -638,16 +572,23 @@ impl ParquetBatches {
                 };
                 entries.push(BlockEntry::new(value, || (data_type, rows.len())));
             }
-            if !self.missing_stored.is_empty()
-                && let Some(fallback) = reader.stored_fallback.as_deref()
+            if let Some(fb) = reader
+                .stored_fallback
+                .as_deref()
+                .filter(|_| !self.missing_stored.is_empty())
             {
-                fallback.fill_missing_batch_entries(
+                fb.fill_missing_entries(
                     &self.missing_stored,
                     &mut entries,
                     &batch,
-                    &self.column_chunks,
+                    |id| {
+                        self.column_chunks
+                            .get(id)
+                            .map(|b| DataItem::RawData(b.clone()))
+                    },
                     &reader.all_field_default_vals,
                     rows.len(),
+                    None,
                 )?;
             }
             Ok(DataBlock::new(entries, rows.len()))
@@ -679,13 +620,8 @@ impl<'a> DataFileLookup<'a> {
     }
 
     fn contains_column(&self, column_id: ColumnId) -> bool {
-        match &self.file_of_column {
-            None => self
-                .files
-                .first()
-                .is_some_and(|file| file.col_metas.contains_key(&column_id)),
-            Some(files) => files.contains_key(&column_id),
-        }
+        self.file_of(column_id)
+            .is_some_and(|file| file.col_metas.contains_key(&column_id))
     }
 
     fn file_of(&self, column_id: ColumnId) -> Option<&BlockDataFile<'a>> {

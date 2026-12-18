@@ -38,11 +38,33 @@ pub struct RefreshVirtualColumnPlan {
 
 impl RefreshVirtualColumnPlan {
     pub fn schema(&self) -> DataSchemaRef {
-        Arc::new(DataSchema::new(vec![DataField::new(
-            "refreshed_blocks",
-            DataType::Number(NumberDataType::UInt64),
-        )]))
+        refreshed_blocks_schema()
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefreshStoredColumnPlan {
+    pub catalog: String,
+    pub database: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub location_selection: Option<RefreshSelection>,
+    pub selection: Option<databend_common_ast::ast::Expr>,
+    pub limit: Option<u64>,
+    pub overwrite: bool,
+}
+
+impl RefreshStoredColumnPlan {
+    pub fn schema(&self) -> DataSchemaRef {
+        refreshed_blocks_schema()
+    }
+}
+
+fn refreshed_blocks_schema() -> DataSchemaRef {
+    Arc::new(DataSchema::new(vec![DataField::new(
+        "refreshed_blocks",
+        DataType::Number(NumberDataType::UInt64),
+    )]))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

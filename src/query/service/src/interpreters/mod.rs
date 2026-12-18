@@ -200,7 +200,6 @@ mod task {
     pub(crate) use interpreter_tasks_show::ShowTasksInterpreter;
 }
 mod interpreter_show_public_keys;
-mod interpreter_stored_column_refresh;
 mod interpreter_txn_abort;
 mod interpreter_txn_begin;
 mod interpreter_txn_commit;
@@ -314,7 +313,6 @@ pub use interpreter_share::ShowSharesInterpreter;
 pub use interpreter_share_grant::GrantShareInterpreter;
 pub use interpreter_share_grant::RevokeShareInterpreter;
 pub use interpreter_show_public_keys::ShowPublicKeysInterpreter;
-pub use interpreter_stored_column_refresh::RefreshStoredColumnInterpreter;
 pub use interpreter_stream_create::CreateStreamInterpreter;
 pub use interpreter_stream_drop::DropStreamInterpreter;
 pub use interpreter_system_action::SystemActionInterpreter;
@@ -371,5 +369,6 @@ pub use interpreter_vacuum_temporary_files::VacuumTemporaryFilesInterpreter;
 pub use interpreter_view_alter::AlterViewInterpreter;
 pub use interpreter_view_create::CreateViewInterpreter;
 pub use interpreter_view_drop::DropViewInterpreter;
+pub use interpreter_virtual_column_refresh::RefreshStoredColumnInterpreter;
 pub use interpreter_virtual_column_refresh::RefreshVirtualColumnInterpreter;
 pub use interpreter_virtual_column_vacuum::VacuumVirtualColumnInterpreter;

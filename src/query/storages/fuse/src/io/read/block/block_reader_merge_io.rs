@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -43,8 +42,6 @@ pub struct BlockReadResult {
     merge_io_results: Vec<MergeIOReadResult>,
     pub(crate) disk_column_data: DiskColumnData,
     pub(crate) cached_column_array: CachedColumnArray,
-    /// Column IDs deliberately omitted during merge-IO (e.g., virtual-column sidecar ignore).
-    ignored_column_ids: Option<HashSet<ColumnId>>,
 }
 
 /// The chunks `read_units` read, with no deserialized columns.
@@ -54,7 +51,6 @@ impl From<UnitsRead> for BlockReadResult {
             merge_io_results: vec![units.fetched],
             disk_column_data: units.cached.into_iter().collect(),
             cached_column_array: vec![],
-            ignored_column_ids: None,
         }
     }
 }
@@ -80,7 +76,6 @@ impl BlockReadResult {
             merge_io_results: vec![merge_res],
             disk_column_data: vec![],
             cached_column_array: vec![],
-            ignored_column_ids: None,
         }
     }
 
@@ -89,25 +84,12 @@ impl BlockReadResult {
         self
     }
 
-    pub(crate) fn with_ignored_column_ids(
-        mut self,
-        ignored_column_ids: Option<HashSet<ColumnId>>,
-    ) -> Self {
-        self.ignored_column_ids = ignored_column_ids;
-        self
-    }
-
-    pub(crate) fn ignored_column_ids(&self) -> Option<&HashSet<ColumnId>> {
-        self.ignored_column_ids.as_ref()
-    }
-
     /// Combines the reads of the files of one block. The files store disjoint columns.
     pub fn merge(results: Vec<BlockReadResult>) -> Self {
         let mut merged = BlockReadResult {
             merge_io_results: Vec::with_capacity(results.len()),
             disk_column_data: vec![],
             cached_column_array: vec![],
-            ignored_column_ids: None,
         };
         for result in results {
             merged.merge_io_results.extend(result.merge_io_results);
@@ -115,9 +97,6 @@ impl BlockReadResult {
             merged
                 .cached_column_array
                 .extend(result.cached_column_array);
-            if merged.ignored_column_ids.is_none() {
-                merged.ignored_column_ids = result.ignored_column_ids;
-            }
         }
         merged
     }

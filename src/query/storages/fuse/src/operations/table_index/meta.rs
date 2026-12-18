@@ -44,6 +44,7 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 
 use crate::BlockReadResult;
+use crate::io::BlockReader;
 use crate::io::SpatialIndexResult;
 use crate::io::block_index::PendingVectorIndex;
 use crate::operations::BlockMetaIndex;
@@ -123,6 +124,7 @@ pub struct PlannedTableIndexRefresh {
 pub struct TableIndexRefreshInput {
     pub part: IndexRefreshPartInfo,
     pub projection: Vec<usize>,
+    pub block_reader: Arc<BlockReader>,
     pub read_res: BlockReadResult,
 }
 

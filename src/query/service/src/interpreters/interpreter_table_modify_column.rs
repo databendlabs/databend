@@ -900,8 +900,7 @@ impl ModifyTableColumnInterpreter {
             .check_enterprise_enabled(self.ctx.get_license_key(), ComputedColumn)?;
 
         let schema = table.schema();
-        let (target_field, new_schema) = if let Some((i, field)) = schema.column_with_name(&column)
-        {
+        let new_schema = if let Some((i, field)) = schema.column_with_name(&column) {
             match field.computed_expr {
                 Some(ComputedExpr::Stored(_)) => {}
                 _ => {
@@ -915,10 +914,7 @@ impl ModifyTableColumnInterpreter {
             new_field.computed_expr = None;
             let mut fields = schema.fields().clone();
             fields[i] = new_field;
-            (
-                field.clone(),
-                TableSchema::new_from(fields, schema.metadata.clone()),
-            )
+            TableSchema::new_from(fields, schema.metadata.clone())
         } else {
             return Err(ErrorCode::UnknownColumn(format!(
                 "Cannot find column {}",
@@ -931,19 +927,18 @@ impl ModifyTableColumnInterpreter {
         {
             if fuse_table.change_tracking_enabled() {
                 return Err(ErrorCode::AlterTableError(format!(
-                    "Cannot drop STORED expression on column '{}' while change tracking is enabled on table '{}'",
-                    column,
+                    "Cannot drop STORED expression on column '{column}' while change tracking is enabled on table '{}'",
                     table.get_table_info().desc
                 )));
             }
-            let ctx_dyn: Arc<dyn databend_common_catalog::table_context::TableContext> =
-                self.ctx.clone();
+            let target_field = schema.field_with_name(&column)?;
             let missing =
-                count_unmaterialized_blocks(&ctx_dyn, fuse_table, &snapshot, &target_field).await?;
+                count_unmaterialized_blocks(self.ctx.clone(), fuse_table, &snapshot, target_field)
+                    .await?;
             if missing > 0 {
                 return Err(ErrorCode::AlterTableError(format!(
-                    "Cannot drop STORED expression on column '{}' while {} block(s) are not yet materialized; run `REFRESH STORED COLUMN {} ON {}` first",
-                    column, missing, column, self.plan.table
+                    "Cannot drop STORED expression on column '{column}' while {missing} block(s) are not yet materialized; run `REFRESH STORED COLUMN {column} ON {}` first",
+                    self.plan.table
                 )));
             }
         }

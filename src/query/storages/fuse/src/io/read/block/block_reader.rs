@@ -36,11 +36,10 @@ use databend_common_storage::ColumnNodes;
 use databend_storages_common_cache::CachePolicy;
 use opendal::Operator;
 
+use super::stored_column_fallback::StoredColumnFallback;
 use crate::BlockReadResult;
 use crate::fuse_part::FuseBlockPartInfo;
 use crate::io::FuseCaches;
-use crate::io::StoredColumnDeps;
-use crate::io::StoredColumnFallback;
 use crate::io::TableFileOwner;
 use crate::io::read::block::parquet::ColumnEncoding;
 use crate::io::read::block::parquet::ParquetReadSchema;
@@ -168,6 +167,7 @@ impl BlockReader {
         projection: Projection,
         policy: CachePolicy,
         length_only_columns: Arc<HashSet<ColumnId>>,
+        parent_stored: Option<Option<&StoredColumnFallback>>,
     ) -> Result<Arc<BlockReader>> {
         let arrow_schema = Arc::new(original_schema.as_ref().into());
         let (projected_schema, default_vals) = Self::project_schema_and_default_vals(
@@ -231,13 +231,15 @@ impl BlockReader {
             None,
         )?);
         let parquet_name_paths = Arc::new(column_name_paths(&projection, &original_schema));
-        let stored_fallback = StoredColumnFallback::try_new(
-            &ctx,
-            &original_schema,
-            &column_nodes,
-            &projection,
-            &projected_schema,
-        )?;
+        let stored_fallback = match parent_stored {
+            Some(parent) => parent.and_then(|fb| fb.reproject(&projection, &projected_schema)),
+            None => StoredColumnFallback::try_new(
+                &ctx,
+                &original_schema,
+                &projection,
+                &projected_schema,
+            )?,
+        };
 
         Ok(Arc::new(BlockReader {
             ctx,
@@ -300,6 +302,7 @@ impl BlockReader {
             projection,
             policy,
             Default::default(),
+            None,
         )
     }
 
@@ -314,6 +317,7 @@ impl BlockReader {
             projection,
             self.policy,
             self.length_only_columns.clone(),
+            Some(self.stored_fallback.as_deref()),
         )
     }
 
@@ -372,33 +376,17 @@ impl BlockReader {
         }
     }
 
-    /// Leaf dependency column IDs needed for any projected `STORED` column missing from `part`
-    /// (and not covered by `ignored_column_ids`). Returns an empty set without allocation on
-    /// materialized blocks or queries without `STORED` columns.
     pub(crate) fn missing_stored_dep_column_ids(
         &self,
         part: &FuseBlockPartInfo,
-        ignored_column_ids: Option<&HashSet<ColumnId>>,
     ) -> HashSet<ColumnId> {
-        let Some(fallback) = self.stored_fallback.as_deref() else {
-            return HashSet::new();
-        };
-        let files = part.data_files();
-        let missing = fallback.missing_targets(|id| {
-            files.iter().any(|f| f.col_metas.contains_key(id))
-                || ignored_column_ids.is_some_and(|ignored| ignored.contains(id))
-        });
-        if missing.is_empty() {
-            HashSet::new()
-        } else {
-            fallback.missing_dep_column_ids(&missing)
-        }
-    }
-
-    pub fn stored_column_deps(&self) -> Option<&StoredColumnDeps> {
         self.stored_fallback
             .as_deref()
-            .map(StoredColumnFallback::deps)
+            .map_or_else(HashSet::new, |fb| {
+                let files = part.data_files();
+                fb.missing_with_deps(|id| files.iter().any(|f| f.col_metas.contains_key(id)))
+                    .1
+            })
     }
 }
 

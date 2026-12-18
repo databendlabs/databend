@@ -2026,38 +2026,29 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
-    let refresh_stored_column_target = alt((
+    let refresh_stored_target = alt((
         map(
             rule! { ( FOR | ON ) ~ ^#dot_separated_idents_1_to_3 },
-            |(_, table_ident)| (vec![], table_ident),
+            |(_, t)| (vec![], t),
         ),
         map(
             rule! { #comma_separated_list1(ident) ~ ^( FOR | ON ) ~ ^#dot_separated_idents_1_to_3 },
-            |(columns, _, table_ident)| (columns, table_ident),
+            |(c, _, t)| (c, t),
         ),
     ));
-
     let refresh_stored_column = map(
         rule! {
-            REFRESH ~ STORED ~ ^( COLUMN | COLUMNS ) ~ #refresh_stored_column_target ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? ~ OVERWRITE?
+            REFRESH ~ STORED ~ ^( COLUMN | COLUMNS ) ~ #refresh_stored_target ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? ~ OVERWRITE?
         },
-        |(
-            _,
-            _,
-            _,
-            (columns, (catalog, database, table)),
-            opt_selection,
-            opt_limit,
-            opt_overwrite,
-        )| {
+        |(_, _, _, (columns, (catalog, database, table)), sel, lim, ow)| {
             Statement::RefreshStoredColumn(RefreshStoredColumnStmt {
                 catalog,
                 database,
                 table,
                 columns,
-                selection: opt_selection.map(|(_, selection)| Box::new(selection)),
-                limit: opt_limit.map(|(_, limit)| limit),
-                overwrite: opt_overwrite.is_some(),
+                selection: sel.map(|(_, s)| Box::new(s)),
+                limit: lim.map(|(_, l)| l),
+                overwrite: ow.is_some(),
             })
         },
     );

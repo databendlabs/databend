@@ -37,6 +37,4 @@ pub(crate) use parquet::ParquetBatches;
 pub use parquet::RowSelection;
 pub use parquet::column_chunks_to_record_batch;
 pub use parquet::cut_page;
-pub use stored_column_fallback::StoredColumnDeps;
-pub use stored_column_fallback::StoredColumnFallback;
 mod low_level_block_reader;

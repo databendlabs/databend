@@ -338,25 +338,18 @@ mod tests {
                 .is_empty()
         );
 
-        // Byte-size deltas (e.g. `_cg/` append during REFRESH STORED COLUMN) update summary sizes.
-        let origin = Statistics {
-            compressed_byte_size: 1000,
-            uncompressed_byte_size: 4000,
+        // Byte-size deltas (`_cg/` append) update summary sizes.
+        let mk = |c, u| Statistics {
+            compressed_byte_size: c,
+            uncompressed_byte_size: u,
             ..Default::default()
         };
-        let refreshed = Statistics {
-            compressed_byte_size: 1120,
-            uncompressed_byte_size: 4500,
-            ..Default::default()
-        };
-        let delta = RefreshSegmentChange::new(seg("s_cg"), &origin, &refreshed);
-        let mut target = Statistics {
-            compressed_byte_size: 5000,
-            uncompressed_byte_size: 20000,
-            ..Default::default()
-        };
-        delta.apply_to(&mut target);
-        assert_eq!(target.compressed_byte_size, 5120);
-        assert_eq!(target.uncompressed_byte_size, 20500);
+        let mut target = mk(5000, 20000);
+        RefreshSegmentChange::new(seg("s_cg"), &mk(1000, 4000), &mk(1120, 4500))
+            .apply_to(&mut target);
+        assert_eq!(
+            (target.compressed_byte_size, target.uncompressed_byte_size),
+            (5120, 20500)
+        );
     }
 }

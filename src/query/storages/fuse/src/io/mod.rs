@@ -59,8 +59,6 @@ pub use read::SegmentInfoReader;
 pub use read::SegmentStatsReader;
 pub use read::SnapshotReader;
 pub use read::SnapshotStatsReader;
-pub use read::StoredColumnDeps;
-pub use read::StoredColumnFallback;
 pub use read::TableFileOwner;
 pub use read::VirtualBlockReadResult;
 pub use read::VirtualColumnReader;

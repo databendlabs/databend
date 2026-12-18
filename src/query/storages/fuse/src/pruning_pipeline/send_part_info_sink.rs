@@ -47,7 +47,6 @@ use parking_lot::Mutex;
 
 use crate::FuseTable;
 use crate::io::FuseCaches;
-use crate::io::StoredColumnDeps;
 use crate::pruning::FusePruner;
 use crate::pruning_pipeline::block_prune_result_meta::BlockPruneResult;
 
@@ -152,7 +151,6 @@ pub struct SendPartInfoSink {
     push_downs: Option<PushDownInfo>,
     top_k: Option<(TopK, Scalar)>,
     schema: TableSchemaRef,
-    stored_deps: Option<Arc<StoredColumnDeps>>,
     partitions: Partitions,
     statistics: PartStatistics,
     send_part_state: Arc<SendPartState>,
@@ -165,14 +163,12 @@ pub struct SendPartInfoSink {
 }
 
 impl SendPartInfoSink {
-    #[allow(clippy::too_many_arguments)]
     pub fn create(
         input: Arc<InputPort>,
         sender: Sender<Result<PartInfoPtr>>,
         push_downs: Option<PushDownInfo>,
         top_k: Option<(TopK, Scalar)>,
         schema: TableSchemaRef,
-        stored_deps: Option<Arc<StoredColumnDeps>>,
         send_part_state: Arc<SendPartState>,
         runtime_scan_filters: RuntimeScanFilters,
         dry_run: bool,
@@ -187,7 +183,6 @@ impl SendPartInfoSink {
                 push_downs,
                 top_k,
                 schema,
-                stored_deps,
                 partitions,
                 statistics,
                 send_part_state,
@@ -404,12 +399,12 @@ impl SendPartInfoSink {
                 Ordering::SeqCst,
             );
             parts.push(FuseTable::projection_part(
+                Some(&self.schema),
                 block_meta,
                 &Some(block_meta_index.to_owned()),
                 column_nodes,
                 self.top_k.clone(),
                 projection,
-                self.stored_deps.as_deref(),
             ));
             self.statistics.read_rows += rows;
             for column in &columns {

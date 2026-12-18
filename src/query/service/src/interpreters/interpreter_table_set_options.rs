@@ -23,7 +23,6 @@ use chrono::Utc;
 use databend_common_ast::ast::Engine;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::table::TableExt;
-use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
@@ -380,19 +379,19 @@ async fn set_segment_format(
         return Ok(None);
     }
     if matches!(segment_format, FuseSegmentFormat::Column) {
-        let ctx_dyn: Arc<dyn TableContext> = ctx.clone();
-        for field in table.schema().fields() {
-            if matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))) {
-                let missing =
-                    count_unmaterialized_blocks(&ctx_dyn, fuse_table, &table_snapshot, field)
-                        .await?;
-                if missing > 0 {
-                    return Err(ErrorCode::AlterTableError(format!(
-                        "Cannot convert table to column-oriented segments while STORED column '{}' has {} unmaterialized block(s); run `OPTIMIZE TABLE ... COMPACT` or `ALTER TABLE ... RECLUSTER` first",
-                        field.name(),
-                        missing
-                    )));
-                }
+        for f in table
+            .schema()
+            .fields()
+            .iter()
+            .filter(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))))
+        {
+            let missing =
+                count_unmaterialized_blocks(ctx.clone(), fuse_table, &table_snapshot, f).await?;
+            if missing > 0 {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Cannot convert table to column-oriented segments while STORED column '{}' has {missing} unmaterialized block(s); run `OPTIMIZE TABLE ... COMPACT` or `ALTER TABLE ... RECLUSTER` first",
+                    f.name()
+                )));
             }
         }
     }

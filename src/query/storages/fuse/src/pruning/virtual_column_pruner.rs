@@ -54,8 +54,7 @@ pub struct VirtualColumnPruner {
     cache_policy: CachePolicy,
     // Source columns that the scan does not need for their own values.
     ignorable_source_column_ids: HashSet<ColumnId>,
-    // Source columns backed by `STORED` computed expressions; sidecars are bypassed on blocks
-    // where the column is not yet physically materialized so fallback evaluation stays authoritative.
+    // Source columns backed by `STORED` computed expressions; sidecars are bypassed when unmaterialized.
     stored_source_column_ids: HashSet<ColumnId>,
     // Cache path matching info once to avoid repeated parsing per block.
     virtual_column_fields: Vec<VirtualColumnFieldMatch>,
@@ -87,16 +86,13 @@ impl VirtualColumnPruner {
             .map(|field| field.query_column_id);
         let mut virtual_column_fields =
             Vec::with_capacity(virtual_column.virtual_column_fields.len());
-        let mut stored_source_column_ids = HashSet::new();
+        let stored_source_column_ids = table_schema
+            .fields()
+            .iter()
+            .filter(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))))
+            .map(|f| f.column_id())
+            .collect();
         for field in &virtual_column.virtual_column_fields {
-            if table_schema
-                .fields()
-                .iter()
-                .find(|tf| tf.column_id() == field.source_column_id)
-                .is_some_and(|tf| matches!(tf.computed_expr(), Some(ComputedExpr::Stored(_))))
-            {
-                stored_source_column_ids.insert(field.source_column_id);
-            }
             let match_info = key_paths_match_info(&field.key_paths);
             virtual_column_fields.push(VirtualColumnFieldMatch {
                 field: field.clone(),
@@ -114,28 +110,17 @@ impl VirtualColumnPruner {
         })))
     }
 
-    #[inline]
     fn is_unmaterialized_stored_source(
         &self,
         block_meta: Option<&BlockMeta>,
-        source_column_id: ColumnId,
+        id: ColumnId,
     ) -> bool {
-        self.stored_source_column_ids.contains(&source_column_id)
-            && block_meta.is_some_and(|bm| bm.column_meta(&source_column_id).is_none())
+        self.stored_source_column_ids.contains(&id)
+            && block_meta.is_some_and(|bm| bm.column_meta(&id).is_none())
     }
 
     #[async_backtrace::framed]
     pub async fn prune_virtual_columns(
-        &self,
-        virtual_block_meta: &Option<VirtualBlockMeta>,
-        projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
-    ) -> Result<Option<VirtualBlockMetaIndex>> {
-        self.prune_virtual_columns_for_block(virtual_block_meta, projected_virtual_schema, None)
-            .await
-    }
-
-    #[async_backtrace::framed]
-    pub async fn prune_virtual_columns_for_block(
         &self,
         virtual_block_meta: &Option<VirtualBlockMeta>,
         projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
@@ -294,10 +279,8 @@ impl VirtualColumnPruner {
                     .virtual_column_nodes
                     .contains_key(&source_column_id)
             {
-                // Root-array paths and VARIANT columns absent from the sidecar root map
-                // (e.g. columns added after a pre-ADD sidecar was written, whether still
-                // STORED, materialized in `_cg/`, or converted via `DROP STORED`) must fall
-                // back to the authoritative source column instead of returning NULL as `Missing`.
+                // Root-array paths and VARIANT columns absent from the sidecar root map fall back
+                // to the authoritative source column instead of returning NULL as `Missing`.
                 fallback_source_column_ids.insert(source_column_id);
             } else {
                 // The virtual column file was generated from the observed paths in this block.
@@ -368,15 +351,13 @@ impl VirtualColumnPruner {
             }
             let absent_from_base =
                 base_col_metas.is_some_and(|metas| !metas.contains_key(&field.source_column_id));
-            let Some(column_id) = projected_field.column_id else {
-                if absent_from_base {
-                    return None;
-                }
-                fields.insert(field.query_column_id, VirtualFieldReadPlan::Missing);
-                continue;
-            };
-            match virtual_block_meta.virtual_column_metas.get(&column_id) {
-                Some(column_meta) => {
+            match projected_field.column_id.and_then(|id| {
+                virtual_block_meta
+                    .virtual_column_metas
+                    .get(&id)
+                    .map(|m| (id, m))
+            }) {
+                Some((column_id, column_meta)) => {
                     let slot = slot_builder.add_segment_column(column_id, column_meta);
                     fields.insert(field.query_column_id, VirtualFieldReadPlan::Direct { slot });
 
@@ -390,26 +371,22 @@ impl VirtualColumnPruner {
                         }
                     }
                 }
+                None if absent_from_base => return None,
                 None => {
-                    if absent_from_base {
-                        return None;
-                    }
                     fields.insert(field.query_column_id, VirtualFieldReadPlan::Missing);
                 }
             }
         }
 
-        let ignored_source_column_ids = self
-            .ignorable_source_column_ids
-            .difference(&fallback_source_column_ids)
-            .copied()
-            .collect();
-
         Some(VirtualBlockMetaIndex {
             virtual_block_location: virtual_block_meta.virtual_location.0.clone(),
             fields,
             read_slots: slot_builder.into_slots(),
-            ignored_source_column_ids,
+            ignored_source_column_ids: self
+                .ignorable_source_column_ids
+                .difference(&fallback_source_column_ids)
+                .copied()
+                .collect(),
             virtual_column_stats,
         })
     }

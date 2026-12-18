@@ -13,618 +13,331 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::Field;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::BlockEntry;
-use databend_common_expression::Column;
+use databend_common_expression as expr;
 use databend_common_expression::ColumnId;
-use databend_common_expression::ComputedExpr;
-use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchema;
-use databend_common_expression::Evaluator;
-use databend_common_expression::Expr;
 use databend_common_expression::FieldIndex;
-use databend_common_expression::FilterVisitor;
-use databend_common_expression::FunctionContext;
-use databend_common_expression::Scalar;
-use databend_common_expression::TableSchema;
-use databend_common_expression::TableSchemaRef;
-use databend_common_expression::Value;
-use databend_common_expression::type_check::check_cast;
-use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
-use databend_common_expression::types::nullable::NullableColumn;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::parse_computed_field_index_expr;
-use databend_common_storage::ColumnNodes;
 use databend_storages_common_cache::CachedColumnArray;
 use databend_storages_common_table_meta::meta::BlockDataFile;
-use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::ColumnMeta;
 
-use super::BlockReader;
 use super::block_reader_merge_io::DataItem;
 use super::parquet::RowSelection;
 use super::parquet::column_by_name;
 
-/// Lightweight per-query dependency map for projected `STORED` computed columns.
-///
-/// Used by partition builders (`projection_part`) so blocks that already store a
-/// `STORED` column pay zero extra metadata overhead, while legacy blocks missing the
-/// `STORED` column retain the `ColumnMeta` of its dependency base columns for fallback.
-#[derive(Clone, Debug, Default)]
-pub struct StoredColumnDeps {
-    /// Each projected stored column's leaf IDs paired with its dependency base leaf IDs.
-    entries: Vec<(Vec<ColumnId>, Vec<ColumnId>)>,
-}
-
-impl StoredColumnDeps {
-    pub fn try_new(
-        ctx: &Arc<dyn TableContext>,
-        original_schema: &TableSchema,
-        projection: &Projection,
-    ) -> Result<Option<Self>> {
-        let root_slots = projected_stored_roots(original_schema, projection);
-        if root_slots.is_empty() {
-            return Ok(None);
-        }
-
-        let data_schema = Arc::new(DataSchema::from(original_schema));
-        let mut entries = Vec::with_capacity(root_slots.len());
-        for (_, root_idx, _, stored_leaf_ids) in root_slots {
-            let root_field = &original_schema.fields[root_idx];
-            let Some(ComputedExpr::Stored(sql)) = root_field.computed_expr() else {
-                continue;
-            };
-            let expr = parse_computed_field_index_expr(ctx.clone(), data_schema.clone(), sql)?;
-            let mut dep_leaf_ids = Vec::new();
-            for dep_idx in expr.column_refs().keys().copied().collect::<BTreeSet<_>>() {
-                dep_leaf_ids.extend(original_schema.fields[dep_idx].leaf_column_ids());
-            }
-            entries.push((stored_leaf_ids, dep_leaf_ids));
-        }
-
-        if entries.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Self { entries }))
-        }
-    }
-
-    /// Returns dependency leaf IDs required for any projected stored column missing from `meta`
-    /// that are not already present in `columns_meta`.
-    pub fn missing_dep_ids(
-        &self,
-        meta: &BlockMeta,
-        columns_meta: &HashMap<ColumnId, ColumnMeta>,
-    ) -> Vec<ColumnId> {
-        let mut extra = Vec::new();
-        for (stored_leaf_ids, dep_leaf_ids) in &self.entries {
-            if stored_leaf_ids
-                .iter()
-                .all(|id| meta.column_meta(id).is_some())
-            {
-                continue;
-            }
-            for &dep_id in dep_leaf_ids {
-                if !columns_meta.contains_key(&dep_id) && !extra.contains(&dep_id) {
-                    extra.push(dep_id);
-                }
-            }
-        }
-        extra
-    }
-}
-
 #[derive(Clone)]
 struct DepField {
-    orig_field_idx: FieldIndex,
+    orig_idx: FieldIndex,
     name: String,
-    leaf_column_ids: Vec<ColumnId>,
+    leaves: Vec<ColumnId>,
     data_type: DataType,
-    /// If this dependency is already projected at top level in `BlockReader::projected_schema`,
-    /// its slot index so decoded entries can be reused without double-decoding.
     proj_idx: Option<usize>,
 }
 
-#[derive(Clone)]
 struct StoredColumnTarget {
+    root_idx: FieldIndex,
     proj_idx: usize,
-    stored_leaf_ids: Vec<ColumnId>,
-    dep_fields: Vec<DepField>,
-    expr: Expr<FieldIndex>,
+    stored_leaves: Vec<ColumnId>,
+    deps: Vec<DepField>,
+    expr: expr::Expr<FieldIndex>,
     inner_path: Vec<usize>,
     output_type: DataType,
 }
 
-/// Additional column reads and adjusted ignore set required for a legacy block
-/// that is missing one or more projected `STORED` columns.
-#[derive(Default)]
-pub struct StoredFallbackIoPlan {
-    pub extra_columns: Vec<(ColumnId, Field, DataType)>,
-    pub adjusted_ignore: Option<HashSet<ColumnId>>,
+impl StoredColumnTarget {
+    fn dep_leaves(&self) -> impl Iterator<Item = ColumnId> + '_ {
+        self.deps.iter().flat_map(|d| d.leaves.iter().copied())
+    }
 }
 
-/// Pre-compiled per-block read-time fallback for projected `STORED` computed columns.
-///
-/// When a block already stores a projected `STORED` column (either in its base file or
-/// in a `_cg/` column-group file), this fallback does zero IO and zero evaluation.
-/// When a legacy block lacks the `STORED` column, `BlockReadContext` fetches the column's
-/// base dependencies in the same merge-IO pass and `BlockReader` evaluates the deterministic
-/// stored expression on the fly.
+fn projection_paths(proj: &Projection) -> Vec<&[usize]> {
+    match proj {
+        Projection::Columns(ids) => ids.iter().map(std::slice::from_ref).collect(),
+        Projection::InnerColumns(ps) => ps.values().map(Vec::as_slice).collect(),
+    }
+}
+
+/// Pre-compiled per-block fallback for projected `STORED` computed columns.
+/// Materialized blocks pay zero extra IO and zero eval; legacy blocks fetch base deps in one pass.
 pub struct StoredColumnFallback {
     targets: Vec<StoredColumnTarget>,
-    func_ctx: FunctionContext,
-    /// Leaf column descriptors of all dependency columns, keyed by Parquet leaf index.
-    all_dep_entries: BTreeMap<FieldIndex, (ColumnId, Field, DataType)>,
-    deps: StoredColumnDeps,
+    func_ctx: expr::FunctionContext,
 }
 
 impl StoredColumnFallback {
     pub fn try_new(
         ctx: &Arc<dyn TableContext>,
-        original_schema: &TableSchemaRef,
-        column_nodes: &ColumnNodes,
-        projection: &Projection,
-        projected_schema: &TableSchemaRef,
+        orig: &expr::TableSchemaRef,
+        proj: &Projection,
+        proj_schema: &expr::TableSchemaRef,
     ) -> Result<Option<Arc<Self>>> {
-        let root_slots = projected_stored_roots(original_schema, projection);
-        if root_slots.is_empty() {
+        let mut seen = HashSet::new();
+        let mut roots = Vec::new();
+        for path in projection_paths(proj) {
+            if let Some(&r) = path.first()
+                && seen.insert(r)
+                && let Some(expr::ComputedExpr::Stored(sql)) = orig.fields[r].computed_expr()
+            {
+                roots.push((r, sql.as_str()));
+            }
+        }
+        if roots.is_empty() {
             return Ok(None);
         }
-
-        // Map top-level projected original field indices to their slot in `projected_schema`.
-        let mut top_level_proj_slot: HashMap<FieldIndex, usize> = HashMap::new();
-        match projection {
-            Projection::Columns(indices) => {
-                for (slot, &orig_idx) in indices.iter().enumerate() {
-                    top_level_proj_slot.entry(orig_idx).or_insert(slot);
-                }
-            }
-            Projection::InnerColumns(path_indices) => {
-                for (slot, path) in path_indices.values().enumerate() {
-                    if path.len() == 1 {
-                        top_level_proj_slot.entry(path[0]).or_insert(slot);
+        let ds = Arc::new(expr::DataSchema::from(orig.as_ref()));
+        let mut targets = Vec::with_capacity(roots.len());
+        for (root_idx, sql) in roots {
+            let root = &orig.fields[root_idx];
+            let bound = parse_computed_field_index_expr(ctx.clone(), ds.clone(), sql)?;
+            let mut refs: Vec<_> = bound.column_refs().into_keys().collect();
+            refs.sort_unstable();
+            let dt: DataType = root.data_type().into();
+            let cast = expr::type_check::check_cast(None, false, bound, &dt, &BUILTIN_FUNCTIONS)?;
+            let compiled = cast.project_column_ref(|i| {
+                refs.binary_search(i)
+                    .map_err(|_| ErrorCode::Internal(format!("Missing stored dep {i}")))
+            })?;
+            let deps = refs
+                .into_iter()
+                .map(|orig_idx| {
+                    let f = &orig.fields[orig_idx];
+                    DepField {
+                        orig_idx,
+                        name: f.name().clone(),
+                        leaves: f.leaf_column_ids(),
+                        data_type: f.data_type().into(),
+                        proj_idx: None,
                     }
-                }
-            }
-        }
-
-        let data_schema = Arc::new(DataSchema::from(original_schema.as_ref()));
-        let mut targets = Vec::with_capacity(root_slots.len());
-        let mut dep_orig_indices = BTreeSet::new();
-        let mut dep_entries_for_parts = Vec::with_capacity(root_slots.len());
-
-        for (proj_idx, root_idx, inner_path, stored_leaf_ids) in root_slots {
-            let root_field = &original_schema.fields[root_idx];
-            let Some(ComputedExpr::Stored(_)) = root_field.computed_expr() else {
-                continue;
-            };
-            let (referenced, expr, _) = Self::compile_expr(ctx, &data_schema, root_field)?;
-            let mut dep_fields = Vec::with_capacity(referenced.len());
-            let mut dep_leaf_ids = Vec::new();
-            for orig_idx in referenced {
-                dep_orig_indices.insert(orig_idx);
-                let field = &original_schema.fields[orig_idx];
-                let leaves = field.leaf_column_ids();
-                dep_leaf_ids.extend_from_slice(&leaves);
-                dep_fields.push(DepField {
-                    orig_field_idx: orig_idx,
-                    name: field.name().clone(),
-                    leaf_column_ids: leaves,
-                    data_type: field.data_type().into(),
-                    proj_idx: top_level_proj_slot.get(&orig_idx).copied(),
-                });
-            }
-
-            dep_entries_for_parts.push((stored_leaf_ids.clone(), dep_leaf_ids));
+                })
+                .collect();
             targets.push(StoredColumnTarget {
-                proj_idx,
-                stored_leaf_ids,
-                dep_fields,
-                expr,
-                inner_path,
-                output_type: projected_schema.fields[proj_idx].data_type().into(),
+                root_idx,
+                proj_idx: 0,
+                stored_leaves: Vec::new(),
+                deps,
+                expr: compiled,
+                inner_path: Vec::new(),
+                output_type: dt,
             });
         }
-
-        if targets.is_empty() {
-            return Ok(None);
-        }
-
-        let dep_projection = Projection::Columns(dep_orig_indices.into_iter().collect());
-        let dep_nodes: Vec<_> = dep_projection
-            .project_column_nodes(column_nodes)?
-            .into_iter()
-            .cloned()
-            .collect();
-        let all_dep_entries = BlockReader::build_projection_indices(&dep_nodes);
-        let func_ctx = ctx.get_function_context()?;
-
-        Ok(Some(Arc::new(Self {
+        let compiled = Self {
             targets,
-            func_ctx,
-            all_dep_entries,
-            deps: StoredColumnDeps {
-                entries: dep_entries_for_parts,
-            },
-        })))
-    }
-
-    /// Parses, casts, and locally re-indexes a `STORED` computed column expression against
-    /// `data_schema`, returning `(sorted_dep_field_indices, local_expr, output_type)`.
-    pub(crate) fn compile_expr(
-        ctx: &Arc<dyn TableContext>,
-        data_schema: &Arc<DataSchema>,
-        field: &databend_common_expression::TableField,
-    ) -> Result<(Vec<FieldIndex>, Expr<FieldIndex>, DataType)> {
-        let Some(ComputedExpr::Stored(sql)) = field.computed_expr() else {
-            return Err(ErrorCode::Internal(format!(
-                "Column '{}' is not a STORED computed column",
-                field.name()
-            )));
+            func_ctx: ctx.get_function_context()?,
         };
-        let bound = parse_computed_field_index_expr(ctx.clone(), data_schema.clone(), sql)?;
-        let output_type: DataType = field.data_type().into();
-        let bound = check_cast(None, false, bound, &output_type, &BUILTIN_FUNCTIONS)?;
-        let dep_field_indices: Vec<FieldIndex> = bound
-            .column_refs()
-            .keys()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let local_map: HashMap<FieldIndex, usize> = dep_field_indices
-            .iter()
-            .enumerate()
-            .map(|(local, &orig)| (orig, local))
-            .collect();
-        let expr = bound.project_column_ref(|orig_idx| {
-            local_map.get(orig_idx).copied().ok_or_else(|| {
-                ErrorCode::Internal(format!("Missing stored column dependency index {orig_idx}"))
-            })
-        })?;
-        Ok((dep_field_indices, expr, output_type))
+        Ok(compiled.reproject(proj, proj_schema))
     }
 
-    pub fn deps(&self) -> &StoredColumnDeps {
-        &self.deps
-    }
-
-    /// Computes additional `(ColumnId, Field, DataType)` entries to fetch for a block whose
-    /// `files` are missing one or more projected `STORED` columns, along with an adjusted
-    /// `ignore_column_ids` set (removing any needed dependency columns if they were ignored).
-    ///
-    /// Returns an empty plan on materialized blocks so they pay zero extra IO.
-    pub fn extra_io_for_files(
+    /// Re-projects pre-compiled targets onto a narrower `Projection` without re-parsing SQL.
+    pub fn reproject(
         &self,
-        files: &[BlockDataFile<'_>],
-        project_indices: &BTreeMap<FieldIndex, (ColumnId, Field, DataType)>,
-        ignore_column_ids: &Option<HashSet<ColumnId>>,
-    ) -> StoredFallbackIoPlan {
-        let mut needed_deps: HashSet<ColumnId> = HashSet::new();
-        for target in &self.targets {
-            if let Some(ignored) = ignore_column_ids
-                && target.stored_leaf_ids.iter().all(|id| ignored.contains(id))
-            {
-                continue;
-            }
-            let stored_present = target
-                .stored_leaf_ids
-                .iter()
-                .all(|id| files.iter().any(|f| f.col_metas.contains_key(id)));
-            if !stored_present {
-                for dep in &target.dep_fields {
-                    needed_deps.extend(dep.leaf_column_ids.iter().copied());
-                }
-            }
-        }
-        if needed_deps.is_empty() {
-            return StoredFallbackIoPlan::default();
-        }
-
-        let projected_ids: HashSet<ColumnId> = project_indices
-            .values()
-            .map(|(col_id, _, _)| *col_id)
-            .collect();
-        let mut extra_columns = Vec::new();
-        for (col_id, field, dt) in self.all_dep_entries.values() {
-            if needed_deps.contains(col_id) && !projected_ids.contains(col_id) {
-                extra_columns.push((*col_id, field.clone(), dt.clone()));
-            }
-        }
-
-        let adjusted_ignore = ignore_column_ids.as_ref().and_then(|ignored| {
-            if needed_deps.iter().any(|id| ignored.contains(id)) {
-                let mut filtered = ignored.clone();
-                for id in &needed_deps {
-                    filtered.remove(id);
-                }
-                Some(filtered)
-            } else {
-                None
-            }
-        });
-
-        StoredFallbackIoPlan {
-            extra_columns,
-            adjusted_ignore,
-        }
-    }
-
-    /// Returns indices into `self.targets` for targets missing from `present_chunk`.
-    pub fn missing_targets<F>(&self, present_chunk: F) -> Vec<usize>
-    where F: Fn(&ColumnId) -> bool {
-        self.targets
+        proj: &Projection,
+        proj_schema: &expr::TableSchemaRef,
+    ) -> Option<Arc<Self>> {
+        let paths = projection_paths(proj);
+        let slot: HashMap<_, _> = paths
             .iter()
             .enumerate()
-            .filter_map(|(idx, target)| {
-                let present = target.stored_leaf_ids.iter().all(&present_chunk);
-                (!present).then_some(idx)
+            .filter(|(_, p)| p.len() == 1)
+            .map(|(i, p)| (p[0], i))
+            .collect();
+        let targets: Vec<_> = paths
+            .into_iter()
+            .enumerate()
+            .filter_map(|(proj_idx, path)| {
+                let &root_idx = path.first()?;
+                let src = self.targets.iter().find(|t| t.root_idx == root_idx)?;
+                let pf = &proj_schema.fields[proj_idx];
+                let deps = src
+                    .deps
+                    .iter()
+                    .map(|d| DepField {
+                        proj_idx: slot.get(&d.orig_idx).copied(),
+                        ..d.clone()
+                    })
+                    .collect();
+                Some(StoredColumnTarget {
+                    root_idx,
+                    proj_idx,
+                    stored_leaves: pf.leaf_column_ids(),
+                    deps,
+                    expr: src.expr.clone(),
+                    inner_path: path[1..].to_vec(),
+                    output_type: pf.data_type().into(),
+                })
             })
-            .collect()
-    }
-
-    /// Returns whether any projected field position in `positions` is a missing stored column.
-    pub fn has_missing_in_positions<F>(&self, positions: &[usize], present_chunk: F) -> bool
-    where F: Fn(&ColumnId) -> bool {
-        self.targets.iter().any(|target| {
-            positions.contains(&target.proj_idx)
-                && !target.stored_leaf_ids.iter().all(&present_chunk)
+            .collect();
+        (!targets.is_empty()).then(|| {
+            Arc::new(Self {
+                targets,
+                func_ctx: self.func_ctx.clone(),
+            })
         })
     }
 
-    /// Returns dependency leaf column IDs needed by the targets in `missing_indices`.
-    pub fn missing_dep_column_ids(&self, missing_indices: &[usize]) -> HashSet<ColumnId> {
-        let mut ids = HashSet::new();
-        for &idx in missing_indices {
-            for dep in &self.targets[idx].dep_fields {
-                ids.extend(dep.leaf_column_ids.iter().copied());
-            }
-        }
-        ids
+    pub fn missing_with_deps(
+        &self,
+        present: impl Fn(&ColumnId) -> bool,
+    ) -> (Vec<usize>, HashSet<ColumnId>) {
+        let missing = self.missing_targets(present);
+        let deps = missing
+            .iter()
+            .flat_map(|&i| self.targets[i].dep_leaves())
+            .collect();
+        (missing, deps)
     }
 
-    /// Evaluates missing stored targets and writes their computed entries into `entries`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fill_missing_entries(
+    pub fn extra_io_for_files<F>(
         &self,
-        missing_indices: &[usize],
-        entries: &mut [BlockEntry],
-        record_batch: &RecordBatch,
-        column_chunks: &HashMap<ColumnId, DataItem>,
-        all_field_default_vals: &[Scalar],
-        result_rows: usize,
+        files: &[BlockDataFile<'_>],
+        project_indices: &BTreeMap<FieldIndex, (ColumnId, F, DataType)>,
+        ignore: &Option<HashSet<ColumnId>>,
+    ) -> (Vec<(ColumnId, DataType)>, Option<HashSet<ColumnId>>) {
+        let missing = self.missing_targets(|id| {
+            files.iter().any(|f| f.col_metas.contains_key(id))
+                || ignore.as_ref().is_some_and(|ig| ig.contains(id))
+        });
+        if missing.is_empty() {
+            return (Vec::new(), None);
+        }
+        let mut seen: HashSet<_> = project_indices.values().map(|(id, _, _)| *id).collect();
+        let (mut extra, mut needed) = (Vec::new(), HashSet::new());
+        for d in missing.iter().flat_map(|&i| &self.targets[i].deps) {
+            for &id in &d.leaves {
+                needed.insert(id);
+                if seen.insert(id) {
+                    extra.push((id, d.data_type.clone()));
+                }
+            }
+        }
+        let adj = ignore
+            .as_ref()
+            .filter(|ig| needed.iter().any(|id| ig.contains(id)))
+            .map(|ig| ig.difference(&needed).copied().collect());
+        (extra, adj)
+    }
+
+    pub fn missing_targets(&self, present: impl Fn(&ColumnId) -> bool) -> Vec<usize> {
+        let it = self.targets.iter().enumerate();
+        it.filter_map(|(i, t)| (!t.stored_leaves.iter().all(&present)).then_some(i))
+            .collect()
+    }
+
+    pub fn has_missing_in_positions(
+        &self,
+        pos: &[usize],
+        present: impl Fn(&ColumnId) -> bool,
+    ) -> bool {
+        self.targets
+            .iter()
+            .any(|t| pos.contains(&t.proj_idx) && !t.stored_leaves.iter().all(&present))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_missing_entries<'a>(
+        &self,
+        missing: &[usize],
+        entries: &mut [expr::BlockEntry],
+        batch: &RecordBatch,
+        lookup: impl Fn(&ColumnId) -> Option<DataItem<'a>>,
+        defaults: &[expr::Scalar],
+        num_rows: usize,
         selection: Option<&RowSelection>,
     ) -> Result<()> {
-        for &target_idx in missing_indices {
-            let target = &self.targets[target_idx];
-            let mut dep_entries = Vec::with_capacity(target.dep_fields.len());
-            for dep in &target.dep_fields {
-                if let Some(proj_idx) = dep.proj_idx {
-                    dep_entries.push(entries[proj_idx].clone());
+        for &idx in missing {
+            let t = &self.targets[idx];
+            let mut dep_entries = Vec::with_capacity(t.deps.len());
+            for d in &t.deps {
+                if let Some(p) = d.proj_idx {
+                    dep_entries.push(entries[p].clone());
                     continue;
                 }
-                let entry = decode_dep_field(
-                    dep,
-                    record_batch,
-                    column_chunks,
-                    all_field_default_vals,
-                    result_rows,
-                    selection,
-                )?;
-                dep_entries.push(entry);
-            }
-            entries[target.proj_idx] = self.eval_target(target, dep_entries, result_rows)?;
-        }
-        Ok(())
-    }
-
-    /// Evaluates missing stored targets for one streaming batch of `ParquetBatches`.
-    pub fn fill_missing_batch_entries<V>(
-        &self,
-        missing_indices: &[usize],
-        entries: &mut [BlockEntry],
-        record_batch: &RecordBatch,
-        column_chunks: &HashMap<ColumnId, V>,
-        all_field_default_vals: &[Scalar],
-        batch_rows: usize,
-    ) -> Result<()> {
-        for &target_idx in missing_indices {
-            let target = &self.targets[target_idx];
-            let mut dep_entries = Vec::with_capacity(target.dep_fields.len());
-            for dep in &target.dep_fields {
-                if let Some(proj_idx) = dep.proj_idx {
-                    dep_entries.push(entries[proj_idx].clone());
-                    continue;
-                }
-                let present = dep
-                    .leaf_column_ids
-                    .iter()
-                    .all(|id| column_chunks.contains_key(id));
-                let value = if present {
-                    let array = column_by_name(record_batch, std::slice::from_ref(&dep.name));
-                    Value::from_arrow_rs(array, &dep.data_type)?
-                } else {
-                    Value::Scalar(all_field_default_vals[dep.orig_field_idx].clone())
+                let all = d.leaves.iter().all(|id| lookup(id).is_some());
+                let val = match all.then(|| lookup(&d.leaves[0])).flatten() {
+                    Some(DataItem::ColumnArray(c)) => {
+                        let mut v = match &c.0 {
+                            CachedColumnArray::Arrow(a) => {
+                                expr::Value::from_arrow_rs(a.clone(), &d.data_type)?
+                            }
+                            CachedColumnArray::Column(c) => expr::Value::Column(c.clone()),
+                        };
+                        if let Some(sel) = selection {
+                            let mut vis = expr::FilterVisitor::new(&sel.bitmap);
+                            vis.visit_value(v)?;
+                            v = vis.take_result().unwrap();
+                        }
+                        v
+                    }
+                    Some(DataItem::RawData(_)) => {
+                        let arr = column_by_name(batch, std::slice::from_ref(&d.name));
+                        expr::Value::from_arrow_rs(arr, &d.data_type)?
+                    }
+                    None => expr::Value::Scalar(defaults[d.orig_idx].clone()),
                 };
-                dep_entries.push(BlockEntry::new(value, || {
-                    (dep.data_type.clone(), batch_rows)
+                dep_entries.push(expr::BlockEntry::new(val, || {
+                    (d.data_type.clone(), num_rows)
                 }));
             }
-            entries[target.proj_idx] = self.eval_target(target, dep_entries, batch_rows)?;
+            let input = expr::DataBlock::new(dep_entries, num_rows);
+            let mut val =
+                expr::Evaluator::new(&input, &self.func_ctx, &BUILTIN_FUNCTIONS).run(&t.expr)?;
+            if !t.inner_path.is_empty() {
+                val = extract_inner_tuple_value(val, &t.inner_path)?;
+            }
+            entries[t.proj_idx] = expr::BlockEntry::new(val, || (t.output_type.clone(), num_rows));
         }
         Ok(())
     }
-
-    fn eval_target(
-        &self,
-        target: &StoredColumnTarget,
-        dep_entries: Vec<BlockEntry>,
-        num_rows: usize,
-    ) -> Result<BlockEntry> {
-        let input_block = DataBlock::new(dep_entries, num_rows);
-        let evaluator = Evaluator::new(&input_block, &self.func_ctx, &BUILTIN_FUNCTIONS);
-        let mut value = evaluator.run(&target.expr)?;
-        if !target.inner_path.is_empty() {
-            value = extract_inner_tuple_value(value, &target.inner_path, num_rows)?;
-        }
-        Ok(BlockEntry::new(value, || {
-            (target.output_type.clone(), num_rows)
-        }))
-    }
-}
-
-fn projected_stored_roots(
-    original_schema: &TableSchema,
-    projection: &Projection,
-) -> Vec<(usize, FieldIndex, Vec<usize>, Vec<ColumnId>)> {
-    let mut roots = Vec::new();
-    match projection {
-        Projection::Columns(indices) => {
-            for (proj_idx, &orig_idx) in indices.iter().enumerate() {
-                let field = &original_schema.fields[orig_idx];
-                if matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))) {
-                    roots.push((proj_idx, orig_idx, Vec::new(), field.leaf_column_ids()));
-                }
-            }
-        }
-        Projection::InnerColumns(path_indices) => {
-            let projected_schema = original_schema.inner_project(path_indices);
-            for (proj_idx, path) in path_indices.values().enumerate() {
-                let Some(&root_idx) = path.first() else {
-                    continue;
-                };
-                if matches!(
-                    original_schema.fields[root_idx].computed_expr(),
-                    Some(ComputedExpr::Stored(_))
-                ) {
-                    roots.push((
-                        proj_idx,
-                        root_idx,
-                        path[1..].to_vec(),
-                        projected_schema.fields[proj_idx].leaf_column_ids(),
-                    ));
-                }
-            }
-        }
-    }
-    roots
-}
-
-fn decode_dep_field(
-    dep: &DepField,
-    record_batch: &RecordBatch,
-    column_chunks: &HashMap<ColumnId, DataItem>,
-    all_field_default_vals: &[Scalar],
-    result_rows: usize,
-    selection: Option<&RowSelection>,
-) -> Result<BlockEntry> {
-    let first_id = dep.leaf_column_ids[0];
-    let all_present = dep
-        .leaf_column_ids
-        .iter()
-        .all(|id| column_chunks.contains_key(id));
-    let value = if !all_present {
-        Value::Scalar(all_field_default_vals[dep.orig_field_idx].clone())
-    } else {
-        match column_chunks.get(&first_id) {
-            Some(DataItem::ColumnArray(cached)) => {
-                let mut value = match &cached.0 {
-                    CachedColumnArray::Arrow(array) => {
-                        Value::from_arrow_rs(array.clone(), &dep.data_type)?
-                    }
-                    CachedColumnArray::Column(column) => Value::Column(column.clone()),
-                };
-                if let Some(selection) = selection {
-                    let mut filter_visitor = FilterVisitor::new(&selection.bitmap);
-                    filter_visitor.visit_value(value)?;
-                    value = filter_visitor.take_result().unwrap();
-                }
-                value
-            }
-            Some(DataItem::RawData(_)) => {
-                let array = column_by_name(record_batch, std::slice::from_ref(&dep.name));
-                Value::from_arrow_rs(array, &dep.data_type)?
-            }
-            None => Value::Scalar(all_field_default_vals[dep.orig_field_idx].clone()),
-        }
-    };
-    Ok(BlockEntry::new(value, || {
-        (dep.data_type.clone(), result_rows)
-    }))
 }
 
 fn extract_inner_tuple_value(
-    mut value: Value<AnyType>,
+    mut val: expr::Value<expr::types::AnyType>,
     path: &[usize],
-    num_rows: usize,
-) -> Result<Value<AnyType>> {
-    for &step in path {
-        value = match value {
-            Value::Scalar(Scalar::Null) => Value::Scalar(Scalar::Null),
-            Value::Scalar(Scalar::Tuple(mut fields)) => {
-                if step >= fields.len() {
-                    return Err(ErrorCode::Internal(format!(
-                        "Tuple subfield index {step} out of bounds ({})",
-                        fields.len()
-                    )));
-                }
-                Value::Scalar(fields.swap_remove(step))
-            }
-            Value::Column(Column::Tuple(mut fields)) => {
-                if step >= fields.len() {
-                    return Err(ErrorCode::Internal(format!(
-                        "Tuple subfield index {step} out of bounds ({})",
-                        fields.len()
-                    )));
-                }
-                Value::Column(fields.swap_remove(step))
-            }
-            Value::Column(Column::Nullable(nullable)) => {
-                let (column, validity) = nullable.destructure();
-                let inner = match column {
-                    Column::Tuple(mut fields) => {
-                        if step >= fields.len() {
-                            return Err(ErrorCode::Internal(format!(
-                                "Tuple subfield index {step} out of bounds ({})",
-                                fields.len()
-                            )));
-                        }
-                        fields.swap_remove(step)
-                    }
-                    other => {
-                        return Err(ErrorCode::Internal(format!(
-                            "Expected tuple column inside nullable for inner projection, got {other:?}"
-                        )));
-                    }
+) -> Result<expr::Value<expr::types::AnyType>> {
+    use expr::Column as C;
+    use expr::Scalar as S;
+    use expr::Value as V;
+    fn take<T>(mut fs: Vec<T>, i: usize) -> Result<T> {
+        if i >= fs.len() {
+            return Err(ErrorCode::Internal(format!(
+                "Tuple subfield {i} out of bounds"
+            )));
+        }
+        Ok(fs.swap_remove(i))
+    }
+    for &i in path {
+        val = match val {
+            V::Scalar(S::Null) | V::Column(C::Null { .. }) => val,
+            V::Scalar(S::Tuple(f)) => V::Scalar(take(f, i)?),
+            V::Column(C::Tuple(f)) => V::Column(take(f, i)?),
+            V::Column(C::Nullable(n)) => {
+                let (C::Tuple(f), v) = n.destructure() else {
+                    return Err(ErrorCode::Internal("Expected tuple inside nullable"));
                 };
-                let combined = match inner {
-                    Column::Nullable(mut inner_nullable) => {
-                        inner_nullable.merge_validity(&validity);
-                        Column::Nullable(inner_nullable)
+                V::Column(match take(f, i)? {
+                    C::Nullable(mut inner) => {
+                        inner.merge_validity(&v);
+                        C::Nullable(inner)
                     }
-                    other => Column::Nullable(Box::new(NullableColumn::new(other, validity))),
-                };
-                Value::Column(combined)
+                    o => C::Nullable(Box::new(expr::types::nullable::NullableColumn::new(o, v))),
+                })
             }
-            Value::Column(Column::Null { .. }) => Value::Column(Column::Null { len: num_rows }),
             other => {
                 return Err(ErrorCode::Internal(format!(
-                    "Expected tuple value for inner projection, got {other:?}"
+                    "Expected tuple value, got {other:?}"
                 )));
             }
         };
     }
-    Ok(value)
+    Ok(val)
 }

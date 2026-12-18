@@ -160,47 +160,49 @@ impl Interpreter for AddTableColumnInterpreter {
                 .meta
                 .add_column(&field, &self.plan.comment, index)?;
 
-            // On Parquet row-group Fuse tables, adding a STORED computed column is metadata-only:
-            // legacy blocks compute the deterministic expression on read via `StoredColumnFallback`
-            // and can be backfilled incrementally via `REFRESH STORED COLUMN`. Formats that do not
-            // support column-group files keep the full-table rewrite path.
-            if num_rows > 0 && matches!(field.computed_expr, Some(ComputedExpr::Stored(_))) {
+            // On Parquet row-group Fuse tables, adding a STORED computed column is metadata-only
+            // (legacy blocks evaluate on read via `StoredColumnFallback` and backfill via
+            // `REFRESH STORED COLUMN`). Other formats keep the full-table rewrite path.
+            let lazy_stored_add =
+                num_rows > 0 && matches!(field.computed_expr, Some(ComputedExpr::Stored(_)));
+            if lazy_stored_add && {
+                let ft = FuseTable::try_from_table(tbl.as_ref())?;
+                ft.is_column_oriented() || !ft.storage_format_as_parquet()
+            } {
                 let fuse_table = FuseTable::try_from_table(tbl.as_ref())?;
-                if fuse_table.is_column_oriented() || !fuse_table.storage_format_as_parquet() {
-                    if fuse_table.change_tracking_enabled() {
-                        return Err(ErrorCode::AlterTableError(format!(
-                            "Cannot add stored computed column to table '{}' with change tracking enabled",
-                            table_info.desc
-                        )));
-                    }
-                    let base_snapshot = fuse_table.read_table_snapshot().await?;
-                    let prev_snapshot_id = base_snapshot.snapshot_id().map(|(id, _)| id);
-                    let table_meta_timestamps = self
-                        .ctx
-                        .get_table_meta_timestamps(tbl.as_ref(), base_snapshot)?;
-
-                    // computed columns will generated from other columns.
-                    let new_schema = table_info.meta.schema.remove_computed_fields();
-                    let query_fields = new_schema
-                        .fields()
-                        .iter()
-                        .map(|field| format!("`{}`", field.name))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-
-                    let table_ref = format!("`{}`.`{}`", self.plan.database, self.plan.table);
-
-                    let sql = format!("SELECT {} FROM {}", query_fields, table_ref);
-                    return build_select_insert_plan(
-                        self.ctx.clone(),
-                        sql,
-                        table_info.clone(),
-                        new_schema.into(),
-                        prev_snapshot_id,
-                        table_meta_timestamps,
-                    )
-                    .await;
+                if fuse_table.change_tracking_enabled() {
+                    return Err(ErrorCode::AlterTableError(format!(
+                        "Cannot add stored computed column to table '{}' with change tracking enabled",
+                        table_info.desc
+                    )));
                 }
+                let base_snapshot = fuse_table.read_table_snapshot().await?;
+                let prev_snapshot_id = base_snapshot.snapshot_id().map(|(id, _)| id);
+                let table_meta_timestamps = self
+                    .ctx
+                    .get_table_meta_timestamps(tbl.as_ref(), base_snapshot)?;
+
+                // computed columns will generated from other columns.
+                let new_schema = table_info.meta.schema.remove_computed_fields();
+                let query_fields = new_schema
+                    .fields()
+                    .iter()
+                    .map(|field| format!("`{}`", field.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                let table_ref = format!("`{}`.`{}`", self.plan.database, self.plan.table);
+
+                let sql = format!("SELECT {} FROM {}", query_fields, table_ref);
+                return build_select_insert_plan(
+                    self.ctx.clone(),
+                    sql,
+                    table_info.clone(),
+                    new_schema.into(),
+                    prev_snapshot_id,
+                    table_meta_timestamps,
+                )
+                .await;
             }
 
             let need_update =
@@ -226,8 +228,6 @@ impl Interpreter for AddTableColumnInterpreter {
             // The rows of the snapshot do not store the new column and read its default.
             // Only now is that known: a summary without statistics of a column can also
             // come from blocks that store it without them.
-            let lazy_stored_add =
-                num_rows > 0 && matches!(field.computed_expr, Some(ComputedExpr::Stored(_)));
             let new_column_defaults =
                 ColumnDefaults::of_fields(self.ctx.clone(), &table_info.meta.schema, |f| {
                     f.name() == field.name()

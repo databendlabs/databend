@@ -575,66 +575,53 @@ mod tests {
     #[test]
     fn test_stored_column_refresh_source_flight_serde_roundtrip_and_reshuffle() {
         use databend_common_storages_fuse::operations::StoredColumnRefreshPartInfo;
-
-        let all_parts = Partitions::create(PartitionsShuffleKind::Mod, vec![
-            StoredColumnRefreshPartInfo::create(
-                BlockMetaIndex {
+        let mk = |b,
+                  target_column_ids,
+                  coalesce_column_ids,
+                  flag|
+         -> databend_common_catalog::plan::PartInfoPtr {
+            Arc::new(Box::new(StoredColumnRefreshPartInfo {
+                index: BlockMetaIndex {
                     segment_idx: 0,
-                    block_idx: 0,
+                    block_idx: b,
                 },
-                mk_block_meta("1/b/b0.parquet"),
-                vec![10, 11],
-                vec![],
-                false,
-                false,
-            ),
-            StoredColumnRefreshPartInfo::create(
-                BlockMetaIndex {
-                    segment_idx: 0,
-                    block_idx: 1,
-                },
-                mk_block_meta("1/b/b1.parquet"),
-                vec![10],
-                vec![9],
-                true,
-                true,
-            ),
-        ]);
-        let reshuffled = all_parts
-            .reshuffle(vec![mk_node("node-1"), mk_node("node-2")])
-            .unwrap();
-        assert_eq!(reshuffled["node-1"].len(), 1);
-        assert_eq!(reshuffled["node-2"].len(), 1);
-
-        let timestamps = TableMetaTimestamps::new(None, chrono::Duration::zero());
+                block_meta: mk_block_meta(&format!("1/b/b{b}.parquet")),
+                target_column_ids,
+                coalesce_column_ids,
+                materialize_stream_origin: flag,
+                record_logical_update: flag,
+            }))
+        };
+        let parts = Partitions::create(PartitionsShuffleKind::Mod, vec![
+            mk(0, vec![10, 11], vec![], false),
+            mk(1, vec![10], vec![9], true),
+        ])
+        .reshuffle(vec![mk_node("node-1"), mk_node("node-2")])
+        .unwrap();
+        assert_eq!((parts["node-1"].len(), parts["node-2"].len()), (1, 1));
+        let ts = TableMetaTimestamps::new(None, chrono::Duration::zero());
         let plan = PhysicalPlan::new(RefreshSource {
             meta: PhysicalPlanMeta::new("RefreshSource"),
-            parts: reshuffled["node-2"].clone(),
+            parts: parts["node-2"].clone(),
             table_info: TableInfo::default(),
             kind: RefreshKind::StoredColumn {
-                table_meta_timestamps: timestamps,
+                table_meta_timestamps: ts,
             },
         });
-
         let wire = serde_json::to_vec(&plan).unwrap();
         let remote_plan: PhysicalPlan = serde_json::from_slice(&wire).unwrap();
         let remote = RefreshSource::from_physical_plan(&remote_plan).unwrap();
-        assert_eq!(remote.parts.len(), 1);
-        match &remote.kind {
-            RefreshKind::StoredColumn {
-                table_meta_timestamps,
-            } => {
-                assert_eq!(
-                    table_meta_timestamps.segment_block_timestamp,
-                    timestamps.segment_block_timestamp
-                );
-            }
-            _ => panic!("expected StoredColumn kind"),
-        }
+        assert!(matches!(
+            remote.kind,
+            RefreshKind::StoredColumn { table_meta_timestamps: t }
+                if t.segment_block_timestamp == ts.segment_block_timestamp
+        ));
         let info = StoredColumnRefreshPartInfo::from_part(&remote.parts.partitions[0]).unwrap();
-        assert_eq!(info.target_column_ids, vec![10]);
-        assert_eq!(info.coalesce_column_ids, vec![9]);
-        assert!(info.materialize_stream_origin);
+        assert_eq!(
+            (&info.target_column_ids, &info.coalesce_column_ids),
+            (&vec![10], &vec![9])
+        );
+        assert!(info.materialize_stream_origin && info.record_logical_update);
     }
 
     #[test]

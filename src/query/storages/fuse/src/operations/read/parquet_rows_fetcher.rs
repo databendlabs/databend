@@ -458,12 +458,12 @@ impl ParquetRowsFetcher {
 
     fn build_metadata(&self, block_meta: &BlockMeta) -> Result<RowsFetchMetadataImpl> {
         let part_info = FuseTable::projection_part(
+            Some(&self.reader.original_schema),
             block_meta,
             &None,
             &self.column_nodes,
             None,
             &self.projection,
-            self.reader.stored_column_deps(),
         );
         let fuse_part = FuseBlockPartInfo::from_part(&part_info)?;
         let compression_ratio = block_meta.block_size as f64 / block_meta.file_size as f64;

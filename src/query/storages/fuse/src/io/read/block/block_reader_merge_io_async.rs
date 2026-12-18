@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use arrow_schema::Field;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::Result;
@@ -74,73 +73,18 @@ impl BlockReadContext {
         files: &[BlockDataFile<'_>],
         ignore_column_ids: &Option<HashSet<ColumnId>>,
     ) -> Result<BlockReadResult> {
-        let io_plan = match self.stored_fallback() {
-            Some(fallback) => {
-                fallback.extra_io_for_files(files, self.project_indices(), ignore_column_ids)
-            }
-            None => Default::default(),
-        };
-        let effective_ignore = match &io_plan.adjusted_ignore {
-            Some(_) => &io_plan.adjusted_ignore,
-            None => ignore_column_ids,
-        };
-        let res = self
-            .read_files_with_filter(
-                settings,
-                files,
-                effective_ignore,
-                None,
-                &io_plan.extra_columns,
-            )
-            .await?;
-        Ok(res.with_ignored_column_ids(effective_ignore.clone()))
-    }
-
-    /// Reads only the leaf columns in `only_column_ids` from each of `files` at the same time.
-    ///
-    /// Allows a single pre-built `BlockReadContext` to fetch varying column subsets on async IO
-    /// threads without constructing per-projection `BlockReader`s on the IO runtime.
-    #[async_backtrace::framed]
-    pub async fn read_files_for_columns(
-        &self,
-        settings: &ReadSettings,
-        files: &[BlockDataFile<'_>],
-        only_column_ids: &HashSet<ColumnId>,
-    ) -> Result<BlockReadResult> {
-        self.read_files_with_filter(settings, files, &None, Some(only_column_ids), &[])
-            .await
-    }
-
-    #[async_backtrace::framed]
-    async fn read_files_with_filter(
-        &self,
-        settings: &ReadSettings,
-        files: &[BlockDataFile<'_>],
-        ignore_column_ids: &Option<HashSet<ColumnId>>,
-        only_column_ids: Option<&HashSet<ColumnId>>,
-        extra_columns: &[(ColumnId, Field, DataType)],
-    ) -> Result<BlockReadResult> {
+        let (extra, adjusted) = self
+            .stored_fallback()
+            .map(|fb| fb.extra_io_for_files(files, self.project_indices(), ignore_column_ids))
+            .unwrap_or_default();
+        let ignore = adjusted.as_ref().map_or(ignore_column_ids, |_| &adjusted);
         if let [file] = files {
             return self
-                .read_columns_data_by_merge_io_with_extra(
-                    settings,
-                    file.location,
-                    file.col_metas,
-                    ignore_column_ids,
-                    only_column_ids,
-                    extra_columns,
-                )
+                .read_file_extra(settings, file.location, file.col_metas, ignore, &extra)
                 .await;
         }
         let reads = files.iter().map(|file| {
-            self.read_columns_data_by_merge_io_with_extra(
-                settings,
-                file.location,
-                file.col_metas,
-                ignore_column_ids,
-                only_column_ids,
-                extra_columns,
-            )
+            self.read_file_extra(settings, file.location, file.col_metas, ignore, &extra)
         });
         let results = futures::future::try_join_all(reads).await?;
         Ok(BlockReadResult::merge(results))
@@ -159,19 +103,18 @@ impl BlockReadContext {
             col_metas: columns_meta,
             compression: databend_storages_common_table_meta::meta::Compression::None,
         };
-        self.read_files_by_merge_io(settings, std::slice::from_ref(&file), ignore_column_ids)
+        self.read_files_by_merge_io(settings, &[file], ignore_column_ids)
             .await
     }
 
     #[async_backtrace::framed]
-    async fn read_columns_data_by_merge_io_with_extra(
+    async fn read_file_extra(
         &self,
         settings: &ReadSettings,
         location: &str,
         columns_meta: &HashMap<ColumnId, ColumnMeta>,
         ignore_column_ids: &Option<HashSet<ColumnId>>,
-        only_column_ids: Option<&HashSet<ColumnId>>,
-        extra_columns: &[(ColumnId, Field, DataType)],
+        extra_columns: &[(ColumnId, DataType)],
     ) -> Result<BlockReadResult> {
         // Perf
         {
@@ -187,13 +130,12 @@ impl BlockReadContext {
 
         let column_cache_key_builder = ColumnCacheKeyBuilder::new(location);
 
-        for (column_id, _, data_type) in self.project_indices().values().chain(extra_columns.iter())
+        for (column_id, data_type) in self
+            .project_indices()
+            .values()
+            .map(|(id, _, dt)| (id, dt))
+            .chain(extra_columns.iter().map(|(id, dt)| (id, dt)))
         {
-            if let Some(only) = only_column_ids
-                && !only.contains(column_id)
-            {
-                continue;
-            }
             if let Some(ignore_column_ids) = ignore_column_ids {
                 if ignore_column_ids.contains(column_id) {
                     continue;
