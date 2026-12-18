@@ -2867,7 +2867,46 @@ async fn test_arrow_query_page_rejects_unnegotiated_version_switch() -> anyhow::
         "application/vnd.apache.arrow.stream".parse().unwrap(),
     );
 
+    let final_uri = response.final_uri.unwrap();
     let response = get_uri_with_headers(&ep, &next_uri, headers).await;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().into_string().await?;
+    assert!(
+        body.contains("cannot switch from JSON to Arrow later"),
+        "{body}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_arrow_query_retry_rejects_unnegotiated_version_switch() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+
+    let ep = create_endpoint()?;
+    let mut start_headers = HeaderMap::new();
+    start_headers.insert(
+        "x-databend-query-id",
+        "json-to-arrow-retry".parse().unwrap(),
+    );
+    let json = serde_json::json!({
+        "sql": "select * from numbers(10)",
+        "pagination": {"wait_time_secs": 6, "max_rows_per_page": 2}
+    });
+    let (status, response) = post_json_to_endpoint(&ep, &json, start_headers.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.id, "json-to-arrow-retry");
+
+    start_headers.insert(
+        header::ACCEPT,
+        "application/vnd.apache.arrow.stream".parse().unwrap(),
+    );
+    let final_uri = response.final_uri.unwrap();
+    let response = post_uri(&ep, "/v1/query", &json, start_headers).await?;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response.into_body().into_string().await?;
     assert!(
@@ -3110,7 +3149,10 @@ async fn test_arrow_query_page_keeps_disabled_decimal64_feature() -> anyhow::Res
 
     let ep = create_endpoint()?;
     let next_uri = response.header.next_uri.clone().expect("expected next uri");
+    let final_uri = response.header.final_uri.unwrap();
     let response = get_arrow_uri(&ep, &next_uri, headers).await?;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.0, StatusCode::OK);
     assert_eq!(
         response.1.schema.field(0).data_type(),
@@ -3303,5 +3345,54 @@ async fn test_query_owner_tenant_isolation() -> anyhow::Result<()> {
         .do_request_raw(Method::POST, query.final_uri.as_ref().unwrap())
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_arrow_query_page_keeps_negotiated_decimal64_feature() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCEPT,
+        "application/vnd.apache.arrow.stream".parse().unwrap(),
+    );
+
+    let req = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select * from numbers(10)",
+        "pagination": {"wait_time_secs": 6, "max_rows_per_page": 2},
+        "arrow_result_version_max": 3
+    }))
+    .with_headers(headers.clone());
+    let (status, response) = req.do_arrow_request(Method::POST, "/v1/query").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response
+            .header
+            .settings
+            .clone()
+            .and_then(|settings| settings.arrow_features)
+            .and_then(|features| features.decimal64),
+        Some(true)
+    );
+
+    let ep = create_endpoint()?;
+    let next_uri = response.header.next_uri.clone().expect("expected next uri");
+    let final_uri = response.header.final_uri.unwrap();
+    let response = get_arrow_uri(&ep, &next_uri, headers).await?;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response.0, StatusCode::OK);
+    assert_eq!(
+        response
+            .1
+            .header
+            .settings
+            .clone()
+            .and_then(|settings| settings.arrow_features)
+            .and_then(|features| features.decimal64),
+        Some(true)
+    );
+
     Ok(())
 }
