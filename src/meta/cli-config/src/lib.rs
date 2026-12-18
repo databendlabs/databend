@@ -336,6 +336,23 @@ impl From<MetaConfig> for Config {
     }
 }
 
+impl MetaConfig {
+    /// A copy of this config for printing: in the startup log, in
+    /// `--cmd show-config` and in `/v1/config`.
+    ///
+    /// It masks the credentials of the log history storage, which are plain
+    /// strings that serialize as they are; the other secrets of the config are
+    /// `Secret`s, which mask themselves. The node runs with `self`, never with
+    /// this copy.
+    pub fn redacted_for_display(&self) -> Self {
+        let mut config = self.clone();
+        if let Some(params) = &mut config.log.history.storage_params {
+            *params = params.redacted_for_display();
+        }
+        config
+    }
+}
+
 impl Config {
     /// Load will load config from file, env and args.
     ///
@@ -1159,6 +1176,59 @@ raft_secret_strict = true
                 "a rotation keeps both the old and the new secret accepted"
             );
             assert_eq!(raft.raft_secret_strict, Some(true));
+        });
+
+        Ok(())
+    }
+
+    /// The startup log, `--cmd show-config` and `/v1/config` print
+    /// `MetaConfig::redacted_for_display()`, in which the credentials of the
+    /// log history storage are masked. The config the node runs with keeps
+    /// them, and a plain dump of it shows them, which is why it must not be
+    /// what gets printed.
+    #[test]
+    fn test_redacted_for_display_masks_the_log_history_credentials() -> anyhow::Result<()> {
+        const KEY_ID: &str = "AKIDTESTLOGHISTORY0001";
+        const KEY_SECRET: &str = "log-history-test-secret-0123456789";
+
+        let d = tempdir()?;
+        let file_path = d.path().join("log-history.toml");
+        let mut file = File::create(&file_path)?;
+        write!(
+            file,
+            r#"
+[log.storage]
+on = true
+
+[log.storage.params]
+type = "s3"
+
+[log.storage.params.s3]
+bucket = "meta-logs"
+endpoint_url = "https://s3.example.com"
+access_key_id = "{KEY_ID}"
+secret_access_key = "{KEY_SECRET}"
+             "#
+        )?;
+
+        temp_env::with_var("METASRV_CONFIG_FILE", Some(file_path.clone()), || {
+            let cfg: MetaConfig = Config::load(false)
+                .expect("load must success")
+                .try_into()
+                .expect("conversion must success");
+
+            let plain = serde_json::to_string(&cfg).unwrap();
+            assert!(plain.contains(KEY_SECRET), "the node keeps the credentials");
+
+            let redacted = cfg.redacted_for_display();
+            let dumps = [
+                serde_json::to_string_pretty(&redacted).unwrap(),
+                format!("{:?}", redacted),
+            ];
+            for dumped in dumps {
+                assert!(!dumped.contains(KEY_ID), "key id leaked: {dumped}");
+                assert!(!dumped.contains(KEY_SECRET), "secret leaked: {dumped}");
+            }
         });
 
         Ok(())

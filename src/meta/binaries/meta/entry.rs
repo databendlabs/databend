@@ -70,10 +70,14 @@ pub async fn entry<RT: RuntimeApi>(conf: MetaConfig) -> anyhow::Result<()> {
 
     init_logging_system(&conf.service.raft_config, &conf.log).await?;
 
+    // Every print of the config shows this copy, which masks the storage
+    // credentials of the log history; the node runs with `conf`.
+    let displayed_conf = conf.redacted_for_display();
+
     info!("Databend Meta version: {}", METASRV_COMMIT_VERSION.as_str());
     info!(
         "Databend Meta start with config: {:?}",
-        serde_json::to_string_pretty(&conf).unwrap()
+        serde_json::to_string_pretty(&displayed_conf).unwrap()
     );
 
     conf.service.raft_config.check()?;
@@ -160,7 +164,7 @@ pub async fn entry<RT: RuntimeApi>(conf: MetaConfig) -> anyhow::Result<()> {
 
     info!(
         "Starting MetaNode, is-single: {} with config: {:?}",
-        conf.service.raft_config.single, conf
+        conf.service.raft_config.single, displayed_conf
     );
 
     let runtime = RT::new(Some(32), Some("meta-io-rt".to_string())).map_err(|e| {
@@ -181,7 +185,7 @@ pub async fn entry<RT: RuntimeApi>(conf: MetaConfig) -> anyhow::Result<()> {
         server_metrics::set_version(DATABEND_GIT_SEMVER.to_string(), VERGEN_GIT_SHA.to_string());
         let http_cfg = HttpServiceConfig {
             admin: conf.admin.clone(),
-            config_display: format!("{:?}", conf),
+            config_display: format!("{:?}", displayed_conf),
         };
         let mut srv =
             HttpService::create(http_cfg, DATABEND_SEMVER.to_string(), meta_handle.clone());
@@ -400,9 +404,10 @@ fn run_cmd(conf: &MetaConfig) -> bool {
             println!("data-version: {:?}", DATA_VERSION);
         }
         "show-config" => {
+            let displayed_conf = conf.redacted_for_display();
             println!(
                 "config:\n{}",
-                pretty(&conf).unwrap_or_else(|e| format!("error format config: {}", e))
+                pretty(&displayed_conf).unwrap_or_else(|e| format!("error format config: {}", e))
             );
         }
         _ => {
