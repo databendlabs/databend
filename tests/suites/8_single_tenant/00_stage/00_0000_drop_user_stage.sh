@@ -29,7 +29,7 @@ count_stage_files() {
 count_s3_objects() {
 	aws --endpoint-url "$STORAGE_S3_ENDPOINT_URL" s3api list-objects-v2 \
 		--bucket "$STORAGE_S3_BUCKET" --prefix "${STORAGE_S3_ROOT%/}/stage/user/$user/" \
-		--query 'KeyCount' --output text
+		--query 'length(Contents || `[]`)' --output json
 }
 
 cleanup
