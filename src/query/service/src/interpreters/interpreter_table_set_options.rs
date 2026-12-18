@@ -467,7 +467,6 @@ async fn set_segment_format(
     )?;
     // Every segment was rewritten, so no row of the segment zone map is live.
     new_snapshot.segment_zone_map = None;
-    new_snapshot.refresh_format_version();
     let location = fuse_table
         .meta_location_generator()
         .gen_snapshot_location(&new_snapshot.snapshot_id, new_snapshot.format_version)?;

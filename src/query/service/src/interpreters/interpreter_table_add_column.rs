@@ -310,8 +310,7 @@ where
 
         let mut new_snapshot_location = None;
         let mut gc_safe_time = None;
-        if let Some(mut new_snapshot) = new_snapshot {
-            new_snapshot.refresh_format_version();
+        if let Some(new_snapshot) = new_snapshot.map(TableSnapshot::with_resolved_format_version) {
             // Persist the snapshot
             gc_safe_time = new_snapshot.timestamp;
             let new_snapshot_loc = fuse_tbl

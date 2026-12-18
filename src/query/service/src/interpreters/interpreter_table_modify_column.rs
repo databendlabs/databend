@@ -1318,7 +1318,7 @@ async fn rewrite_decimal_stats_and_commit(
         new_snapshot.table_statistics_location = Some(location);
     }
 
-    new_snapshot.refresh_format_version();
+    let new_snapshot = new_snapshot.with_resolved_format_version();
     let gc_safe_time = new_snapshot.timestamp;
     let new_snapshot_location = fuse_table
         .meta_location_generator()

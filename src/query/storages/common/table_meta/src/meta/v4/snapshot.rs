@@ -42,6 +42,7 @@ use crate::meta::MetaEncoding;
 use crate::meta::SegmentZoneMapMeta;
 use crate::meta::SnapshotId;
 use crate::meta::Statistics;
+use crate::meta::StatisticsOfColumns;
 use crate::meta::TableMetaTimestamps;
 use crate::meta::Versioned;
 use crate::meta::format::MetaCompression;
@@ -154,20 +155,57 @@ impl LogicalChangeCounters {
 impl TableSnapshot {
     pub const UNMATERIALIZED_STORED_VERSION: FormatVersion = 5;
 
-    pub fn refresh_format_version(&mut self) {
-        let keep_v5 = self.format_version == Self::UNMATERIALIZED_STORED_VERSION
-            && self.summary.block_count > 0
-            && self.schema.fields().iter().any(|f| {
+    fn resolve_format_version(
+        candidate: FormatVersion,
+        schema: &TableSchema,
+        summary: &Statistics,
+    ) -> FormatVersion {
+        let keep_v5 = candidate == Self::UNMATERIALIZED_STORED_VERSION
+            && summary.block_count > 0
+            && schema.fields().iter().any(|f| {
                 matches!(f.computed_expr(), Some(ComputedExpr::Stored(_)))
                     && f.leaf_column_ids()
                         .iter()
-                        .any(|id| !self.summary.col_stats.contains_key(id))
+                        .any(|id| !summary.col_stats.contains_key(id))
             });
-        self.format_version = if keep_v5 {
+        if keep_v5 {
             Self::UNMATERIALIZED_STORED_VERSION
         } else {
             Self::VERSION
+        }
+    }
+
+    pub fn with_format_version(self, candidate: FormatVersion) -> Self {
+        let format_version = Self::resolve_format_version(candidate, &self.schema, &self.summary);
+        Self {
+            format_version,
+            ..self
+        }
+    }
+
+    pub fn with_resolved_format_version(self) -> Self {
+        let candidate = self.format_version;
+        self.with_format_version(candidate)
+    }
+
+    pub fn with_reconciled_stored(
+        self,
+        col_stats: StatisticsOfColumns,
+        all_materialized: bool,
+    ) -> Self {
+        let format_version = if all_materialized {
+            Self::VERSION
+        } else {
+            self.format_version
         };
+        Self {
+            format_version,
+            summary: Statistics {
+                col_stats,
+                ..self.summary
+            },
+            ..self
+        }
     }
 
     /// Note that table_meta_timestamps is not always equal to prev_timestamp.
@@ -244,10 +282,12 @@ impl TableSnapshot {
         let segment_zone_map = prev_snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.segment_zone_map.clone());
-        let mut snapshot = Self {
-            format_version: prev_snapshot
-                .as_ref()
-                .map_or(Self::VERSION, |s| s.format_version),
+        let inherited_version = prev_snapshot
+            .as_ref()
+            .map_or(Self::VERSION, |s| s.format_version);
+        let format_version = Self::resolve_format_version(inherited_version, &schema, &summary);
+        Ok(Self {
+            format_version,
             snapshot_id: uuid_from_date_time(snapshot_timestamp_adjusted),
             timestamp: Some(snapshot_timestamp_adjusted),
             prev_table_seq,
@@ -260,9 +300,7 @@ impl TableSnapshot {
             table_statistics_location,
             logical_change_counters: Some(counters),
             segment_zone_map,
-        };
-        snapshot.refresh_format_version();
-        Ok(snapshot)
+        })
     }
 
     pub fn try_from_previous(

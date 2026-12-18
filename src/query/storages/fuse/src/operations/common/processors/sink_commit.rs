@@ -596,8 +596,6 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             &mut table_statistics,
                             &snapshot,
                         );
-                        let mut snapshot = snapshot;
-                        snapshot.refresh_format_version();
                         let reconciler = if self
                             .snapshot_gen
                             .as_any()
@@ -611,7 +609,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             StoredSnapshotReconciler::try_new(
                                 self.ctx.clone(),
                                 &self.dal,
-                                &mut snapshot,
+                                &snapshot,
                             )?
                         } else {
                             None
@@ -644,14 +642,15 @@ where F: SnapshotGenerator + Send + Sync + 'static
             }
             State::ReconcileStored {
                 logical_delta,
-                mut snapshot,
+                snapshot,
                 table_info,
                 table_statistics,
                 lvt_check,
                 mut reconciler,
                 ..
             } => {
-                if reconciler.process_chunk(&mut snapshot)? {
+                if reconciler.process_chunk(&snapshot)? {
+                    let snapshot = reconciler.into_reconciled(snapshot);
                     self.state = State::TryCommit {
                         logical_delta,
                         data: snapshot.to_bytes()?,

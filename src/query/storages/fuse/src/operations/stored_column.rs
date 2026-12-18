@@ -32,7 +32,6 @@ use databend_common_sql as sql;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta;
-use databend_storages_common_table_meta::meta::Versioned;
 
 use crate::FuseTable;
 use crate::io;
@@ -163,7 +162,7 @@ impl StoredSnapshotReconciler {
     pub fn try_new(
         ctx: Arc<dyn TableContext>,
         dal: &opendal::Operator,
-        snap: &mut meta::TableSnapshot,
+        snap: &meta::TableSnapshot,
     ) -> Result<Option<Self>> {
         if snap.format_version != meta::TableSnapshot::UNMATERIALIZED_STORED_VERSION {
             return Ok(None);
@@ -173,7 +172,6 @@ impl StoredSnapshotReconciler {
             .filter(|id| !snap.summary.col_stats.contains_key(id))
             .collect();
         if snap.summary.block_count == 0 || missing.is_empty() {
-            snap.format_version = meta::TableSnapshot::VERSION;
             return Ok(None);
         }
         let chunk = (ctx.get_settings().get_max_threads()? as usize).max(1) * 4;
@@ -205,7 +203,7 @@ impl StoredSnapshotReconciler {
     }
 
     /// Processes fetched segments on a Sync CPU thread; returns `true` once reconciliation finishes.
-    pub fn process_chunk(&mut self, snap: &mut meta::TableSnapshot) -> Result<bool> {
+    pub fn process_chunk(&mut self, snap: &meta::TableSnapshot) -> Result<bool> {
         for seg in std::mem::take(&mut self.batch) {
             if seg.summary.row_count == 0 {
                 continue;
@@ -236,21 +234,20 @@ impl StoredSnapshotReconciler {
                 return Ok(true);
             }
         }
-        if self.next_seg < snap.segments.len() {
-            return Ok(false);
-        }
-        for (id, acc) in std::mem::take(&mut self.stats_acc) {
+        Ok(self.next_seg >= snap.segments.len())
+    }
+
+    pub fn into_reconciled(self, snap: meta::TableSnapshot) -> meta::TableSnapshot {
+        let mut col_stats = snap.summary.col_stats.clone();
+        for (id, acc) in self.stats_acc {
             if !acc.is_empty() {
-                snap.summary.col_stats.insert(
+                col_stats.insert(
                     id,
                     crate::statistics::reducers::reduce_column_statistics(&acc),
                 );
             }
         }
-        if self.all_materialized {
-            snap.format_version = meta::TableSnapshot::VERSION;
-        }
-        Ok(true)
+        snap.with_reconciled_stored(col_stats, self.all_materialized)
     }
 }
 
@@ -563,7 +560,7 @@ impl pipe::Processor for StoredColumnRefreshProcessor {
             .map_err(|e| e.with_context("building stored column group"))?;
         let rows = w.bm.row_count as usize;
         let (reader, builder) = &self.cache[&w.out_idx];
-        let mut block = reader.deserialize_parquet_files(
+        let raw_block = reader.deserialize_parquet_files(
             rows,
             &w.bm.data_files(),
             res.columns_chunks()?,
@@ -571,22 +568,24 @@ impl pipe::Processor for StoredColumnRefreshProcessor {
             None,
         )?;
         let pv = ProgressValues {
-            rows: block.num_rows(),
-            bytes: block.memory_size(),
+            rows: raw_block.num_rows(),
+            bytes: raw_block.memory_size(),
         };
         cfg.ctx.get_scan_progress().incr(&pv);
 
-        if w.need_origin
+        let block = if w.need_origin
             && let Some(sc) = &cfg.stream_ctx
         {
-            let n = block.num_columns();
+            let n = raw_block.num_columns();
             let meta = plan::gen_mutation_stream_meta(None, &w.bm.location.0)?;
-            let tail = expr::DataBlock::new(block.columns()[n - 3..].to_vec(), rows);
+            let tail = expr::DataBlock::new(raw_block.columns()[n - 3..].to_vec(), rows);
             let mat = sc.apply(tail, &meta)?;
-            let mut cols = block.columns().to_vec();
+            let mut cols = raw_block.columns().to_vec();
             cols.splice(n - 3.., mat.columns().iter().cloned());
-            block = expr::DataBlock::new(cols, rows);
-        }
+            expr::DataBlock::new(cols, rows)
+        } else {
+            raw_block
+        };
 
         let ser = builder.build(block, |data_block, _| {
             Ok(ClusterStatsState {

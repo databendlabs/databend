@@ -829,7 +829,7 @@ impl CreateTableInterpreter {
             .await?
             .filter(|statistics| statistics.is_fresh_for(snapshot))
             .and_then(|_| snapshot.table_statistics_location.clone());
-        let mut anchor = TableSnapshot::try_new(
+        let anchor = TableSnapshot::try_new(
             None,
             None,
             staged_table_meta.schema.as_ref().clone(),
@@ -838,9 +838,8 @@ impl CreateTableInterpreter {
             cluster_key_info,
             statistics_location,
             TableMetaTimestamps::new(None, Duration::zero()),
-        )?;
-        anchor.format_version = snapshot.format_version;
-        anchor.refresh_format_version();
+        )?
+        .with_format_version(snapshot.format_version);
         let anchor_location = target
             .meta_location_generator()
             .gen_snapshot_location(&anchor.snapshot_id, anchor.format_version)?;

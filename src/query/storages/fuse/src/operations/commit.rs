@@ -167,12 +167,11 @@ impl FuseTable {
         ctx: &dyn TableContext,
         table_info: &TableInfo,
         location_generator: &TableMetaLocationGenerator,
-        mut snapshot: TableSnapshot,
+        snapshot: TableSnapshot,
         table_statistics: Option<TableSnapshotStatistics>,
         copied_files: &Option<UpsertTableCopiedFileReq>,
         operator: &Operator,
     ) -> Result<()> {
-        snapshot.refresh_format_version();
         let snapshot_location = location_generator
             .gen_snapshot_location(&snapshot.snapshot_id, snapshot.format_version)?;
         let need_to_save_statistics =

@@ -343,7 +343,7 @@ mod tests {
         }
 
         // current version allowed
-        let mut snapshot = TableSnapshot::try_new(
+        let snapshot = TableSnapshot::try_new(
             None,
             None,
             TableSchema::default(),
@@ -358,14 +358,43 @@ mod tests {
         snapshot.marshal().unwrap();
 
         // V5 (unmaterialized STORED column) roundtrips cleanly and downgrades to V4 once empty/materialized
-        snapshot.format_version = TableSnapshot::UNMATERIALIZED_STORED_VERSION;
-        let bytes = snapshot.marshal().unwrap();
+        let stored_field = databend_common_expression::TableField::new(
+            "s",
+            databend_common_expression::TableDataType::Number(
+                databend_common_expression::types::NumberDataType::Int32,
+            ),
+        )
+        .with_computed_expr(Some(databend_common_expression::ComputedExpr::Stored(
+            "1".to_string(),
+        )));
+        let v5_schema = TableSchema::new(vec![stored_field]);
+        let v5_summary = Statistics {
+            block_count: 1,
+            ..Default::default()
+        };
+        let v5_snapshot = TableSnapshot::try_new(
+            None,
+            None,
+            v5_schema,
+            v5_summary,
+            vec![],
+            None,
+            None,
+            TableMetaTimestamps::new(None, Duration::hours(1)),
+        )
+        .unwrap()
+        .with_format_version(TableSnapshot::UNMATERIALIZED_STORED_VERSION);
+        assert_eq!(
+            v5_snapshot.format_version,
+            TableSnapshot::UNMATERIALIZED_STORED_VERSION
+        );
+        let bytes = v5_snapshot.marshal().unwrap();
         let decoded = TableSnapshot::from_slice(&bytes).unwrap();
         assert_eq!(
             decoded.format_version,
             TableSnapshot::UNMATERIALIZED_STORED_VERSION
         );
-        snapshot.refresh_format_version();
-        assert_eq!(snapshot.format_version, TableSnapshot::VERSION);
+        let reconciled = v5_snapshot.with_reconciled_stored(Default::default(), true);
+        assert_eq!(reconciled.format_version, TableSnapshot::VERSION);
     }
 }

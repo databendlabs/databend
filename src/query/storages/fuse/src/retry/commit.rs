@@ -388,7 +388,24 @@ async fn try_rebuild_req(
             None => merged_snapshot.invalidate_logical_change_counters(),
         }
         merged_snapshot.ensure_segments_unique()?;
-        merged_snapshot.refresh_format_version();
+        let has_unmaterialized_stored = new_snapshot.as_ref().is_some_and(|txn_snap| {
+            txn_snap.summary.block_count > 0
+                && latest_table.schema().fields().iter().any(|f| {
+                    matches!(
+                        f.computed_expr(),
+                        Some(databend_common_expression::ComputedExpr::Stored(_))
+                    ) && txn_snap
+                        .schema
+                        .fields()
+                        .iter()
+                        .all(|tf| tf.column_id != f.column_id)
+                })
+        });
+        let merged_snapshot = if has_unmaterialized_stored {
+            merged_snapshot.with_format_version(TableSnapshot::UNMATERIALIZED_STORED_VERSION)
+        } else {
+            merged_snapshot
+        };
 
         // write snapshot
         let dal = latest_table.get_operator();

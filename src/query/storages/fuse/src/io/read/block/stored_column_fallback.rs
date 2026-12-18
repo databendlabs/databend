@@ -235,18 +235,20 @@ impl StoredColumnFallback {
                 let all = d.leaves.iter().all(|id| lookup(id).is_some());
                 let val = match all.then(|| lookup(&d.leaves[0])).flatten() {
                     Some(DataItem::ColumnArray(c)) => {
-                        let mut v = match &c.0 {
+                        let base = match &c.0 {
                             CachedColumnArray::Arrow(a) => {
                                 expr::Value::from_arrow_rs(a.clone(), &d.data_type)?
                             }
                             CachedColumnArray::Column(c) => expr::Value::Column(c.clone()),
                         };
-                        if let Some(sel) = selection {
-                            let mut vis = expr::FilterVisitor::new(&sel.bitmap);
-                            vis.visit_value(v)?;
-                            v = vis.take_result().unwrap();
+                        match selection {
+                            Some(sel) => {
+                                let mut vis = expr::FilterVisitor::new(&sel.bitmap);
+                                vis.visit_value(base)?;
+                                vis.take_result().unwrap()
+                            }
+                            None => base,
                         }
-                        v
                     }
                     Some(DataItem::RawData(_)) => {
                         let arr = column_by_name(batch, std::slice::from_ref(&d.name));
@@ -259,11 +261,13 @@ impl StoredColumnFallback {
                 }));
             }
             let input = expr::DataBlock::new(dep_entries, num_rows);
-            let mut val = expr::Evaluator::new(&input, &self.func_ctx, &BUILTIN_FUNCTIONS)
+            let raw = expr::Evaluator::new(&input, &self.func_ctx, &BUILTIN_FUNCTIONS)
                 .run(&t.compiled.expr)?;
-            if !t.inner_path.is_empty() {
-                val = extract_inner_tuple_value(val, &t.inner_path)?;
-            }
+            let val = if t.inner_path.is_empty() {
+                raw
+            } else {
+                extract_inner_tuple_value(raw, &t.inner_path)?
+            };
             entries[t.proj_idx] = expr::BlockEntry::new(val, || (t.output_type.clone(), num_rows));
         }
         Ok(())
@@ -300,43 +304,32 @@ fn compile_stored_expr(
 }
 
 fn extract_inner_tuple_value(
-    mut val: expr::Value<expr::types::AnyType>,
+    val: expr::Value<expr::types::AnyType>,
     path: &[usize],
 ) -> Result<expr::Value<expr::types::AnyType>> {
     use expr::Column as C;
     use expr::Scalar as S;
     use expr::Value as V;
-    fn take<T>(mut fs: Vec<T>, i: usize) -> Result<T> {
-        if i >= fs.len() {
-            return Err(ErrorCode::Internal(format!(
-                "Tuple subfield {i} out of bounds"
-            )));
+    let nth = |i: usize| ErrorCode::Internal(format!("Tuple subfield {i} out of bounds"));
+    path.iter().try_fold(val, |cur, &i| match cur {
+        V::Scalar(S::Null) | V::Column(C::Null { .. }) => Ok(cur),
+        V::Scalar(S::Tuple(f)) => f.into_iter().nth(i).map(V::Scalar).ok_or_else(|| nth(i)),
+        V::Column(C::Tuple(f)) => f.into_iter().nth(i).map(V::Column).ok_or_else(|| nth(i)),
+        V::Column(C::Nullable(n)) => {
+            let (C::Tuple(f), v) = n.destructure() else {
+                return Err(ErrorCode::Internal("Expected tuple inside nullable"));
+            };
+            let sub = f.into_iter().nth(i).ok_or_else(|| nth(i))?;
+            Ok(V::Column(match sub {
+                C::Nullable(mut inner) => {
+                    inner.merge_validity(&v);
+                    C::Nullable(inner)
+                }
+                o => C::Nullable(Box::new(expr::types::nullable::NullableColumn::new(o, v))),
+            }))
         }
-        Ok(fs.swap_remove(i))
-    }
-    for &i in path {
-        val = match val {
-            V::Scalar(S::Null) | V::Column(C::Null { .. }) => val,
-            V::Scalar(S::Tuple(f)) => V::Scalar(take(f, i)?),
-            V::Column(C::Tuple(f)) => V::Column(take(f, i)?),
-            V::Column(C::Nullable(n)) => {
-                let (C::Tuple(f), v) = n.destructure() else {
-                    return Err(ErrorCode::Internal("Expected tuple inside nullable"));
-                };
-                V::Column(match take(f, i)? {
-                    C::Nullable(mut inner) => {
-                        inner.merge_validity(&v);
-                        C::Nullable(inner)
-                    }
-                    o => C::Nullable(Box::new(expr::types::nullable::NullableColumn::new(o, v))),
-                })
-            }
-            other => {
-                return Err(ErrorCode::Internal(format!(
-                    "Expected tuple value, got {other:?}"
-                )));
-            }
-        };
-    }
-    Ok(val)
+        other => Err(ErrorCode::Internal(format!(
+            "Expected tuple value, got {other:?}"
+        ))),
+    })
 }

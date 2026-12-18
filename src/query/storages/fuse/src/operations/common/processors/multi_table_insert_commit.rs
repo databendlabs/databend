@@ -469,8 +469,6 @@ async fn write_new_snapshot_and_build_table_meta(
     snapshot.ensure_segments_unique()?;
     let imperfect_count = snapshot.summary.block_count - snapshot.summary.perfect_block_count;
 
-    let mut snapshot = snapshot;
-    snapshot.refresh_format_version();
     let dal = fuse_table.get_operator();
     let location_generator = &fuse_table.meta_location_generator;
     let location =

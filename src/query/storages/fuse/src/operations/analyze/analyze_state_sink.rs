@@ -604,7 +604,7 @@ impl SinkAnalyzeState {
                     )?,
             );
         }
-        Ok(snapshot)
+        Ok(snapshot.with_resolved_format_version())
     }
 
     /// The statistics file to write alongside the snapshot, if anything in it is wanted.
