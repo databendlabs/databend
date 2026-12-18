@@ -76,6 +76,7 @@ impl BlockReadContext {
         let (extra, adjusted) = self
             .stored_fallback()
             .map(|fb| fb.extra_io_for_files(files, self.project_indices(), ignore_column_ids))
+            .transpose()?
             .unwrap_or_default();
         let ignore = adjusted.as_ref().map_or(ignore_column_ids, |_| &adjusted);
         if let [file] = files {

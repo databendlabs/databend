@@ -70,6 +70,7 @@ use crate::operations::CommitMeta;
 use crate::operations::ConflictResolveContext;
 use crate::operations::MutationGenerator;
 use crate::operations::SnapshotGenerator;
+use crate::operations::StoredSnapshotReconciler;
 use crate::operations::TruncateGenerator;
 use crate::operations::set_backoff;
 use crate::operations::set_compaction_num_block_hint;
@@ -85,6 +86,15 @@ enum State {
         table_stats_gen: TableStatsGenerator,
         cluster_key_info: Option<ClusterKeyInfo>,
         table_info: TableInfo,
+    },
+    ReconcileStored {
+        logical_delta: (u64, u64),
+        snapshot: TableSnapshot,
+        table_info: TableInfo,
+        table_statistics: Option<TableSnapshotStatistics>,
+        lvt_check: Option<TableLvtCheck>,
+        reconciler: Box<StoredSnapshotReconciler>,
+        need_read: bool,
     },
     TryCommit {
         logical_delta: (u64, u64),
@@ -480,14 +490,25 @@ where F: SnapshotGenerator + Send + Sync + 'static
     fn event(&mut self) -> Result<Event> {
         if matches!(
             &self.state,
-            State::GenerateSnapshot { .. } | State::Abort(_)
+            State::GenerateSnapshot { .. }
+                | State::ReconcileStored {
+                    need_read: false,
+                    ..
+                }
+                | State::Abort(_)
         ) {
             return Ok(Event::Sync);
         }
 
         if matches!(
             &self.state,
-            State::FillDefault | State::TryCommit { .. } | State::RefreshTable
+            State::FillDefault
+                | State::ReconcileStored {
+                    need_read: true,
+                    ..
+                }
+                | State::TryCommit { .. }
+                | State::RefreshTable
         ) {
             return Ok(Event::Async);
         }
@@ -577,18 +598,78 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         );
                         let mut snapshot = snapshot;
                         snapshot.refresh_format_version();
-                        self.state = State::TryCommit {
-                            logical_delta,
-                            data: snapshot.to_bytes()?,
-                            snapshot,
-                            table_info,
-                            table_statistics,
-                            lvt_check,
+                        let reconciler = if self
+                            .snapshot_gen
+                            .as_any()
+                            .downcast_ref::<MutationGenerator>()
+                            .is_some_and(|g| {
+                                !matches!(
+                                    g.mutation_kind,
+                                    MutationKind::Insert | MutationKind::Replace
+                                )
+                            }) {
+                            StoredSnapshotReconciler::try_new(
+                                self.ctx.clone(),
+                                &self.dal,
+                                &mut snapshot,
+                            )?
+                        } else {
+                            None
                         };
+                        if let Some(reconciler) = reconciler {
+                            self.state = State::ReconcileStored {
+                                logical_delta,
+                                snapshot,
+                                table_info,
+                                table_statistics,
+                                lvt_check,
+                                reconciler: Box::new(reconciler),
+                                need_read: true,
+                            };
+                        } else {
+                            self.state = State::TryCommit {
+                                logical_delta,
+                                data: snapshot.to_bytes()?,
+                                snapshot,
+                                table_info,
+                                table_statistics,
+                                lvt_check,
+                            };
+                        }
                     }
                     Err(e) => {
                         self.state = State::Abort(e);
                     }
+                }
+            }
+            State::ReconcileStored {
+                logical_delta,
+                mut snapshot,
+                table_info,
+                table_statistics,
+                lvt_check,
+                mut reconciler,
+                ..
+            } => {
+                if reconciler.process_chunk(&mut snapshot)? {
+                    self.state = State::TryCommit {
+                        logical_delta,
+                        data: snapshot.to_bytes()?,
+                        snapshot,
+                        table_info,
+                        table_statistics,
+                        lvt_check,
+                    };
+                } else {
+                    self.state = State::ReconcileStored {
+                        logical_delta,
+                        snapshot,
+                        table_info,
+                        table_statistics,
+                        lvt_check,
+                        reconciler,
+                        need_read: true,
+                    };
                 }
             }
             State::Abort(e) => {
@@ -690,35 +771,35 @@ where F: SnapshotGenerator + Send + Sync + 'static
                     };
                 }
             }
+            State::ReconcileStored {
+                logical_delta,
+                snapshot,
+                table_info,
+                table_statistics,
+                lvt_check,
+                mut reconciler,
+                ..
+            } => {
+                reconciler.read_next_chunk(&snapshot).await?;
+                self.state = State::ReconcileStored {
+                    logical_delta,
+                    snapshot,
+                    table_info,
+                    table_statistics,
+                    lvt_check,
+                    reconciler,
+                    need_read: false,
+                };
+            }
             State::TryCommit {
                 logical_delta,
-                mut data,
-                mut snapshot,
+                data,
+                snapshot,
                 table_info,
                 table_statistics,
                 lvt_check,
             } => {
                 snapshot.ensure_segments_unique()?;
-                if snapshot.format_version == TableSnapshot::UNMATERIALIZED_STORED_VERSION
-                    && self
-                        .snapshot_gen
-                        .as_any()
-                        .downcast_ref::<MutationGenerator>()
-                        .is_some_and(|g| {
-                            !matches!(
-                                g.mutation_kind,
-                                MutationKind::Insert | MutationKind::Replace
-                            )
-                        })
-                    && crate::operations::reconcile_stored_snapshot_stats(
-                        self.ctx.clone(),
-                        &self.dal,
-                        &mut snapshot,
-                    )
-                    .await?
-                {
-                    data = snapshot.to_bytes()?;
-                }
                 let location = self
                     .location_gen
                     .gen_snapshot_location(&snapshot.snapshot_id, snapshot.format_version)?;

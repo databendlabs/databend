@@ -379,14 +379,16 @@ impl BlockReader {
     pub(crate) fn missing_stored_dep_column_ids(
         &self,
         part: &FuseBlockPartInfo,
-    ) -> HashSet<ColumnId> {
-        self.stored_fallback
-            .as_deref()
-            .map_or_else(HashSet::new, |fb| {
+    ) -> Result<HashSet<ColumnId>> {
+        self.stored_fallback.as_deref().map_or_else(
+            || Ok(HashSet::new()),
+            |fb| {
                 let files = part.data_files();
-                fb.missing_with_deps(|id| files.iter().any(|f| f.col_metas.contains_key(id)))
-                    .1
-            })
+                Ok(fb
+                    .missing_with_deps(|id| files.iter().any(|f| f.col_metas.contains_key(id)))?
+                    .1)
+            },
+        )
     }
 }
 

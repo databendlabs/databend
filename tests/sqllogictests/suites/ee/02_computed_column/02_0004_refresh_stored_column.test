@@ -53,7 +53,7 @@ SELECT format_version, snapshot_location LIKE '%_v4.mpk' FROM fuse_snapshot('tes
 
 ## ADD COLUMN ... STORED is metadata-only (does not rewrite existing blocks, bumps snapshot to V5).
 statement ok
-ALTER TABLE t1 ADD COLUMN k STRING NOT NULL AS (coalesce(payload['k']::STRING, '')) STORED
+ALTER TABLE t1 ADD COLUMN k STRING AS (payload['k']::STRING) STORED
 
 query IB
 SELECT format_version, snapshot_location LIKE '%_v5.mpk' FROM fuse_snapshot('test_refresh_stored_column', 't1') LIMIT 1
@@ -66,7 +66,7 @@ JOIN pre_blocks p ON b.block_location = p.block_location
 ----
 3
 
-## Read-time per-block fallback: full scan, prewhere filter, default_stats guard (NOT NULL '' default),
+## Read-time per-block fallback: full scan, prewhere filter, default_stats guard (NULL default),
 ## length-only + stored, and join.
 query ITTT
 SELECT id, k, note, payload['k']::STRING FROM t1 ORDER BY id
@@ -86,7 +86,7 @@ SELECT id, k FROM t1 WHERE k = 'alpha' ORDER BY id
 6 alpha
 
 query I
-SELECT count(*) FROM t1 WHERE k = ''
+SELECT count(*) FROM t1 WHERE k IS NULL
 ----
 0
 
@@ -851,6 +851,118 @@ query IIT
 SELECT id, h, tag FROM t_cluster_stored WHERE h = 0
 ----
 1 0 t1
+
+## 15. Sequential REFRESH (no column list) -> ADD STORED COLUMN -> REFRESH -> verify _cg/ materialization
+## via fuse_column + mixed split/native blocks + pre-existing stored col + DROP STORED + MySQL dialect read.
+statement ok
+CREATE TABLE t_seq (id INT, payload VARIANT)
+
+statement ok
+INSERT INTO t_seq VALUES (1, '{"a": 10, "b": 20, "c": 30}'), (2, '{"a": 30, "b": 40, "c": 50}')
+
+statement ok
+ALTER TABLE t_seq ADD COLUMN s1 INT AS (payload['a']::INT) STORED
+
+query I
+REFRESH STORED COLUMN ON t_seq
+----
+1
+
+statement ok
+ALTER TABLE t_seq ADD COLUMN s2 INT AS (payload['b']::INT) STORED
+
+query I
+REFRESH STORED COLUMN ON t_seq
+----
+1
+
+query TB
+SELECT column_name, block_location LIKE '%/_cg/%' FROM fuse_column('test_refresh_stored_column', 't_seq')
+WHERE column_name IN ('s1', 's2') ORDER BY column_name
+----
+s1 1
+s2 1
+
+## Insert a new native block after split refresh, add s3, and refresh both blocks.
+statement ok
+INSERT INTO t_seq VALUES (3, '{"a": 50, "b": 60, "c": 70}')
+
+statement ok
+ALTER TABLE t_seq ADD COLUMN s3 INT AS (payload['c']::INT) STORED
+
+query I
+REFRESH STORED COLUMN ON t_seq
+----
+2
+
+query TI
+SELECT column_name, count(*) FROM fuse_column('test_refresh_stored_column', 't_seq')
+WHERE column_name IN ('s1', 's2', 's3') AND bytes_compressed > 0
+GROUP BY column_name ORDER BY column_name
+----
+s1 2
+s2 2
+s3 2
+
+statement ok
+ALTER TABLE t_seq MODIFY COLUMN s2 DROP STORED
+
+statement ok
+ALTER TABLE t_seq MODIFY COLUMN s3 DROP STORED
+
+query IIII
+SELECT id, s1, s2, s3 FROM t_seq ORDER BY id
+----
+1 10 20 30
+2 30 40 50
+3 50 60 70
+
+statement ok
+SET sql_dialect = 'MySQL'
+
+query IIII
+SELECT id, s1, s2, s3 FROM t_seq ORDER BY id
+----
+1 10 20 30
+2 30 40 50
+3 50 60 70
+
+statement ok
+SET sql_dialect = 'PostgreSQL'
+
+## Pre-existing STORED col -> no-op REFRESH -> ADD new STORED col -> REFRESH materializes new col.
+statement ok
+CREATE TABLE t_seq_pre (id INT, payload VARIANT, s1 INT AS (payload['a']::INT) STORED)
+
+statement ok
+INSERT INTO t_seq_pre (id, payload) VALUES (1, '{"a": 1, "b": 2}')
+
+query I
+REFRESH STORED COLUMN ON t_seq_pre
+----
+0
+
+statement ok
+ALTER TABLE t_seq_pre ADD COLUMN s2 INT AS (payload['b']::INT) STORED
+
+query I
+REFRESH STORED COLUMN ON t_seq_pre
+----
+1
+
+query TB
+SELECT column_name, block_location LIKE '%/_cg/%' FROM fuse_column('test_refresh_stored_column', 't_seq_pre')
+WHERE column_name = 's2'
+----
+s2 1
+
+statement ok
+ALTER TABLE t_seq_pre MODIFY COLUMN s2 DROP STORED
+
+query III
+SELECT id, s1, s2 FROM t_seq_pre
+----
+1 1 2
 
 statement ok
 USE default

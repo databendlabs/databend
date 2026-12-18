@@ -147,72 +147,111 @@ pub async fn count_unmaterialized_blocks(
     Ok(missing)
 }
 
-/// Restores complete snapshot `col_stats` for materialized `STORED` columns and downgrades
-/// snapshot V5 back to V4 once every block physically stores every `STORED` column.
-pub async fn reconcile_stored_snapshot_stats(
-    ctx: Arc<dyn TableContext>,
-    dal: &opendal::Operator,
-    snap: &mut meta::TableSnapshot,
-) -> Result<bool> {
-    let missing: Vec<_> = stored_leaf_column_ids(&snap.schema)
-        .into_iter()
-        .filter(|id| !snap.summary.col_stats.contains_key(id))
-        .collect();
-    if snap.summary.block_count == 0 || missing.is_empty() {
-        let changed = snap.format_version != meta::TableSnapshot::VERSION;
-        snap.format_version = meta::TableSnapshot::VERSION;
-        return Ok(changed);
+/// Two-phase (Async read / Sync decode) reconciler that restores complete snapshot `col_stats`
+/// for materialized `STORED` columns and downgrades snapshot V5 -> V4 off `GlobalIORuntime`.
+pub struct StoredSnapshotReconciler {
+    missing: Vec<ColumnId>,
+    stats_acc: HashMap<ColumnId, Vec<meta::ColumnStatistics>>,
+    all_materialized: bool,
+    next_seg: usize,
+    chunk: usize,
+    seg_io: io::SegmentsIO,
+    batch: Vec<Arc<meta::CompactSegmentInfo>>,
+}
+
+impl StoredSnapshotReconciler {
+    pub fn try_new(
+        ctx: Arc<dyn TableContext>,
+        dal: &opendal::Operator,
+        snap: &mut meta::TableSnapshot,
+    ) -> Result<Option<Self>> {
+        if snap.format_version != meta::TableSnapshot::UNMATERIALIZED_STORED_VERSION {
+            return Ok(None);
+        }
+        let missing: Vec<_> = stored_leaf_column_ids(&snap.schema)
+            .into_iter()
+            .filter(|id| !snap.summary.col_stats.contains_key(id))
+            .collect();
+        if snap.summary.block_count == 0 || missing.is_empty() {
+            snap.format_version = meta::TableSnapshot::VERSION;
+            return Ok(None);
+        }
+        let chunk = (ctx.get_settings().get_max_threads()? as usize).max(1) * 4;
+        let seg_io = io::SegmentsIO::create(ctx, dal.clone(), Arc::new(snap.schema.clone()));
+        let stats_acc = missing.iter().map(|&id| (id, Vec::new())).collect();
+        Ok(Some(Self {
+            missing,
+            stats_acc,
+            all_materialized: true,
+            next_seg: 0,
+            chunk,
+            seg_io,
+            batch: Vec::new(),
+        }))
     }
-    let chunk = (ctx.get_settings().get_max_threads()? as usize).max(1) * 4;
-    let seg_io = io::SegmentsIO::create(ctx, dal.clone(), Arc::new(snap.schema.clone()));
-    let mut stats_acc: HashMap<ColumnId, Vec<meta::ColumnStatistics>> =
-        missing.iter().map(|&id| (id, Vec::new())).collect();
-    let mut all_materialized = true;
-    'outer: for locs in snap.segments.chunks(chunk) {
-        let segs = seg_io
+
+    #[async_backtrace::framed]
+    pub async fn read_next_chunk(&mut self, snap: &meta::TableSnapshot) -> Result<()> {
+        let end = (self.next_seg + self.chunk).min(snap.segments.len());
+        let locs = &snap.segments[self.next_seg..end];
+        self.next_seg = end;
+        self.batch = self
+            .seg_io
             .read_segments::<Arc<meta::CompactSegmentInfo>>(locs, CachePolicy::READ_ONLY)
-            .await?;
-        for seg in segs {
-            let seg = seg?;
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(())
+    }
+
+    /// Processes fetched segments on a Sync CPU thread; returns `true` once reconciliation finishes.
+    pub fn process_chunk(&mut self, snap: &mut meta::TableSnapshot) -> Result<bool> {
+        for seg in std::mem::take(&mut self.batch) {
             if seg.summary.row_count == 0 {
                 continue;
             }
-            stats_acc.retain(|id, acc| match seg.summary.col_stats.get(id) {
-                Some(s) => {
-                    acc.push(s.clone());
-                    true
-                }
-                None => false,
-            });
-            if all_materialized {
+            self.stats_acc
+                .retain(|id, acc| match seg.summary.col_stats.get(id) {
+                    Some(s) => {
+                        acc.push(s.clone());
+                        true
+                    }
+                    None => false,
+                });
+            if self.all_materialized
+                && self
+                    .missing
+                    .iter()
+                    .any(|id| !seg.summary.col_stats.contains_key(id))
+            {
                 let bms = seg.block_metas()?;
-                if missing.iter().any(|id| {
+                if self.missing.iter().any(|id| {
                     !seg.summary.col_stats.contains_key(id)
                         && bms.iter().any(|b| b.column_meta(id).is_none())
                 }) {
-                    all_materialized = false;
+                    self.all_materialized = false;
                 }
             }
-            if stats_acc.is_empty() && !all_materialized {
-                break 'outer;
+            if self.stats_acc.is_empty() && !self.all_materialized {
+                return Ok(true);
             }
         }
-    }
-    let mut changed = false;
-    for (id, acc) in stats_acc {
-        if !acc.is_empty() {
-            snap.summary.col_stats.insert(
-                id,
-                crate::statistics::reducers::reduce_column_statistics(&acc),
-            );
-            changed = true;
+        if self.next_seg < snap.segments.len() {
+            return Ok(false);
         }
+        for (id, acc) in std::mem::take(&mut self.stats_acc) {
+            if !acc.is_empty() {
+                snap.summary.col_stats.insert(
+                    id,
+                    crate::statistics::reducers::reduce_column_statistics(&acc),
+                );
+            }
+        }
+        if self.all_materialized {
+            snap.format_version = meta::TableSnapshot::VERSION;
+        }
+        Ok(true)
     }
-    if all_materialized {
-        snap.format_version = meta::TableSnapshot::VERSION;
-        changed = true;
-    }
-    Ok(changed)
 }
 
 fn secondary_coalesce_ids(
@@ -286,10 +325,6 @@ pub async fn plan_refresh_stored_column(
 
     let ct = table.change_tracking_enabled();
     let table_meta_timestamps = ctx.get_table_meta_timestamps(table, Some(snapshot.clone()))?;
-    let expected_stored_columns = targets
-        .iter()
-        .filter_map(|f| stored_sql(f).map(|s| (f.column_id(), s.to_string())))
-        .collect();
 
     let (seg_filter, blk_filter) = match &location_selection {
         Some(sql::plans::RefreshSelection::SegmentLocation(l)) => (Some(l.as_str()), None),
@@ -327,7 +362,8 @@ pub async fn plan_refresh_stored_column(
         threads * 2
     };
 
-    let (mut parts, mut matched_block): (Vec<plan::PartInfoPtr>, _) = (Vec::new(), false);
+    let (mut parts, mut matched_block, mut touched_ids): (Vec<plan::PartInfoPtr>, _, HashSet<_>) =
+        (Vec::new(), false, HashSet::new());
     'outer: for seg_chunk in seg_locs.chunks(chunk_size) {
         ctx.check_aborting()
             .map_err(|e| e.with_context("planning REFRESH STORED COLUMN"))?;
@@ -350,6 +386,8 @@ pub async fn plan_refresh_stored_column(
                 continue;
             }
             let coalesce_column_ids = secondary_coalesce_ids(&schema, &bm, &target_ids);
+            touched_ids.extend(target_ids.iter().copied());
+            touched_ids.extend(coalesce_column_ids.iter().copied());
             let need_origin = ct
                 && bm
                     .col_stats
@@ -379,6 +417,12 @@ pub async fn plan_refresh_stored_column(
             "block_location '{loc}' not found"
         )));
     }
+    let expected_stored_columns = schema
+        .fields()
+        .iter()
+        .filter(|f| touched_ids.contains(&f.column_id()))
+        .filter_map(|f| stored_sql(f).map(|s| (f.column_id(), s.to_string())))
+        .collect();
     Ok((!parts.is_empty()).then(|| PlannedStoredColumnRefresh {
         snapshot,
         parts: plan::Partitions::create(plan::PartitionsShuffleKind::Mod, parts),

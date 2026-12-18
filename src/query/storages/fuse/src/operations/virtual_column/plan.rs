@@ -338,7 +338,7 @@ fn estimated_sample_bytes(
 ) -> usize {
     let compressed: u64 = source_column_ids
         .iter()
-        .filter_map(|id| bm.col_metas.get(id))
+        .filter_map(|id| bm.column_meta(id))
         .map(|meta| meta.offset_length().1)
         .sum();
     let decoded: u64 = source_column_ids
@@ -350,7 +350,7 @@ fn estimated_sample_bytes(
     let defaults: u64 = source_column_ids
         .iter()
         .zip(default_scalar_bytes)
-        .filter(|(id, _)| !bm.col_metas.contains_key(id))
+        .filter(|(id, _)| bm.column_meta(id).is_none())
         .map(|(_, bytes)| *bytes as u64)
         .sum();
     (compressed + decoded + defaults) as usize
