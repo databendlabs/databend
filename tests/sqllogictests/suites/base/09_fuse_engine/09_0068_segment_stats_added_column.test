@@ -162,7 +162,7 @@ EXPLAIN SELECT id FROM t_tz WHERE ts = '2030-01-01 00:00:00'
 ----
 <slt:ignore>range pruning: 1 to 0<slt:ignore>
 
-# ADD COLUMN with a non-deterministic default rewrites every row by UPDATE: the
+# ADD COLUMN with a per-row default rewrites every row by UPDATE: the
 # snapshot takes the statistics of the rewritten rows.
 statement ok
 CREATE TABLE t_rewrite (id INT) ENABLE_AUTO_ANALYZE = 0

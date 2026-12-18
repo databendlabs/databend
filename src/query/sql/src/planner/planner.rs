@@ -487,7 +487,7 @@ impl Planner {
 
     /// Whether to optimize a statement for distributed execution: it runs on a cluster of more
     /// than one node, and neither the caller nor `enforce_local` keeps it on this node.
-    fn enable_distributed_optimization(
+    pub(super) fn enable_distributed_optimization(
         &self,
         force_disable_distributed_optimization: bool,
     ) -> Result<bool> {

@@ -84,7 +84,9 @@ ALTER TABLE policy_ddl_t ADD COLUMN another STRING AS (upper(other)) STORED
 statement ok
 DROP TABLE policy_ddl_t
 
-# Rewriting an unrelated column must not persist masks or remove hidden rows.
+# A rewrite reads the stored data, as RECLUSTER does: it keeps the masked values and the rows
+# a row access policy hides. So does the UPDATE that fills a column added with a per-row
+# default.
 statement ok
 CREATE TABLE policy_ddl_t(secret STRING, other STRING, n INT)
 
@@ -94,7 +96,7 @@ INSERT INTO policy_ddl_t VALUES ('a', 'x', 1), ('b', 'y', 2)
 statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_mask
 
-statement error Cannot rewrite table .* with a masking policy or row access policy attached
+statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
 
 # Adding a stored column depending only on unmasked columns is metadata-only and does not rewrite masked rows.
@@ -110,66 +112,95 @@ SELECT * FROM policy_ddl_t ORDER BY n
 *** x 1 x 1
 *** y 2 y 1
 
-statement ok
-ALTER TABLE policy_ddl_t DROP COLUMN copied
-
-# A default reads no column, so a mask does not stop filling it in every row.
+# A default reads no column: the old rows read one value of now() under a mask too.
 statement ok
 ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
 
-# Check secret after removing the mask: if the UPDATE wrote '***' back to storage,
-# we would still see '***' instead of the original 'a' and 'b'.
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN token STRING DEFAULT uuid()
+
+# Check secret after removing the mask: a rewrite that stored '***' would still show it
+# instead of the original 'a' and 'b'.
 statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN secret UNSET MASKING POLICY
 
 # A fixed lower bound rejects NULL and epoch timestamps without hard-coding now().
-query TB
-SELECT secret, ts > '2020-01-01 00:00:00'::TIMESTAMP FROM policy_ddl_t ORDER BY n
+query TBB
+SELECT secret, ts > '2020-01-01 00:00:00'::TIMESTAMP, token IS NOT NULL FROM policy_ddl_t ORDER BY n
 ----
-a 1
-b 1
+a 1 1
+b 1 1
 
 statement ok
 ALTER TABLE policy_ddl_t DROP COLUMN ts
 
 statement ok
+ALTER TABLE policy_ddl_t DROP COLUMN token
+
+statement ok
 ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (other)
 
-statement error Cannot rewrite table .* with a masking policy or row access policy attached
-ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
-
-# Metadata-only stored column add under row access policy preserves hidden rows and computes on read.
 statement ok
-ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
+ALTER TABLE policy_ddl_t MODIFY COLUMN d BIGINT
 
-# The UPDATE that fills a non-deterministic default would skip the hidden row.
-statement error Cannot add column with non-deterministic default to table .* with a row access policy attached
-ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
+# Under a row access policy, a STORED column is metadata-only too: the hidden row computes
+# it on read.
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN upper_other STRING AS (upper(other)) STORED
 
-query TTIIT
-SELECT * FROM policy_ddl_t ORDER BY n
+statement ok
+ALTER TABLE policy_ddl_t ADD COLUMN token STRING DEFAULT uuid()
+
+query TTITIT
+SELECT secret, other, n, copied, d, upper_other FROM policy_ddl_t ORDER BY n
 ----
-a x 1 1 x
+a x 1 x 1 X
+
+# The cast fails. Its error must not quote a value of a row the policy hides.
+statement error The cause is hidden because the table has a row access policy
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret INT
 
 statement ok
 ALTER TABLE policy_ddl_t DROP ROW ACCESS POLICY policy_ddl_rap
 
+# An unfilled row would read the new default instead of a stored UUID.
 statement ok
-ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
+ALTER TABLE policy_ddl_t MODIFY COLUMN token STRING DEFAULT 'not_filled'
 
-query TTIIT
-SELECT * FROM policy_ddl_t ORDER BY n
+query TTITIT
+SELECT secret, other, n, copied, d, upper_other FROM policy_ddl_t ORDER BY n
 ----
-a x 1 1 x
-b y 2 1 y
-
-statement ok
-ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
+a x 1 x 1 X
+b y 2 y 1 Y
 
 query II
-SELECT count(*), count(ts) FROM policy_ddl_t
+SELECT count(DISTINCT token), count_if(token = 'not_filled') FROM policy_ddl_t
 ----
-2 2
+2 0
+
+# A conditional masking policy reads its USING columns. Changing the type of one would
+# change what the policy decides, and dropping one would leave it reading a missing column.
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_multi USING (secret, token)
+
+statement error Cannot modify column 'token' which is associated with a security policy
+ALTER TABLE policy_ddl_t MODIFY COLUMN token INT
+
+statement error Cannot drop column 'token' which is associated with a security policy
+ALTER TABLE policy_ddl_t DROP COLUMN token
+
+statement error Column 'token' is already attached to a security policy
+ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (token)
+
+# A column the policy does not read can still be rewritten.
+statement ok
+ALTER TABLE policy_ddl_t MODIFY COLUMN n STRING
+
+query TT
+SELECT n, secret FROM policy_ddl_t ORDER BY n
+----
+1 ***
+2 ***
 
 statement ok
 DROP TABLE policy_ddl_t
