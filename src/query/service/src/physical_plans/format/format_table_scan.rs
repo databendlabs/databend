@@ -144,6 +144,14 @@ impl<'a> PhysicalFormat for TableScanFormatter<'a> {
             }
         }
 
+        // Stored columns transparently routed by StoredColumnRewriteOptimizer.
+        if !self.inner.rewritten_stored_columns.is_empty() {
+            children.push(FormatTreeNode::new(format!(
+                "stored columns: [{}]",
+                self.inner.rewritten_stored_columns.join(", ")
+            )));
+        }
+
         if let Some(info) = &self.inner.stat_info {
             children.extend(plan_stats_info_to_format_tree(info));
         }

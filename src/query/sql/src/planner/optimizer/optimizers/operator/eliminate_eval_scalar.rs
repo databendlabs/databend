@@ -128,6 +128,13 @@ impl EliminateEvalScalarOptimizer {
                         // It cannot be eliminated as an identity projection.
                         return Ok(None);
                     }
+                    ScalarExpr::BoundColumnRef(bound_column_ref)
+                        if bound_column_ref.column.index != item.index =>
+                    {
+                        // Aliasing a different child column (#y AS #x) shadows #x from the child
+                        // and cannot be eliminated as an identity projection.
+                        return Ok(None);
+                    }
                     ScalarExpr::FunctionCall(func) => {
                         if func.arguments.len() == 1 {
                             if let ScalarExpr::BoundColumnRef(bound_column_ref) = &func.arguments[0]

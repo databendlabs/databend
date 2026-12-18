@@ -32,6 +32,7 @@ use super::catalog::BoundStoredTarget;
 use super::catalog::StoredColumnCatalog;
 use super::safety::is_expr_safe;
 use crate::ColumnEntry;
+use crate::ColumnSet;
 use crate::IndexType;
 use crate::Metadata;
 use crate::Symbol;
@@ -68,6 +69,13 @@ struct AmbientScope {
     null_padded_tables: HashSet<IndexType>,
 }
 
+pub(super) struct RewriteOutcome {
+    pub expr: SExpr,
+    pub rewritten_by_table: BTreeMap<IndexType, ColumnSet>,
+    pub exact_rewrites: u64,
+    pub prefix_rewrites: u64,
+}
+
 pub(super) struct PlanRewriter<'a> {
     metadata: &'a Metadata,
     catalog: &'a StoredColumnCatalog,
@@ -76,6 +84,8 @@ pub(super) struct PlanRewriter<'a> {
     required_scan_columns: BTreeMap<IndexType, ScanRequiredColumns>,
     /// Set of `STORED` column symbols that were chosen as rewrite targets.
     rewritten_stored_symbols: HashSet<Symbol>,
+    exact_rewrites: u64,
+    prefix_rewrites: u64,
 }
 
 impl<'a> PlanRewriter<'a> {
@@ -90,17 +100,31 @@ impl<'a> PlanRewriter<'a> {
             func_ctx,
             required_scan_columns: BTreeMap::new(),
             rewritten_stored_symbols: HashSet::new(),
+            exact_rewrites: 0,
+            prefix_rewrites: 0,
         }
     }
 
-    pub(super) fn rewrite(mut self, root: SExpr) -> Result<SExpr> {
+    pub(super) fn rewrite(mut self, root: SExpr) -> Result<RewriteOutcome> {
         let ambient = AmbientScope::default();
         let (rewritten, _) = self.rewrite_node(&root, &ambient)?;
         let expr = rewritten.unwrap_or(root);
-        if self.required_scan_columns.is_empty() {
-            return Ok(expr);
-        }
-        Ok(expr.add_column_indexes_to_scans(&self.required_scan_columns))
+        let expr = if self.required_scan_columns.is_empty() {
+            expr
+        } else {
+            expr.add_column_indexes_to_scans(&self.required_scan_columns)
+        };
+        let rewritten_by_table = self
+            .required_scan_columns
+            .into_iter()
+            .map(|(table_index, req)| (table_index, req.columns))
+            .collect();
+        Ok(RewriteOutcome {
+            expr,
+            rewritten_by_table,
+            exact_rewrites: self.exact_rewrites,
+            prefix_rewrites: self.prefix_rewrites,
+        })
     }
 
     /// Recursively rewrite `expr` bottom-up, returning `(Some(new_expr), scope)` when
@@ -793,6 +817,7 @@ impl<'a> PlanRewriter<'a> {
         span: databend_common_ast::Span,
     ) -> ScalarExpr {
         self.record_required_stored_column(target.table_index, target.symbol);
+        self.exact_rewrites += 1;
         let binding = target.column_binding(is_null_padded);
         let col_type = (*binding.data_type).clone();
         let col_ref: ScalarExpr = BoundColumnRef {
@@ -879,7 +904,6 @@ impl<'a> PlanRewriter<'a> {
         }
         .into();
 
-        self.record_required_stored_column(target.table_index, target.symbol);
         let stored_ref: ScalarExpr = BoundColumnRef {
             span,
             column: target.column_binding(is_null_padded),
@@ -920,8 +944,12 @@ impl<'a> PlanRewriter<'a> {
 
         let rebuilt_type = rebuilt.data_type().into_owned();
         if &rebuilt_type == orig_type {
+            self.record_required_stored_column(target.table_index, target.symbol);
+            self.prefix_rewrites += 1;
             Ok(Some(rebuilt))
         } else if rebuilt_type.remove_nullable() == orig_type.remove_nullable() {
+            self.record_required_stored_column(target.table_index, target.symbol);
+            self.prefix_rewrites += 1;
             Ok(Some(wrap_cast(&rebuilt, orig_type)))
         } else {
             Ok(None)
