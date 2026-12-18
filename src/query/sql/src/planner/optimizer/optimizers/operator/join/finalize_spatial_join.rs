@@ -59,16 +59,13 @@ impl ExprVisitor<Physical> for FinalizeSpatialJoinOptimizer {
         if let PhysicalRelOperator::Join(join) = s_expr.plan() {
             let left_prop = RelExpr::with_p_expr(s_expr.left_child()).derive_relational_prop()?;
             let right_prop = RelExpr::with_p_expr(s_expr.right_child()).derive_relational_prop()?;
-            let spatial_join = spatial_join_gate(
-                join.join(),
-                &left_prop.output_columns,
-                &right_prop.output_columns,
-            )
-            .map(Box::new);
+            let spatial_join =
+                spatial_join_gate(join, &left_prop.output_columns, &right_prop.output_columns)
+                    .map(Box::new);
 
-            if join.join().spatial_join != spatial_join {
+            if join.spatial_join != spatial_join {
                 let mut join = join.clone();
-                join.set_spatial_join(spatial_join);
+                join.spatial_join = spatial_join;
                 return Ok(VisitAction::Replace(
                     s_expr.replace_plan(Arc::new(PhysicalRelOperator::Join(join))),
                 ));

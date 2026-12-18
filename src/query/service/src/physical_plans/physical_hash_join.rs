@@ -45,7 +45,6 @@ use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinKeyType;
 use databend_common_sql::plans::JoinType;
-use databend_common_sql::plans::PhysicalEquiKey;
 use tokio::sync::Barrier;
 
 use super::PhysicalPlanCast;
@@ -653,48 +652,6 @@ impl PhysicalPlanBuilder {
         }
     }
 
-    /// Unifies the key types of the exchanges below a shuffle join. The planner already casts
-    /// them to the type they are compared as, see `PhysicalEquiKey::shuffle`, so this only casts
-    /// keys whose checked types still differ.
-    ///
-    /// # Arguments
-    /// * `probe_side` - The probe side physical plan
-    /// * `build_side` - The build side physical plan
-    fn unify_keys(
-        &self,
-        probe_side: &mut PhysicalPlan,
-        build_side: &mut PhysicalPlan,
-    ) -> Result<()> {
-        // Unify the data types of the left and right exchange keys
-        let Some(probe_exchange) = Exchange::from_mut_physical_plan(probe_side) else {
-            return Ok(());
-        };
-
-        let Some(build_exchange) = Exchange::from_mut_physical_plan(build_side) else {
-            return Ok(());
-        };
-
-        for (probe_key, build_key) in probe_exchange
-            .keys
-            .iter_mut()
-            .zip(build_exchange.keys.iter_mut())
-        {
-            let probe_expr = probe_key.as_expr(&BUILTIN_FUNCTIONS);
-            let build_expr = build_key.as_expr(&BUILTIN_FUNCTIONS);
-            let key_type = JoinKeyType::equality(probe_expr.data_type(), build_expr.data_type())
-                .ok_or_else(|| {
-                    ErrorCode::IllegalDataType(format!(
-                        "Cannot find common type for probe key {:?} and build key {:?}",
-                        probe_expr, build_expr
-                    ))
-                })?;
-            *probe_key = key_type.left().cast_expr(probe_expr)?.as_remote_expr();
-            *build_key = key_type.right().cast_expr(build_expr)?.as_remote_expr();
-        }
-
-        Ok(())
-    }
-
     /// Handles inner join column optimization
     ///
     /// # Arguments
@@ -767,7 +724,6 @@ impl PhysicalPlanBuilder {
     fn process_equi_conditions(
         &self,
         join: &Join,
-        keys: &[PhysicalEquiKey],
         probe_schema: &DataSchemaRef,
         build_schema: &DataSchemaRef,
         column_projections: &[Symbol],
@@ -778,11 +734,10 @@ impl PhysicalPlanBuilder {
         let mut is_null_equal = Vec::new();
         let mut probe_to_build_index = Vec::new();
 
-        for (condition, key) in join.equi_conditions.iter().zip(keys) {
+        for condition in join.equi_conditions.iter() {
             let original_left_condition = &condition.left;
             let original_right_condition = &condition.right;
-            let left_condition = &key.hash().probe;
-            let right_condition = &key.hash().build;
+            let (left_condition, right_condition) = condition.canonical_keys();
 
             // Type check expressions
             let right_expr = right_condition.type_check_in(build_schema.as_ref())?;
@@ -810,8 +765,8 @@ impl PhysicalPlanBuilder {
                     left_type, right_type
                 ))
             })?;
-            let left_expr = key_type.left().cast_expr(left_expr)?;
-            let right_expr = key_type.right().cast_expr(right_expr)?;
+            let left_expr = key_type.cast_expr(left_expr)?;
+            let right_expr = key_type.cast_expr(right_expr)?;
 
             // Fold constants
             let (left_expr, _) =
@@ -1114,7 +1069,6 @@ impl PhysicalPlanBuilder {
     pub async fn build_hash_join(
         &mut self,
         join: &Join,
-        keys: &[PhysicalEquiKey],
         s_expr: &PExpr,
         mut required: ColumnSet,
         mut others_required: ColumnSet,
@@ -1123,7 +1077,7 @@ impl PhysicalPlanBuilder {
         stat_info: PlanStatsInfo,
     ) -> Result<PhysicalPlan> {
         // Step 1: Build probe and build sides
-        let (mut probe_side, mut build_side) = self
+        let (probe_side, build_side) = self
             .build_join_sides(s_expr, left_required, right_required)
             .await?;
 
@@ -1131,25 +1085,21 @@ impl PhysicalPlanBuilder {
         let (column_projections, mut pre_column_projections) =
             self.prepare_column_projections(&mut required, &mut others_required);
 
-        // Step 3: unify exchange keys
-        self.unify_keys(&mut probe_side, &mut build_side)?;
-
-        // Step 4: Prepare schemas for both sides
+        // Step 3: Prepare schemas for both sides
         let build_schema = self.prepare_build_schema(join.join_type, &build_side)?;
         let probe_schema = self.prepare_probe_schema(join.join_type, &probe_side)?;
 
-        // Step 5: Process join conditions
+        // Step 4: Process join conditions
         let (left_join_conditions, right_join_conditions, is_null_equal, mut probe_to_build_index) =
             self.process_equi_conditions(
                 join,
-                keys,
                 &probe_schema,
                 &build_schema,
                 &column_projections,
                 &mut pre_column_projections,
             )?;
 
-        // Step 6: Prepare projections and cache info
+        // Step 5: Prepare projections and cache info
         let (probe_projections, mut build_projections, build_side_cache_info) = self
             .prepare_projections_and_cache(
                 join,
@@ -1159,7 +1109,7 @@ impl PhysicalPlanBuilder {
                 &mut probe_to_build_index,
             )?;
 
-        // Step 7: Create merged fields
+        // Step 6: Create merged fields
         let (merged_fields, probe_fields, build_fields, probe_to_build) = self
             .create_merged_fields(
                 &probe_schema,
@@ -1169,17 +1119,17 @@ impl PhysicalPlanBuilder {
                 &mut probe_to_build_index,
             )?;
 
-        // Step 8: Create merged schema for non-equi conditions
+        // Step 7: Create merged schema for non-equi conditions
         let merged_schema = DataSchemaRefExt::create(merged_fields);
 
-        // Step 9: Create output schema
+        // Step 8: Create output schema
         let (_merged_fields_unused, output_schema, projections) =
             self.create_output_schema(join, probe_fields, build_fields, &column_projections)?;
 
-        // Step 10: Process non-equi conditions
+        // Step 9: Process non-equi conditions
         let non_equi_conditions = self.process_non_equi_conditions(join, &merged_schema)?;
 
-        // Step 11: Build runtime filter
+        // Step 10: Build runtime filter
         let runtime_filter = build_runtime_filter(
             self.ctx.clone(),
             &self.metadata,
@@ -1191,7 +1141,7 @@ impl PhysicalPlanBuilder {
         )
         .await?;
 
-        // Step 12: Create and return the HashJoin
+        // Step 11: Create and return the HashJoin
         let build_side_data_distribution = s_expr.build_side_child().get_data_distribution()?;
         let broadcast_id = if !self.in_recursive_cte
             && build_side_data_distribution.as_ref().is_some_and(|e| {

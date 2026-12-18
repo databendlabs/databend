@@ -273,7 +273,7 @@ impl SortAndLimitPushDownOptimizer {
                 Self::fragment_has_broadcast_right_or_anti_join(expr.child(1)?)
             }
             PhysicalRelOperator::Join(join) => {
-                if matches!(join.join().join_type, JoinType::Right | JoinType::RightAnti)
+                if matches!(join.join_type, JoinType::Right | JoinType::RightAnti)
                     && matches!(
                         expr.build_side_child().plan(),
                         PhysicalRelOperator::Exchange(Exchange::Broadcast)
@@ -305,16 +305,15 @@ mod tests {
     use super::*;
     use crate::plans::DummyTableScan;
     use crate::plans::Join;
-    use crate::plans::PhysicalJoin;
 
     fn mk_join_limit_plan(join_type: JoinType, build_exchange: Exchange) -> PExpr {
         let probe = PExpr::create_leaf(DummyTableScan::new());
         let build = PExpr::create_unary(build_exchange, PExpr::create_leaf(DummyTableScan::new()));
         let join = PExpr::create_binary(
-            PhysicalJoin::new(Join {
+            Join {
                 join_type,
                 ..Default::default()
-            }),
+            },
             probe,
             build,
         );

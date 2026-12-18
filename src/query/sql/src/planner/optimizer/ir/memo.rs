@@ -402,7 +402,6 @@ mod tests {
     use crate::plans::EvalScalar;
     use crate::plans::Join;
     use crate::plans::Limit;
-    use crate::plans::PhysicalJoin;
 
     fn limit(rows: Option<usize>) -> Limit {
         Limit {
@@ -507,9 +506,7 @@ mod tests {
         let expr = MExpr::new(
             groups[2],
             0,
-            MemoOperator::Physical(Arc::new(PhysicalRelOperator::Join(PhysicalJoin::new(
-                Join::default(),
-            )))),
+            MemoOperator::Physical(Arc::new(PhysicalRelOperator::Join(Join::default()))),
             vec![groups[0], groups[1]],
             AppliedRules::default(),
         );
@@ -660,12 +657,10 @@ mod tests {
         let join_expr = MExpr::new(
             join_grp,
             0,
-            MemoOperator::Physical(Arc::new(PhysicalRelOperator::Join(PhysicalJoin::new(
-                Join {
-                    equi_conditions: vec![JoinEquiCondition::new(col_ref(1), col_ref(10), false)],
-                    ..Default::default()
-                },
-            )))),
+            MemoOperator::Physical(Arc::new(PhysicalRelOperator::Join(Join {
+                equi_conditions: vec![JoinEquiCondition::new(col_ref(1), col_ref(10), false)],
+                ..Default::default()
+            }))),
             vec![left, right],
             AppliedRules::default(),
         );

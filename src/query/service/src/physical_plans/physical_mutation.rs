@@ -1111,7 +1111,7 @@ fn collect_preserved_pexpr_scans(expr: &PExpr, out: &mut BTreeSet<usize>) {
                 collect_preserved_pexpr_scans(child, out);
             }
         }
-        PhysicalRelOperator::Join(join) => match join.join().join_type {
+        PhysicalRelOperator::Join(join) => match join.join_type {
             JoinType::Inner | JoinType::Cross => {
                 if let Ok(c) = expr.child(0) {
                     collect_preserved_pexpr_scans(c, out);

@@ -26,7 +26,6 @@ use databend_common_pipeline::sinks::Sinker;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::binder::JoinPredicate;
-use databend_common_sql::binder::wrap_cast;
 use databend_common_sql::optimizer::ir::PExpr;
 use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::optimizer::ir::RelationalProperty;
@@ -299,8 +298,8 @@ fn resolve_range_condition(
                                 "Cannot find common type for {arg1_data_type} and {arg2_data_type}"
                             ))
                         })?;
-                arg1 = wrap_cast(&arg1, key_type.compare_type());
-                arg2 = wrap_cast(&arg2, key_type.compare_type());
+                arg1 = key_type.cast_scalar(&arg1);
+                arg2 = key_type.cast_scalar(&arg2);
             };
             for (idx, arg) in [arg1, arg2].iter().enumerate() {
                 let join_predicate = JoinPredicate::new(arg, left_prop, right_prop);

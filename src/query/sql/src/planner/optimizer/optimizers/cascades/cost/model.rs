@@ -91,7 +91,7 @@ impl DefaultCostModel {
             PhysicalRelOperator::Scan(plan) => self.compute_cost_scan(memo, m_expr, plan),
             PhysicalRelOperator::ConstantTableScan(plan) => self.compute_cost_constant_scan(plan),
             PhysicalRelOperator::DummyTableScan(_) => Ok(Cost(0.0)),
-            PhysicalRelOperator::Join(plan) => self.compute_cost_join(memo, m_expr, plan.join()),
+            PhysicalRelOperator::Join(plan) => self.compute_cost_join(memo, m_expr, plan),
             PhysicalRelOperator::UnionAll(_) => self.compute_cost_union_all(memo, m_expr),
             PhysicalRelOperator::Aggregate(_) => self.compute_aggregate(memo, m_expr),
 

@@ -17,9 +17,7 @@
 //! `JoinKeyType` decides the type two keys are compared as and casts each key to it. The hash
 //! join, the exchanges that shuffle its inputs, the range join and the join statistics use it
 //! instead of choosing the common type themselves. `JoinEquiCondition::canonical_keys` decides
-//! the form of the keys compared by the hash join and estimated by the statistics.
-//! `PhysicalEquiKey` holds, for an implemented join, the keys its hash join compares and the keys
-//! its inputs are shuffled by.
+//! the form of the keys used by the hash join, its exchanges, and the statistics.
 
 use databend_common_exception::Result;
 use databend_common_expression::ColumnIndex;
@@ -36,17 +34,7 @@ use crate::plans::ScalarExpr;
 
 /// How the two keys of a comparison are compared: the type both convert to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JoinKeyType {
-    left: KeyConversion,
-    right: KeyConversion,
-}
-
-/// How one key of a comparison converts to the type the keys are compared as.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KeyConversion {
-    source_type: DataType,
-    compare_type: DataType,
-}
+pub struct JoinKeyType(DataType);
 
 impl JoinKeyType {
     /// The keys of an equality, compared as `=` compares them. Keys that differ in nullability
@@ -58,50 +46,26 @@ impl JoinKeyType {
                 .then(|| common_super_type(left.wrap_nullable(), right.wrap_nullable(), rules))
                 .flatten()
         })?;
-        Some(Self::new(left, right, &compare_type))
+        Some(Self(compare_type))
     }
 
     /// The keys of the comparison `func_name`, compared as the function compares them.
     pub fn comparison(func_name: &str, left: &DataType, right: &DataType) -> Option<Self> {
         let rules = BUILTIN_FUNCTIONS.get_auto_cast_rules(func_name);
-        let compare_type = common_super_type(left.clone(), right.clone(), rules)?;
-        Some(Self::new(left, right, &compare_type))
-    }
-
-    fn new(left: &DataType, right: &DataType, compare_type: &DataType) -> Self {
-        Self {
-            left: KeyConversion::new(left, compare_type),
-            right: KeyConversion::new(right, compare_type),
-        }
+        common_super_type(left.clone(), right.clone(), rules).map(Self)
     }
 
     /// The type the keys are compared as.
     pub fn compare_type(&self) -> &DataType {
-        &self.left.compare_type
-    }
-
-    pub fn left(&self) -> &KeyConversion {
-        &self.left
-    }
-
-    pub fn right(&self) -> &KeyConversion {
-        &self.right
-    }
-}
-
-impl KeyConversion {
-    fn new(source_type: &DataType, compare_type: &DataType) -> Self {
-        Self {
-            source_type: source_type.clone(),
-            compare_type: compare_type.clone(),
-        }
+        &self.0
     }
 
     /// `key` as the compare type.
     pub fn cast_scalar(&self, key: &ScalarExpr) -> ScalarExpr {
-        match self.source_type == self.compare_type {
-            true => key.clone(),
-            false => wrap_cast(key, &self.compare_type),
+        if key.data_type().as_ref() == self.compare_type() {
+            key.clone()
+        } else {
+            wrap_cast(key, self.compare_type())
         }
     }
 
@@ -111,7 +75,7 @@ impl KeyConversion {
             key.span(),
             false,
             key,
-            &self.compare_type,
+            self.compare_type(),
             &BUILTIN_FUNCTIONS,
         )
     }
@@ -135,9 +99,8 @@ pub fn has_exact_equality(data_type: &DataType) -> bool {
 
 /// Whether hash-partitioning rows by `required` puts each row where hash-partitioning by
 /// `delivered` does. A shuffle hashes integers as their value as `u64` and a nullable value as
-/// the value, so a change of nullability and a cast between integer types, which keep the
-/// value, do not move a row. This lets an input partitioned by a key serve a join that compares
-/// the key as a wider or nullable type.
+/// the value. Adding nullability and widening an integer without losing information therefore
+/// do not move a row.
 pub fn same_hash_partitioning(required: &[ScalarExpr], delivered: &[ScalarExpr]) -> bool {
     required.len() == delivered.len()
         && required.iter().zip(delivered).all(|(required, delivered)| {
@@ -146,104 +109,39 @@ pub fn same_hash_partitioning(required: &[ScalarExpr], delivered: &[ScalarExpr])
 }
 
 fn strip_hash_preserving_casts(key: &ScalarExpr) -> &ScalarExpr {
-    let ScalarExpr::CastExpr(cast) = key else {
-        return key;
-    };
-    let source = cast.argument.data_type();
-    let (source, target) = (source.remove_nullable(), cast.target_type.remove_nullable());
-    let preserves_hash = source == target
-        || matches!((&source, &target), (DataType::Number(source), DataType::Number(target))
-            if source.is_integer() && target.is_integer());
-    // A TRY_CAST may turn a value into NULL, which hashes differently.
-    match !cast.is_try && preserves_hash {
-        true => strip_hash_preserving_casts(&cast.argument),
-        false => key,
-    }
-}
-
-/// The two keys of one equi condition of a join, probe side first.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct JoinKeyPair {
-    pub probe: ScalarExpr,
-    pub build: ScalarExpr,
-}
-
-impl JoinKeyPair {
-    fn new(probe: &ScalarExpr, build: &ScalarExpr) -> Self {
-        Self {
-            probe: probe.clone(),
-            build: build.clone(),
+    match key {
+        ScalarExpr::CastExpr(cast)
+            if cast_preserves_hash(&cast.argument.data_type(), &cast.target_type, cast.is_try) =>
+        {
+            strip_hash_preserving_casts(&cast.argument)
         }
+        _ => key,
     }
 }
 
-/// The keys execution reads for one equi condition of a `PhysicalJoin`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PhysicalEquiKey {
-    hash: JoinKeyPair,
-    shuffle: JoinKeyPair,
-    shuffled: bool,
-}
-
-impl PhysicalEquiKey {
-    /// The keys of `condition`; `shuffled` tells whether a shuffle join partitions its inputs by
-    /// them.
-    pub(crate) fn new(condition: &JoinEquiCondition, shuffled: bool) -> Self {
-        let (probe, build) = condition.canonical_keys();
-        Self {
-            hash: JoinKeyPair::new(probe, build),
-            shuffle: shuffle_keys(condition),
-            shuffled,
-        }
-    }
-
-    /// The keys the hash join compares, before they are cast to the type they are compared as.
-    /// That type depends on the nullability the join gives each side, so the hash join decides
-    /// it with `JoinKeyType::equality` on its input schemas.
-    pub fn hash(&self) -> &JoinKeyPair {
-        &self.hash
-    }
-
-    /// The keys the inputs are hash-partitioned by when they are partitioned by this condition,
-    /// cast to the type they are compared as so that equal keys hash equally on both sides.
-    pub fn shuffle(&self) -> &JoinKeyPair {
-        &self.shuffle
-    }
-
-    /// Every key, to replace the constants in them.
-    pub(crate) fn scalars_mut(&mut self) -> impl Iterator<Item = &mut ScalarExpr> {
-        let Self {
-            hash,
-            shuffle,
-            shuffled: _,
-        } = self;
-        [hash, shuffle]
-            .into_iter()
-            .flat_map(|pair| [&mut pair.probe, &mut pair.build])
-    }
-
-    /// Whether a shuffle join partitions its inputs by this condition. It does not when the
-    /// other partitioning keys already determine these, see `hash_join_shuffled_conditions`.
-    pub fn is_shuffled(&self) -> bool {
-        self.shuffled
-    }
-}
-
-/// The keys of `condition` cast to the type they are compared as. The inputs are partitioned by
-/// the condition as written rather than by its canonical keys; both hash equal keys equally.
-fn shuffle_keys(condition: &JoinEquiCondition) -> JoinKeyPair {
-    let (probe, build) = (&condition.left, &condition.right);
-    match JoinKeyType::equality(&probe.data_type(), &build.data_type()) {
-        Some(key_type) => JoinKeyPair {
-            probe: key_type.left().cast_scalar(probe),
-            build: key_type.right().cast_scalar(build),
-        },
-        // Keys without a common type cannot be joined; the hash join reports it.
-        None => JoinKeyPair::new(probe, build),
-    }
+pub(super) fn cast_preserves_hash(source: &DataType, target: &DataType, is_try: bool) -> bool {
+    // Do not elide casts that can fail (including unwrapping a nullable value).
+    !is_try
+        && classify_conversion(source, target).is_lossless_injective()
+        && (source.remove_nullable() == target.remove_nullable()
+            || matches!(
+                (source.remove_nullable(), target.remove_nullable()),
+                (DataType::Number(source), DataType::Number(target))
+                    if source.is_integer() && target.is_integer()
+            ))
 }
 
 impl JoinEquiCondition {
+    /// The canonical keys cast to their comparison type, before either input is partitioned.
+    pub(crate) fn shuffle_keys(&self) -> (ScalarExpr, ScalarExpr) {
+        let (probe, build) = self.canonical_keys();
+        match JoinKeyType::equality(&probe.data_type(), &build.data_type()) {
+            Some(ty) => (ty.cast_scalar(probe), ty.cast_scalar(build)),
+            // The hash join reports an error for keys without a common type.
+            None => (probe.clone(), build.clone()),
+        }
+    }
+
     /// The keys in the form both statistics and execution compare them in: without an
     /// integer-to-string round trip of one of them, see `unwrap_integer_to_string_cast`.
     pub fn canonical_keys(&self) -> (&ScalarExpr, &ScalarExpr) {

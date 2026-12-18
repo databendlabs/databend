@@ -50,7 +50,6 @@ use crate::plans::MaterializedCTERef;
 use crate::plans::Mutation;
 use crate::plans::OptimizeCompactBlock as CompactBlock;
 use crate::plans::PhysicalAggregate;
-use crate::plans::PhysicalJoin;
 use crate::plans::ProjectSet;
 use crate::plans::Scan;
 use crate::plans::Sort;
@@ -479,7 +478,7 @@ impl_try_from_rel_operator! {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EnumAsInner)]
 pub enum PhysicalRelOperator {
     Scan(Scan),
-    Join(PhysicalJoin),
+    Join(Join),
     EvalScalar(EvalScalar),
     Filter(Filter),
     Aggregate(PhysicalAggregate),
@@ -507,7 +506,7 @@ pub enum PhysicalRelOperator {
 }
 
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, Scan, Scan);
-impl_try_from_rel_operator!(@enum PhysicalRelOperator, Join, PhysicalJoin);
+impl_try_from_rel_operator!(@enum PhysicalRelOperator, Join, Join);
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, EvalScalar, EvalScalar);
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, Filter, Filter);
 impl_try_from_rel_operator!(@enum PhysicalRelOperator, Aggregate, PhysicalAggregate);

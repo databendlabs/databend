@@ -23,7 +23,6 @@ use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::plans::FunctionCall;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinType;
-use databend_common_sql::plans::PhysicalJoin;
 
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::explain::PlanStatsInfo;
@@ -146,12 +145,10 @@ impl PhysicalPlanBuilder {
     pub async fn build_join(
         &mut self,
         s_expr: &PExpr,
-        plan: &PhysicalJoin,
+        join: &databend_common_sql::plans::Join,
         required: ColumnSet,
         stat_info: PlanStatsInfo,
     ) -> Result<PhysicalPlan> {
-        let join = plan.join();
-        let keys = plan.keys();
         // 1. Prune unused Columns.
         let mut others_required = required.clone();
         for condition in &join.non_equi_conditions {
@@ -163,12 +160,12 @@ impl PhysicalPlanBuilder {
             }
         }
 
-        // Include columns referenced in the probe and build keys.
+        // Include columns referenced in left conditions and right conditions.
         let mut left_required = others_required.clone();
         let mut right_required = others_required.clone();
-        for key in keys {
-            key.hash().probe.collect_used_columns(&mut left_required);
-            key.hash().build.collect_used_columns(&mut right_required);
+        for condition in &join.equi_conditions {
+            condition.left.collect_used_columns(&mut left_required);
+            condition.right.collect_used_columns(&mut right_required);
         }
 
         // 2. Try Build physical spatial join plan.
@@ -205,7 +202,6 @@ impl PhysicalPlanBuilder {
                 return self
                     .build_hash_join(
                         &hash_join,
-                        keys,
                         s_expr,
                         required,
                         others_required,
@@ -269,7 +265,6 @@ impl PhysicalPlanBuilder {
                     };
                     self.build_hash_join(
                         &join,
-                        keys,
                         s_expr,
                         required,
                         others_required,

@@ -36,7 +36,6 @@ use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinEquiCondition;
 use databend_common_sql::plans::JoinKeyType;
 use databend_common_sql::plans::JoinType;
-use databend_common_sql::plans::PhysicalJoin;
 use databend_common_sql::plans::PhysicalOperator;
 use databend_common_sql::plans::ScalarExpr;
 use databend_common_sql::plans::Scan;
@@ -89,12 +88,9 @@ fn extra_pair() -> JoinEquiCondition {
 // The keys of `condition` as the inputs are shuffled by them: cast to the type they are
 // compared as.
 fn shuffle_pair(condition: &JoinEquiCondition) -> (ScalarExpr, ScalarExpr) {
-    let key_type =
-        JoinKeyType::equality(&condition.left.data_type(), &condition.right.data_type()).unwrap();
-    (
-        key_type.left().cast_scalar(&condition.left),
-        key_type.right().cast_scalar(&condition.right),
-    )
+    let (left, right) = condition.canonical_keys();
+    let key_type = JoinKeyType::equality(&left.data_type(), &right.data_type()).unwrap();
+    (key_type.cast_scalar(left), key_type.cast_scalar(right))
 }
 
 // Check the complete requirements from both entry points, not just a private selection helper.
@@ -122,11 +118,11 @@ fn assert_keys(
             ),
         },
     ];
-    let join = PhysicalJoin::new(Join {
+    let join = Join {
         equi_conditions: conditions,
         join_type: JoinType::Inner,
         ..Default::default()
-    });
+    };
     let input = || {
         PExpr::create_unary(
             Exchange::GlobalHash(vec![]),
@@ -433,11 +429,11 @@ async fn test_shuffle_keys_are_cast_to_compare_type() -> Result<()> {
     let integer = DataType::Number(NumberDataType::Int32);
     let decimal = DataType::Decimal(DecimalSize::new_unchecked(10, 2));
     let compare_type = DataType::Decimal(DecimalSize::new_unchecked(12, 2));
-    let join = PhysicalJoin::new(Join {
+    let join = Join {
         equi_conditions: vec![pair(column(3, integer.clone()), column(6, decimal.clone()))],
         join_type: JoinType::Inner,
         ..Default::default()
-    });
+    };
     let plan = PExpr::create_binary(
         join.clone(),
         PExpr::create_unary(
@@ -478,14 +474,14 @@ async fn test_integer_shuffle_keys_keep_their_partitioning() -> Result<()> {
         .set_setting("enforce_shuffle_join".to_string(), "1".to_string())?;
     let integer = DataType::Number(NumberDataType::Int32);
     let nullable_bigint = DataType::Number(NumberDataType::Int64).wrap_nullable();
-    let join = PhysicalJoin::new(Join {
+    let join = Join {
         equi_conditions: vec![pair(
             column(3, integer.clone()),
             column(6, nullable_bigint.clone()),
         )],
         join_type: JoinType::Inner,
         ..Default::default()
-    });
+    };
     let plan = PExpr::create_binary(
         join.clone(),
         PExpr::create_unary(

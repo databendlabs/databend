@@ -67,8 +67,7 @@ fn large_overlap_stats() -> TableStats {
 }
 
 fn find_join(expr: &PExpr, join_type: JoinType) -> Option<&PExpr> {
-    if matches!(expr.plan(), PhysicalRelOperator::Join(join) if join.join().join_type == join_type)
-    {
+    if matches!(expr.plan(), PhysicalRelOperator::Join(join) if join.join_type == join_type) {
         return Some(expr);
     }
     expr.children()

@@ -261,7 +261,6 @@ mod tests {
     use crate::plans::DummyTableScan;
     use crate::plans::Join;
     use crate::plans::Limit;
-    use crate::plans::PhysicalJoin;
     use crate::plans::RelOp;
 
     struct ReplaceDummy<K: ExprKind>(Expr<K>);
@@ -368,7 +367,7 @@ mod tests {
             SExpr::create_leaf(DummyTableScan::new()),
         ));
         check_binary(PExpr::create_binary(
-            PhysicalJoin::new(Join::default()),
+            Join::default(),
             PExpr::create_leaf(DummyTableScan::new()),
             PExpr::create_leaf(DummyTableScan::new()),
         ));
