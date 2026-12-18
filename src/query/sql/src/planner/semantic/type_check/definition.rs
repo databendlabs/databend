@@ -57,7 +57,6 @@ use super::TypeCheckAdapter;
 use super::TypeChecker;
 use super::resolve_names::ImplicitParam;
 use super::resolve_names::ImplicitParams;
-use super::window::CoreWindow;
 use crate::ColumnBinding;
 use crate::NameResolutionContext;
 use crate::binder::ParamId;
@@ -187,7 +186,9 @@ impl<'a> CoreDefinition<'a> {
 
     /// Check that the body, of the definition `what`, reads only its
     /// parameters: every name in it is a parameter or a parameter of a lambda
-    /// in it, and it names no window. It has no subquery, see `lower`.
+    /// in it, and it has no window function, whose value would depend on the
+    /// other rows the query reads. It has no subquery nor aggregate function,
+    /// see `lower`.
     pub(crate) fn validate(&self, what: &str) -> Result<()> {
         for node in &self.arena.nodes {
             match node {
@@ -201,16 +202,14 @@ impl<'a> CoreDefinition<'a> {
                     ))
                     .set_span(*span));
                 }
-                CoreExpr::AggregateWindowFunction { window, .. }
-                | CoreExpr::GeneralWindowFunction { window, .. } => {
-                    if let CoreWindow::Unresolved(err) = &window.window {
-                        return Err(err.clone());
-                    }
+                CoreExpr::AggregateWindowFunction { span, .. }
+                | CoreExpr::GeneralWindowFunction { span, .. }
+                | CoreExpr::CountAllWindowFunction { span, .. } => {
+                    return Err(ErrorCode::SemanticError(format!(
+                        "window functions are not supported in the body of {what}: it is evaluated for each row"
+                    ))
+                    .set_span(*span));
                 }
-                CoreExpr::CountAllWindowFunction {
-                    window: CoreWindow::Unresolved(err),
-                    ..
-                } => return Err(err.clone()),
                 _ => {}
             }
         }
@@ -354,34 +353,5 @@ where A: TypeCheckAdapter
         self.check_grouping_column(span, &column)?;
         let data_type = *column.data_type.clone();
         Ok((BoundColumnRef { span, column }.into(), data_type))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use databend_common_ast::parser::Dialect;
-    use databend_common_ast::parser::parse_expr;
-    use databend_common_ast::parser::tokenize_sql;
-    use databend_common_functions::aggregates::AGGR_REGISTRY;
-
-    use super::*;
-    use crate::planner::semantic::masking_policy_signature;
-
-    /// A body stored before bodies were checked when a policy is created, as
-    /// SQL can no longer write one, is not lowered where it is applied.
-    #[test]
-    fn rejects_a_stored_body_with_a_subquery() {
-        let tokens = tokenize_sql("if(EXISTS (SELECT 1 FROM t), val, '***')").unwrap();
-        let body = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let ast_pool = AstPool::new();
-        let signature = masking_policy_signature(["val".to_string()]);
-        let err = CoreDefinition::lower(&ast_pool, &body, signature, 0, &AGGR_REGISTRY)
-            .err()
-            .unwrap();
-        assert!(
-            err.message()
-                .contains("subqueries are not supported in the body of a masking policy"),
-            "{err}"
-        );
     }
 }

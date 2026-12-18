@@ -286,8 +286,6 @@ where A: TypeCheckAdapter
         result
     }
 
-    /// Ordered child traversal only. Keep widening before WITHIN GROUP keys,
-    /// and preserve the existing argument alias/context transitions on errors.
     /// Run `f`, which binds the arguments of an aggregate function or a UDAF
     /// script. In a clause that prefers aliases, they are bound in
     /// `ExprContext::InAggregateFunction`: the arguments are evaluated before
@@ -304,6 +302,8 @@ where A: TypeCheckAdapter
         result
     }
 
+    /// Ordered child traversal only. Keep widening before WITHIN GROUP keys,
+    /// and preserve the existing argument alias/context transitions on errors.
     fn resolve_aggregate_arguments(
         &mut self,
         arena: &CoreExprArena<'_>,

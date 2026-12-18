@@ -117,6 +117,14 @@ CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> 
 statement error (?s)1065.*aggregate functions are not supported in the body of a masking policy
 CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> max(val)
 
+# A window function would make the value of a row depend on the other rows
+# the query reads.
+statement error (?s)1065.*window functions are not supported in the body of masking policy masking_identity_closed
+CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> max(val) OVER ()
+
+statement error (?s)1065.*window functions are not supported in the body of masking policy masking_identity_closed
+CREATE MASKING POLICY masking_identity_closed AS (val STRING) RETURNS STRING -> val || row_number() OVER ()
+
 statement ok
 CREATE OR REPLACE FUNCTION masking_identity_agg AS (x) -> max(x)
 
@@ -200,6 +208,12 @@ CREATE MASKING POLICY masking_identity_compat_subquery AS (val STRING) RETURNS S
 
 statement ok
 CREATE MASKING POLICY masking_identity_compat_max AS (val STRING) RETURNS STRING -> max(val)
+
+statement ok
+CREATE MASKING POLICY masking_identity_compat_window AS (val STRING) RETURNS STRING -> val || row_number() OVER ()
+
+statement ok
+DROP MASKING POLICY masking_identity_compat_window
 
 statement error (?s)1121.*does not match to the mask policy return type
 CREATE MASKING POLICY masking_identity_compat_type AS (val STRING) RETURNS INT -> 1
@@ -483,6 +497,271 @@ DROP TABLE masking_identity_case_t
 
 statement ok
 DROP MASKING POLICY masking_identity_case
+
+# A query over a subquery, a CTE or a view that reads the masked column reads
+# it masked once, whatever it is named there.
+query T
+SELECT s FROM (SELECT secret AS s, other FROM masking_identity) u ORDER BY other
+----
+a
+***
+***
+
+statement ok
+CREATE OR REPLACE VIEW masking_identity_view AS SELECT secret AS s, other FROM masking_identity
+
+query TT
+SELECT * FROM masking_identity_view ORDER BY other
+----
+a x
+*** y
+*** z
+
+# A correlated subquery reads the masked column of its own instance of the
+# table, with the USING column of that instance, even where the other scope
+# has columns of the same names.
+statement ok
+CREATE OR REPLACE TABLE masking_identity_shadow(secret STRING, visible BOOLEAN, other STRING)
+
+statement ok
+INSERT INTO masking_identity_shadow VALUES ('a', true, 'x'), ('b', true, 'y'), ('c', true, 'z')
+
+query TT
+SELECT other, (SELECT m.secret FROM masking_identity m WHERE m.other = masking_identity_shadow.other) FROM masking_identity_shadow ORDER BY other
+----
+x a
+y ***
+z ***
+
+query T
+SELECT other FROM masking_identity m WHERE EXISTS (SELECT 1 FROM masking_identity_shadow s WHERE s.secret = m.secret AND s.visible) ORDER BY other
+----
+x
+
+query I
+SELECT count(*) FROM masking_identity_shadow s WHERE EXISTS (SELECT 1 FROM masking_identity WHERE other = s.other AND secret = s.secret)
+----
+1
+
+statement ok
+DROP TABLE masking_identity_shadow
+
+statement ok
+DROP VIEW masking_identity_view
+
+# A policy whose result is one of its parameters, read unmasked, gives a
+# value of its own: a query over the query that reads the masked column does
+# not mask it again, which would read a USING column that is no output of it.
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_bare
+
+statement ok
+CREATE MASKING POLICY masking_identity_bare AS (val STRING, visible BOOLEAN) RETURNS STRING -> val
+
+statement ok
+SET enable_compatible_masking_policy = 1
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_bare_compat
+
+statement ok
+CREATE MASKING POLICY masking_identity_bare_compat AS (val STRING, visible BOOLEAN) RETURNS STRING -> val
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_bare_implicit
+
+statement ok
+CREATE MASKING POLICY masking_identity_bare_implicit AS (val STRING) RETURNS STRING -> other
+
+statement ok
+UNSET enable_compatible_masking_policy
+
+statement ok
+CREATE OR REPLACE TABLE masking_identity_bare_t(secret STRING, visible BOOLEAN, other STRING)
+
+statement ok
+INSERT INTO masking_identity_bare_t VALUES ('a', true, 'x'), ('b', false, 'y')
+
+statement ok
+CREATE OR REPLACE VIEW masking_identity_bare_v AS SELECT secret AS s FROM masking_identity_bare_t
+
+statement ok
+ALTER TABLE masking_identity_bare_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_bare USING (secret, visible)
+
+query T
+SELECT secret AS s FROM masking_identity_bare_t ORDER BY s
+----
+a
+b
+
+query T
+SELECT s FROM (SELECT secret AS s FROM masking_identity_bare_t) u ORDER BY s
+----
+a
+b
+
+query T
+WITH c AS (SELECT secret AS s FROM masking_identity_bare_t) SELECT s FROM c ORDER BY s
+----
+a
+b
+
+query T
+SELECT * FROM (SELECT secret FROM masking_identity_bare_t) u ORDER BY 1
+----
+a
+b
+
+query T
+SELECT s FROM masking_identity_bare_v ORDER BY s
+----
+a
+b
+
+query T
+SELECT * FROM masking_identity_bare_v ORDER BY 1
+----
+a
+b
+
+statement ok
+ALTER TABLE masking_identity_bare_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE masking_identity_bare_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_bare_compat USING (secret, visible)
+
+query T
+SELECT s FROM (SELECT secret AS s FROM masking_identity_bare_t) u ORDER BY s
+----
+a
+b
+
+query T
+SELECT * FROM masking_identity_bare_v ORDER BY 1
+----
+a
+b
+
+statement ok
+ALTER TABLE masking_identity_bare_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE masking_identity_bare_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_bare_implicit
+
+query TT
+SELECT secret, other FROM masking_identity_bare_t ORDER BY other
+----
+x x
+y y
+
+query T
+SELECT s FROM (SELECT secret AS s FROM masking_identity_bare_t) u ORDER BY s
+----
+x
+y
+
+query T
+SELECT * FROM masking_identity_bare_v ORDER BY 1
+----
+x
+y
+
+statement ok
+ALTER TABLE masking_identity_bare_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+DROP VIEW masking_identity_bare_v
+
+statement ok
+DROP TABLE masking_identity_bare_t
+
+statement ok
+DROP MASKING POLICY masking_identity_bare
+
+statement ok
+DROP MASKING POLICY masking_identity_bare_compat
+
+statement ok
+DROP MASKING POLICY masking_identity_bare_implicit
+
+# A masked column is no argument of another masking policy, whichever is
+# attached first.
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_aux
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_hide
+
+statement ok
+CREATE MASKING POLICY masking_identity_aux AS (val STRING, aux STRING) RETURNS STRING -> aux
+
+statement ok
+CREATE MASKING POLICY masking_identity_hide AS (val STRING) RETURNS STRING -> '***'
+
+statement ok
+CREATE OR REPLACE TABLE masking_identity_aux_t(secret STRING, aux STRING)
+
+statement ok
+ALTER TABLE masking_identity_aux_t MODIFY COLUMN aux SET MASKING POLICY masking_identity_hide
+
+statement error (?s)1132.*Column 'aux' is already attached to a security policy
+ALTER TABLE masking_identity_aux_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_aux USING (secret, aux)
+
+statement ok
+ALTER TABLE masking_identity_aux_t MODIFY COLUMN aux UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE masking_identity_aux_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_aux USING (secret, aux)
+
+statement error (?s)1132.*Column 'aux' is an argument of the masking policy of column 'secret'
+ALTER TABLE masking_identity_aux_t MODIFY COLUMN aux SET MASKING POLICY masking_identity_hide
+
+# Setting the policy of a column again, with its own USING columns, is not
+# such a conflict.
+statement ok
+ALTER TABLE masking_identity_aux_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_aux USING (secret, aux) OPTIONS (where_use_unmasked_value = true)
+
+statement ok
+ALTER TABLE masking_identity_aux_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+DROP TABLE masking_identity_aux_t
+
+statement ok
+DROP MASKING POLICY masking_identity_aux
+
+statement ok
+DROP MASKING POLICY masking_identity_hide
+
+# A lambda parameter in the body hides a parameter of the same name.
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_lambda
+
+statement ok
+CREATE MASKING POLICY masking_identity_lambda AS (val STRING, tag STRING) RETURNS STRING -> array_to_string(array_transform(['l'], tag -> tag || val), ',')
+
+statement ok
+CREATE OR REPLACE TABLE masking_identity_lambda_t(secret STRING, tag STRING)
+
+statement ok
+INSERT INTO masking_identity_lambda_t VALUES ('a', 't')
+
+statement ok
+ALTER TABLE masking_identity_lambda_t MODIFY COLUMN secret SET MASKING POLICY masking_identity_lambda USING (secret, tag)
+
+query T
+SELECT secret FROM masking_identity_lambda_t
+----
+la
+
+statement ok
+ALTER TABLE masking_identity_lambda_t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+DROP TABLE masking_identity_lambda_t
+
+statement ok
+DROP MASKING POLICY masking_identity_lambda
 
 # DELETE WHEN of REPLACE INTO is bound after the source query, with the
 # output columns of the query, whose masked column holds the masked values.

@@ -184,10 +184,6 @@ impl<'a> CoreExprArena<'a> {
         })
     }
 
-    /// Lower `spec`, the definition of a named window where it is referred
-    /// to, with its expressions moved into the pool of the arena. A definition
-    /// never names another window: the binder resolves it, see
-    /// `Binder::analyze_window_definition`.
     /// Replace each reference to a named window in the arena, in the nodes
     /// lowered so far and in those that the definitions add, with the
     /// definition in `definitions`, lowered there, so that its names are
@@ -237,6 +233,10 @@ impl<'a> CoreExprArena<'a> {
         }
     }
 
+    /// Lower `spec`, the definition of a named window where it is referred
+    /// to, with its expressions moved into the pool of the arena. A definition
+    /// never names another window: the binder resolves it, see
+    /// `Binder::analyze_window_definition`.
     pub(super) fn lower_named_window(&mut self, spec: WindowSpec) -> Result<CoreWindowSpec<'a>> {
         let WindowSpec {
             existing_window_name,

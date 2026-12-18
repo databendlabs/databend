@@ -248,6 +248,24 @@ impl Binder {
         // equals the input of a key without being bound to it, e.g. a
         // constant, is evaluated after the aggregate and keeps its type.
         let column_binding = match &item.scalar {
+            // A masked column that an item reads as it is is the result of a
+            // policy, which may be a parameter of it, read unmasked, see
+            // `TypeChecker::apply_masking_policy`. The output is a column of
+            // its own: with the symbol of the base column, a query over this
+            // one would mask it again.
+            ScalarExpr::BoundColumnRef(column_ref)
+                if column_masking_policy(
+                    &self.metadata.read(),
+                    self.dialect,
+                    column_ref.column.index,
+                )
+                .is_some() =>
+            {
+                self.create_derived_column_binding(
+                    item.alias.clone(),
+                    item.scalar.data_type().into_owned(),
+                )
+            }
             ScalarExpr::BoundColumnRef(column_ref) => {
                 let mut column_binding = column_ref.column.clone();
                 // A virtual column explicitly projected by the SELECT list must be visible.
