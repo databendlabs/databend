@@ -53,6 +53,7 @@ use databend_meta::types::LogEntry;
 use databend_meta::types::raft_types::NodeId;
 use databend_meta_admin::HttpService;
 use databend_meta_admin::HttpServiceConfig;
+use databend_meta_admin::describe_admin_auth;
 use databend_meta_cli_config::MetaConfig;
 use databend_meta_ver::MIN_QUERY_VER_FOR_METASRV;
 use log::info;
@@ -150,6 +151,7 @@ pub async fn entry<RT: RuntimeApi>(conf: MetaConfig) -> anyhow::Result<()> {
         let grpc_listen = conf.service.grpc.api_address().unwrap_or_else(|| "-".to_string());
         let max_message = r.raft_grpc_max_message_size();
         println!("HTTP API listen at: {}", conf.admin.api_address);
+        println!("Admin API auth: {}", describe_admin_auth(&conf.admin));
         println!("gRPC API listen at: {} advertise: {}", grpc_listen, grpc_advertise);
         println!("Raft API listen at: {} advertise: {}", raft_listen, raft_advertise);
         println!("Raft API max message: {}MB", max_message / (1024 * 1024));
