@@ -33,6 +33,7 @@ use crate::optimizer::optimizers::CTEFilterPushdownOptimizer;
 use crate::optimizer::optimizers::CommonSubexpressionOptimizer;
 use crate::optimizer::optimizers::DPhpyOptimizer;
 use crate::optimizer::optimizers::EliminateSelfJoinOptimizer;
+use crate::optimizer::optimizers::StoredColumnRewriteOptimizer;
 use crate::optimizer::optimizers::operator::DeduplicateJoinConditionOptimizer;
 use crate::optimizer::optimizers::operator::FoldScalarSubqueryOptimizer;
 use crate::optimizer::optimizers::operator::HeavyHitterAggregateOptimizer;
@@ -352,6 +353,12 @@ pub(super) async fn query_logical_pipeline(
         .add(FoldScalarSubqueryOptimizer::new(opt_ctx.clone()))
         // Use ON conditions before pull-up turns inner joins into filters over cross joins.
         .add(SimplifyOuterJoinOptimizer)
+        // Rewrite matching scalar/VARIANT expressions to persisted STORED columns before
+        // filter pull-up, CSE, Prewhere, and CBO so downstream rules see the stored columns.
+        .add_if(
+            settings.get_enable_stored_column_rewrite()?,
+            StoredColumnRewriteOptimizer::new(opt_ctx.clone()),
+        )
         // Pull up and infer filter.
         .add(PullUpFilterOptimizer::new(opt_ctx.clone()))
         // Common subexpression elimination optimization

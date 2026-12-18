@@ -1,0 +1,482 @@
+## Copyright 2026 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+statement ok
+DROP DATABASE IF EXISTS test_stored_col_rewrite;
+
+statement ok
+CREATE DATABASE test_stored_col_rewrite;
+
+statement ok
+USE test_stored_col_rewrite;
+
+# ---------------------------------------------------------------------------
+# 1. Core scalar, decimal, boolean, array STORED columns & plan verification
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE orders (
+    order_id BIGINT,
+    site_id STRING,
+    item VARIANT,
+    seller VARIANT,
+    shipping VARIANT,
+    item_store_id STRING AS (TRY_CAST((item)['STORE_ID']::STRING AS STRING)) STORED,
+    seller_id BIGINT AS (TRY_CAST((seller)['ID']::STRING AS BIGINT)) STORED,
+    unit_price DECIMAL(38, 9) AS (TRY_CAST((item)['UNIT_PRICE']::STRING AS DECIMAL(38, 9))) STORED,
+    qty BIGINT AS (TRY_CAST((item)['QTY']::STRING AS BIGINT)) STORED,
+    supermarket_flg BOOLEAN AS (TRY_CAST((item)['SUPERMARKET_FLG']::STRING AS BOOLEAN)) STORED,
+    logistic_type STRING AS (TRY_CAST((shipping)['LOGISTIC_TYPE']::STRING AS STRING)) STORED,
+    item_channels ARRAY(STRING) AS (TRY_CAST((item)['CHANNELS'] AS ARRAY(STRING))) STORED,
+    item_nested VARIANT AS ((item)['NESTED']) STORED
+)
+BLOOM_INDEX_COLUMNS = 'seller_id,logistic_type';
+
+statement ok
+INSERT INTO orders (order_id, site_id, item, seller, shipping) VALUES
+(1, 'MLB', parse_json('{"STORE_ID":"S1","UNIT_PRICE":"12.50","QTY":"2","SUPERMARKET_FLG":"true","CHANNELS":["marketplace","proximity"],"NESTED":{"A":"alpha","B":10}}'), parse_json('{"ID":"101"}'), parse_json('{"LOGISTIC_TYPE":"fulfillment"}')),
+(2, 'MLB', parse_json('{"STORE_ID":"S2","UNIT_PRICE":"30.00","QTY":"3","SUPERMARKET_FLG":"false","CHANNELS":["marketplace"],"NESTED":{"A":"beta","B":20}}'), parse_json('{"ID":"102"}'), parse_json('{"LOGISTIC_TYPE":"drop_off"}')),
+(3, 'MLA', parse_json('{"STORE_ID":"S1","UNIT_PRICE":"5.25","QTY":"4","SUPERMARKET_FLG":"true","CHANNELS":["mshops"],"NESTED":{"A":"gamma","B":30}}'), parse_json('{"ID":"101"}'), parse_json('{"LOGISTIC_TYPE":"fulfillment"}')),
+(4, 'MLM', NULL, NULL, NULL);
+
+# 1a. Exact rewrite for STRING / BIGINT / DECIMAL / BOOLEAN / ARRAY(STRING) + function alias
+query IITRR rowsort
+SELECT
+    order_id,
+    TRY_CAST(seller['ID']::STRING AS BIGINT) AS sid,
+    item['STORE_ID']::STRING AS store_id,
+    TRY_CAST(item['UNIT_PRICE']::STRING AS DECIMAL(38, 9)) * TRY_CAST(item['QTY']::STRING AS BIGINT) AS gmv,
+    TRY_CAST(item['UNIT_PRICE']::STRING AS DECIMAL(38, 9)) AS price
+FROM orders
+WHERE shipping['LOGISTIC_TYPE']::STRING = 'fulfillment'
+  AND TRY_CAST(item['SUPERMARKET_FLG']::STRING AS BOOLEAN) = TRUE
+  AND NOT array_contains(TRY_CAST(item['CHANNELS'] AS ARRAY(STRING)), 'proximity');
+----
+3 101 S1 21.000000000 5.250000000
+
+# Verify EXPLAIN routes away from raw VARIANT columns (item/seller/shipping) and reads ONLY STORED columns + Prewhere
+query T
+EXPLAIN
+SELECT
+    order_id,
+    TRY_CAST(seller['ID']::STRING AS BIGINT),
+    item['STORE_ID']::STRING,
+    TRY_CAST(item['UNIT_PRICE']::STRING AS DECIMAL(38, 9)) * TRY_CAST(item['QTY']::STRING AS BIGINT)
+FROM orders
+WHERE shipping['LOGISTIC_TYPE']::STRING = 'fulfillment'
+  AND TRY_CAST(item['SUPERMARKET_FLG']::STRING AS BOOLEAN) = TRUE
+  AND NOT array_contains(TRY_CAST(item['CHANNELS'] AS ARRAY(STRING)), 'proximity');
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [order_id (#0), item_store_id (#5), seller_id (#6), unit_price (#7), qty (#8)]<slt:ignore>bloom pruning:<slt:ignore>push downs: [filters: [orders.logistic_type (#10) = 'fulfillment' and orders.supermarket_flg (#9) = true and NOT contains(orders.item_channels (#11), 'proximity')]<slt:ignore>
+
+# Verify single-column filter pushes Prewhere onto logistic_type and prunes shipping VARIANT
+query T
+EXPLAIN
+SELECT order_id
+FROM orders
+WHERE shipping['LOGISTIC_TYPE']::STRING = 'fulfillment';
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [order_id (#0)]<slt:ignore>push downs: [filters: [is_true(orders.logistic_type (#10) = 'fulfillment')]<slt:ignore>
+
+# 1b. Prefix VARIANT path routing: item_nested (`item['NESTED']`) accelerates `item['NESTED']['A']::STRING`
+query IT rowsort
+SELECT order_id, item['NESTED']['A']::STRING
+FROM orders
+WHERE item['NESTED']['B']::BIGINT >= 20;
+----
+2 beta
+3 gamma
+
+query T
+EXPLAIN
+SELECT order_id, item['NESTED']['A']::STRING
+FROM orders
+WHERE item['NESTED']['B']::BIGINT >= 20;
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [order_id (#0), item_nested (#12)]<slt:ignore>
+
+# 1c. GROUP BY, ORDER BY ... LIMIT, COUNT folding, UNION ALL, CTE, Window, CTAS
+query TR rowsort
+SELECT
+    item['STORE_ID']::STRING AS st,
+    SUM(TRY_CAST(item['UNIT_PRICE']::STRING AS DECIMAL(38, 9)) * TRY_CAST(item['QTY']::STRING AS BIGINT)) AS total_gmv
+FROM orders
+WHERE item['STORE_ID']::STRING IS NOT NULL
+GROUP BY 1;
+----
+S1 46.000000000
+S2 90.000000000
+
+query I
+SELECT COUNT(item['STORE_ID']::STRING) FROM orders;
+----
+3
+
+# Verify COUNT(item['STORE_ID']::STRING) folds via RuleFoldCountAggregate to DummyTableScan
+query T
+EXPLAIN SELECT COUNT(item['STORE_ID']::STRING) FROM orders;
+----
+<slt:ignore>DummyTableScan<slt:ignore>
+
+# ORDER BY rewritten STORED column + LIMIT
+query II
+SELECT order_id, TRY_CAST(seller['ID']::STRING AS BIGINT) AS sid
+FROM orders
+WHERE TRY_CAST(seller['ID']::STRING AS BIGINT) IS NOT NULL
+ORDER BY TRY_CAST(seller['ID']::STRING AS BIGINT) DESC, order_id ASC
+LIMIT 2;
+----
+2 102
+1 101
+
+# UNION ALL scanning the same table twice (tests schema-level template cache + per-scan binding)
+query IT rowsort
+SELECT order_id, item['STORE_ID']::STRING FROM orders WHERE site_id = 'MLB'
+UNION ALL
+SELECT order_id, item['STORE_ID']::STRING FROM orders WHERE site_id = 'MLA';
+----
+1 S1
+2 S2
+3 S1
+
+# Window function over rewritten expressions
+query III rowsort
+SELECT
+    order_id,
+    TRY_CAST(seller['ID']::STRING AS BIGINT) AS sid,
+    SUM(TRY_CAST(item['QTY']::STRING AS BIGINT)) OVER (PARTITION BY TRY_CAST(seller['ID']::STRING AS BIGINT)) AS seller_qty
+FROM orders
+WHERE TRY_CAST(seller['ID']::STRING AS BIGINT) IS NOT NULL;
+----
+1 101 6
+2 102 3
+3 101 6
+
+# Correlated subquery referencing outer table VARIANT path (ambient scope)
+query IT rowsort
+SELECT o.order_id, o.item['STORE_ID']::STRING
+FROM orders o
+WHERE EXISTS (
+    SELECT 1 FROM orders o2
+    WHERE o2.order_id <> o.order_id
+      AND o2.item['STORE_ID']::STRING = o.item['STORE_ID']::STRING
+);
+----
+1 S1
+3 S1
+
+query T
+EXPLAIN
+SELECT o.order_id, o.item['STORE_ID']::STRING
+FROM orders o
+WHERE EXISTS (
+    SELECT 1 FROM orders o2
+    WHERE o2.order_id <> o.order_id
+      AND o2.item['STORE_ID']::STRING = o.item['STORE_ID']::STRING
+);
+----
+<slt:ignore>TableScan(Build)<slt:ignore>output columns: [order_id (#13), item_store_id (#18)]<slt:ignore>TableScan(Probe)<slt:ignore>output columns: [order_id (#0), item_store_id (#5)]<slt:ignore>
+
+# Multi-ref auto-materialized CTE + CTAS
+statement ok
+SET enable_auto_materialize_cte = 1;
+
+statement ok
+CREATE OR REPLACE TABLE ctas_orders AS
+WITH filtered AS (
+    SELECT
+        order_id,
+        item['STORE_ID']::STRING AS store_id,
+        TRY_CAST(seller['ID']::STRING AS BIGINT) AS sid
+    FROM orders
+    WHERE shipping['LOGISTIC_TYPE']::STRING = 'fulfillment'
+)
+SELECT f1.order_id, f1.store_id, count(f2.order_id) AS peer_cnt
+FROM filtered f1
+JOIN filtered f2 ON f1.sid = f2.sid
+GROUP BY 1, 2;
+
+query ITI rowsort
+SELECT order_id, store_id, peer_cnt FROM ctas_orders;
+----
+1 S1 2
+3 S1 2
+
+# ---------------------------------------------------------------------------
+# 2. Array / Lambda STORED columns (sub-tree + shared prefix + COALESCE forms)
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE items (
+    site_id STRING,
+    item_id BIGINT,
+    user_prod_id STRING,
+    variations VARIANT,
+    attributes VARIANT,
+    var_has_user_prod BOOLEAN AS (
+        array_length(array_filter(COALESCE(variations::ARRAY(VARIANT), []), v -> v['USER_PROD_ID']::STRING IS NOT NULL)) > 0
+    ) STORED,
+    sku_attrs ARRAY(VARIANT) AS (
+        array_filter(COALESCE(attributes::ARRAY(VARIANT), []), v -> v['ID']::STRING = 'SELLER_SKU')
+    ) STORED
+);
+
+statement ok
+INSERT INTO items (site_id, item_id, user_prod_id, variations, attributes) VALUES
+('MLB', 10, NULL, parse_json('[{"USER_PROD_ID":"UP1"},{"USER_PROD_ID":null}]'), parse_json('[{"ID":"BRAND","VALUE_NAME":"Acme"},{"ID":"SELLER_SKU","VALUE_NAME":"SKU-10A"},{"ID":"SELLER_SKU","VALUE_NAME":"SKU-10B"}]')),
+('MLB', 20, 'UP2', parse_json('[]'), parse_json('[{"ID":"BRAND","VALUE_NAME":"Beta"}]')),
+('MLB', 30, NULL, parse_json('[{"USER_PROD_ID":null}]'), parse_json('[{"ID":"SELLER_SKU","VALUE_NAME":"SKU-30"}]')),
+('MLA', 40, NULL, NULL, NULL);
+
+# 2a. Both `COALESCE(v::ARRAY(VARIANT), [])` and `COALESCE(v, []::VARIANT)::ARRAY(VARIANT)`
+#     with different lambda parameter names (`x` vs `elem` vs `v`) + `length` alias
+query I rowsort
+SELECT i.item_id
+FROM items AS i
+WHERE i.user_prod_id IS NOT NULL
+   OR array_length(array_filter(COALESCE(i.variations::ARRAY(VARIANT), []), x -> x['USER_PROD_ID']::STRING IS NOT NULL)) > 0;
+----
+10
+20
+
+query I rowsort
+SELECT i.item_id
+FROM items AS i
+WHERE i.user_prod_id IS NOT NULL
+   OR length(array_filter(COALESCE(i.variations, []::VARIANT)::ARRAY(VARIANT), elem -> elem['USER_PROD_ID']::STRING IS NOT NULL)) > 0;
+----
+10
+20
+
+# Verify both COALESCE variants route to `var_has_user_prod` and prune `variations`
+query T
+EXPLAIN
+SELECT i.item_id
+FROM items AS i
+WHERE i.user_prod_id IS NOT NULL
+   OR length(array_filter(COALESCE(i.variations, []::VARIANT)::ARRAY(VARIANT), elem -> elem['USER_PROD_ID']::STRING IS NOT NULL)) > 0;
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [item_id (#1)]<slt:ignore>var_has_user_prod<slt:ignore>
+
+# 2b. Shared `array_filter` STORED prefix accelerates both `[1]['VALUE_NAME']::STRING` AND `array_transform + unnest`
+query IT rowsort
+SELECT
+    item_id,
+    array_filter(COALESCE(attributes::ARRAY(VARIANT), []), a -> a['ID']::STRING = 'SELLER_SKU')[1]['VALUE_NAME']::STRING AS first_sku
+FROM items;
+----
+10 SKU-10A
+20 NULL
+30 SKU-30
+40 NULL
+
+query IT rowsort
+WITH expanded AS (
+    SELECT
+        item_id,
+        array_transform(
+            array_filter(COALESCE(attributes, []::VARIANT)::ARRAY(VARIANT), a -> a['ID']::STRING = 'SELLER_SKU'),
+            a -> a['VALUE_NAME']::STRING
+        ) AS skus
+    FROM items
+)
+SELECT item_id, unnest(IF(array_length(skus) = 0, [NULL::STRING], skus)) AS sku
+FROM expanded;
+----
+10 SKU-10A
+10 SKU-10B
+20 NULL
+30 SKU-30
+40 NULL
+
+query T
+EXPLAIN
+SELECT
+    item_id,
+    array_filter(COALESCE(attributes::ARRAY(VARIANT), []), a -> a['ID']::STRING = 'SELLER_SKU')[1]['VALUE_NAME']::STRING
+FROM items;
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [item_id (#1), sku_attrs (#6)]<slt:ignore>
+
+# ---------------------------------------------------------------------------
+# 3. Coexistence with ENABLE_VIRTUAL_COLUMN = true
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE vc_and_stored (
+    id INT,
+    payload VARIANT,
+    hot_key STRING AS (payload['hot']::STRING) STORED
+) ENABLE_VIRTUAL_COLUMN = true;
+
+statement ok
+INSERT INTO vc_and_stored (id, payload) VALUES
+(1, parse_json('{"hot":"h1","cold":"c1"}')),
+(2, parse_json('{"hot":"h2","cold":"c2"}'));
+
+statement ok
+REFRESH VIRTUAL COLUMN ON vc_and_stored;
+
+query ITT rowsort
+SELECT id, payload['hot']::STRING, payload['cold']::STRING
+FROM vc_and_stored
+WHERE payload['hot']::STRING = 'h1';
+----
+1 h1 c1
+
+# Matched path upgrades from VirtualColumn to STORED (`hot_key`), unmatched stays VC (`payload['cold']`)
+query T
+EXPLAIN
+SELECT id, payload['hot']::STRING, payload['cold']::STRING
+FROM vc_and_stored
+WHERE payload['hot']::STRING = 'h1';
+----
+<slt:ignore>TableScan<slt:ignore>hot_key<slt:ignore>payload['cold']<slt:ignore>
+
+# ---------------------------------------------------------------------------
+# 4. Safety guards: Outer-Join NULL-padding, strict cast semantics, case sensitivity, setting toggle
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE lhs (id INT);
+
+statement ok
+INSERT INTO lhs VALUES (1), (2);
+
+statement ok
+CREATE TABLE rhs (
+    id INT,
+    v VARIANT,
+    flag BOOLEAN AS (COALESCE(v['flag']::BOOLEAN, FALSE)) STORED,
+    name STRING AS (v['name']::STRING) STORED
+);
+
+statement ok
+INSERT INTO rhs (id, v) VALUES (1, parse_json('{"flag":true,"name":"one"}'));
+
+# 4a. Non-strict COALESCE STORED column MUST NOT be rewritten above LEFT JOIN:
+#     unmatched row id=2 must evaluate COALESCE(NULL, FALSE) -> 0 (false), NOT NULL!
+query IBT rowsort
+SELECT
+    l.id,
+    COALESCE(r.v['flag']::BOOLEAN, FALSE) AS f,
+    r.v['name']::STRING AS n
+FROM lhs l
+LEFT JOIN rhs r ON l.id = r.id;
+----
+1 1 one
+2 0 NULL
+
+# Non-strict array/lambda STORED column above LEFT JOIN must also return 0 (false) on unmatched rows
+query IB rowsort
+SELECT
+    l.id,
+    array_length(array_filter(COALESCE(i.variations::ARRAY(VARIANT), []), v -> v['USER_PROD_ID']::STRING IS NOT NULL)) > 0 AS has_up
+FROM lhs l
+LEFT JOIN items i ON l.id * 10 = i.item_id;
+----
+1 1
+2 0
+
+# Strict `r.v['name']::STRING` IS safe to rewrite even above LEFT JOIN
+query T
+EXPLAIN
+SELECT l.id, r.v['name']::STRING
+FROM lhs l
+LEFT JOIN rhs r ON l.id = r.id;
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [id (#1), name (#4)]<slt:ignore>
+
+# 4b. Strict cast semantics: 1-step `TRY_CAST(v['x'] AS BIGINT)` vs 2-step `TRY_CAST(v['x']::STRING AS BIGINT)`
+#     On JSON boolean `true`, 1-step returns `1` whereas 2-step returns `NULL` -> MUST NOT mis-rewrite!
+statement ok
+CREATE TABLE cast_edge (
+    id INT,
+    v VARIANT,
+    x_two_step BIGINT AS (TRY_CAST(v['x']::STRING AS BIGINT)) STORED,
+    upper_id STRING AS (v['ID']::STRING) STORED
+);
+
+statement ok
+INSERT INTO cast_edge (id, v) VALUES
+(1, parse_json('{"x": true, "ID": "UPPER", "id": "lower"}')),
+(2, parse_json('{"x": "42", "ID": "U2", "id": "l2"}'));
+
+query IIITT rowsort
+SELECT
+    id,
+    TRY_CAST(v['x'] AS BIGINT) AS one_step,
+    TRY_CAST(v['x']::STRING AS BIGINT) AS two_step,
+    v['ID']::STRING AS upper_k,
+    v['id']::STRING AS lower_k
+FROM cast_edge;
+----
+1 1 NULL UPPER lower
+2 42 42 U2 l2
+
+# 4c. Timezone-sensitive STORED column (`to_date(ts)`) MUST NOT be rewritten across sessions
+statement ok
+SET timezone = 'UTC';
+
+statement ok
+CREATE TABLE tz_guard (
+    id INT,
+    ts TIMESTAMP,
+    d DATE AS (to_date(ts)) STORED
+);
+
+statement ok
+INSERT INTO tz_guard (id, ts) VALUES (1, '2026-01-01 00:30:00');
+
+statement ok
+SET timezone = 'America/Los_Angeles';
+
+query ITT
+SELECT id, to_string(to_date(ts)), to_string(d) FROM tz_guard;
+----
+1 2025-12-31 2026-01-01
+
+statement ok
+UNSET timezone;
+
+# 4d. Session toggle `enable_stored_column_rewrite = 0` disables rewrite cleanly with identical results
+statement ok
+SET enable_stored_column_rewrite = 0;
+
+query T
+EXPLAIN
+SELECT order_id, item['STORE_ID']::STRING
+FROM orders
+WHERE shipping['LOGISTIC_TYPE']::STRING = 'fulfillment';
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [order_id (#0), item (#2)]<slt:ignore>push downs: [filters: [is_true(CAST(get_by_keypath(orders.shipping (#4), '{"LOGISTIC_TYPE"}') AS String NULL) = 'fulfillment')]<slt:ignore>
+
+query IITRR rowsort
+SELECT
+    order_id,
+    TRY_CAST(seller['ID']::STRING AS BIGINT) AS sid,
+    item['STORE_ID']::STRING AS store_id,
+    TRY_CAST(item['UNIT_PRICE']::STRING AS DECIMAL(38, 9)) * TRY_CAST(item['QTY']::STRING AS BIGINT) AS gmv,
+    TRY_CAST(item['UNIT_PRICE']::STRING AS DECIMAL(38, 9)) AS price
+FROM orders
+WHERE shipping['LOGISTIC_TYPE']::STRING = 'fulfillment'
+  AND TRY_CAST(item['SUPERMARKET_FLG']::STRING AS BOOLEAN) = TRUE
+  AND NOT array_contains(TRY_CAST(item['CHANNELS'] AS ARRAY(STRING)), 'proximity');
+----
+3 101 S1 21.000000000 5.250000000
+
+statement ok
+UNSET enable_stored_column_rewrite;
+
+statement ok
+UNSET enable_auto_materialize_cte;
+
+statement ok
+DROP DATABASE test_stored_col_rewrite;
