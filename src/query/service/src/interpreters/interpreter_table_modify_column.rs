@@ -910,11 +910,9 @@ impl ModifyTableColumnInterpreter {
                     )));
                 }
             }
-            let mut new_field = field.clone();
-            new_field.computed_expr = None;
-            let mut fields = schema.fields().clone();
-            fields[i] = new_field;
-            TableSchema::new_from(fields, schema.metadata.clone())
+            let mut new_schema = schema.as_ref().clone();
+            new_schema.fields[i].computed_expr = None;
+            new_schema
         } else {
             return Err(ErrorCode::UnknownColumn(format!(
                 "Cannot find column {}",

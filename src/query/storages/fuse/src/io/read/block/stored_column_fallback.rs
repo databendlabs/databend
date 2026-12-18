@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use arrow_array::RecordBatch;
 use databend_common_catalog::plan::Projection;
@@ -56,9 +55,7 @@ struct StoredColumnTarget {
     root_idx: FieldIndex,
     proj_idx: usize,
     stored_leaves: Vec<ColumnId>,
-    sql: String,
-    root_type: DataType,
-    compiled: Arc<OnceLock<CompiledStoredExpr>>,
+    compiled: Arc<CompiledStoredExpr>,
     inner_path: Vec<usize>,
     output_type: DataType,
 }
@@ -70,12 +67,10 @@ fn projection_paths(proj: &Projection) -> Vec<&[usize]> {
     }
 }
 
-/// Lazily compiled per-block fallback for projected `STORED` computed columns.
-/// Materialized blocks pay zero SQL compilation, zero extra IO, and zero eval;
-/// legacy blocks compile once on first miss and fetch base deps in one pass.
+/// Pre-compiled per-block fallback for projected `STORED` computed columns.
+/// Compiled once on a CPU setup thread (never on `GlobalIORuntime`) and skipped
+/// altogether on materialized V4 tables.
 pub struct StoredColumnFallback {
-    ctx: Arc<dyn TableContext>,
-    orig: expr::TableSchemaRef,
     func_ctx: expr::FunctionContext,
     slot: HashMap<FieldIndex, usize>,
     targets: Vec<StoredColumnTarget>,
@@ -89,20 +84,23 @@ impl StoredColumnFallback {
         proj_schema: &expr::TableSchemaRef,
     ) -> Result<Option<Arc<Self>>> {
         let mut seen = HashSet::new();
+        let mut ds = None;
         let mut targets = Vec::new();
         for path in projection_paths(proj) {
             if let Some(&root_idx) = path.first()
                 && seen.insert(root_idx)
                 && let Some(expr::ComputedExpr::Stored(sql)) = orig.fields[root_idx].computed_expr()
             {
+                let ds = ds
+                    .get_or_insert_with(|| Arc::new(expr::DataSchema::from(orig.as_ref())))
+                    .clone();
                 let root_type: DataType = orig.fields[root_idx].data_type().into();
+                let compiled = compile_stored_expr(ctx, orig, ds, sql, &root_type)?;
                 targets.push(StoredColumnTarget {
                     root_idx,
                     proj_idx: 0,
                     stored_leaves: Vec::new(),
-                    sql: sql.clone(),
-                    root_type: root_type.clone(),
-                    compiled: Arc::new(OnceLock::new()),
+                    compiled: Arc::new(compiled),
                     inner_path: Vec::new(),
                     output_type: root_type,
                 });
@@ -112,8 +110,6 @@ impl StoredColumnFallback {
             return Ok(None);
         }
         let base = Self {
-            ctx: ctx.clone(),
-            orig: orig.clone(),
             func_ctx: ctx.get_function_context()?,
             slot: HashMap::new(),
             targets,
@@ -121,7 +117,7 @@ impl StoredColumnFallback {
         Ok(base.reproject(proj, proj_schema))
     }
 
-    /// Re-projects targets onto a narrower `Projection`, sharing lazy compiled expressions.
+    /// Re-projects targets onto a narrower `Projection`, sharing compiled expressions.
     pub fn reproject(
         &self,
         proj: &Projection,
@@ -145,8 +141,6 @@ impl StoredColumnFallback {
                     root_idx,
                     proj_idx,
                     stored_leaves: pf.leaf_column_ids(),
-                    sql: src.sql.clone(),
-                    root_type: src.root_type.clone(),
                     compiled: src.compiled.clone(),
                     inner_path: path[1..].to_vec(),
                     output_type: pf.data_type().into(),
@@ -155,8 +149,6 @@ impl StoredColumnFallback {
             .collect();
         (!targets.is_empty()).then(|| {
             Arc::new(Self {
-                ctx: self.ctx.clone(),
-                orig: self.orig.clone(),
                 func_ctx: self.func_ctx.clone(),
                 slot,
                 targets,
@@ -164,53 +156,17 @@ impl StoredColumnFallback {
         })
     }
 
-    fn compile<'a>(&self, t: &'a StoredColumnTarget) -> Result<&'a CompiledStoredExpr> {
-        if let Some(c) = t.compiled.get() {
-            return Ok(c);
-        }
-        let ds = Arc::new(expr::DataSchema::from(self.orig.as_ref()));
-        let bound = parse_computed_field_index_expr(self.ctx.clone(), ds, &t.sql)?;
-        let mut refs: Vec<_> = bound.column_refs().into_keys().collect();
-        refs.sort_unstable();
-        let cast =
-            expr::type_check::check_cast(None, false, bound, &t.root_type, &BUILTIN_FUNCTIONS)?;
-        let compiled = cast.project_column_ref(|i| {
-            refs.binary_search(i)
-                .map_err(|_| ErrorCode::Internal(format!("Missing stored dep {i}")))
-        })?;
-        let deps = refs
-            .into_iter()
-            .map(|orig_idx| {
-                let f = &self.orig.fields[orig_idx];
-                DepField {
-                    orig_idx,
-                    name: f.name().clone(),
-                    leaves: f.leaf_column_ids(),
-                    data_type: f.data_type().into(),
-                }
-            })
-            .collect();
-        let _ = t.compiled.set(CompiledStoredExpr {
-            deps,
-            expr: compiled,
-        });
-        Ok(t.compiled.get().unwrap())
-    }
-
     pub fn missing_with_deps(
         &self,
         present: impl Fn(&ColumnId) -> bool,
-    ) -> Result<(Vec<usize>, HashSet<ColumnId>)> {
+    ) -> (Vec<usize>, HashSet<ColumnId>) {
         let missing = self.missing_targets(present);
-        if missing.is_empty() {
-            return Ok((missing, HashSet::new()));
-        }
-        let mut deps = HashSet::new();
-        for &i in &missing {
-            let c = self.compile(&self.targets[i])?;
-            deps.extend(c.deps.iter().flat_map(|d| d.leaves.iter().copied()));
-        }
-        Ok((missing, deps))
+        let deps = missing
+            .iter()
+            .flat_map(|&i| &self.targets[i].compiled.deps)
+            .flat_map(|d| d.leaves.iter().copied())
+            .collect();
+        (missing, deps)
     }
 
     pub fn extra_io_for_files<F>(
@@ -218,18 +174,18 @@ impl StoredColumnFallback {
         files: &[BlockDataFile<'_>],
         project_indices: &BTreeMap<FieldIndex, (ColumnId, F, DataType)>,
         ignore: &Option<HashSet<ColumnId>>,
-    ) -> Result<StoredFallbackExtraIo> {
+    ) -> StoredFallbackExtraIo {
         let missing = self.missing_targets(|id| {
             files.iter().any(|f| f.col_metas.contains_key(id))
                 || ignore.as_ref().is_some_and(|ig| ig.contains(id))
         });
         if missing.is_empty() {
-            return Ok((Vec::new(), None));
+            return (Vec::new(), None);
         }
         let mut seen: HashSet<_> = project_indices.values().map(|(id, _, _)| *id).collect();
         let (mut extra, mut needed) = (Vec::new(), HashSet::new());
         for &i in &missing {
-            for d in &self.compile(&self.targets[i])?.deps {
+            for d in &self.targets[i].compiled.deps {
                 for &id in &d.leaves {
                     needed.insert(id);
                     if seen.insert(id) {
@@ -242,7 +198,7 @@ impl StoredColumnFallback {
             .as_ref()
             .filter(|ig| needed.iter().any(|id| ig.contains(id)))
             .map(|ig| ig.difference(&needed).copied().collect());
-        Ok((extra, adj))
+        (extra, adj)
     }
 
     pub fn missing_targets(&self, present: impl Fn(&ColumnId) -> bool) -> Vec<usize> {
@@ -274,9 +230,8 @@ impl StoredColumnFallback {
     ) -> Result<()> {
         for &idx in missing {
             let t = &self.targets[idx];
-            let c = self.compile(t)?;
-            let mut dep_entries = Vec::with_capacity(c.deps.len());
-            for d in &c.deps {
+            let mut dep_entries = Vec::with_capacity(t.compiled.deps.len());
+            for d in &t.compiled.deps {
                 if let Some(&p) = self.slot.get(&d.orig_idx) {
                     dep_entries.push(entries[p].clone());
                     continue;
@@ -308,8 +263,8 @@ impl StoredColumnFallback {
                 }));
             }
             let input = expr::DataBlock::new(dep_entries, num_rows);
-            let mut val =
-                expr::Evaluator::new(&input, &self.func_ctx, &BUILTIN_FUNCTIONS).run(&c.expr)?;
+            let mut val = expr::Evaluator::new(&input, &self.func_ctx, &BUILTIN_FUNCTIONS)
+                .run(&t.compiled.expr)?;
             if !t.inner_path.is_empty() {
                 val = extract_inner_tuple_value(val, &t.inner_path)?;
             }
@@ -317,6 +272,36 @@ impl StoredColumnFallback {
         }
         Ok(())
     }
+}
+
+fn compile_stored_expr(
+    ctx: &Arc<dyn TableContext>,
+    orig: &expr::TableSchema,
+    ds: Arc<expr::DataSchema>,
+    sql: &str,
+    root_type: &DataType,
+) -> Result<CompiledStoredExpr> {
+    let bound = parse_computed_field_index_expr(ctx.clone(), ds, sql)?;
+    let mut refs: Vec<_> = bound.column_refs().into_keys().collect();
+    refs.sort_unstable();
+    let cast = expr::type_check::check_cast(None, false, bound, root_type, &BUILTIN_FUNCTIONS)?;
+    let expr = cast.project_column_ref(|i| {
+        refs.binary_search(i)
+            .map_err(|_| ErrorCode::Internal(format!("Missing stored dep {i}")))
+    })?;
+    let deps = refs
+        .into_iter()
+        .map(|orig_idx| {
+            let f = &orig.fields[orig_idx];
+            DepField {
+                orig_idx,
+                name: f.name().clone(),
+                leaves: f.leaf_column_ids(),
+                data_type: f.data_type().into(),
+            }
+        })
+        .collect();
+    Ok(CompiledStoredExpr { deps, expr })
 }
 
 fn extract_inner_tuple_value(

@@ -195,14 +195,12 @@ impl BlockReader {
     /// Deserializes the column chunks a block read from `files`. Each chunk is decompressed
     /// with the codec of the file that stores its column. `field_levels` is a cache from
     /// [`Self::field_levels_cache`], if the caller keeps one.
-    fn missing_stored_info(
-        &self,
-        files: &DataFileLookup,
-    ) -> databend_common_exception::Result<(Vec<usize>, HashSet<ColumnId>)> {
-        self.stored_fallback.as_deref().map_or_else(
-            || Ok(Default::default()),
-            |fb| fb.missing_with_deps(|id| files.contains_column(*id)),
-        )
+    fn missing_stored_info(&self, files: &DataFileLookup) -> (Vec<usize>, HashSet<ColumnId>) {
+        self.stored_fallback
+            .as_deref()
+            .map_or_else(Default::default, |fb| {
+                fb.missing_with_deps(|id| files.contains_column(*id))
+            })
     }
 
     pub fn deserialize_parquet_files(
@@ -224,7 +222,7 @@ impl BlockReader {
             return Ok(DataBlock::empty_with_schema(&self.data_schema()));
         }
 
-        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files)?;
+        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files);
 
         // The dictionary encoded chunks of the string columns kept as dictionaries, and the
         // chunks of the columns of which only the lengths are read, are read without the arrow
@@ -308,7 +306,7 @@ impl BlockReader {
         let data_files = part.data_files();
         let files = DataFileLookup::new(&data_files);
         let rows = selection.map_or(part.nums_rows, |s| s.selected_rows);
-        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files)?;
+        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files);
         // The columns of which only the lengths are read are read whole, for the selected rows,
         // and sliced as the batches of the others.
         let lengths = self.length_columns(

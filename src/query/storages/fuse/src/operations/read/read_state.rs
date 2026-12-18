@@ -718,7 +718,7 @@ impl ReadState {
                 },
             });
         }
-        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part)?;
+        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
         let mut pre_columns_chunks = take_chunks(
             &mut columns_chunks,
             ov_pre.as_ref().unwrap_or(&self.pre_column_ids),
@@ -976,7 +976,7 @@ impl ReadState {
         no_output_columns: bool,
         need_row_offsets: bool,
     ) -> Result<std::result::Result<BlockBatches, HashMap<ColumnId, DataItem<'a>>>> {
-        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part)?;
+        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
         let pre_ids = ov_pre.as_ref().unwrap_or(&self.pre_column_ids);
         let remain_ids = ov_remain.as_ref().unwrap_or(&self.remain_column_ids);
         let shared_ids = ov_shared.as_ref().unwrap_or(&self.shared_column_ids);
@@ -1210,20 +1210,17 @@ impl ReadState {
         Ok((BatchStage::Remain(stage), 0))
     }
 
-    fn stage_overrides(&self, part: &FuseBlockPartInfo) -> Result<[Option<HashSet<ColumnId>>; 4]> {
-        let ext =
-            |r: &BlockReader, base: &HashSet<ColumnId>| -> Result<Option<HashSet<ColumnId>>> {
-                let ex = r.missing_stored_dep_column_ids(part)?;
-                Ok((!ex.is_empty()).then(|| base.union(&ex).copied().collect()))
-            };
+    fn stage_overrides(&self, part: &FuseBlockPartInfo) -> [Option<HashSet<ColumnId>>; 4] {
+        let ext = |r: &BlockReader, base: &HashSet<ColumnId>| {
+            let ex = r.missing_stored_dep_column_ids(part);
+            (!ex.is_empty()).then(|| base.union(&ex).copied().collect())
+        };
         let early = self
             .early
             .as_ref()
-            .map(|e| ext(&e.reader, &e.column_ids))
-            .transpose()?
-            .flatten();
-        let pre = ext(&self.pre_reader, &self.pre_column_ids)?;
-        let remain = ext(&self.remain_reader, &self.remain_column_ids)?;
+            .and_then(|e| ext(&e.reader, &e.column_ids));
+        let pre = ext(&self.pre_reader, &self.pre_column_ids);
+        let remain = ext(&self.remain_reader, &self.remain_column_ids);
         let shared = (early.is_some() || pre.is_some() || remain.is_some()).then(|| {
             shared_column_ids(
                 [
@@ -1238,7 +1235,7 @@ impl ReadState {
                 ),
             )
         });
-        Ok([early, pre, remain, shared])
+        [early, pre, remain, shared]
     }
 }
 

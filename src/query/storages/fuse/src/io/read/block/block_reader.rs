@@ -168,6 +168,7 @@ impl BlockReader {
         policy: CachePolicy,
         length_only_columns: Arc<HashSet<ColumnId>>,
         parent_stored: Option<Option<&StoredColumnFallback>>,
+        enable_stored_fallback: bool,
     ) -> Result<Arc<BlockReader>> {
         let arrow_schema = Arc::new(original_schema.as_ref().into());
         let (projected_schema, default_vals) = Self::project_schema_and_default_vals(
@@ -233,12 +234,13 @@ impl BlockReader {
         let parquet_name_paths = Arc::new(column_name_paths(&projection, &original_schema));
         let stored_fallback = match parent_stored {
             Some(parent) => parent.and_then(|fb| fb.reproject(&projection, &projected_schema)),
-            None => StoredColumnFallback::try_new(
+            None if enable_stored_fallback => StoredColumnFallback::try_new(
                 &ctx,
                 &original_schema,
                 &projection,
                 &projected_schema,
             )?,
+            None => None,
         };
 
         Ok(Arc::new(BlockReader {
@@ -287,6 +289,20 @@ impl BlockReader {
         projection: Projection,
         policy: CachePolicy,
     ) -> Result<Arc<BlockReader>> {
+        Self::create_with_stored_fallback(
+            ctx, file_owner, operator, schema, projection, policy, true,
+        )
+    }
+
+    pub fn create_with_stored_fallback(
+        ctx: Arc<dyn TableContext>,
+        file_owner: Arc<TableFileOwner>,
+        operator: Operator,
+        schema: TableSchemaRef,
+        projection: Projection,
+        policy: CachePolicy,
+        enable_stored_fallback: bool,
+    ) -> Result<Arc<BlockReader>> {
         let mut all_field_default_vals = Vec::with_capacity(schema.fields().len());
         let mut default_exprs_binder = DefaultExprBinder::try_new(ctx.clone())?;
         for field in schema.fields() {
@@ -303,6 +319,7 @@ impl BlockReader {
             policy,
             Default::default(),
             None,
+            enable_stored_fallback,
         )
     }
 
@@ -318,6 +335,7 @@ impl BlockReader {
             self.policy,
             self.length_only_columns.clone(),
             Some(self.stored_fallback.as_deref()),
+            self.stored_fallback.is_some(),
         )
     }
 
@@ -379,16 +397,14 @@ impl BlockReader {
     pub(crate) fn missing_stored_dep_column_ids(
         &self,
         part: &FuseBlockPartInfo,
-    ) -> Result<HashSet<ColumnId>> {
-        self.stored_fallback.as_deref().map_or_else(
-            || Ok(HashSet::new()),
-            |fb| {
+    ) -> HashSet<ColumnId> {
+        self.stored_fallback
+            .as_deref()
+            .map_or_else(HashSet::new, |fb| {
                 let files = part.data_files();
-                Ok(fb
-                    .missing_with_deps(|id| files.iter().any(|f| f.col_metas.contains_key(id)))?
-                    .1)
-            },
-        )
+                fb.missing_with_deps(|id| files.iter().any(|f| f.col_metas.contains_key(id)))
+                    .1
+            })
     }
 }
 

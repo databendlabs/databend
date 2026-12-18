@@ -28,6 +28,7 @@ use databend_common_expression::TableDataType;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::EmptySource;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_table_meta::meta::TableSnapshot;
 
 use crate::FuseLazyPartInfo;
 use crate::FuseTable;
@@ -48,13 +49,16 @@ impl FuseTable {
         policy: CachePolicy,
     ) -> Result<Arc<BlockReader>> {
         let table_schema = self.schema_with_stream();
-        BlockReader::create(
+        let enable_stored_fallback = self.change_tracking_enabled()
+            || self.snapshot_format_version(None)? == TableSnapshot::UNMATERIALIZED_STORED_VERSION;
+        BlockReader::create_with_stored_fallback(
             ctx,
             self.file_owner(),
             self.operator.clone(),
             table_schema,
             projection,
             policy,
+            enable_stored_fallback,
         )
     }
 
