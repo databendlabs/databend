@@ -25,8 +25,9 @@ use databend_common_expression::BlockEntry;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataField;
+use databend_common_expression::DataSchema;
 use databend_common_expression::Evaluator;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
@@ -36,6 +37,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use super::canonical::CanonicalExpr;
 use super::canonical::PathSegment;
 use super::canonical::ResolvedColumn;
+use super::canonical::StoredColId;
 use super::safety::is_expr_safe;
 use crate::BaseTableColumn;
 use crate::ColumnBinding;
@@ -50,8 +52,12 @@ use crate::planner::expression::bind_table;
 use crate::planner::semantic::NameResolutionContext;
 use crate::planner::semantic::PersistedTypeCheckAdapter;
 use crate::planner::semantic::TypeChecker;
+use crate::plans::Operator;
 use crate::plans::RelOperator;
+use crate::plans::ScalarExpr;
 use crate::plans::Scan;
+use crate::plans::SubqueryExpr;
+use crate::plans::Visitor as ScalarExprVisitor;
 
 /// Parsed, schema-level metadata for one eligible `STORED` computed column.
 #[derive(Clone, Debug)]
@@ -287,9 +293,30 @@ fn collect_scan_stats(
     materialized: &mut HashMap<IndexType, HashSet<Symbol>>,
     is_empty: &mut HashMap<IndexType, bool>,
 ) {
+    struct SubqueryStatsCollector<'a> {
+        materialized: &'a mut HashMap<IndexType, HashSet<Symbol>>,
+        is_empty: &'a mut HashMap<IndexType, bool>,
+    }
+
+    impl<'a> ScalarExprVisitor<'a> for SubqueryStatsCollector<'_> {
+        fn visit_subquery(&mut self, subquery: &'a SubqueryExpr) -> Result<()> {
+            if let Some(child_expr) = &subquery.child_expr {
+                self.visit(child_expr)?;
+            }
+            collect_scan_stats(&subquery.subquery, self.materialized, self.is_empty);
+            Ok(())
+        }
+    }
+
     if let RelOperator::Scan(scan) = expr.plan() {
         record_scan_stats(scan, materialized, is_empty);
-        return;
+    }
+    let mut collector = SubqueryStatsCollector {
+        materialized,
+        is_empty,
+    };
+    for scalar in expr.plan().scalar_expr_iter() {
+        let _ = collector.visit(scalar);
     }
     for child in expr.children() {
         collect_scan_stats(child, materialized, is_empty);
@@ -403,11 +430,12 @@ fn build_table_template(
         };
         let (scalar_expr, _) = *resolved;
 
-        // Lower to typed `Expr<usize>` carrying physical `ColumnId as usize`.
+        // Lower to typed `Expr<StoredColId>` carrying physical `ColumnId`.
         let Ok(typed_expr) = scalar_expr.try_as_expr_with(&|binding| {
             temp_sym_to_col_id
                 .get(&binding.index)
-                .map(|id| *id as usize)
+                .copied()
+                .map(StoredColId)
                 .ok_or_else(|| {
                     databend_common_exception::ErrorCode::Internal(
                         "missing column id for stored column expression",
@@ -420,12 +448,11 @@ fn build_table_template(
         // Guard 2: must reference at least one physical column, must not be self-referential,
         // and must not read any masked source column.
         let referenced_cols = typed_expr.column_refs();
-        let stored_col_key = stored_col_id as usize;
         if referenced_cols.is_empty()
-            || referenced_cols.contains_key(&stored_col_key)
+            || referenced_cols.contains_key(&StoredColId(stored_col_id))
             || referenced_cols
                 .keys()
-                .any(|col_id| masked_col_ids.contains_key(&(*col_id as ColumnId)))
+                .any(|col_id| masked_col_ids.contains_key(&col_id.0))
         {
             continue;
         }
@@ -445,13 +472,14 @@ fn build_table_template(
 
         let Some(canonical) =
             CanonicalExpr::from_expr(&typed_expr, func_ctx, &BUILTIN_FUNCTIONS, &|col_id| {
-                Some(ResolvedColumn::Base(*col_id as ColumnId))
+                Some(ResolvedColumn::Base(col_id.0))
             })
         else {
             continue;
         };
 
-        let strict_null_preserving = probe_strict_null_preserving(typed_expr, func_ctx);
+        let strict_null_preserving =
+            probe_strict_null_preserving(&scalar_expr, &temp_metadata.read(), func_ctx);
         let variant_prefix = if field_type.remove_nullable() == DataType::Variant {
             canonical
                 .as_column_variant_path()
@@ -499,40 +527,26 @@ fn build_table_template(
     }
 }
 
-/// Evaluate `expr` on a 1-row block where every referenced input column is SQL `NULL`.
+/// Evaluate `scalar_expr` on a 1-row block where every referenced input column is SQL `NULL`.
 /// Returns `true` iff evaluation succeeds and produces SQL `NULL`.
-fn probe_strict_null_preserving(expr: Expr<usize>, func_ctx: &FunctionContext) -> bool {
-    let col_refs = expr.column_refs();
-    let mut col_ids: Vec<(usize, DataType)> = col_refs.into_iter().collect();
-    col_ids.sort_by_key(|(id, _)| *id);
-
-    let mut id_to_pos = HashMap::with_capacity(col_ids.len());
-    let mut entries = Vec::with_capacity(col_ids.len());
-    for (pos, (col_id, data_type)) in col_ids.into_iter().enumerate() {
-        id_to_pos.insert(col_id, pos);
-        entries.push(BlockEntry::new_const_column(
-            data_type.wrap_nullable(),
-            Scalar::Null,
-            1,
-        ));
+fn probe_strict_null_preserving(
+    scalar_expr: &ScalarExpr,
+    temp_md: &Metadata,
+    func_ctx: &FunctionContext,
+) -> bool {
+    let used = scalar_expr.used_columns();
+    let mut fields = Vec::with_capacity(used.len());
+    let mut entries = Vec::with_capacity(used.len());
+    for sym in used {
+        let nullable_ty = temp_md.column(sym).data_type().wrap_nullable();
+        fields.push(DataField::new(&sym.to_string(), nullable_ty.clone()));
+        entries.push(BlockEntry::new_const_column(nullable_ty, Scalar::Null, 1));
     }
 
-    // Re-project column refs to positional indices with nullable types to simulate
-    // outer-join NULL-padding of every column from this table.
-    let Ok(projected) = expr.project_column_ref(|col_id| {
-        id_to_pos
-            .get(col_id)
-            .copied()
-            .ok_or_else(|| databend_common_exception::ErrorCode::Internal("missing probe col"))
-    }) else {
-        return false;
-    };
     // Re-type-check with nullable column inputs so strict non-null casts or non-strict
     // functions like COALESCE behave identically to execution above an outer join.
-    let nullable_raw = projected.as_raw_expr_with_nullable_cols(&entries);
-    let Ok(nullable_expr) =
-        databend_common_expression::type_check::check(nullable_raw, &BUILTIN_FUNCTIONS)
-    else {
+    let schema = DataSchema::new(fields);
+    let Ok(nullable_expr) = scalar_expr.type_check_in(&schema) else {
         return false;
     };
 
@@ -545,71 +559,5 @@ fn probe_strict_null_preserving(expr: Expr<usize>, func_ctx: &FunctionContext) -
             .index(0)
             .is_some_and(|v| matches!(v, databend_common_expression::ScalarRef::Null)),
         _ => false,
-    }
-}
-
-trait ExprNullableRawExt {
-    fn as_raw_expr_with_nullable_cols(
-        &self,
-        entries: &[BlockEntry],
-    ) -> databend_common_expression::RawExpr<usize>;
-}
-
-impl ExprNullableRawExt for Expr<usize> {
-    fn as_raw_expr_with_nullable_cols(
-        &self,
-        entries: &[BlockEntry],
-    ) -> databend_common_expression::RawExpr<usize> {
-        use databend_common_expression::RawExpr;
-
-        match self {
-            Expr::Constant(c) => RawExpr::Constant {
-                span: c.span,
-                scalar: c.scalar.clone(),
-                data_type: Some(c.data_type.clone()),
-            },
-            Expr::ColumnRef(c) => RawExpr::ColumnRef {
-                span: c.span,
-                id: c.id,
-                data_type: entries[c.id].data_type().clone(),
-                display_name: c.display_name.clone(),
-            },
-            Expr::Cast(c) => RawExpr::Cast {
-                span: c.span,
-                is_try: c.is_try,
-                expr: Box::new(c.expr.as_raw_expr_with_nullable_cols(entries)),
-                dest_type: c.dest_type.clone(),
-            },
-            Expr::FunctionCall(call) => {
-                let params = match &call.id {
-                    databend_common_expression::FunctionID::Factory { params, .. } => {
-                        params.clone()
-                    }
-                    databend_common_expression::FunctionID::Builtin { .. } => vec![],
-                };
-                RawExpr::FunctionCall {
-                    span: call.span,
-                    name: call.function.signature.name.clone(),
-                    params,
-                    args: call
-                        .args
-                        .iter()
-                        .map(|a| a.as_raw_expr_with_nullable_cols(entries))
-                        .collect(),
-                }
-            }
-            Expr::LambdaFunctionCall(call) => RawExpr::LambdaFunctionCall {
-                span: call.span,
-                name: call.name.clone(),
-                args: call
-                    .args
-                    .iter()
-                    .map(|a| a.as_raw_expr_with_nullable_cols(entries))
-                    .collect(),
-                lambda_expr: Box::new(call.lambda_expr.as_remote_expr()),
-                lambda_display: call.lambda_display.clone(),
-                return_type: call.return_type.clone(),
-            },
-        }
     }
 }

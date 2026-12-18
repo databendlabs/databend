@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use databend_common_exception::Result;
 use databend_common_expression::FunctionContext;
@@ -39,7 +40,6 @@ use crate::Symbol;
 use crate::binder::wrap_cast;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::ScanRequiredColumns;
-use crate::plans::AggregateFunction;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
@@ -47,8 +47,13 @@ use crate::plans::FunctionCall;
 use crate::plans::JoinType;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
+use crate::plans::ScalarItem;
+use crate::plans::SubqueryExpr;
+use crate::plans::VisitorMut;
 use crate::plans::Window;
+use crate::plans::WindowFunc;
 use crate::plans::WindowFuncType;
+use crate::plans::walk_expr_mut;
 
 /// Bottom-up scope metadata propagated from child operators to their parents.
 #[derive(Default)]
@@ -82,8 +87,6 @@ pub(super) struct PlanRewriter<'a> {
     func_ctx: &'a FunctionContext,
     /// `STORED` column symbols introduced by rewrites, grouped by `Scan(table_index)`.
     required_scan_columns: BTreeMap<IndexType, ScanRequiredColumns>,
-    /// Set of `STORED` column symbols that were chosen as rewrite targets.
-    rewritten_stored_symbols: HashSet<Symbol>,
     exact_rewrites: u64,
     prefix_rewrites: u64,
 }
@@ -99,7 +102,6 @@ impl<'a> PlanRewriter<'a> {
             catalog,
             func_ctx,
             required_scan_columns: BTreeMap::new(),
-            rewritten_stored_symbols: HashSet::new(),
             exact_rewrites: 0,
             prefix_rewrites: 0,
         }
@@ -125,6 +127,12 @@ impl<'a> PlanRewriter<'a> {
             exact_rewrites: self.exact_rewrites,
             prefix_rewrites: self.prefix_rewrites,
         })
+    }
+
+    fn is_rewritten_stored_symbol(&self, sym: Symbol) -> bool {
+        self.required_scan_columns
+            .values()
+            .any(|req| req.columns.contains(&sym))
     }
 
     /// Recursively rewrite `expr` bottom-up, returning `(Some(new_expr), scope)` when
@@ -170,9 +178,7 @@ impl<'a> PlanRewriter<'a> {
                 let mut out_aliases = child_scope.trivial_aliases.clone();
                 for item in &new_items {
                     if let ScalarExpr::BoundColumnRef(col_ref) = &item.scalar
-                        && self
-                            .rewritten_stored_symbols
-                            .contains(&col_ref.column.index)
+                        && self.is_rewritten_stored_symbol(col_ref.column.index)
                         && self.metadata.column(item.index).data_type() == *col_ref.column.data_type
                     {
                         out_aliases.insert(item.index, col_ref.clone());
@@ -209,7 +215,19 @@ impl<'a> PlanRewriter<'a> {
             }
             RelOperator::Join(join) => {
                 let (new_left, left_scope) = self.rewrite_node(expr.child(0)?, ambient)?;
-                let (new_right, right_scope) = self.rewrite_node(expr.child(1)?, ambient)?;
+                // The right input of a LATERAL join may reference columns from the left input.
+                let lateral_ambient = join.is_lateral.then(|| {
+                    let mut lateral = ambient.clone();
+                    lateral
+                        .available_tables
+                        .extend(left_scope.available_tables.iter().copied());
+                    lateral
+                        .null_padded_tables
+                        .extend(left_scope.null_padded_tables.iter().copied());
+                    lateral
+                });
+                let (new_right, right_scope) =
+                    self.rewrite_node(expr.child(1)?, lateral_ambient.as_ref().unwrap_or(ambient))?;
 
                 // Inside ON conditions, this join's own NULL-padding has not happened yet.
                 let mut on_scope = ScopeInfo::default();
@@ -283,28 +301,13 @@ impl<'a> PlanRewriter<'a> {
                 let (new_child, child_scope) = self.rewrite_node(expr.child(0)?, ambient)?;
                 let mut new_sort = sort.clone();
                 let mut plan_changed = false;
-                for item in &mut new_sort.items {
-                    if let Some(target) = child_scope.trivial_aliases.get(&item.index) {
-                        item.index = target.column.index;
-                        plan_changed = true;
-                    }
-                }
-                if let Some(window_part) = &mut new_sort.window_partition {
-                    for item in &mut window_part.partition_by {
-                        if !item.scalar.is_column_ref() {
-                            plan_changed |= self.rewrite_scalar_expr(
-                                &mut item.scalar,
-                                &child_scope,
-                                ambient,
-                                false,
-                            )?;
+                if new_sort.window_partition.is_none() && new_sort.pre_projection.is_none() {
+                    for item in &mut new_sort.items {
+                        if let Some(target) = child_scope.trivial_aliases.get(&item.index) {
+                            item.index = target.column.index;
+                            plan_changed = true;
                         }
                     }
-                    plan_changed |= self.rewrite_window_func_type(
-                        &mut window_part.func,
-                        &child_scope,
-                        ambient,
-                    )?;
                 }
                 let new_expr = rebuild_unary(expr, new_child, plan_changed, || {
                     RelOperator::Sort(new_sort)
@@ -328,8 +331,7 @@ impl<'a> PlanRewriter<'a> {
             }
             RelOperator::Limit(_) => {
                 let (new_child, child_scope) = self.rewrite_node(expr.child(0)?, ambient)?;
-                let new_expr =
-                    new_child.map(|c| expr.replace_children(vec![std::sync::Arc::new(c)]));
+                let new_expr = new_child.map(|c| expr.replace_children(vec![Arc::new(c)]));
                 Ok((new_expr, child_scope))
             }
             RelOperator::Window(window) => {
@@ -345,9 +347,16 @@ impl<'a> PlanRewriter<'a> {
                 let (new_child, child_scope) = self.rewrite_node(expr.child(0)?, ambient)?;
                 let mut new_group = group.clone();
                 let mut plan_changed = false;
+                // Keep plain column-ref items aligned with `window.{arguments, partition_by, order_by}`.
                 for item in &mut new_group.scalar_items {
-                    plan_changed |=
-                        self.rewrite_scalar_expr(&mut item.scalar, &child_scope, ambient, true)?;
+                    if !item.scalar.is_column_ref() {
+                        plan_changed |= self.rewrite_scalar_expr(
+                            &mut item.scalar,
+                            &child_scope,
+                            ambient,
+                            true,
+                        )?;
+                    }
                 }
                 for window in &mut new_group.windows {
                     plan_changed |= self.rewrite_window(window, &child_scope, ambient)?;
@@ -360,11 +369,8 @@ impl<'a> PlanRewriter<'a> {
             RelOperator::ProjectSet(project_set) => {
                 let (new_child, child_scope) = self.rewrite_node(expr.child(0)?, ambient)?;
                 let mut new_ps = project_set.clone();
-                let mut plan_changed = false;
-                for srf in &mut new_ps.srfs {
-                    plan_changed |=
-                        self.rewrite_scalar_expr(&mut srf.scalar, &child_scope, ambient, true)?;
-                }
+                let plan_changed =
+                    self.rewrite_scalar_items(&mut new_ps.srfs, &child_scope, ambient)?;
                 let new_expr = rebuild_unary(expr, new_child, plan_changed, || {
                     RelOperator::ProjectSet(new_ps)
                 });
@@ -373,11 +379,8 @@ impl<'a> PlanRewriter<'a> {
             RelOperator::Udf(udf) => {
                 let (new_child, child_scope) = self.rewrite_node(expr.child(0)?, ambient)?;
                 let mut new_udf = udf.clone();
-                let mut plan_changed = false;
-                for item in &mut new_udf.items {
-                    plan_changed |=
-                        self.rewrite_scalar_expr(&mut item.scalar, &child_scope, ambient, true)?;
-                }
+                let plan_changed =
+                    self.rewrite_scalar_items(&mut new_udf.items, &child_scope, ambient)?;
                 let new_expr =
                     rebuild_unary(expr, new_child, plan_changed, || RelOperator::Udf(new_udf));
                 Ok((new_expr, child_scope))
@@ -385,11 +388,8 @@ impl<'a> PlanRewriter<'a> {
             RelOperator::AsyncFunction(async_fn) => {
                 let (new_child, child_scope) = self.rewrite_node(expr.child(0)?, ambient)?;
                 let mut new_async = async_fn.clone();
-                let mut plan_changed = false;
-                for item in &mut new_async.items {
-                    plan_changed |=
-                        self.rewrite_scalar_expr(&mut item.scalar, &child_scope, ambient, true)?;
-                }
+                let plan_changed =
+                    self.rewrite_scalar_items(&mut new_async.items, &child_scope, ambient)?;
                 let new_expr = rebuild_unary(expr, new_child, plan_changed, || {
                     RelOperator::AsyncFunction(new_async)
                 });
@@ -418,29 +418,11 @@ impl<'a> PlanRewriter<'a> {
                 Ok((new_expr, ScopeInfo::default()))
             }
             RelOperator::Sequence(_) => {
-                let mut new_children = Vec::with_capacity(expr.arity());
-                let mut any_changed = false;
-                let mut last_scope = ScopeInfo::default();
-                for child in expr.children() {
-                    let (rewritten_child, scope) = self.rewrite_node(child, ambient)?;
-                    if let Some(new_c) = rewritten_child {
-                        any_changed = true;
-                        new_children.push(std::sync::Arc::new(new_c));
-                    } else {
-                        new_children.push(std::sync::Arc::new(child.clone()));
-                    }
-                    last_scope = scope;
-                }
-                let new_expr = any_changed.then(|| expr.replace_children(new_children));
+                let (new_expr, last_scope) = self.rewrite_children_only(expr, ambient)?;
                 Ok((new_expr, last_scope))
             }
-            RelOperator::MaterializedCTE(_) => {
-                let (new_child, _) = self.rewrite_node(expr.child(0)?, ambient)?;
-                let new_expr =
-                    new_child.map(|c| expr.replace_children(vec![std::sync::Arc::new(c)]));
-                Ok((new_expr, ScopeInfo::default()))
-            }
-            RelOperator::DummyTableScan(_)
+            RelOperator::MaterializedCTE(_)
+            | RelOperator::DummyTableScan(_)
             | RelOperator::ConstantTableScan(_)
             | RelOperator::ExpressionScan(_)
             | RelOperator::CacheScan(_)
@@ -449,21 +431,45 @@ impl<'a> PlanRewriter<'a> {
             | RelOperator::CompactBlock(_)
             | RelOperator::MutationSource(_)
             | RelOperator::MaterializedCTERef(_) => {
-                let mut new_children = Vec::with_capacity(expr.arity());
-                let mut any_changed = false;
-                for child in expr.children() {
-                    let (rewritten_child, _) = self.rewrite_node(child, ambient)?;
-                    if let Some(new_c) = rewritten_child {
-                        any_changed = true;
-                        new_children.push(std::sync::Arc::new(new_c));
-                    } else {
-                        new_children.push(std::sync::Arc::new(child.clone()));
-                    }
-                }
-                let new_expr = any_changed.then(|| expr.replace_children(new_children));
+                let (new_expr, _) = self.rewrite_children_only(expr, ambient)?;
                 Ok((new_expr, ScopeInfo::default()))
             }
         }
+    }
+
+    fn rewrite_scalar_items(
+        &mut self,
+        items: &mut [ScalarItem],
+        scope: &ScopeInfo,
+        ambient: &AmbientScope,
+    ) -> Result<bool> {
+        let mut changed = false;
+        for item in items {
+            changed |= self.rewrite_scalar_expr(&mut item.scalar, scope, ambient, true)?;
+        }
+        Ok(changed)
+    }
+
+    fn rewrite_children_only(
+        &mut self,
+        expr: &SExpr,
+        ambient: &AmbientScope,
+    ) -> Result<(Option<SExpr>, ScopeInfo)> {
+        let mut new_children = Vec::with_capacity(expr.arity());
+        let mut any_changed = false;
+        let mut last_scope = ScopeInfo::default();
+        for child in expr.children() {
+            let (rewritten_child, scope) = self.rewrite_node(child, ambient)?;
+            if let Some(new_c) = rewritten_child {
+                any_changed = true;
+                new_children.push(Arc::new(new_c));
+            } else {
+                new_children.push(Arc::new(child.clone()));
+            }
+            last_scope = scope;
+        }
+        let new_expr = any_changed.then(|| expr.replace_children(new_children));
+        Ok((new_expr, last_scope))
     }
 
     fn rewrite_window(
@@ -475,12 +481,12 @@ impl<'a> PlanRewriter<'a> {
         let mut changed = false;
         for arg in &mut window.arguments {
             if !arg.scalar.is_column_ref() {
-                changed |= self.rewrite_scalar_expr(&mut arg.scalar, scope, ambient, false)?;
+                changed |= self.rewrite_scalar_expr(&mut arg.scalar, scope, ambient, true)?;
             }
         }
         for part in &mut window.partition_by {
             if !part.scalar.is_column_ref() {
-                changed |= self.rewrite_scalar_expr(&mut part.scalar, scope, ambient, false)?;
+                changed |= self.rewrite_scalar_expr(&mut part.scalar, scope, ambient, true)?;
             }
         }
         for order in &mut window.order_by {
@@ -489,50 +495,20 @@ impl<'a> PlanRewriter<'a> {
                     &mut order.order_by_item.scalar,
                     scope,
                     ambient,
-                    false,
+                    true,
                 )?;
             }
         }
-        changed |= self.rewrite_window_func_type(&mut window.function, scope, ambient)?;
-        Ok(changed)
-    }
-
-    fn rewrite_window_func_type(
-        &mut self,
-        func: &mut WindowFuncType,
-        scope: &ScopeInfo,
-        ambient: &AmbientScope,
-    ) -> Result<bool> {
-        match func {
-            WindowFuncType::Aggregate(agg_func) => {
-                // Keep `window.function` argument symbols aligned with `window.arguments`
-                // and `Sort::pre_projection`; child `EvalScalar` already rewrote them.
-                self.rewrite_aggregate_function(agg_func, scope, ambient, false)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    fn rewrite_aggregate_function(
-        &mut self,
-        agg_func: &mut AggregateFunction,
-        scope: &ScopeInfo,
-        ambient: &AmbientScope,
-        allow_alias_forward: bool,
-    ) -> Result<bool> {
-        let mut changed = false;
-        for arg in &mut agg_func.args {
-            changed |= self.rewrite_scalar_expr(arg, scope, ambient, allow_alias_forward)?;
-        }
-        for sort_desc in &mut agg_func.sort_descs {
-            changed |=
-                self.rewrite_scalar_expr(&mut sort_desc.expr, scope, ambient, allow_alias_forward)?;
-        }
+        // Keep `window.function` argument symbols aligned with `window.arguments` and
+        // `Sort::pre_projection`; child `EvalScalar` already rewrote plain column refs.
+        for_each_window_func_expr_mut(&mut window.function, |expr| {
+            changed |= self.rewrite_scalar_expr(expr, scope, ambient, false)?;
+            Ok(())
+        })?;
         Ok(changed)
     }
 
     /// Top-down exact match -> longest `VARIANT` prefix match -> recurse children.
-    #[recursive::recursive]
     fn rewrite_scalar_expr(
         &mut self,
         scalar: &mut ScalarExpr,
@@ -540,113 +516,15 @@ impl<'a> PlanRewriter<'a> {
         ambient: &AmbientScope,
         allow_alias_forward: bool,
     ) -> Result<bool> {
-        // 0. Forward trivial aliases (`alias_sym -> BoundColumnRef(stored_sym)`) when allowed.
-        if allow_alias_forward
-            && let ScalarExpr::BoundColumnRef(col_ref) = scalar
-            && let Some(target_ref) = scope.trivial_aliases.get(&col_ref.column.index)
-            && *col_ref.column.data_type == *target_ref.column.data_type
-        {
-            *col_ref = target_ref.clone();
-            return Ok(true);
-        }
-
-        // 1. Try whole-subtree exact match and longest VARIANT prefix match.
-        if let Some(replacement) = self.try_match_scalar(scalar, scope, ambient)? {
-            *scalar = replacement;
-            return Ok(true);
-        }
-
-        // 2. Recurse into child scalar expressions and embedded subqueries.
-        let mut changed = false;
-        match scalar {
-            ScalarExpr::BoundColumnRef(_)
-            | ScalarExpr::ConstantExpr(_)
-            | ScalarExpr::TypedConstantExpr(_, _) => {}
-            ScalarExpr::FunctionCall(call) => {
-                for arg in &mut call.arguments {
-                    changed |=
-                        self.rewrite_scalar_expr(arg, scope, ambient, allow_alias_forward)?;
-                }
-            }
-            ScalarExpr::CastExpr(cast) => {
-                changed |= self.rewrite_scalar_expr(
-                    &mut cast.argument,
-                    scope,
-                    ambient,
-                    allow_alias_forward,
-                )?;
-            }
-            ScalarExpr::LambdaFunction(func) => {
-                for arg in &mut func.args {
-                    changed |=
-                        self.rewrite_scalar_expr(arg, scope, ambient, allow_alias_forward)?;
-                }
-            }
-            ScalarExpr::AggregateFunction(agg_func) => {
-                changed |=
-                    self.rewrite_aggregate_function(agg_func, scope, ambient, allow_alias_forward)?;
-            }
-            ScalarExpr::WindowFunction(win_func) => {
-                for part in &mut win_func.partition_by {
-                    changed |=
-                        self.rewrite_scalar_expr(part, scope, ambient, allow_alias_forward)?;
-                }
-                for order in &mut win_func.order_by {
-                    changed |= self.rewrite_scalar_expr(
-                        &mut order.expr,
-                        scope,
-                        ambient,
-                        allow_alias_forward,
-                    )?;
-                }
-                changed |= self.rewrite_window_func_type(&mut win_func.func, scope, ambient)?;
-            }
-            ScalarExpr::SubqueryExpr(subquery) => {
-                if let Some(child_expr) = &mut subquery.child_expr {
-                    changed |=
-                        self.rewrite_scalar_expr(child_expr, scope, ambient, allow_alias_forward)?;
-                }
-                let mut child_ambient = ambient.clone();
-                child_ambient
-                    .available_tables
-                    .extend(scope.available_tables.iter().copied());
-                child_ambient
-                    .null_padded_tables
-                    .extend(scope.null_padded_tables.iter().copied());
-                let (new_sub, _) = self.rewrite_node(&subquery.subquery, &child_ambient)?;
-                if let Some(new_sub) = new_sub {
-                    subquery.subquery = Box::new(new_sub);
-                    changed = true;
-                }
-            }
-            ScalarExpr::UDFCall(udf) => {
-                for arg in &mut udf.arguments {
-                    changed |=
-                        self.rewrite_scalar_expr(arg, scope, ambient, allow_alias_forward)?;
-                }
-            }
-            ScalarExpr::UDAFCall(udaf) => {
-                for arg in &mut udaf.arguments {
-                    changed |=
-                        self.rewrite_scalar_expr(arg, scope, ambient, allow_alias_forward)?;
-                }
-            }
-            ScalarExpr::UDFLambdaCall(udf_lambda) => {
-                changed |= self.rewrite_scalar_expr(
-                    &mut udf_lambda.scalar,
-                    scope,
-                    ambient,
-                    allow_alias_forward,
-                )?;
-            }
-            ScalarExpr::AsyncFunctionCall(async_call) => {
-                for arg in &mut async_call.arguments {
-                    changed |=
-                        self.rewrite_scalar_expr(arg, scope, ambient, allow_alias_forward)?;
-                }
-            }
-        }
-        Ok(changed)
+        let mut visitor = ScalarRewriteVisitor {
+            rewriter: self,
+            scope,
+            ambient,
+            allow_alias_forward,
+            changed: false,
+        };
+        visitor.visit(scalar)?;
+        Ok(visitor.changed)
     }
 
     /// Attempt exact match, then longest `VARIANT` prefix match, for a single-table
@@ -957,7 +835,6 @@ impl<'a> PlanRewriter<'a> {
     }
 
     fn record_required_stored_column(&mut self, table_index: IndexType, stored_sym: Symbol) {
-        self.rewritten_stored_symbols.insert(stored_sym);
         self.required_scan_columns
             .entry(table_index)
             .or_insert_with(|| ScanRequiredColumns {
@@ -968,6 +845,111 @@ impl<'a> PlanRewriter<'a> {
             .columns
             .insert(stored_sym);
     }
+}
+
+struct ScalarRewriteVisitor<'a, 'b> {
+    rewriter: &'b mut PlanRewriter<'a>,
+    scope: &'b ScopeInfo,
+    ambient: &'b AmbientScope,
+    allow_alias_forward: bool,
+    changed: bool,
+}
+
+impl<'e> VisitorMut<'e> for ScalarRewriteVisitor<'_, '_> {
+    fn visit(&mut self, expr: &'e mut ScalarExpr) -> Result<()> {
+        if self.allow_alias_forward
+            && let ScalarExpr::BoundColumnRef(col_ref) = expr
+            && let Some(target_ref) = self.scope.trivial_aliases.get(&col_ref.column.index)
+            && *col_ref.column.data_type == *target_ref.column.data_type
+        {
+            *col_ref = target_ref.clone();
+            self.changed = true;
+            return Ok(());
+        }
+
+        if let Some(replacement) = self
+            .rewriter
+            .try_match_scalar(expr, self.scope, self.ambient)?
+        {
+            *expr = replacement;
+            self.changed = true;
+            return Ok(());
+        }
+
+        walk_expr_mut(self, expr)
+    }
+
+    fn visit_window_function(&mut self, window: &'e mut WindowFunc) -> Result<()> {
+        for expr in &mut window.partition_by {
+            self.visit(expr)?;
+        }
+        for expr in &mut window.order_by {
+            self.visit(&mut expr.expr)?;
+        }
+        let prev = self.allow_alias_forward;
+        self.allow_alias_forward = false;
+        let res = for_each_window_func_expr_mut(&mut window.func, |e| self.visit(e));
+        self.allow_alias_forward = prev;
+        res
+    }
+
+    fn visit_subquery_expr(&mut self, subquery: &'e mut SubqueryExpr) -> Result<()> {
+        if let Some(child_expr) = subquery.child_expr.as_mut() {
+            self.visit(child_expr)?;
+        }
+        let mut child_ambient = self.ambient.clone();
+        child_ambient
+            .available_tables
+            .extend(self.scope.available_tables.iter().copied());
+        child_ambient
+            .null_padded_tables
+            .extend(self.scope.null_padded_tables.iter().copied());
+        let (mut new_sub, _) = self
+            .rewriter
+            .rewrite_node(&subquery.subquery, &child_ambient)?;
+        // `SExpr::add_column_indexes_to_scans` on the outer plan does not descend into
+        // unflattened `SubqueryExpr`s, so inject scan columns into each subquery on unwind.
+        if !self.rewriter.required_scan_columns.is_empty() {
+            let candidate = new_sub.as_ref().unwrap_or(&subquery.subquery);
+            let injected =
+                candidate.add_column_indexes_to_scans(&self.rewriter.required_scan_columns);
+            if injected != *candidate {
+                new_sub = Some(injected);
+            }
+        }
+        if let Some(new_sub) = new_sub {
+            subquery.subquery = Box::new(new_sub);
+            self.changed = true;
+        }
+        Ok(())
+    }
+}
+
+fn for_each_window_func_expr_mut(
+    func: &mut WindowFuncType,
+    mut f: impl FnMut(&mut ScalarExpr) -> Result<()>,
+) -> Result<()> {
+    match func {
+        WindowFuncType::Aggregate(agg) => {
+            for expr in agg.exprs_mut() {
+                f(expr)?;
+            }
+        }
+        WindowFuncType::LagLead(lag_lead) => {
+            f(&mut lag_lead.arg)?;
+            if let Some(default) = &mut lag_lead.default {
+                f(default)?;
+            }
+        }
+        WindowFuncType::NthValue(nth) => f(&mut nth.arg)?,
+        WindowFuncType::RowNumber
+        | WindowFuncType::Rank
+        | WindowFuncType::DenseRank
+        | WindowFuncType::PercentRank
+        | WindowFuncType::Ntile(_)
+        | WindowFuncType::CumeDist => {}
+    }
+    Ok(())
 }
 
 fn compute_join_output_scope(join_type: JoinType, left: ScopeInfo, right: ScopeInfo) -> ScopeInfo {
@@ -1030,10 +1012,10 @@ fn rebuild_unary(
 ) -> Option<SExpr> {
     match (new_child, plan_changed) {
         (None, false) => None,
-        (Some(child), false) => Some(expr.replace_children(vec![std::sync::Arc::new(child)])),
+        (Some(child), false) => Some(expr.replace_children(vec![Arc::new(child)])),
         (None, true) => Some(expr.replace_plan(build_plan())),
         (Some(child), true) => Some(
-            expr.replace_children(vec![std::sync::Arc::new(child)])
+            expr.replace_children(vec![Arc::new(child)])
                 .replace_plan(build_plan()),
         ),
     }
@@ -1052,10 +1034,10 @@ fn rebuild_binary(
     let children_changed = new_left.is_some() || new_right.is_some();
     let base = if children_changed {
         let left = new_left
-            .map(std::sync::Arc::new)
+            .map(Arc::new)
             .unwrap_or_else(|| expr.children[0].clone());
         let right = new_right
-            .map(std::sync::Arc::new)
+            .map(Arc::new)
             .unwrap_or_else(|| expr.children[1].clone());
         expr.replace_children(vec![left, right])
     } else {
