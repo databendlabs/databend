@@ -91,14 +91,15 @@ impl TableMeta {
             || self.row_access_policy_columns_ids.is_some()
     }
 
-    /// Whether a row access policy is attached.
-    pub fn has_row_access_policy(&self) -> bool {
-        self.row_access_policy_columns_ids.is_some()
-    }
-
-    /// Check if a column reference a security policy.
+    /// Whether a security policy reads the column: a masked column, a column that a
+    /// conditional masking policy reads through USING, or a row access policy column.
+    /// Changing or dropping such a column would change what the policy decides.
     pub fn is_column_reference_policy(&self, column_id: &ColumnId) -> bool {
         self.column_mask_policy_columns_ids.contains_key(column_id)
+            || self
+                .column_mask_policy_columns_ids
+                .values()
+                .any(|policy| policy.columns_ids.contains(column_id))
             || self
                 .row_access_policy_columns_ids
                 .as_ref()

@@ -23,6 +23,7 @@ mod query_log;
 mod result_cache;
 mod stream;
 mod table;
+pub(crate) mod table_maintenance;
 mod worker;
 
 mod log;

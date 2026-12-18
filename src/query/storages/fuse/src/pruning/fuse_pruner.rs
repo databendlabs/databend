@@ -245,7 +245,9 @@ impl PruningContext {
                 if field.computed_expr().is_some() {
                     return None;
                 }
-                let default_scalar = default_exprs_binder.get_scalar(field).ok()?;
+                let default_scalar = default_exprs_binder
+                    .get_missing_scalar(&table_schema, field)
+                    .ok()?;
 
                 let stats =
                     ColumnStatistics::new(default_scalar.clone(), default_scalar, 0, 0, Some(1));

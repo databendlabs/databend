@@ -391,7 +391,9 @@ impl Display for SqlScalar<'_, '_> {
                 "'{}'",
                 timestamp_from_micros(*t, &Tz::UTC).format("%Y-%m-%d %H:%M:%S%.6f%:z")
             ),
-            ScalarRef::Binary(_) => write!(f, "from_hex('{}')::string", self.0),
+            // `from_hex` reads the bytes back as they are. A cast from text would follow
+            // `binary_input_format`, and a cast to text `binary_output_format`.
+            ScalarRef::Binary(_) => write!(f, "from_hex('{}')", self.0),
             ScalarRef::Array(col) => {
                 write!(f, "[")?;
                 for (i, value) in col.iter().enumerate() {

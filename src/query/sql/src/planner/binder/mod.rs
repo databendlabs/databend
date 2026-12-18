@@ -93,6 +93,7 @@ pub use ddl::table::VERIFICATION_KEY as EXTERNAL_STORAGE_VERIFICATION_KEY;
 pub use ddl::table::validate_security_policies_by_schema;
 pub use ddl::table::verify_external_location_privileges;
 pub use default_expr::DefaultExprBinder;
+pub use default_expr::is_session_independent_default;
 pub use definition_scope::CteResolution;
 pub use definition_scope::DefinitionScope;
 pub use explain::ExplainConfig;
