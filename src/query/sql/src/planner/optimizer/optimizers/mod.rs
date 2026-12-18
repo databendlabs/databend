@@ -32,3 +32,4 @@ pub use eliminate_self_join::EliminateSelfJoinOptimizer;
 pub use hyper_dp::DPhpyOptimizer;
 pub use operator::CleanupUnusedCTEOptimizer;
 pub use stored_column_rewrite::StoredColumnRewriteOptimizer;
+pub use stored_column_rewrite::inc_stored_column_rewrite_scans;

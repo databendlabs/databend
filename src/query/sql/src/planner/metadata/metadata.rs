@@ -106,6 +106,9 @@ pub struct Metadata {
     /// Source table indexes folded away when eliminating a constant `DummyTableScan` join,
     /// preserved so query result cache invalidation still tracks mutations on those tables.
     folded_source_table_indexes: std::collections::BTreeSet<IndexType>,
+    /// Base-table `STORED` column symbols introduced by `StoredColumnRewriteOptimizer`,
+    /// keyed by `table_index`.
+    rewritten_stored_columns: HashMap<IndexType, ColumnSet>,
 }
 
 impl Metadata {
@@ -134,6 +137,19 @@ impl Metadata {
 
     pub fn folded_source_table_indexes(&self) -> &std::collections::BTreeSet<IndexType> {
         &self.folded_source_table_indexes
+    }
+
+    pub fn add_rewritten_stored_columns(&mut self, table_index: IndexType, columns: &ColumnSet) {
+        if !columns.is_empty() {
+            self.rewritten_stored_columns
+                .entry(table_index)
+                .or_default()
+                .extend(columns.iter().copied());
+        }
+    }
+
+    pub fn rewritten_stored_columns(&self, table_index: IndexType) -> Option<&ColumnSet> {
+        self.rewritten_stored_columns.get(&table_index)
     }
 
     /// Return the logical source table IDs referenced by the query.

@@ -14,6 +14,7 @@
 
 mod canonical;
 mod catalog;
+mod metrics;
 mod rewriter;
 mod safety;
 
@@ -22,6 +23,7 @@ use std::sync::Arc;
 use databend_common_exception::Result;
 
 use self::catalog::StoredColumnCatalog;
+pub use self::metrics::inc_stored_column_rewrite_scans;
 use self::rewriter::PlanRewriter;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
@@ -61,7 +63,18 @@ impl Optimizer for StoredColumnRewriteOptimizer {
             return Ok(expr);
         }
 
-        PlanRewriter::new(&metadata, &catalog, &func_ctx).rewrite(expr)
+        let outcome = PlanRewriter::new(&metadata, &catalog, &func_ctx).rewrite(expr)?;
+        drop(metadata);
+
+        metrics::inc_stored_column_rewrite_exact(outcome.exact_rewrites);
+        metrics::inc_stored_column_rewrite_prefix(outcome.prefix_rewrites);
+        if !outcome.rewritten_by_table.is_empty() {
+            let mut md_write = metadata_ref.write();
+            for (table_index, cols) in &outcome.rewritten_by_table {
+                md_write.add_rewritten_stored_columns(*table_index, cols);
+            }
+        }
+        Ok(outcome.expr)
     }
 }
 
@@ -157,6 +170,8 @@ mod tests {
             "TRY_CAST(v['seller_id']::STRING AS BIGINT)",
             "TRY_CAST(v['unit_price']::STRING AS DECIMAL(38, 9))",
             "TRY_CAST(v['channels'] AS ARRAY(STRING))",
+            "TRY_CAST(v['obj'] AS MAP(STRING, STRING))",
+            "(v['a']::STRING, TRY_CAST(v['b'] AS INT))",
             "array_length(array_filter(COALESCE(v::ARRAY(VARIANT), []), x -> x['USER_PROD_ID']::STRING IS NOT NULL)) > 0",
         ] {
             let expr = bind_sql_expr(safe_sql, &sql_default_ctx)?;
@@ -182,8 +197,15 @@ mod tests {
             &BUILTIN_FUNCTIONS
         ));
 
-        // Timezone-dependent & non-deterministic expressions must be rejected.
-        for unsafe_sql in ["TRY_CAST(v['ts'] AS TIMESTAMP)", "rand()"] {
+        // Timezone-dependent & non-deterministic expressions (including inside lambdas)
+        // must be rejected.
+        for unsafe_sql in [
+            "TRY_CAST(v['ts'] AS TIMESTAMP)",
+            "to_date(TRY_CAST(v['ts'] AS TIMESTAMP))",
+            "rand()",
+            "now()",
+            "array_filter(v::ARRAY(VARIANT), x -> TRY_CAST(x['ts'] AS TIMESTAMP) IS NOT NULL)",
+        ] {
             let expr = bind_sql_expr(unsafe_sql, &sql_default_ctx)?;
             assert!(
                 !is_expr_safe(&expr, &sql_default_ctx, &BUILTIN_FUNCTIONS),
@@ -195,14 +217,25 @@ mod tests {
 
     #[test]
     fn test_canonical_equivalences_and_strict_distinctions() -> Result<()> {
-        // 1. Variant -> String path equivalences (including VirtualColumn).
+        // 1. Variant -> String path equivalences (including VirtualColumn and array indexes).
         let c1 = canonicalize_sql("v['a']['b']::STRING")?;
-        let c2 = canonicalize_sql("TRY_CAST(v['a']['b']::STRING AS STRING)")?;
-        let c3 = canonicalize_sql("TRY_CAST(get(get(v, 'a'), 'b') AS STRING)")?;
-        let c4 = canonicalize_sql("get_path(v, 'a.b')::STRING")?;
-        assert_eq!(c1, c2);
-        assert_eq!(c1, c3);
-        assert_eq!(c1, c4);
+        for eq_sql in [
+            "TRY_CAST(v['a']['b']::STRING AS STRING)",
+            "TRY_CAST(v['a']['b'] AS STRING)",
+            "to_string(v['a']['b'])",
+            "try_to_string(v['a']['b'])",
+            "TRY_CAST(get(get(v, 'a'), 'b') AS STRING)",
+            "get_string(get(v, 'a'), 'b')",
+            "get_path(v, 'a.b')::STRING",
+            "get_path(v, '$.a.b')::STRING",
+            "get_by_keypath_string(v, '{\"a\",\"b\"}')",
+        ] {
+            assert_eq!(c1, canonicalize_sql(eq_sql)?, "expected match: {eq_sql}");
+        }
+        assert_eq!(
+            canonicalize_sql("v['arr'][0]::STRING")?,
+            canonicalize_sql("get_string(v['arr'], 0)")?
+        );
 
         let func_ctx = FunctionContext::default();
         let vc_dummy = Expr::ColumnRef(databend_common_expression::expr::ColumnRef {
@@ -227,7 +260,7 @@ mod tests {
         .unwrap();
         assert_eq!(c1, c_vc);
 
-        // 2. Function aliases (`array_contains` vs `contains`, `SUBSTRING` vs `SUBSTR`).
+        // 2. Function aliases (`array_contains`/`contains`, `SUBSTRING`/`SUBSTR`, `lower`/`lcase`).
         assert_eq!(
             canonicalize_sql("array_contains(TRY_CAST(v['ch'] AS ARRAY(STRING)), 'x')")?,
             canonicalize_sql("contains(TRY_CAST(v['ch'] AS ARRAY(STRING)), 'x')")?
@@ -236,8 +269,35 @@ mod tests {
             canonicalize_sql("SUBSTRING(v['c']::STRING FROM 4)")?,
             canonicalize_sql("SUBSTR(v['c']::STRING, 4)")?
         );
+        assert_eq!(
+            canonicalize_sql("lower(v['c']::STRING)")?,
+            canonicalize_sql("lcase(v['c']::STRING)")?
+        );
 
-        // 3. Lambda param alpha-equivalence + COALESCE array cast forms.
+        // 3. Commutative operators and constant folding.
+        assert_eq!(
+            canonicalize_sql("b1 AND b2")?,
+            canonicalize_sql("b2 AND b1")?
+        );
+        assert_eq!(canonicalize_sql("b1 OR b2")?, canonicalize_sql("b2 OR b1")?);
+        assert_eq!(
+            canonicalize_sql("v['a']::STRING = 'k'")?,
+            canonicalize_sql("'k' = v['a']::STRING")?
+        );
+        assert_eq!(
+            canonicalize_sql("v['a']::STRING != 'k'")?,
+            canonicalize_sql("'k' != v['a']::STRING")?
+        );
+        assert_eq!(
+            canonicalize_sql("TRY_CAST(v['n'] AS BIGINT) + (1 + 2)")?,
+            canonicalize_sql("3 + TRY_CAST(v['n'] AS BIGINT)")?
+        );
+        assert_eq!(
+            canonicalize_sql("TRY_CAST(v['n'] AS BIGINT) * 2")?,
+            canonicalize_sql("2 * TRY_CAST(v['n'] AS BIGINT)")?
+        );
+
+        // 4. Lambda param alpha-equivalence + COALESCE array cast forms (untyped & typed).
         assert_eq!(
             canonicalize_sql(
                 "array_length(array_filter(COALESCE(v::ARRAY(VARIANT), []), v1 -> v1['ID']::STRING IS NOT NULL)) > 0"
@@ -246,8 +306,20 @@ mod tests {
                 "length(array_filter(COALESCE(v, []::VARIANT)::ARRAY(VARIANT), x -> x['ID']::STRING IS NOT NULL)) > 0"
             )?
         );
+        assert_eq!(
+            canonicalize_sql("COALESCE(v::ARRAY(VARIANT), [])")?,
+            canonicalize_sql("COALESCE(TRY_CAST(v AS ARRAY(VARIANT)), [])")?
+        );
+        assert_eq!(
+            canonicalize_sql("COALESCE(TRY_CAST(v AS ARRAY(STRING)), [])")?,
+            canonicalize_sql("TRY_CAST(COALESCE(v, []::VARIANT) AS ARRAY(STRING))")?
+        );
+        assert_ne!(
+            canonicalize_sql("COALESCE(v::ARRAY(INT), [])")?,
+            canonicalize_sql("COALESCE(TRY_CAST(v AS ARRAY(INT)), [])")?
+        );
 
-        // 4. Non-nullable boolean IF <-> OR / AND / NOT.
+        // 5. Non-nullable boolean IF <-> OR / AND / NOT.
         assert_eq!(
             canonicalize_sql("IF(b1, TRUE, b2)")?,
             canonicalize_sql("b2 OR b1")?
@@ -266,7 +338,8 @@ mod tests {
             canonicalize_sql("b_null OR b2")?
         );
 
-        // 5. Strict semantic distinctions: JSON key case, CAST vs TRY_CAST, 1-step vs 2-step.
+        // 6. Strict semantic distinctions: JSON key case, CAST vs TRY_CAST, 1-step vs 2-step,
+        //    and distinct integer widths / decimal scales.
         assert_ne!(
             canonicalize_sql("v['id']::STRING")?,
             canonicalize_sql("v['ID']::STRING")?
@@ -278,6 +351,14 @@ mod tests {
         assert_ne!(
             canonicalize_sql("TRY_CAST(v['n'] AS BIGINT)")?,
             canonicalize_sql("TRY_CAST(v['n']::STRING AS BIGINT)")?
+        );
+        assert_ne!(
+            canonicalize_sql("TRY_CAST(v['n']::STRING AS INT)")?,
+            canonicalize_sql("TRY_CAST(v['n']::STRING AS BIGINT)")?
+        );
+        assert_ne!(
+            canonicalize_sql("TRY_CAST(v['n']::STRING AS DECIMAL(18, 2))")?,
+            canonicalize_sql("TRY_CAST(v['n']::STRING AS DECIMAL(38, 9))")?
         );
         Ok(())
     }
