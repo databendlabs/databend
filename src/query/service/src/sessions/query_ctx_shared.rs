@@ -732,14 +732,7 @@ impl QueryContextShared {
             }
         };
 
-        let mut stream_info = stream.get_table_info().to_owned();
-        stream_info.meta.schema = source_table.schema();
-
-        Ok(StreamTable::create(
-            stream_info,
-            max_batch_size,
-            Some(source_table),
-        ))
+        Ok(stream.bind_source(source_table, max_batch_size))
     }
 
     pub fn evict_table_from_cache(&self, catalog: &str, database: &str, table: &str) -> Result<()> {

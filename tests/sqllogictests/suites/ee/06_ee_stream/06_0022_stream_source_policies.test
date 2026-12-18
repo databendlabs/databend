@@ -1,0 +1,205 @@
+## Copyright 2023 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+# Stream reads apply the base table's masking and row access policies.
+# 05_0007_stream_source_privileges.sh checks grants with a non-admin user.
+
+statement ok
+set enable_experimental_row_access_policy = 1
+
+statement ok
+DROP DATABASE IF EXISTS stream_policy
+
+statement ok
+DROP ROLE IF EXISTS stream_policy_role
+
+statement ok
+DROP MASKING POLICY IF EXISTS stream_policy_mask
+
+statement ok
+DROP ROW ACCESS POLICY IF EXISTS stream_policy_rap
+
+statement ok
+DROP ROW ACCESS POLICY IF EXISTS stream_policy_rap_extra
+
+statement ok
+CREATE DATABASE stream_policy
+
+statement ok
+USE stream_policy
+
+statement ok
+CREATE ROLE stream_policy_role
+
+statement ok
+CREATE TABLE t(id INT, dept STRING, secret STRING) CHANGE_TRACKING = true
+
+statement ok
+CREATE STREAM s ON TABLE t
+
+statement ok
+CREATE STREAM s_std ON TABLE t APPEND_ONLY = false
+
+statement ok
+INSERT INTO t VALUES (1, 'sales', 'a')
+
+statement ok
+INSERT INTO t VALUES (2, 'eng', 'b')
+
+statement ok
+CREATE MASKING POLICY stream_policy_mask AS (val STRING) RETURNS STRING -> CASE WHEN current_role() = 'account_admin' THEN val ELSE '***' END
+
+statement ok
+ALTER TABLE t MODIFY COLUMN secret SET MASKING POLICY stream_policy_mask
+
+statement ok
+CREATE ROW ACCESS POLICY stream_policy_rap AS (dept STRING) RETURNS BOOLEAN -> current_role() = 'account_admin' OR dept = 'sales'
+
+statement ok
+ALTER TABLE t ADD ROW ACCESS POLICY stream_policy_rap ON (dept)
+
+query IT
+SELECT id, secret FROM s ORDER BY id
+----
+1 a
+2 b
+
+# The policies of the base table apply to reads through its streams, as to CHANGES on it.
+statement ok
+SET ROLE stream_policy_role
+
+query IT
+SELECT id, secret FROM t ORDER BY id
+----
+1 ***
+
+query IT
+SELECT id, secret FROM s ORDER BY id
+----
+1 ***
+
+query ITT
+SELECT id, secret, change$action FROM s_std ORDER BY id
+----
+1 *** INSERT
+
+query IT
+SELECT id, secret FROM t CHANGES (INFORMATION => DEFAULT) AT (STREAM => s_std) ORDER BY id
+----
+1 ***
+
+statement ok
+SET ROLE account_admin
+
+# A batch reads an older snapshot, written before ADD COLUMN. It still has the current
+# columns and policies of the base table, as reading the stream without a batch does.
+statement ok
+ALTER TABLE t ADD COLUMN extra INT
+
+statement ok
+INSERT INTO t VALUES (3, 'sales', 'c', 0)
+
+statement ok
+SET ROLE stream_policy_role
+
+query ITTI
+SELECT id, dept, secret, extra FROM s WITH (max_batch_size = 1)
+----
+1 sales *** NULL
+
+statement ok
+SET ROLE account_admin
+
+statement ok
+CREATE ROW ACCESS POLICY stream_policy_rap_extra AS (e INT) RETURNS BOOLEAN -> e = 0
+
+statement ok
+ALTER TABLE t DROP ROW ACCESS POLICY stream_policy_rap
+
+statement ok
+ALTER TABLE t ADD ROW ACCESS POLICY stream_policy_rap_extra ON (extra)
+
+# A policy on a column added after the batch filters the batch rows by its default, NULL.
+query I
+SELECT id FROM s WITH (max_batch_size = 1)
+----
+
+query I
+SELECT id FROM s ORDER BY id
+----
+3
+
+statement ok
+ALTER TABLE t DROP ROW ACCESS POLICY stream_policy_rap_extra
+
+statement ok
+ALTER TABLE t ADD ROW ACCESS POLICY stream_policy_rap ON (dept)
+
+statement ok
+SET ROLE stream_policy_role
+
+# Consuming the stream also consumes the rows the row access policy hides.
+query I
+SELECT id FROM s WITH CONSUME ORDER BY id
+----
+1
+3
+
+statement ok
+SET ROLE account_admin
+
+query I
+SELECT count(*) FROM s
+----
+0
+
+# A stream stays bound to its base table by ID. After the table is dropped, a new table with
+# its name does not become the base table, and the stream shows none of its columns.
+statement ok
+ALTER TABLE t DROP ROW ACCESS POLICY stream_policy_rap
+
+statement ok
+ALTER TABLE t MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+DROP TABLE t
+
+statement ok
+CREATE TABLE t(hidden STRING)
+
+statement error 2733
+DESC s
+
+statement error 2733
+SELECT * FROM s
+
+query I
+SELECT count(*) FROM system.columns WHERE database = 'stream_policy' AND table = 's'
+----
+0
+
+statement ok
+DROP DATABASE stream_policy
+
+statement ok
+DROP ROLE stream_policy_role
+
+statement ok
+DROP MASKING POLICY stream_policy_mask
+
+statement ok
+DROP ROW ACCESS POLICY stream_policy_rap
+
+statement ok
+DROP ROW ACCESS POLICY stream_policy_rap_extra

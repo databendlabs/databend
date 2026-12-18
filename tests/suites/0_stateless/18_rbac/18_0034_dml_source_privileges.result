@@ -1,0 +1,17 @@
+== without SELECT on the sources
+error: 1063
+error: 1063
+error: 1063
+error: 1063
+error: 1063
+error: 1063
+error: 1063
+== the target alone needs no SELECT
+1
+0
+== with SELECT on the sources
+1
+1
+1
+1
+1	staged

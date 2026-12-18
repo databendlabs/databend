@@ -392,7 +392,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
             // Use unified visibility collection from util.rs
             // Note: collect_visible_tables already short-circuits for account_admin
             // via has_global_db_table_privilege() → NoCheck strategy
-            let db_with_tables =
+            let (db_with_tables, _) =
                 collect_visible_tables(ctx, ctl, db_names, &table_names_vec).await?;
 
             // Process visible tables: filter views/streams and batch fetch ownership
