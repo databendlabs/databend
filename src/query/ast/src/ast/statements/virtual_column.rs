@@ -23,7 +23,6 @@ use derive_visitor::DriveMut;
 use crate::ast::Expr;
 use crate::ast::Identifier;
 use crate::ast::ShowLimit;
-use crate::ast::write_comma_separated_list;
 use crate::ast::write_dot_separated_list;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
@@ -51,45 +50,6 @@ impl Display for RefreshVirtualColumnStmt {
         }
         if let Some(limit) = self.limit {
             write!(f, " LIMIT {limit}")?;
-        }
-        if self.overwrite {
-            write!(f, " OVERWRITE")?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
-pub struct RefreshStoredColumnStmt {
-    pub catalog: Option<Identifier>,
-    pub database: Option<Identifier>,
-    pub table: Identifier,
-    pub columns: Vec<Identifier>,
-    pub selection: Option<Box<Expr>>,
-    pub limit: Option<u64>,
-    pub overwrite: bool,
-}
-
-impl Display for RefreshStoredColumnStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "REFRESH STORED COLUMN ")?;
-        if !self.columns.is_empty() {
-            write_comma_separated_list(f, &self.columns)?;
-            write!(f, " ")?;
-        }
-        write!(f, "ON ")?;
-        write_dot_separated_list(
-            f,
-            self.catalog
-                .iter()
-                .chain(&self.database)
-                .chain(Some(&self.table)),
-        )?;
-        if let Some(sel) = &self.selection {
-            write!(f, " WHERE {sel}")?;
-        }
-        if let Some(lim) = self.limit {
-            write!(f, " LIMIT {lim}")?;
         }
         if self.overwrite {
             write!(f, " OVERWRITE")?;

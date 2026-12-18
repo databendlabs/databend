@@ -25,7 +25,6 @@ use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::MapAccessor;
-use databend_common_ast::ast::RefreshStoredColumnStmt;
 use databend_common_ast::ast::RefreshVirtualColumnStmt;
 use databend_common_ast::ast::SelectStmt;
 use databend_common_ast::ast::SelectTarget;
@@ -53,7 +52,6 @@ use crate::binder::Binder;
 use crate::normalize_identifier;
 use crate::plans::Plan;
 use crate::plans::RefreshSelection;
-use crate::plans::RefreshStoredColumnPlan;
 use crate::plans::RefreshVirtualColumnPlan;
 use crate::plans::RewriteKind;
 use crate::plans::VacuumVirtualColumnPlan;
@@ -92,39 +90,6 @@ impl Binder {
                 limit: *limit,
                 overwrite: *overwrite,
                 selection: parsed_selection,
-            },
-        )))
-    }
-
-    #[async_backtrace::framed]
-    pub(in crate::planner::binder) async fn bind_refresh_stored_column(
-        &mut self,
-        stmt: &RefreshStoredColumnStmt,
-    ) -> Result<Plan> {
-        let (catalog, database, table) =
-            self.normalize_object_identifier_triple(&stmt.catalog, &stmt.database, &stmt.table);
-        let ctx = &self.name_resolution_ctx;
-        let columns = stmt
-            .columns
-            .iter()
-            .map(|i| normalize_identifier(i, ctx).name)
-            .collect();
-        let location_selection = stmt
-            .selection
-            .as_deref()
-            .map(|e| self.try_parse_refresh_location_selection(e))
-            .transpose()?
-            .flatten();
-        Ok(Plan::RefreshStoredColumn(Box::new(
-            RefreshStoredColumnPlan {
-                catalog,
-                database,
-                table,
-                columns,
-                location_selection,
-                selection: stmt.selection.as_deref().cloned(),
-                limit: stmt.limit,
-                overwrite: stmt.overwrite,
             },
         )))
     }
@@ -227,7 +192,7 @@ impl Binder {
         })
     }
 
-    fn try_parse_refresh_location_selection(
+    pub(super) fn try_parse_refresh_location_selection(
         &self,
         expr: &Expr,
     ) -> Result<Option<RefreshSelection>> {
