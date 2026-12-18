@@ -28,7 +28,7 @@ use databend_common_expression::FieldIndex;
 use databend_common_expression::types::DataType;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_sql::parse_computed_field_index_expr;
+use databend_common_sql::parse_computed_table_field_index_expr;
 use databend_storages_common_cache::CachedColumnArray;
 use databend_storages_common_table_meta::meta::BlockDataFile;
 
@@ -84,18 +84,14 @@ impl StoredColumnFallback {
         proj_schema: &expr::TableSchemaRef,
     ) -> Result<Option<Arc<Self>>> {
         let mut seen = HashSet::new();
-        let mut ds = None;
         let mut targets = Vec::new();
         for path in projection_paths(proj) {
             if let Some(&root_idx) = path.first()
                 && seen.insert(root_idx)
                 && let Some(expr::ComputedExpr::Stored(sql)) = orig.fields[root_idx].computed_expr()
             {
-                let ds = ds
-                    .get_or_insert_with(|| Arc::new(expr::DataSchema::from(orig.as_ref())))
-                    .clone();
                 let root_type: DataType = orig.fields[root_idx].data_type().into();
-                let compiled = compile_stored_expr(ctx, orig, ds, sql, &root_type)?;
+                let compiled = compile_stored_expr(ctx, orig, sql, &root_type)?;
                 targets.push(StoredColumnTarget {
                     root_idx,
                     proj_idx: 0,
@@ -277,11 +273,10 @@ impl StoredColumnFallback {
 fn compile_stored_expr(
     ctx: &Arc<dyn TableContext>,
     orig: &expr::TableSchema,
-    ds: Arc<expr::DataSchema>,
     sql: &str,
     root_type: &DataType,
 ) -> Result<CompiledStoredExpr> {
-    let bound = parse_computed_field_index_expr(ctx.clone(), ds, sql)?;
+    let bound = parse_computed_table_field_index_expr(ctx.clone(), orig, sql)?;
     let mut refs: Vec<_> = bound.column_refs().into_keys().collect();
     refs.sort_unstable();
     let cast = expr::type_check::check_cast(None, false, bound, root_type, &BUILTIN_FUNCTIONS)?;

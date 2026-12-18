@@ -964,6 +964,65 @@ SELECT id, s1, s2 FROM t_seq_pre
 ----
 1 1 2
 
+## 16. Named TUPLE dependency, MySQL-dialect V5 fallback/refresh, and _cg/ dependency chain.
+statement ok
+CREATE TABLE t_named_tup (id INT, tup TUPLE(a INT, b VARCHAR))
+
+statement ok
+INSERT INTO t_named_tup VALUES (1, (10, 'x')), (2, (20, 'y'))
+
+statement ok
+ALTER TABLE t_named_tup ADD COLUMN s_a BIGINT AS (tup:a * 5) STORED
+
+query III
+SELECT id, tup:a, s_a FROM t_named_tup ORDER BY id
+----
+1 10 50
+2 20 100
+
+statement ok
+SET sql_dialect = 'MySQL'
+
+query II
+SELECT id, s_a FROM t_named_tup ORDER BY id
+----
+1 50
+2 100
+
+query I
+REFRESH STORED COLUMN ON t_named_tup
+----
+1
+
+statement ok
+SET sql_dialect = 'PostgreSQL'
+
+statement ok
+ALTER TABLE t_named_tup MODIFY COLUMN s_a DROP STORED
+
+statement ok
+ALTER TABLE t_named_tup ADD COLUMN s_from_cg BIGINT AS (s_a + 1) STORED
+
+query III
+SELECT id, s_a, s_from_cg FROM t_named_tup ORDER BY id
+----
+1 50 51
+2 100 101
+
+query I
+REFRESH STORED COLUMN ON t_named_tup
+----
+1
+
+statement ok
+ALTER TABLE t_named_tup MODIFY COLUMN s_from_cg DROP STORED
+
+query III
+SELECT id, s_a, s_from_cg FROM t_named_tup ORDER BY id
+----
+1 50 51
+2 100 101
+
 statement ok
 USE default
 
