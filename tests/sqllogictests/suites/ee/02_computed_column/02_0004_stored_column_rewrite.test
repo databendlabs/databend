@@ -668,5 +668,49 @@ UNSET enable_planner_cache;
 statement ok
 UNSET enable_auto_materialize_cte;
 
+# ---------------------------------------------------------------------------
+# 6. Unflattened OR EXISTS subquery & DML UPDATE regression coverage
+# ---------------------------------------------------------------------------
+query I rowsort
+SELECT o.order_id
+FROM orders o
+WHERE o.order_id = 4
+   OR EXISTS (
+       SELECT 1
+       FROM orders o2
+       WHERE o2.order_id = o.order_id
+         AND o2.shipping['LOGISTIC_TYPE']::STRING = 'drop_off'
+   );
+----
+2
+4
+
+query T
+EXPLAIN
+SELECT o.order_id
+FROM orders o
+WHERE o.order_id = 4
+   OR EXISTS (
+       SELECT 1
+       FROM orders o2
+       WHERE o2.order_id = o.order_id
+         AND o2.shipping['LOGISTIC_TYPE']::STRING = 'drop_off'
+   );
+----
+<slt:ignore>stored columns: [logistic_type]<slt:ignore>
+
+statement ok
+UPDATE orders
+SET item = parse_json('{"STORE_ID":"S1_UPDATED","UNIT_PRICE":"12.50","QTY":"2","SUPERMARKET_FLG":"true","CHANNELS":["marketplace","proximity"],"NESTED":{"A":"alpha","B":10}}')
+WHERE order_id = 1 AND item['STORE_ID']::STRING = 'S1';
+
+query IT rowsort
+SELECT order_id, item['STORE_ID']::STRING
+FROM orders
+WHERE order_id IN (1, 2);
+----
+1 S1_UPDATED
+2 S2
+
 statement ok
 DROP DATABASE test_stored_col_rewrite;

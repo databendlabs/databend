@@ -97,6 +97,7 @@ mod tests {
 
     use super::canonical::CanonicalExpr;
     use super::canonical::ResolvedColumn;
+    use super::canonical::StoredColId;
     use super::safety::is_expr_safe;
     use crate::BindContext;
     use crate::Metadata;
@@ -107,13 +108,14 @@ mod tests {
     use crate::planner::semantic::PersistedTypeCheckAdapter;
     use crate::planner::semantic::TypeChecker;
 
+    const TEST_COL_IDS: [ColumnId; 3] = [0, 1, 2];
+
     fn test_context() -> BindContext {
         let mut ctx = BindContext::new();
-        let cols: [(&str, usize, DataType); 4] = [
+        let cols: [(&str, usize, DataType); 3] = [
             ("v", 0, DataType::Nullable(Box::new(DataType::Variant))),
             ("b1", 1, DataType::Boolean),
             ("b2", 2, DataType::Boolean),
-            ("b_null", 3, DataType::Nullable(Box::new(DataType::Boolean))),
         ];
         for (name, idx, ty) in cols {
             ctx.add_column_binding(
@@ -129,7 +131,7 @@ mod tests {
         ctx
     }
 
-    fn bind_sql_expr(sql: &str, func_ctx: &FunctionContext) -> Result<Expr<usize>> {
+    fn bind_sql_expr(sql: &str, func_ctx: &FunctionContext) -> Result<Expr<StoredColId>> {
         let mut ctx = test_context();
         let settings = Settings::create(Tenant::new_literal("default"));
         let adapter = PersistedTypeCheckAdapter::new(&settings, func_ctx.clone())?;
@@ -144,7 +146,7 @@ mod tests {
         let tokens = tokenize_sql(sql)?;
         let ast = parse_expr(&tokens, Dialect::PostgreSQL)?;
         let (scalar, _) = *checker.resolve(&ast)?;
-        scalar.as_expr_with(&|binding| binding.index.as_usize())
+        scalar.as_expr_with(&|binding| StoredColId(TEST_COL_IDS[binding.index.as_usize()]))
     }
 
     fn canonicalize_sql(sql: &str) -> Result<CanonicalExpr> {
@@ -152,7 +154,7 @@ mod tests {
         let expr = bind_sql_expr(sql, &func_ctx)?;
         Ok(
             CanonicalExpr::from_expr(&expr, &func_ctx, &BUILTIN_FUNCTIONS, &|col_id| {
-                Some(ResolvedColumn::Base(*col_id as ColumnId))
+                Some(ResolvedColumn::Base(col_id.0))
             })
             .expect("canonicalization should succeed"),
         )
@@ -319,26 +321,7 @@ mod tests {
             canonicalize_sql("COALESCE(TRY_CAST(v AS ARRAY(INT)), [])")?
         );
 
-        // 5. Non-nullable boolean IF <-> OR / AND / NOT.
-        assert_eq!(
-            canonicalize_sql("IF(b1, TRUE, b2)")?,
-            canonicalize_sql("b2 OR b1")?
-        );
-        assert_eq!(
-            canonicalize_sql("IF(b1, b2, FALSE)")?,
-            canonicalize_sql("b2 AND b1")?
-        );
-        assert_eq!(
-            canonicalize_sql("IF(b1, FALSE, TRUE)")?,
-            canonicalize_sql("NOT b1")?
-        );
-        // Nullable boolean IF must NOT be equated to OR (3VL safety).
-        assert_ne!(
-            canonicalize_sql("IF(b_null, TRUE, b2)")?,
-            canonicalize_sql("b_null OR b2")?
-        );
-
-        // 6. Strict semantic distinctions: JSON key case, CAST vs TRY_CAST, 1-step vs 2-step,
+        // 5. Strict semantic distinctions: JSON key case, CAST vs TRY_CAST, 1-step vs 2-step,
         //    and distinct integer widths / decimal scales.
         assert_ne!(
             canonicalize_sql("v['id']::STRING")?,

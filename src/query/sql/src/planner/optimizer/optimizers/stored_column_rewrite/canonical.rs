@@ -28,6 +28,17 @@ use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use jsonb::keypath::parse_key_paths;
 
+/// Strongly typed `ColumnIndex` wrapper around physical `ColumnId`, avoiding raw
+/// `usize <-> ColumnId` casts when type-checking persisted `STORED` column expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+pub(super) struct StoredColId(pub(super) ColumnId);
+
+impl ColumnIndex for StoredColId {
+    fn unique_name<W: std::fmt::Write>(&self, f: &mut W) -> std::fmt::Result {
+        write!(f, "col_{}", self.0)
+    }
+}
+
 /// A single static path step on a `VARIANT` value.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum PathSegment {
@@ -405,56 +416,6 @@ fn canonicalize_function_call<I: ColumnIndex>(
                     args: vec![base_canonical],
                     return_type: DataType::Array(elem_ty.clone()),
                 });
-            }
-        }
-        // 2b. Non-nullable Boolean `IF` canonicalization (strict 3VL-safe):
-        //    `if(P, true, Q) -> or(P, Q)`, `if(P, Q, false) -> and(P, Q)`,
-        //    `if(P, false, true) -> not(P)`.
-        "if" if call.args.len() == 3 && call.return_type == DataType::Boolean => {
-            let cond_inner = unwrap_to_nullable_bool(&call.args[0]);
-            if cond_inner.data_type() == &DataType::Boolean {
-                let cond = canonicalize_expr(cond_inner, func_ctx, registry, resolve_col)?;
-                let then_const = eval_const_scalar(&call.args[1], func_ctx, registry);
-                let else_const = eval_const_scalar(&call.args[2], func_ctx, registry);
-                match (then_const, else_const) {
-                    (Some(Scalar::Boolean(false)), Some(Scalar::Boolean(true))) => {
-                        return Some(CanonicalExpr::FunctionCall {
-                            name: "not".to_string(),
-                            params: vec![],
-                            args: vec![cond],
-                            return_type: DataType::Boolean,
-                        });
-                    }
-                    (Some(Scalar::Boolean(true)), _)
-                        if call.args[2].data_type() == &DataType::Boolean =>
-                    {
-                        let else_expr =
-                            canonicalize_expr(&call.args[2], func_ctx, registry, resolve_col)?;
-                        let mut args = vec![cond, else_expr];
-                        args.sort_by(cmp_canonical);
-                        return Some(CanonicalExpr::FunctionCall {
-                            name: "or".to_string(),
-                            params: vec![],
-                            args,
-                            return_type: DataType::Boolean,
-                        });
-                    }
-                    (_, Some(Scalar::Boolean(false)))
-                        if call.args[1].data_type() == &DataType::Boolean =>
-                    {
-                        let then_expr =
-                            canonicalize_expr(&call.args[1], func_ctx, registry, resolve_col)?;
-                        let mut args = vec![cond, then_expr];
-                        args.sort_by(cmp_canonical);
-                        return Some(CanonicalExpr::FunctionCall {
-                            name: "and".to_string(),
-                            params: vec![],
-                            args,
-                            return_type: DataType::Boolean,
-                        });
-                    }
-                    _ => {}
-                }
             }
         }
         _ => {}
