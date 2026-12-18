@@ -695,6 +695,11 @@ REFRESH STORED COLUMN derived ON t_vc_pre_add
 ----
 1
 
+query I
+SELECT format_version FROM fuse_snapshot('test_refresh_stored_column', 't_vc_pre_add') LIMIT 1
+----
+4
+
 query IT
 SELECT id, derived['a']::STRING FROM t_vc_pre_add ORDER BY id
 ----
@@ -739,29 +744,34 @@ SELECT id, v['h']::INT, v::STRING FROM t_vc_unmat_tz WHERE v['h']::INT = 8
 statement ok
 SET timezone = 'UTC'
 
-## 12. User column literally named `block_location` resolves as table predicate, not file-location selector.
+## 12. User column named `block_location` (unquoted or quoted `BLOCK_LOCATION`) resolves as table predicate.
 statement ok
-CREATE TABLE t_col_loc (id INT, block_location STRING)
+CREATE TABLE t_col_loc (id INT, block_location STRING, `BLOCK_LOCATION` STRING)
 
 statement ok
-INSERT INTO t_col_loc VALUES (1, 'hot')
+INSERT INTO t_col_loc VALUES (1, 'hot', 'HOT')
 
 statement ok
-INSERT INTO t_col_loc VALUES (2, 'cold')
+INSERT INTO t_col_loc VALUES (2, 'cold', 'COLD')
 
 statement ok
-ALTER TABLE t_col_loc ADD COLUMN tag STRING AS (concat(block_location, '_', id::STRING)) STORED
+ALTER TABLE t_col_loc ADD COLUMN tag STRING AS (concat(block_location, '_', `BLOCK_LOCATION`, '_', id::STRING)) STORED
 
 query I
 REFRESH STORED COLUMN tag ON t_col_loc WHERE block_location = 'hot'
 ----
 1
 
+query I
+REFRESH STORED COLUMN tag ON t_col_loc WHERE `BLOCK_LOCATION` = 'COLD'
+----
+1
+
 query IT
 SELECT id, tag FROM t_col_loc ORDER BY id
 ----
-1 hot_1
-2 cold_2
+1 hot_HOT_1
+2 cold_COLD_2
 
 ## 13. Refreshing a table index on an unmaterialized lazy STORED column rejects until refreshed.
 statement ok

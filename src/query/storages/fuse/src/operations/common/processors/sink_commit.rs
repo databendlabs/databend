@@ -692,13 +692,33 @@ where F: SnapshotGenerator + Send + Sync + 'static
             }
             State::TryCommit {
                 logical_delta,
-                data,
-                snapshot,
+                mut data,
+                mut snapshot,
                 table_info,
                 table_statistics,
                 lvt_check,
             } => {
                 snapshot.ensure_segments_unique()?;
+                if snapshot.format_version == TableSnapshot::UNMATERIALIZED_STORED_VERSION
+                    && self
+                        .snapshot_gen
+                        .as_any()
+                        .downcast_ref::<MutationGenerator>()
+                        .is_some_and(|g| {
+                            !matches!(
+                                g.mutation_kind,
+                                MutationKind::Insert | MutationKind::Replace
+                            )
+                        })
+                    && crate::operations::reconcile_stored_snapshot_stats(
+                        self.ctx.clone(),
+                        &self.dal,
+                        &mut snapshot,
+                    )
+                    .await?
+                {
+                    data = snapshot.to_bytes()?;
+                }
                 let location = self
                     .location_gen
                     .gen_snapshot_location(&snapshot.snapshot_id, snapshot.format_version)?;

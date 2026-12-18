@@ -23,7 +23,6 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_license::license::Feature::ComputedColumn;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_sql as sql;
-use databend_common_sql::plans::RefreshSelection;
 use databend_common_sql::plans::RefreshStoredColumnPlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::plan_refresh_stored_column;
@@ -77,18 +76,30 @@ async fn run_refresh_stored_column(
     table.check_mutable()?;
     let fuse = FuseTable::try_from_table(table.as_ref())?;
 
-    let loc_sel = p.location_selection.clone().filter(|sel| {
-        let col = match sel {
-            RefreshSelection::BlockLocation(_) => "block_location",
-            RefreshSelection::SegmentLocation(_) => "segment_location",
+    let nc = sql::NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
+    let loc_sel = p.location_selection.clone().filter(|_| {
+        use databend_common_ast::ast::ColumnID;
+        use databend_common_ast::ast::Expr;
+        let Some(Expr::BinaryOp { left, right, .. }) = &p.selection else {
+            return true;
         };
-        table.schema().column_with_name(col).is_none()
+        let is_table_col = |e: &Expr| match e {
+            Expr::ColumnRef { column, .. }
+                if column.database.is_none() && column.table.is_none() =>
+            {
+                matches!(
+                    &column.column,
+                    ColumnID::Name(id) if table.schema().column_with_name(&sql::normalize_identifier(id, &nc).name).is_some()
+                )
+            }
+            _ => false,
+        };
+        !is_table_col(left) && !is_table_col(right)
     });
     let push_down = if loc_sel.is_none()
         && let Some(expr) = &p.selection
     {
         let (mut bctx, meta) = sql::bind_table(table.clone())?;
-        let nc = sql::NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
         let mut tc = sql::TypeChecker::try_create(&mut bctx, ctx.clone(), &nc, meta, &[], true)?;
         let (scalar, _) = *tc.resolve(expr)?;
         let e = scalar.as_expr_with(&|c| c.column_name.clone())?;

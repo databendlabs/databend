@@ -32,6 +32,7 @@ use databend_common_sql as sql;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta;
+use databend_storages_common_table_meta::meta::Versioned;
 
 use crate::FuseTable;
 use crate::io;
@@ -144,6 +145,74 @@ pub async fn count_unmaterialized_blocks(
         }
     }
     Ok(missing)
+}
+
+/// Restores complete snapshot `col_stats` for materialized `STORED` columns and downgrades
+/// snapshot V5 back to V4 once every block physically stores every `STORED` column.
+pub async fn reconcile_stored_snapshot_stats(
+    ctx: Arc<dyn TableContext>,
+    dal: &opendal::Operator,
+    snap: &mut meta::TableSnapshot,
+) -> Result<bool> {
+    let missing: Vec<_> = stored_leaf_column_ids(&snap.schema)
+        .into_iter()
+        .filter(|id| !snap.summary.col_stats.contains_key(id))
+        .collect();
+    if snap.summary.block_count == 0 || missing.is_empty() {
+        let changed = snap.format_version != meta::TableSnapshot::VERSION;
+        snap.format_version = meta::TableSnapshot::VERSION;
+        return Ok(changed);
+    }
+    let chunk = (ctx.get_settings().get_max_threads()? as usize).max(1) * 4;
+    let seg_io = io::SegmentsIO::create(ctx, dal.clone(), Arc::new(snap.schema.clone()));
+    let mut stats_acc: HashMap<ColumnId, Vec<meta::ColumnStatistics>> =
+        missing.iter().map(|&id| (id, Vec::new())).collect();
+    let mut all_materialized = true;
+    'outer: for locs in snap.segments.chunks(chunk) {
+        let segs = seg_io
+            .read_segments::<Arc<meta::CompactSegmentInfo>>(locs, CachePolicy::READ_ONLY)
+            .await?;
+        for seg in segs {
+            let seg = seg?;
+            if seg.summary.row_count == 0 {
+                continue;
+            }
+            stats_acc.retain(|id, acc| match seg.summary.col_stats.get(id) {
+                Some(s) => {
+                    acc.push(s.clone());
+                    true
+                }
+                None => false,
+            });
+            if all_materialized {
+                let bms = seg.block_metas()?;
+                if missing.iter().any(|id| {
+                    !seg.summary.col_stats.contains_key(id)
+                        && bms.iter().any(|b| b.column_meta(id).is_none())
+                }) {
+                    all_materialized = false;
+                }
+            }
+            if stats_acc.is_empty() && !all_materialized {
+                break 'outer;
+            }
+        }
+    }
+    let mut changed = false;
+    for (id, acc) in stats_acc {
+        if !acc.is_empty() {
+            snap.summary.col_stats.insert(
+                id,
+                crate::statistics::reducers::reduce_column_statistics(&acc),
+            );
+            changed = true;
+        }
+    }
+    if all_materialized {
+        snap.format_version = meta::TableSnapshot::VERSION;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 fn secondary_coalesce_ids(
