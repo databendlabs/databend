@@ -101,6 +101,7 @@ use crate::fuse_part::FuseBlockPartInfo;
 use crate::fuse_part::PartColumnGroup;
 use crate::io::BloomIndexRebuilder;
 use crate::io::FuseCaches;
+use crate::operations::has_unmaterialized_stored_column_in_block;
 use crate::pruning::BlockPruner;
 use crate::pruning::FusePruner;
 use crate::pruning::SegmentLocation;
@@ -1545,6 +1546,7 @@ impl FuseTable {
             Some(extras) => match &extras.projection {
                 None => Self::all_columns_partitions(schema, &block_metas, top_k.clone(), limit),
                 Some(projection) => Self::projection_partitions(
+                    schema,
                     &block_metas,
                     column_nodes,
                     projection,
@@ -1607,7 +1609,9 @@ impl FuseTable {
         (statistics, partitions)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn projection_partitions(
+        schema: Option<&TableSchemaRef>,
         block_metas: &[(Option<BlockMetaIndex>, Arc<BlockMeta>)],
         column_nodes: &ColumnNodes,
         projection: &Projection,
@@ -1634,6 +1638,7 @@ impl FuseTable {
 
         for (block_meta_index, block_meta) in block_metas.iter() {
             partitions.partitions.push(Self::projection_part(
+                schema,
                 block_meta,
                 block_meta_index,
                 column_nodes,
@@ -1720,6 +1725,7 @@ impl FuseTable {
     }
 
     pub fn projection_part(
+        schema: Option<&TableSchemaRef>,
         meta: &BlockMeta,
         block_meta_index: &Option<BlockMetaIndex>,
         column_nodes: &ColumnNodes,
@@ -1729,6 +1735,7 @@ impl FuseTable {
         let mut columns_meta = HashMap::with_capacity(projection.len());
         let mut columns_stat = HashMap::with_capacity(projection.len());
         let mut spatial_stats = HashMap::new();
+        let mut missing_projected = false;
 
         let columns = projection.project_column_nodes(column_nodes).unwrap();
         for column in &columns {
@@ -1736,6 +1743,8 @@ impl FuseTable {
                 // ignore column this block dose not exist
                 if let Some(column_meta) = meta.column_meta(column_id) {
                     columns_meta.insert(*column_id, column_meta.clone());
+                } else {
+                    missing_projected = true;
                 }
                 if let Some(column_stat) = meta.col_stats.get(column_id) {
                     columns_stat.insert(*column_id, column_stat.clone());
@@ -1746,6 +1755,25 @@ impl FuseTable {
                     .and_then(|stats| stats.get(column_id))
                 {
                     spatial_stats.insert(*column_id, stats.clone());
+                }
+            }
+        }
+        if missing_projected
+            && let Some(schema) = schema
+            && match projection {
+                Projection::Columns(ids) => ids
+                    .iter()
+                    .any(|&i| has_unmaterialized_stored_column_in_block(meta, &schema.fields[i])),
+                Projection::InnerColumns(paths) => paths.values().any(|p| {
+                    p.first().is_some_and(|&i| {
+                        has_unmaterialized_stored_column_in_block(meta, &schema.fields[i])
+                    })
+                }),
+            }
+        {
+            for (id, cm) in meta.column_metas().iter() {
+                if !schema.is_column_deleted(*id) {
+                    columns_meta.entry(*id).or_insert_with(|| cm.clone());
                 }
             }
         }

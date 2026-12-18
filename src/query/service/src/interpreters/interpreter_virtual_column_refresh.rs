@@ -130,6 +130,7 @@ impl Interpreter for RefreshVirtualColumnInterpreter {
                     table_meta_timestamps: Some(table_meta_timestamps),
                 },
                 vec![],
+                vec![],
                 table_meta_timestamps,
             )?;
             let mut commit_res =

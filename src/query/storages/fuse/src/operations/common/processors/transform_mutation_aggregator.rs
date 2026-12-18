@@ -33,6 +33,8 @@ use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
+use databend_common_expression::TableDataType;
+use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_pipeline_transforms::processors::AsyncAccumulatingTransform;
 use databend_common_sql::executor::physical_plans::MutationKind;
@@ -172,7 +174,11 @@ impl PendingSegmentBlock {
     /// Records the column group file a partial UPDATE wrote for this block. The per-block HLL
     /// and top-n of the rewritten columns describe their old values: the HLL takes the new
     /// ones, the top-n drops them, as an UPDATE that rewrites the whole block does.
-    fn append_rewritten_column_group(&mut self, column_group: RewrittenColumnGroup) -> Result<()> {
+    fn append_rewritten_column_group(
+        &mut self,
+        column_group: RewrittenColumnGroup,
+        schema: &TableSchema,
+    ) -> Result<()> {
         let RewrittenColumnGroup {
             group,
             col_stats,
@@ -183,7 +189,15 @@ impl PendingSegmentBlock {
             .keys()
             .copied()
             .collect::<HashSet<_>>();
-        Arc::make_mut(&mut self.block_meta).append_rewritten_column_group(group, col_stats)?;
+        let bm = Arc::make_mut(&mut self.block_meta);
+        bm.append_rewritten_column_group(group, col_stats)?;
+        if schema.fields().iter().any(|f| {
+            f.data_type().remove_nullable() == TableDataType::Variant
+                && f.leaf_column_ids().iter().any(|id| rewritten.contains(id))
+        }) {
+            (bm.virtual_block_meta, bm.virtual_path_statistics) = (None, None);
+            self.virtual_input = VirtualBlockInput::None;
+        }
 
         let mut hll = self
             .hll
@@ -869,7 +883,10 @@ impl TableMutationAggregator {
                                     "column group of missing block {idx} of segment {index}"
                                 ))
                             })?
-                            .append_rewritten_column_group(column_group)?;
+                            .append_rewritten_column_group(
+                                column_group,
+                                write_segment_ctx.schema.as_ref(),
+                            )?;
                     }
                     for idx in segment_mutation.deleted_blocks {
                         block_editor.remove(&idx);

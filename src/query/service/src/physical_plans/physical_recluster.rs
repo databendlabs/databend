@@ -25,6 +25,7 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::ReclusterTask;
 use databend_common_catalog::plan::ReclusterTaskKind;
 use databend_common_catalog::table::Table;
@@ -38,6 +39,7 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::LimitType;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::TableDataType;
+use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::schema::TableInfo;
@@ -268,6 +270,9 @@ impl Recluster {
                     && matches!(table.get_storage_format(), FuseStorageFormat::Parquet)
                     && !table.schema().fields().iter().any(|field| {
                         matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                    })
+                    && !self.tasks.iter().any(|task| {
+                        has_unmaterialized_stored_column(table.schema().as_ref(), &task.parts)
                     });
             if !multiway_merge {
                 // Only concurrent, non-streaming tasks without spill need a joint
@@ -311,7 +316,8 @@ impl Recluster {
                 .schema()
                 .fields()
                 .iter()
-                .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))));
+                .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))))
+            && !has_unmaterialized_stored_column(table.schema().as_ref(), &task.parts);
         let block_thresholds = table.get_block_thresholds();
         let schema = table.schema_with_stream();
         let mut cluster_stats_gen = table.get_cluster_stats_gen(
@@ -645,6 +651,20 @@ impl Recluster {
         }
         Ok(())
     }
+}
+
+/// Returns true if any input block in `parts` lacks a `STORED` column's physical data.
+pub(super) fn has_unmaterialized_stored_column(schema: &TableSchema, parts: &Partitions) -> bool {
+    let leaves = databend_common_storages_fuse::operations::stored_leaf_column_ids(schema);
+    !leaves.is_empty()
+        && parts.partitions.iter().any(|p| {
+            FuseBlockPartInfo::from_part(p).is_ok_and(|p| {
+                let files = p.data_files();
+                leaves
+                    .iter()
+                    .any(|id| !files.iter().any(|f| f.col_metas.contains_key(id)))
+            })
+        })
 }
 
 impl Recluster {

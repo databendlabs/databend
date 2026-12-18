@@ -514,8 +514,8 @@ impl ReadState {
             block_reader.change_projection(preread_projection)?
         };
         let remain_reader = block_reader.change_projection(remain_projection)?;
-        let pre_column_ids = prewhere_reader.schema().to_leaf_column_id_set();
-        let remain_column_ids = remain_reader.schema().to_leaf_column_id_set();
+        let pre_column_ids = prewhere_reader.projected_schema.to_leaf_column_id_set();
+        let remain_column_ids = remain_reader.projected_schema.to_leaf_column_id_set();
 
         let func_ctx = ctx.get_function_context()?;
         let max_block_size = (ctx.get_settings().get_max_block_size()? as usize).max(1);
@@ -547,7 +547,7 @@ impl ReadState {
             );
             let early = EarlyStage {
                 field_levels: reader.field_levels_cache(),
-                column_ids: reader.schema().to_leaf_column_id_set(),
+                column_ids: reader.projected_schema.to_leaf_column_id_set(),
                 retained_indices: plan.retained_indices,
                 filter: prewhere_executor(&filter, &func_ctx, max_block_size),
                 reader,
@@ -718,10 +718,11 @@ impl ReadState {
                 },
             });
         }
+        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
         let mut pre_columns_chunks = take_chunks(
             &mut columns_chunks,
-            &self.pre_column_ids,
-            &self.shared_column_ids,
+            ov_pre.as_ref().unwrap_or(&self.pre_column_ids),
+            ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
         );
         if no_output_columns
             && self.early.is_none()
@@ -791,8 +792,8 @@ impl ReadState {
             Some(early) => {
                 let chunks = take_chunks(
                     &mut columns_chunks,
-                    &early.column_ids,
-                    &self.shared_column_ids,
+                    ov_early.as_ref().unwrap_or(&early.column_ids),
+                    ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
                 );
                 let EarlyStageOutput {
                     selection,
@@ -823,10 +824,11 @@ impl ReadState {
             }
             // Nothing else is decoded: account for the chunks that were read, as when a pushed
             // down selection decodes no row.
+            let remain_ids = ov_remain.as_ref().unwrap_or(&self.remain_column_ids);
             scan_stats.bytes += raw_bytes_of_chunks(&pre_columns_chunks)
                 + columns_chunks
                     .iter()
-                    .filter(|(id, _)| self.remain_column_ids.contains(id))
+                    .filter(|(id, _)| remain_ids.contains(id))
                     .map(|(_, item)| raw_bytes_of_item(item))
                     .sum::<usize>();
             return Ok(ReadStateOutput {
@@ -920,8 +922,8 @@ impl ReadState {
 
         let remain_columns_chunks = take_chunks(
             &mut columns_chunks,
-            &self.remain_column_ids,
-            &self.shared_column_ids,
+            ov_remain.as_ref().unwrap_or(&self.remain_column_ids),
+            ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
         );
         let remain_block = deserialize_selected(
             &self.remain_reader,
@@ -974,6 +976,10 @@ impl ReadState {
         no_output_columns: bool,
         need_row_offsets: bool,
     ) -> Result<std::result::Result<BlockBatches, HashMap<ColumnId, DataItem<'a>>>> {
+        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
+        let pre_ids = ov_pre.as_ref().unwrap_or(&self.pre_column_ids);
+        let remain_ids = ov_remain.as_ref().unwrap_or(&self.remain_column_ids);
+        let shared_ids = ov_shared.as_ref().unwrap_or(&self.shared_column_ids);
         let can_batch = |reader: &BlockReader, column_ids: &HashSet<ColumnId>| {
             reader.can_parquet_batches()
                 && column_ids.iter().any(|id| columns_chunks.contains_key(id))
@@ -981,16 +987,16 @@ impl ReadState {
         let can_pre = || {
             self.early
                 .as_ref()
-                .is_none_or(|early| can_batch(&early.reader, &early.column_ids))
-                && can_batch(&self.pre_reader, &self.pre_column_ids)
+                .is_none_or(|e| can_batch(&e.reader, ov_early.as_ref().unwrap_or(&e.column_ids)))
+                && can_batch(&self.pre_reader, pre_ids)
         };
-        let can_remain = || can_batch(&self.remain_reader, &self.remain_column_ids);
+        let can_remain = || can_batch(&self.remain_reader, remain_ids);
         // The condition cache is read and filled by `deserialize_and_filter` only.
         let can_start = self.condition_key.is_none()
             && part.nums_rows > self.batch_rows
             && (self.prewhere_executor.is_none() || self.filters_deterministic)
             && !(no_output_columns && self.early.is_none() && self.runtime_filters.is_empty())
-            && !(self.pre_column_ids.is_empty()
+            && !(pre_ids.is_empty()
                 && (self.prewhere_executor.is_some() || !self.runtime_filters.is_empty()))
             && match self.plan {
                 ReadPlan::Empty => false,
@@ -1007,14 +1013,23 @@ impl ReadState {
         };
         let index_selection = selected_rows(part);
 
+        let take_pre = |chunks: &mut BatchChunks| {
+            (
+                self.early.as_ref().map(|e| {
+                    take_chunks(
+                        chunks,
+                        ov_early.as_ref().unwrap_or(&e.column_ids),
+                        shared_ids,
+                    )
+                }),
+                take_chunks(chunks, pre_ids, shared_ids),
+            )
+        };
+
         let (stage, bytes) = match &self.plan {
             ReadPlan::Empty => unreachable!("a plan of no column is decoded whole"),
             ReadPlan::RemainOnly { output_indices } => {
-                let remain_chunks = take_chunks(
-                    &mut chunks,
-                    &self.remain_column_ids,
-                    &self.shared_column_ids,
-                );
+                let remain_chunks = take_chunks(&mut chunks, remain_ids, shared_ids);
                 let assembler = RemainAssembler::RemainOnly(output_indices.clone());
                 self.remain_stage(
                     part,
@@ -1025,7 +1040,7 @@ impl ReadState {
                 )?
             }
             ReadPlan::PreOnly { .. } => {
-                let (early_chunks, pre_chunks) = self.take_pre_chunks(&mut chunks);
+                let (early_chunks, pre_chunks) = take_pre(&mut chunks);
                 match start_pre_stage(
                     self.early.as_mut(),
                     &self.pre_reader,
@@ -1055,12 +1070,8 @@ impl ReadState {
                 pre_output_indices,
                 merge_sources,
             } => {
-                let (early_chunks, pre_chunks) = self.take_pre_chunks(&mut chunks);
-                let remain_chunks = take_chunks(
-                    &mut chunks,
-                    &self.remain_column_ids,
-                    &self.shared_column_ids,
-                );
+                let (early_chunks, pre_chunks) = take_pre(&mut chunks);
+                let remain_chunks = take_chunks(&mut chunks, remain_ids, shared_ids);
 
                 // Pass 1 runs over the whole block: reading the remaining columns with a pushed
                 // down `RowSelection` needs the selection of every row up front. Only the
@@ -1199,14 +1210,32 @@ impl ReadState {
         Ok((BatchStage::Remain(stage), 0))
     }
 
-    /// Takes the chunks of the early and prewhere stages out of `chunks`.
-    fn take_pre_chunks(&self, chunks: &mut BatchChunks) -> (Option<BatchChunks>, BatchChunks) {
+    fn stage_overrides(&self, part: &FuseBlockPartInfo) -> [Option<HashSet<ColumnId>>; 4] {
+        let ext = |r: &BlockReader, base: &HashSet<ColumnId>| {
+            let ex = r.missing_stored_dep_column_ids(part);
+            (!ex.is_empty()).then(|| base.union(&ex).copied().collect())
+        };
         let early = self
             .early
             .as_ref()
-            .map(|early| take_chunks(chunks, &early.column_ids, &self.shared_column_ids));
-        let pre = take_chunks(chunks, &self.pre_column_ids, &self.shared_column_ids);
-        (early, pre)
+            .and_then(|e| ext(&e.reader, &e.column_ids));
+        let pre = ext(&self.pre_reader, &self.pre_column_ids);
+        let remain = ext(&self.remain_reader, &self.remain_column_ids);
+        let shared = (early.is_some() || pre.is_some() || remain.is_some()).then(|| {
+            shared_column_ids(
+                [
+                    pre.as_ref().unwrap_or(&self.pre_column_ids),
+                    remain.as_ref().unwrap_or(&self.remain_column_ids),
+                ]
+                .into_iter()
+                .chain(
+                    self.early
+                        .as_ref()
+                        .map(|e| early.as_ref().unwrap_or(&e.column_ids)),
+                ),
+            )
+        });
+        [early, pre, remain, shared]
     }
 }
 

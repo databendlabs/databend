@@ -280,6 +280,15 @@ impl InPlacePatchShared {
             && block_meta.ngram_filter_index_size.is_none()
             && block_meta.compression
                 == Compression::from(self.block_builder.write_settings.table_compression)
+            && self.stored_schema.fields().iter().all(|f| {
+                !matches!(
+                    f.computed_expr(),
+                    Some(databend_common_expression::ComputedExpr::Stored(_))
+                ) || f
+                    .leaf_column_ids()
+                    .iter()
+                    .all(|id| block_meta.col_metas.contains_key(id))
+            })
             && (!self.block_builder.cluster_stats_gen.is_hilbert()
                 || self
                     .block_builder

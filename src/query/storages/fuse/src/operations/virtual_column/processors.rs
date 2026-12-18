@@ -58,7 +58,6 @@ use crate::io::write_data;
 use crate::operations::BlockMetaIndex;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
-use crate::operations::ensure_legacy_block;
 
 const VIRTUAL_COLUMN_PROGRESS_LOG_STEP: usize = 10;
 
@@ -185,7 +184,6 @@ impl PrefetchAsyncSource for VirtualColumnRefreshSource {
             return Ok(None);
         };
         let part = VirtualColumnRefreshPartInfo::from_part(&part)?;
-        ensure_legacy_block(&part.block_meta, "virtual column refresh")?;
 
         let meta = if let Some(block) = self
             .presampled_blocks

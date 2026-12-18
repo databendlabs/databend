@@ -64,6 +64,7 @@ use databend_common_storages_fuse::io::CachedMetaWriter;
 use databend_common_storages_fuse::io::MetaWriter;
 use databend_common_storages_fuse::io::SegmentsIO;
 use databend_common_storages_fuse::io::read_segment_stats;
+use databend_common_storages_fuse::operations::count_unmaterialized_blocks;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_users::UserApiProvider;
 use databend_enterprise_data_mask_feature::get_datamask_handler;
@@ -909,17 +910,36 @@ impl ModifyTableColumnInterpreter {
                     )));
                 }
             }
-            let mut new_field = field.clone();
-            new_field.computed_expr = None;
-            let mut fields = schema.fields().clone();
-            fields[i] = new_field;
-            TableSchema::new_from(fields, schema.metadata.clone())
+            let mut new_schema = schema.as_ref().clone();
+            new_schema.fields[i].computed_expr = None;
+            new_schema
         } else {
             return Err(ErrorCode::UnknownColumn(format!(
                 "Cannot find column {}",
                 column
             )));
         };
+
+        if let Ok(fuse_table) = FuseTable::try_from_table(table.as_ref())
+            && let Some(snapshot) = fuse_table.read_table_snapshot().await?
+        {
+            if fuse_table.change_tracking_enabled() {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Cannot drop STORED expression on column '{column}' while change tracking is enabled on table '{}'",
+                    table.get_table_info().desc
+                )));
+            }
+            let target_field = schema.field_with_name(&column)?;
+            let missing =
+                count_unmaterialized_blocks(self.ctx.clone(), fuse_table, &snapshot, target_field)
+                    .await?;
+            if missing > 0 {
+                return Err(ErrorCode::AlterTableError(format!(
+                    "Cannot drop STORED expression on column '{column}' while {missing} block(s) are not yet materialized; run `REFRESH STORED COLUMN {column} ON {}` first",
+                    self.plan.table
+                )));
+            }
+        }
 
         commit_table_meta(
             &self.ctx,
@@ -1298,10 +1318,11 @@ async fn rewrite_decimal_stats_and_commit(
         new_snapshot.table_statistics_location = Some(location);
     }
 
+    let new_snapshot = new_snapshot.with_resolved_format_version();
     let gc_safe_time = new_snapshot.timestamp;
     let new_snapshot_location = fuse_table
         .meta_location_generator()
-        .gen_snapshot_location(&new_snapshot.snapshot_id, TableSnapshot::VERSION)?;
+        .gen_snapshot_location(&new_snapshot.snapshot_id, new_snapshot.format_version)?;
     new_snapshot
         .write_meta(operator, &new_snapshot_location)
         .await?;

@@ -267,6 +267,9 @@ pub enum Statement {
     RefreshVirtualColumn(RefreshVirtualColumnStmt),
     ShowVirtualColumns(ShowVirtualColumnsStmt),
 
+    // StoredColumns
+    RefreshStoredColumn(RefreshStoredColumnStmt),
+
     // User
     ShowUsers {
         show_options: Option<ShowOptions>,
@@ -874,6 +877,7 @@ impl Statement {
             | Statement::DescribeStream(..)
             | Statement::RefreshTableIndex(..)
             | Statement::RefreshVirtualColumn(..)
+            | Statement::RefreshStoredColumn(..)
             | Statement::ShowVirtualColumns(..)
             | Statement::ShowUsers { .. }
             | Statement::DescribeUser { .. }
@@ -1281,6 +1285,7 @@ impl Display for Statement {
             Statement::DropTableIndex(stmt) => write!(f, "{stmt}")?,
             Statement::RefreshTableIndex(stmt) => write!(f, "{stmt}")?,
             Statement::RefreshVirtualColumn(stmt) => write!(f, "{stmt}")?,
+            Statement::RefreshStoredColumn(stmt) => write!(f, "{stmt}")?,
             Statement::ShowVirtualColumns(stmt) => write!(f, "{stmt}")?,
             Statement::ShowUsers { show_options } => {
                 write!(f, "SHOW USERS")?;

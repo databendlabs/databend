@@ -41,7 +41,6 @@ use databend_common_storages_iceberg::table::ICEBERG_ENGINE;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use log::info;
@@ -161,9 +160,15 @@ impl Interpreter for AddTableColumnInterpreter {
                 .meta
                 .add_column(&field, &self.plan.comment, index)?;
 
-            // if the new column is a stored computed field and table is non-empty,
-            // need rebuild the table to generate stored computed column.
-            if num_rows > 0 && matches!(field.computed_expr, Some(ComputedExpr::Stored(_))) {
+            // On Parquet row-group Fuse tables, adding a STORED computed column is metadata-only
+            // (legacy blocks evaluate on read via `StoredColumnFallback` and backfill via
+            // `REFRESH STORED COLUMN`). Other formats keep the full-table rewrite path.
+            let lazy_stored_add =
+                num_rows > 0 && matches!(field.computed_expr, Some(ComputedExpr::Stored(_)));
+            if lazy_stored_add && {
+                let ft = FuseTable::try_from_table(tbl.as_ref())?;
+                ft.is_column_oriented() || !ft.storage_format_as_parquet()
+            } {
                 let fuse_table = FuseTable::try_from_table(tbl.as_ref())?;
                 if fuse_table.change_tracking_enabled() {
                     return Err(ErrorCode::AlterTableError(format!(
@@ -200,7 +205,8 @@ impl Interpreter for AddTableColumnInterpreter {
                 .await;
             }
 
-            let need_update = num_rows > 0 && !self.plan.is_deterministic;
+            let need_update =
+                num_rows > 0 && !self.plan.is_deterministic && field.default_expr().is_some();
             // The UPDATE below that fills the column is planned as the caller, so a row
             // access policy would leave the rows the caller cannot see without a value.
             // A default reads no column, so a masking policy does not change it.
@@ -235,6 +241,9 @@ impl Interpreter for AddTableColumnInterpreter {
                     if let Some(snapshot) = snapshot_opt {
                         snapshot.schema = table_info.meta.schema.as_ref().clone();
                         new_column_defaults.complete_new_columns(&mut snapshot.summary);
+                        if lazy_stored_add {
+                            snapshot.format_version = TableSnapshot::UNMATERIALIZED_STORED_VERSION;
+                        }
                     }
                 },
             )
@@ -301,12 +310,12 @@ where
 
         let mut new_snapshot_location = None;
         let mut gc_safe_time = None;
-        if let Some(new_snapshot) = new_snapshot {
+        if let Some(new_snapshot) = new_snapshot.map(TableSnapshot::with_resolved_format_version) {
             // Persist the snapshot
             gc_safe_time = new_snapshot.timestamp;
             let new_snapshot_loc = fuse_tbl
                 .meta_location_generator()
-                .gen_snapshot_location(&new_snapshot.snapshot_id, TableSnapshot::VERSION)?;
+                .gen_snapshot_location(&new_snapshot.snapshot_id, new_snapshot.format_version)?;
 
             let data = new_snapshot.to_bytes()?;
             fuse_tbl

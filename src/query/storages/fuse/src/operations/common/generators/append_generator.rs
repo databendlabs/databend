@@ -129,6 +129,16 @@ impl SnapshotGenerator for AppendGenerator {
             }
         }
         new_summary.additional_stats_meta = table_stats_gen.additional_stats_meta();
+        let has_unmaterialized_stored = new_summary.block_count > 0
+            && table_schema.fields().iter().any(|f| {
+                matches!(
+                    f.computed_expr(),
+                    Some(databend_common_expression::ComputedExpr::Stored(_))
+                ) && expected_schema
+                    .fields()
+                    .iter()
+                    .all(|ef| ef.column_id != f.column_id)
+            });
         let mut snapshot = TableSnapshot::try_new(
             Some(table_info.ident.seq),
             previous.clone(),
@@ -143,7 +153,11 @@ impl SnapshotGenerator for AppendGenerator {
             // No previous segment survives an overwrite.
             snapshot.segment_zone_map = None;
         }
-        Ok(snapshot)
+        Ok(if has_unmaterialized_stored {
+            snapshot.with_format_version(TableSnapshot::UNMATERIALIZED_STORED_VERSION)
+        } else {
+            snapshot
+        })
     }
 }
 

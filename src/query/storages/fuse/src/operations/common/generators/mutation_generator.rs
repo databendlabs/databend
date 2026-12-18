@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::is_materialized_view_engine;
@@ -44,6 +46,7 @@ pub struct MutationGenerator {
     pub(crate) mutation_kind: MutationKind,
     logical_change_delta: (u64, u64),
     expected_indexes: Vec<TableIndex>,
+    expected_stored_columns: Vec<(ColumnId, String)>,
 }
 
 impl MutationGenerator {
@@ -54,11 +57,20 @@ impl MutationGenerator {
             mutation_kind,
             logical_change_delta: (0, 0),
             expected_indexes: Vec::new(),
+            expected_stored_columns: Vec::new(),
         }
     }
 
     pub fn with_expected_indexes(mut self, expected_indexes: Vec<TableIndex>) -> Self {
         self.expected_indexes = expected_indexes;
+        self
+    }
+
+    pub fn with_expected_stored_columns(
+        mut self,
+        expected_stored_columns: Vec<(ColumnId, String)>,
+    ) -> Self {
+        self.expected_stored_columns = expected_stored_columns;
         self
     }
 }
@@ -98,6 +110,18 @@ impl SnapshotGenerator for MutationGenerator {
                     "Index {} definition changed during refresh",
                     expected.name
                 )));
+            }
+        }
+        for (col_id, expected) in &self.expected_stored_columns {
+            let ok = table_info.meta.schema.fields().iter().any(|f| {
+                f.column_id() == *col_id
+                    && matches!(f.computed_expr(), Some(ComputedExpr::Stored(e)) if e == expected)
+            });
+            if !ok {
+                let msg = format!(
+                    "Stored computed column (id={col_id}) definition changed during refresh"
+                );
+                return Err(ErrorCode::AlterTableError(msg));
             }
         }
         Ok(())
@@ -152,6 +176,23 @@ impl SnapshotGenerator for MutationGenerator {
                 new_summary.virtual_segment_schema = None;
                 new_summary.virtual_col_stats = None;
                 new_summary.spatial_stats = None;
+                if !self.expected_stored_columns.is_empty() {
+                    use databend_common_expression as expr;
+                    let schema = table_info.schema();
+                    let stale = self
+                        .expected_stored_columns
+                        .iter()
+                        .filter_map(|&(c, _)| schema.fields().iter().find(|f| f.column_id() == c))
+                        .flat_map(expr::TableField::leaf_column_ids)
+                        .chain([
+                            expr::ORIGIN_VERSION_COLUMN_ID,
+                            expr::ORIGIN_BLOCK_ID_COLUMN_ID,
+                            expr::ORIGIN_BLOCK_ROW_NUM_COLUMN_ID,
+                        ]);
+                    for id in stale {
+                        new_summary.col_stats.remove(&id);
+                    }
+                }
                 for (latest_pos, change) in surviving {
                     new_segments[latest_pos] = change.location.clone();
                     change.apply_to(&mut new_summary);

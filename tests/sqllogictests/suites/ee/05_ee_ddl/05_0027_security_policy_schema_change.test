@@ -97,17 +97,21 @@ ALTER TABLE policy_ddl_t MODIFY COLUMN secret SET MASKING POLICY policy_ddl_mask
 statement error Cannot rewrite table .* with a masking policy or row access policy attached
 ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
 
-statement error Cannot rewrite table .* with a masking policy or row access policy attached
+# Adding a stored column depending only on unmasked columns is metadata-only and does not rewrite masked rows.
+statement ok
 ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
 
 statement ok
 ALTER TABLE policy_ddl_t ADD COLUMN d INT DEFAULT 1
 
-query TTII
+query TTITI
 SELECT * FROM policy_ddl_t ORDER BY n
 ----
-*** x 1 1
-*** y 2 1
+*** x 1 x 1
+*** y 2 y 1
+
+statement ok
+ALTER TABLE policy_ddl_t DROP COLUMN copied
 
 # A default reads no column, so a mask does not stop filling it in every row.
 statement ok
@@ -134,26 +138,24 @@ ALTER TABLE policy_ddl_t ADD ROW ACCESS POLICY policy_ddl_rap ON (other)
 statement error Cannot rewrite table .* with a masking policy or row access policy attached
 ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
 
-statement error Cannot rewrite table .* with a masking policy or row access policy attached
+# Metadata-only stored column add under row access policy preserves hidden rows and computes on read.
+statement ok
 ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
 
 # The UPDATE that fills a non-deterministic default would skip the hidden row.
 statement error Cannot add column with non-deterministic default to table .* with a row access policy attached
 ALTER TABLE policy_ddl_t ADD COLUMN ts TIMESTAMP DEFAULT now()
 
-query TTII
+query TTIIT
 SELECT * FROM policy_ddl_t ORDER BY n
 ----
-a x 1 1
+a x 1 1 x
 
 statement ok
 ALTER TABLE policy_ddl_t DROP ROW ACCESS POLICY policy_ddl_rap
 
 statement ok
 ALTER TABLE policy_ddl_t MODIFY COLUMN n BIGINT
-
-statement ok
-ALTER TABLE policy_ddl_t ADD COLUMN copied STRING AS (other) STORED
 
 query TTIIT
 SELECT * FROM policy_ddl_t ORDER BY n
