@@ -581,6 +581,51 @@ UNSET enable_stored_column_rewrite;
 # ---------------------------------------------------------------------------
 # 5. Observability: EXPLAIN ANALYZE, Graphical Profile, & system.metrics (incl. planner cache)
 # ---------------------------------------------------------------------------
+
+# 5a. When rewrite is disabled (or VARIANT is not eliminated by VC/STORED), Profile
+#     reports `variant bytes read` ratio and annotates an optimization hint (>= 50% of scan read).
+statement ok
+SET enable_stored_column_rewrite = 0;
+
+query T
+EXPLAIN ANALYZE
+SELECT order_id, item['STORE_ID']::STRING
+FROM orders
+WHERE shipping['LOGISTIC_TYPE']::STRING = 'fulfillment';
+----
+<slt:ignore>TableScan<slt:ignore>variant bytes read:<slt:ignore>% of scan read; consider VIRTUAL or STORED columns)<slt:ignore>
+
+query T
+EXPLAIN ANALYZE GRAPHICAL
+SELECT order_id, item['STORE_ID']::STRING
+FROM orders
+WHERE shipping['LOGISTIC_TYPE']::STRING = 'fulfillment';
+----
+<slt:ignore>{"name":"Optimization hint","value":["Raw VARIANT is <slt:ignore>% of scan read (<slt:ignore>); consider VIRTUAL or STORED columns"]}<slt:ignore>
+
+# Runtime VC fallback (virtual columns planned, but block has no refreshed _vb_v2 sidecar)
+# also records `variant bytes read` and annotates the Profile optimization hint.
+statement ok
+CREATE TABLE vc_unrefreshed_profile (
+    id INT,
+    payload VARIANT
+) ENABLE_VIRTUAL_COLUMN = true;
+
+statement ok
+INSERT INTO vc_unrefreshed_profile VALUES (
+    1,
+    parse_json('{"k": "v", "a": "alpha_12345", "b": "bravo_67890", "c": "charlie_abcdef", "d": "delta_ghijkl", "e": "echo_mnopqr"}')
+);
+
+query T
+EXPLAIN ANALYZE
+SELECT id, payload['k']::STRING FROM vc_unrefreshed_profile;
+----
+<slt:ignore>TableScan<slt:ignore>variant bytes read:<slt:ignore>% of scan read; consider VIRTUAL or STORED columns)<slt:ignore>virtual columns: [payload['k']::String]<slt:ignore>
+
+statement ok
+SET enable_stored_column_rewrite = 1;
+
 query T
 EXPLAIN ANALYZE
 SELECT order_id, item['STORE_ID']::STRING
@@ -793,6 +838,166 @@ query TT
 SELECT v[0]::STRING, get_string(v, 0) FROM obj_zero_key;
 ----
 x NULL
+
+# ---------------------------------------------------------------------------
+# 8. Lazy ADD COLUMN ... STORED + incremental REFRESH STORED COLUMN (#21514)
+#    & canonical dialect guard
+# ---------------------------------------------------------------------------
+
+# 8a. Non-VC multi-block table: immediate routing after metadata-only ADD COLUMN
+#     (fallback on unmaterialized blocks), mixed _cg/ + fallback after LIMIT 1,
+#     and COUNT folding restored only after full REFRESH completes V5 -> V4.
+statement ok
+CREATE TABLE lazy_non_vc (
+    id INT,
+    payload VARIANT
+);
+
+statement ok
+INSERT INTO lazy_non_vc VALUES
+    (1, parse_json('{"k": "alpha"}')),
+    (2, parse_json('{"k": "beta"}'));
+
+statement ok
+INSERT INTO lazy_non_vc VALUES
+    (3, parse_json('{"k": "alpha"}')),
+    (4, parse_json('{}'));
+
+statement ok
+ALTER TABLE lazy_non_vc ADD COLUMN k STRING AS (payload['k']::STRING) STORED;
+
+# Non-VC path routes immediately to `k` even while unmaterialized (snapshot V5).
+query T
+EXPLAIN SELECT id, payload['k']::STRING FROM lazy_non_vc WHERE payload['k']::STRING = 'alpha';
+----
+<slt:ignore>TableScan<slt:ignore>stored columns: [k]<slt:ignore>
+
+query IT
+SELECT id, payload['k']::STRING FROM lazy_non_vc WHERE payload['k']::STRING = 'alpha' ORDER BY id;
+----
+1 alpha
+3 alpha
+
+# Before REFRESH, `k` has no snapshot col_stats so COUNT(k) evaluates accurately via fallback (not misfolded).
+query I
+SELECT COUNT(payload['k']::STRING) FROM lazy_non_vc;
+----
+3
+
+# Partial backfill: 1 block materialized in _cg/, 1 block still evaluated via StoredColumnFallback.
+query I
+REFRESH STORED COLUMN k ON lazy_non_vc LIMIT 1;
+----
+1
+
+query IT
+SELECT id, payload['k']::STRING FROM lazy_non_vc WHERE payload['k']::STRING = 'alpha' ORDER BY id;
+----
+1 alpha
+3 alpha
+
+query I
+SELECT COUNT(payload['k']::STRING) FROM lazy_non_vc;
+----
+3
+
+# Full backfill restores snapshot col_stats (V5 -> V4) and unlocks DummyTableScan COUNT folding.
+query I
+REFRESH STORED COLUMN k ON lazy_non_vc;
+----
+1
+
+query T
+EXPLAIN SELECT COUNT(payload['k']::STRING) FROM lazy_non_vc;
+----
+<slt:ignore>DummyTableScan<slt:ignore>
+
+query I
+SELECT COUNT(payload['k']::STRING) FROM lazy_non_vc;
+----
+3
+
+# 8b. VC-enabled table: unmaterialized STORED columns stay on _vb_v2 virtual columns
+#     until REFRESH STORED COLUMN completes; after REFRESH, BOTH scalar and ARRAY(STRING)
+#     STORED columns upgrade transparently and prune `v`.
+statement ok
+CREATE TABLE lazy_vc (
+    id INT,
+    v VARIANT
+) ENABLE_VIRTUAL_COLUMN = true;
+
+statement ok
+INSERT INTO lazy_vc VALUES
+    (1, parse_json('{"a": "x", "tags": ["t1", "t2"]}')),
+    (2, parse_json('{"a": "y", "tags": []}'));
+
+statement ok
+REFRESH VIRTUAL COLUMN ON lazy_vc OVERWRITE;
+
+statement ok
+ALTER TABLE lazy_vc ADD COLUMN a_stored STRING AS (v['a']::STRING) STORED;
+
+statement ok
+ALTER TABLE lazy_vc ADD COLUMN tags_stored ARRAY(STRING) AS (v['tags']::ARRAY(STRING)) STORED;
+
+# While unmaterialized (V5), VC-backed paths stay on virtual columns without regressing to fallback.
+query T
+EXPLAIN SELECT v['a']::STRING FROM lazy_vc;
+----
+<slt:ignore>TableScan<slt:ignore>virtual columns:<slt:ignore>
+
+query ITT
+SELECT id, v['a']::STRING, v['tags']::ARRAY(STRING) FROM lazy_vc ORDER BY id;
+----
+1 x ["t1","t2"]
+2 y []
+
+# After full REFRESH, both scalar (`a_stored`) and nested (`tags_stored`) columns upgrade to STORED.
+query I
+REFRESH STORED COLUMN ON lazy_vc;
+----
+1
+
+query T
+EXPLAIN SELECT v['a']::STRING, v['tags']::ARRAY(STRING) FROM lazy_vc;
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [a_stored (#2), tags_stored (#3)]<slt:ignore>stored columns: [a_stored, tags_stored]<slt:ignore>
+
+query ITT
+SELECT id, v['a']::STRING, v['tags']::ARRAY(STRING) FROM lazy_vc ORDER BY id;
+----
+1 x ["t1","t2"]
+2 y []
+
+# 8c. Canonical dialect guard: persisted STORED expressions always parse under
+#     Dialect::default() regardless of reader session `sql_dialect = 'MySQL'`.
+statement ok
+CREATE TABLE dialect_guard (
+    "MixedPayload" VARIANT,
+    k STRING AS ("MixedPayload"['k']::STRING) STORED,
+    a STRING,
+    b STRING,
+    ab STRING AS (a || b) STORED
+);
+
+statement ok
+INSERT INTO dialect_guard ("MixedPayload", a, b) VALUES (parse_json('{"k": "ok"}'), '1', '0');
+
+statement ok
+SET sql_dialect = 'MySQL';
+
+query T
+EXPLAIN SELECT `MixedPayload`['k']::STRING, concat(a, b) FROM dialect_guard;
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [k (#1), ab (#4)]<slt:ignore>stored columns: [ab, k]<slt:ignore>
+
+query TTT
+SELECT `MixedPayload`['k']::STRING, concat(a, b), "MixedPayload" FROM dialect_guard;
+----
+ok 10 MixedPayload
+
+statement ok
+SET sql_dialect = 'PostgreSQL';
 
 statement ok
 DROP DATABASE test_stored_col_rewrite;

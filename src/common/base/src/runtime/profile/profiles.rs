@@ -71,6 +71,8 @@ pub enum ProfileStatisticsName {
 
     RuntimeFilterTwoPhaseSkippedBlocks,
     RuntimeFilterTwoPhaseSkippedBytes,
+
+    VariantScanBytes,
 }
 
 #[derive(Clone, Hash, Eq, PartialEq, serde::Serialize, serde::Deserialize, Debug)]
@@ -406,6 +408,13 @@ pub fn get_statistics_desc() -> Arc<BTreeMap<ProfileStatisticsName, ProfileDesc>
                 display_name: "runtime filter two-phase skipped bytes",
                 desc: "Compressed column-chunk bytes skipped in Phase 2 of two-phase runtime-filter IO",
                 index: ProfileStatisticsName::RuntimeFilterTwoPhaseSkippedBytes as usize,
+                unit: StatisticsUnit::Bytes,
+                plain_statistics: true,
+            }),
+            (ProfileStatisticsName::VariantScanBytes, ProfileDesc {
+                display_name: "variant bytes read",
+                desc: "Column-chunk bytes read from uneliminated physical VARIANT columns",
+                index: ProfileStatisticsName::VariantScanBytes as usize,
                 unit: StatisticsUnit::Bytes,
                 plain_statistics: true,
             }),

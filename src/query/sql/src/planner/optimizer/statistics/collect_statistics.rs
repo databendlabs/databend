@@ -23,6 +23,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -206,8 +207,22 @@ impl CollectStatisticsOptimizer {
     ) -> Result<Option<SExpr>> {
         match s_expr.plan.as_ref() {
             RelOperator::Scan(scan) => {
-                let (table_entry, columns, column_data_types, virtual_columns, total_table_columns) = {
+                let (
+                    table_entry,
+                    columns,
+                    column_data_types,
+                    virtual_columns,
+                    stored_columns,
+                    total_table_columns,
+                ) = {
                     let metadata = self.metadata.read();
+                    let table_entry = metadata.table(scan.table_index).clone();
+                    let schema = table_entry.table().schema();
+                    let has_stored_columns = schema
+                        .fields()
+                        .iter()
+                        .any(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))));
+                    let mut top_level_col_id_to_sym = HashMap::new();
                     let mut column_data_types = HashMap::new();
                     let mut virtual_columns = ColumnSet::new();
                     let mut total_table_columns = 0usize;
@@ -224,6 +239,9 @@ impl CollectStatisticsOptimizer {
                                 ..
                             }) => {
                                 total_table_columns += 1;
+                                if has_stored_columns && path_indices.is_none() {
+                                    top_level_col_id_to_sym.insert(*column_id, *column_index);
+                                }
                                 let logical_type = DataType::from(data_type);
                                 column_data_types.insert(*column_index, logical_type.clone());
                                 if virtual_expr.is_none() && has_field_level_statistics(data_type) {
@@ -258,11 +276,26 @@ impl CollectStatisticsOptimizer {
                             _ => None,
                         })
                         .collect::<Vec<_>>();
+                    let stored_columns: Vec<(Symbol, Vec<ColumnId>)> = if has_stored_columns {
+                        schema
+                            .fields()
+                            .iter()
+                            .filter(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))))
+                            .filter_map(|f| {
+                                top_level_col_id_to_sym
+                                    .get(&f.column_id())
+                                    .map(|&sym| (sym, f.leaf_column_ids()))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     (
-                        metadata.table(scan.table_index).clone(),
+                        table_entry,
                         columns,
                         column_data_types,
                         virtual_columns,
+                        stored_columns,
                         total_table_columns,
                     )
                 };
@@ -274,6 +307,19 @@ impl CollectStatisticsOptimizer {
                 let table_stats = table
                     .table_statistics(self.table_ctx.clone(), true, scan.change_type.clone())
                     .await?;
+
+                let table_empty = table_stats.as_ref().and_then(|ts| ts.num_rows) == Some(0);
+                let materialized_stored_columns: ColumnSet = stored_columns
+                    .into_iter()
+                    .filter(|(_, leaf_ids)| {
+                        table_empty
+                            || (!leaf_ids.is_empty()
+                                && leaf_ids.iter().all(|id| {
+                                    column_statistics_provider.column_statistics(*id).is_some()
+                                }))
+                    })
+                    .map(|(sym, _)| sym)
+                    .collect();
 
                 let mut column_stats = HashMap::new();
                 let mut histograms = HashMap::new();
@@ -354,6 +400,7 @@ impl CollectStatisticsOptimizer {
                     approx_top_n,
                     column_data_types,
                     virtual_columns,
+                    materialized_stored_columns,
                     total_table_columns,
                 });
                 let mut s_expr = s_expr.replace_plan(scan.clone());

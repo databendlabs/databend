@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::tokenize_sql;
 use databend_common_catalog::table::Table;
@@ -192,8 +193,7 @@ impl StoredColumnCatalog {
         func_ctx: &FunctionContext,
     ) -> Result<Self> {
         let mut scan_materialized: HashMap<IndexType, HashSet<Symbol>> = HashMap::new();
-        let mut scan_is_empty: HashMap<IndexType, bool> = HashMap::new();
-        collect_scan_stats(root, &mut scan_materialized, &mut scan_is_empty);
+        collect_scan_stats(root, &mut scan_materialized);
 
         let mut schema_templates: HashMap<usize, Arc<StoredTableTemplate>> = HashMap::new();
         let mut tables = HashMap::new();
@@ -226,7 +226,6 @@ impl StoredColumnCatalog {
             }
 
             let materialized_syms = scan_materialized.get(&table_index);
-            let table_empty = scan_is_empty.get(&table_index).copied().unwrap_or(false);
 
             let mut col_id_to_base: HashMap<ColumnId, &BaseTableColumn> = HashMap::new();
             for col_entry in metadata.columns_by_table_index(table_index) {
@@ -249,8 +248,8 @@ impl StoredColumnCatalog {
                 let Some(base) = col_id_to_base.get(&entry.stored_column_id) else {
                     continue;
                 };
-                let materialized_in_stats = table_empty
-                    || materialized_syms.is_some_and(|syms| syms.contains(&base.column_index));
+                let materialized_in_stats =
+                    materialized_syms.is_some_and(|syms| syms.contains(&base.column_index));
                 targets_by_col_id.insert(entry.stored_column_id, BoundStoredTarget {
                     table_index,
                     symbol: base.column_index,
@@ -289,14 +288,9 @@ impl StoredColumnCatalog {
 }
 
 #[recursive::recursive]
-fn collect_scan_stats(
-    expr: &SExpr,
-    materialized: &mut HashMap<IndexType, HashSet<Symbol>>,
-    is_empty: &mut HashMap<IndexType, bool>,
-) {
+fn collect_scan_stats(expr: &SExpr, materialized: &mut HashMap<IndexType, HashSet<Symbol>>) {
     struct SubqueryStatsCollector<'a> {
         materialized: &'a mut HashMap<IndexType, HashSet<Symbol>>,
-        is_empty: &'a mut HashMap<IndexType, bool>,
     }
 
     impl<'a> ScalarExprVisitor<'a> for SubqueryStatsCollector<'_> {
@@ -304,45 +298,28 @@ fn collect_scan_stats(
             if let Some(child_expr) = &subquery.child_expr {
                 self.visit(child_expr)?;
             }
-            collect_scan_stats(&subquery.subquery, self.materialized, self.is_empty);
+            collect_scan_stats(&subquery.subquery, self.materialized);
             Ok(())
         }
     }
 
     if let RelOperator::Scan(scan) = expr.plan() {
-        record_scan_stats(scan, materialized, is_empty);
+        record_scan_stats(scan, materialized);
     }
-    let mut collector = SubqueryStatsCollector {
-        materialized,
-        is_empty,
-    };
+    let mut collector = SubqueryStatsCollector { materialized };
     for scalar in expr.plan().scalar_expr_iter() {
         let _ = collector.visit(scalar);
     }
     for child in expr.children() {
-        collect_scan_stats(child, materialized, is_empty);
+        collect_scan_stats(child, materialized);
     }
 }
 
-fn record_scan_stats(
-    scan: &Scan,
-    materialized: &mut HashMap<IndexType, HashSet<Symbol>>,
-    is_empty: &mut HashMap<IndexType, bool>,
-) {
-    let table_empty = scan
-        .statistics
-        .table_stats
-        .as_ref()
-        .and_then(|ts| ts.num_rows)
-        == Some(0);
-    is_empty.insert(scan.table_index, table_empty);
-
-    let syms = materialized.entry(scan.table_index).or_default();
-    for (sym, stat) in &scan.statistics.column_stats {
-        if stat.is_some() {
-            syms.insert(*sym);
-        }
-    }
+fn record_scan_stats(scan: &Scan, materialized: &mut HashMap<IndexType, HashSet<Symbol>>) {
+    materialized
+        .entry(scan.table_index)
+        .or_default()
+        .extend(scan.statistics.materialized_stored_columns.iter().copied());
 }
 
 /// Parse, validate, and canonicalize all eligible `STORED` columns of `table` once.
@@ -360,12 +337,6 @@ fn build_table_template(
     let masked_col_ids = &table.get_table_info().meta.column_mask_policy_columns_ids;
 
     let settings = ctx.get_settings();
-    let Ok(dialect) = settings.get_sql_dialect() else {
-        return StoredTableTemplate {
-            exact,
-            variant_prefixes,
-        };
-    };
     let Ok(adapter) = PersistedTypeCheckAdapter::new(&settings, func_ctx.clone()) else {
         return StoredTableTemplate {
             exact,
@@ -428,7 +399,9 @@ fn build_table_template(
         let Ok(tokens) = tokenize_sql(expr_sql) else {
             continue;
         };
-        let Ok(ast_expr) = parse_expr(&tokens, dialect) else {
+        // Persisted computed-column SQL is serialized in canonical dialect regardless of the
+        // reader session's `sql_dialect` (matching `parse_computed_table_field_index_expr`).
+        let Ok(ast_expr) = parse_expr(&tokens, Dialect::default()) else {
             continue;
         };
         let Ok(resolved) = type_checker.resolve(&ast_expr) else {
