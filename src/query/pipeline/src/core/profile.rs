@@ -187,7 +187,7 @@ impl PlanProfile {
         };
     }
 
-    pub fn total_scan_read_bytes(&self) -> usize {
+    fn total_scan_read_bytes(&self) -> usize {
         let sum = self.statistics[ProfileStatisticsName::ScanBytesFromRemote as usize]
             + self.statistics[ProfileStatisticsName::ScanBytesFromLocalDisk as usize]
             + self.statistics[ProfileStatisticsName::ScanBytesFromDataCache as usize]

@@ -276,34 +276,14 @@ pub(crate) fn build_scan_output_pipeline(
 }
 
 impl TableScan {
-    pub fn create(
+    fn new(
         scan_id: usize,
         name_mapping: BTreeMap<String, String>,
         source: Box<DataSourcePlan>,
         table_index: Option<IndexType>,
         stat_info: Option<PlanStatsInfo>,
         internal_column: Option<BTreeMap<FieldIndex, InternalColumn>>,
-    ) -> PhysicalPlan {
-        Self::create_with_rewritten_stored_columns(
-            scan_id,
-            name_mapping,
-            source,
-            table_index,
-            stat_info,
-            internal_column,
-            Vec::new(),
-        )
-    }
-
-    pub fn create_with_rewritten_stored_columns(
-        scan_id: usize,
-        name_mapping: BTreeMap<String, String>,
-        source: Box<DataSourcePlan>,
-        table_index: Option<IndexType>,
-        stat_info: Option<PlanStatsInfo>,
-        internal_column: Option<BTreeMap<FieldIndex, InternalColumn>>,
-        rewritten_stored_columns: Vec<String>,
-    ) -> PhysicalPlan {
+    ) -> Self {
         let name = match &source.source_info {
             DataSourceInfo::TableSource(_) => "TableScan".to_string(),
             DataSourceInfo::StageSource(_) => "StageScan".to_string(),
@@ -312,7 +292,7 @@ impl TableScan {
             DataSourceInfo::ORCSource(_) => "OrcScan".to_string(),
         };
 
-        PhysicalPlan::new(TableScan {
+        Self {
             meta: PhysicalPlanMeta::new(name),
             source,
             scan_id,
@@ -320,8 +300,26 @@ impl TableScan {
             table_index,
             stat_info,
             internal_column,
-            rewritten_stored_columns,
-        })
+            rewritten_stored_columns: Vec::new(),
+        }
+    }
+
+    pub fn create(
+        scan_id: usize,
+        name_mapping: BTreeMap<String, String>,
+        source: Box<DataSourcePlan>,
+        table_index: Option<IndexType>,
+        stat_info: Option<PlanStatsInfo>,
+        internal_column: Option<BTreeMap<FieldIndex, InternalColumn>>,
+    ) -> PhysicalPlan {
+        PhysicalPlan::new(Self::new(
+            scan_id,
+            name_mapping,
+            source,
+            table_index,
+            stat_info,
+            internal_column,
+        ))
     }
 
     pub fn output_fields(
@@ -601,7 +599,18 @@ impl PhysicalPlanBuilder {
         let rewritten_stored_columns: Vec<String> = metadata
             .rewritten_stored_columns(scan.table_index)
             .map(|rewritten| {
-                let used_cols = scan.used_columns();
+                let mut used_cols = scan.columns.clone();
+                if let Some(pw) = &scan.prewhere {
+                    used_cols.extend(pw.prewhere_columns.iter().copied());
+                }
+                for pred in scan
+                    .push_down_predicates
+                    .iter()
+                    .chain(scan.secure_predicates.iter())
+                    .flatten()
+                {
+                    pred.collect_used_columns(&mut used_cols);
+                }
                 let mut names: Vec<String> = rewritten
                     .intersection(&used_cols)
                     .map(|sym| metadata.column(*sym).name())
@@ -612,15 +621,16 @@ impl PhysicalPlanBuilder {
             })
             .unwrap_or_default();
 
-        let mut plan = TableScan::create_with_rewritten_stored_columns(
+        let mut table_scan = TableScan::new(
             scan.scan_id,
             name_mapping,
             Box::new(source),
             Some(scan.table_index),
             Some(stat_info.clone()),
             internal_column,
-            rewritten_stored_columns,
         );
+        table_scan.rewritten_stored_columns = rewritten_stored_columns;
+        let mut plan = PhysicalPlan::new(table_scan);
 
         // Update stream columns if needed.
         if scan.update_stream_columns {

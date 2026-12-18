@@ -90,9 +90,6 @@ pub struct Statistics {
     pub approx_top_n: HashMap<Symbol, (ColumnTopN, u64)>,
     pub column_data_types: HashMap<Symbol, DataType>,
     pub virtual_columns: ColumnSet,
-    /// Top-level `STORED` computed columns whose physical leaf columns all have
-    /// snapshot-level statistics (or whose table is empty), confirming 100% materialization.
-    pub materialized_stored_columns: ColumnSet,
     pub total_table_columns: usize,
 }
 
@@ -211,7 +208,6 @@ impl Scan {
                 approx_top_n,
                 column_data_types,
                 virtual_columns,
-                materialized_stored_columns: self.statistics.materialized_stored_columns.clone(),
                 total_table_columns: self.statistics.total_table_columns,
             }),
             prewhere,
@@ -260,7 +256,7 @@ impl Scan {
         self.update_stream_columns = update_stream_columns;
     }
 
-    pub fn used_columns(&self) -> ColumnSet {
+    pub(crate) fn used_columns(&self) -> ColumnSet {
         let mut used_columns = ColumnSet::new();
         if let Some(preds) = &self.push_down_predicates {
             for pred in preds {

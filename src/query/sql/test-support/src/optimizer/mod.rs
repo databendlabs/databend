@@ -593,7 +593,6 @@ impl SExprVisitor for StatsApplier<'_> {
                     total_table_columns,
                     column_data_types,
                     virtual_columns,
-                    materialized_stored_columns: Default::default(),
                 });
 
                 return Ok(VisitAction::Replace(

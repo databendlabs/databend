@@ -34,9 +34,11 @@ use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_storages_common_table_meta::table::OPT_KEY_LEGACY_SNAPSHOT_LOC;
+use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
+use jsonb::keypath::OwnedKeyPath;
 
 use super::canonical::CanonicalExpr;
-use super::canonical::PathSegment;
 use super::canonical::ResolvedColumn;
 use super::canonical::StoredColId;
 use super::safety::is_expr_safe;
@@ -46,6 +48,7 @@ use crate::ColumnBindingBuilder;
 use crate::ColumnEntry;
 use crate::IndexType;
 use crate::Metadata;
+use crate::MetadataRef;
 use crate::Symbol;
 use crate::Visibility;
 use crate::optimizer::ir::SExpr;
@@ -57,21 +60,20 @@ use crate::plans::LambdaFunc;
 use crate::plans::Operator;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
-use crate::plans::Scan;
 use crate::plans::SubqueryExpr;
 use crate::plans::Visitor as ScalarExprVisitor;
 
 /// Parsed, schema-level metadata for one eligible `STORED` computed column.
 #[derive(Clone, Debug)]
-pub(super) struct StoredColumnTemplate {
-    pub(super) stored_column_id: ColumnId,
+struct StoredColumnTemplate {
+    stored_column_id: ColumnId,
     /// `true` iff evaluating the expression with every referenced column set to SQL `NULL`
     /// returns SQL `NULL`. Non-strict expressions (e.g. `COALESCE(v['flag']::BOOLEAN, FALSE)`)
     /// must not be rewritten above an outer join that NULL-pads this table.
-    pub(super) strict_null_preserving: bool,
+    strict_null_preserving: bool,
     /// If the stored column materializes a pure `VARIANT` path (`v['a']['b']`), records
     /// `(source_column_id, path_prefix)` for prefix routing of deeper paths (`v['a']['b']['c']`).
-    pub(super) variant_prefix: Option<(ColumnId, Vec<PathSegment>)>,
+    variant_prefix: Option<(ColumnId, Vec<OwnedKeyPath>)>,
 }
 
 /// Schema-level index of eligible `STORED` columns for a physical table.
@@ -85,51 +87,34 @@ struct StoredTableTemplate {
     variant_prefixes: HashMap<ColumnId, Vec<StoredColumnTemplate>>,
 }
 
-/// Bound target `STORED` column for a concrete `Scan(table_index)`.
+/// Bound, fully materialized target `STORED` column for a concrete `Scan(table_index)`.
 #[derive(Clone, Debug)]
 pub(super) struct BoundStoredTarget {
-    pub(super) table_index: IndexType,
-    pub(super) symbol: Symbol,
-    pub(super) column_name: String,
-    pub(super) column_position: Option<usize>,
-    pub(super) database_name: Option<String>,
-    pub(super) table_name: String,
-    pub(super) data_type: DataType,
+    pub(super) binding: ColumnBinding,
     pub(super) strict_null_preserving: bool,
-    /// Whether `Scan.statistics.column_stats` confirms this `STORED` column is materialized
-    /// (or the table is empty). Used by `MaterializationPolicy` when upgrading VC-backed paths.
-    pub(super) materialized_in_stats: bool,
 }
 
 impl BoundStoredTarget {
-    pub(super) fn column_binding(&self, nullable_override: bool) -> ColumnBinding {
-        let data_type = if nullable_override {
-            self.data_type.wrap_nullable()
-        } else {
-            self.data_type.clone()
-        };
-        ColumnBindingBuilder::new(
-            self.column_name.clone(),
-            self.symbol,
-            Box::new(data_type),
-            Visibility::Visible,
-        )
-        .database_name(self.database_name.clone())
-        .table_name(Some(self.table_name.clone()))
-        .table_index(Some(self.table_index))
-        .column_position(self.column_position)
-        .build()
+    pub(super) fn table_index(&self) -> IndexType {
+        self.binding
+            .table_index
+            .expect("bound stored target always carries table_index")
     }
 
-    /// `MaterializationPolicy`:
-    /// - Non-VC paths (tables with VC disabled, JSON arrays, lambdas, complex expressions)
-    ///   route unconditionally: on fully materialized tables they read the `STORED` column
-    ///   directly, and with lazy backfill hot blocks accelerate while old blocks fall back.
-    /// - Paths already pushed down to a `VirtualColumn` only upgrade to `STORED` when
-    ///   `Scan.statistics.column_stats` confirms the `STORED` column is materialized,
-    ///   preventing regression from `_vb_v2` to full `VARIANT` fallback during partial backfill.
-    pub(super) fn should_route(&self, is_vc_backed: bool) -> bool {
-        !is_vc_backed || self.materialized_in_stats
+    pub(super) fn symbol(&self) -> Symbol {
+        self.binding.index
+    }
+
+    pub(super) fn data_type(&self) -> &DataType {
+        &self.binding.data_type
+    }
+
+    pub(super) fn column_binding(&self, nullable_override: bool) -> ColumnBinding {
+        let mut binding = self.binding.clone();
+        if nullable_override {
+            binding.data_type = Box::new(binding.data_type.wrap_nullable());
+        }
+        binding
     }
 }
 
@@ -150,8 +135,8 @@ impl StoredTableCatalog {
     pub(super) fn lookup_variant_prefix<'a>(
         &'a self,
         source_col_id: ColumnId,
-        full_path: &'a [PathSegment],
-    ) -> Option<(&'a BoundStoredTarget, &'a [PathSegment])> {
+        full_path: &'a [OwnedKeyPath],
+    ) -> Option<(&'a BoundStoredTarget, &'a [OwnedKeyPath])> {
         let candidates = self.template.variant_prefixes.get(&source_col_id)?;
         for entry in candidates {
             let Some((_, prefix)) = &entry.variant_prefix else {
@@ -167,7 +152,8 @@ impl StoredTableCatalog {
     }
 }
 
-/// Query-scoped catalog of eligible `STORED` columns across all scanned tables.
+/// Query-scoped catalog of eligible, fully materialized `STORED` columns across scanned tables.
+#[derive(Default)]
 pub(super) struct StoredColumnCatalog {
     tables: HashMap<IndexType, StoredTableCatalog>,
 }
@@ -186,49 +172,88 @@ impl StoredColumnCatalog {
         })
     }
 
-    pub(super) fn build(
+    pub(super) async fn build(
         ctx: &Arc<dyn TableContext>,
-        metadata: &Metadata,
+        metadata_ref: &MetadataRef,
         root: &SExpr,
         func_ctx: &FunctionContext,
     ) -> Result<Self> {
-        let mut scan_materialized: HashMap<IndexType, HashSet<Symbol>> = HashMap::new();
-        collect_scan_stats(root, &mut scan_materialized);
+        struct CandidateTable {
+            table_index: IndexType,
+            database: String,
+            name: String,
+            table: Arc<dyn Table>,
+        }
+
+        let mut change_tables = HashSet::new();
+        collect_change_scan_tables(root, &mut change_tables);
+
+        let candidates: Vec<CandidateTable> = {
+            let metadata = metadata_ref.read();
+            metadata
+                .tables()
+                .iter()
+                .filter(|entry| {
+                    !change_tables.contains(&entry.index())
+                        && entry
+                            .table()
+                            .schema()
+                            .fields()
+                            .iter()
+                            .any(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))))
+                })
+                .map(|entry| CandidateTable {
+                    table_index: entry.index(),
+                    database: entry.database().to_string(),
+                    name: entry.name().to_string(),
+                    table: entry.table(),
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Ok(Self::default());
+        }
 
         let mut schema_templates: HashMap<usize, Arc<StoredTableTemplate>> = HashMap::new();
-        let mut tables = HashMap::new();
+        let mut materialized_cache: HashMap<usize, HashSet<ColumnId>> = HashMap::new();
+        let mut prepared = Vec::with_capacity(candidates.len());
 
-        for table_entry in metadata.tables() {
-            let table_index = table_entry.index();
-            let table = table_entry.table();
-            let schema = table.schema();
-
-            if !schema
-                .fields()
-                .iter()
-                .any(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))))
-            {
-                continue;
-            }
-
-            // Key schema template by Arc pointer of TableSchema (dedups UNION ALL / self-joins).
+        for cand in candidates {
+            let schema = cand.table.schema();
             let schema_key = Arc::as_ptr(&schema) as usize;
             let template = if let Some(cached) = schema_templates.get(&schema_key) {
                 cached.clone()
             } else {
-                let built = Arc::new(build_table_template(ctx, table.clone(), func_ctx));
+                let built = Arc::new(build_table_template(ctx, cand.table.clone(), func_ctx));
                 schema_templates.insert(schema_key, built.clone());
                 built
             };
-
             if template.exact.is_empty() && template.variant_prefixes.is_empty() {
                 continue;
             }
 
-            let materialized_syms = scan_materialized.get(&table_index);
+            let table_key = Arc::as_ptr(&cand.table) as *const () as usize;
+            let materialized_ids = if let Some(cached) = materialized_cache.get(&table_key) {
+                cached.clone()
+            } else {
+                let computed = materialized_stored_column_ids(ctx, &cand.table).await;
+                materialized_cache.insert(table_key, computed.clone());
+                computed
+            };
+            if !materialized_ids.is_empty() {
+                prepared.push((cand, template, materialized_ids));
+            }
+        }
 
+        if prepared.is_empty() {
+            return Ok(Self::default());
+        }
+
+        let metadata = metadata_ref.read();
+        let mut tables = HashMap::with_capacity(prepared.len());
+        for (cand, template, materialized_ids) in prepared {
             let mut col_id_to_base: HashMap<ColumnId, &BaseTableColumn> = HashMap::new();
-            for col_entry in metadata.columns_by_table_index(table_index) {
+            for col_entry in metadata.columns_by_table_index(cand.table_index) {
                 if let ColumnEntry::BaseTableColumn(base) = col_entry
                     && base.path_indices.is_none()
                 {
@@ -242,29 +267,33 @@ impl StoredColumnCatalog {
                 .values()
                 .chain(template.variant_prefixes.values().flatten());
             for entry in all_entries {
-                if targets_by_col_id.contains_key(&entry.stored_column_id) {
+                if !materialized_ids.contains(&entry.stored_column_id)
+                    || targets_by_col_id.contains_key(&entry.stored_column_id)
+                {
                     continue;
                 }
                 let Some(base) = col_id_to_base.get(&entry.stored_column_id) else {
                     continue;
                 };
-                let materialized_in_stats =
-                    materialized_syms.is_some_and(|syms| syms.contains(&base.column_index));
+                let binding = ColumnBindingBuilder::new(
+                    base.column_name.clone(),
+                    base.column_index,
+                    Box::new(DataType::from(&base.data_type)),
+                    Visibility::Visible,
+                )
+                .database_name(Some(cand.database.clone()))
+                .table_name(Some(cand.name.clone()))
+                .table_index(Some(cand.table_index))
+                .column_position(base.column_position)
+                .build();
                 targets_by_col_id.insert(entry.stored_column_id, BoundStoredTarget {
-                    table_index,
-                    symbol: base.column_index,
-                    column_name: base.column_name.clone(),
-                    column_position: base.column_position,
-                    database_name: Some(table_entry.database().to_string()),
-                    table_name: table_entry.name().to_string(),
-                    data_type: DataType::from(&base.data_type),
+                    binding,
                     strict_null_preserving: entry.strict_null_preserving,
-                    materialized_in_stats,
                 });
             }
 
             if !targets_by_col_id.is_empty() {
-                tables.insert(table_index, StoredTableCatalog {
+                tables.insert(cand.table_index, StoredTableCatalog {
                     template,
                     targets_by_col_id,
                 });
@@ -287,39 +316,94 @@ impl StoredColumnCatalog {
     }
 }
 
+/// Skip `CHANGES (...)` stream scans (`scan.change_type.is_some()`), which may read historical
+/// pre-refresh snapshots.
 #[recursive::recursive]
-fn collect_scan_stats(expr: &SExpr, materialized: &mut HashMap<IndexType, HashSet<Symbol>>) {
-    struct SubqueryStatsCollector<'a> {
-        materialized: &'a mut HashMap<IndexType, HashSet<Symbol>>,
+fn collect_change_scan_tables(expr: &SExpr, change_tables: &mut HashSet<IndexType>) {
+    struct SubqueryWalker<'a> {
+        change_tables: &'a mut HashSet<IndexType>,
     }
 
-    impl<'a> ScalarExprVisitor<'a> for SubqueryStatsCollector<'_> {
+    impl<'a> ScalarExprVisitor<'a> for SubqueryWalker<'_> {
         fn visit_subquery(&mut self, subquery: &'a SubqueryExpr) -> Result<()> {
             if let Some(child_expr) = &subquery.child_expr {
                 self.visit(child_expr)?;
             }
-            collect_scan_stats(&subquery.subquery, self.materialized);
+            collect_change_scan_tables(&subquery.subquery, self.change_tables);
             Ok(())
         }
     }
 
-    if let RelOperator::Scan(scan) = expr.plan() {
-        record_scan_stats(scan, materialized);
+    if let RelOperator::Scan(scan) = expr.plan()
+        && scan.change_type.is_some()
+    {
+        change_tables.insert(scan.table_index);
     }
-    let mut collector = SubqueryStatsCollector { materialized };
+    let mut walker = SubqueryWalker { change_tables };
     for scalar in expr.plan().scalar_expr_iter() {
-        let _ = collector.visit(scalar);
+        let _ = walker.visit(scalar);
     }
     for child in expr.children() {
-        collect_scan_stats(child, materialized);
+        collect_change_scan_tables(child, change_tables);
     }
 }
 
-fn record_scan_stats(scan: &Scan, materialized: &mut HashMap<IndexType, HashSet<Symbol>>) {
-    materialized
-        .entry(scan.table_index)
-        .or_default()
-        .extend(scan.statistics.materialized_stored_columns.iter().copied());
+fn has_unmaterialized_v5_snapshot(table: &dyn Table) -> bool {
+    let options = table.get_table_info().options();
+    options
+        .get(OPT_KEY_SNAPSHOT_LOCATION)
+        .or_else(|| options.get(OPT_KEY_LEGACY_SNAPSHOT_LOC))
+        .is_some_and(|loc| loc.ends_with("_v5.mpk"))
+}
+
+/// Return the physical `ColumnId`s of `STORED` columns on `table` that are materialized
+/// across every block of the table's current snapshot.
+///
+/// Only Fuse snapshots at `UNMATERIALIZED_STORED_VERSION` (`_v5.mpk`, created by
+/// metadata-only `ALTER TABLE ADD COLUMN ... STORED` on non-empty tables) can hold blocks
+/// lacking a `STORED` column; all other snapshots (`_v4.mpk` or empty tables) and non-Fuse
+/// engines have every `STORED` column materialized across all blocks (including types like
+/// `BOOLEAN` and `VARIANT` that do not emit `RangeIndex` `col_stats`).
+///
+/// Requiring full column materialization before transparent rewrite ensures unmaterialized
+/// legacy blocks never evaluate conditional or post-filtered expressions eagerly at scan
+/// time via `StoredColumnFallback`, and never regress `VirtualColumn` sidecar reads.
+async fn materialized_stored_column_ids(
+    ctx: &Arc<dyn TableContext>,
+    table: &Arc<dyn Table>,
+) -> HashSet<ColumnId> {
+    let schema = table.schema();
+    if !table.engine().eq_ignore_ascii_case("FUSE")
+        || !has_unmaterialized_v5_snapshot(table.as_ref())
+    {
+        return schema
+            .fields()
+            .iter()
+            .filter(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))))
+            .map(|f| f.column_id())
+            .collect();
+    }
+
+    let Ok(provider) = table.column_statistics_provider(ctx.clone()).await else {
+        return HashSet::new();
+    };
+    let table_empty = provider.num_rows() == Some(0);
+    schema
+        .fields()
+        .iter()
+        .filter(|f| matches!(f.computed_expr(), Some(ComputedExpr::Stored(_))))
+        .filter(|f| {
+            if table_empty {
+                return true;
+            }
+            let leaves = f.leaf_column_ids();
+            !leaves.is_empty()
+                && leaves
+                    .iter()
+                    .all(|id| provider.column_statistics(*id).is_some())
+        })
+        .map(|f| f.column_id())
+        .collect()
 }
 
 /// Parse, validate, and canonicalize all eligible `STORED` columns of `table` once.
@@ -441,9 +525,6 @@ fn build_table_template(
             continue;
         }
 
-        // Verify the expression's base data type matches the stored column's physical type.
-        // If DDL wrapped an implicit cast on write (e.g. `INT` stored into `BIGINT`), skip
-        // unless the evaluated expression's underlying type already matches the field type.
         let field_type = DataType::from(field.data_type());
         if typed_expr.data_type().remove_nullable() != field_type.remove_nullable() {
             continue;
@@ -529,8 +610,6 @@ fn probe_strict_null_preserving(
         entries.push(BlockEntry::new_const_column(nullable_ty, Scalar::Null, 1));
     }
 
-    // Re-type-check with nullable column inputs so strict non-null casts or non-strict
-    // functions like COALESCE behave identically to execution above an outer join.
     let schema = DataSchema::new(fields);
     let Ok(nullable_expr) = scalar_expr.type_check_in(&schema) else {
         return false;

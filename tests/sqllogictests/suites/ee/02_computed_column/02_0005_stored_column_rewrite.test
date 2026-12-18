@@ -844,9 +844,9 @@ x NULL
 #    & canonical dialect guard
 # ---------------------------------------------------------------------------
 
-# 8a. Non-VC multi-block table: immediate routing after metadata-only ADD COLUMN
-#     (fallback on unmaterialized blocks), mixed _cg/ + fallback after LIMIT 1,
-#     and COUNT folding restored only after full REFRESH completes V5 -> V4.
+# 8a. Non-VC multi-block table: unmaterialized STORED columns stay on base columns
+#     until full REFRESH STORED COLUMN completes (preserving short-circuiting on legacy
+#     blocks), then transparently route and unlock DummyTableScan COUNT folding.
 statement ok
 CREATE TABLE lazy_non_vc (
     id INT,
@@ -866,11 +866,11 @@ INSERT INTO lazy_non_vc VALUES
 statement ok
 ALTER TABLE lazy_non_vc ADD COLUMN k STRING AS (payload['k']::STRING) STORED;
 
-# Non-VC path routes immediately to `k` even while unmaterialized (snapshot V5).
+# While unmaterialized (snapshot V5), transparent rewrite stays off so scan-time fallback is not forced.
 query T
 EXPLAIN SELECT id, payload['k']::STRING FROM lazy_non_vc WHERE payload['k']::STRING = 'alpha';
 ----
-<slt:ignore>TableScan<slt:ignore>stored columns: [k]<slt:ignore>
+<slt:ignore>TableScan<slt:ignore>output columns: [id (#0), payload (#1)]<slt:ignore>
 
 query IT
 SELECT id, payload['k']::STRING FROM lazy_non_vc WHERE payload['k']::STRING = 'alpha' ORDER BY id;
@@ -878,13 +878,12 @@ SELECT id, payload['k']::STRING FROM lazy_non_vc WHERE payload['k']::STRING = 'a
 1 alpha
 3 alpha
 
-# Before REFRESH, `k` has no snapshot col_stats so COUNT(k) evaluates accurately via fallback (not misfolded).
 query I
 SELECT COUNT(payload['k']::STRING) FROM lazy_non_vc;
 ----
 3
 
-# Partial backfill: 1 block materialized in _cg/, 1 block still evaluated via StoredColumnFallback.
+# Partial backfill (1 of 2 blocks): still not fully materialized, so transparent rewrite waits.
 query I
 REFRESH STORED COLUMN k ON lazy_non_vc LIMIT 1;
 ----
@@ -901,11 +900,22 @@ SELECT COUNT(payload['k']::STRING) FROM lazy_non_vc;
 ----
 3
 
-# Full backfill restores snapshot col_stats (V5 -> V4) and unlocks DummyTableScan COUNT folding.
+# Full backfill restores snapshot col_stats (V5 -> V4), enabling transparent routing and COUNT folding.
 query I
 REFRESH STORED COLUMN k ON lazy_non_vc;
 ----
 1
+
+query T
+EXPLAIN SELECT id, payload['k']::STRING FROM lazy_non_vc WHERE payload['k']::STRING = 'alpha';
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [id (#0), k (#2)]<slt:ignore>stored columns: [k]<slt:ignore>
+
+query IT
+SELECT id, payload['k']::STRING FROM lazy_non_vc WHERE payload['k']::STRING = 'alpha' ORDER BY id;
+----
+1 alpha
+3 alpha
 
 query T
 EXPLAIN SELECT COUNT(payload['k']::STRING) FROM lazy_non_vc;
@@ -917,9 +927,34 @@ SELECT COUNT(payload['k']::STRING) FROM lazy_non_vc;
 ----
 3
 
+# Short-circuit & post-filter safety on unmaterialized STORED column with strict cast:
+# `s = 'bad'` must NOT be eagerly evaluated at scan time by StoredColumnFallback.
+statement ok
+CREATE TABLE lazy_cond_cast (
+    id INT,
+    s STRING
+);
+
+statement ok
+INSERT INTO lazy_cond_cast VALUES (1, '10'), (2, 'bad');
+
+statement ok
+ALTER TABLE lazy_cond_cast ADD COLUMN n BIGINT AS (s::BIGINT) STORED;
+
+query II
+SELECT id, IF(s = 'bad', NULL, s::BIGINT) FROM lazy_cond_cast ORDER BY id;
+----
+1 10
+2 NULL
+
+query II
+SELECT id, s::BIGINT FROM lazy_cond_cast WHERE s <> 'bad';
+----
+1 10
+
 # 8b. VC-enabled table: unmaterialized STORED columns stay on _vb_v2 virtual columns
 #     until REFRESH STORED COLUMN completes; after REFRESH, BOTH scalar and ARRAY(STRING)
-#     STORED columns upgrade transparently and prune `v`.
+#     STORED columns upgrade transparently (including inside unflattened SubqueryExprs).
 statement ok
 CREATE TABLE lazy_vc (
     id INT,
@@ -968,6 +1003,16 @@ SELECT id, v['a']::STRING, v['tags']::ARRAY(STRING) FROM lazy_vc ORDER BY id;
 ----
 1 x ["t1","t2"]
 2 y []
+
+query I
+SELECT id
+FROM lazy_vc
+WHERE id = 99 OR EXISTS (
+    SELECT 1 FROM lazy_vc sub WHERE sub.id = lazy_vc.id AND sub.v['a']::STRING = 'x'
+)
+ORDER BY id;
+----
+1
 
 # 8c. Canonical dialect guard: persisted STORED expressions always parse under
 #     Dialect::default() regardless of reader session `sql_dialect = 'MySQL'`.
