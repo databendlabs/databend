@@ -50,6 +50,7 @@ use crate::framework::LiteTableContext;
 use crate::framework::golden::open_golden_file;
 use crate::framework::golden::write_case_title;
 
+mod join_key_type;
 mod lineage;
 
 struct LiteRunner(Arc<LiteTableContext>);

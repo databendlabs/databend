@@ -20,8 +20,6 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionKind;
-use databend_common_expression::conversion::classify_conversion;
-use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
@@ -44,8 +42,10 @@ use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
 use crate::plans::ScalarExpr;
 use crate::plans::SpatialJoinCandidate;
+use crate::plans::has_exact_equality;
 use crate::plans::has_spatial_join_preconditions;
 use crate::plans::is_spatial_join_shape;
+use crate::plans::join_key_type::cast_preserves_hash;
 use crate::plans::spatial_join_gate;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
@@ -263,66 +263,6 @@ impl JoinEquiCondition {
             })
             .collect()
     }
-
-    /// Return the equality-preserving key expressions used by both statistics and execution.
-    pub fn canonical_keys(&self) -> (&ScalarExpr, &ScalarExpr) {
-        if let Some(right) = unwrap_integer_to_string_cast(&self.left, &self.right) {
-            return (&self.left, right);
-        }
-        if let Some(left) = unwrap_integer_to_string_cast(&self.right, &self.left) {
-            return (left, &self.right);
-        }
-        (&self.left, &self.right)
-    }
-}
-
-/// Remove an integer-to-string round trip when the other equality key is an integer.
-///
-/// Mixed string/integer equality normally uses `Decimal(38, 5)` as the hash key. That coercion is
-/// needed for arbitrary strings such as `"1.2"`, but it is unnecessary when the string is produced
-/// directly from another integer. Both integers must fit losslessly in their normal common numeric
-/// type, so formatting and parsing the value cannot change equality.
-fn unwrap_integer_to_string_cast<'a>(
-    integer_expr: &ScalarExpr,
-    string_expr: &'a ScalarExpr,
-) -> Option<&'a ScalarExpr> {
-    let ScalarExpr::CastExpr(cast) = string_expr else {
-        return None;
-    };
-    if cast.is_try || !matches!(cast.target_type.remove_nullable(), DataType::String) {
-        return None;
-    }
-
-    let integer_type = integer_expr.data_type();
-    let DataType::Number(integer_type) = integer_type.remove_nullable() else {
-        return None;
-    };
-    if !integer_type.is_integer() {
-        return None;
-    }
-
-    let source_type = cast.argument.data_type();
-    let DataType::Number(source_type) = source_type.remove_nullable() else {
-        return None;
-    };
-    if !source_type.is_integer() {
-        return None;
-    }
-
-    let integer_type = DataType::Number(integer_type);
-    let source_type = DataType::Number(source_type);
-    let common_type = common_super_type(
-        integer_type.clone(),
-        source_type.clone(),
-        BUILTIN_FUNCTIONS.default_cast_rules(),
-    );
-    let Some(common_type @ DataType::Number(_)) = common_type else {
-        return None;
-    };
-    let preserves_equality = classify_conversion(&integer_type, &common_type)
-        .is_safe_for_equality_inference()
-        && classify_conversion(&source_type, &common_type).is_safe_for_equality_inference();
-    preserves_equality.then_some(cast.argument.as_ref())
 }
 
 /// Join operator. We will choose hash join by default.
@@ -1010,52 +950,31 @@ fn hash_join_distributions(conditions: &[JoinEquiCondition]) -> (Distribution, D
                 (&condition.left, &condition.right),
                 (ScalarExpr::BoundColumnRef(left), ScalarExpr::BoundColumnRef(right))
                     if left.column.data_type == right.column.data_type
-                        && shuffle_key_has_exact_equality(&left.column.data_type)
+                        && has_exact_equality(&left.column.data_type)
             )
         })
         .collect::<Vec<_>>();
-    let mut retained = vec![true; conditions.len()];
     let mut remaining = conditions.len();
-    for (index, condition) in conditions.iter().enumerate() {
-        // Keep the existing multi-key protection against skew, even if all extra keys depend
-        // on one direct key. Retain original condition order on both sides.
-        if remaining <= 2 {
-            break;
-        }
-        if derived_shuffle_key_is_covered(&condition.left, &direct, Side::Left)
-            && derived_shuffle_key_is_covered(&condition.right, &direct, Side::Right)
-        {
-            retained[index] = false;
-            remaining -= 1;
-        }
-    }
-    let keys = |side: Side| {
-        conditions
-            .iter()
-            .zip(&retained)
-            .filter(|(_, retain)| **retain)
-            .map(|(condition, _)| side.join_condition(condition).clone())
-            .collect()
-    };
+    let (probe, build) = conditions
+        .iter()
+        .filter(|condition| {
+            // Keep at least two keys when possible to guard against skew.
+            if remaining > 2
+                && derived_shuffle_key_is_covered(&condition.left, &direct, Side::Left)
+                && derived_shuffle_key_is_covered(&condition.right, &direct, Side::Right)
+            {
+                remaining -= 1;
+                false
+            } else {
+                true
+            }
+        })
+        .map(JoinEquiCondition::shuffle_keys)
+        .unzip();
     (
-        Distribution::GlobalHash(keys(Side::Left)),
-        Distribution::GlobalHash(keys(Side::Right)),
+        Distribution::GlobalHash(probe),
+        Distribution::GlobalHash(build),
     )
-}
-
-// Equal values must have identical representations for arbitrary derived functions. In
-// particular, floating point and timestamp-with-offset equality are not such a guarantee.
-fn shuffle_key_has_exact_equality(data_type: &DataType) -> bool {
-    match data_type.remove_nullable() {
-        DataType::Boolean
-        | DataType::String
-        | DataType::Decimal(_)
-        | DataType::Date
-        | DataType::Timestamp
-        | DataType::TimestampNtz => true,
-        DataType::Number(number) => number.is_integer(),
-        _ => false,
-    }
 }
 
 fn derived_shuffle_key_is_covered(
@@ -1097,15 +1016,7 @@ fn shuffle_key_casts_are_safe(expr: &ScalarExpr) -> bool {
 // Only identity/nullability changes and lossless integer widening are context independent here.
 // Other casts (including temporal, string parsing and decimal rounding) keep their shuffle key.
 fn shuffle_cast_is_safe(source: &DataType, target: &DataType, is_try: bool) -> bool {
-    !is_try
-        && shuffle_key_has_exact_equality(target)
-        && classify_conversion(source, target).is_lossless_injective()
-        && (source.remove_nullable() == target.remove_nullable()
-            || matches!(
-                (source.remove_nullable(), target.remove_nullable()),
-                (DataType::Number(source), DataType::Number(target))
-                    if source.is_integer() && target.is_integer()
-            ))
+    has_exact_equality(target) && cast_preserves_hash(source, target, is_try)
 }
 
 fn shuffle_expr_is_covered(expr: &Expr<Symbol>, direct: &[&JoinEquiCondition], side: Side) -> bool {

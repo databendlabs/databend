@@ -20,6 +20,7 @@ use databend_common_exception::Result;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::PExpr;
 use crate::plans::Exchange;
+use crate::plans::JoinEquiCondition;
 use crate::plans::Operator;
 use crate::plans::PhysicalRelOperator;
 use crate::plans::RelOp;
@@ -56,7 +57,7 @@ impl BroadcastToShuffleOptimizer {
         let (left_conditions, right_conditions): (Vec<_>, Vec<_>) = join
             .equi_conditions
             .iter()
-            .map(|condition| (condition.left.clone(), condition.right.clone()))
+            .map(JoinEquiCondition::shuffle_keys)
             .unzip();
 
         let new_join_children = vec![
