@@ -421,7 +421,7 @@ fn build_table_template(
     let masked_col_ids = &table.get_table_info().meta.column_mask_policy_columns_ids;
 
     let settings = ctx.get_settings();
-    let Ok(adapter) = PersistedTypeCheckAdapter::new(&settings, func_ctx.clone()) else {
+    let Ok(base_adapter) = PersistedTypeCheckAdapter::new(&settings, func_ctx.clone()) else {
         return StoredTableTemplate {
             exact,
             variant_prefixes,
@@ -433,10 +433,23 @@ fn build_table_template(
             variant_prefixes,
         };
     };
+    let mut hive_bind_context = bind_context.clone();
     let names = NameResolutionContext::preserve_identifier_case();
     let Ok(mut type_checker) = TypeChecker::try_create_with_adapter(
         &mut bind_context,
-        adapter,
+        base_adapter.clone().with_dialect(Dialect::default()),
+        &names,
+        temp_metadata.clone(),
+        &[],
+    ) else {
+        return StoredTableTemplate {
+            exact,
+            variant_prefixes,
+        };
+    };
+    let Ok(mut hive_type_checker) = TypeChecker::try_create_with_adapter(
+        &mut hive_bind_context,
+        base_adapter.with_dialect(Dialect::Hive),
         &names,
         temp_metadata.clone(),
         &[],
@@ -449,9 +462,13 @@ fn build_table_template(
     // Stored expressions are evaluated on physical base values; masking policy checks are
     // enforced explicitly below by excluding masked stored or source columns.
     type_checker.set_apply_masking_policy(false);
+    hive_type_checker.set_apply_masking_policy(false);
     // Validate context dependence before bind-time constant folding can erase subtrees like
     // `to_unix_timestamp(to_timestamp('2024-01-01 00:00:00'))` or `timezone()`.
     type_checker.set_pre_fold_expr_validator(Some(|expr, func_ctx| {
+        is_expr_safe(expr, func_ctx, &BUILTIN_FUNCTIONS)
+    }));
+    hive_type_checker.set_pre_fold_expr_validator(Some(|expr, func_ctx| {
         is_expr_safe(expr, func_ctx, &BUILTIN_FUNCTIONS)
     }));
 
@@ -537,6 +554,36 @@ fn build_table_template(
         else {
             continue;
         };
+
+        // Guard 4: exclude dialect-ambiguous definitions (such as `substr(s, 0, n)`, which
+        // Hive rewrites to 1-based index `1` while PostgreSQL/MySQL evaluate with index `0`),
+        // since the table metadata does not record which `sql_dialect` materialized the column.
+        if expr_sql.to_ascii_lowercase().contains("substr") {
+            let Ok(hive_resolved) = hive_type_checker.resolve(&ast_expr) else {
+                continue;
+            };
+            let (hive_scalar, _) = *hive_resolved;
+            let Ok(hive_typed) = hive_scalar.try_as_expr_with(&|binding| {
+                temp_sym_to_col_id
+                    .get(&binding.index)
+                    .copied()
+                    .map(StoredColId)
+                    .ok_or_else(|| {
+                        databend_common_exception::ErrorCode::Internal(
+                            "missing column id for stored column expression",
+                        )
+                    })
+            }) else {
+                continue;
+            };
+            let hive_canonical =
+                CanonicalExpr::from_expr(&hive_typed, func_ctx, &BUILTIN_FUNCTIONS, &|col_id| {
+                    Some(ResolvedColumn::Base(col_id.0))
+                });
+            if hive_canonical.as_ref() != Some(&canonical) {
+                continue;
+            }
+        }
 
         let strict_null_preserving =
             probe_strict_null_preserving(&scalar_expr, &temp_metadata.read(), func_ctx);

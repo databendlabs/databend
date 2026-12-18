@@ -1044,5 +1044,61 @@ ok 10 MixedPayload
 statement ok
 SET sql_dialect = 'PostgreSQL';
 
+# Dialect-ambiguous `substr(s, 0, n)` must NOT be matched under Hive (which rewrites index 0 -> 1),
+# whereas unambiguous 1-based `substr(s, 1, 2)` still routes transparently.
+statement ok
+CREATE TABLE hive_substr_guard (
+    s STRING,
+    c0 STRING AS (substr(s, 0, 1)) STORED,
+    c1 STRING AS (substr(s, 1, 2)) STORED
+);
+
+statement ok
+INSERT INTO hive_substr_guard (s) VALUES ('abc');
+
+statement ok
+SET sql_dialect = 'Hive';
+
+query IIT
+SELECT length(substr(s, 0, 1)), length(c0), substr(s, 1, 2) FROM hive_substr_guard;
+----
+1 0 ab
+
+query T
+EXPLAIN SELECT substr(s, 1, 2) FROM hive_substr_guard;
+----
+<slt:ignore>TableScan<slt:ignore>stored columns: [c1]<slt:ignore>
+
+statement ok
+SET sql_dialect = 'PostgreSQL';
+
+# UNION ALL branch output coercions must stay aligned with projected branch symbols
+statement ok
+CREATE TABLE union_coercion_guard (
+    a INT,
+    b INT AS (a) STORED,
+    v VARIANT,
+    vx INT AS (TRY_CAST(v['x'] AS INT)) STORED
+);
+
+statement ok
+INSERT INTO union_coercion_guard (a, v) VALUES (1, parse_json('{"x": 10}'));
+
+query I rowsort
+SELECT a FROM union_coercion_guard
+UNION ALL
+SELECT 2::BIGINT;
+----
+1
+2
+
+query I rowsort
+SELECT TRY_CAST(v['x'] AS INT) FROM union_coercion_guard
+UNION ALL
+SELECT 20::BIGINT;
+----
+10
+20
+
 statement ok
 DROP DATABASE test_stored_col_rewrite;

@@ -347,30 +347,13 @@ impl<'a> PlanRewriter<'a> {
                 let new_expr = rebuild_unary(expr, new_child, plan_changed, || new_op);
                 Ok((new_expr, child_scope))
             }
-            RelOperator::UnionAll(union_all) => {
-                let (new_left, left_scope) = self.rewrite_node(expr.child(0)?, inherited)?;
-                let (new_right, right_scope) = self.rewrite_node(expr.child(1)?, inherited)?;
-                let mut new_union = union_all.clone();
-                let mut plan_changed = false;
-                for (_, coercion) in &mut new_union.left_outputs {
-                    if let Some(scalar) = coercion {
-                        plan_changed |= self.rewrite_scalar_expr(scalar, &left_scope, true)?;
-                    }
-                }
-                for (_, coercion) in &mut new_union.right_outputs {
-                    if let Some(scalar) = coercion {
-                        plan_changed |= self.rewrite_scalar_expr(scalar, &right_scope, true)?;
-                    }
-                }
-                let new_expr = rebuild_binary(expr, new_left, new_right, plan_changed, || {
-                    RelOperator::UnionAll(new_union)
-                });
-                Ok((new_expr, inherited.reset_local()))
-            }
             RelOperator::Limit(_) | RelOperator::Sequence(_) => {
                 self.rewrite_children_only(expr, inherited)
             }
-            RelOperator::MaterializedCTE(_)
+            // Keep `UnionAll` output coercions on their projected branch input symbols;
+            // child branch `EvalScalar`s already rewrite the underlying branch expressions.
+            RelOperator::UnionAll(_)
+            | RelOperator::MaterializedCTE(_)
             | RelOperator::DummyTableScan(_)
             | RelOperator::ConstantTableScan(_)
             | RelOperator::ExpressionScan(_)
