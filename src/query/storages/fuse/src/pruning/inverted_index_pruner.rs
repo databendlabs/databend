@@ -43,20 +43,6 @@ use crate::io::resolve_inverted_index_user_dictionary_blocking;
 // Index searcher return matched docIds and scores for query text.
 // If no docId is matched and the filter requires a match, the corresponding
 // block can be pruned.
-//
-// ┌────────┐     ┌────────┐   ┌────────┐     ┌────────┐
-// │ Index1 │ ... │ IndexM │   │ IndexN │ ... │ IndexZ │
-// └────────┘     └────────┘   └────────┘     └────────┘
-//     |              |            |              |
-//     |              |            |              |
-// ┌────────┐     ┌────────┐   ┌────────┐     ┌────────┐
-// │ Block1 │ ... │ BlockM │   │ BlockN │ ... │ BlockZ │
-// └────────┘     └────────┘   └────────┘     └────────┘
-//  \                     /     \                     /
-//   \          _________/       \          _________/
-//    \        /                  \        /
-//     Segment1           ...      SegmentN
-//
 pub struct PreparedInvertedIndexQuery {
     pub query: Box<dyn Query>,
     pub warmup: InvertedIndexWarmupInfo,
