@@ -31,6 +31,7 @@ sys.path.insert(0, str(REPO_PATH / "scripts" / "databend_test_helper" / "src"))
 from databend_test_helper import (  # noqa: E402
     LocalMetaCluster,
     LocalMetaNode,
+    MetaAdminToken,
     MetaClientProfile as MetaClientProfile,
     MetaGrpcCredential,
     MetaNodePorts,
@@ -66,6 +67,7 @@ def build_meta_node(
         config_path=node_dir / "databend-meta.toml",
         config_text=config_text,
         stdout_path=node_dir / "stdout.log",
+        admin_token=security.admin_token(),
     )
 
 
@@ -96,6 +98,15 @@ STRICT_AUTH_TLS = dataclasses.replace(
     STRICT_AUTH,
     grpc_tls_server_cert=TEST_SERVER_CERT,
     grpc_tls_server_key=TEST_SERVER_KEY,
+)
+
+ADMIN_TOKEN = MetaAdminToken("ops", "ops-admin-token-for-tests-00000000000000")
+
+# Strict admin API authentication with one token. gRPC stays plain and
+# unauthenticated.
+STRICT_ADMIN_AUTH = MetaSecurityProfile(
+    admin_auth_strict=True,
+    admin_tokens=(ADMIN_TOKEN,),
 )
 
 RAFT_SECRET = "raft-secret"

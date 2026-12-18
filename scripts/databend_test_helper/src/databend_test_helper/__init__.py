@@ -23,6 +23,7 @@ _EXPORTS = {
     "LocalMetaCluster": ".local_meta_cluster",
     "LocalMetaNode": ".local_meta_cluster",
     "MetaNodePorts": ".local_meta_cluster",
+    "MetaAdminToken": ".meta_config",
     "MetaGrpcCredential": ".meta_config",
     "MetaSecurityProfile": ".meta_config",
     "MetaClientProfile": ".meta_config",

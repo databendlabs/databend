@@ -68,6 +68,10 @@ class LocalMetaNode:
     # a seeded node1 alone cannot elect a leader.
     wait_for_voter: bool = True
 
+    # The token the cluster sends when it reads this node's admin API, for a
+    # node whose config requires one.
+    admin_token: str | None = field(default=None, repr=False)
+
 
 class LocalMetaCluster:
     """One local meta cluster, started and stopped as a context manager.
@@ -183,7 +187,8 @@ class LocalMetaCluster:
         """Cluster status as seen by `node_id`, or by the first node when omitted."""
         target_node = self.node_ids[0] if node_id is None else node_id
         status_url = f"http://{self.admin_address(target_node)}/v1/cluster/status"
-        with _http_get(status_url) as response:
+        admin_token = self._nodes[target_node].admin_token
+        with _http_get(status_url, admin_token) as response:
             return json.loads(response.read())
 
     def binary_versions(self) -> dict[int, str]:
@@ -362,9 +367,15 @@ def _port_in_use(port: int) -> bool:
         return probe_socket.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _http_get(url: str):
-    """GET `url` directly, ignoring any proxy configured in the environment."""
-    return _NO_PROXY_OPENER.open(url, timeout=HTTP_TIMEOUT_SEC)
+def _http_get(url: str, admin_token: str | None = None):
+    """GET `url` directly, ignoring any proxy configured in the environment.
+
+    `admin_token`, when given, goes in the bearer header the admin API checks.
+    """
+    request = urllib.request.Request(url)
+    if admin_token is not None:
+        request.add_header("Authorization", f"Bearer {admin_token}")
+    return _NO_PROXY_OPENER.open(request, timeout=HTTP_TIMEOUT_SEC)
 
 
 def _http_ok(url: str) -> bool:
