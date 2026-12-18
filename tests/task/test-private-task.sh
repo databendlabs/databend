@@ -203,6 +203,29 @@ else
     exit 1
 fi
 
+# The query log of both nodes, which query_history is loaded from.
+count_finished_queries() {
+    local pattern="$1"
+    cat ./.databend/logs_*/query-details/* 2>/dev/null |
+        jq -nR --arg pattern "$pattern" '[inputs | fromjson? | select(.log_type == 2 and (.query_text // "" | test($pattern; "i")))] | length'
+}
+
+for _ in $(seq 1 10); do
+    script_finished=$(count_finished_queries 'insert\s+into\s+t_script')
+    sql_finished=$(count_finished_queries 'insert\s+into\s+session_target')
+    [ "$script_finished" = "2" ] && [ "$sql_finished" = "1" ] && break
+    sleep 1
+done
+
+if [ "$script_finished" = "2" ] && [ "$sql_finished" = "1" ]; then
+    echo "✅ Private task statements are written to the query log"
+else
+    echo "❌ Expected every statement of a task to be written to the query log"
+    echo "Script task statements: $script_finished (expected 2)"
+    echo "SQL task statements   : $sql_finished (expected 1)"
+    exit 1
+fi
+
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TABLE t_ms (c1 int)\"}")
 check_response_error "$response"
 
