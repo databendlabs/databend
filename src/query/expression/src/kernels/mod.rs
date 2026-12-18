@@ -40,7 +40,6 @@ pub use group_by_hash::*;
 pub(crate) use if_then_else::has_nested_decimal;
 pub use if_then_else::select_if_then_else;
 pub use range_partition::TypedRangeBounds;
-pub(crate) use reset_null_values::gc_string;
 pub use reset_null_values::reset_null_values;
 pub use sort::*;
 pub use sort_compare::*;

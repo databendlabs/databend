@@ -1,0 +1,47 @@
+# A masking policy that returns NULL for some rows: the value of the masked column under those
+# rows is not returned by a function that reads past the validity, such as assume_not_null.
+
+statement ok
+DROP TABLE IF EXISTS masking_null_rows
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_null_rows_policy
+
+statement ok
+CREATE MASKING POLICY masking_null_rows_policy AS (val STRING, visible BOOLEAN) RETURNS STRING -> CASE WHEN visible THEN val ELSE NULL END
+
+statement ok
+CREATE TABLE masking_null_rows(id INT, secret STRING NULL, visible BOOLEAN)
+
+statement ok
+INSERT INTO masking_null_rows VALUES (1, 'shown, longer than an inlined view', true), (2, 'hidden, longer than an inlined view', false), (3, 'short', true), (4, 'hidden', false)
+
+statement ok
+ALTER TABLE masking_null_rows MODIFY COLUMN secret SET MASKING POLICY masking_null_rows_policy USING (secret, visible)
+
+query IT
+SELECT id, secret FROM masking_null_rows ORDER BY id
+----
+1 shown, longer than an inlined view
+2 NULL
+3 short
+4 NULL
+
+query IT
+SELECT id, assume_not_null(secret) FROM masking_null_rows ORDER BY id
+----
+1 shown, longer than an inlined view
+2 (empty)
+3 short
+4 (empty)
+
+query I
+SELECT count(*) FROM masking_null_rows WHERE assume_not_null(secret) LIKE 'hidden%'
+----
+0
+
+statement ok
+DROP TABLE masking_null_rows
+
+statement ok
+DROP MASKING POLICY masking_null_rows_policy

@@ -402,39 +402,6 @@ impl Domain {
         }
     }
 
-    /// The domain extended to the default value of its type, or `None` for a type whose
-    /// domain cannot hold it.
-    pub fn with_default_value(&self) -> Option<Domain> {
-        fn extend<T: Ord + Default + Copy>(domain: &SimpleDomain<T>) -> SimpleDomain<T> {
-            SimpleDomain {
-                min: domain.min.min(T::default()),
-                max: domain.max.max(T::default()),
-            }
-        }
-        Some(match self {
-            Domain::Number(domain) => Domain::Number(with_number_type!(|TYPE| match domain {
-                NumberDomain::TYPE(domain) => NumberDomain::TYPE(extend(domain)),
-            })),
-            Domain::Decimal(domain) => Domain::Decimal(with_decimal_type!(|TYPE| match domain {
-                DecimalDomain::TYPE(domain, size) => DecimalDomain::TYPE(extend(domain), *size),
-            })),
-            Domain::Boolean(domain) => Domain::Boolean(BooleanDomain {
-                has_false: true,
-                has_true: domain.has_true,
-            }),
-            Domain::String(domain) => Domain::String(StringDomain {
-                min: String::new(),
-                max: domain.max.clone(),
-            }),
-            Domain::Timestamp(domain) => Domain::Timestamp(extend(domain)),
-            Domain::TimestampTz(domain) => Domain::TimestampTz(extend(domain)),
-            Domain::TimestampNtz(domain) => Domain::TimestampNtz(extend(domain)),
-            Domain::Date(domain) => Domain::Date(extend(domain)),
-            Domain::Interval(domain) => Domain::Interval(extend(domain)),
-            _ => return None,
-        })
-    }
-
     pub fn merge(&self, other: &Domain) -> Domain {
         match (self, other) {
             (Domain::Number(this), Domain::Number(other)) => {

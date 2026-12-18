@@ -29,32 +29,6 @@ SELECT b FROM nullable_test WHERE a is Null ORDER BY c
 statement error 1065
 SELECT assume_not_null(null)
 
-# A NULL row returns the default value of the type, not the value it holds underneath.
-query I
-SELECT assume_not_null(if(number % 2 = 0, number + 1, NULL)) FROM numbers(4) ORDER BY number
-----
-1
-0
-3
-0
-
-query T
-SELECT assume_not_null(if(number % 2 = 0, concat('a string longer than 12 bytes ', to_string(number)), NULL)) FROM numbers(4) ORDER BY number
-----
-a string longer than 12 bytes 0
-(empty)
-a string longer than 12 bytes 2
-(empty)
-
-# A constant under the NULL rows is not folded into the result of the NULL rows.
-query T
-SELECT assume_not_null(if(number % 2 = 0, 'secret', NULL)) FROM numbers(4) ORDER BY number
-----
-secret
-(empty)
-secret
-(empty)
-
 query II
 SELECT to_nullable(3), to_nullable(4)
 ----

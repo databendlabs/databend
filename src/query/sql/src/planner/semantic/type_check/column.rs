@@ -24,6 +24,7 @@ use databend_common_ast::parser::tokenize_sql;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::types::DataType;
+use databend_common_functions::scalars::SANITIZE_NULLABLE;
 use derive_visitor::DriveMut;
 use derive_visitor::VisitorMut;
 
@@ -220,7 +221,8 @@ where A: TypeCheckAdapter
                             // Restore flag
                             self.in_masking_policy = old_in_masking_policy;
 
-                            return result;
+                            let (scalar, data_type) = *result?;
+                            return self.sanitize_masked_value(span, scalar, data_type);
                         }
                     }
 
@@ -297,6 +299,28 @@ where A: TypeCheckAdapter
         let result = self.resolve_checked_core(arena, root);
         self.resolving_masking_where_aliases.pop();
         Some(result)
+    }
+
+    /// The value of a masking policy, with the values under its NULL rows reset: a NULL row may
+    /// still hold the value of the masked column, as in `CASE WHEN .. THEN val ELSE NULL END`.
+    pub(crate) fn sanitize_masked_value(
+        &self,
+        span: Span,
+        scalar: ScalarExpr,
+        data_type: DataType,
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
+        fn has_nullable(data_type: &DataType) -> bool {
+            match data_type {
+                DataType::Nullable(_) => true,
+                DataType::Array(ty) | DataType::Map(ty) => has_nullable(ty),
+                DataType::Tuple(tys) => tys.iter().any(has_nullable),
+                _ => false,
+            }
+        }
+        if !has_nullable(&data_type) {
+            return Ok(Box::new((scalar, data_type)));
+        }
+        self.resolve_scalar_function_call(span, SANITIZE_NULLABLE, vec![], vec![scalar])
     }
 
     /// Get masking policy expression for a column reference

@@ -24,6 +24,8 @@ use crate::ColumnBuilder;
 use crate::Scalar;
 use crate::Value;
 use crate::kernels::select_if_then_else;
+use crate::types::AnyType;
+use crate::types::ArrayColumn;
 use crate::types::DataType;
 use crate::types::NullableColumn;
 use crate::types::NumberDataType;
@@ -36,17 +38,38 @@ use crate::types::variant::JSONB_NULL;
 use crate::with_decimal_type;
 use crate::with_number_type;
 
-/// Sets the rows of `values` that are unset in `validity` to the default value of their type.
-/// `values` is returned as it is when those rows already hold it.
-pub fn reset_null_values(values: Column, validity: &Bitmap) -> Column {
-    assert_eq!(values.len(), validity.len());
-    if validity.null_count() == 0 {
-        return values;
+/// Resets the values under the NULL rows of every nullable column in `col`, `col` itself and
+/// the nullable values of its arrays, maps and tuples, to the default value of their type. A
+/// column whose NULL rows already hold it is returned as it is.
+pub fn reset_null_values(col: Column) -> Column {
+    match col {
+        Column::Nullable(col) => {
+            let (values, validity) = col.destructure();
+            let values = if validity.null_count() == 0 {
+                values
+            } else {
+                reset_values(values, &validity, &validity.not())
+            };
+            Column::Nullable(Box::new(NullableColumn::new(
+                reset_null_values(values),
+                validity,
+            )))
+        }
+        Column::Array(col) => Column::Array(Box::new(reset_array(*col))),
+        Column::Map(col) => Column::Map(Box::new(reset_array(*col))),
+        Column::Tuple(fields) => Column::Tuple(fields.into_iter().map(reset_null_values).collect()),
+        col => col,
     }
-    let nulls = validity.not();
-    reset_values(values, validity, &nulls)
 }
 
+fn reset_array(col: ArrayColumn<AnyType>) -> ArrayColumn<AnyType> {
+    ArrayColumn::new(
+        reset_null_values(col.underlying_column()),
+        col.underlying_offsets(),
+    )
+}
+
+/// Sets the rows of `values` that are set in `nulls` to the default value of their type.
 /// `nulls` is the negation of `validity`.
 fn reset_values(values: Column, validity: &Bitmap, nulls: &Bitmap) -> Column {
     match values {
@@ -170,7 +193,7 @@ fn reset_string_values(col: StringColumn, nulls: &Bitmap) -> StringColumn {
 }
 
 /// Compacts the data buffers when they hold bytes that no row references.
-pub(crate) fn gc_string(col: StringColumn) -> StringColumn {
+fn gc_string(col: StringColumn) -> StringColumn {
     // Inlined strings reference no buffer.
     let ranges = || {
         col.views()

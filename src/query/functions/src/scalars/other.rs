@@ -69,6 +69,9 @@ use rand::Rng;
 use rand::SeedableRng;
 use uuid::Uuid;
 
+/// The internal function that resets the values under the NULL rows of a masking policy value.
+pub const SANITIZE_NULLABLE: &str = "__sanitize_nullable";
+
 pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("inet_aton", &["ipv4_string_to_num"]);
     registry.register_aliases("try_inet_aton", &["try_ipv4_string_to_num"]);
@@ -208,26 +211,47 @@ pub fn register(registry: &mut FunctionRegistry) {
     }));
     registry.register_function_factory("__runtime_filter", runtime_filter);
 
+    // Wraps the value of a masking policy: a NULL row the policy returns may still hold the
+    // value of the masked column underneath, which a function that reads past the validity,
+    // such as `assume_not_null`, would return. The domain is the one of the argument, as the
+    // NULL rows stay NULL.
+    let sanitize_nullable = FunctionFactory::Closure(Box::new(|params, args_type: &[DataType]| {
+        if !params.is_empty() || args_type.len() != 1 {
+            return None;
+        }
+        Some(Arc::new(Function {
+            signature: FunctionSignature {
+                name: SANITIZE_NULLABLE.to_string(),
+                args_type: args_type.to_vec(),
+                return_type: args_type[0].clone(),
+            },
+            eval: FunctionEval::Scalar {
+                calc_domain: domain_evaluator(|_, args_domain| {
+                    FunctionDomain::Domain(args_domain[0].clone())
+                }),
+                eval: scalar_evaluator(|args, _| match &args[0] {
+                    Value::Scalar(scalar) => Value::Scalar(scalar.clone()),
+                    Value::Column(col) => Value::Column(reset_null_values(col.clone())),
+                }),
+                derive_stat: None,
+            },
+        }))
+    }));
+    registry.register_function_factory(SANITIZE_NULLABLE, sanitize_nullable);
+
     registry.register_1_arg_core::<NullableType<GenericType<0>>, GenericType<0>, _, _>(
         "assume_not_null",
-        // A NULL row returns the default value, so the domain covers it. Otherwise constant
-        // folding would return a value of the other rows for a NULL row.
-        |_, domain| match &domain.value {
-            Some(value) if !domain.has_null => FunctionDomain::Domain((**value).clone()),
-            Some(value) => value
-                .with_default_value()
-                .map_or(FunctionDomain::Full, FunctionDomain::Domain),
-            None => FunctionDomain::Full,
+        |_, domain| {
+            domain
+                .value
+                .as_ref()
+                .map(|domain| FunctionDomain::Domain((**domain).clone()))
+                .unwrap_or(FunctionDomain::Full)
         },
         |val, ctx| match val {
             Value::Scalar(None) => Value::Scalar(Scalar::default_value(&ctx.generics[0])),
             Value::Scalar(Some(scalar)) => Value::Scalar(scalar),
-            Value::Column(column) => {
-                // A NULL row may still hold the value it had before it became NULL, as in the
-                // result of `if(cond, col, NULL)`: return the default value for it instead.
-                let (column, validity) = column.destructure();
-                Value::Column(reset_null_values(column, &validity))
-            }
+            Value::Column(column) => Value::Column(column.destructure().0),
         },
     );
 

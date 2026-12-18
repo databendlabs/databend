@@ -873,7 +873,8 @@ impl Binder {
             false, // forbid_udf
         )?;
 
-        let (scalar, _data_type) = *type_checker.resolve(&replaced_expr)?;
+        let (scalar, data_type) = *type_checker.resolve(&replaced_expr)?;
+        let (scalar, _) = *type_checker.sanitize_masked_value(None, scalar, data_type)?;
         Ok(Some(scalar))
     }
 }
