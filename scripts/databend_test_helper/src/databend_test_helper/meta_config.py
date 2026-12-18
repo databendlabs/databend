@@ -27,6 +27,7 @@ grpc_api_address        = "127.0.0.1:{grpc_port}"
 grpc_api_advertise_host = "127.0.0.1"
 {grpc_tls}
 {grpc_auth}
+{admin_auth}
 [raft_config]
 id            = {node_id}
 raft_dir      = "{raft_dir}"
@@ -59,8 +60,16 @@ class MetaGrpcCredential:
 
 
 @dataclass(frozen=True)
+class MetaAdminToken:
+    """One accepted admin API token under its name; the token stays out of repr."""
+
+    name: str
+    token: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class MetaSecurityProfile:
-    """gRPC auth, gRPC TLS, Raft TLS, and Raft secret settings shared by the nodes."""
+    """gRPC auth, gRPC TLS, Raft TLS, Raft secret, and admin API auth settings shared by the nodes."""
 
     grpc_auth_strict: bool = False
     grpc_credentials: tuple[MetaGrpcCredential, ...] = ()
@@ -73,6 +82,8 @@ class MetaSecurityProfile:
     raft_secret: str | None = field(default=None, repr=False)
     raft_accepted_secrets: tuple[str, ...] = field(default=(), repr=False)
     raft_secret_strict: bool = False
+    admin_auth_strict: bool = False
+    admin_tokens: tuple[MetaAdminToken, ...] = ()
 
     def __post_init__(self):
         grpc_tls = (self.grpc_tls_server_cert, self.grpc_tls_server_key)
@@ -107,6 +118,21 @@ class MetaSecurityProfile:
             lines.append(f"username = {json.dumps(credential.username)}")
             lines.append(f"password = {json.dumps(credential.password)}")
         return "\n".join(lines)
+
+    def admin_auth_toml(self) -> str:
+        """The `[admin_auth]` table with one `[[admin_auth.tokens]]` per token."""
+        if not self.admin_auth_strict and not self.admin_tokens:
+            return ""
+        lines = ["[admin_auth]", f"strict = {json.dumps(self.admin_auth_strict)}"]
+        for token in self.admin_tokens:
+            lines.append("[[admin_auth.tokens]]")
+            lines.append(f"name = {json.dumps(token.name)}")
+            lines.append(f"token = {json.dumps(token.token)}")
+        return "\n".join(lines)
+
+    def admin_token(self) -> str | None:
+        """The token the test helper itself sends to the admin API, if any."""
+        return self.admin_tokens[0].token if self.admin_tokens else None
 
     def raft_security_toml(self, raft_tls_port: int | None) -> str:
         """`[raft_config]` keys for the Raft secret and, when set, Raft TLS."""
@@ -203,6 +229,7 @@ def render_meta_config(
         grpc_port=ports.grpc,
         grpc_tls=security.grpc_tls_toml(),
         grpc_auth=security.grpc_auth_toml(),
+        admin_auth=security.admin_auth_toml(),
         node_id=node_id,
         raft_dir=raft_dir,
         raft_port=ports.raft,
