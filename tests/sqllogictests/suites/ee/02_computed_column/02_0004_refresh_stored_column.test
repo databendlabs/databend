@@ -131,12 +131,6 @@ REFRESH STORED COLUMN k ON t1
 ----
 0
 
-## OVERWRITE re-materializes all 4 blocks.
-query I
-REFRESH STORED COLUMN k ON t1 OVERWRITE
-----
-4
-
 ## Verify stats & data after full materialization.
 query IT
 SELECT id, k FROM t1 WHERE k = 'alpha' ORDER BY id
@@ -533,41 +527,6 @@ SELECT id, x, change$action, change$is_update FROM s_app ORDER BY id
 statement error change tracking is enabled
 ALTER TABLE t_stream MODIFY COLUMN x DROP STORED
 
-## OVERWRITE that changes a STORED column value on a CHANGE_TRACKING table records a logical
-## update so a standard stream emits DELETE(old) + INSERT(new) instead of dropping the change.
-statement ok
-SET timezone = 'UTC'
-
-statement ok
-CREATE TABLE t_stream_ow (
-    id INT NOT NULL,
-    ts TIMESTAMP NOT NULL,
-    h INT NOT NULL AS (to_hour(ts)::INT) STORED
-) CHANGE_TRACKING = true
-
-statement ok
-INSERT INTO t_stream_ow (id, ts) VALUES (1, '2026-01-01 00:00:00')
-
-statement ok
-CREATE STREAM s_ow ON TABLE t_stream_ow APPEND_ONLY = false
-
-statement ok
-SET timezone = 'Asia/Shanghai'
-
-query I
-REFRESH STORED COLUMN h ON t_stream_ow OVERWRITE
-----
-1
-
-query IITB
-SELECT id, h, change$action, change$is_update FROM s_ow ORDER BY change$action
-----
-1 0 DELETE 1
-1 8 INSERT 1
-
-statement ok
-SET timezone = 'UTC'
-
 ## 9. Materialized STORED VARIANT served from virtual column sidecar (planned_ignore_column_ids)
 ## must not trigger fallback evaluation against empty string defaults.
 statement ok
@@ -683,55 +642,7 @@ SELECT id, v['a']::STRING FROM t_vc_unmat_stored_var ORDER BY id
 1 u1
 2 u2
 
-## 12. REFRESH STORED COLUMN OVERWRITE on a STORED VARIANT invalidates stale virtual sidecar.
-statement ok
-SET timezone = 'UTC'
-
-statement ok
-CREATE TABLE t_vc_overwrite_tz (
-    id INT NOT NULL,
-    ts TIMESTAMP NOT NULL,
-    v VARIANT NOT NULL AS (object_construct('h', to_hour(ts))) STORED
-) ENABLE_VIRTUAL_COLUMN = TRUE
-
-statement ok
-INSERT INTO t_vc_overwrite_tz (id, ts) VALUES
-    (1, '2026-01-01 00:00:00'),
-    (2, '2026-01-01 01:00:00')
-
-statement ok
-REFRESH VIRTUAL COLUMN ON t_vc_overwrite_tz OVERWRITE
-
-query II
-SELECT id, v['h']::INT FROM t_vc_overwrite_tz ORDER BY id
-----
-1 0
-2 1
-
-statement ok
-SET timezone = 'Asia/Shanghai'
-
-query I
-REFRESH STORED COLUMN v ON t_vc_overwrite_tz OVERWRITE
-----
-1
-
-query IIT
-SELECT id, v['h']::INT, v::STRING FROM t_vc_overwrite_tz ORDER BY id
-----
-1 8 {"h":8}
-2 9 {"h":9}
-
-statement ok
-REFRESH VIRTUAL COLUMN ON t_vc_overwrite_tz
-
-query II
-SELECT id, v['h']::INT FROM t_vc_overwrite_tz ORDER BY id
-----
-1 8
-2 9
-
-## Unmaterialized STORED VARIANT bypasses a sidecar built in another timezone (pruning + read).
+## 12. Unmaterialized STORED VARIANT bypasses a sidecar built in another timezone (pruning + read).
 statement ok
 SET timezone = 'UTC'
 
@@ -761,87 +672,39 @@ SELECT id, v['h']::INT, v::STRING FROM t_vc_unmat_tz WHERE v['h']::INT = 8
 statement ok
 SET timezone = 'UTC'
 
-## 13. REFRESH STORED COLUMN OVERWRITE invalidates stale table indexes (inverted index).
+## 13. Refreshing a table index on an unmaterialized lazy STORED column rejects until refreshed.
 statement ok
-CREATE TABLE t_inv_overwrite_tz (
+CREATE TABLE t_inv_stored (
     id INT NOT NULL,
-    ts TIMESTAMP NOT NULL,
-    s STRING NOT NULL AS (concat('hour', to_hour(ts)::STRING)) STORED
+    s STRING NOT NULL
 )
 
 statement ok
-CREATE INVERTED INDEX idx_inv_s ON t_inv_overwrite_tz(s)
+INSERT INTO t_inv_stored (id, s) VALUES (1, 'base')
 
 statement ok
-INSERT INTO t_inv_overwrite_tz (id, ts) VALUES (1, '2026-01-01 00:00:00')
+ALTER TABLE t_inv_stored ADD COLUMN s2 STRING NOT NULL AS (concat('tag', id::STRING)) STORED
 
 statement ok
-REFRESH INVERTED INDEX idx_inv_s ON t_inv_overwrite_tz
-
-query IT
-SELECT id, s FROM t_inv_overwrite_tz WHERE match(s, 'hour0')
-----
-1 hour0
-
-statement ok
-SET timezone = 'Asia/Shanghai'
-
-query I
-REFRESH STORED COLUMN s ON t_inv_overwrite_tz OVERWRITE
-----
-1
-
-## Old inverted index was invalidated rather than silently discarding row 1.
-statement error inverted index
-SELECT id, s FROM t_inv_overwrite_tz WHERE match(s, 'hour8')
-
-statement ok
-REFRESH INVERTED INDEX idx_inv_s ON t_inv_overwrite_tz
-
-query IT
-SELECT id, s FROM t_inv_overwrite_tz WHERE match(s, 'hour8')
-----
-1 hour8
-
-## Refreshing a table index on an unmaterialized lazy STORED column rejects until refreshed.
-statement ok
-ALTER TABLE t_inv_overwrite_tz ADD COLUMN s2 STRING NOT NULL AS (concat('tag', id::STRING)) STORED
-
-statement ok
-CREATE INVERTED INDEX idx_inv_s2 ON t_inv_overwrite_tz(s2)
+CREATE INVERTED INDEX idx_inv_s2 ON t_inv_stored(s2)
 
 statement error unmaterialized STORED column
-REFRESH INVERTED INDEX idx_inv_s2 ON t_inv_overwrite_tz
+REFRESH INVERTED INDEX idx_inv_s2 ON t_inv_stored
 
 query I
-REFRESH STORED COLUMN s2 ON t_inv_overwrite_tz
+REFRESH STORED COLUMN s2 ON t_inv_stored
 ----
 1
 
 statement ok
-REFRESH INVERTED INDEX idx_inv_s2 ON t_inv_overwrite_tz
+REFRESH INVERTED INDEX idx_inv_s2 ON t_inv_stored
 
 query IT
-SELECT id, s2 FROM t_inv_overwrite_tz WHERE match(s2, 'tag1')
+SELECT id, s2 FROM t_inv_stored WHERE match(s2, 'tag1')
 ----
 1 tag1
 
-## Overwriting `s` invalidates only `idx_inv_s` while keeping untouched `idx_inv_s2` intact.
-statement ok
-SET timezone = 'UTC'
-
-query I
-REFRESH STORED COLUMN s ON t_inv_overwrite_tz OVERWRITE
-----
-1
-
-query IT
-SELECT id, s2 FROM t_inv_overwrite_tz WHERE match(s2, 'tag1')
-----
-1 tag1
-
-## 14. REFRESH STORED COLUMN rejects in-place rewrite of PARTITION BY and CLUSTER BY columns,
-## while still allowing refresh of non-key STORED columns on the same tables.
+## 14. REFRESH STORED COLUMN works cleanly on PARTITION BY and CLUSTER BY tables.
 statement ok
 CREATE TABLE t_part_stored (
     id INT NOT NULL,
@@ -851,9 +714,6 @@ CREATE TABLE t_part_stored (
 
 statement ok
 INSERT INTO t_part_stored (id, ts) VALUES (1, '2026-01-01 00:00:00')
-
-statement error cannot rewrite PARTITION BY column
-REFRESH STORED COLUMN h ON t_part_stored OVERWRITE
 
 statement ok
 ALTER TABLE t_part_stored ADD COLUMN tag STRING NOT NULL AS (concat('t', id::STRING)) STORED
@@ -877,9 +737,6 @@ CREATE TABLE t_cluster_stored (
 
 statement ok
 INSERT INTO t_cluster_stored (id, ts) VALUES (1, '2026-01-01 00:00:00')
-
-statement error cannot rewrite CLUSTER BY column
-REFRESH STORED COLUMN h ON t_cluster_stored OVERWRITE
 
 statement ok
 ALTER TABLE t_cluster_stored ADD COLUMN tag STRING NOT NULL AS (concat('t', id::STRING)) STORED

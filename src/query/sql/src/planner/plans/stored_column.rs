@@ -32,7 +32,6 @@ pub struct RefreshStoredColumnPlan {
     pub location_selection: Option<RefreshSelection>,
     pub selection: Option<Expr>,
     pub limit: Option<u64>,
-    pub overwrite: bool,
 }
 
 impl RefreshStoredColumnPlan {

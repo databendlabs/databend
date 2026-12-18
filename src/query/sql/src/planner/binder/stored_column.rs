@@ -49,7 +49,6 @@ impl Binder {
                 location_selection,
                 selection: stmt.selection.as_deref().cloned(),
                 limit: stmt.limit,
-                overwrite: stmt.overwrite,
             },
         )))
     }

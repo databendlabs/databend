@@ -31,7 +31,6 @@ pub struct RefreshStoredColumnStmt {
     pub columns: Vec<Identifier>,
     pub selection: Option<Box<Expr>>,
     pub limit: Option<u64>,
-    pub overwrite: bool,
 }
 
 impl Display for RefreshStoredColumnStmt {
@@ -54,9 +53,6 @@ impl Display for RefreshStoredColumnStmt {
         }
         if let Some(lim) = self.limit {
             write!(f, " LIMIT {lim}")?;
-        }
-        if self.overwrite {
-            write!(f, " OVERWRITE")?;
         }
         Ok(())
     }

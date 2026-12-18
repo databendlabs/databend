@@ -106,16 +106,9 @@ async fn run_refresh_stored_column(
         None
     };
 
-    let planned = plan_refresh_stored_column(
-        ctx.clone(),
-        fuse,
-        &p.columns,
-        push_down,
-        loc_sel,
-        p.limit,
-        p.overwrite,
-    )
-    .await?;
+    let planned =
+        plan_refresh_stored_column(ctx.clone(), fuse, &p.columns, push_down, loc_sel, p.limit)
+            .await?;
     let n = planned.as_ref().map_or(0, |r| r.parts.len() as u64);
     let blk = DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![n])]);
     let mut res = PipelineBuildResult::from_blocks(vec![blk])?;

@@ -589,7 +589,6 @@ mod tests {
                 target_column_ids,
                 coalesce_column_ids,
                 materialize_stream_origin: flag,
-                record_logical_update: flag,
             }))
         };
         let parts = Partitions::create(PartitionsShuffleKind::Mod, vec![
@@ -621,7 +620,7 @@ mod tests {
             (&info.target_column_ids, &info.coalesce_column_ids),
             (&vec![10], &vec![9])
         );
-        assert!(info.materialize_stream_origin && info.record_logical_update);
+        assert!(info.materialize_stream_origin);
     }
 
     #[test]

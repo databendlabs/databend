@@ -31,14 +31,11 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::BlockThresholds;
-use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
-use databend_common_meta_app::schema::TableIndex;
-use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline_transforms::processors::AsyncAccumulatingTransform;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::parse_cluster_keys;
@@ -174,30 +171,33 @@ impl PendingSegmentBlock {
         })
     }
 
+    /// Records the column group file a partial UPDATE wrote for this block. The per-block HLL
+    /// and top-n of the rewritten columns describe their old values: the HLL takes the new
+    /// ones, the top-n drops them, as an UPDATE that rewrites the whole block does.
     fn append_rewritten_column_group(
         &mut self,
-        cg: RewrittenColumnGroup,
+        column_group: RewrittenColumnGroup,
         schema: &TableSchema,
-        indexes: &BTreeMap<String, TableIndex>,
     ) -> Result<()> {
-        let rewritten: HashSet<ColumnId> = cg.group.leaf_column_metas.keys().copied().collect();
-        let unchanged: HashSet<ColumnId> = cg.unchanged_column_ids.into_iter().collect();
-        let (mut changed_ids, mut changed_variant) = (HashSet::new(), false);
-        for f in schema.fields() {
-            if !unchanged.contains(&f.column_id())
-                && f.leaf_column_ids().iter().any(|id| rewritten.contains(id))
-            {
-                changed_ids.insert(f.column_id());
-                changed_variant |= f.data_type().remove_nullable() == TableDataType::Variant;
-            }
-        }
+        let RewrittenColumnGroup {
+            group,
+            col_stats,
+            column_hlls,
+        } = column_group;
+        let rewritten = group
+            .leaf_column_metas
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>();
         let bm = Arc::make_mut(&mut self.block_meta);
-        bm.append_rewritten_column_group(cg.group, cg.col_stats)?;
-        if changed_variant {
+        bm.append_rewritten_column_group(group, col_stats)?;
+        if schema.fields().iter().any(|f| {
+            f.data_type().remove_nullable() == TableDataType::Variant
+                && f.leaf_column_ids().iter().any(|id| rewritten.contains(id))
+        }) {
             (bm.virtual_block_meta, bm.virtual_path_statistics) = (None, None);
             self.virtual_input = VirtualBlockInput::None;
         }
-        invalidate_affected_table_indexes(bm, indexes, &changed_ids);
 
         let mut hll = self
             .hll
@@ -207,7 +207,7 @@ impl PendingSegmentBlock {
             .flatten()
             .unwrap_or_default();
         hll.retain(|id, _| !rewritten.contains(id));
-        match cg.column_hlls {
+        match column_hlls {
             Some(BlockHLLState::Deserialized(new)) => hll.extend(new),
             Some(BlockHLLState::Serialized(new)) => {
                 hll.extend(decode_column_hll(&new)?.unwrap_or_default())
@@ -387,7 +387,6 @@ impl TableMutationAggregator {
             partition_key_id: table.partition_key_id(),
             cluster_key_exprs: Arc::from(cluster_key_exprs),
             schema: table.schema(),
-            indexes: Arc::new(table.get_table_info().meta.indexes.clone()),
             file_owner: table.file_owner(),
             kind,
             table_meta_timestamps,
@@ -887,7 +886,6 @@ impl TableMutationAggregator {
                             .append_rewritten_column_group(
                                 column_group,
                                 write_segment_ctx.schema.as_ref(),
-                                write_segment_ctx.indexes.as_ref(),
                             )?;
                     }
                     for idx in segment_mutation.deleted_blocks {
@@ -1151,7 +1149,6 @@ struct WriteSegmentCtx {
     partition_key_id: Option<u32>,
     cluster_key_exprs: Arc<[Expr<usize>]>,
     schema: TableSchemaRef,
-    indexes: Arc<BTreeMap<String, TableIndex>>,
     file_owner: Arc<TableFileOwner>,
     kind: MutationKind,
     table_meta_timestamps: TableMetaTimestamps,
@@ -1225,62 +1222,6 @@ impl WriteSegmentCtx {
             .write_meta_through_cache(&self.dal, &location)
             .await?;
         Ok((new_segment.location(location), new_summary))
-    }
-}
-
-fn invalidate_affected_table_indexes(
-    bm: &mut BlockMeta,
-    indexes: &BTreeMap<String, TableIndex>,
-    changed_ids: &HashSet<ColumnId>,
-) {
-    use databend_storages_common_table_meta::meta::BlockIndexMeta;
-    let affected = |i: &TableIndex| i.column_ids.iter().any(|id| changed_ids.contains(id));
-    let drop_named =
-        |metas: &mut Option<Vec<BlockIndexMeta>>, size: &mut Option<u64>, name: &str| {
-            if let Some(m) = metas {
-                m.retain(|e| e.index_name != name);
-                let total: u64 = m.iter().map(|e| e.size).sum();
-                *size = (total > 0).then_some(total);
-            }
-        };
-    for idx in indexes.values().filter(|i| affected(i)) {
-        match idx.index_type {
-            TableIndexType::Inverted => {
-                drop_named(
-                    &mut bm.inverted_index_metas,
-                    &mut bm.inverted_index_size,
-                    &idx.name,
-                );
-            }
-            TableIndexType::Vector => {
-                if bm.vector_index_location.take().is_some() && bm.vector_index_metas.is_none() {
-                    bm.vector_index_size = None;
-                }
-                drop_named(
-                    &mut bm.vector_index_metas,
-                    &mut bm.vector_index_size,
-                    &idx.name,
-                );
-                let mut s = bm.all_vector_column_statistics();
-                s.retain(|(c, _), _| !idx.column_ids.contains(c));
-                bm.set_vector_column_statistics((!s.is_empty()).then_some(s));
-            }
-            TableIndexType::Spatial => {
-                (
-                    bm.spatial_index_location,
-                    bm.spatial_index_size,
-                    bm.spatial_stats,
-                ) = (None, None, None);
-            }
-            TableIndexType::Ngram
-                if !indexes
-                    .values()
-                    .any(|o| o.index_type == TableIndexType::Ngram && !affected(o)) =>
-            {
-                bm.ngram_filter_index_size = None;
-            }
-            TableIndexType::Ngram | TableIndexType::Bloom => {}
-        }
     }
 }
 

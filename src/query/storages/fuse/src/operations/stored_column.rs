@@ -54,8 +54,6 @@ pub struct StoredColumnRefreshPartInfo {
     pub coalesce_column_ids: Vec<ColumnId>,
     #[serde(default)]
     pub materialize_stream_origin: bool,
-    #[serde(default)]
-    pub record_logical_update: bool,
 }
 
 #[typetag::serde(name = "stored_column_refresh_part")]
@@ -172,7 +170,6 @@ fn secondary_coalesce_ids(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn plan_refresh_stored_column(
     ctx: Arc<dyn TableContext>,
     table: &FuseTable,
@@ -180,7 +177,6 @@ pub async fn plan_refresh_stored_column(
     push_down: Option<plan::PushDownInfo>,
     location_selection: Option<sql::plans::RefreshSelection>,
     limit: Option<u64>,
-    overwrite: bool,
 ) -> Result<Option<PlannedStoredColumnRefresh>> {
     if !table.storage_format_as_parquet() || table.is_column_oriented() {
         return Err(ErrorCode::Unimplemented(
@@ -219,24 +215,7 @@ pub async fn plan_refresh_stored_column(
         return Ok(None);
     }
 
-    let tbl = Arc::new(table.clone());
-    let key_ids = |es: Vec<expr::Expr<usize>>| -> HashSet<ColumnId> {
-        let refs = es.into_iter().flat_map(|e| e.column_refs().into_keys());
-        refs.map(|i| schema.field(i).column_id()).collect()
-    };
-    let part_keys = table
-        .resolve_partition_keys()
-        .map(|e| sql::bind_normalized_key_exprs(ctx.clone(), tbl.clone(), e))
-        .transpose()?
-        .map(key_ids)
-        .unwrap_or_default();
-    let cluster_keys = table
-        .resolve_cluster_keys()
-        .map(|e| sql::parse_cluster_keys(ctx.clone(), tbl, e))
-        .transpose()?
-        .map(|k| key_ids(k.into_keys()))
-        .unwrap_or_default();
-    let (ct, cur_cluster) = (table.change_tracking_enabled(), table.cluster_key_id());
+    let ct = table.change_tracking_enabled();
     let table_meta_timestamps = ctx.get_table_meta_timestamps(table, Some(snapshot.clone()))?;
     let expected_stored_columns = targets
         .iter()
@@ -293,33 +272,14 @@ pub async fn plan_refresh_stored_column(
                 }
                 matched_block = true;
             }
-            let bt: Vec<_> = targets
+            let target_ids: Vec<_> = targets
                 .iter()
-                .filter(|f| overwrite || has_unmaterialized_stored_column_in_block(&bm, f))
+                .filter(|f| has_unmaterialized_stored_column_in_block(&bm, f))
+                .map(expr::TableField::column_id)
                 .collect();
-            if bt.is_empty() {
+            if target_ids.is_empty() {
                 continue;
             }
-            let active_cluster = overwrite
-                || bm
-                    .cluster_stats
-                    .as_ref()
-                    .is_some_and(|c| cur_cluster == Some(c.cluster_key_id));
-            for f in &bt {
-                let kind = if part_keys.contains(&f.column_id()) {
-                    "PARTITION BY"
-                } else if active_cluster && cluster_keys.contains(&f.column_id()) {
-                    "CLUSTER BY"
-                } else {
-                    continue;
-                };
-                let msg = format!(
-                    "REFRESH STORED COLUMN cannot rewrite {kind} column '{}' in place",
-                    f.name()
-                );
-                return Err(ErrorCode::Unimplemented(msg));
-            }
-            let target_ids: Vec<_> = bt.iter().map(|f| f.column_id()).collect();
             let coalesce_column_ids = secondary_coalesce_ids(&schema, &bm, &target_ids);
             let need_origin = ct
                 && bm
@@ -336,7 +296,6 @@ pub async fn plan_refresh_stored_column(
                 target_column_ids: target_ids,
                 coalesce_column_ids,
                 materialize_stream_origin: need_origin,
-                record_logical_update: overwrite && ct,
             })));
             if parts.len() >= user_limit {
                 break 'outer;
@@ -374,23 +333,16 @@ struct RefreshCfg {
 
 struct Work {
     index: operations::BlockMetaIndex,
-    bm: meta::BlockMeta,
+    bm: Arc<meta::BlockMeta>,
     out_idx: Vec<usize>,
-    coalesce: Vec<ColumnId>,
     need_origin: bool,
-    upd_rows: u64,
 }
 
 enum RefreshState {
     Next,
     Read(Work),
     Build(Work, crate::BlockReadResult),
-    Write(
-        operations::BlockMetaIndex,
-        io::BlockSerialization,
-        Vec<ColumnId>,
-        u64,
-    ),
+    Write(operations::BlockMetaIndex, io::BlockSerialization),
     Out(expr::DataBlock),
 }
 
@@ -404,21 +356,21 @@ struct StoredColumnRefreshProcessor {
 impl StoredColumnRefreshProcessor {
     fn prepare_work(&mut self, p: &plan::PartInfoPtr) -> Result<Work> {
         let cfg = &self.cfg;
-        let part = StoredColumnRefreshPartInfo::from_part(p)?.clone();
-        let (mut out_idx, mut leaves) = (Vec::new(), HashSet::new());
-        for (i, f) in cfg.base_reader.original_schema.fields().iter().enumerate() {
-            let id = f.column_id();
-            let is_t = part.target_column_ids.contains(&id);
-            let keep = is_t
-                || part.coalesce_column_ids.contains(&id)
-                || (part.materialize_stream_origin && ORIGIN_IDS.contains(&id));
-            if keep {
-                out_idx.push(i);
-                if is_t {
-                    leaves.extend(f.leaf_column_ids());
-                }
-            }
-        }
+        let part = StoredColumnRefreshPartInfo::from_part(p)?;
+        let out_idx: Vec<_> = cfg
+            .base_reader
+            .original_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                let id = f.column_id();
+                (part.target_column_ids.contains(&id)
+                    || part.coalesce_column_ids.contains(&id)
+                    || (part.materialize_stream_origin && ORIGIN_IDS.contains(&id)))
+                .then_some(i)
+            })
+            .collect();
         if let Entry::Vacant(e) = self.cache.entry(out_idx.clone()) {
             let r = cfg
                 .base_reader
@@ -434,20 +386,11 @@ impl StoredColumnRefreshProcessor {
             s.block_builder.serialize_hll = true;
             e.insert((r, s.block_builder));
         }
-        // Mask target leaves so BlockReader's StoredColumnFallback fetches base deps & evaluates.
-        let mut bm = Arc::unwrap_or_clone(part.block_meta);
-        bm.col_metas.retain(|id, _| !leaves.contains(id));
-        bm.column_groups
-            .iter_mut()
-            .for_each(|g| g.leaf_column_metas.retain(|id, _| !leaves.contains(id)));
-        let upd_rows = u64::from(part.record_logical_update) * bm.row_count;
         Ok(Work {
-            index: part.index,
-            bm,
+            index: part.index.clone(),
+            bm: part.block_meta.clone(),
             out_idx,
-            coalesce: part.coalesce_column_ids,
             need_origin: part.materialize_stream_origin,
-            upd_rows,
         })
     }
 }
@@ -539,7 +482,7 @@ impl pipe::Processor for StoredColumnRefreshProcessor {
                 column_min_max: HashMap::new(),
             })
         })?;
-        self.state = RefreshState::Write(w.index, ser, w.coalesce, w.upd_rows);
+        self.state = RefreshState::Write(w.index, ser);
         Ok(())
     }
 
@@ -554,10 +497,9 @@ impl pipe::Processor for StoredColumnRefreshProcessor {
                     .await?;
                 self.state = RefreshState::Build(w, res);
             }
-            RefreshState::Write(index, ser, unchanged_column_ids, logical_updated_rows) => {
+            RefreshState::Write(index, ser) => {
                 let written = io::BlockWriter::write_down(&cfg.table.get_operator(), ser).await?;
-                let mut cg = operations::rewritten_column_group(written);
-                cg.unchanged_column_ids = unchanged_column_ids;
+                let cg = operations::rewritten_column_group(written);
                 let done = cfg.processed.fetch_add(1, Ordering::Relaxed) + 1;
                 if done == 1 || done == cfg.total_blocks || done.is_multiple_of(10) {
                     log::info!(
@@ -571,7 +513,6 @@ impl pipe::Processor for StoredColumnRefreshProcessor {
                 };
                 let logs = operations::MutationLogs {
                     entries: vec![entry],
-                    logical_updated_rows,
                     ..Default::default()
                 };
                 self.state = RefreshState::Out(logs.into());

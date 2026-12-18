@@ -2038,9 +2038,9 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     ));
     let refresh_stored_column = map(
         rule! {
-            REFRESH ~ STORED ~ ^( COLUMN | COLUMNS ) ~ #refresh_stored_target ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? ~ OVERWRITE?
+            REFRESH ~ STORED ~ ^( COLUMN | COLUMNS ) ~ #refresh_stored_target ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
         },
-        |(_, _, _, (columns, (catalog, database, table)), sel, lim, ow)| {
+        |(_, _, _, (columns, (catalog, database, table)), sel, lim)| {
             Statement::RefreshStoredColumn(RefreshStoredColumnStmt {
                 catalog,
                 database,
@@ -2048,7 +2048,6 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 columns,
                 selection: sel.map(|(_, s)| Box::new(s)),
                 limit: lim.map(|(_, l)| l),
-                overwrite: ow.is_some(),
             })
         },
     );
@@ -3377,7 +3376,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             | #refresh_dynamic_table: "`REFRESH DYNAMIC TABLE [<database>.]<table>`"
             | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [LIMIT <limit>]`"
             | #refresh_virtual_column: "`REFRESH VIRTUAL COLUMN FOR [<database>.]<table>`"
-            | #refresh_stored_column: "`REFRESH STORED COLUMN [<col>, ...] ON [<database>.]<table> [WHERE <expr>] [LIMIT <n>] [OVERWRITE]`"
+            | #refresh_stored_column: "`REFRESH STORED COLUMN [<col>, ...] ON [<database>.]<table> [WHERE <expr>] [LIMIT <n>]`"
         ).parse(i),
         LIST => rule!(#list_stage: "`LIST @<stage_name> [pattern = '<pattern>']`"
             ).parse(i),
