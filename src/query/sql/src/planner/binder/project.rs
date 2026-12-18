@@ -873,6 +873,9 @@ impl Binder {
             false, // forbid_udf
         )?;
 
+        // The columns that the policy body refers to are its unmasked inputs: do not mask them
+        // again, as `TypeChecker` does when it applies a policy to a column reference.
+        type_checker.set_apply_masking_policy(false);
         let (scalar, _data_type) = *type_checker.resolve(&replaced_expr)?;
         Ok(Some(scalar))
     }

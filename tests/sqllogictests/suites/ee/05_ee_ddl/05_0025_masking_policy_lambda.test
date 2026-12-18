@@ -3,6 +3,9 @@
 # policy is not applied to it again.
 
 statement ok
+DROP STREAM IF EXISTS masking_policy_lambda_s
+
+statement ok
 DROP TABLE IF EXISTS masking_policy_lambda
 
 statement ok
@@ -18,7 +21,10 @@ statement ok
 CREATE MASKING POLICY masking_policy_lambda_plain AS (val STRING) RETURNS STRING -> val || val
 
 statement ok
-CREATE TABLE masking_policy_lambda(a STRING, b STRING)
+CREATE TABLE masking_policy_lambda(a STRING, b STRING) CHANGE_TRACKING = true
+
+statement ok
+CREATE STREAM masking_policy_lambda_s ON TABLE masking_policy_lambda
 
 statement ok
 INSERT INTO masking_policy_lambda VALUES ('p', 'q')
@@ -39,6 +45,21 @@ query T
 SELECT array_transform([b], y -> y || '!') FROM masking_policy_lambda
 ----
 ["qq!"]
+
+# `SELECT *` applies each policy once, and so does a stream read, which expands
+# `SELECT *` internally.
+query TT
+SELECT * FROM masking_policy_lambda
+----
+pp qq
+
+query TT
+SELECT a, b FROM masking_policy_lambda_s
+----
+pp qq
+
+statement ok
+DROP STREAM masking_policy_lambda_s
 
 statement ok
 DROP TABLE masking_policy_lambda
