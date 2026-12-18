@@ -81,5 +81,11 @@ SELECT count(*) FROM u1 JOIN u2 ON u1.a = u2.b JOIN u3 ON u1.a = u3.c
 ----
 1000
 
+# Compare and shuffle by the same canonical integer key after removing an integer/string round trip.
+query I
+SELECT count(*) FROM u1 JOIN u2 ON u1.a = u2.b JOIN u3 ON u1.a = CAST(u3.c AS STRING)
+----
+1000
+
 statement ok
 DROP DATABASE shuffle_key_cast
