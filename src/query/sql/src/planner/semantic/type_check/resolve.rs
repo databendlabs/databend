@@ -80,6 +80,7 @@ where A: TypeCheckAdapter
             grouping_key_memo: Default::default(),
             lambda_params: Vec::new(),
             require_context_independent: false,
+            pre_fold_expr_validator: None,
             binding_table_key: false,
             binding_udf_body: false,
         })
@@ -108,6 +109,20 @@ where A: TypeCheckAdapter
     /// parts already folded to constants while binding.
     pub(crate) fn set_require_context_independent(&mut self, require: bool) {
         self.require_context_independent = require;
+    }
+
+    /// Validate every pre-fold checked scalar/cast expression (and reject session-reading
+    /// core expressions) before bind-time constant folding can erase context dependence.
+    pub(crate) fn set_pre_fold_expr_validator(
+        &mut self,
+        validator: Option<
+            fn(
+                &databend_common_expression::Expr,
+                &databend_common_expression::FunctionContext,
+            ) -> bool,
+        >,
+    ) {
+        self.pre_fold_expr_validator = validator;
     }
 
     /// Bind a persisted partition or cluster key. The key is evaluated on each
@@ -139,7 +154,7 @@ where A: TypeCheckAdapter
         // access becomes `get`-style calls or a virtual column, and a literal array
         // casts its constants without the session. Other nodes may fold values of
         // the session into constants, such as `timezone()`.
-        if self.require_context_independent
+        if (self.require_context_independent || self.pre_fold_expr_validator.is_some())
             && (arena.reads_session_context
                 || !arena.nodes.iter().all(|node| match node {
                     CoreExpr::ColumnRef { .. }
@@ -152,6 +167,7 @@ where A: TypeCheckAdapter
                     | CoreExpr::Cast { .. }
                     | CoreExpr::MapAccess { .. }
                     | CoreExpr::InList { .. } => true,
+                    CoreExpr::LambdaFunction { .. } => !self.require_context_independent,
                     CoreExpr::SpecialFunction { function, .. } => {
                         function.binds_through_checked_calls()
                     }

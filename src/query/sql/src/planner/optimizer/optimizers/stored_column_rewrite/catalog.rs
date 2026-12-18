@@ -393,6 +393,11 @@ fn build_table_template(
     // Stored expressions are evaluated on physical base values; masking policy checks are
     // enforced explicitly below by excluding masked stored or source columns.
     type_checker.set_apply_masking_policy(false);
+    // Validate context dependence before bind-time constant folding can erase subtrees like
+    // `to_unix_timestamp(to_timestamp('2024-01-01 00:00:00'))` or `timezone()`.
+    type_checker.set_pre_fold_expr_validator(Some(|expr, func_ctx| {
+        is_expr_safe(expr, func_ctx, &BUILTIN_FUNCTIONS)
+    }));
 
     // Map temporary binder Symbols to stable physical ColumnIds.
     let temp_sym_to_col_id: HashMap<Symbol, ColumnId> = {

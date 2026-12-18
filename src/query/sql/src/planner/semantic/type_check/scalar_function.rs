@@ -690,6 +690,13 @@ where A: TypeCheckAdapter
                 "The expression may depend on the session context",
             ));
         }
+        if let Some(validate) = self.pre_fold_expr_validator
+            && !validate(expr, &self.func_ctx)
+        {
+            return Err(ErrorCode::SemanticError(
+                "The expression may depend on the session context",
+            ));
+        }
         Ok(())
     }
 }

@@ -712,5 +712,50 @@ WHERE order_id IN (1, 2);
 1 S1_UPDATED
 2 S2
 
+# Pre-fold context-dependent constant subtree (to_timestamp folded under reader timezone)
+# must NOT be rewritten to a STORED column persisted under a different writer timezone
+statement ok
+SET timezone = 'UTC';
+
+statement ok
+CREATE TABLE tz_fold_guard (
+    x BIGINT,
+    c BIGINT AS (x + to_unix_timestamp(to_timestamp('2024-01-01 00:00:00'))) STORED
+);
+
+statement ok
+INSERT INTO tz_fold_guard (x) VALUES (10);
+
+statement ok
+SET timezone = 'Asia/Tokyo';
+
+query II
+SELECT x + to_unix_timestamp(to_timestamp('2024-01-01 00:00:00')), c
+FROM tz_fold_guard;
+----
+1704034810 1704067210
+
+statement ok
+UNSET timezone;
+
+# Window function over plain column ref that has an alias STORED column must stay
+# aligned with window.arguments and execute without column-lookup failure
+statement ok
+CREATE TABLE win_col_alias (
+    a BIGINT,
+    b BIGINT AS (a) STORED
+);
+
+statement ok
+INSERT INTO win_col_alias (a) VALUES (10), (20);
+
+query III
+SELECT a, SUM(a) OVER (), LAG(a, 1, 0) OVER (ORDER BY a)
+FROM win_col_alias
+ORDER BY a;
+----
+10 30 0
+20 30 10
+
 statement ok
 DROP DATABASE test_stored_col_rewrite;

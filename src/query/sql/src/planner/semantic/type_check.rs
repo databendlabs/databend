@@ -613,6 +613,9 @@ pub struct TypeChecker<'a, A> {
     // innermost last, see `lambda.rs`.
     lambda_params: Vec<Vec<ColumnBinding>>,
     require_context_independent: bool,
+    pre_fold_expr_validator: Option<
+        fn(&databend_common_expression::Expr, &databend_common_expression::FunctionContext) -> bool,
+    >,
     // Whether a persisted table key is being bound, see `set_binding_table_key`.
     binding_table_key: bool,
     // Whether the body of a SQL UDF is being bound, see `resolve_udf_definition`.

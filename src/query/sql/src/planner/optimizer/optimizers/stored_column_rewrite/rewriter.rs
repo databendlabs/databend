@@ -502,7 +502,9 @@ impl<'a> PlanRewriter<'a> {
         // Keep `window.function` argument symbols aligned with `window.arguments` and
         // `Sort::pre_projection`; child `EvalScalar` already rewrote plain column refs.
         for_each_window_func_expr_mut(&mut window.function, |expr| {
-            changed |= self.rewrite_scalar_expr(expr, scope, ambient, false)?;
+            if !expr.is_column_ref() {
+                changed |= self.rewrite_scalar_expr(expr, scope, ambient, false)?;
+            }
             Ok(())
         })?;
         Ok(changed)
@@ -888,7 +890,13 @@ impl<'e> VisitorMut<'e> for ScalarRewriteVisitor<'_, '_> {
         }
         let prev = self.allow_alias_forward;
         self.allow_alias_forward = false;
-        let res = for_each_window_func_expr_mut(&mut window.func, |e| self.visit(e));
+        let res = for_each_window_func_expr_mut(&mut window.func, |e| {
+            if !e.is_column_ref() {
+                self.visit(e)
+            } else {
+                Ok(())
+            }
+        });
         self.allow_alias_forward = prev;
         res
     }

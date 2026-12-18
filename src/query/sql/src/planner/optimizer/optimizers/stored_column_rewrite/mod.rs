@@ -131,7 +131,11 @@ mod tests {
         ctx
     }
 
-    fn bind_sql_expr(sql: &str, func_ctx: &FunctionContext) -> Result<Expr<StoredColId>> {
+    fn bind_sql_expr_with_validator(
+        sql: &str,
+        func_ctx: &FunctionContext,
+        validate_pre_fold: bool,
+    ) -> Result<Expr<StoredColId>> {
         let mut ctx = test_context();
         let settings = Settings::create(Tenant::new_literal("default"));
         let adapter = PersistedTypeCheckAdapter::new(&settings, func_ctx.clone())?;
@@ -143,10 +147,19 @@ mod tests {
             RwLock::new(Metadata::default()).into(),
             &[],
         )?;
+        if validate_pre_fold {
+            checker.set_pre_fold_expr_validator(Some(|expr, ctx| {
+                is_expr_safe(expr, ctx, &BUILTIN_FUNCTIONS)
+            }));
+        }
         let tokens = tokenize_sql(sql)?;
         let ast = parse_expr(&tokens, Dialect::PostgreSQL)?;
         let (scalar, _) = *checker.resolve(&ast)?;
         scalar.as_expr_with(&|binding| StoredColId(TEST_COL_IDS[binding.index.as_usize()]))
+    }
+
+    fn bind_sql_expr(sql: &str, func_ctx: &FunctionContext) -> Result<Expr<StoredColId>> {
+        bind_sql_expr_with_validator(sql, func_ctx, false)
     }
 
     fn canonicalize_sql(sql: &str) -> Result<CanonicalExpr> {
@@ -212,6 +225,30 @@ mod tests {
             assert!(
                 !is_expr_safe(&expr, &sql_default_ctx, &BUILTIN_FUNCTIONS),
                 "expected unsafe: {unsafe_sql}"
+            );
+        }
+
+        // Context-dependent constant subexpressions must be rejected BEFORE bind-time
+        // constant folding can erase them into plain literals.
+        for pre_fold_unsafe_sql in [
+            "TRY_CAST(v['x'] AS BIGINT) + to_unix_timestamp(to_timestamp('2024-01-01 00:00:00'))",
+            "concat(v['x']::STRING, timezone())",
+            "to_string(date_trunc('week', '2024-01-03'::DATE)) || v['x']::STRING",
+        ] {
+            assert!(
+                bind_sql_expr_with_validator(pre_fold_unsafe_sql, &sql_default_ctx, true).is_err(),
+                "expected pre-fold rejection: {pre_fold_unsafe_sql}"
+            );
+        }
+
+        // Safe stored expressions (including numeric casts and lambdas) still pass pre-fold validation.
+        for pre_fold_safe_sql in [
+            "TRY_CAST(v['unit_price']::STRING AS DECIMAL(38, 9))",
+            "array_length(array_filter(COALESCE(v::ARRAY(VARIANT), []), x -> x['ID']::STRING = 'K')) > 0",
+        ] {
+            assert!(
+                bind_sql_expr_with_validator(pre_fold_safe_sql, &sql_default_ctx, true).is_ok(),
+                "expected pre-fold acceptance: {pre_fold_safe_sql}"
             );
         }
         Ok(())
