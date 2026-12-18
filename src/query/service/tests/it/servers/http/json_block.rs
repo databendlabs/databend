@@ -129,10 +129,15 @@ fn test_driver_mode_data_block() -> anyhow::Result<()> {
         TimestampType::from_data(vec![1_000_000_i64]),
         TimestampTzType::from_data(vec![ts_tz]),
         TimestampNtzType::from_data(vec![-1_i64]),
+        Column::Array(Box::new(ArrayColumn::new(
+            TimestampNtzType::from_data(vec![-1_i64]),
+            vec![0_u64, 1].into(),
+        ))),
         BinaryType::from_data(vec![b"x".as_slice()]),
     ];
 
     let display = OutputFormatSettings {
+        timezone: chrono_tz::Tz::Asia__Shanghai,
         binary_format: BinaryDisplayFormat::Base64,
         ..Default::default()
     };
@@ -155,6 +160,7 @@ fn test_driver_mode_data_block() -> anyhow::Result<()> {
             timestamp_to_string(1_000_000, &display.timezone).to_string(),
             ts_tz.to_string(),
             "1969-12-31 23:59:59.999999",
+            r#"["1969-12-31 23:59:59.999999"]"#,
             "eA=="
         ]])
     );
@@ -165,6 +171,7 @@ fn test_driver_mode_data_block() -> anyhow::Result<()> {
             "1000000",
             format!("{} {}", ts_tz.timestamp(), ts_tz.seconds_offset()),
             "-1",
+            r#"["-1"]"#,
             "78"
         ]])
     );
