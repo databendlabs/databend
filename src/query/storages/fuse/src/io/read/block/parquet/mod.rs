@@ -248,7 +248,7 @@ impl BlockReader {
             arrow_chunks,
             files.default_compression(),
             |column_id| files.compression_of(column_id),
-            selection.map(|s| s.selection.clone()),
+            selection.map(RowSelection::to_parquet),
         )?;
         self.record_batch_to_block(
             &record_batch,
@@ -328,7 +328,7 @@ impl BlockReader {
             &column_chunks,
             files.default_compression(),
             |column_id| files.compression_of(column_id),
-            selection.map(|s| s.selection.clone()),
+            selection.map(RowSelection::to_parquet),
             reader_batch_rows,
         )?;
         Ok(ParquetBatches {

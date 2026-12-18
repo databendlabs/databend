@@ -2425,6 +2425,7 @@ fn should_push_down_row_selection(bitmap: &Bitmap, threshold: u64) -> bool {
     }
     let selected_rows = total_rows - bitmap.null_count();
     (selected_rows as u128) * 100 < (total_rows as u128) * (threshold as u128)
+        && !RowSelection::decodes_all_rows(bitmap)
 }
 
 #[cfg(test)]
@@ -2442,16 +2443,22 @@ mod tests {
 
     #[test]
     fn test_should_push_down_row_selection() {
-        let mut sparse_bitmap = MutableBitmap::from_len_zeroed(5);
-        sparse_bitmap.set(2, true);
-        let sparse_bitmap: Bitmap = sparse_bitmap.into();
+        let sparse_bitmap: Bitmap = (0..1000).map(|i| (400..500).contains(&i)).collect();
 
         assert!(should_push_down_row_selection(&sparse_bitmap, 50));
-        assert!(!should_push_down_row_selection(&sparse_bitmap, 20));
+        assert!(!should_push_down_row_selection(&sparse_bitmap, 10));
         assert!(!should_push_down_row_selection(&sparse_bitmap, 0));
 
         let dense_bitmap: Bitmap = MutableBitmap::from_len_set(5).into();
         assert!(!should_push_down_row_selection(&dense_bitmap, 100));
+
+        let fragmented_bitmap: Bitmap = (0..1000).map(|i| i % 20 < 2).collect();
+        assert!(!should_push_down_row_selection(&fragmented_bitmap, 100));
+
+        let fragmented_part: Bitmap = (0..1000)
+            .map(|i| i % 20 < 2 && (300..633).contains(&i))
+            .collect();
+        assert!(should_push_down_row_selection(&fragmented_part, 100));
     }
 
     #[test]
