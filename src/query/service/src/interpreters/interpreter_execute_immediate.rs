@@ -130,6 +130,7 @@ impl Interpreter for ExecuteImmediateInterpreter {
 
                 let client = ScriptClient {
                     ctx: self.ctx.clone(),
+                    log_statements: false,
                 };
                 let mut executor = Executor::load(span, client, compiled);
                 let settings = self.ctx.get_settings();

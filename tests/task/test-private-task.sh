@@ -29,6 +29,8 @@ for node in 1 2; do
     printf '\n' >> "$CONFIG_FILE"
     cat ./tests/task/private_task.toml >> "$CONFIG_FILE"
     printf '\n' >> "$CONFIG_FILE"
+    # A task runs on either node, and the query log check reads the log of both.
+    grep -q '^\[log\.query\]' "$CONFIG_FILE" || printf '[log.query]\non = true\n' >> "$CONFIG_FILE"
 done
 
 # Start meta cluster (3 nodes - needed for HA)
@@ -200,6 +202,29 @@ else
     echo "❌ Expected private task DATABASE session parameter to resolve unqualified table"
     echo "Expected: $expected"
     echo "Actual  : $actual"
+    exit 1
+fi
+
+# The query log of both nodes, which query_history is loaded from.
+count_finished_queries() {
+    local pattern="$1"
+    cat ./.databend/logs_*/query-details/* 2>/dev/null |
+        jq -nR --arg pattern "$pattern" '[inputs | fromjson? | select(.log_type == 2 and (.query_text // "" | test($pattern; "i")))] | length'
+}
+
+for _ in $(seq 1 10); do
+    script_finished=$(count_finished_queries '^insert\s+into\s+t_script')
+    sql_finished=$(count_finished_queries '^insert\s+into\s+session_target')
+    [ "$script_finished" = "2" ] && [ "$sql_finished" = "1" ] && break
+    sleep 1
+done
+
+if [ "$script_finished" = "2" ] && [ "$sql_finished" = "1" ]; then
+    echo "✅ Private task statements are written to the query log"
+else
+    echo "❌ Expected every statement of a task to be written to the query log"
+    echo "Script task statements: $script_finished (expected 2)"
+    echo "SQL task statements   : $sql_finished (expected 1)"
     exit 1
 fi
 
