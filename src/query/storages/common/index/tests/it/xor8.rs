@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use cbordata::FromCbor;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::types::number::NumberScalar;
 use databend_storages_common_index::filters::BinaryFuse32Builder;
@@ -317,5 +318,168 @@ fn test_binary_fuse32_decode_unaligned_bytes() -> anyhow::Result<()> {
     assert_eq!(decoded.len(), Some(3));
     assert!(decoded.contains_digest(23));
 
+    Ok(())
+}
+
+/// Digest sets with the sizes, duplicates and value patterns the bloom index builder sees.
+fn digest_cases(rng: &mut StdRng) -> Vec<(String, Vec<u64>)> {
+    let hash =
+        |v: u64| std::hash::BuildHasher::hash_one(&xorfilter::BuildHasherDefault::default(), v);
+    let mut cases = vec![];
+    for n in [0, 1, 2, 3, 10, 100, 1000, 125_000] {
+        cases.push((
+            format!("distinct {n}"),
+            (0..n).map(|_| rng.r#gen::<u64>()).collect(),
+        ));
+    }
+    for distinct in [1, 10, 1000, 10_000] {
+        let digests = (0..125_000)
+            .map(|_| hash(rng.gen_range(0..distinct)))
+            .collect();
+        cases.push((format!("125000 rows of {distinct} values"), digests));
+    }
+    cases.push(("sequential".to_string(), (0..125_000).collect()));
+    cases.push(("extremes".to_string(), vec![
+        0,
+        u64::MAX,
+        0,
+        1,
+        u64::MAX - 1,
+        u64::MAX,
+    ]));
+    // 2000 distinct digests in sorted runs: the first 1024 rows are distinct, the rest repeat.
+    let mut runs: Vec<u64> = (0..125_000).map(|i| hash(i % 2000)).collect();
+    runs.sort_unstable();
+    cases.push(("sorted runs".to_string(), runs));
+    cases
+}
+
+fn xorfilter_xor8(digests: &[u64]) -> xorfilter::Xor8 {
+    let mut builder = xorfilter::Xor8Builder::<xorfilter::BuildHasherDefault>::new();
+    builder.populate_digests(digests.iter());
+    builder.build().unwrap()
+}
+
+#[test]
+fn test_xor8_builder_matches_xorfilter() -> anyhow::Result<()> {
+    let seed: u64 = random();
+    let mut rng = StdRng::seed_from_u64(seed);
+    for (name, digests) in digest_cases(&mut rng) {
+        let distinct = digests
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let mut builder = Xor8Builder::create();
+        builder.add_digests(&digests);
+        let filter = builder.build()?;
+        let expected = xorfilter_xor8(&digests);
+
+        assert!(filter.filter == expected, "{name} (seed {seed})");
+        assert_eq!(filter.len(), Some(distinct), "{name} (seed {seed})");
+        assert_eq!(filter.len(), expected.len(), "{name} (seed {seed})");
+
+        let bytes = filter.to_bytes()?;
+        let expected_filter = Xor8Filter { filter: expected };
+        assert_eq!(bytes, expected_filter.to_bytes()?, "{name} (seed {seed})");
+
+        // Each side reads the bytes the other side wrote.
+        let (cbor, n) = cbordata::Cbor::decode(&mut bytes.as_slice()).unwrap();
+        assert_eq!(n, bytes.len());
+        let decoded_by_xorfilter =
+            xorfilter::Xor8::<xorfilter::BuildHasherDefault>::from_cbor(cbor).unwrap();
+        let (decoded, n) = Xor8Filter::from_bytes(&expected_filter.to_bytes()?)?;
+        assert_eq!(n, bytes.len());
+        for digest in &digests {
+            assert!(
+                decoded_by_xorfilter.contains_digest(*digest),
+                "{name} {digest} (seed {seed})"
+            );
+            assert!(
+                decoded.contains_digest(*digest),
+                "{name} {digest} (seed {seed})"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_xor8_builder_keys_match_xorfilter() -> anyhow::Result<()> {
+    let seed: u64 = random();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let numbers: Vec<i64> = (0..5000).map(|_| rng.gen_range(-100..100_000)).collect();
+    let strings: Vec<String> = numbers.iter().map(|n| format!("key-{n}")).collect();
+
+    let mut builder = Xor8Builder::create();
+    builder.add_keys(&numbers);
+    builder.add_key(&strings[0]);
+    builder.add_keys(&strings);
+    builder.add_digest(7);
+    builder.add_digests(&[7, 8]);
+    let filter = builder.build()?;
+
+    let mut expected = xorfilter::Xor8Builder::<xorfilter::BuildHasherDefault>::new();
+    expected.populate(&numbers);
+    expected.insert(&strings[0]);
+    expected.populate(&strings);
+    expected.populate_digests(&[7, 7, 8]);
+    let expected = expected.build().unwrap();
+
+    assert!(filter.filter == expected, "seed {seed}");
+    for n in &numbers {
+        assert!(filter.contains(n), "{n} (seed {seed})");
+    }
+    for s in &strings {
+        assert!(filter.contains(s), "{s} (seed {seed})");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_xor8_false_positive_rate() -> anyhow::Result<()> {
+    let seed: u64 = random();
+    let mut rng = StdRng::seed_from_u64(seed);
+    let digests: Vec<u64> = (0..125_000).map(|_| rng.r#gen::<u64>()).collect();
+    let mut builder = Xor8Builder::create();
+    builder.add_digests(&digests);
+    let filter = builder.build()?;
+
+    let probes = 1_000_000;
+    let false_positives = (0..probes)
+        .filter(|_| filter.contains_digest(rng.r#gen::<u64>()))
+        .count();
+    // An 8-bit fingerprint gives about 1 / 256 = 0.39%.
+    assert!(
+        false_positives * 200 <= probes,
+        "{false_positives} false positives in {probes} probes (seed {seed})"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_binary_fuse32_builder_distinct_digests() -> anyhow::Result<()> {
+    let seed: u64 = random();
+    let mut rng = StdRng::seed_from_u64(seed);
+    for (name, digests) in digest_cases(&mut rng) {
+        if digests.is_empty() {
+            continue;
+        }
+        let distinct = digests
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let mut builder = BinaryFuse32Builder::create();
+        let (head, tail) = digests.split_at(digests.len() / 3);
+        builder.add_digests(head);
+        builder.add_digests(tail);
+        let filter = builder.build()?;
+        assert_eq!(filter.len(), Some(distinct), "{name} (seed {seed})");
+        for digest in &digests {
+            assert!(
+                filter.contains_digest(*digest),
+                "{name} {digest} (seed {seed})"
+            );
+        }
+    }
     Ok(())
 }

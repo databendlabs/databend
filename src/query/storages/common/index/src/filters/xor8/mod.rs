@@ -15,6 +15,7 @@
 mod binary_fuse32_filter;
 mod block_filter;
 mod block_filter_versions;
+mod digest_set;
 mod xor8_filter;
 
 use std::hash::Hash;
