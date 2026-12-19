@@ -259,12 +259,15 @@ order by id, change$action
 2 20 DELETE 0 1
 3 30 DELETE 0 1
 
-query II
-select
-    (select count(*) from (select id, v, change$action, change$is_update from st_ip except select id, v, change$action, change$is_update from st_cow)),
-    (select count(*) from (select id, v, change$action, change$is_update from st_cow except select id, v, change$action, change$is_update from st_ip))
+query IITBB
+select id, v, change$action, change$is_update, change$row_id is not null
+from st_cow
+order by id, change$action
 ----
-0 0
+1 10 DELETE 1 1
+1 100 INSERT 1 1
+2 20 DELETE 0 1
+3 30 DELETE 0 1
 
 statement ok
 drop table ct_ip all
