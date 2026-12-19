@@ -23,6 +23,7 @@ use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::Domain;
 use databend_common_expression::EvalContext;
+use databend_common_expression::EvaluationStability;
 use databend_common_expression::Function;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionEval;
@@ -82,15 +83,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     register_grouping(registry);
     register_num_to_char(registry);
 
-    registry.properties.insert(
-        "rand".to_string(),
-        FunctionProperty::default().non_deterministic(),
-    );
-
-    registry.properties.insert(
-        "gen_random_uuid".to_string(),
-        FunctionProperty::default().non_deterministic(),
-    );
+    // Keep the name-level guarantee conservative even though rand(seed) is repeatable.
+    for name in ["rand", "gen_random_uuid"] {
+        registry.properties.insert(
+            name.to_string(),
+            FunctionProperty::default().with_evaluation_stability(EvaluationStability::Volatile),
+        );
+    }
 
     registry
         .scalar_builder("humanize_size")
@@ -355,9 +354,7 @@ fn register_run_diff(registry: &mut FunctionRegistry) {
     // current row's argument. Do not move filters below it or cache its value.
     registry.properties.insert(
         "running_difference".to_string(),
-        FunctionProperty::default()
-            .non_deterministic()
-            .depends_on_other_rows(),
+        FunctionProperty::default().depends_on_other_rows(),
     );
     register_simple_domain_type_run_diff!(registry, NumberType<i64>, NumberType<i64>, i64, 0);
     register_simple_domain_type_run_diff!(registry, DateType, NumberType<i32>, i32, 0);

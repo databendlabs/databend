@@ -97,14 +97,12 @@ pub(super) fn register_real_time_functions(registry: &mut FunctionRegistry) {
     registry.register_aliases("now", &["current_timestamp"]);
     registry.register_aliases("today", &["current_date"]);
 
-    registry.properties.insert(
-        "now".to_string(),
-        FunctionProperty::default().non_deterministic(),
-    );
-    registry.properties.insert(
-        "current_time".to_string(),
-        FunctionProperty::default().non_deterministic(),
-    );
+    for name in ["now", "current_time"] {
+        registry.properties.insert(
+            name.to_string(),
+            FunctionProperty::default().depends_on(ContextDeps::EMPTY),
+        );
+    }
     registry.properties.insert(
         "today".to_string(),
         FunctionProperty::default().depends_on(current_date_in_timezone()),
