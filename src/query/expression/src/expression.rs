@@ -24,7 +24,6 @@ use enum_as_inner::EnumAsInner;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::FunctionKind;
 use crate::Symbol;
 use crate::cast_plan::resolve_cast_plan;
 use crate::function::Function;
@@ -992,12 +991,7 @@ impl<Index: ColumnIndex> Expr<Index> {
                     && cast.expr.is_context_independent(registry)
             }
             Expr::FunctionCall(call) => {
-                registry
-                    .get_property(&call.function.signature.name)
-                    .is_some_and(|property| {
-                        property.kind == FunctionKind::Scalar && property.is_deterministic()
-                    })
-                    && !registry.is_context_dependent(&call.id)
+                registry.is_context_independent_scalar(&call.id, &call.function.signature.name)
                     && call
                         .args
                         .iter()

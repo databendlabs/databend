@@ -19,7 +19,6 @@ use std::sync::Arc;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::Expr;
-use databend_common_expression::FunctionKind;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
@@ -1041,11 +1040,7 @@ fn shuffle_expr_is_covered(expr: &Expr<Symbol>, direct: &[&JoinEquiCondition], s
         }
         Expr::FunctionCall(function) => {
             BUILTIN_FUNCTIONS
-                .get_property(&function.function.signature.name)
-                .is_some_and(|property| {
-                    property.kind == FunctionKind::Scalar && property.is_deterministic()
-                })
-                && !BUILTIN_FUNCTIONS.is_context_dependent(&function.id)
+                .is_context_independent_scalar(&function.id, &function.function.signature.name)
                 && function
                     .args
                     .iter()
