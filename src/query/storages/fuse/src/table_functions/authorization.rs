@@ -119,6 +119,24 @@ pub async fn check_table_metadata_access(
         return Ok(());
     }
 
+    let has_policy = has_security_policy(&table.get_table_info().meta);
+    // SELECT is enough on a table without a policy. Check the grant by name first: it needs no
+    // Meta read, and ownership lookups below each read Meta.
+    if !has_policy
+        && has_privilege(
+            ctx,
+            &GrantObject::Table(
+                catalog_name.to_string(),
+                database_name.to_string(),
+                table.name().to_string(),
+            ),
+            UserPrivilegeType::Select,
+        )
+        .await?
+    {
+        return Ok(());
+    }
+
     let database_id = ctx
         .get_catalog(catalog_name)
         .await?
@@ -127,31 +145,27 @@ pub async fn check_table_metadata_access(
         .get_db_info()
         .database_id
         .db_id;
+    if !has_policy
+        && has_privilege(
+            ctx,
+            &GrantObject::TableById(catalog_name.to_string(), database_id, table.get_id()),
+            UserPrivilegeType::Select,
+        )
+        .await?
+    {
+        return Ok(());
+    }
     if has_table_or_database_ownership(ctx, catalog_name, database_id, table.get_id()).await? {
         return Ok(());
     }
 
-    if has_security_policy(&table.get_table_info().meta) {
+    if has_policy {
         return Err(ErrorCode::PermissionDenied(format!(
             "Permission denied: table {catalog_name}.{database_name}.{} has a masking or row access policy, \
              its metadata can only be inspected by the owner of the table or its database, or with SUPER",
             table.name()
         )));
     }
-
-    for object in [
-        GrantObject::Table(
-            catalog_name.to_string(),
-            database_name.to_string(),
-            table.name().to_string(),
-        ),
-        GrantObject::TableById(catalog_name.to_string(), database_id, table.get_id()),
-    ] {
-        if has_privilege(ctx, &object, UserPrivilegeType::Select).await? {
-            return Ok(());
-        }
-    }
-
     Err(ErrorCode::PermissionDenied(format!(
         "Permission denied: SELECT privilege is required on table {catalog_name}.{database_name}.{} to inspect its metadata",
         table.name()
