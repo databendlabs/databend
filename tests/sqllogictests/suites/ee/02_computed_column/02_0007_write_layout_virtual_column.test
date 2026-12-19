@@ -1,0 +1,162 @@
+## The written blocks hold the stored columns only: a virtual computed column before a
+## partition or cluster key column must not shift the key to the next column, for every
+## statement that writes blocks.
+
+statement ok
+CREATE OR REPLACE DATABASE test_write_layout_virtual
+
+statement ok
+USE test_write_layout_virtual
+
+statement ok
+set enable_compact_after_write = 0
+
+## PARTITION BY (k), with x the column after k: each block holds one value of k, and its
+## partition statistics are those of k.
+statement ok
+CREATE TABLE p(id INT, v BIGINT AS (id * 10) VIRTUAL, k INT, x INT) PARTITION BY (k)
+
+statement ok
+INSERT INTO p (id, k, x) VALUES (1, 1, 0), (2, 2, 0), (3, 1, 0)
+
+query I
+SELECT count(*) FROM p WHERE k = 2
+----
+1
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query II
+MERGE INTO p USING (SELECT 2 AS id, 7 AS x UNION ALL SELECT 4, 0) s ON p.id = s.id
+WHEN MATCHED THEN UPDATE SET p.x = s.x WHEN NOT MATCHED THEN INSERT (id, k, x) VALUES (s.id, 3, s.x)
+----
+1 1
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query II
+MERGE INTO p USING (SELECT 3 AS id, 8 AS x UNION ALL SELECT 5, 0) s ON p.id = s.id
+WHEN MATCHED THEN UPDATE SET p.x = s.x WHEN NOT MATCHED THEN INSERT (id, k, x) VALUES (s.id, 4, s.x)
+----
+1 1
+
+query I
+UPDATE p SET x = 9 WHERE id = 1
+----
+1
+
+statement ok
+REPLACE INTO p (id, k, x) ON (k) VALUES (6, 5, 0)
+
+statement ok
+INSERT ALL INTO p (id, k, x) VALUES (id, k, x) SELECT 7 AS id, 6 AS k, 0 AS x
+
+query IIII
+SELECT id, v, k, x FROM p ORDER BY id
+----
+1 10 1 9
+2 20 2 7
+3 30 1 8
+4 40 3 0
+5 50 4 0
+6 60 5 0
+7 70 6 0
+
+query IIIIIII
+SELECT
+    (SELECT count(*) FROM p WHERE k = 1),
+    (SELECT count(*) FROM p WHERE k = 2),
+    (SELECT count(*) FROM p WHERE k = 3),
+    (SELECT count(*) FROM p WHERE k = 4),
+    (SELECT count(*) FROM p WHERE k = 5),
+    (SELECT count(*) FROM p WHERE k = 6),
+    (SELECT count(*) FROM p WHERE x = 0)
+----
+2 1 1 1 1 1 4
+
+query I
+SELECT count_if(n != 1) FROM (SELECT _block_name, count(DISTINCT k) AS n FROM p GROUP BY _block_name)
+----
+0
+
+statement ok
+OPTIMIZE TABLE p COMPACT
+
+query I
+SELECT count_if(n != 1) FROM (SELECT _block_name, count(DISTINCT k) AS n FROM p GROUP BY _block_name)
+----
+0
+
+query II
+SELECT (SELECT count(*) FROM p WHERE k = 1), (SELECT count(*) FROM p WHERE k = 2)
+----
+2 1
+
+## CLUSTER BY (k), with x the column after k: a written block is sorted by k.
+statement ok
+CREATE TABLE c(id INT, v BIGINT AS (id * 10) VIRTUAL, k INT, x INT) CLUSTER BY (k)
+
+statement ok
+INSERT INTO c (id, k, x) VALUES (1, 30, 1), (2, 10, 2), (3, 20, 3)
+
+query I
+SELECT id FROM c ORDER BY _row_id
+----
+2
+3
+1
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+MERGE INTO c USING (SELECT 4 AS id, 25 AS k, 1 AS x UNION ALL SELECT 5, 5, 2) s ON c.id = s.id
+WHEN NOT MATCHED THEN INSERT (id, k, x) VALUES (s.id, s.k, s.x)
+----
+2
+
+query I
+SELECT id FROM c WHERE id > 3 ORDER BY _row_id
+----
+5
+4
+
+## Keys over a virtual computed column are evaluated over its expression.
+statement ok
+CREATE TABLE pv(id INT, v SMALLINT AS (id % 2) VIRTUAL, x INT) PARTITION BY (v)
+
+statement ok
+INSERT INTO pv (id, x) VALUES (1, 0), (2, 0), (3, 0), (4, 0)
+
+query II
+SELECT (SELECT count(*) FROM pv WHERE v = 0), (SELECT count(*) FROM pv WHERE v = 1)
+----
+2 2
+
+query I
+SELECT count_if(n != 1) FROM (SELECT _block_name, count(DISTINCT v) AS n FROM pv GROUP BY _block_name)
+----
+0
+
+statement ok
+CREATE TABLE cv(id INT, v BIGINT AS (id * 10) VIRTUAL, x INT) CLUSTER BY (v)
+
+statement ok
+INSERT INTO cv (id, x) VALUES (3, 1), (1, 2), (2, 3)
+
+query I
+SELECT id FROM cv ORDER BY _row_id
+----
+1
+2
+3
+
+query TT
+SELECT min, max FROM clustering_statistics('test_write_layout_virtual', 'cv')
+----
+[10] [30]
+
+statement ok
+DROP DATABASE test_write_layout_virtual

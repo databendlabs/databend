@@ -427,7 +427,9 @@ impl MutationExpression {
         }
     }
 
-    // When there is "update *" or "insert *", prepare all source columns.
+    /// The source column that `UPDATE *` and `INSERT *` assign to each non-computed field of the
+    /// target, by name, keyed by the index of the field in `target_table_schema` as the fields
+    /// that `UPDATE SET` assigns are. `None` without such a clause.
     pub fn all_source_columns(
         has_star_clause: bool,
         source_context: &BindContext,
@@ -437,8 +439,7 @@ impl MutationExpression {
             return Ok(None);
         }
 
-        let default_target_table_schema = target_table_schema.remove_computed_fields();
-        let mut all_columns = HashMap::with_capacity(default_target_table_schema.num_fields());
+        let mut all_columns = HashMap::with_capacity(target_table_schema.num_fields());
         // Use Vec as value, since there may be duplicate names.
         let mut name_map = HashMap::<String, Vec<ColumnBinding>>::new();
         for column in source_context.columns.iter() {
@@ -448,7 +449,10 @@ impl MutationExpression {
                 .push(column.clone());
         }
 
-        for (field_idx, field) in default_target_table_schema.fields.iter().enumerate() {
+        for (field_idx, field) in target_table_schema.fields.iter().enumerate() {
+            if field.computed_expr().is_some() {
+                continue;
+            }
             let column = match name_map.get(field.name()) {
                 None => {
                     return Err(ErrorCode::SemanticError(format!(

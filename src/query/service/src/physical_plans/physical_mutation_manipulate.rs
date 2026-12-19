@@ -153,7 +153,6 @@ impl IPhysicalPlan for MutationManipulate {
                     self.field_index_of_input_schema.clone(),
                     input_schema.clone(),
                     Arc::new(DataSchema::from(tbl.schema_with_stream())),
-                    false,
                     self.direct_update_without_predicate,
                 )?;
                 pipe_items.push(matched_split_processor.into_pipe_item());

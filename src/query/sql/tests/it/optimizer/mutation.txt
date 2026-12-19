@@ -5,8 +5,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── Filter
     ├── filters: [gt(target.k (#0), 10)]
@@ -17,8 +15,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Update, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(34..35), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(38..40), value: Number(10_i64) })] })], predicate_column_index: Some(2), read_partition_columns: {0} })
 
@@ -29,8 +25,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Update, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(34..35), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(38..40), value: Number(10_i64) })] })], predicate_column_index: Some(2), read_partition_columns: {0} })
 
@@ -43,8 +37,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── Filter
     ├── filters: [false]
@@ -55,8 +47,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── EmptyResultScan
 
@@ -67,8 +57,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── EmptyResultScan
 
@@ -81,8 +69,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── Filter
     ├── filters: [gt(target.k (#0), 10)]
@@ -93,8 +79,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(25..26), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(29..31), value: Number(10_i64) })] })], predicate_column_index: None, read_partition_columns: {0} })
 
@@ -105,8 +89,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(25..26), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(29..31), value: Number(10_i64) })] })], predicate_column_index: None, read_partition_columns: {0} })
 
@@ -119,8 +101,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
 
@@ -129,8 +109,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
 
@@ -141,8 +119,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
 
@@ -155,8 +131,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── Filter
     ├── filters: [true]
@@ -167,8 +141,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
 
@@ -179,8 +151,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
 
@@ -193,8 +163,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── Filter
     ├── filters: [false]
@@ -205,8 +173,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── EmptyResultScan
 
@@ -217,8 +183,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── EmptyResultScan
 
@@ -231,8 +195,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── Filter
     ├── filters: [marker (#5)]
@@ -258,8 +220,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── Join(LeftSemi)
     ├── build keys: [source.k (#2)]
@@ -285,8 +245,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── Join(LeftSemi)
     ├── build keys: [source.k (#2)]
@@ -317,8 +275,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── Filter
     ├── filters: [marker (#5)]
@@ -344,8 +300,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── Join(LeftSemi)
     ├── build keys: [source.k (#2)]
@@ -371,8 +325,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 └── Join(LeftSemi)
     ├── build keys: [source.k (#2)]
@@ -403,8 +355,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 └── Join(Inner)
     ├── build keys: [source.k (#0)]
@@ -426,8 +376,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 └── Join(Inner)
     ├── build keys: [source.k (#0)]
@@ -453,8 +401,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 └── Join(Inner)
     ├── build keys: [source.k (#0)]
@@ -485,8 +431,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(RightAnti)
     ├── build keys: [source.k (#0)]
@@ -508,8 +452,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(LeftAnti)
     ├── build keys: [target.k (#2)]
@@ -533,8 +475,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(LeftAnti)
     ├── build keys: [target.k (#2)]
@@ -563,8 +503,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(Right)
@@ -587,8 +525,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(Left)
@@ -613,8 +549,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(Left)
@@ -647,8 +581,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = max(v) (#3)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(max(k) (#2) AS Int64),CAST(max(v) (#3) AS Int64))]
 └── Join(Right)
@@ -678,8 +610,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = max(v) (#3)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(max(k) (#2) AS Int64),CAST(max(v) (#3) AS Int64))]
 └── Join(Right)
@@ -712,8 +642,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = max(v) (#3)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(max(k) (#2) AS Int64),CAST(max(v) (#3) AS Int64))]
 └── Join(Right)
@@ -748,8 +676,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = max(v) (#3)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(max(k) (#2) AS Int64),CAST(max(v) (#3) AS Int64))]
 └── Join(Right)
@@ -781,8 +707,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(max(k) (#2) AS Int64),CAST(max(v) (#3) AS Int64))]
 └── Join(Left)
@@ -809,8 +733,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(max(k) (#2) AS Int64),CAST(max(v) (#3) AS Int64))]
 └── Join(Left)
@@ -839,8 +761,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(Right)
@@ -865,8 +785,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(Left)
@@ -887,8 +805,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: None]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(Left)
@@ -917,8 +833,6 @@ raw_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── Join(Right)
@@ -945,8 +859,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: false
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── EmptyResultScan
@@ -958,8 +870,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── EmptyResultScan

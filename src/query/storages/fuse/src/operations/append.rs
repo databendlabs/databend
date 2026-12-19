@@ -21,28 +21,32 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::ColumnRef;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::Expr;
+use databend_common_expression::ExprVisitor;
 use databend_common_expression::LimitType;
+use databend_common_expression::TableSchema;
+use databend_common_expression::type_check::check_cast;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::visit_expr;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::Pipeline;
-use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline_transforms::AccumulatingTransformer;
 use databend_common_pipeline_transforms::BlockCompactBuilder;
 use databend_common_pipeline_transforms::TransformCompactBlock;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::build_compact_block_pipeline;
 use databend_common_pipeline_transforms::build_split_only_block_pipeline;
-use databend_common_pipeline_transforms::create_dummy_item;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_sql::ClusterKeys;
 use databend_common_sql::bind_normalized_key_exprs;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::parse_cluster_keys;
+use databend_common_sql::parse_computed_field_index_expr;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::FuseTable;
@@ -108,7 +112,7 @@ impl FuseTable {
                 build_compact_block_pipeline(pipeline, block_thresholds)?;
             }
 
-            let schema = DataSchema::from(self.schema()).into();
+            let schema = DataSchema::from(&self.schema().remove_virtual_computed_fields()).into();
             let cluster_stats_gen =
                 self.cluster_gen_for_append(ctx.clone(), pipeline, block_thresholds, Some(schema))?;
 
@@ -139,98 +143,10 @@ impl FuseTable {
         Ok(())
     }
 
-    pub fn cluster_gen_for_append_with_specified_len(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        pipeline: &mut Pipeline,
-        block_thresholds: BlockThresholds,
-        transform_len: usize,
-        need_match: bool,
-    ) -> Result<ClusterStatsGenerator> {
-        let input_schema = DataSchema::from(self.schema_with_stream()).into();
-        let cluster_stats_gen =
-            self.get_cluster_stats_gen(ctx.clone(), 0, block_thresholds, input_schema)?;
-
-        if !cluster_stats_gen.eval_operators.is_empty() {
-            let eval_operators = cluster_stats_gen.eval_operators.clone();
-            let num_input_columns = self.schema().fields().len();
-            let func_ctx2 = cluster_stats_gen.func_ctx.clone();
-            let mut builder = pipeline.try_create_transform_pipeline_builder_with_len(
-                move || {
-                    Ok(CompoundBlockOperator::new(
-                        eval_operators.clone(),
-                        func_ctx2.clone(),
-                        num_input_columns,
-                    ))
-                },
-                transform_len,
-            )?;
-            if need_match {
-                builder.add_items_prepend(vec![create_dummy_item()]);
-            }
-            pipeline.add_pipe(builder.finalize());
-        }
-
-        let partition_key_indices: Arc<[_]> = cluster_stats_gen.partition_key_index.clone().into();
-        if !partition_key_indices.is_empty() {
-            let mut builder = pipeline.add_transform_with_specified_len(
-                move |input, output| {
-                    Ok(ProcessorPtr::create(AccumulatingTransformer::create(
-                        input,
-                        output,
-                        TransformPartitionBy::new(partition_key_indices.clone()),
-                    )))
-                },
-                transform_len,
-            )?;
-            if need_match {
-                builder.add_items_prepend(vec![create_dummy_item()]);
-            }
-            pipeline.add_pipe(builder.finalize());
-        }
-
-        if let Some(vector_operator) = cluster_stats_gen.vector_operator() {
-            let rows_per_block = block_thresholds.max_rows_per_block;
-            let vector_column_input_offset = vector_operator.vector_column_input_offset;
-            let dimension = vector_operator.info.dimension;
-            let distance_type = vector_operator.info.distance_type;
-            // One layout model for every lane, so that their keys sort together.
-            let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
-            let mut builder = pipeline.add_transform_with_specified_len(
-                move |input, output| {
-                    Ok(ProcessorPtr::create(AccumulatingTransformer::create(
-                        input,
-                        output,
-                        TransformVectorCluster::new(vector_column_input_offset, layout.clone()),
-                    )))
-                },
-                transform_len,
-            )?;
-            if need_match {
-                builder.add_items_prepend(vec![create_dummy_item()]);
-            }
-            pipeline.add_pipe(builder.finalize());
-        }
-
-        let sort_desc: Arc<[_]> = cluster_stats_gen.sort_descs().into();
-        if !sort_desc.is_empty() {
-            let mut builder = pipeline.try_create_transform_pipeline_builder_with_len(
-                || {
-                    Ok(TransformSortPartial::new(
-                        LimitType::None,
-                        sort_desc.clone(),
-                    ))
-                },
-                transform_len,
-            )?;
-            if need_match {
-                builder.add_items_prepend(vec![create_dummy_item()]);
-            }
-            pipeline.add_pipe(builder.finalize());
-        }
-        Ok(cluster_stats_gen)
-    }
-
+    /// Lays out the blocks of `pipeline` by the partition and cluster keys of the table and
+    /// returns the statistics generator of the blocks. `modified_schema` is the schema of the
+    /// blocks; by default the stored columns, which leave out the virtual computed columns, and
+    /// the stream columns.
     pub fn cluster_gen_for_append(
         &self,
         ctx: Arc<dyn TableContext>,
@@ -259,14 +175,15 @@ impl FuseTable {
         modified_schema: Option<Arc<DataSchema>>,
         rewrite_replaced_block: bool,
     ) -> Result<ClusterStatsGenerator> {
-        let input_schema =
-            modified_schema.unwrap_or(DataSchema::from(self.schema_with_stream()).into());
+        let input_schema = modified_schema.unwrap_or_else(|| {
+            DataSchema::from(&self.schema_with_stream().remove_virtual_computed_fields()).into()
+        });
+        let num_input_columns = input_schema.num_fields();
         let cluster_stats_gen =
             self.get_cluster_stats_gen(ctx.clone(), 0, block_thresholds, input_schema)?;
 
         if !cluster_stats_gen.eval_operators.is_empty() {
             let eval_operators = cluster_stats_gen.eval_operators.clone();
-            let num_input_columns = self.schema().fields().len();
             let func_ctx2 = cluster_stats_gen.func_ctx.clone();
 
             pipeline.add_transformer(move || {
@@ -344,6 +261,10 @@ impl FuseTable {
         }
 
         let table_schema = self.schema();
+        // The written blocks hold the stored columns only: a key over a virtual computed column
+        // is evaluated over the column's expression.
+        let inline =
+            |expr| inline_virtual_computed_fields(ctx.clone(), table_schema.as_ref(), expr);
         let (is_hilbert, vector_key_index, cluster_key_exprs) = match parsed_cluster_keys {
             Some(ClusterKeys::Linear(keys)) => (false, None, keys),
             Some(ClusterKeys::Vector { keys, vector_index }) => (false, Some(vector_index), keys),
@@ -358,7 +279,7 @@ impl FuseTable {
         let mut exprs = Vec::with_capacity(partition_keys.len() + cluster_key_exprs.len());
 
         for partition_key in partition_keys {
-            let expr = partition_key.project_column_ref(input_offset)?;
+            let expr = inline(partition_key)?.project_column_ref(input_offset)?;
             let index = match expr {
                 Expr::ColumnRef(ColumnRef { id, .. }) => id,
                 expr => {
@@ -374,6 +295,7 @@ impl FuseTable {
 
         let mut vector_cluster_info = None;
         for (key_index, cluster_key_expr) in cluster_key_exprs.into_iter().enumerate() {
+            let cluster_key_expr = inline(cluster_key_expr)?;
             let source_column_id = match &cluster_key_expr {
                 Expr::ColumnRef(ColumnRef { id, .. }) => Some(table_schema.field(*id).column_id()),
                 _ => None,
@@ -483,4 +405,40 @@ impl FuseTable {
     pub fn get_option<T: FromStr>(&self, opt_key: &str, default: T) -> T {
         self.table_info.get_option(opt_key, default)
     }
+}
+
+/// `expr`, over the fields of `table_schema`, with each virtual computed field replaced by its
+/// expression, cast to the field type.
+pub(crate) fn inline_virtual_computed_fields(
+    ctx: Arc<dyn TableContext>,
+    table_schema: &TableSchema,
+    expr: Expr<usize>,
+) -> Result<Expr<usize>> {
+    struct Inliner<'a> {
+        ctx: Arc<dyn TableContext>,
+        table_schema: &'a TableSchema,
+    }
+
+    impl ExprVisitor<usize> for Inliner<'_> {
+        type Error = ErrorCode;
+
+        fn enter_column_ref(&mut self, column: &ColumnRef<usize>) -> Result<Option<Expr<usize>>> {
+            let field = self.table_schema.field(column.id);
+            let Some(ComputedExpr::Virtual(sql)) = field.computed_expr() else {
+                return Ok(None);
+            };
+            let data_schema = Arc::new(DataSchema::from(self.table_schema));
+            let expr = parse_computed_field_index_expr(self.ctx.clone(), data_schema, sql)?;
+            let expr = check_cast(
+                column.span,
+                false,
+                expr,
+                &column.data_type,
+                &BUILTIN_FUNCTIONS,
+            )?;
+            Ok(Some(visit_expr(&expr, self)?.unwrap_or(expr)))
+        }
+    }
+
+    Ok(visit_expr(&expr, &mut Inliner { ctx, table_schema })?.unwrap_or(expr))
 }

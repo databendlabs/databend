@@ -18,7 +18,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use databend_common_ast::ParseError;
-use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::MatchOperation;
 use databend_common_ast::ast::MatchedClause;
 use databend_common_ast::ast::UnmatchedClause;
@@ -357,7 +356,6 @@ impl Binder {
             row_id_shuffle: true,
             row_id_index: target_table_row_id_index,
             source_lazy_tables: vec![],
-            can_try_update_column_only: self.can_try_update_column_only(&matched_clauses),
             lock_guard,
             no_effect: false,
             predicate_column_index: None,
@@ -416,27 +414,6 @@ impl Binder {
             schema,
             metadata: self.metadata.clone(),
         })
-    }
-
-    fn can_try_update_column_only(&self, matched_clauses: &[MatchedClause]) -> bool {
-        if matched_clauses.len() == 1 {
-            let matched_clause = &matched_clauses[0];
-            if matched_clause.selection.is_none() {
-                if let MatchOperation::Update {
-                    update_list,
-                    is_star,
-                } = &matched_clause.operation
-                {
-                    let mut is_column_only = true;
-                    for update_expr in update_list {
-                        is_column_only =
-                            is_column_only && matches!(update_expr.expr, Expr::ColumnRef { .. });
-                    }
-                    return is_column_only || *is_star;
-                }
-            }
-        }
-        false
     }
 
     async fn bind_matched_clause(
@@ -548,20 +525,25 @@ impl Binder {
             None
         };
         if clause.insert_operation.is_star {
-            let default_schema = table_schema.remove_computed_fields();
-            let mut values = Vec::with_capacity(default_schema.num_fields());
-            let all_source_columns = all_source_columns.unwrap();
-            for idx in 0..default_schema.num_fields() {
-                let scalar = all_source_columns.get(&idx).unwrap().clone();
-                // cast expr
-                values.push(wrap_cast(
-                    &scalar,
-                    &DataType::from(default_schema.field(idx).data_type()),
-                ));
+            let all_source_columns = all_source_columns.ok_or_else(|| {
+                ErrorCode::Internal("INSERT * has no source columns bound".to_string())
+            })?;
+            let mut values = Vec::with_capacity(table_schema.num_fields());
+            for (index, field) in table_schema.fields().iter().enumerate() {
+                if field.computed_expr().is_some() {
+                    continue;
+                }
+                let scalar = all_source_columns.get(&index).ok_or_else(|| {
+                    ErrorCode::Internal(format!(
+                        "INSERT * has no source column for `{}`",
+                        field.name()
+                    ))
+                })?;
+                values.push(wrap_cast(scalar, &DataType::from(field.data_type())));
             }
 
             Ok(UnmatchedEvaluator {
-                source_schema: Arc::new(Arc::new(default_schema).into()),
+                source_schema: Arc::new(Arc::new(table_schema.remove_computed_fields()).into()),
                 condition,
                 values,
             })

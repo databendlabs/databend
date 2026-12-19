@@ -164,12 +164,6 @@ pub struct Mutation {
     /// after the join (and matched guard filter), keeping only `_row_id` and join/guard columns
     /// through the join build and shuffle.
     pub source_lazy_tables: Vec<SourceLazyTable>,
-    // an optimization:
-    // if it's full_operation/mactehd only and we have only one update without condition here, we shouldn't run
-    // evaluator, we can just do projection to get the right columns.But the limitation is below:
-    // `update *`` or `update set t1.a = t2.a ...`, the right expr on the `=` must be only a column,
-    // we don't support complex expressions.
-    pub can_try_update_column_only: bool,
     pub lock_guard: Option<SharedLockGuard>,
     // When the filter is always false, do nothing.
     pub no_effect: bool,
@@ -192,10 +186,6 @@ impl std::fmt::Debug for Mutation {
             .field("matched", &self.matched_evaluators)
             .field("unmatched", &self.unmatched_evaluators)
             .field("distributed", &self.distributed)
-            .field(
-                "can_try_update_column_only",
-                &self.can_try_update_column_only,
-            )
             .field("in_place", &self.in_place)
             .finish()
     }
@@ -329,7 +319,6 @@ impl PartialEq for Mutation {
             && self.matched_evaluators == other.matched_evaluators
             && self.unmatched_evaluators == other.unmatched_evaluators
             && self.distributed == other.distributed
-            && self.can_try_update_column_only == other.can_try_update_column_only
             && self.in_place == other.in_place
     }
 }

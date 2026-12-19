@@ -145,24 +145,18 @@ impl MatchedMutationBatch {
     }
 }
 
-pub(super) enum MatchedBlockMutationKind {
-    Apply {
-        index: BlockMetaIndex,
-        block_meta: Arc<BlockMeta>,
-        modified_offsets: HashSet<usize>,
-        logical_updated_rows: u64,
-        logical_deleted_rows: u64,
-    },
-    Log {
-        entry: MutationLogEntry,
-        logical_updated_rows: u64,
-        logical_deleted_rows: u64,
-    },
+/// The rows of one target block that the matched clauses update or delete.
+pub(super) struct MatchedBlockMutation {
+    pub(super) index: BlockMetaIndex,
+    pub(super) block_meta: Arc<BlockMeta>,
+    pub(super) modified_offsets: HashSet<usize>,
+    pub(super) logical_updated_rows: u64,
+    pub(super) logical_deleted_rows: u64,
 }
 
 pub(crate) struct MatchedBlockMutationTask {
     pub(super) context: Arc<AggregationContext>,
-    pub(super) kind: MatchedBlockMutationKind,
+    pub(super) mutation: MatchedBlockMutation,
     pub(super) batch: Arc<MatchedMutationBatch>,
 }
 
@@ -242,38 +236,29 @@ impl MatchedBlockMutationTask {
         })
     }
 
+    /// The task as already prefetched if its block needs no read: every row of the block is
+    /// deleted or updated, so the block is removed.
     pub(crate) fn try_take_without_io(
         self,
     ) -> std::result::Result<MatchedBlockPrefetchedTask, Self> {
-        let (entry, upd, del) = match self.kind {
-            MatchedBlockMutationKind::Log {
-                entry,
-                logical_updated_rows: u,
-                logical_deleted_rows: d,
-            } => (entry, u, d),
-            MatchedBlockMutationKind::Apply {
-                index,
-                block_meta,
-                modified_offsets,
-                logical_updated_rows: u,
-                logical_deleted_rows: d,
-            } if is_full_block_deleted(&block_meta, &modified_offsets) => {
-                metrics_inc_merge_into_deleted_blocks_counter(1);
-                metrics_inc_merge_into_deleted_blocks_rows_counter(block_meta.row_count as u32);
-                (MutationLogEntry::DeletedBlock { index }, u, d)
-            }
-            kind => {
-                return Err(Self {
-                    context: self.context,
-                    kind,
-                    batch: self.batch,
-                });
-            }
-        };
+        let MatchedBlockMutation {
+            index,
+            block_meta,
+            modified_offsets,
+            logical_updated_rows,
+            logical_deleted_rows,
+        } = &self.mutation;
+        if !is_full_block_deleted(block_meta, modified_offsets) {
+            return Err(self);
+        }
+        metrics_inc_merge_into_deleted_blocks_counter(1);
+        metrics_inc_merge_into_deleted_blocks_rows_counter(block_meta.row_count as u32);
         let logs = MutationLogs {
-            entries: vec![entry],
-            logical_updated_rows: upd,
-            logical_deleted_rows: del,
+            entries: vec![MutationLogEntry::DeletedBlock {
+                index: index.clone(),
+            }],
+            logical_updated_rows: *logical_updated_rows,
+            logical_deleted_rows: *logical_deleted_rows,
         };
         Ok(MatchedBlockPrefetchedTask::Log(
             logs,
@@ -287,9 +272,7 @@ impl MatchedBlockMutationTask {
             Ok(ready) => return Ok(ready),
             Err(task) => task,
         };
-        let MatchedBlockMutationKind::Apply { ref block_meta, .. } = task.kind else {
-            unreachable!()
-        };
+        let block_meta = &task.mutation.block_meta;
         let ctx = &task.context;
         let permit = ctx.prefetch_budget.acquire(block_meta.file_size).await?;
         let read = ctx
@@ -312,9 +295,8 @@ impl BatchCompletion {
 
 impl MatchedBlockPrefetchedTask {
     pub(crate) fn upload_budget_req(&self) -> Option<(ByteBudget, u64)> {
-        if let Self::Apply(t, ..) = self
-            && let MatchedBlockMutationKind::Apply { block_meta: m, .. } = &t.kind
-        {
+        if let Self::Apply(t, ..) = self {
+            let m = &t.mutation.block_meta;
             return Some((
                 t.context.upload_budget.clone(),
                 m.file_size.saturating_add(m.bloom_filter_index_size),
@@ -330,7 +312,7 @@ impl MatchedBlockPrefetchedTask {
         match self {
             Self::Log(logs, c) => Ok(MatchedBlockUploadTask::Log(logs, c)),
             Self::Apply(t, read, p_permit) => t.context.apply_update_and_deletion_to_data_block(
-                t.kind,
+                t.mutation,
                 read,
                 p_permit,
                 upload_permit,

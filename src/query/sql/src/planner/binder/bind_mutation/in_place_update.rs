@@ -369,23 +369,6 @@ impl Binder {
         if !supported || table.engine() != FUSE_ENGINE || table.is_column_oriented() {
             return Ok(None);
         }
-        // The not matched rows of a MixedMatched MERGE are sorted for the cluster or partition
-        // layout by `build_compact_and_cluster_sort_in_merge_into`, over `schema_with_stream()`,
-        // but serialized over the stored fields: with a virtual computed field, the two
-        // numberings differ and the cluster statistics would be wrong. Such a MERGE keeps the
-        // RowFetch-based path until that sort uses the stored fields.
-        let has_virtual_field = table
-            .schema()
-            .fields()
-            .iter()
-            .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))));
-        if *strategy == MutationStrategy::MixedMatched
-            && has_virtual_field
-            && (table.resolve_cluster_keys().is_some()
-                || table.options().contains_key(OPT_KEY_PARTITION_BY))
-        {
-            return Ok(None);
-        }
 
         // The in-place path reads `_row_id` of the target and no other internal column.
         if bind_context
@@ -424,7 +407,6 @@ impl Binder {
             return Ok(None);
         }
         let mut used_columns = ColumnSet::new();
-        let mut assigned = BTreeSet::new();
         for evaluator in matched_evaluators.iter() {
             // The clauses are evaluated per target block, over its rows in `_row_id` order.
             if evaluator
@@ -446,17 +428,8 @@ impl Binder {
                 }
                 expr.collect_used_columns(&mut used_columns);
             }
-            assigned.extend(update_list.map(|(field, _)| *field));
         }
-        // `UPDATE *` numbers its fields without the computed ones; on a table with computed
-        // columns its fields may name a computed column.
         let schema_with_stream = table.schema_with_stream();
-        if assigned
-            .iter()
-            .any(|field| schema_with_stream.field(*field).computed_expr().is_some())
-        {
-            return Ok(None);
-        }
         // The clauses read target columns from the stored block: only its stored, top-level
         // columns. A stream column read in a scan holds a value the scan fills in, not the
         // stored one.

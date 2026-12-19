@@ -9,8 +9,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#1),w = source.x1 (#3)]
 └── Join(Inner)
     ├── build keys: [source.k (#0)]
@@ -43,8 +41,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched delete: [condition: gt(source.x2 (#4), 0)]
 ├── matched update: [condition: None,update set v = source.v (#1)]
 ├── unmatched insert: [condition: None,insert into (k,v,w) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64),CAST(source.x3 (#5) AS Int64))]
@@ -79,8 +75,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = source.v (#4)]
 └── Join(Inner)
     ├── build keys: [source.k (#3)]
@@ -113,8 +107,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: lt(target.v (#7), source.v (#1)),update set v = source.v (#1)]
 └── Join(Inner)
     ├── build keys: [source.k (#0)]
@@ -147,8 +139,6 @@ optimized_plan:
 MergeInto:
 target_table: default.default.target
 ├── distributed: true
-├── target_build_optimization: false
-├── can_try_update_column_only: false
 ├── matched update: [condition: lt(target.v (#7), source.v (#1)),update set v = source.v (#1)]
 ├── unmatched insert: [condition: None,insert into (k,v,w) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64),CAST(source.x1 (#3) AS Int64))]
 └── Join(Right)

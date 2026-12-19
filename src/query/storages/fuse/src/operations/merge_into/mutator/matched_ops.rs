@@ -54,7 +54,6 @@ impl MatchedOps {
         matched: &MatchExpr,
         field_index_of_input_schema: HashMap<FieldIndex, usize>,
         input_num_fields: usize,
-        target_build_optimization: bool,
     ) -> Self {
         let ops = matched
             .iter()
@@ -68,7 +67,6 @@ impl MatchedOps {
                         func_ctx.clone(),
                         row_id_idx,
                         input_num_fields,
-                        target_build_optimization,
                     )),
                     Some(update_list) => MatchedOp::Update(UpdateByExprMutator::create(
                         filter,

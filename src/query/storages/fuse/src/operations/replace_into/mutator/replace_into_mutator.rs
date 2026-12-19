@@ -16,6 +16,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::iter::once;
+use std::sync::Arc;
 
 use ahash::HashSet;
 use ahash::HashSetExt;
@@ -46,6 +47,7 @@ use databend_storages_common_index::BloomIndex;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use log::info;
 
+use crate::operations::append::inline_virtual_computed_fields;
 use crate::operations::replace_into::meta::DeletionByColumn;
 use crate::operations::replace_into::meta::ReplaceIntoOperation;
 use crate::operations::replace_into::meta::UniqueKeyDigest;
@@ -65,13 +67,23 @@ pub struct ReplaceIntoMutator {
 
 impl ReplaceIntoMutator {
     pub fn try_create(
-        ctx: &dyn TableContext,
+        ctx: Arc<dyn TableContext>,
         on_conflict_fields: Vec<OnConflictField>,
         cluster_keys: Vec<RemoteExpr<String>>,
         bloom_filter_column_indexes: Vec<FieldIndex>,
         table_schema: &TableSchema,
         table_range_idx: HashMap<ColumnId, ColumnStatistics>,
     ) -> Result<Self> {
+        // Input blocks only carry stored columns; remap `field_index` from `table_schema` to the
+        // stored block layout.
+        let stored_schema = table_schema.remove_virtual_computed_fields();
+        let on_conflict_fields = on_conflict_fields
+            .into_iter()
+            .map(|mut field| {
+                field.field_index = stored_schema.index_of(field.table_field.name())?;
+                Ok(field)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let partitioner = if !cluster_keys.is_empty()
             && ctx.get_settings().get_enable_replace_into_partitioning()?
         {
@@ -81,6 +93,7 @@ impl ReplaceIntoMutator {
                 &cluster_keys,
                 bloom_filter_column_indexes,
                 table_schema,
+                &stored_schema,
             )?)
         } else {
             None
@@ -411,16 +424,19 @@ struct Partitioner {
 
 impl Partitioner {
     fn try_new(
-        ctx: &dyn TableContext,
+        ctx: Arc<dyn TableContext>,
         on_conflict_fields: Vec<OnConflictField>,
         cluster_keys: &[RemoteExpr<String>],
         bloom_filter_column_indexes: Vec<FieldIndex>,
         table_schema: &TableSchema,
+        stored_schema: &TableSchema,
     ) -> Result<Self> {
         let left_most_cluster_key = &cluster_keys[0];
         let expr: Expr = left_most_cluster_key
             .as_expr(&BUILTIN_FUNCTIONS)
             .project_column_ref(|name| table_schema.index_of(name))?;
+        let expr = inline_virtual_computed_fields(ctx.clone(), table_schema, expr)?
+            .project_column_ref(|id| stored_schema.index_of(table_schema.field(*id).name()))?;
         let func_ctx = ctx.get_function_context()?;
 
         let bloom_filter_column_info = bloom_filter_column_indexes
