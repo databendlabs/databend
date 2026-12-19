@@ -38,6 +38,7 @@ use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
 use futures::TryStreamExt;
 use jsonb::RawJsonb;
 use jsonb::from_raw_jsonb;
+use log::warn;
 use serde::Deserialize;
 
 use crate::interpreters::QueryFinishHooks;
@@ -93,13 +94,12 @@ pub(crate) enum AddressKind {
 }
 
 impl AddressKind {
-    fn parse(value: Option<String>) -> Result<Self> {
-        match value.as_deref() {
-            Some("ID") => Ok(Self::Id),
-            Some("NAME") => Ok(Self::Name),
-            other => Err(ErrorCode::Internal(format!(
-                "invalid lineage address kind: {other:?}"
-            ))),
+    /// `None` for a value this version does not know, see `UnknownValues`.
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ID" => Some(Self::Id),
+            "NAME" => Some(Self::Name),
+            _ => None,
         }
     }
 }
@@ -115,15 +115,14 @@ pub(crate) enum LineageObjectType {
 }
 
 impl LineageObjectType {
-    fn parse(value: Option<String>) -> Result<Self> {
-        match value.as_deref() {
-            Some("TABLE") => Ok(Self::Table),
-            Some("VIEW") => Ok(Self::View),
-            Some("MATERIALIZED_VIEW") => Ok(Self::MaterializedView),
-            Some("STAGE") => Ok(Self::Stage),
-            other => Err(ErrorCode::Internal(format!(
-                "invalid lineage object type: {other:?}"
-            ))),
+    /// `None` for a value this version does not know, see `UnknownValues`.
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "TABLE" => Some(Self::Table),
+            "VIEW" => Some(Self::View),
+            "MATERIALIZED_VIEW" => Some(Self::MaterializedView),
+            "STAGE" => Some(Self::Stage),
+            _ => None,
         }
     }
 
@@ -403,6 +402,45 @@ pub(super) fn build_key_filter(
     })
 }
 
+/// Values of the history's enum columns that this version does not know. Versions sharing the
+/// history may be newer and write values added after this one. An edge with such a value is
+/// skipped, so the read returns what this version can interpret instead of failing.
+#[derive(Default)]
+struct UnknownValues {
+    skipped_edges: usize,
+    values: BTreeSet<(&'static str, String)>,
+}
+
+impl UnknownValues {
+    /// Parse a persisted enum value, recording it if this version does not know it. A missing
+    /// value is no newer version's and stays an error.
+    fn parse<T>(
+        &mut self,
+        column: &'static str,
+        value: Option<String>,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Result<Option<T>> {
+        let value =
+            value.ok_or_else(|| ErrorCode::Internal(format!("lineage {column} is missing")))?;
+        match parse(&value) {
+            Some(parsed) => Ok(Some(parsed)),
+            None => {
+                self.values.insert((column, value));
+                Ok(None)
+            }
+        }
+    }
+
+    fn warn_skipped(&self) {
+        if self.skipped_edges > 0 {
+            warn!(
+                "Skipped {} lineage edges with values unknown to this version: {:?}",
+                self.skipped_edges, self.values
+            );
+        }
+    }
+}
+
 pub(super) fn decode_edges(
     block: &DataBlock,
     schema: &TableSchema,
@@ -411,71 +449,119 @@ pub(super) fn decode_edges(
 ) -> Result<Vec<RawLineageEdge>> {
     let offset = |name: &str| schema.index_of(name);
     let mut edges = Vec::with_capacity(block.num_rows());
+    let mut unknown = UnknownValues::default();
     for row in 0..block.num_rows() {
         let match_key = required_string(block, offset(match_column)?, row)?;
         if !frontier.contains(&match_key) {
             continue;
         }
-
-        let source = CapturedObject {
-            lineage_key: required_string(block, offset("source_lineage_key")?, row)?,
-            address_kind: AddressKind::parse(optional_string(
-                block,
-                offset("source_address_kind")?,
-                row,
-            )?)?,
-            catalog_type: optional_string(block, offset("source_catalog_type")?, row)?
-                .unwrap_or_default(),
-            object_type: LineageObjectType::parse(optional_string(
-                block,
-                offset("source_object_type")?,
-                row,
-            )?)?,
-            catalog: optional_string(block, offset("source_catalog")?, row)?.unwrap_or_default(),
-            database: optional_string(block, offset("source_database")?, row)?.unwrap_or_default(),
-            name: optional_string(block, offset("source_name")?, row)?.unwrap_or_default(),
-            id: optional_u64(block, offset("source_id")?, row)?,
-        };
-        let target = CapturedObject {
-            lineage_key: required_string(block, offset("target_lineage_key")?, row)?,
-            address_kind: AddressKind::parse(optional_string(
-                block,
-                offset("target_address_kind")?,
-                row,
-            )?)?,
-            catalog_type: optional_string(block, offset("target_catalog_type")?, row)?
-                .unwrap_or_default(),
-            object_type: LineageObjectType::parse(optional_string(
-                block,
-                offset("target_object_type")?,
-                row,
-            )?)?,
-            catalog: optional_string(block, offset("target_catalog")?, row)?.unwrap_or_default(),
-            database: optional_string(block, offset("target_database")?, row)?.unwrap_or_default(),
-            name: optional_string(block, offset("target_name")?, row)?.unwrap_or_default(),
-            id: optional_u64(block, offset("target_id")?, row)?,
-        };
-        let column_lineage = decode_column_lineage(block, offset("column_lineage")?, row)?;
-        edges.push(RawLineageEdge {
-            updated_on: optional_timestamp(block, offset("updated_on")?, row)?,
-            user_name: optional_string(block, offset("user_name")?, row)?,
-            query_parameterized_hash: optional_string(
-                block,
-                offset("query_parameterized_hash")?,
-                row,
-            )?,
-            query_info: optional_variant(block, offset("query_info")?, row)?.unwrap_or_default(),
-            lineage_kind: optional_string(block, offset("lineage_kind")?, row)?,
-            column_lineage_hash: required_string(block, offset("column_lineage_hash")?, row)?,
-            source,
-            target,
-            source_column_address_kind: column_lineage.source_address_kind,
-            target_column_address_kind: column_lineage.target_address_kind,
-            source_to_target_columns: column_lineage.source_to_target,
-            target_to_source_columns: column_lineage.target_to_source,
-        });
+        match decode_edge(block, schema, row, &mut unknown)? {
+            Some(edge) => edges.push(edge),
+            None => unknown.skipped_edges += 1,
+        }
     }
+    unknown.warn_skipped();
     Ok(edges)
+}
+
+/// `None` if the edge holds a value this version does not know.
+fn decode_edge(
+    block: &DataBlock,
+    schema: &TableSchema,
+    row: usize,
+    unknown: &mut UnknownValues,
+) -> Result<Option<RawLineageEdge>> {
+    let offset = |name: &str| schema.index_of(name);
+    let source = decode_endpoint(block, schema, row, EndpointColumns::SOURCE, unknown)?;
+    let target = decode_endpoint(block, schema, row, EndpointColumns::TARGET, unknown)?;
+    let column_lineage = decode_column_lineage(block, offset("column_lineage")?, row, unknown)?;
+    let (Some(source), Some(target), Some(column_lineage)) = (source, target, column_lineage)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(RawLineageEdge {
+        updated_on: optional_timestamp(block, offset("updated_on")?, row)?,
+        user_name: optional_string(block, offset("user_name")?, row)?,
+        query_parameterized_hash: optional_string(block, offset("query_parameterized_hash")?, row)?,
+        query_info: optional_variant(block, offset("query_info")?, row)?.unwrap_or_default(),
+        lineage_kind: optional_string(block, offset("lineage_kind")?, row)?,
+        column_lineage_hash: required_string(block, offset("column_lineage_hash")?, row)?,
+        source,
+        target,
+        source_column_address_kind: column_lineage.source_address_kind,
+        target_column_address_kind: column_lineage.target_address_kind,
+        source_to_target_columns: column_lineage.source_to_target,
+        target_to_source_columns: column_lineage.target_to_source,
+    }))
+}
+
+struct EndpointColumns {
+    lineage_key: &'static str,
+    address_kind: &'static str,
+    catalog_type: &'static str,
+    object_type: &'static str,
+    catalog: &'static str,
+    database: &'static str,
+    name: &'static str,
+    id: &'static str,
+}
+
+impl EndpointColumns {
+    const SOURCE: Self = Self {
+        lineage_key: "source_lineage_key",
+        address_kind: "source_address_kind",
+        catalog_type: "source_catalog_type",
+        object_type: "source_object_type",
+        catalog: "source_catalog",
+        database: "source_database",
+        name: "source_name",
+        id: "source_id",
+    };
+    const TARGET: Self = Self {
+        lineage_key: "target_lineage_key",
+        address_kind: "target_address_kind",
+        catalog_type: "target_catalog_type",
+        object_type: "target_object_type",
+        catalog: "target_catalog",
+        database: "target_database",
+        name: "target_name",
+        id: "target_id",
+    };
+}
+
+/// `None` if the endpoint holds a value this version does not know.
+fn decode_endpoint(
+    block: &DataBlock,
+    schema: &TableSchema,
+    row: usize,
+    columns: EndpointColumns,
+    unknown: &mut UnknownValues,
+) -> Result<Option<CapturedObject>> {
+    let offset = |name: &str| schema.index_of(name);
+    let string = |name: &str| optional_string(block, offset(name)?, row);
+    let address_kind = unknown.parse(
+        columns.address_kind,
+        string(columns.address_kind)?,
+        AddressKind::parse,
+    )?;
+    let object_type = unknown.parse(
+        columns.object_type,
+        string(columns.object_type)?,
+        LineageObjectType::parse,
+    )?;
+    let (Some(address_kind), Some(object_type)) = (address_kind, object_type) else {
+        return Ok(None);
+    };
+    Ok(Some(CapturedObject {
+        lineage_key: required_string(block, offset(columns.lineage_key)?, row)?,
+        address_kind,
+        catalog_type: string(columns.catalog_type)?.unwrap_or_default(),
+        object_type,
+        catalog: string(columns.catalog)?.unwrap_or_default(),
+        database: string(columns.database)?.unwrap_or_default(),
+        name: string(columns.name)?.unwrap_or_default(),
+        id: optional_u64(block, offset(columns.id)?, row)?,
+    }))
 }
 
 fn scalar_at(block: &DataBlock, offset: usize, row: usize) -> Result<ScalarRef<'_>> {
@@ -537,22 +623,38 @@ where T: for<'de> Deserialize<'de> {
         .map_err(|err| ErrorCode::Internal(format!("invalid lineage variant: {err}")))
 }
 
+/// `None` if the column lineage holds a value this version does not know.
 fn decode_column_lineage(
     block: &DataBlock,
     offset: usize,
     row: usize,
-) -> Result<DecodedColumnLineage> {
+    unknown: &mut UnknownValues,
+) -> Result<Option<DecodedColumnLineage>> {
     let Some(lineage) = optional_variant::<PersistedColumnLineage>(block, offset, row)? else {
-        return Ok(DecodedColumnLineage::default());
+        return Ok(Some(DecodedColumnLineage::default()));
     };
-    decode_persisted_column_lineage(lineage)
+    decode_persisted_column_lineage(lineage, unknown)
 }
 
 fn decode_persisted_column_lineage(
     lineage: PersistedColumnLineage,
-) -> Result<DecodedColumnLineage> {
-    let source_address_kind = AddressKind::parse(Some(lineage.source_column_address_kind))?;
-    let target_address_kind = AddressKind::parse(Some(lineage.target_column_address_kind))?;
+    unknown: &mut UnknownValues,
+) -> Result<Option<DecodedColumnLineage>> {
+    let source_address_kind = unknown.parse(
+        "source_column_address_kind",
+        Some(lineage.source_column_address_kind),
+        AddressKind::parse,
+    )?;
+    let target_address_kind = unknown.parse(
+        "target_column_address_kind",
+        Some(lineage.target_column_address_kind),
+        AddressKind::parse,
+    )?;
+    let (Some(source_address_kind), Some(target_address_kind)) =
+        (source_address_kind, target_address_kind)
+    else {
+        return Ok(None);
+    };
     let mut source_to_target = BTreeMap::<String, BTreeSet<String>>::new();
     let mut target_to_source = BTreeMap::<String, BTreeSet<String>>::new();
     for mapping in lineage.mappings {
@@ -574,12 +676,12 @@ fn decode_persisted_column_lineage(
             .map(|(key, values)| (key, values.into_iter().collect()))
             .collect()
     };
-    Ok(DecodedColumnLineage {
+    Ok(Some(DecodedColumnLineage {
         source_address_kind: Some(source_address_kind),
         target_address_kind: Some(target_address_kind),
         source_to_target: into_vec_map(source_to_target),
         target_to_source: into_vec_map(target_to_source),
-    })
+    }))
 }
 
 fn persisted_column_address(
@@ -601,32 +703,44 @@ fn persisted_column_address(
 mod tests {
     use std::str::FromStr;
 
+    use databend_common_expression::FromData;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::StringType;
+    use databend_common_expression::types::TimestampType;
+    use databend_common_expression::types::UInt64Type;
+    use databend_common_expression::types::VariantType;
     use jsonb::OwnedJsonb;
 
     use super::*;
 
     #[test]
     fn test_decode_column_lineage_builds_both_directions() -> Result<()> {
-        let decoded = decode_persisted_column_lineage(PersistedColumnLineage {
-            source_column_address_kind: "NAME".to_string(),
-            target_column_address_kind: "ID".to_string(),
-            mappings: vec![PersistedColumnMapping {
-                target: PersistedColumnIdentity {
-                    name: "x".to_string(),
-                    id: Some(3),
-                },
-                sources: vec![
-                    PersistedColumnIdentity {
-                        name: "a".to_string(),
-                        id: None,
+        let decoded = decode_persisted_column_lineage(
+            PersistedColumnLineage {
+                source_column_address_kind: "NAME".to_string(),
+                target_column_address_kind: "ID".to_string(),
+                mappings: vec![PersistedColumnMapping {
+                    target: PersistedColumnIdentity {
+                        name: "x".to_string(),
+                        id: Some(3),
                     },
-                    PersistedColumnIdentity {
-                        name: "b".to_string(),
-                        id: None,
-                    },
-                ],
-            }],
-        })?;
+                    sources: vec![
+                        PersistedColumnIdentity {
+                            name: "a".to_string(),
+                            id: None,
+                        },
+                        PersistedColumnIdentity {
+                            name: "b".to_string(),
+                            id: None,
+                        },
+                    ],
+                }],
+            },
+            &mut UnknownValues::default(),
+        )?
+        .expect("known address kinds");
 
         assert_eq!(decoded.source_address_kind, Some(AddressKind::Name));
         assert_eq!(decoded.target_address_kind, Some(AddressKind::Id));
@@ -651,6 +765,99 @@ mod tests {
             id: None,
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_decode_edges_skips_values_unknown_to_this_version() -> Result<()> {
+        let column_lineage = |kind: &str| {
+            let json = format!(
+                r#"{{"source_column_address_kind":"ID","target_column_address_kind":"{kind}","mappings":[]}}"#
+            );
+            Some(OwnedJsonb::from_str(&json).expect("valid JSON").to_vec())
+        };
+        // Each row is (target_object_type, target_address_kind, column_lineage).
+        let rows = [
+            ("TABLE", "ID", None),
+            ("FUTURE_OBJECT", "ID", None),
+            ("TABLE", "FUTURE_ADDRESS", None),
+            ("TABLE", "ID", column_lineage("FUTURE_ADDRESS")),
+            ("VIEW", "ID", column_lineage("NAME")),
+        ];
+        let (schema, block) = edge_block(&rows);
+        let frontier = BTreeSet::from(["TABLE::ID::1".to_string()]);
+
+        let edges = decode_edges(&block, &schema, "source_lineage_key", &frontier)?;
+        let kept = edges
+            .iter()
+            .map(|edge| edge.target.object_type)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, vec![
+            LineageObjectType::Table,
+            LineageObjectType::View
+        ]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_missing_enum_value_is_an_error() {
+        let mut unknown = UnknownValues::default();
+        let result = unknown.parse("target_object_type", None, LineageObjectType::parse);
+        assert!(result.is_err());
+    }
+
+    fn edge_block(rows: &[(&str, &str, Option<Vec<u8>>)]) -> (TableSchema, DataBlock) {
+        let string_type = || TableDataType::Nullable(Box::new(TableDataType::String));
+        let mut fields = Vec::new();
+        let mut columns = Vec::new();
+        for name in EDGE_COLUMNS {
+            let (data_type, column) = match *name {
+                "updated_on" => (
+                    TableDataType::Nullable(Box::new(TableDataType::Timestamp)),
+                    TimestampType::from_opt_data(vec![None; rows.len()]),
+                ),
+                "source_id" | "target_id" => (
+                    TableDataType::Nullable(Box::new(TableDataType::Number(
+                        NumberDataType::UInt64,
+                    ))),
+                    UInt64Type::from_opt_data(vec![Some(1); rows.len()]),
+                ),
+                "query_info" | "column_lineage" => {
+                    let values = if *name == "column_lineage" {
+                        rows.iter().map(|row| row.2.clone()).collect()
+                    } else {
+                        vec![None; rows.len()]
+                    };
+                    (
+                        TableDataType::Nullable(Box::new(TableDataType::Variant)),
+                        VariantType::from_opt_data(values),
+                    )
+                }
+                name => {
+                    let value = |row: &(&str, &str, Option<Vec<u8>>)| match name {
+                        "source_lineage_key" => "TABLE::ID::1".to_string(),
+                        "target_lineage_key" => "TABLE::ID::2".to_string(),
+                        "source_object_type" => "TABLE".to_string(),
+                        "target_object_type" => row.0.to_string(),
+                        "source_address_kind" => "ID".to_string(),
+                        "target_address_kind" => row.1.to_string(),
+                        "source_catalog_type" | "target_catalog_type" => "DEFAULT".to_string(),
+                        _ => "x".to_string(),
+                    };
+                    (
+                        string_type(),
+                        StringType::from_opt_data(
+                            rows.iter().map(|row| Some(value(row))).collect(),
+                        ),
+                    )
+                }
+            };
+            fields.push(TableField::new(name, data_type));
+            columns.push(column);
+        }
+        (
+            TableSchema::new(fields),
+            DataBlock::new_from_columns(columns),
+        )
     }
 
     #[test]
