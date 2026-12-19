@@ -21,7 +21,9 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry as StdEntry;
 
+use ahash::AHashMap;
 use databend_common_catalog::plan::split_row_id;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -46,6 +48,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_hashtable::RowPtr;
 use databend_common_sql::executor::physical_plans::MatchExpr;
 
+use super::DeleteByExprMutator;
 use super::MatchedOps;
 use super::MatchedOpsResult;
 use super::cluster_order::evaluated_cluster_keys_changed as check_eval_cluster_keys_changed;
@@ -108,6 +111,27 @@ pub(crate) fn row_offsets(block: &DataBlock, row_id_offset: usize) -> Vec<u32> {
         .iter()
         .map(|row_id| split_row_id(*row_id).1 as u32)
         .collect()
+}
+
+/// Whether `runs` (sorted ascending by `_row_id` within one target block prefix) covers every row
+/// offset `0..block_row_count` with no gaps or out-of-range offsets.
+pub(crate) fn is_runs_covering_full_block(block_row_count: u64, runs: &[DataBlock]) -> bool {
+    let total_rows: usize = runs.iter().map(DataBlock::num_rows).sum();
+    if block_row_count == 0 || (total_rows as u64) < block_row_count {
+        return false;
+    }
+    let mut expected_next: u64 = 0;
+    for run in runs {
+        for &rid in row_ids(run, 0).iter() {
+            let off = split_row_id(rid).1;
+            if off == expected_next {
+                expected_next += 1;
+            } else if expected_next == 0 || off + 1 != expected_next {
+                return false;
+            }
+        }
+    }
+    expected_next == block_row_count
 }
 
 pub(super) fn full_column(entry: &BlockEntry) -> Column {
@@ -210,6 +234,260 @@ impl PatchSpec {
     }
 }
 
+/// Zero-IO full-block `DELETE` classifier used by `TransformInPlacePrefetch` before reading
+/// Parquet or Bloom files. All expression evaluation runs strictly on `Event::Sync`
+/// (`QueryWorkerPool`), never on `GlobalIORuntime`.
+pub(crate) enum PayloadDeletePrecheck {
+    /// First matched clause is unconditional `DELETE` (`(None, None)`): every matched row is
+    /// deleted with zero expression evaluation.
+    Unconditional,
+    /// All matched clauses are payload-only `DELETE`s (`target_columns.is_empty()` and no
+    /// `UPDATE` clause): evaluate [`EvaluatedPatchDelta`] once on `Event::Sync` when
+    /// `total_run_rows >= block_meta.row_count`; either all rows are deleted (zero IO) or the
+    /// evaluated delta is forwarded to [`BlockPatch`] without re-evaluation.
+    AllPayloadDeletes(Box<PatchSpec>),
+    /// Leading deterministic payload-only `DELETE` clause(s) followed by `UPDATE` or
+    /// target-column clauses (e.g. CDC `WHEN MATCHED AND s.op = 'D' THEN DELETE WHEN MATCHED THEN UPDATE ...`):
+    /// when `runs` covers `0..block_meta.row_count`, evaluate those leading `DELETE`s on
+    /// `Event::Sync`; if they consume 100% of `runs`, no row reaches later clauses and the whole
+    /// block is deleted with zero IO.
+    LeadingPayloadDeletes {
+        wrap_row_id: bool,
+        payload_num_columns: usize,
+        mutators: Vec<DeleteByExprMutator>,
+    },
+}
+
+impl PayloadDeletePrecheck {
+    pub(crate) fn try_create(
+        spec: &InPlaceUpdateSpec,
+        stored_types: &[DataType],
+        func_ctx: FunctionContext,
+    ) -> Result<Option<Self>> {
+        if matches!(spec.matched.first(), Some((None, None))) {
+            return Ok(Some(Self::Unconditional));
+        }
+        if !spec.matched.is_empty()
+            && spec.target_columns.is_empty()
+            && spec.matched.iter().all(|(_, u)| u.is_none())
+        {
+            return Ok(Some(Self::AllPayloadDeletes(Box::new(
+                PatchSpec::try_create(spec, stored_types, func_ctx)?,
+            ))));
+        }
+        let mut mutators = Vec::new();
+        for (cond, update) in &spec.matched {
+            if update.is_some() {
+                break;
+            }
+            let Some(remote_expr) = cond else {
+                break;
+            };
+            let expr = remote_expr.as_expr(&BUILTIN_FUNCTIONS);
+            let payload_only = expr
+                .column_refs()
+                .keys()
+                .all(|&col_id| col_id < spec.payload_num_columns);
+            if !payload_only || !expr.is_deterministic(&BUILTIN_FUNCTIONS) {
+                break;
+            }
+            mutators.push(DeleteByExprMutator::create(
+                Some(expr),
+                func_ctx.clone(),
+                0,
+                spec.payload_num_columns,
+            ));
+        }
+        if mutators.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Self::LeadingPayloadDeletes {
+                wrap_row_id: spec.wrap_row_id,
+                payload_num_columns: spec.payload_num_columns,
+                mutators,
+            }))
+        }
+    }
+
+    pub(crate) fn leading_consumes_all_runs(
+        wrap_row_id: bool,
+        payload_num_columns: usize,
+        mutators: &[DeleteByExprMutator],
+        runs: &[DataBlock],
+    ) -> Result<bool> {
+        for run in runs {
+            if run.is_empty() {
+                continue;
+            }
+            let mut entries = run.columns()[..payload_num_columns].to_vec();
+            if wrap_row_id {
+                entries[0] = entries[0].to_column().wrap_nullable(None).into();
+            }
+            let mut cur = DataBlock::new(entries, run.num_rows());
+            for mutator in mutators {
+                let (rem, _) = mutator.delete_by_expr(cur)?;
+                cur = rem;
+                if cur.is_empty() {
+                    break;
+                }
+            }
+            if !cur.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// 0-based pointer into [`EvaluatedPatchDelta::updates`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UpdatePtr {
+    pub(super) chunk_idx: u32,
+    pub(super) row_idx: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowDeltaState {
+    Updated(UpdatePtr),
+    Deleted,
+}
+
+/// Evaluated row-level mutation delta for one target block (`0..origin_num_rows`), shared across
+/// payload-only pre-evaluation, [`super::turbo_patch::try_patch_turbo`], and [`BlockPatch`] so
+/// matched clauses, casts, and stored computed columns are never evaluated twice when turbo
+/// patching falls back.
+pub(crate) struct EvaluatedPatchDelta {
+    /// Sorted ascending by row offset: `(row_offset, UpdatePtr)` into `updates`.
+    pub(super) updated_rows: Vec<(u32, UpdatePtr)>,
+    /// Sorted ascending distinct deleted row offsets.
+    pub(super) deleted_offsets: Vec<u32>,
+    /// Assigned columns of updated rows in `PatchSpec::update_columns` order, cast to stored types.
+    pub(super) updates: Vec<DataBlock>,
+    /// Optional pre-evaluated `STORED` computed columns over `updated_rows` (indexed
+    /// `0..updated_rows.len()` in ascending `row_offset` order).
+    pub(super) computed_values: HashMap<usize, Column>,
+}
+
+impl EvaluatedPatchDelta {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.updated_rows.is_empty() && self.deleted_offsets.is_empty()
+    }
+
+    pub(crate) fn deleted_count(&self) -> usize {
+        self.deleted_offsets.len()
+    }
+
+    pub(crate) fn evaluate_runs<F>(
+        origin_num_rows: usize,
+        capacity_hint: usize,
+        spec: &PatchSpec,
+        runs: Vec<DataBlock>,
+        mut load_target_column: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(usize, &[u32]) -> Result<BlockEntry>,
+    {
+        let mut seen: AHashMap<u32, RowDeltaState> = AHashMap::with_capacity(capacity_hint);
+        let mut updates: Vec<DataBlock> = Vec::with_capacity(runs.len());
+
+        for run in runs {
+            if run.is_empty() {
+                continue;
+            }
+            let offsets = row_offsets(&run, 0);
+            let num_rows = run.num_rows();
+            let mut entries = run.take_columns();
+            if spec.wrap_row_id {
+                entries[0] = entries[0].to_column().wrap_nullable(None).into();
+            }
+            for &(position, wrap_nullable) in &spec.target_columns {
+                let column = load_target_column(position, offsets.as_slice())?;
+                entries.push(if wrap_nullable {
+                    column.to_column().wrap_nullable(None).into()
+                } else {
+                    column
+                });
+            }
+
+            let MatchedOpsResult {
+                delete_row_ids,
+                updated,
+            } = spec.ops.apply(DataBlock::new(entries, num_rows))?;
+
+            for row_ids in &delete_row_ids {
+                for offset in row_offsets(row_ids, 0) {
+                    if offset as usize >= origin_num_rows {
+                        return Err(ErrorCode::Internal(format!(
+                            "in-place delete row offset {offset} out of bounds for block with {origin_num_rows} rows"
+                        )));
+                    }
+                    match seen.entry(offset) {
+                        StdEntry::Occupied(e) => {
+                            if matches!(e.get(), RowDeltaState::Updated(_)) {
+                                return Err(multiple_source_rows_matched());
+                            }
+                            // Deleting a row twice is idempotent.
+                        }
+                        StdEntry::Vacant(e) => {
+                            e.insert(RowDeltaState::Deleted);
+                        }
+                    }
+                }
+            }
+
+            if updated.is_empty() {
+                continue;
+            }
+            let chunk_idx = updates.len() as u32;
+            for (row_idx, offset) in row_offsets(&updated, 0).into_iter().enumerate() {
+                if offset as usize >= origin_num_rows {
+                    return Err(ErrorCode::Internal(format!(
+                        "in-place update row offset {offset} out of bounds for block with {origin_num_rows} rows"
+                    )));
+                }
+                if seen
+                    .insert(
+                        offset,
+                        RowDeltaState::Updated(UpdatePtr {
+                            chunk_idx,
+                            row_idx: row_idx as u32,
+                        }),
+                    )
+                    .is_some()
+                {
+                    return Err(multiple_source_rows_matched());
+                }
+            }
+            let values = spec
+                .update_columns
+                .iter()
+                .map(|(field, _, data_type)| {
+                    let entry = updated.get_by_offset(spec.ops.value_position(*field));
+                    Ok(cast_column(entry, updated.num_rows(), data_type, &spec.func_ctx)?.into())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            updates.push(DataBlock::new(values, updated.num_rows()));
+        }
+
+        let mut updated_rows = Vec::new();
+        let mut deleted_offsets = Vec::new();
+        for (offset, state) in seen {
+            match state {
+                RowDeltaState::Updated(ptr) => updated_rows.push((offset, ptr)),
+                RowDeltaState::Deleted => deleted_offsets.push(offset),
+            }
+        }
+        updated_rows.sort_unstable_by_key(|&(off, _)| off);
+        deleted_offsets.sort_unstable();
+        Ok(Self {
+            updated_rows,
+            deleted_offsets,
+            updates,
+            computed_values: HashMap::new(),
+        })
+    }
+}
+
 /// The result of patching a block: `block` is `None` if every row was deleted.
 pub(crate) struct PatchedBlock {
     pub block: Option<DataBlock>,
@@ -237,90 +515,37 @@ pub(crate) struct BlockPatch {
     /// The assigned columns of updated rows, in `PatchSpec::update_columns` order, cast to the
     /// stored types.
     updates: Vec<DataBlock>,
+    /// Optional pre-evaluated `STORED` computed columns from [`EvaluatedPatchDelta`].
+    computed_values: HashMap<usize, Column>,
 }
 
 impl BlockPatch {
-    pub(crate) fn new(stored: DataBlock) -> Self {
+    pub(crate) fn from_delta(stored: DataBlock, delta: EvaluatedPatchDelta) -> Self {
         let num_rows = stored.num_rows();
-        Self {
-            stored,
-            state: vec![UNTOUCHED; num_rows],
-            src: (0..num_rows as u32)
-                .map(|row_index| RowPtr {
-                    chunk_index: 0,
-                    row_index,
-                })
-                .collect(),
-            updates: vec![],
-        }
-    }
-
-    /// Feeds matched rows of this block, as a payload block. The rows of the block come
-    /// sorted by `_row_id`, in any number of runs.
-    pub(crate) fn apply(&mut self, spec: &PatchSpec, run: DataBlock) -> Result<()> {
-        if run.is_empty() {
-            return Ok(());
-        }
-        let offsets = row_offsets(&run, 0);
-        let num_rows = run.num_rows();
-        let mut entries = run.take_columns();
-        if spec.wrap_row_id {
-            entries[0] = entries[0].to_column().wrap_nullable(None).into();
-        }
-        for (position, wrap_nullable) in &spec.target_columns {
-            let column = self
-                .stored
-                .get_by_offset(*position)
-                .take(offsets.as_slice())?;
-            entries.push(if *wrap_nullable {
-                column.to_column().wrap_nullable(None).into()
-            } else {
-                column
-            });
-        }
-
-        let MatchedOpsResult {
-            delete_row_ids,
-            updated,
-        } = spec.ops.apply(DataBlock::new(entries, num_rows))?;
-
-        for row_ids in &delete_row_ids {
-            for offset in row_offsets(row_ids, 0) {
-                let state = &mut self.state[offset as usize];
-                match *state {
-                    UPDATED => return Err(multiple_source_rows_matched()),
-                    // Deleting a row twice is idempotent.
-                    _ => *state = DELETED,
-                }
-            }
-        }
-
-        if updated.is_empty() {
-            return Ok(());
-        }
-        let chunk_index = self.updates.len() as u32 + 1;
-        for (row_index, offset) in row_offsets(&updated, 0).into_iter().enumerate() {
-            let state = &mut self.state[offset as usize];
-            if *state != UNTOUCHED {
-                return Err(multiple_source_rows_matched());
-            }
-            *state = UPDATED;
-            self.src[offset as usize] = RowPtr {
-                chunk_index,
-                row_index: row_index as u32,
+        let mut state = vec![UNTOUCHED; num_rows];
+        let mut src: Vec<RowPtr> = (0..num_rows as u32)
+            .map(|row_index| RowPtr {
+                chunk_index: 0,
+                row_index,
+            })
+            .collect();
+        for (offset, ptr) in delta.updated_rows {
+            state[offset as usize] = UPDATED;
+            src[offset as usize] = RowPtr {
+                chunk_index: ptr.chunk_idx + 1,
+                row_index: ptr.row_idx,
             };
         }
-        let values = spec
-            .update_columns
-            .iter()
-            .map(|(field, _, data_type)| {
-                let entry = updated.get_by_offset(spec.ops.value_position(*field));
-                Ok(cast_column(entry, updated.num_rows(), data_type, &spec.func_ctx)?.into())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.updates
-            .push(DataBlock::new(values, updated.num_rows()));
-        Ok(())
+        for offset in delta.deleted_offsets {
+            state[offset as usize] = DELETED;
+        }
+        Self {
+            stored,
+            state,
+            src,
+            updates: delta.updates,
+            computed_values: delta.computed_values,
+        }
     }
 
     /// Applies the clauses and returns the patched block, or `None` if no row changed.
@@ -395,14 +620,25 @@ impl BlockPatch {
                     });
                 }
             }
-            let updated_block =
-                DataBlock::new(entries.clone(), num_rows).take(updated.as_slice())?;
-            let evaluator = Evaluator::new(&updated_block, &spec.func_ctx, &BUILTIN_FUNCTIONS);
+            let mut updated_block_opt: Option<DataBlock> = None;
+            let mut computed_values = self.computed_values;
             for (position, expr, data_type) in &spec.computed_columns {
-                let value = evaluator
-                    .run(expr)?
-                    .convert_to_full_column(data_type, updated_rows)
-                    .decode_owned();
+                let value = if let Some(pre) = computed_values.remove(position) {
+                    pre
+                } else {
+                    let updated_block = match &updated_block_opt {
+                        Some(b) => b,
+                        None => {
+                            let b = DataBlock::new(entries.clone(), num_rows)
+                                .take(updated.as_slice())?;
+                            updated_block_opt.insert(b)
+                        }
+                    };
+                    Evaluator::new(updated_block, &spec.func_ctx, &BUILTIN_FUNCTIONS)
+                        .run(expr)?
+                        .convert_to_full_column(data_type, updated_rows)
+                        .decode_owned()
+                };
                 let unchanged = updated.iter().enumerate().all(|(i, &row)| {
                     match (entries[*position].index(row as usize), value.index(i)) {
                         (Some(old), Some(new)) => same_value(old, new),
@@ -712,5 +948,180 @@ mod tests {
             .map(|(prefix, run)| (*prefix, int32_values(run, 1)))
             .collect_vec();
         assert_eq!(runs, vec![(1, vec![0, 1]), (2, vec![2]), (1, vec![3])]);
+    }
+
+    #[test]
+    fn test_is_runs_covering_full_block() {
+        let make_run = |rows: &[(u64, u64)]| DataBlock::new(vec![row_ids(rows)], rows.len());
+
+        // Empty block never triggers zero-IO full-block delete.
+        assert!(!is_runs_covering_full_block(0, &[]));
+        assert!(!is_runs_covering_full_block(0, &[make_run(&[(1, 0)])]));
+
+        // Exact coverage across single run, multiple runs, and adjacent duplicates.
+        assert!(is_runs_covering_full_block(3, &[make_run(&[
+            (7, 0),
+            (7, 1),
+            (7, 2)
+        ])]));
+        assert!(is_runs_covering_full_block(4, &[
+            make_run(&[(7, 0), (7, 1)]),
+            make_run(&[(7, 2), (7, 3)])
+        ]));
+        assert!(is_runs_covering_full_block(3, &[
+            make_run(&[(7, 0), (7, 0)]),
+            make_run(&[(7, 1), (7, 2), (7, 2)])
+        ]));
+
+        // Partial coverage, interior gap, missing row 0, and out-of-bounds offset all return false.
+        assert!(!is_runs_covering_full_block(3, &[make_run(&[
+            (7, 0),
+            (7, 1)
+        ])]));
+        assert!(!is_runs_covering_full_block(3, &[make_run(&[
+            (7, 0),
+            (7, 0),
+            (7, 1)
+        ])]));
+        assert!(!is_runs_covering_full_block(3, &[make_run(&[
+            (7, 0),
+            (7, 2),
+            (7, 2)
+        ])]));
+        assert!(!is_runs_covering_full_block(3, &[make_run(&[
+            (7, 1),
+            (7, 2),
+            (7, 3)
+        ])]));
+        assert!(!is_runs_covering_full_block(3, &[make_run(&[
+            (7, 0),
+            (7, 1),
+            (7, 2),
+            (7, 3)
+        ])]));
+    }
+
+    #[test]
+    fn test_block_patch_from_delta_reuses_evaluated_clauses_and_computed() {
+        use databend_common_expression::types::NumberDataType;
+
+        let int_dt = DataType::Number(NumberDataType::Int32);
+        let stored = DataBlock::new(
+            vec![
+                Int32Type::from_data(vec![10, 20, 30, 40]).into(),
+                Int32Type::from_data(vec![100, 200, 300, 400]).into(),
+            ],
+            4,
+        );
+        // Stored schema: col 0 = base val, col 1 = STORED computed col.
+        // Payload: col 0 = _row_id, col 1 = op (0 = delete, 1 = update), col 2 = new_val.
+        let cond_delete = check(
+            RawExpr::FunctionCall {
+                span: None,
+                name: "eq".to_string(),
+                params: vec![],
+                args: vec![
+                    RawExpr::ColumnRef {
+                        span: None,
+                        id: 1,
+                        data_type: int_dt.clone(),
+                        display_name: "op".to_string(),
+                    },
+                    RawExpr::Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int32(0)),
+                        data_type: None,
+                    },
+                ],
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+        .as_remote_expr();
+        let new_val_expr = Expr::ColumnRef(databend_common_expression::ColumnRef {
+            span: None,
+            id: 2,
+            data_type: int_dt.clone(),
+            display_name: "new_val".to_string(),
+        })
+        .as_remote_expr();
+
+        // Poisoned computed expression (`1 / 0`) proves `BlockPatch::finish` reuses
+        // `delta.computed_values` instead of re-running `Evaluator` on fallback.
+        let poison_computed = check(
+            RawExpr::FunctionCall {
+                span: None,
+                name: "divide".to_string(),
+                params: vec![],
+                args: vec![
+                    RawExpr::Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int32(1)),
+                        data_type: None,
+                    },
+                    RawExpr::Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int32(0)),
+                        data_type: None,
+                    },
+                ],
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+        .as_remote_expr();
+
+        let update_spec = InPlaceUpdateSpec {
+            payload_num_columns: 3,
+            wrap_row_id: false,
+            target_columns: vec![(0, false)],
+            matched: vec![
+                (Some(cond_delete), None),
+                (None, Some(vec![(0, new_val_expr)])),
+            ],
+            field_index_of_input_schema: HashMap::from([(0, 3)]),
+            update_columns: vec![(0, 0)],
+            computed_columns: vec![(1, poison_computed)],
+            any_columns: None,
+            cluster_key_positions: vec![],
+        };
+        let patch_spec = PatchSpec::try_create(
+            &update_spec,
+            &[int_dt.clone(), int_dt.clone()],
+            FunctionContext::default(),
+        )
+        .unwrap();
+
+        // Row 1 deleted (`op = 0`), rows 0 and 3 updated (`op = 1`), row 2 untouched.
+        let run = DataBlock::new(
+            vec![
+                row_ids(&[(5, 0), (5, 1), (5, 3)]),
+                Int32Type::from_data(vec![1, 0, 1]).into(),
+                Int32Type::from_data(vec![15, 0, 45]).into(),
+            ],
+            3,
+        );
+        let mut delta =
+            EvaluatedPatchDelta::evaluate_runs(4, 3, &patch_spec, vec![run], |pos, offsets| {
+                stored.get_by_offset(pos).take(offsets)
+            })
+            .unwrap();
+        assert_eq!(delta.deleted_offsets, vec![1]);
+        assert_eq!(delta.updated_rows.len(), 2);
+
+        // Pre-populate computed column values for updated rows [0, 3] as turbo Step 5 does.
+        delta
+            .computed_values
+            .insert(1, Int32Type::from_data(vec![150, 450]));
+
+        let patched = BlockPatch::from_delta(stored, delta)
+            .finish(&patch_spec, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(patched.updated_rows, 2);
+        assert_eq!(patched.deleted_rows, 1);
+        let out_block = patched.block.unwrap();
+        assert_eq!(int32_values(&out_block, 0), vec![15, 30, 45]);
+        assert_eq!(int32_values(&out_block, 1), vec![150, 300, 450]);
     }
 }

@@ -56,9 +56,8 @@ use opendal::Buffer;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::basic::Compression as ParquetCompression;
 
-use super::MatchedOpsResult;
 use super::PatchSpec;
-use super::block_patch::cast_column;
+use super::block_patch::EvaluatedPatchDelta;
 use super::block_patch::patch_column;
 use super::block_patch::same_value;
 use super::bloom_splice::splice_bloom_index;
@@ -68,7 +67,6 @@ use super::cow_pipeline::BatchCompletion;
 use super::cow_pipeline::ByteBudgetPermit;
 use super::cow_pipeline::MatchedBlockUploadTask;
 use super::in_place_pipeline::InPlacePatchShared;
-use super::multiple_source_rows_matched;
 use super::parquet_splice::passthrough_chunk_from_raw;
 use super::parquet_splice::splice_from_patched_column;
 use super::parquet_splice::splice_from_touched_pages;
@@ -89,6 +87,7 @@ pub(super) enum TurboPatchOutcome {
     Done(Option<MatchedBlockUploadTask>),
     Fallback {
         runs: Vec<DataBlock>,
+        pre_evaluated_delta: Option<EvaluatedPatchDelta>,
         read: BlockReadResult,
         permit: ByteBudgetPermit,
         upload_permit: ByteBudgetPermit,
@@ -115,10 +114,23 @@ pub(super) fn try_patch_turbo(
     field_levels: &mut FieldLevelsCache,
     upload_permit: ByteBudgetPermit,
 ) -> Result<TurboPatchOutcome> {
-    macro_rules! fallback {
+    macro_rules! fallback_runs {
         () => {
             return Ok(TurboPatchOutcome::Fallback {
                 runs,
+                pre_evaluated_delta: None,
+                read,
+                permit,
+                upload_permit,
+            })
+        };
+    }
+
+    macro_rules! fallback_delta {
+        ($delta:expr) => {
+            return Ok(TurboPatchOutcome::Fallback {
+                runs: Vec::new(),
+                pre_evaluated_delta: Some($delta),
                 read,
                 permit,
                 upload_permit,
@@ -141,7 +153,7 @@ pub(super) fn try_patch_turbo(
     matched_offsets.sort_unstable();
     matched_offsets.dedup();
     if *matched_offsets.last().unwrap() as usize >= origin_num_rows {
-        fallback!();
+        fallback_runs!();
     }
     let offset_to_sorted: AHashMap<u32, u32> = matched_offsets
         .iter()
@@ -155,7 +167,7 @@ pub(super) fn try_patch_turbo(
             DataItem::RawData(buf) => {
                 raw_by_col_id.insert(col_id, buf);
             }
-            DataItem::ColumnArray(_) => fallback!(),
+            DataItem::ColumnArray(_) => fallback_runs!(),
         }
     }
 
@@ -170,70 +182,44 @@ pub(super) fn try_patch_turbo(
         field_levels,
     )?
     else {
-        fallback!();
+        fallback_runs!();
     };
 
-    // 3. Evaluate matched clauses on ONLY the matched rows.
-    let mut seen_updated: AHashMap<u32, (usize, usize)> =
-        AHashMap::with_capacity(matched_offsets.len());
-    let mut updates: Vec<DataBlock> = Vec::with_capacity(runs.len());
-    for run in &runs {
-        if run.is_empty() {
-            continue;
-        }
-        let num_rows = run.num_rows();
-        let run_sorted: Vec<u32> = row_offsets(run, 0)
-            .iter()
-            .map(|o| offset_to_sorted[o])
-            .collect();
-        let mut entries = run.columns().to_vec();
-        if spec.wrap_row_id {
-            entries[0] = entries[0].to_column().wrap_nullable(None).into();
-        }
-        for &(pos, wrap_nullable) in &spec.target_columns {
-            let entry = matched_target[&pos].take(run_sorted.as_slice())?;
-            entries.push(if wrap_nullable {
-                entry.to_column().wrap_nullable(None).into()
-            } else {
-                entry
-            });
-        }
-        let MatchedOpsResult {
-            delete_row_ids,
-            updated,
-        } = spec.ops.apply(DataBlock::new(entries, num_rows))?;
-        if delete_row_ids.iter().any(|b| !b.is_empty()) {
-            fallback!();
-        }
-        if updated.is_empty() {
-            continue;
-        }
-        let chunk_idx = updates.len();
-        for (row_idx, offset) in row_offsets(&updated, 0).into_iter().enumerate() {
-            if seen_updated.insert(offset, (chunk_idx, row_idx)).is_some() {
-                return Err(multiple_source_rows_matched());
-            }
-        }
-        let values = spec
-            .update_columns
-            .iter()
-            .map(|(field, _, dt)| {
-                let e = updated.get_by_offset(spec.ops.value_position(*field));
-                Ok(cast_column(e, updated.num_rows(), dt, &spec.func_ctx)?.into())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        updates.push(DataBlock::new(values, updated.num_rows()));
+    // 3. Evaluate matched clauses once on ONLY the matched rows. Any fallback below reuses `delta`
+    //    directly in `BlockPatch` without re-running `MatchedOps::apply` or `cast_column`.
+    let mut delta = EvaluatedPatchDelta::evaluate_runs(
+        origin_num_rows,
+        matched_offsets.len(),
+        spec,
+        runs,
+        |pos, offsets| {
+            let run_sorted: Vec<u32> = offsets.iter().map(|o| offset_to_sorted[o]).collect();
+            matched_target[&pos].take(run_sorted.as_slice())
+        },
+    )?;
+    if delta.deleted_count() == origin_num_rows {
+        drop((
+            permit,
+            read,
+            old_bloom,
+            upload_permit,
+            raw_by_col_id,
+            matched_target,
+        ));
+        let logs = shared.record_full_block_deleted_logs(index.clone(), block_meta.row_count);
+        return Ok(TurboPatchOutcome::Done(Some(MatchedBlockUploadTask::Log(
+            logs,
+            BatchCompletion(None),
+        ))));
     }
-    if seen_updated.is_empty() {
+    if delta.deleted_count() > 0 {
+        fallback_delta!(delta);
+    }
+    if delta.updated_rows.is_empty() {
         return Ok(TurboPatchOutcome::Done(None));
     }
 
-    let mut updated_rows: Vec<(u32, usize, usize)> = seen_updated
-        .into_iter()
-        .map(|(off, (c, r))| (off, c, r))
-        .collect();
-    updated_rows.sort_unstable_by_key(|&(off, _, _)| off);
-    let updated_offsets: Vec<u32> = updated_rows.iter().map(|&(off, _, _)| off).collect();
+    let updated_offsets: Vec<u32> = delta.updated_rows.iter().map(|&(off, _)| off).collect();
     let updated_sorted: Vec<u32> = updated_offsets
         .iter()
         .map(|o| offset_to_sorted[o])
@@ -245,28 +231,32 @@ pub(super) fn try_patch_turbo(
     // 4. Identify changed assigned columns and compact their updated values (`updated_values`).
     let mut changed_columns = BTreeSet::new();
     let mut updated_values: HashMap<usize, Column> = HashMap::new();
-    let patch_src: Vec<RowPtr> = updated_rows
+    let patch_src: Vec<RowPtr> = delta
+        .updated_rows
         .iter()
-        .map(|&(_, c, r)| RowPtr {
-            chunk_index: c as u32,
-            row_index: r as u32,
+        .map(|&(_, ptr)| RowPtr {
+            chunk_index: ptr.chunk_idx,
+            row_index: ptr.row_idx,
         })
         .collect();
     for (k, (_, pos, dt)) in spec.update_columns.iter().enumerate() {
         let Some(old_entry) = matched_target.get(pos) else {
-            fallback!();
+            fallback_delta!(delta);
         };
-        let unchanged = updated_rows.iter().enumerate().all(|(i, &(_, c, r))| {
+        let unchanged = delta.updated_rows.iter().enumerate().all(|(i, &(_, ptr))| {
             match (
                 old_entry.index(updated_sorted[i] as usize),
-                updates[c].get_by_offset(k).index(r),
+                delta.updates[ptr.chunk_idx as usize]
+                    .get_by_offset(k)
+                    .index(ptr.row_idx as usize),
             ) {
                 (Some(old), Some(new)) => same_value(old, new),
                 _ => false,
             }
         });
         if !unchanged {
-            let patch_cols: Vec<Column> = updates
+            let patch_cols: Vec<Column> = delta
+                .updates
                 .iter()
                 .map(|u| u.get_by_offset(k).to_column())
                 .collect();
@@ -278,7 +268,6 @@ pub(super) fn try_patch_turbo(
             );
         }
     }
-    drop(updates);
 
     let mut before_on_updated: HashMap<usize, BlockEntry> = HashMap::new();
     let slice_matched = |pos: usize| -> Result<Option<BlockEntry>> {
@@ -319,7 +308,7 @@ pub(super) fn try_patch_turbo(
                 field_levels,
             )?
             else {
-                fallback!();
+                fallback_delta!(delta);
             };
             before_on_updated.extend(loaded);
         }
@@ -333,7 +322,7 @@ pub(super) fn try_patch_turbo(
                     Some(e) => e.clone(),
                     None => {
                         let Some(e) = slice_matched(c)? else {
-                            fallback!();
+                            fallback_delta!(delta);
                         };
                         before_on_updated.insert(c, e.clone());
                         e
@@ -358,6 +347,7 @@ pub(super) fn try_patch_turbo(
                 _ => false,
             });
             eval_entries[*pos] = BlockEntry::Column(value.clone());
+            delta.computed_values.insert(*pos, value.clone());
             if !unchanged {
                 changed_columns.insert(*pos);
                 updated_values.insert(*pos, value);
@@ -422,7 +412,7 @@ pub(super) fn try_patch_turbo(
         let Some(origin_part) = block_meta.partition_stats.as_ref().filter(|p| {
             p.partition_key_id.is_some() && p.partition_key_id == cluster_stats_gen.partition_key_id
         }) else {
-            fallback!();
+            fallback_delta!(delta);
         };
         let touched = cluster_stats_gen
             .partition_key_index
@@ -446,7 +436,7 @@ pub(super) fn try_patch_turbo(
                 },
             )?
         {
-            fallback!();
+            fallback_delta!(delta);
         }
     }
 
@@ -458,7 +448,7 @@ pub(super) fn try_patch_turbo(
         .collect();
     if !changed_cluster.is_empty() {
         if !cluster_stats_gen.matches_origin_cluster_key(block_meta.cluster_stats.as_ref()) {
-            fallback!();
+            fallback_delta!(delta);
         }
         if evaluated_cluster_keys_changed(
             cluster_stats_gen,
@@ -476,7 +466,7 @@ pub(super) fn try_patch_turbo(
                 Ok(Some((b, a)))
             },
         )? {
-            fallback!();
+            fallback_delta!(delta);
         }
     }
     drop((matched_target, before_on_updated));
@@ -496,7 +486,7 @@ pub(super) fn try_patch_turbo(
             rebuild_columns.insert(pos);
             missing_columns.insert(pos);
         } else if present < leaves.len() {
-            fallback!();
+            fallback_delta!(delta);
         }
     }
 
@@ -521,14 +511,14 @@ pub(super) fn try_patch_turbo(
         if !rebuild_columns.contains(&pos) {
             for (j, &(col_id, _)) in leaves.iter().enumerate() {
                 let Some(ColumnMeta::Parquet(sm)) = block_meta.col_metas.get(&col_id) else {
-                    fallback!();
+                    fallback_delta!(delta);
                 };
                 let Some(pre) = passthrough_chunk_from_raw(
                     &raw_by_col_id[&col_id],
                     pq_comp,
                     sm.num_values as i64,
                 ) else {
-                    fallback!();
+                    fallback_delta!(delta);
                 };
                 passthrough_leaves.insert(lo + j, pre);
                 if let Some(st) = block_meta.col_stats.get(&col_id) {
@@ -591,7 +581,7 @@ pub(super) fn try_patch_turbo(
             field_levels,
         )?
         else {
-            fallback!();
+            fallback_delta!(delta);
         };
         d
     };
@@ -612,7 +602,7 @@ pub(super) fn try_patch_turbo(
             )
         } else {
             let Some(e) = full_decoded.remove(&pos) else {
-                fallback!();
+                fallback_delta!(delta);
             };
             e
         };
@@ -692,7 +682,7 @@ pub(super) fn try_patch_turbo(
         bloom_location,
     )?
     else {
-        fallback!();
+        fallback_delta!(delta);
     };
     let mut column_distinct_count = spliced_bloom.column_distinct_count;
 
@@ -768,7 +758,14 @@ pub(super) fn try_patch_turbo(
         passthrough_leaves,
         encoded_fields,
     )?;
-    drop((permit, read, raw_by_col_id, rebuilt_full, updated_values));
+    drop((
+        permit,
+        read,
+        raw_by_col_id,
+        rebuilt_full,
+        updated_values,
+        delta,
+    ));
 
     let col_metas = column_parquet_metas(&metadata, &shared.stored_schema)?;
     let buffer = Buffer::from(payload);

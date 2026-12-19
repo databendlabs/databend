@@ -373,8 +373,14 @@ impl MutationInPlace {
                 let width = compute_in_place_prefetch_width(max_threads, max_io, is_remote);
                 pipeline.resize(width, true)?;
                 let items = (0..width)
-                    .map(|_| TransformInPlacePrefetch::into_pipe_item(shared.clone()))
-                    .collect();
+                    .map(|_| {
+                        TransformInPlacePrefetch::try_into_pipe_item(
+                            shared.clone(),
+                            &self.spec,
+                            func_ctx.clone(),
+                        )
+                    })
+                    .collect::<Result<_>>()?;
                 pipeline.add_pipe(Pipe::create(width, width, items));
                 pipeline.resize(max_threads, true)?;
                 let items = (0..max_threads)
