@@ -22,7 +22,6 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::sorts::SortedBlockIterator;
-use databend_common_pipeline_transforms::traits::Location;
 use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
 use parquet::file::metadata::RowGroupMetaData;
@@ -30,7 +29,6 @@ use parquet::file::metadata::RowGroupMetaData;
 use crate::pipelines::processors::transforms::DataProcessorStrategy;
 use crate::sessions::QueryContext;
 use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataWriter;
@@ -83,13 +81,13 @@ struct PartitionFileWriter {
 }
 
 impl PartitionFileWriter {
-    fn create(prefix: &str, writer_pool_bytes: usize) -> Result<Self> {
+    fn create(prefix: &str) -> Result<Self> {
         let data_operator = DataOperator::instance();
         let target = SpillTarget::from_storage_params(data_operator.spill_params());
         let operator = data_operator.spill_operator();
         let buffer_pool = SpillsBufferPool::instance();
         let path = format!("{}/{}", prefix, GlobalUniq::unique());
-        let writer = buffer_pool.writer(operator, path.clone(), writer_pool_bytes, target)?;
+        let writer = buffer_pool.writer(operator, path.clone(), target)?;
         Ok(Self {
             path,
             writer,
@@ -136,14 +134,7 @@ impl PartitionFileWriter {
             "partition file closed"
         );
 
-        if bytes_written > 0 {
-            SpillAdapter::add_spill_file(
-                ctx,
-                Location::Remote(path.clone()),
-                Layout::Parquet,
-                bytes_written,
-            );
-        }
+        ctx.add_split_spill_file(&path, Layout::Parquet, bytes_written);
 
         Ok(PartitionFileReader {
             path,
@@ -240,14 +231,13 @@ impl PartitionSlot {
         &mut self,
         ctx: &Arc<QueryContext>,
         prefix: &str,
-        writer_pool_bytes: usize,
         run: SortedBlockIterator,
     ) -> Result<()> {
         log::debug!(id = self.id; "spill new run");
 
         match &mut self.state {
             PartitionSpillState::Empty => {
-                let mut writer = PartitionFileWriter::create(prefix, writer_pool_bytes)?;
+                let mut writer = PartitionFileWriter::create(prefix)?;
                 let row_group_count = writer.write_run(run)?;
                 if row_group_count >= MAX_ROW_GROUPS_PER_FILE {
                     let reader = writer.close(ctx)?;
@@ -292,7 +282,6 @@ impl PartitionSlot {
 pub(super) struct WindowPartitionBuffer {
     ctx: Arc<QueryContext>,
     prefix: String,
-    writer_pool_bytes: usize,
     partitions: Vec<PartitionSlot>,
     memory_settings: MemorySettings,
     min_row_group_size: usize,
@@ -305,7 +294,6 @@ impl WindowPartitionBuffer {
     pub fn new(
         ctx: Arc<QueryContext>,
         prefix: String,
-        writer_pool_bytes: usize,
         num_partitions: usize,
         sort_block_size: usize,
         memory_settings: MemorySettings,
@@ -314,7 +302,6 @@ impl WindowPartitionBuffer {
         Ok(Self {
             ctx,
             prefix,
-            writer_pool_bytes,
             partitions,
             memory_settings,
             min_row_group_size: 10 * 1024 * 1024,
@@ -365,7 +352,7 @@ impl WindowPartitionBuffer {
                 partition.spilled_size += written_size(&blocks);
                 let blocks = concat_data_blocks(blocks, self.sort_block_size)?;
                 let run = strategy.sort_run(blocks, spilled_size)?;
-                partition.spill_blocks(&self.ctx, &self.prefix, self.writer_pool_bytes, run)?;
+                partition.spill_blocks(&self.ctx, &self.prefix, run)?;
                 return Ok(());
             }
 
@@ -387,7 +374,7 @@ impl WindowPartitionBuffer {
             partition.spilled_size += written_size(&blocks);
             let blocks = concat_data_blocks(blocks, self.sort_block_size)?;
             let run = strategy.sort_run(blocks, spilled_size)?;
-            partition.spill_blocks(&self.ctx, &self.prefix, self.writer_pool_bytes, run)?;
+            partition.spill_blocks(&self.ctx, &self.prefix, run)?;
         } else {
             self.can_spill = false;
         }
@@ -407,7 +394,7 @@ impl WindowPartitionBuffer {
         let spilled = p.spilled_size;
         p.spilled_size += written_size(&blocks);
         let run = strategy.sort_run(concat_data_blocks(blocks, self.sort_block_size)?, spilled)?;
-        p.spill_blocks(&self.ctx, &self.prefix, self.writer_pool_bytes, run)
+        p.spill_blocks(&self.ctx, &self.prefix, run)
     }
 
     pub fn restore_partition(
@@ -496,14 +483,8 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(64 * 1024)
             .build();
-        let mut buffer = WindowPartitionBuffer::new(
-            ctx.clone(),
-            ctx.query_id_spill_prefix(),
-            4 * 1024 * 1024,
-            1,
-            1024,
-            memory,
-        )?;
+        let mut buffer =
+            WindowPartitionBuffer::new(ctx.clone(), ctx.query_id_spill_prefix(), 1, 1024, memory)?;
         buffer.min_row_group_size = 1;
 
         let blocks = (0..rows as usize)
@@ -575,14 +556,8 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(spill_unit)
             .build();
-        let mut buffer = WindowPartitionBuffer::new(
-            ctx.clone(),
-            ctx.query_id_spill_prefix(),
-            4 * 1024 * 1024,
-            1,
-            1024,
-            memory,
-        )?;
+        let mut buffer =
+            WindowPartitionBuffer::new(ctx.clone(), ctx.query_id_spill_prefix(), 1, 1024, memory)?;
         buffer.min_row_group_size = spill_unit;
 
         let mut added = 0;
@@ -657,14 +632,8 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(usize::MAX)
             .build();
-        let mut buffer = WindowPartitionBuffer::new(
-            ctx.clone(),
-            ctx.query_id_spill_prefix(),
-            4 * 1024 * 1024,
-            1,
-            1024,
-            memory,
-        )?;
+        let mut buffer =
+            WindowPartitionBuffer::new(ctx.clone(), ctx.query_id_spill_prefix(), 1, 1024, memory)?;
         buffer.min_row_group_size = 1;
         buffer.add_data_block(0, block.clone());
         buffer.spill(&strategy)?;

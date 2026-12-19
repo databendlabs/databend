@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::io::Write;
 use std::ops::Range;
@@ -19,9 +20,6 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::PoisonError;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -31,7 +29,11 @@ use arrow_schema::Schema;
 use bytes::Bytes;
 use bytes::BytesMut;
 use databend_common_base::base::GlobalInstance;
+use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::Runtime;
+use databend_common_base::runtime::ThreadTracker;
+use databend_common_base::runtime::TrackingPayload;
+use databend_common_base::runtime::UnlimitedFuture;
 use databend_common_base::runtime::spawn;
 use databend_common_config::SpillConfig;
 use databend_common_exception::ErrorCode;
@@ -47,10 +49,11 @@ use databend_common_storages_parquet::parquet_reader::row_group::get_ranges;
 use databend_storages_common_blocks::trusted_utf8_schema;
 use fastrace::Span;
 use fastrace::future::FutureExt;
+use futures::StreamExt;
+use futures::future::try_join_all;
+use futures::stream::FuturesUnordered;
 use opendal::Buffer;
-use opendal::Metadata;
 use opendal::Operator;
-use opendal::Writer;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
@@ -64,7 +67,25 @@ use parquet::file::properties::WriterProperties;
 
 use super::record_read_profile;
 use super::record_write_profile;
+/// The size of a write buffer, and of the objects a spill file is split into.
 const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+
+/// The object that stores chunk `index` of the spill file `path`.
+///
+/// Every object but the last one holds `CHUNK_SIZE` bytes, so a file offset maps to its object
+/// without extra metadata. A multipart upload would keep the latest chunks in memory until more
+/// data arrives, while an object of its own releases its chunk as soon as it is uploaded.
+pub(super) fn spill_object_path(path: &str, index: usize) -> String {
+    match index {
+        0 => path.to_string(),
+        _ => format!("{path}.{index}"),
+    }
+}
+
+/// The objects of the spill file `path` of `size` bytes.
+pub fn spill_object_paths(path: &str, size: usize) -> impl Iterator<Item = String> + '_ {
+    (0..size.div_ceil(CHUNK_SIZE)).map(move |index| spill_object_path(path, index))
+}
 
 #[derive(Clone, Copy)]
 pub enum SpillTarget {
@@ -87,83 +108,70 @@ impl SpillTarget {
 
 pub struct SpillsBufferPool {
     _runtime: Arc<Runtime>,
-    working_queue: async_channel::Sender<BufferOperator>,
+    working_queue: async_channel::Sender<QueryOperator>,
+    upload_slots: Arc<UploadSlots>,
 }
 
-struct MemoryPool {
-    available_buffers: async_channel::Receiver<BytesMut>,
-    available_buffers_tx: async_channel::Sender<BytesMut>,
-    allocated_chunks: AtomicUsize,
-    max_chunks: usize,
-    blocking_nanos: AtomicU64,
-    blocking_count: AtomicU64,
+/// The chunks that may be uploading at the same time, shared by all spill writers of the process.
+///
+/// A writer also owns the chunk it is filling. That chunk is not limited here: operators keep many
+/// files open, and they would wait for each other forever if their partial chunks used up the limit.
+/// Chunks that are uploading always finish, so waiting for one of them is safe.
+struct UploadSlots {
+    free_tx: async_channel::Sender<()>,
+    free_rx: async_channel::Receiver<()>,
 }
 
-impl MemoryPool {
-    fn create(pool_bytes: usize) -> Arc<Self> {
-        let (available_buffers_tx, available_buffers) = async_channel::unbounded();
-        let max_chunks = (pool_bytes / CHUNK_SIZE).max(1);
-
-        Arc::new(Self {
-            available_buffers,
-            available_buffers_tx,
-            allocated_chunks: AtomicUsize::new(0),
-            max_chunks,
-            blocking_nanos: AtomicU64::new(0),
-            blocking_count: AtomicU64::new(0),
-        })
+impl UploadSlots {
+    fn create(upload_bytes: usize) -> Arc<Self> {
+        let (free_tx, free_rx) = async_channel::unbounded();
+        let slots = Arc::new(Self { free_tx, free_rx });
+        for _ in 0..(upload_bytes / CHUNK_SIZE).max(1) {
+            slots.release();
+        }
+        slots
     }
 
-    fn alloc_buffer(&self) -> io::Result<BytesMut> {
-        if let Ok(buf) = self.available_buffers.try_recv() {
-            return Ok(buf);
-        }
-
-        let allocated = self.allocated_chunks.fetch_add(1, Ordering::AcqRel);
-        if allocated < self.max_chunks {
-            return Ok(BytesMut::with_capacity(CHUNK_SIZE));
-        }
-
-        self.allocated_chunks.fetch_sub(1, Ordering::AcqRel);
-
-        let start = Instant::now();
-        let result = match self.available_buffers.recv_blocking() {
-            Ok(buf) => Ok(buf),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "memory pool is closed",
-            )),
-        };
-        self.blocking_nanos
-            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        self.blocking_count.fetch_add(1, Ordering::Relaxed);
-        result
+    fn acquire(self: &Arc<Self>) -> UploadSlot {
+        self.free_rx.recv_blocking().expect("slots own the sender");
+        UploadSlot(self.clone())
     }
 
-    fn release_buffer(&self, buffer: BytesMut) {
-        if self.available_buffers_tx.try_send(buffer).is_err() {
-            unreachable!("MemoryPool available_buffers need unbounded.");
-        }
+    fn release(&self) {
+        self.free_tx.try_send(()).expect("slots are unbounded");
     }
 }
 
-impl Drop for MemoryPool {
+struct UploadSlot(Arc<UploadSlots>);
+
+impl Drop for UploadSlot {
     fn drop(&mut self) {
-        let blocking_count = self.blocking_count.load(Ordering::Relaxed);
-        if blocking_count > 0 {
-            let blocking_nanos = self.blocking_nanos.load(Ordering::Relaxed);
-            log::debug!(
-                "spill writer memory pool alloc blocked {} times, total {:.2}ms",
-                blocking_count,
-                blocking_nanos as f64 / 1_000_000.0,
-            );
-        }
+        self.0.release();
     }
+}
+
+/// A chunk on its way to the storage. Dropping it frees its memory, then its slot.
+struct UploadChunk {
+    data: Bytes,
+    _slot: UploadSlot,
+}
+
+/// Memory for uploading chunks. It has to hold what the network sends during one upload: about
+/// 100 ms for a chunk of 4 MiB on S3. Nodes with more CPUs have more bandwidth, and more threads
+/// that spill.
+fn upload_memory(num_cpus: usize) -> usize {
+    const MIN_BYTES: usize = 200 * 1024 * 1024;
+    const BYTES_PER_CPU: usize = 25 * 1024 * 1024;
+
+    num_cpus.saturating_mul(BYTES_PER_CPU).max(MIN_BYTES)
 }
 
 impl SpillsBufferPool {
-    pub fn init(config: &SpillConfig) -> Result<()> {
-        GlobalInstance::set(SpillsBufferPool::create(config.buffer_pool_workers)?);
+    pub fn init(config: &SpillConfig, num_cpus: usize) -> Result<()> {
+        GlobalInstance::set(SpillsBufferPool::create(
+            config.buffer_pool_workers,
+            upload_memory(num_cpus),
+        )?);
         Ok(())
     }
 
@@ -171,7 +179,7 @@ impl SpillsBufferPool {
         GlobalInstance::get()
     }
 
-    pub fn create(workers: usize) -> Result<Arc<SpillsBufferPool>> {
+    pub fn create(workers: usize, upload_bytes: usize) -> Result<Arc<SpillsBufferPool>> {
         let runtime = Arc::new(Runtime::with_worker_threads(
             workers,
             Some("spill-worker".to_owned()),
@@ -180,13 +188,18 @@ impl SpillsBufferPool {
         let (working_tx, working_rx) = async_channel::unbounded();
 
         for _ in 0..workers {
-            let working_queue: async_channel::Receiver<BufferOperator> = working_rx.clone();
+            let working_queue: async_channel::Receiver<QueryOperator> = working_rx.clone();
             runtime.spawn(
                 async_backtrace::location!(String::from("async_buffer")).frame(async move {
                     let mut background = Background::create();
-                    while let Ok(op) = working_queue.recv().await {
+                    while let Ok(QueryOperator { op, payload }) = working_queue.recv().await {
                         let span = Span::enter_with_parent("Background::recv", op.span());
-                        background.recv(op).in_span(span).await;
+                        // The spawned task inherits the payload.
+                        ThreadTracker::tracking_future_with_payload(
+                            background.recv(op).in_span(span),
+                            Some(payload),
+                        )
+                        .await;
                     }
                 }),
             );
@@ -195,68 +208,50 @@ impl SpillsBufferPool {
         Ok(Arc::new(SpillsBufferPool {
             _runtime: runtime,
             working_queue: working_tx,
+            upload_slots: UploadSlots::create(upload_bytes),
         }))
     }
 
+    /// Run `op` in the background, and charge its memory to the query of the current thread.
     pub(crate) fn operator(&self, op: BufferOperator) {
+        let payload = Arc::new(TrackingPayload {
+            // These become the scan and write bytes of the query log, which do not include spills.
+            io_stats: None,
+            ..ThreadTracker::new_tracking_payload()
+        });
         self.working_queue
-            .try_send(op)
+            .try_send(QueryOperator { op, payload })
             .expect("Buffer pool working queue need unbounded.");
-    }
-
-    pub fn buffer_write(self: &Arc<Self>, writer: Writer, pool_bytes: usize) -> BufferWriter {
-        let (buffer_tx, buffer_rx) = async_channel::unbounded::<Bytes>();
-        let memory_pool = MemoryPool::create(pool_bytes);
-
-        let response = BufferOperatorResp::pending();
-
-        self.operator(BufferOperator::WriterTask(BufferWriterTaskOperator {
-            writer,
-            buffer_rx,
-            response: response.clone(),
-            memory_pool: memory_pool.clone(),
-            span: Span::enter_with_local_parent("BufferWriterTask"),
-        }));
-
-        BufferWriter {
-            buffer_tx,
-            current_bytes: None,
-            memory_pool,
-            response,
-        }
     }
 
     pub fn writer(
         self: &Arc<Self>,
         op: Operator,
         path: String,
-        pool_bytes: usize,
         target: SpillTarget,
     ) -> Result<SpillsDataWriter> {
-        let writer = self.buffer_writer(op, path, pool_bytes)?;
+        let writer = self.buffer_writer(op, path);
         Ok(SpillsDataWriter::create(writer, target))
     }
 
-    pub(super) fn buffer_writer(
-        self: &Arc<Self>,
-        op: Operator,
-        path: String,
-        pool_bytes: usize,
-    ) -> Result<BufferWriter> {
-        let pending_response = BufferOperatorResp::pending();
+    pub(super) fn buffer_writer(&self, op: Operator, path: String) -> BufferWriter {
+        let (buffer_tx, buffer_rx) = async_channel::unbounded();
+        let response = BufferOperatorResp::pending();
 
-        let operator = BufferOperator::CreateWriter(CreateWriterOperator {
-            span: Span::enter_with_local_parent("CreateWriterOperator"),
+        self.operator(BufferOperator::WriterTask(BufferWriterTaskOperator {
             op,
             path,
-            response: pending_response.clone(),
-        });
+            buffer_rx,
+            response: response.clone(),
+            span: Span::enter_with_local_parent("BufferWriterTask"),
+        }));
 
-        self.working_queue
-            .try_send(operator)
-            .expect("Buffer pool working queue need unbounded.");
-
-        Ok(self.buffer_write(pending_response.wait_and_take()?, pool_bytes))
+        BufferWriter {
+            buffer_tx,
+            current_bytes: None,
+            upload_slots: self.upload_slots.clone(),
+            response,
+        }
     }
 
     pub fn reader(
@@ -279,16 +274,17 @@ impl SpillsBufferPool {
         )
     }
 
+    /// Read the whole spill file stored in the objects `paths`.
     pub(super) fn read_buffer(
         &self,
         op: Operator,
-        path: String,
+        paths: Vec<String>,
     ) -> async_channel::Receiver<Result<Buffer>> {
         let (sender, receiver) = async_channel::bounded(1);
         self.operator(BufferOperator::ReadBuffer(ReadBufferOperator {
             span: Span::enter_with_local_parent("ReadBuffer"),
             op,
-            path,
+            paths,
             sender,
         }));
         receiver
@@ -318,17 +314,26 @@ impl SpillsBufferPool {
 
 pub struct BufferWriter {
     current_bytes: Option<BytesMut>,
-    memory_pool: Arc<MemoryPool>,
-    buffer_tx: async_channel::Sender<Bytes>,
-    response: Arc<BufferOperatorResp<io::Result<Metadata>>>,
+    upload_slots: Arc<UploadSlots>,
+    buffer_tx: async_channel::Sender<UploadChunk>,
+    response: Arc<BufferOperatorResp<io::Result<usize>>>,
 }
 
 impl BufferWriter {
-    pub fn close(mut self) -> io::Result<Metadata> {
+    fn upload(&self, chunk: BytesMut) -> io::Result<()> {
+        let chunk = UploadChunk {
+            data: chunk.freeze(),
+            _slot: self.upload_slots.acquire(),
+        };
+        self.buffer_tx
+            .try_send(chunk)
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    /// Wait until all objects are written, and return the file size.
+    pub fn close(mut self) -> io::Result<usize> {
         if let Some(b) = self.current_bytes.take() {
-            if self.buffer_tx.try_send(b.freeze()).is_err() {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
+            self.upload(b)?;
         }
 
         self.buffer_tx.close();
@@ -363,33 +368,25 @@ impl io::Write for BufferWriter {
 
         let mut current_bytes = match self.current_bytes.take() {
             Some(bytes) => bytes,
-            None => self.memory_pool.alloc_buffer()?,
+            None => BytesMut::with_capacity(CHUNK_SIZE),
         };
 
         let mut written = 0;
         let mut remaining = buf;
         while !remaining.is_empty() {
-            let mut available_space = current_bytes.capacity() - current_bytes.len();
-
-            if available_space == 0 {
-                if self.buffer_tx.try_send(current_bytes.freeze()).is_err() {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-
-                current_bytes = self.memory_pool.alloc_buffer()?;
-                available_space = current_bytes.capacity() - current_bytes.len();
+            if current_bytes.len() == CHUNK_SIZE {
+                self.upload(current_bytes)?;
+                current_bytes = BytesMut::with_capacity(CHUNK_SIZE);
             }
 
-            let to_write = std::cmp::min(remaining.len(), available_space);
+            let to_write = remaining.len().min(CHUNK_SIZE - current_bytes.len());
             current_bytes.extend_from_slice(&remaining[..to_write]);
             written += to_write;
             remaining = &remaining[to_write..];
         }
 
-        if current_bytes.capacity() - current_bytes.len() == 0 {
-            if self.buffer_tx.try_send(current_bytes.freeze()).is_err() {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
+        if current_bytes.len() == CHUNK_SIZE {
+            self.upload(current_bytes)?;
         } else {
             self.current_bytes = Some(current_bytes);
         }
@@ -399,15 +396,6 @@ impl io::Write for BufferWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         self.last_error()
-    }
-}
-
-impl Drop for BufferWriter {
-    fn drop(&mut self) {
-        if let Some(mut b) = self.current_bytes.take() {
-            b.clear();
-            self.memory_pool.release_buffer(b);
-        }
     }
 }
 
@@ -552,8 +540,8 @@ impl SpillsDataWriter {
                 let start = Instant::now();
                 writer.writer.flush()?;
                 let row_groups = writer.writer.flushed_row_groups().to_vec();
-                let bytes_written = writer.writer.bytes_written();
-                writer.writer.into_inner()?.close()?;
+                // The size of all objects, with the parquet footer that `into_inner` writes.
+                let bytes_written = writer.writer.into_inner()?.close()?;
                 write_duration += start.elapsed();
                 record_write_profile(target, write_duration, bytes_written);
                 Ok((bytes_written, row_groups))
@@ -672,17 +660,10 @@ impl SpillsDataReader {
     }
 }
 
-pub struct CreateWriterOperator {
-    span: Span,
-    op: Operator,
-    path: String,
-    response: Arc<BufferOperatorResp<opendal::Result<Writer>>>,
-}
-
 pub struct ReadBufferOperator {
     span: Span,
     op: Operator,
-    path: String,
+    paths: Vec<String>,
     sender: async_channel::Sender<Result<Buffer>>,
 }
 
@@ -697,10 +678,10 @@ pub struct FetchOperator {
 
 pub struct BufferWriterTaskOperator {
     span: Span,
-    writer: Writer,
-    buffer_rx: async_channel::Receiver<Bytes>,
-    memory_pool: Arc<MemoryPool>,
-    response: Arc<BufferOperatorResp<io::Result<Metadata>>>,
+    op: Operator,
+    path: String,
+    buffer_rx: async_channel::Receiver<UploadChunk>,
+    response: Arc<BufferOperatorResp<io::Result<usize>>>,
 }
 
 pub struct FetchedRowGroup {
@@ -752,7 +733,6 @@ impl<T> BufferOperatorResp<T> {
 
 pub enum BufferOperator {
     WriterTask(BufferWriterTaskOperator),
-    CreateWriter(CreateWriterOperator),
     Fetch(FetchOperator),
     ReadBuffer(ReadBufferOperator),
     ReaderTask(ReaderTaskOperator),
@@ -762,11 +742,34 @@ impl BufferOperator {
     fn span(&self) -> &Span {
         match self {
             BufferOperator::WriterTask(op) => &op.span,
-            BufferOperator::CreateWriter(op) => &op.span,
             BufferOperator::Fetch(op) => &op.span,
             BufferOperator::ReadBuffer(op) => &op.span,
             BufferOperator::ReaderTask(op) => &op.span,
         }
+    }
+}
+
+struct QueryOperator {
+    op: BufferOperator,
+    payload: Arc<TrackingPayload>,
+}
+
+/// Run a background task of a query.
+///
+/// Its memory is charged to the query, but it neither waits nor fails at a memory limit: it would
+/// block a worker that all queries share, and the memory it holds is only freed when it goes on.
+/// The query hits the limit on its own threads.
+fn spawn_task<F>(task: F)
+where F: Future<Output = ()> + Send + 'static {
+    spawn(UnlimitedFuture::create(task));
+}
+
+/// Return a panic as an error. The query would wait forever for the result of a task that is gone,
+/// or take the end of its channel for the end of the file.
+async fn catch_panic<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
+    match CatchUnwindFuture::create(task).await {
+        Ok(result) => result,
+        Err(cause) => Err(cause.with_context("spill task panicked")),
     }
 }
 
@@ -780,42 +783,40 @@ impl Background {
     pub async fn recv(&mut self, op: BufferOperator) {
         match op {
             BufferOperator::WriterTask(op) => {
-                spawn(
+                spawn_task(
                     async_backtrace::location!(String::from("writer_task"))
                         .frame(async move { writer_task_loop(op).await }),
                 );
             }
-            BufferOperator::CreateWriter(op) => {
-                spawn(
-                    async_backtrace::location!(String::from("create_writer_task")).frame(
-                        async move {
-                            let writer = op.op.writer(&op.path).await;
-                            op.response.done(writer);
-                        },
-                    ),
-                );
-            }
             BufferOperator::ReadBuffer(op) => {
-                spawn(
+                spawn_task(
                     async_backtrace::location!(String::from("read_buffer")).frame(async move {
                         if !op.sender.is_closed() {
-                            let result = op.op.read(&op.path).await.map_err(ErrorCode::from);
+                            let reads = op.paths.iter().map(|path| read_object(&op.op, path));
+                            let result = catch_panic(try_join_all(reads))
+                                .await
+                                .map(|objects| objects.into_iter().collect());
                             let _ = op.sender.send(result).await;
                         }
                     }),
                 );
             }
             BufferOperator::Fetch(op) => {
-                spawn(
+                spawn_task(
                     async_backtrace::location!(String::from("fetch_task")).frame(async move {
-                        let res =
-                            get_ranges(&op.fetch_ranges, &op.settings, &op.location, &op.op).await;
-                        op.response.done(res.map(|(chunks, _)| chunks));
+                        let res = catch_panic(read_ranges(
+                            &op.fetch_ranges,
+                            &op.settings,
+                            &op.location,
+                            &op.op,
+                        ))
+                        .await;
+                        op.response.done(res);
                     }),
                 );
             }
             BufferOperator::ReaderTask(op) => {
-                spawn(
+                spawn_task(
                     async_backtrace::location!(String::from("reader_task"))
                         .frame(async move { reader_task_loop(op).await }),
                 );
@@ -824,45 +825,118 @@ impl Background {
     }
 }
 
-async fn writer_task_loop(mut op: BufferWriterTaskOperator) {
-    let mut has_error = false;
-    while let Ok(buf) = op.buffer_rx.recv().await {
-        if !buf.is_empty()
-            && let Err(e) = op.writer.write(buf.clone()).await
-        {
-            has_error = true;
-            op.buffer_rx.close();
-            op.response.done(Err(io::Error::from(e)));
-        }
+async fn writer_task_loop(op: BufferWriterTaskOperator) {
+    let result = catch_panic(async { Ok(write_objects(&op).await) })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result.map_err(io::Error::from));
 
-        let mut release_buf = Some(buf);
+    if result.is_err() {
+        op.buffer_rx.close();
+    }
+    op.response.done(result);
 
-        while let Some(buf) = release_buf.take() {
-            let buf = match buf.try_into_mut() {
-                Ok(mut b) if b.capacity() == CHUNK_SIZE => {
-                    b.clear();
-                    b
+    // The writer keeps the channel alive, so free the chunks left behind by an error here.
+    while op.buffer_rx.try_recv().is_ok() {}
+}
+
+/// Write each chunk to an object of its own. Uploads run concurrently, limited by the upload slots
+/// that the chunks hold.
+async fn write_objects(op: &BufferWriterTaskOperator) -> opendal::Result<usize> {
+    let mut size = 0;
+    let mut objects = 0;
+    let mut finished = false;
+    let mut uploads = FuturesUnordered::new();
+
+    while !finished || !uploads.is_empty() {
+        tokio::select! {
+            Some(uploaded) = uploads.next() => uploaded?,
+            chunk = op.buffer_rx.recv(), if !finished => match chunk {
+                Ok(chunk) => {
+                    size += chunk.data.len();
+                    let path = spill_object_path(&op.path, objects);
+                    objects += 1;
+                    uploads.push(async move {
+                        let result = op.op.write(&path, chunk.data.clone()).await;
+                        // Keep the slot until the upload ends.
+                        drop(chunk);
+                        result.map(|_| ())
+                    });
                 }
-                _ => {
-                    log::warn!("Failed to recycle buffer, creating new one");
-                    BytesMut::with_capacity(CHUNK_SIZE)
-                }
-            };
-
-            op.memory_pool.release_buffer(buf);
-
-            if has_error {
-                release_buf = op.buffer_rx.try_recv().ok();
-            }
-        }
-
-        if has_error {
-            return;
+                Err(_) => finished = true,
+            },
         }
     }
 
-    op.response
-        .done(op.writer.close().await.map_err(io::Error::from));
+    Ok(size)
+}
+
+/// Read an object into one buffer.
+///
+/// The buffers of the HTTP response are allocated by the task of the connection, which belongs to
+/// no query, and they can be larger than the data in them. So they are not kept.
+async fn read_object(op: &Operator, path: &str) -> Result<Bytes> {
+    let mut data = Vec::with_capacity(CHUNK_SIZE);
+    op.reader(path).await?.read_into(&mut data, ..).await?;
+    data.shrink_to_fit();
+    Ok(data.into())
+}
+
+/// Read ranges of a spill file from the objects that store them.
+async fn read_ranges(
+    ranges: &[Range<u64>],
+    settings: &ReadSettings,
+    location: &str,
+    op: &Operator,
+) -> Result<Vec<Bytes>> {
+    let mut objects = BTreeMap::<usize, Vec<Range<u64>>>::new();
+    for range in ranges {
+        for (index, part) in split_range(range) {
+            objects.entry(index).or_default().push(part);
+        }
+    }
+
+    let reads = objects.into_iter().map(|(index, parts)| async move {
+        let path = spill_object_path(location, index);
+        let (parts, _) = get_ranges(&parts, settings, &path, op).await?;
+        Result::Ok((index, parts.into_iter()))
+    });
+    let mut objects = try_join_all(reads)
+        .await?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+
+    // The parts of an object are in the order of `ranges`.
+    let mut next_part = |index| objects.get_mut(&index).and_then(Iterator::next).unwrap();
+    Ok(ranges
+        .iter()
+        .map(|range| {
+            let mut parts = split_range(range);
+            match (parts.next(), parts.next()) {
+                (None, _) => Bytes::new(),
+                (Some((index, _)), None) => next_part(index),
+                _ => {
+                    let mut buf = BytesMut::with_capacity((range.end - range.start) as usize);
+                    for (index, _) in split_range(range) {
+                        buf.extend_from_slice(&next_part(index));
+                    }
+                    buf.freeze()
+                }
+            }
+        })
+        .collect())
+}
+
+/// Split a range of a spill file into the ranges of its objects.
+fn split_range(range: &Range<u64>) -> impl Iterator<Item = (usize, Range<u64>)> + use<> {
+    const OBJECT_SIZE: u64 = CHUNK_SIZE as u64;
+
+    let Range { start, end } = *range;
+    (start / OBJECT_SIZE..end.div_ceil(OBJECT_SIZE)).map(move |index| {
+        let offset = index * OBJECT_SIZE;
+        let part = start.max(offset) - offset..end.min(offset + OBJECT_SIZE) - offset;
+        (index as usize, part)
+    })
 }
 
 async fn reader_task_loop(op: ReaderTaskOperator) {
@@ -870,7 +944,8 @@ async fn reader_task_loop(op: ReaderTaskOperator) {
         let result = async {
             let rg_core = RowGroupCore::new(row_group_meta.clone(), None);
             let ranges = rg_core.fetch_ranges(&ProjectionMask::all());
-            let (chunks, _) = get_ranges(&ranges, &op.settings, &op.location, &op.op).await?;
+            let chunks =
+                catch_panic(read_ranges(&ranges, &op.settings, &op.location, &op.op)).await?;
             let read_bytes = chunks.iter().map(|c| c.len()).sum::<usize>();
             Ok(FetchedRowGroup {
                 metadata: row_group_meta,
@@ -893,6 +968,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use arrow_schema::DataType as ArrowDataType;
+    use databend_common_base::runtime::MemStat;
     use databend_common_base::runtime::spawn;
     use databend_common_expression::Column;
     use databend_common_expression::DataField;
@@ -909,6 +985,10 @@ mod tests {
     use databend_common_expression::types::StringType;
     use databend_common_expression::types::VariantType;
     use opendal::Operator;
+    use opendal::layers::HttpClientLayer;
+    use opendal::raw::HttpBody;
+    use opendal::raw::HttpClient;
+    use opendal::raw::HttpFetch;
 
     use super::*;
 
@@ -918,73 +998,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_buffer_writer_lazy_init() {
-        let pool = SpillsBufferPool::create(2).unwrap();
-        let operator = create_test_operator().unwrap();
-        let writer = operator.writer("lazy_init_file").await.unwrap();
-
-        let mut buffer_writer = pool.buffer_write(writer, 2 * CHUNK_SIZE);
-        assert_eq!(
-            buffer_writer
-                .memory_pool
-                .allocated_chunks
-                .load(Ordering::Relaxed),
-            0
-        );
-
-        buffer_writer.write_all(b"lazy init").unwrap();
-        assert_eq!(
-            buffer_writer
-                .memory_pool
-                .allocated_chunks
-                .load(Ordering::Relaxed),
-            1
-        );
-
-        buffer_writer.close().unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn test_buffer_writer_basic_write() {
-        let pool = SpillsBufferPool::create(1).unwrap();
+        let pool = SpillsBufferPool::create(1, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
-        let writer = operator.writer("test_file").await.unwrap();
 
-        let mut buffer_writer = pool.buffer_write(writer, 2 * CHUNK_SIZE);
+        let mut buffer_writer = pool.buffer_writer(operator, "test_file".to_string());
 
         let data = b"Hello, World!";
         let written = buffer_writer.write(data).unwrap();
         assert_eq!(written, data.len());
 
         buffer_writer.flush().unwrap();
-        let metadata = buffer_writer.close().unwrap();
-        assert!(metadata.content_length() > 0);
+        let size = buffer_writer.close().unwrap();
+        assert!(size > 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_buffer_writer_large_write() {
-        let pool = SpillsBufferPool::create(2).unwrap();
+        let pool = SpillsBufferPool::create(2, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
-        let writer = operator.writer("large_file").await.unwrap();
 
-        let mut buffer_writer = pool.buffer_write(writer, 4 * CHUNK_SIZE);
+        let mut buffer_writer = pool.buffer_writer(operator, "large_file".to_string());
 
         let large_data = vec![0u8; 8 * 1024 * 1024];
         let written = buffer_writer.write(&large_data).unwrap();
         assert_eq!(written, large_data.len());
 
         buffer_writer.flush().unwrap();
-        let metadata = buffer_writer.close().unwrap();
-        assert_eq!(metadata.content_length(), large_data.len() as u64);
+        let size = buffer_writer.close().unwrap();
+        assert_eq!(size, large_data.len());
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_buffer_writer_multiple_writes() {
-        let pool = SpillsBufferPool::create(1).unwrap();
+        let pool = SpillsBufferPool::create(1, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
-        let writer = operator.writer("multi_write_file").await.unwrap();
 
-        let mut buffer_writer = pool.buffer_write(writer, 2 * CHUNK_SIZE);
+        let mut buffer_writer = pool.buffer_writer(operator, "multi_write_file".to_string());
 
         let mut total_written = 0;
         for i in 0..100 {
@@ -994,36 +1044,195 @@ mod tests {
         }
 
         buffer_writer.flush().unwrap();
-        let metadata = buffer_writer.close().unwrap();
-        assert_eq!(metadata.content_length(), total_written as u64);
+        let size = buffer_writer.close().unwrap();
+        assert_eq!(size, total_written);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_buffer_pool_exhaustion_and_backpressure() {
-        let pool = SpillsBufferPool::create(1).unwrap();
-        let operator = create_test_operator().unwrap();
-        let writer = operator.writer("backpressure_test").await.unwrap();
+    async fn test_spill_file_is_split_into_objects() {
+        let pool = SpillsBufferPool::create(2, 4 * CHUNK_SIZE).unwrap();
+        let operator = Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .finish();
 
-        let mut buffer_writer = pool.buffer_write(writer, CHUNK_SIZE);
+        let data = (0..4 * CHUNK_SIZE + 10)
+            .map(|i| (i / 1000) as u8)
+            .collect::<Vec<_>>();
+        let path = "split_file";
+        let mut writer = pool.buffer_writer(operator.clone(), path.to_string());
+        writer.write_all(&data).unwrap();
+        assert_eq!(writer.close().unwrap(), data.len());
 
-        let data = vec![0u8; CHUNK_SIZE];
-        let written = buffer_writer.write(&data).unwrap();
-        assert_eq!(written, data.len());
+        let objects = spill_object_paths(path, data.len()).collect::<Vec<_>>();
+        assert_eq!(objects, [
+            "split_file",
+            "split_file.1",
+            "split_file.2",
+            "split_file.3",
+            "split_file.4"
+        ]);
+        let buffer = pool.read_buffer(operator.clone(), objects).recv().await;
+        assert!(buffer.unwrap().unwrap().to_bytes() == data);
 
-        let written2 = buffer_writer.write(b"extra data").unwrap();
-        assert_eq!(written2, 10);
+        // Ranges within an object, across objects, at their boundaries, and out of order.
+        let chunk = CHUNK_SIZE as u64;
+        let ranges = [
+            chunk - 5..chunk + 5,
+            0..10,
+            10..chunk,
+            chunk..2 * chunk,
+            2 * chunk - 1..4 * chunk + 10,
+            7..7,
+        ];
+        let parts = read_ranges(&ranges, &ReadSettings::default(), path, &operator)
+            .await
+            .unwrap();
+        for (range, part) in ranges.iter().zip(parts) {
+            assert!(part == data[range.start as usize..range.end as usize]);
+        }
+    }
 
-        buffer_writer.flush().unwrap();
-        let _metadata = buffer_writer.close().unwrap();
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_write_error_wakes_up_writer() {
+        let pool = SpillsBufferPool::create(1, 4 * CHUNK_SIZE).unwrap();
+        // An HTTP storage does not support writes.
+        let builder = opendal::services::Http::default().endpoint("http://127.0.0.1:1");
+        let operator = Operator::new(builder).unwrap().finish();
+
+        let mut writer = pool.buffer_writer(operator, "failed_file".to_string());
+        assert!(writer.write_all(&vec![0; 8 * CHUNK_SIZE]).is_err());
+        drop(writer);
+
+        // The failed file has given all upload slots back.
+        let operator = Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .finish();
+        let mut writer = pool.buffer_writer(operator, "next_file".to_string());
+        writer.write_all(&vec![0; 8 * CHUNK_SIZE]).unwrap();
+        assert_eq!(writer.close().unwrap(), 8 * CHUNK_SIZE);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_background_memory_is_charged_to_query() {
+        const SIZE: usize = 8 * CHUNK_SIZE;
+
+        async fn wait_for(mem_stat: &MemStat, expected: i64) {
+            // A worker records the last allocations of a task after it has sent the result.
+            for _ in 0..1000 {
+                if (mem_stat.get_memory_usage() as i64 - expected).abs() < 64 * 1024 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{} != {expected}", mem_stat.get_memory_usage());
+        }
+
+        let pool = SpillsBufferPool::create(2, 4 * CHUNK_SIZE).unwrap();
+        let operator = Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .finish();
+        let mut writer = pool.buffer_writer(operator.clone(), "charged".to_string());
+        writer.write_all(&vec![1; SIZE]).unwrap();
+        writer.close().unwrap();
+
+        // The query is over its memory limit, which must not stop the background task.
+        let mem_stat = MemStat::create("charged_query".to_string());
+        let limit = 256 * 1024 * 1024;
+        mem_stat.set_limit(limit, false);
+        let _ = mem_stat.record_memory::<false>(2 * limit, 0);
+
+        let receiver = {
+            let mut payload = ThreadTracker::new_tracking_payload();
+            payload.mem_stat = Some(mem_stat.clone());
+            let _guard = ThreadTracker::tracking(payload);
+            let objects = spill_object_paths("charged", SIZE).collect();
+            pool.read_buffer(operator, objects)
+        };
+        let buffer = receiver.recv().await.unwrap().unwrap();
+        wait_for(&mem_stat, 2 * limit + SIZE as i64).await;
+        drop(buffer);
+        wait_for(&mem_stat, 2 * limit).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_background_panic_is_returned() {
+        struct PanicClient;
+
+        impl HttpFetch for PanicClient {
+            async fn fetch(
+                &self,
+                _: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                panic!("http client panic")
+            }
+        }
+
+        let pool = SpillsBufferPool::create(1, CHUNK_SIZE).unwrap();
+        let builder = opendal::services::S3::default()
+            .bucket("bucket")
+            .region("region")
+            .access_key_id("id")
+            .secret_access_key("key")
+            .disable_config_load();
+        let operator = Operator::new(builder)
+            .unwrap()
+            .layer(HttpClientLayer::new(HttpClient::with(PanicClient)))
+            .finish();
+
+        let mut writer = pool.buffer_writer(operator.clone(), "panic".to_string());
+        let written = writer.write_all(&vec![0; 2 * CHUNK_SIZE]);
+        assert!(written.and_then(|_| writer.close().map(|_| ())).is_err());
+        // The only slot comes back.
+        drop(pool.upload_slots.acquire());
+
+        let paths = vec!["panic".to_string()];
+        let read = pool.read_buffer(operator.clone(), paths).recv().await;
+        assert!(read.unwrap().is_err());
+
+        let ranges = vec![0..10, 10..20];
+        let settings = ReadSettings::default();
+        let fetched = pool.fetch_ranges(operator, "panic".to_string(), ranges, settings);
+        assert!(fetched.is_err());
+    }
+
+    #[test]
+    fn test_upload_memory_grows_with_cpus() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(upload_memory(1), 200 * MIB);
+        assert_eq!(upload_memory(8), 200 * MIB);
+        assert_eq!(upload_memory(16), 400 * MIB);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_writers_share_upload_slots() {
+        let pool = SpillsBufferPool::create(2, CHUNK_SIZE).unwrap();
+        let operator = Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .finish();
+
+        // All files stay open with a partial chunk, and one slot is enough for all of them.
+        let mut writers = (0..8)
+            .map(|i| pool.buffer_writer(operator.clone(), format!("shared_{i}")))
+            .collect::<Vec<_>>();
+        let part = vec![1; CHUNK_SIZE / 2 + 1];
+        for _ in 0..4 {
+            for writer in &mut writers {
+                writer.write_all(&part).unwrap();
+                assert!(pool.upload_slots.free_rx.len() <= 1);
+            }
+        }
+        for writer in writers {
+            assert_eq!(writer.close().unwrap(), 4 * part.len());
+        }
+        assert_eq!(pool.upload_slots.free_rx.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_flush_keeps_partial_chunk_buffered() {
-        let pool = SpillsBufferPool::create(1).unwrap();
+        let pool = SpillsBufferPool::create(1, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
-        let writer = operator.writer("flush_partial_test").await.unwrap();
 
-        let mut buffer_writer = pool.buffer_write(writer, CHUNK_SIZE);
+        let mut buffer_writer = pool.buffer_writer(operator, "flush_partial_test".to_string());
         buffer_writer.write_all(b"partial chunk").unwrap();
 
         buffer_writer.flush().unwrap();
@@ -1031,54 +1240,38 @@ mod tests {
         let current = buffer_writer.current_bytes.as_ref().unwrap();
         assert_eq!(current.len(), b"partial chunk".len());
 
-        let metadata = buffer_writer.close().unwrap();
-        assert_eq!(metadata.content_length(), b"partial chunk".len() as u64);
+        let size = buffer_writer.close().unwrap();
+        assert_eq!(size, b"partial chunk".len());
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_empty_write() {
-        let pool = SpillsBufferPool::create(1).unwrap();
+        let pool = SpillsBufferPool::create(1, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
-        let writer = operator.writer("empty_test").await.unwrap();
 
-        let mut buffer_writer = pool.buffer_write(writer, 2 * CHUNK_SIZE);
+        let mut buffer_writer = pool.buffer_writer(operator, "empty_test".to_string());
 
         let written = buffer_writer.write(b"").unwrap();
         assert_eq!(written, 0);
 
         buffer_writer.flush().unwrap();
-        let metadata = buffer_writer.close().unwrap();
-        assert_eq!(metadata.content_length(), 0);
+        let size = buffer_writer.close().unwrap();
+        assert_eq!(size, 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_close_without_writes() {
-        let pool = SpillsBufferPool::create(1).unwrap();
+        let pool = SpillsBufferPool::create(1, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
-        let writer = operator.writer("no_write_test").await.unwrap();
 
-        let buffer_writer = pool.buffer_write(writer, 2 * CHUNK_SIZE);
-        let metadata = buffer_writer.close().unwrap();
-        assert_eq!(metadata.content_length(), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_memory_pool_minimum_one_chunk() {
-        let pool = SpillsBufferPool::create(1).unwrap();
-        let operator = create_test_operator().unwrap();
-        let writer = operator.writer("minimum_chunk_test").await.unwrap();
-
-        let mut buffer_writer = pool.buffer_write(writer, 1);
-        assert_eq!(buffer_writer.memory_pool.max_chunks, 1);
-
-        buffer_writer.write_all(b"minimum chunk").unwrap();
-        let metadata = buffer_writer.close().unwrap();
-        assert!(metadata.content_length() > 0);
+        let buffer_writer = pool.buffer_writer(operator, "no_write_test".to_string());
+        let size = buffer_writer.close().unwrap();
+        assert_eq!(size, 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_spill_rejects_blocks_without_columns() {
-        let pool = SpillsBufferPool::create(1).unwrap();
+        let pool = SpillsBufferPool::create(1, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
 
         // Rejected as the first block, before the parquet schema is inferred.
@@ -1086,7 +1279,6 @@ mod tests {
             .writer(
                 operator.clone(),
                 "zero_column_first_block".to_string(),
-                CHUNK_SIZE,
                 SpillTarget::Local,
             )
             .unwrap();
@@ -1098,7 +1290,6 @@ mod tests {
             .writer(
                 operator,
                 "zero_column_later_block".to_string(),
-                CHUNK_SIZE,
                 SpillTarget::Local,
             )
             .unwrap();
@@ -1120,7 +1311,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_spill_reads_byte_columns_with_writer_types() {
-        let pool = SpillsBufferPool::create(1).unwrap();
+        let pool = SpillsBufferPool::create(1, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
         let path = "spill_byte_column_types".to_string();
 
@@ -1178,12 +1369,7 @@ mod tests {
         ));
 
         let mut writer = pool
-            .writer(
-                operator.clone(),
-                path.clone(),
-                CHUNK_SIZE,
-                SpillTarget::Local,
-            )
+            .writer(operator.clone(), path.clone(), SpillTarget::Local)
             .unwrap();
         writer.write(block.clone()).unwrap();
         let (_, row_groups) = writer.close().unwrap();
@@ -1235,7 +1421,7 @@ mod tests {
         const VALUE_BYTES: usize = 64 << 10;
         assert!(ROWS * VALUE_BYTES > i32::MAX as usize);
 
-        let pool = SpillsBufferPool::create(1).unwrap();
+        let pool = SpillsBufferPool::create(1, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
         let path = "spill_byte_column_over_2gib".to_string();
 
@@ -1247,12 +1433,7 @@ mod tests {
         let data_schema = Arc::new(block.infer_schema());
 
         let mut writer = pool
-            .writer(
-                operator.clone(),
-                path.clone(),
-                CHUNK_SIZE,
-                SpillTarget::Local,
-            )
+            .writer(operator.clone(), path.clone(), SpillTarget::Local)
             .unwrap();
         writer.write(block).unwrap();
         let (_, row_groups) = writer.close().unwrap();
@@ -1295,7 +1476,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_concurrent_writers() {
-        let pool = SpillsBufferPool::create(4).unwrap();
+        let pool = SpillsBufferPool::create(4, 4 * CHUNK_SIZE).unwrap();
         let operator = create_test_operator().unwrap();
 
         let write_count = Arc::new(AtomicUsize::new(0));
@@ -1307,11 +1488,8 @@ mod tests {
             let write_count_clone = write_count.clone();
 
             let handle = spawn(async move {
-                let writer = operator_clone
-                    .writer(&format!("concurrent_{}", i))
-                    .await
-                    .unwrap();
-                let mut buffer_writer = pool_clone.buffer_write(writer, CHUNK_SIZE);
+                let mut buffer_writer =
+                    pool_clone.buffer_writer(operator_clone, format!("concurrent_{i}"));
 
                 let data = vec![i as u8; CHUNK_SIZE];
 
@@ -1331,7 +1509,7 @@ mod tests {
         }
 
         for handle in handles {
-            let _metadata = handle.await.unwrap();
+            let _size = handle.await.unwrap();
         }
 
         assert_eq!(write_count.load(Ordering::Relaxed), 12);
