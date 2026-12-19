@@ -59,6 +59,7 @@ use parquet::file::properties::WriterPropertiesPtr;
 use tokio::sync::OnceCell;
 
 use super::BlockPatch;
+use super::EvaluatedPatchDelta;
 use super::PatchSpec;
 use super::PatchedBlock;
 use super::block_patch::start_prefix;
@@ -98,13 +99,22 @@ pub struct BlockPatchTask {
 impl_stage_meta!(BlockPatchTask, "block_patch_task");
 
 /// A [`BlockPatchTask`] with the files of its target block read.
-pub(crate) struct InPlacePrefetchedTask {
-    index: BlockMetaIndex,
-    block_meta: Arc<BlockMeta>,
-    runs: Vec<DataBlock>,
-    read: BlockReadResult,
-    old_bloom: Option<Buffer>,
-    permit: ByteBudgetPermit,
+pub(crate) struct InPlacePrefetchedBlock {
+    pub(super) index: BlockMetaIndex,
+    pub(super) block_meta: Arc<BlockMeta>,
+    pub(super) runs: Vec<DataBlock>,
+    pub(super) pre_evaluated_delta: Option<EvaluatedPatchDelta>,
+    pub(super) read: BlockReadResult,
+    pub(super) old_bloom: Option<Buffer>,
+    pub(super) permit: ByteBudgetPermit,
+}
+
+/// Output of stage 1 (`TransformInPlacePrefetch`): either a prefetched block ready to patch, or
+/// a direct `MutationLogs` entry (such as a zero-IO full-block `DELETE`) that bypasses upload
+/// budget acquisition, block decoding, and object-storage writes.
+pub(crate) enum InPlacePrefetchedTask {
+    Patch(Box<InPlacePrefetchedBlock>),
+    Log(MutationLogs),
 }
 impl_stage_meta!(InPlacePrefetchedTask, "in_place_prefetched_task");
 
@@ -326,17 +336,60 @@ impl InPlacePatchShared {
         Ok(blocks.clone())
     }
 
-    /// Reads the files of the target block of `task`, within the prefetch budget.
+    /// Records a full-block deletion in `mutation_state` and metrics, returning its `MutationLogs`.
+    pub(crate) fn record_full_block_deleted_logs(
+        &self,
+        index: BlockMetaIndex,
+        row_count: u64,
+    ) -> MutationLogs {
+        self.ctx
+            .mutation_state()
+            .add_mutation_status(MutationStatus {
+                insert_rows: 0,
+                update_rows: 0,
+                deleted_rows: row_count,
+            });
+        metrics_inc_merge_into_deleted_blocks_counter(1);
+        metrics_inc_merge_into_deleted_blocks_rows_counter(row_count as u32);
+        MutationLogs {
+            entries: vec![MutationLogEntry::DeletedBlock { index }],
+            logical_updated_rows: 0,
+            logical_deleted_rows: row_count,
+        }
+    }
+
+    /// Claims `prefix` once and resolves its `(BlockMetaIndex, Arc<BlockMeta>)`.
     #[async_backtrace::framed]
-    pub(crate) async fn prefetch(&self, task: BlockPatchTask) -> Result<InPlacePrefetchedTask> {
+    pub(crate) async fn resolve_target_block(
+        &self,
+        prefix: u64,
+    ) -> Result<(BlockMetaIndex, Arc<BlockMeta>)> {
         // A target block is patched once only, as a second patch would write over the first.
-        start_prefix(&mut self.started_prefixes.lock(), task.prefix)?;
-        let (segment_idx, reverse_block_idx) = split_prefix(task.prefix);
+        start_prefix(&mut self.started_prefixes.lock(), prefix)?;
+        let (segment_idx, reverse_block_idx) = split_prefix(prefix);
         let segment_idx = segment_idx as usize;
         let blocks = self.segment_blocks(segment_idx).await?;
         let block_idx = blocks.len() - reverse_block_idx as usize - 1;
         let block_meta = blocks[block_idx].clone();
-        let turbo_block = self.can_turbo_block(&block_meta);
+        Ok((
+            BlockMetaIndex {
+                segment_idx,
+                block_idx,
+            },
+            block_meta,
+        ))
+    }
+
+    /// Reads the files of `(index, block_meta)` within the prefetch budget.
+    #[async_backtrace::framed]
+    pub(crate) async fn fetch_block_files(
+        &self,
+        index: BlockMetaIndex,
+        block_meta: Arc<BlockMeta>,
+        runs: Vec<DataBlock>,
+        pre_evaluated_delta: Option<EvaluatedPatchDelta>,
+    ) -> Result<InPlacePrefetchedTask> {
+        let turbo_block = pre_evaluated_delta.is_none() && self.can_turbo_block(&block_meta);
         let old_bloom_path = turbo_block
             .then(|| {
                 block_meta
@@ -396,22 +449,22 @@ impl InPlacePatchShared {
             (data_fut.await?, None)
         };
 
-        Ok(InPlacePrefetchedTask {
-            index: BlockMetaIndex {
-                segment_idx,
-                block_idx,
+        Ok(InPlacePrefetchedTask::Patch(Box::new(
+            InPlacePrefetchedBlock {
+                index,
+                block_meta,
+                runs,
+                pre_evaluated_delta,
+                read,
+                old_bloom,
+                permit,
             },
-            block_meta,
-            runs: task.runs,
-            read,
-            old_bloom,
-            permit,
-        })
+        )))
     }
 
-    /// The budget and the bytes the upload of the patched block of `task` holds.
-    pub(crate) fn upload_budget_req(&self, task: &InPlacePrefetchedTask) -> (ByteBudget, u64) {
-        let meta = &task.block_meta;
+    /// The budget and the bytes the upload of the patched block holds.
+    pub(crate) fn upload_budget_req(&self, block: &InPlacePrefetchedBlock) -> (ByteBudget, u64) {
+        let meta = &block.block_meta;
         (
             self.upload_budget.clone(),
             meta.file_size.saturating_add(meta.bloom_filter_index_size),
@@ -422,22 +475,23 @@ impl InPlacePatchShared {
     /// `None` if no row changed.
     pub(crate) fn patch(
         &self,
-        task: InPlacePrefetchedTask,
+        task: InPlacePrefetchedBlock,
         spec: &PatchSpec,
         field_levels: &mut FieldLevelsCache,
         upload_permit: ByteBudgetPermit,
     ) -> Result<Option<MatchedBlockUploadTask>> {
-        let InPlacePrefetchedTask {
+        let InPlacePrefetchedBlock {
             index,
             block_meta,
             mut runs,
+            mut pre_evaluated_delta,
             mut read,
             old_bloom,
             mut permit,
         } = task;
         let mut upload_permit = upload_permit;
 
-        if self.can_turbo_block(&block_meta) {
+        if pre_evaluated_delta.is_none() && self.can_turbo_block(&block_meta) {
             match try_patch_turbo(
                 self,
                 &index,
@@ -453,11 +507,13 @@ impl InPlacePatchShared {
                 TurboPatchOutcome::Done(res) => return Ok(res),
                 TurboPatchOutcome::Fallback {
                     runs: r,
+                    pre_evaluated_delta: delta,
                     read: rd,
                     permit: p,
                     upload_permit: up,
                 } => {
                     runs = r;
+                    pre_evaluated_delta = delta;
                     read = rd;
                     permit = p;
                     upload_permit = up;
@@ -479,10 +535,24 @@ impl InPlacePatchShared {
         if self.stream_ctx.is_some() {
             stored.add_entry(build_origin_block_row_num(origin_num_rows));
         }
-        let mut patch = BlockPatch::new(stored);
-        for run in runs {
-            patch.apply(spec, run)?;
-        }
+        let delta = match pre_evaluated_delta {
+            Some(delta) => delta,
+            None => {
+                let capacity_hint = runs
+                    .iter()
+                    .map(DataBlock::num_rows)
+                    .sum::<usize>()
+                    .min(origin_num_rows);
+                EvaluatedPatchDelta::evaluate_runs(
+                    origin_num_rows,
+                    capacity_hint,
+                    spec,
+                    runs,
+                    |position, offsets| stored.get_by_offset(position).take(offsets),
+                )?
+            }
+        };
+        let patch = BlockPatch::from_delta(stored, delta);
         let cluster_stats_gen = &self.block_builder.cluster_stats_gen;
         let has_matching_origin_stats =
             cluster_stats_gen.matches_origin_cluster_key(block_meta.cluster_stats.as_ref());

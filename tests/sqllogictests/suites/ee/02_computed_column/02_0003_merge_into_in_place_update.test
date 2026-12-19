@@ -287,5 +287,34 @@ EXPLAIN MERGE INTO pv USING (SELECT 1 AS id, 5 AS x) src ON pv.id = src.id WHEN 
 ----
 <slt:ignore>MutationInPlace<slt:ignore>
 
+## Turbo fallback after evaluating a non-deterministic UPDATE expression and a STORED computed
+## column (cluster-key change forces full-block re-sort fallback in Step 7) must reuse the
+## evaluated delta so `tag` stays consistent with `tok` (`tag = concat('p:', tok)`).
+statement ok
+CREATE TABLE turbo_fb_computed (
+    id INT NOT NULL,
+    ck INT NOT NULL,
+    tok STRING NOT NULL,
+    tag STRING NOT NULL AS (concat('p:', tok)) STORED
+) CLUSTER BY (ck)
+
+statement ok
+INSERT INTO turbo_fb_computed (id, ck, tok) VALUES (1, 10, 'old1'), (2, 20, 'old2'), (3, 30, 'old3')
+
+query I
+MERGE INTO turbo_fb_computed t
+USING (SELECT 1::INT AS id, 99::INT AS new_ck) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET t.ck = s.new_ck, t.tok = uuid()
+----
+1
+
+query IIBB
+SELECT id, ck, length(tok) = 36, tag = concat('p:', tok) FROM turbo_fb_computed ORDER BY ck
+----
+2 20 0 1
+3 30 0 1
+1 99 1 1
+
 statement ok
 DROP DATABASE test_computed_in_place_update
