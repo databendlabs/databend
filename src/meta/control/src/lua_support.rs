@@ -18,7 +18,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use databend_meta::Secret;
 use databend_meta_client::ClientHandle;
 use databend_meta_client::DEFAULT_GRPC_MESSAGE_SIZE;
 use databend_meta_client::MetaGrpcClient;
@@ -41,6 +40,7 @@ use serde::Serialize;
 use tokio::time;
 
 use crate::admin::MetaAdminClient;
+use crate::admin_client_config::AdminClientConfig;
 use crate::grpc_client_config::GrpcClientConfig;
 
 const LUA_UTIL: &str = include_str!("../lua/lua_util.lua");
@@ -508,12 +508,12 @@ impl GrpcClientOptions {
 
 /// Sets up the `metactl` namespace of `lua`.
 ///
-/// `admin_token` is the token of `--admin-token-file`, which every admin client
-/// that a script creates sends.
+/// Every admin client that a script creates connects with `admin_config`: the
+/// token of `--admin-token-file` and the `--admin-tls-*` settings.
 pub fn setup_lua_environment(
     lua: &Lua,
     client_config: &GrpcClientConfig,
-    admin_token: Option<Secret>,
+    admin_config: &AdminClientConfig,
 ) -> anyhow::Result<()> {
     // Create metactl table to namespace all functions
     let metactl_table = lua
@@ -540,9 +540,12 @@ pub fn setup_lua_environment(
         .map_err(|e| anyhow::anyhow!("Failed to register new_grpc_client: {}", e))?;
 
     // Register new_admin_client function
+    let admin_config = admin_config.clone();
     let new_admin_client = lua
         .create_function(move |_lua, address: String| {
-            let client = MetaAdminClient::new(&address, admin_token.clone());
+            let client = MetaAdminClient::new(&address, &admin_config).map_err(|e| {
+                mlua::Error::external(format!("Failed to create admin client: {}", e))
+            })?;
             Ok(LuaAdminClient::new(client))
         })
         .map_err(|e| anyhow::anyhow!("Failed to create new_admin_client function: {}", e))?;
@@ -642,18 +645,21 @@ pub fn new_grpc_client(
     opts.create(addresses)
 }
 
-pub fn new_admin_client(addr: &str, admin_token: Option<Secret>) -> MetaAdminClient {
-    MetaAdminClient::new(addr, admin_token)
+pub fn new_admin_client(
+    addr: &str,
+    admin_config: &AdminClientConfig,
+) -> anyhow::Result<MetaAdminClient> {
+    MetaAdminClient::new(addr, admin_config)
 }
 
 pub async fn run_lua_script(
     script: &str,
     client_config: &GrpcClientConfig,
-    admin_token: Option<Secret>,
+    admin_config: &AdminClientConfig,
 ) -> anyhow::Result<()> {
     let lua = Lua::new();
 
-    setup_lua_environment(&lua, client_config, admin_token)?;
+    setup_lua_environment(&lua, client_config, admin_config)?;
 
     #[allow(clippy::disallowed_types)]
     let local = tokio::task::LocalSet::new();
@@ -668,11 +674,11 @@ pub async fn run_lua_script(
 pub async fn run_lua_script_with_result(
     script: &str,
     client_config: &GrpcClientConfig,
-    admin_token: Option<Secret>,
+    admin_config: &AdminClientConfig,
 ) -> anyhow::Result<Result<Option<String>, String>> {
     let lua = Lua::new();
 
-    setup_lua_environment(&lua, client_config, admin_token)?;
+    setup_lua_environment(&lua, client_config, admin_config)?;
 
     #[allow(clippy::disallowed_types)]
     let local = tokio::task::LocalSet::new();
@@ -858,7 +864,7 @@ mod tests {
     fn test_transaction_helpers() {
         let lua = Lua::new();
         let client_config = GrpcClientConfig::default();
-        setup_lua_environment(&lua, &client_config, None).unwrap();
+        setup_lua_environment(&lua, &client_config, &AdminClientConfig::default()).unwrap();
         let actual = parse(
             &lua,
             r#"
@@ -988,7 +994,7 @@ mod tests {
     fn test_to_string_escapes_strings_and_bytes() {
         let lua = Lua::new();
         let client_config = GrpcClientConfig::default();
-        setup_lua_environment(&lua, &client_config, None).unwrap();
+        setup_lua_environment(&lua, &client_config, &AdminClientConfig::default()).unwrap();
         let string = lua
             .load(r#"return metactl.to_string("a\n\"\\\000\127\128\255")"#)
             .eval::<String>()
@@ -1011,7 +1017,7 @@ mod tests {
     fn test_zipf_generator_registered() {
         let lua = Lua::new();
         let client_config = GrpcClientConfig::default();
-        setup_lua_environment(&lua, &client_config, None).unwrap();
+        setup_lua_environment(&lua, &client_config, &AdminClientConfig::default()).unwrap();
         let index = lua
             .load(
                 r#"
@@ -1028,7 +1034,7 @@ mod tests {
     fn test_now_ms_is_monotonic() {
         let lua = Lua::new();
         let client_config = GrpcClientConfig::default();
-        setup_lua_environment(&lua, &client_config, None).unwrap();
+        setup_lua_environment(&lua, &client_config, &AdminClientConfig::default()).unwrap();
         let (a, b) = lua
             .load(
                 r#"

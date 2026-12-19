@@ -23,7 +23,8 @@ use clap::CommandFactory;
 use clap::Parser;
 use clap::Subcommand;
 use databend_common_meta_control::admin::MetaAdminClient;
-use databend_common_meta_control::admin_token::AdminTokenArgs;
+use databend_common_meta_control::admin_client_config::AdminClientConfig;
+use databend_common_meta_control::admin_client_config::AdminClientConfigArgs;
 use databend_common_meta_control::args::BenchArgs;
 use databend_common_meta_control::args::DumpRaftLogWalArgs;
 use databend_common_meta_control::args::ExportArgs;
@@ -56,7 +57,6 @@ use databend_common_tracing::FileConfig;
 use databend_common_tracing::LogFormat;
 use databend_common_tracing::init_logging;
 use databend_common_version::METASRV_COMMIT_VERSION;
-use databend_meta::Secret;
 use databend_meta_client::ClientHandle;
 use databend_meta_client::DEFAULT_GRPC_MESSAGE_SIZE;
 use databend_meta_client::MetaGrpcClient;
@@ -82,7 +82,7 @@ struct App {
     client_config: GrpcClientConfigArgs,
 
     #[clap(flatten)]
-    admin_token: AdminTokenArgs,
+    admin_client_config: AdminClientConfigArgs,
 }
 
 impl App {
@@ -202,9 +202,9 @@ impl App {
     async fn transfer_leader(
         &self,
         args: &TransferLeaderArgs,
-        admin_token: Option<Secret>,
+        admin_config: &AdminClientConfig,
     ) -> anyhow::Result<()> {
-        let client = MetaAdminClient::new(args.admin_api_address.as_str(), admin_token);
+        let client = MetaAdminClient::new(args.admin_api_address.as_str(), admin_config)?;
         let result = client.transfer_leader(args.to).await?;
         println!(
             "triggered leader transfer from {} to {}.",
@@ -217,9 +217,9 @@ impl App {
     async fn trigger_snapshot(
         &self,
         args: &TriggerSnapshotArgs,
-        admin_token: Option<Secret>,
+        admin_config: &AdminClientConfig,
     ) -> anyhow::Result<()> {
-        let client = MetaAdminClient::new(args.admin_api_address.as_str(), admin_token);
+        let client = MetaAdminClient::new(args.admin_api_address.as_str(), admin_config)?;
         client.trigger_snapshot().await?;
         println!("triggered snapshot successfully.");
         Ok(())
@@ -310,12 +310,12 @@ impl App {
         &self,
         args: &LuaArgs,
         client_config: &GrpcClientConfig,
-        admin_token: Option<Secret>,
+        admin_config: &AdminClientConfig,
     ) -> anyhow::Result<()> {
         let lua = Lua::new();
 
         // Setup Lua environment with gRPC client support
-        lua_support::setup_lua_environment(&lua, client_config, admin_token)?;
+        lua_support::setup_lua_environment(&lua, client_config, admin_config)?;
 
         #[allow(clippy::disallowed_types)]
         let local = tokio::task::LocalSet::new();
@@ -340,11 +340,11 @@ impl App {
     async fn get_metrics(
         &self,
         args: &MetricsArgs,
-        admin_token: Option<Secret>,
+        admin_config: &AdminClientConfig,
     ) -> anyhow::Result<()> {
         // Call the admin API directly: an address pasted into a Lua script
         // could carry Lua code, which would run with the admin token.
-        let client = MetaAdminClient::new(args.admin_api_address.as_str(), admin_token);
+        let client = MetaAdminClient::new(args.admin_api_address.as_str(), admin_config)?;
         let metrics = client
             .get_metrics()
             .await
@@ -603,8 +603,8 @@ enum CtlCommand {
     ///
     /// Provides Lua bindings for interacting with metasrv:
     /// - metactl.new_grpc_client(address) - create gRPC client
-    /// - metactl.new_admin_client(address) - create admin client, which sends
-    ///   the token of --admin-token-file
+    /// - metactl.new_admin_client(address) - create admin client, which connects
+    ///   with --admin-token-file and the --admin-tls-* settings
     ///
     /// Example (from file):
     ///   metactl lua --file script.lua
@@ -690,7 +690,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn run(app: App) -> anyhow::Result<()> {
     let client_config = app.client_config.load()?;
-    let admin_token = app.admin_token.load()?;
+    let admin_config = app.admin_client_config.load()?;
 
     let log_config = LogConfig {
         file: FileConfig {
@@ -715,13 +715,13 @@ async fn run(app: App) -> anyhow::Result<()> {
                 app.bench_client_num_conn(args, &client_config).await?;
             }
             CtlCommand::TransferLeader(args) => {
-                app.transfer_leader(args, admin_token).await?;
+                app.transfer_leader(args, &admin_config).await?;
             }
             CtlCommand::TriggerSnapshot(args) => {
-                app.trigger_snapshot(args, admin_token).await?;
+                app.trigger_snapshot(args, &admin_config).await?;
             }
             CtlCommand::SetFeature(args) => {
-                let client = MetaAdminClient::new(args.admin_api_address.as_str(), admin_token);
+                let client = MetaAdminClient::new(args.admin_api_address.as_str(), &admin_config)?;
                 let res = client.set_feature(&args.feature, args.enable).await?;
                 println!(
                     "set-feature: Done; features:\n{}",
@@ -729,7 +729,7 @@ async fn run(app: App) -> anyhow::Result<()> {
                 );
             }
             CtlCommand::ListFeatures(args) => {
-                let client = MetaAdminClient::new(args.admin_api_address.as_str(), admin_token);
+                let client = MetaAdminClient::new(args.admin_api_address.as_str(), &admin_config)?;
                 let res = client.list_features().await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
             }
@@ -755,13 +755,13 @@ async fn run(app: App) -> anyhow::Result<()> {
                 app.get(args, &client_config).await?;
             }
             CtlCommand::Lua(args) => {
-                app.run_lua(args, &client_config, admin_token).await?;
+                app.run_lua(args, &client_config, &admin_config).await?;
             }
             CtlCommand::MemberList(args) => {
                 app.member_list(args, &client_config).await?;
             }
             CtlCommand::Metrics(args) => {
-                app.get_metrics(args, admin_token).await?;
+                app.get_metrics(args, &admin_config).await?;
             }
             CtlCommand::DumpRaftLogWal(args) => {
                 databend_common_meta_control::dump_raft_log_wal::dump_raft_log_wal(args)?;
