@@ -373,8 +373,9 @@ DROP MASKING POLICY masking_identity_compat_subquery
 statement ok
 DROP MASKING POLICY masking_identity_compat_max
 
-# A virtual computed column that a policy reads is its expression over the
-# columns of the masked table, read unmasked, whatever the query names them.
+# A virtual computed column that a compatible policy names is its expression
+# over the columns of the masked table, read unmasked, whatever the query
+# names them. No USING argument is a computed column, see `05_0027`.
 statement ok
 CREATE OR REPLACE TABLE masking_identity_virtual(secret STRING, level INT, vip BOOLEAN AS (level >= 3) VIRTUAL)
 
@@ -382,7 +383,19 @@ statement ok
 INSERT INTO masking_identity_virtual(secret, level) VALUES ('a', 5), ('b', 1)
 
 statement ok
-ALTER TABLE masking_identity_virtual MODIFY COLUMN secret SET MASKING POLICY masking_identity_policy USING (secret, vip)
+SET enable_compatible_masking_policy = 1
+
+statement ok
+DROP MASKING POLICY IF EXISTS masking_identity_compat_vip
+
+statement ok
+CREATE MASKING POLICY masking_identity_compat_vip AS (val STRING) RETURNS STRING -> if(vip, val, '***')
+
+statement ok
+UNSET enable_compatible_masking_policy
+
+statement ok
+ALTER TABLE masking_identity_virtual MODIFY COLUMN secret SET MASKING POLICY masking_identity_compat_vip
 
 query TIB
 SELECT secret, level, vip FROM masking_identity_virtual ORDER BY level
@@ -402,56 +415,11 @@ SELECT l.secret, r.secret FROM masking_identity_virtual l CROSS JOIN masking_ide
 a ***
 a a
 
-# Its expression reads the masked column unmasked, as the policy does, while
-# the query reads it masked.
-statement ok
-CREATE OR REPLACE TABLE masking_identity_virtual_self(secret STRING, flag BOOLEAN AS (length(secret) > 1) VIRTUAL)
-
-statement ok
-INSERT INTO masking_identity_virtual_self(secret) VALUES ('a'), ('bb')
-
-statement ok
-ALTER TABLE masking_identity_virtual_self MODIFY COLUMN secret SET MASKING POLICY masking_identity_policy USING (secret, flag)
-
-query TB
-SELECT secret, flag FROM masking_identity_virtual_self ORDER BY secret
-----
-*** 1
-bb 1
-
-# A compatible policy may name a virtual computed column of the masked table.
-statement ok
-SET enable_compatible_masking_policy = 1
-
-statement ok
-DROP MASKING POLICY IF EXISTS masking_identity_compat_vip
-
-statement ok
-CREATE MASKING POLICY masking_identity_compat_vip AS (val STRING) RETURNS STRING -> if(vip, val, '***')
-
-statement ok
-UNSET enable_compatible_masking_policy
-
-statement ok
-ALTER TABLE masking_identity_virtual MODIFY COLUMN secret UNSET MASKING POLICY
-
-statement ok
-ALTER TABLE masking_identity_virtual MODIFY COLUMN secret SET MASKING POLICY masking_identity_compat_vip
-
-query TI
-SELECT secret, level FROM masking_identity_virtual ORDER BY level
-----
-*** 1
-a 5
-
 statement ok
 ALTER TABLE masking_identity_virtual MODIFY COLUMN secret UNSET MASKING POLICY
 
 statement ok
 DROP TABLE masking_identity_virtual
-
-statement ok
-DROP TABLE masking_identity_virtual_self
 
 statement ok
 DROP MASKING POLICY masking_identity_compat_vip
