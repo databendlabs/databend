@@ -988,12 +988,7 @@ impl<Index: ColumnIndex> Expr<Index> {
                     && cast.expr.is_context_independent(registry)
             }
             Expr::FunctionCall(call) => {
-                registry
-                    .get_property(&call.function.signature.name)
-                    .is_some_and(|property| {
-                        property.kind == FunctionKind::Scalar && property.is_deterministic()
-                    })
-                    && !registry.is_context_dependent(&call.id)
+                registry.is_context_independent_scalar(&call.id, &call.function.signature.name)
                     && call
                         .args
                         .iter()
@@ -1058,7 +1053,7 @@ impl<Index: ColumnIndex> Expr<Index> {
                 reduce_cast_safe
                     && registry
                         .get_property(&call.name)
-                        .is_none_or(|p| p.kind == FunctionKind::Scalar && !p.non_deterministic)
+                        .is_none_or(|p| p.kind == FunctionKind::Scalar && p.is_deterministic())
                     && call
                         .args
                         .iter()

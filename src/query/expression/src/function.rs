@@ -661,6 +661,14 @@ impl FunctionRegistry {
         )
     }
 
+    /// Whether a resolved scalar call is repeatable without matching execution settings.
+    /// Does not check the call's arguments or any implicit casts.
+    pub fn is_context_independent_scalar(&self, id: &FunctionID, sig_name: &str) -> bool {
+        self.get_property(sig_name)
+            .is_some_and(|p| p.kind == crate::FunctionKind::Scalar && p.is_deterministic())
+            && !self.is_context_dependent(id)
+    }
+
     /// Mark the overloads added by `register` as dependent on [`FunctionContext`].
     /// Query-stable functions already imply this dependency and need no overload marker.
     pub fn register_context_dependent(&mut self, register: impl FnOnce(&mut FunctionRegistry)) {
@@ -735,10 +743,7 @@ impl FunctionRegistry {
         let Some(property) = self.get_property(sig_name) else {
             return false;
         };
-        if property.kind != crate::FunctionKind::Scalar
-            || property.non_deterministic
-            || !property.context_deps.is_empty()
-        {
+        if property.kind != crate::FunctionKind::Scalar || !property.is_deterministic() {
             return false;
         }
         if !self.is_context_dependent(id) {
