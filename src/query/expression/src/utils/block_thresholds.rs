@@ -26,6 +26,62 @@ pub const DEFAULT_VECTOR_BLOCK_SIZE: usize = 1 << 30;
 /// not grow beyond it.
 const MAX_DEFAULT_VECTOR_BLOCK_ROWS: usize = 500_000;
 
+/// Number of even pieces `total` is cut into for pieces of about `target`: rounded up
+/// when each piece still reaches `min`, else down, and at least one. Each piece then
+/// reaches `min` once `total` does; with `min == target` it is `total / target`, and
+/// each piece is below twice `target`.
+pub fn even_pieces(total: usize, target: usize, min: usize) -> usize {
+    let up = total.div_ceil(target.max(1)).max(1);
+    if total >= up.saturating_mul(min) {
+        up
+    } else {
+        (up - 1).max(1)
+    }
+}
+
+/// Size of a block, or of blocks taken together, in the three dimensions the
+/// thresholds bound: rows, uncompressed bytes and compressed (file) bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockSize {
+    pub rows: usize,
+    pub bytes: usize,
+    pub compressed: usize,
+}
+
+impl BlockSize {
+    pub fn new(rows: usize, bytes: usize, compressed: usize) -> Self {
+        BlockSize {
+            rows,
+            bytes,
+            compressed,
+        }
+    }
+}
+
+impl std::ops::Add for BlockSize {
+    type Output = BlockSize;
+
+    fn add(self, other: BlockSize) -> BlockSize {
+        BlockSize {
+            rows: self.rows.saturating_add(other.rows),
+            bytes: self.bytes.saturating_add(other.bytes),
+            compressed: self.compressed.saturating_add(other.compressed),
+        }
+    }
+}
+
+impl std::ops::AddAssign for BlockSize {
+    fn add_assign(&mut self, other: BlockSize) {
+        *self = *self + other;
+    }
+}
+
+impl std::iter::Sum for BlockSize {
+    fn sum<I: Iterator<Item = BlockSize>>(iter: I) -> BlockSize {
+        iter.fold(BlockSize::default(), |acc, size| acc + size)
+    }
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BlockThresholds {
     pub max_rows_per_block: usize,
@@ -103,6 +159,41 @@ impl BlockThresholds {
             || file_size >= self.min_compressed_per_block
     }
 
+    /// Whether `size` is a full block: it reaches the lower threshold in any dimension.
+    #[inline]
+    pub fn is_full(&self, size: BlockSize) -> bool {
+        self.check_perfect_block(size.rows, size.bytes, size.compressed)
+    }
+
+    /// Whether `size` fits one block: below twice the lower threshold in rows and in
+    /// uncompressed bytes. The compressed size only tells whether a block is full: a
+    /// writer cuts blocks by rows and bytes, and the file of a full block may compress
+    /// past twice its lower threshold.
+    #[inline]
+    pub fn fits(&self, size: BlockSize) -> bool {
+        self.check_for_compact(size.rows, size.bytes)
+    }
+
+    /// How a rewrite of `size` is cut: the number of blocks, and whether bytes decide it.
+    ///
+    /// The deciding dimension is rows or uncompressed bytes, whichever is the larger share
+    /// of its target; the cut is even in it, so each block is full in the dimension that
+    /// decided the count (see [`even_pieces`]). The compressed size is left out: a writer
+    /// cuts blocks by rows and bytes.
+    #[inline]
+    pub fn compact_split(&self, size: BlockSize) -> (usize, bool) {
+        let rows_target = self.max_rows_per_block.max(1);
+        let bytes_target = (self.max_bytes_per_block / MAX_BYTES_PER_BLOCK_FACTOR).max(1);
+        let by_bytes =
+            size.bytes as u128 * rows_target as u128 > size.rows as u128 * bytes_target as u128;
+        let pieces = if by_bytes {
+            even_pieces(size.bytes, bytes_target, self.min_bytes_per_block)
+        } else {
+            even_pieces(size.rows, rows_target, self.min_rows_per_block)
+        };
+        (pieces.min(size.rows.max(1)), by_bytes)
+    }
+
     /// Compaction may leave a full block untouched, even below the vector row threshold.
     #[inline]
     pub fn should_build_vector_index(
@@ -116,29 +207,6 @@ impl BlockThresholds {
     }
 
     #[inline]
-    pub fn check_perfect_segment(
-        &self,
-        total_blocks: usize,
-        total_rows: usize,
-        total_bytes: usize,
-        total_compressed: usize,
-    ) -> bool {
-        total_blocks >= self.block_per_segment
-            && (total_rows
-                >= self
-                    .min_rows_per_block
-                    .saturating_mul(self.block_per_segment)
-                || total_bytes
-                    >= self
-                        .min_bytes_per_block
-                        .saturating_mul(self.block_per_segment)
-                || total_compressed
-                    >= self
-                        .min_compressed_per_block
-                        .saturating_mul(self.block_per_segment))
-    }
-
-    #[inline]
     pub fn check_large_enough(&self, row_count: usize, block_size: usize) -> bool {
         row_count >= self.min_rows_per_block || block_size >= self.min_bytes_per_block
     }
@@ -147,13 +215,6 @@ impl BlockThresholds {
     pub fn check_for_compact(&self, row_count: usize, block_size: usize) -> bool {
         row_count < self.min_rows_per_block.saturating_mul(2)
             && block_size < self.min_bytes_per_block.saturating_mul(2)
-    }
-
-    #[inline]
-    pub fn check_too_small(&self, row_count: usize, block_size: usize, file_size: usize) -> bool {
-        row_count < self.min_rows_per_block / 2
-            && block_size < self.min_bytes_per_block / 2
-            && file_size < self.min_compressed_per_block / 2
     }
 
     #[inline]

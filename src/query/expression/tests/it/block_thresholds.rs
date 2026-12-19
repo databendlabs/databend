@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
+use databend_common_expression::even_pieces;
 
 fn default_thresholds() -> BlockThresholds {
     BlockThresholds::new(1000, 1_000_000, 100_000, 4)
@@ -43,20 +45,6 @@ fn test_should_build_vector_index() {
 }
 
 #[test]
-fn test_check_perfect_segment() {
-    let t = default_thresholds();
-    let total_blocks = 4;
-
-    // Below threshold
-    assert!(!t.check_perfect_segment(total_blocks, 100, 1000, 1000));
-
-    // One condition meets threshold
-    assert!(t.check_perfect_segment(total_blocks, 4000, 1000, 1000));
-    assert!(t.check_perfect_segment(total_blocks, 100, 4_000_000, 1000));
-    assert!(t.check_perfect_segment(total_blocks, 100, 1000, 320_000));
-}
-
-#[test]
 fn test_check_large_enough() {
     let t = default_thresholds();
 
@@ -71,15 +59,6 @@ fn test_check_for_compact() {
 
     assert!(t.check_for_compact(1500, 1_500_000)); // just under 2x min
     assert!(!t.check_for_compact(3000, 3_000_000)); // too large
-}
-
-#[test]
-fn test_check_too_small() {
-    let t = default_thresholds();
-
-    assert!(t.check_too_small(50, 10_000, 10_000)); // All very small
-    assert!(!t.check_too_small(800, 10_000, 10_000)); // Row count not too small
-    assert!(!t.check_too_small(50, 800_000, 10_000)); // Block size not too small
 }
 
 #[test]
@@ -108,9 +87,6 @@ fn test_threshold_arithmetic_at_usize_limit() {
             .max_bytes_per_block,
         usize::MAX
     );
-    assert!(!thresholds.check_perfect_segment(4, usize::MAX - 1, 1, 1));
-    assert!(!thresholds.check_perfect_segment(4, 1, usize::MAX - 1, 1));
-    assert!(!thresholds.check_perfect_segment(4, 1, 1, usize::MAX - 1));
     assert!(thresholds.check_for_compact(usize::MAX - 1, usize::MAX - 1));
     assert!(!thresholds.check_too_large(usize::MAX - 1, usize::MAX - 1));
     assert_eq!(
@@ -257,4 +233,50 @@ fn test_recluster_output_thresholds_never_below_table() {
     let out = t.recluster_output_thresholds(2_000, 1);
     assert_eq!(out.min_rows_per_block, 1_600);
     assert_eq!(out.min_bytes_per_block, 800_000);
+}
+
+#[test]
+fn test_even_pieces() {
+    // Blocks: target 100, at least 80 a piece.
+    assert_eq!(even_pieces(0, 100, 80), 1);
+    assert_eq!(even_pieces(79, 100, 80), 1);
+    assert_eq!(even_pieces(130, 100, 80), 1);
+    assert_eq!(even_pieces(159, 100, 80), 1);
+    assert_eq!(even_pieces(160, 100, 80), 2);
+    assert_eq!(even_pieces(239, 100, 80), 2);
+    assert_eq!(even_pieces(250, 100, 80), 3);
+
+    // Segments: target and least alike, so every piece is in [B, 2B).
+    let b = 4;
+    for (total, pieces) in [(1, 1), (3, 1), (4, 1), (7, 1), (8, 2), (11, 2), (12, 3)] {
+        assert_eq!(even_pieces(total, b, b), pieces, "{total}");
+    }
+    for total in b..10 * b {
+        let pieces = even_pieces(total, b, b);
+        assert!(total.div_ceil(pieces) < 2 * b, "{total}");
+        assert!(total / pieces >= b, "{total}");
+    }
+}
+
+#[test]
+fn test_compact_split() {
+    let t = default_thresholds();
+    // Rows decide: 1700 rows of little bytes, two blocks of 850.
+    assert_eq!(t.compact_split(BlockSize::new(1700, 1000, 0)), (2, false));
+    assert_eq!(t.compact_split(BlockSize::new(1500, 1000, 0)), (1, false));
+    // Bytes decide when they are the larger share, whatever the rows.
+    assert_eq!(
+        t.compact_split(BlockSize::new(130, 1_700_000, 0)),
+        (2, true)
+    );
+    assert_eq!(
+        t.compact_split(BlockSize::new(130, 1_500_000, 0)),
+        (1, true)
+    );
+    assert_eq!(
+        t.compact_split(BlockSize::new(800, 2_500_000, 0)),
+        (3, true)
+    );
+    // Never more blocks than rows.
+    assert_eq!(t.compact_split(BlockSize::new(2, 9_000_000, 0)), (2, true));
 }
