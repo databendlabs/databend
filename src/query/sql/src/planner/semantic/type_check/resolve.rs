@@ -42,10 +42,10 @@ use crate::BindContext;
 use crate::MetadataRef;
 use crate::NameResolutionContext;
 use crate::binder::AliasLookup;
+use crate::binder::GroupingScopeState;
 use crate::binder::SelectItemId;
 use crate::binder::VisibleAliases;
 use crate::planner::semantic::normalize_identifier;
-use crate::binder::GroupingScopeState;
 use crate::planner::semantic::rewrite_scalar_with_stored_columns;
 use crate::plans::ScalarExpr;
 
