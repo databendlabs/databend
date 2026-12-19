@@ -352,7 +352,11 @@ impl MutationExpression {
             return Ok(result);
         }
 
-        let update_stream_columns = target_table.change_tracking_enabled();
+        // A DELETE takes only `_row_id` from the scan. The blocks it rewrites are read again,
+        // and the stream columns of the rows it keeps are computed then, so the scan does not
+        // fill them in. A filter on a stream column sees the stored value, as in a SELECT.
+        let update_stream_columns =
+            target_table.change_tracking_enabled() && result.mutation_type != MutationType::Delete;
         let is_lazy_table = {
             let metadata = binder.metadata.read();
             result.mutation_type != MutationType::Delete
