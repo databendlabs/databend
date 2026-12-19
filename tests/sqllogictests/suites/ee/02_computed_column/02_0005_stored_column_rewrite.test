@@ -506,6 +506,35 @@ FROM stored_ref_pad_guard;
 ----
 <slt:ignore>TableScan<slt:ignore>output columns: [d (#3)]<slt:ignore>stored columns: [d]<slt:ignore>
 
+# Auto-materialized CTE (referenced multiple times via JOIN and UNION ALL) must preserve inner outer-join NULL-padding
+query IB rowsort
+WITH s AS (
+    SELECT l.id AS id1, r.*
+    FROM lhs l
+    LEFT JOIN rhs r ON l.id = r.id
+)
+SELECT a.id1, COALESCE(a.v['flag']::BOOLEAN, FALSE)
+FROM s a
+JOIN s b ON a.id1 = b.id1;
+----
+1 1
+2 0
+
+query IB rowsort
+WITH s AS (
+    SELECT l.id AS id1, r.*
+    FROM lhs l
+    LEFT JOIN rhs r ON l.id = r.id
+)
+SELECT id1, COALESCE(v['flag']::BOOLEAN, FALSE) FROM s
+UNION ALL
+SELECT id1, COALESCE(v['flag']::BOOLEAN, FALSE) FROM s;
+----
+1 1
+1 1
+2 0
+2 0
+
 # 4b. Strict cast semantics: 1-step vs 2-step TRY_CAST, CAST vs TRY_CAST error behavior,
 #     distinct target widths, and JSON key case sensitivity
 statement ok
