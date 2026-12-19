@@ -1,0 +1,23 @@
+#### prepare row access policy filter order environment
+>>>> SET GLOBAL enable_experimental_row_access_policy = 1
+>>>> DROP TABLE IF EXISTS rap_filter_order
+>>>> DROP ROW ACCESS POLICY IF EXISTS rap_filter_order_policy
+>>>> DROP USER IF EXISTS rap_reader
+>>>> CREATE ROW ACCESS POLICY rap_filter_order_policy AS (i INT) RETURNS BOOLEAN -> i < 10
+>>>> CREATE TABLE rap_filter_order(id INT NOT NULL, secret STRING NOT NULL)
+>>>> INSERT INTO rap_filter_order VALUES (1, '12'), (2, '34'), (50, 'not a number')
+3
+>>>> ALTER TABLE rap_filter_order ADD ROW ACCESS POLICY rap_filter_order_policy ON (id)
+>>>> CREATE USER rap_reader IDENTIFIED BY '123'
+>>>> GRANT SELECT ON default.rap_filter_order TO rap_reader
+#### user predicates only see the rows the policy lets through
+1
+2
+2
+1
+1
+2
+#### cleanup row access policy filter order environment
+>>>> DROP TABLE IF EXISTS rap_filter_order
+>>>> DROP ROW ACCESS POLICY IF EXISTS rap_filter_order_policy
+>>>> DROP USER IF EXISTS rap_reader

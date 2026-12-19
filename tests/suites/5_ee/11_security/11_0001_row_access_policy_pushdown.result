@@ -11,8 +11,8 @@
 >>>> ALTER TABLE rap_pushdown_test ADD ROW ACCESS POLICY rap_pushdown_policy ON (region)
 #### test 1: filter pushdown with RAP - user predicate is displayed, secure predicate is hidden
 ├── push downs: [filters: [is_true(rap_pushdown_test.id (#0) > 0)], secure_filters: REDACTED, limit: NONE]
-#### test 2: limit pushdown with RAP and user WHERE after RAP enters prewhere
-├── push downs: [filters: [is_true(rap_pushdown_test.id (#0) > 0)], secure_filters: REDACTED, limit: 1]
+#### test 2: user WHERE stays above the scan with RAP, so limit is not pushed below it
+├── push downs: [filters: [is_true(rap_pushdown_test.id (#0) > 0)], secure_filters: REDACTED, limit: NONE]
 #### test 3: verify Filter [SECURE] is skipped when prewhere covers all secure predicates
 #### Filter [SECURE] should NOT appear because secure predicates are fully applied by prewhere
 0
@@ -20,8 +20,8 @@
 ├── push downs: [filters: [], secure_filters: REDACTED, limit: 1]
 #### test 5: sort (ORDER BY + LIMIT) pushdown with RAP after RAP enters prewhere
 ├── push downs: [filters: [], secure_filters: REDACTED, limit: 1]
-#### test 6: sort + filter pushdown with RAP
-├── push downs: [filters: [is_true(rap_pushdown_test.id (#0) > 0)], secure_filters: REDACTED, limit: 1]
+#### test 6: sort + filter with RAP - user WHERE stays above the scan, so TopK is not pushed below it
+├── push downs: [filters: [is_true(rap_pushdown_test.id (#0) > 0)], secure_filters: REDACTED, limit: NONE]
 #### test 7: ORDER BY + LIMIT semantics should apply RAP before TopK result selection
 >>>> SELECT id, region FROM rap_pushdown_test ORDER BY id LIMIT 1
 2	APAC
