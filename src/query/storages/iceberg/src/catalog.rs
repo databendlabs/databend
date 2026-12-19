@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -97,12 +98,22 @@ use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_storage::StorageSecurityRegistry;
+use databend_common_storage::external_catalog_policy::CloudService;
+use databend_common_storage::external_catalog_policy::ensure_catalog_https;
+use databend_common_storage::external_catalog_policy::ensure_default_credentials_endpoint;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
 use educe::Educe;
 use iceberg::CatalogBuilder;
 use iceberg::NamespaceIdent;
+use iceberg::io::ADLS_ENDPOINT;
+use iceberg::io::S3_ACCESS_KEY_ID;
+use iceberg::io::S3_ENDPOINT;
+use iceberg::io::S3_REGION;
+use iceberg::io::S3_SECRET_ACCESS_KEY;
+use iceberg::io::S3_SESSION_TOKEN;
 use iceberg_catalog_glue::GlueCatalogBuilder;
 use iceberg_catalog_hms::HmsCatalogBuilder;
 use iceberg_catalog_rest::RestCatalogBuilder;
@@ -110,6 +121,10 @@ use iceberg_catalog_s3tables::S3TablesCatalogBuilder;
 
 use crate::IcebergTable;
 use crate::database::IcebergDatabase;
+use crate::storage_policy::StoragePolicyCatalog;
+use crate::storage_policy::azure_endpoint;
+use crate::storage_policy::ensure_secure_file_io;
+use crate::storage_policy::file_io_overrides;
 
 pub const ICEBERG_CATALOG: &str = "iceberg";
 
@@ -189,6 +204,171 @@ fn with_s3_file_io_aliases(
     Ok(out)
 }
 
+/// The file IO options iceberg-rust's Glue catalog uses: AWS keys and region
+/// fill in for missing S3 ones, and the catalog address is the default S3
+/// endpoint.
+fn glue_file_io_props(address: &str, props: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut out = props.clone();
+    let has_s3_credentials = [S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN]
+        .iter()
+        .any(|key| out.contains_key(*key));
+    if !has_s3_credentials {
+        for (aws_key, s3_key) in [
+            ("aws_access_key_id", S3_ACCESS_KEY_ID),
+            ("aws_secret_access_key", S3_SECRET_ACCESS_KEY),
+            ("aws_session_token", S3_SESSION_TOKEN),
+        ] {
+            if let Some(value) = out.get(aws_key).cloned() {
+                out.insert(s3_key.to_string(), value);
+            }
+        }
+    }
+    if let Some(region) = out.get("region_name").cloned() {
+        out.entry(S3_REGION.to_string()).or_insert(region);
+    }
+    out.entry(S3_ENDPOINT.to_string())
+        .or_insert_with(|| address.to_string());
+    out
+}
+
+/// The Glue and S3 Tables clients sign requests to the catalog address with
+/// the AWS SDK, which uses the node's default credentials unless the options
+/// carry AWS keys.
+fn ensure_secure_aws_client(address: &str, props: &HashMap<String, String>) -> Result<()> {
+    ensure_catalog_https("iceberg catalog address", address)?;
+    let has = |key: &str| props.get(key).is_some_and(|v| !v.is_empty());
+    if !address.trim().is_empty() && !(has("aws_access_key_id") && has("aws_secret_access_key")) {
+        ensure_default_credentials_endpoint("iceberg catalog address", CloudService::Aws, address)?;
+    }
+    Ok(())
+}
+
+/// Applies `storage.allow_insecure` to the warehouse, file IO and catalog
+/// client options of a catalog before any of them is used.
+fn ensure_secure_catalog_option(opt: &IcebergCatalogOption, allow_insecure: bool) -> Result<()> {
+    if allow_insecure {
+        return Ok(());
+    }
+    match opt {
+        IcebergCatalogOption::Hms(hms) => ensure_secure_file_io(
+            Some(&warehouse_scheme(&hms.warehouse)),
+            Some(&hms.warehouse),
+            &trim_props(&hms.props),
+        ),
+        IcebergCatalogOption::Glue(glue) => {
+            let props = trim_props(&glue.props);
+            ensure_secure_aws_client(&glue.address, &props)?;
+            ensure_secure_file_io(
+                Some(&warehouse_scheme(&glue.warehouse)),
+                Some(&glue.warehouse),
+                &glue_file_io_props(&glue.address, &props),
+            )
+        }
+        IcebergCatalogOption::Rest(rest) => {
+            let scheme = rest_warehouse_scheme(&rest.warehouse);
+            let location = scheme.as_ref().map(|_| rest.warehouse.as_str());
+            ensure_secure_file_io(scheme.as_deref(), location, &trim_props(&rest.props))
+        }
+        IcebergCatalogOption::Storage(s) => {
+            // An invalid credential setup is reported when building the catalog.
+            let props = with_s3_file_io_aliases(&s.props).unwrap_or_else(|_| trim_props(&s.props));
+            ensure_secure_aws_client(&s.address, &props)?;
+            ensure_secure_file_io(Some("s3"), None, &props)
+        }
+    }
+}
+
+/// The options the iceberg-rust catalog builder of `opt` gets. Without
+/// `allow_insecure`, the file IO options get [`file_io_overrides`], as table
+/// file IO options do.
+fn catalog_props(
+    opt: &IcebergCatalogOption,
+    allow_insecure: bool,
+) -> Result<HashMap<String, String>> {
+    let with_overrides = |scheme: Option<&str>,
+                          file_io_props: &HashMap<String, String>,
+                          mut props: HashMap<String, String>|
+     -> Result<HashMap<String, String>> {
+        if !allow_insecure {
+            props.extend(file_io_overrides(scheme, file_io_props)?);
+        }
+        Ok(props)
+    };
+    // Trick
+    //
+    // Our parser doesn't allow users to write `s3.region` in options. Instead, users must use
+    // `"s3.region"`, but it's stored as is. We need to remove the quotes here.
+    //
+    // We only do this while building catalog so this won't affect existing catalogs.
+    let props = match opt {
+        IcebergCatalogOption::Hms(hms) => {
+            let props = with_azure_endpoint(&hms.warehouse, trim_props(&hms.props));
+            let scheme = warehouse_scheme(&hms.warehouse);
+            let mut props = with_overrides(Some(&scheme), &props, props.clone())?;
+            props.insert("uri".to_string(), hms.address.clone());
+            props.insert("warehouse".to_string(), hms.warehouse.clone());
+            props
+        }
+        IcebergCatalogOption::Rest(rest) => {
+            let props = trim_props(&rest.props);
+            let scheme = rest_warehouse_scheme(&rest.warehouse);
+            let mut props = with_overrides(scheme.as_deref(), &props, props.clone())?;
+            props.insert("uri".to_string(), rest.uri.clone());
+            props.insert("warehouse".to_string(), rest.warehouse.clone());
+            props
+        }
+        IcebergCatalogOption::Glue(glue) => {
+            let props = with_azure_endpoint(&glue.warehouse, trim_props(&glue.props));
+            // Glue builds its file IO options from these, see
+            // `glue_file_io_props`.
+            let file_io_props = glue_file_io_props(&glue.address, &props);
+            let scheme = warehouse_scheme(&glue.warehouse);
+            let mut props = with_overrides(Some(&scheme), &file_io_props, props)?;
+            props.insert("uri".to_string(), glue.address.clone());
+            props.insert("warehouse".to_string(), glue.warehouse.clone());
+            props
+        }
+        IcebergCatalogOption::Storage(s) => {
+            // S3Tables uses aws_* keys for the AWS SDK client, while its
+            // FileIO path expects iceberg s3.* keys. Keep the AWS keys and
+            // add missing s3.* aliases for file access.
+            let props = with_s3_file_io_aliases(&s.props)?;
+            let mut props = with_overrides(Some("s3"), &props, props.clone())?;
+            props.insert("endpoint_url".to_string(), s.address.clone());
+            props.insert("table_bucket_arn".to_string(), s.table_bucket_arn.clone());
+            props
+        }
+    };
+    Ok(props)
+}
+
+/// The file IO scheme of an HMS or Glue warehouse, which build their file IO
+/// with `FileIO::from_path`.
+fn warehouse_scheme(warehouse: &str) -> String {
+    iceberg::io::FileIO::from_path(warehouse)
+        .map(|builder| builder.into_parts().0)
+        .unwrap_or_default()
+}
+
+/// The scheme of a REST warehouse; the REST catalog treats a warehouse that
+/// is not a URL as a name.
+fn rest_warehouse_scheme(warehouse: &str) -> Option<String> {
+    url::Url::parse(warehouse)
+        .ok()
+        .map(|url| url.scheme().to_string())
+}
+
+/// Pins the catalog file IO of an Azure warehouse to the warehouse host.
+fn with_azure_endpoint(
+    warehouse: &str,
+    mut props: HashMap<String, String>,
+) -> HashMap<String, String> {
+    if let Some(endpoint) = azure_endpoint(warehouse) {
+        props.insert(ADLS_ENDPOINT.to_string(), endpoint);
+    }
+    props
+}
+
 /// - Instances of `Database` are created from reading subdirectories of
 ///   Iceberg table
 /// - Table metadata are saved in external Iceberg storage
@@ -198,14 +378,20 @@ pub struct IcebergMutableCatalog {
     /// info of this iceberg table.
     info: Arc<CatalogInfo>,
 
-    /// iceberg catalogs
-    ctl: Arc<dyn iceberg::Catalog>,
+    /// iceberg catalogs, or why the storage policy rejects the catalog
+    /// options. The error is returned on use, so that listing catalogs and
+    /// dropping this one keep working.
+    ctl: std::result::Result<Arc<dyn iceberg::Catalog>, ErrorCode>,
 }
 
 impl IcebergMutableCatalog {
     /// create a new iceberg catalog from the endpoint_address
     #[fastrace::trace]
     pub fn try_create(info: Arc<CatalogInfo>) -> Result<Self> {
+        Self::try_create_with(info, StorageSecurityRegistry::allow_insecure())
+    }
+
+    fn try_create_with(info: Arc<CatalogInfo>, allow_insecure: bool) -> Result<Self> {
         let opt = match &info.meta.catalog_option {
             CatalogOption::Iceberg(opt) => opt,
             _ => unreachable!(
@@ -213,49 +399,53 @@ impl IcebergMutableCatalog {
             ),
         };
 
-        // Trick
-        //
-        // Our parser doesn't allow users to write `s3.region` in options. Instead, users must use
-        // `"s3.region"`, but it's stored as is. We need to remove the quotes here.
-        //
-        // We only do this while building catalog so this won't affect existing catalogs.
-        let ctl: Arc<dyn iceberg::Catalog> = match opt {
-            IcebergCatalogOption::Hms(hms) => {
-                let mut props = trim_props(&hms.props);
-                props.insert("uri".to_string(), hms.address.clone());
-                props.insert("warehouse".to_string(), hms.warehouse.clone());
+        let ctl = match ensure_secure_catalog_option(opt, allow_insecure) {
+            Ok(()) => {
+                let ctl = Self::build_catalog(&info, opt, allow_insecure)?;
+                Ok(Arc::new(StoragePolicyCatalog::new(ctl, allow_insecure))
+                    as Arc<dyn iceberg::Catalog>)
+            }
+            Err(err) => Err(ErrorCode::StorageInsecure(format!(
+                "iceberg catalog `{}`: {}",
+                info.name_ident.catalog_name,
+                err.message()
+            ))),
+        };
+        Ok(Self { info, ctl })
+    }
 
+    fn build_catalog(
+        info: &CatalogInfo,
+        opt: &IcebergCatalogOption,
+        allow_insecure: bool,
+    ) -> Result<Arc<dyn iceberg::Catalog>> {
+        let name = &info.name_ident.catalog_name;
+        let props = catalog_props(opt, allow_insecure)?;
+        let ctl: Arc<dyn iceberg::Catalog> = match opt {
+            IcebergCatalogOption::Hms(_) => {
                 let ctl = databend_common_base::runtime::block_on(
-                    HmsCatalogBuilder::default().load(&info.name_ident.catalog_name, props),
+                    HmsCatalogBuilder::default().load(name, props),
                 )
                 .map_err(|err| {
                     ErrorCode::BadArguments(format!("Iceberg build hms catalog failed: {err:?}"))
                 })?;
                 Arc::new(ctl)
             }
-            IcebergCatalogOption::Rest(rest) => {
+            IcebergCatalogOption::Rest(_) => {
                 let client = HttpClient::default();
-                let mut props = trim_props(&rest.props);
-                props.insert("uri".to_string(), rest.uri.clone());
-                props.insert("warehouse".to_string(), rest.warehouse.clone());
-
                 let ctl = databend_common_base::runtime::block_on(
                     RestCatalogBuilder::default()
                         .with_client(client.inner())
-                        .load(&info.name_ident.catalog_name, props),
+                        .load(name, props),
                 )
                 .map_err(|err| {
                     ErrorCode::BadArguments(format!("Iceberg build rest catalog failed: {err:?}"))
                 })?;
                 Arc::new(ctl)
             }
-            IcebergCatalogOption::Glue(glue) => {
-                let mut props = trim_props(&glue.props);
-                props.insert("uri".to_string(), glue.address.clone());
-                props.insert("warehouse".to_string(), glue.warehouse.clone());
-
+            IcebergCatalogOption::Glue(_) => {
                 let ctl = databend_common_base::runtime::block_on(
-                    GlueCatalogBuilder::default().load(&info.name_ident.catalog_name, props),
+                    GlueCatalogBuilder::default().load(name, props),
                 )
                 .map_err(|err| {
                     ErrorCode::BadArguments(format!(
@@ -264,16 +454,9 @@ impl IcebergMutableCatalog {
                 })?;
                 Arc::new(ctl)
             }
-            IcebergCatalogOption::Storage(s) => {
-                // S3Tables uses aws_* keys for the AWS SDK client, while its
-                // FileIO path expects iceberg s3.* keys. Keep the AWS keys and
-                // add missing s3.* aliases for file access.
-                let mut props = with_s3_file_io_aliases(&s.props)?;
-                props.insert("endpoint_url".to_string(), s.address.clone());
-                props.insert("table_bucket_arn".to_string(), s.table_bucket_arn.clone());
-
+            IcebergCatalogOption::Storage(_) => {
                 let ctl = databend_common_base::runtime::block_on(
-                    S3TablesCatalogBuilder::default().load(&info.name_ident.catalog_name, props),
+                    S3TablesCatalogBuilder::default().load(name, props),
                 )
                 .map_err(|err| {
                     ErrorCode::BadArguments(format!(
@@ -283,12 +466,11 @@ impl IcebergMutableCatalog {
                 Arc::new(ctl)
             }
         };
-
-        Ok(Self { info, ctl })
+        Ok(ctl)
     }
 
     /// Get the iceberg catalog.
-    pub fn iceberg_catalog(&self) -> Arc<dyn iceberg::Catalog> {
+    pub fn iceberg_catalog(&self) -> Result<Arc<dyn iceberg::Catalog>> {
         self.ctl.clone()
     }
 }
@@ -331,7 +513,7 @@ impl Catalog for IcebergMutableCatalog {
     #[async_backtrace::framed]
     async fn list_databases(&self, _tenant: &Tenant) -> Result<Vec<Arc<dyn Database>>> {
         let db_names = self
-            .iceberg_catalog()
+            .iceberg_catalog()?
             .list_namespaces(None)
             .await
             .map_err(|err| {
@@ -370,7 +552,7 @@ impl Catalog for IcebergMutableCatalog {
 
         let ns = NamespaceIdent::new(req.name_ident.name().to_owned());
         let _ = self
-            .iceberg_catalog()
+            .iceberg_catalog()?
             .create_namespace(&ns, Default::default())
             .await
             .map_err(|err| {
@@ -389,7 +571,7 @@ impl Catalog for IcebergMutableCatalog {
     #[async_backtrace::framed]
     async fn exists_database(&self, _tenant: &Tenant, db_name: &str) -> Result<bool> {
         let db_names = self
-            .iceberg_catalog()
+            .iceberg_catalog()?
             .list_namespaces(None)
             .await
             .map_err(|err| {
@@ -410,7 +592,7 @@ impl Catalog for IcebergMutableCatalog {
         }
 
         let _ = self
-            .iceberg_catalog()
+            .iceberg_catalog()?
             .drop_namespace(&ns)
             .await
             .map_err(|err| {
@@ -593,7 +775,7 @@ impl Catalog for IcebergMutableCatalog {
 
         let dst = NamespaceIdent::new(req.new_db_name.clone());
         let dst_table = iceberg::TableIdent::new(dst, req.new_table_name.clone());
-        self.iceberg_catalog()
+        self.iceberg_catalog()?
             .rename_table(&src_table, &dst_table)
             .await
             .map_err(|err| {
@@ -808,10 +990,238 @@ impl Catalog for IcebergMutableCatalog {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
+    use chrono::Utc;
+    use databend_common_catalog::catalog::Catalog;
+    use databend_common_exception::ErrorCode;
     use databend_common_exception::Result;
+    use databend_common_meta_app::schema::CatalogInfo;
+    use databend_common_meta_app::schema::CatalogMeta;
+    use databend_common_meta_app::schema::CatalogOption;
+    use databend_common_meta_app::schema::IcebergCatalogOption;
+    use databend_common_meta_app::schema::IcebergGlueCatalogOption;
+    use databend_common_meta_app::schema::IcebergHmsCatalogOption;
+    use databend_common_meta_app::schema::IcebergRestCatalogOption;
+    use databend_common_meta_app::schema::IcebergStorageCatalogOption;
+    use databend_common_meta_app::schema::catalog_id_ident::CatalogId;
+    use databend_common_meta_app::schema::catalog_name_ident::CatalogNameIdent;
+    use databend_common_meta_app::tenant::Tenant;
 
+    use super::IcebergMutableCatalog;
+    use super::catalog_props;
+    use super::ensure_secure_catalog_option;
     use super::with_s3_file_io_aliases;
+
+    fn kvs(props: &[(&str, &str)]) -> HashMap<String, String> {
+        props
+            .iter()
+            .map(|(k, v)| (format!("\"{k}\""), v.to_string()))
+            .collect()
+    }
+
+    fn hms(warehouse: &str, props: &[(&str, &str)]) -> IcebergCatalogOption {
+        IcebergCatalogOption::Hms(IcebergHmsCatalogOption {
+            address: "127.0.0.1:9083".to_string(),
+            warehouse: warehouse.to_string(),
+            props: kvs(props),
+        })
+    }
+
+    const GLUE: &str = "https://glue.us-east-1.amazonaws.com";
+
+    fn glue(address: &str, warehouse: &str, props: &[(&str, &str)]) -> IcebergCatalogOption {
+        IcebergCatalogOption::Glue(IcebergGlueCatalogOption {
+            address: address.to_string(),
+            warehouse: warehouse.to_string(),
+            props: kvs(props),
+        })
+    }
+
+    fn rest(warehouse: &str) -> IcebergCatalogOption {
+        IcebergCatalogOption::Rest(IcebergRestCatalogOption {
+            uri: "http://127.0.0.1:8181".to_string(),
+            warehouse: warehouse.to_string(),
+            props: HashMap::new(),
+        })
+    }
+
+    fn storage(address: &str, props: &[(&str, &str)]) -> IcebergCatalogOption {
+        IcebergCatalogOption::Storage(IcebergStorageCatalogOption {
+            address: address.to_string(),
+            table_bucket_arn: "arn:aws:s3tables:us-east-1:0:bucket/b".to_string(),
+            props: kvs(props),
+        })
+    }
+
+    const AWS_KEYS: [(&str, &str); 2] =
+        [("aws_access_key_id", "ak"), ("aws_secret_access_key", "sk")];
+
+    #[test]
+    fn catalog_options_follow_allow_insecure() {
+        let minio = "https://minio.example.com";
+        let insecure = [
+            // Scheme checks are covered in `storage_policy`; a local path has
+            // the `file` scheme.
+            hms("/tmp/warehouse", &[]),
+            hms("hdfs://namenode/warehouse", &[]),
+            hms("s3://bucket/warehouse", &[(
+                "s3.endpoint",
+                "http://127.0.0.1:9000",
+            )]),
+            hms("s3://bucket/warehouse", &[("s3.endpoint", minio)]),
+            hms("abfss://fs@account.dfs.example.com/warehouse", &[]),
+            glue(GLUE, "file:///tmp/warehouse", &[]),
+            // The Glue address is also the default S3 endpoint.
+            glue("http://127.0.0.1:4566", "s3://bucket/warehouse", &AWS_KEYS),
+            glue(minio, "s3://bucket/warehouse", &[]),
+            glue(minio, "s3://bucket/warehouse", &[
+                ("s3.access-key-id", "ak"),
+                ("s3.secret-access-key", "sk"),
+            ]),
+            rest("file:///tmp/warehouse"),
+            rest("fs://x/warehouse"),
+            rest("abfs://fs@account.dfs.core.windows.net/warehouse"),
+            storage("https://s3tables.us-east-1.amazonaws.com", &[(
+                "s3.endpoint",
+                "http://127.0.0.1:9000",
+            )]),
+            storage(minio, &[]),
+        ];
+        for opt in &insecure {
+            let err = ensure_secure_catalog_option(opt, false).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{opt:?}: {err}");
+            ensure_secure_catalog_option(opt, true).unwrap();
+        }
+
+        for opt in [
+            hms("s3://bucket/warehouse", &[(
+                "s3.endpoint",
+                "https://s3.amazonaws.com",
+            )]),
+            hms("s3://bucket/warehouse", &[
+                ("s3.endpoint", minio),
+                ("s3.access-key-id", "ak"),
+                ("s3.secret-access-key", "sk"),
+            ]),
+            hms("abfss://fs@account.dfs.core.windows.net/warehouse", &[]),
+            glue(GLUE, "s3://bucket/warehouse", &[]),
+            glue(minio, "s3://bucket/warehouse", &AWS_KEYS),
+            // A REST warehouse that is not a URL is a name on the server.
+            rest("default"),
+            rest("/tmp/warehouse"),
+            rest("abfss://fs@account.dfs.core.windows.net/warehouse"),
+            storage("https://s3tables.us-east-1.amazonaws.com", &[]),
+            storage(minio, &AWS_KEYS),
+        ] {
+            ensure_secure_catalog_option(&opt, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn catalog_file_io_options_get_the_overrides() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+        let key = BASE64_STANDARD
+            .encode(r#"{"type":"service_account","client_email":"a@b.c","private_key":"k"}"#);
+        let padded = format!(" {key}");
+        let minio = "https://minio.example.com";
+        let s3_off = [
+            ("s3.disable-config-load", "true"),
+            ("s3.disable-ec2-metadata", "true"),
+        ];
+        let cases = [
+            (
+                hms("gs://bucket/warehouse", &[
+                    ("gcs.credentials-json", &padded),
+                    ("gcs.service.path", "https://gcs.example.com"),
+                ]),
+                vec![
+                    ("gcs.credentials-json", key.as_str()),
+                    ("gcs.disable-config-load", "true"),
+                    ("gcs.disable-vm-metadata", "true"),
+                ],
+            ),
+            (
+                hms("s3://bucket/warehouse", &[
+                    ("s3.endpoint", minio),
+                    ("s3.access-key-id", "ak"),
+                    ("s3.secret-access-key", "sk"),
+                ]),
+                s3_off.to_vec(),
+            ),
+            // The Glue address is also the default S3 endpoint.
+            (
+                glue(minio, "s3://bucket/warehouse", &AWS_KEYS),
+                s3_off.to_vec(),
+            ),
+            (glue(GLUE, "s3://bucket/warehouse", &[]), vec![]),
+            (
+                storage("https://s3tables.us-east-1.amazonaws.com", &[
+                    ("s3.endpoint", minio),
+                    ("s3.access-key-id", "ak"),
+                    ("s3.secret-access-key", "sk"),
+                ]),
+                s3_off.to_vec(),
+            ),
+        ];
+        for (opt, overrides) in cases {
+            ensure_secure_catalog_option(&opt, false).unwrap();
+            let plain = catalog_props(&opt, true).unwrap();
+            let mut expected = plain.clone();
+            for (k, v) in &overrides {
+                expected.insert(k.to_string(), v.to_string());
+            }
+            assert_eq!(catalog_props(&opt, false).unwrap(), expected, "{opt:?}");
+            for (k, _) in &overrides {
+                if !k.starts_with("gcs.credentials") {
+                    assert!(!plain.contains_key(*k), "{opt:?}: {k}");
+                }
+            }
+        }
+    }
+
+    fn catalog_info(opt: IcebergCatalogOption) -> Arc<CatalogInfo> {
+        Arc::new(CatalogInfo::new(
+            CatalogNameIdent::new(Tenant::new_literal("test"), "ctl"),
+            CatalogId::new(1),
+            CatalogMeta {
+                catalog_option: CatalogOption::Iceberg(opt),
+                created_on: Utc::now(),
+            },
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejected_catalog_fails_on_use() {
+        let tenant = Tenant::new_literal("test");
+        for opt in [hms("fs://x/warehouse", &[]), rest("fs://x/warehouse")] {
+            // Building the catalog succeeds, so listing catalogs keeps working.
+            let ctl = IcebergMutableCatalog::try_create_with(catalog_info(opt), false).unwrap();
+            let err = ctl.iceberg_catalog().unwrap_err();
+            assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
+            assert!(
+                err.message().starts_with(
+                    "iceberg catalog `ctl`: insecure storage iceberg location scheme `fs`"
+                ),
+                "{err}"
+            );
+
+            let err = ctl.list_databases(&tenant).await.err().unwrap();
+            assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
+            let err = ctl.get_database(&tenant, "db").await.err().unwrap();
+            assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn catalog_wraps_inner_catalog_with_storage_policy() {
+        let opt = hms("s3://bucket/warehouse", &[]);
+        let ctl = IcebergMutableCatalog::try_create_with(catalog_info(opt), false).unwrap();
+        let inner = format!("{:?}", ctl.iceberg_catalog().unwrap());
+        assert!(inner.starts_with("StoragePolicyCatalog"), "{inner}");
+    }
 
     #[test]
     fn storage_catalog_keeps_aws_keys_and_adds_missing_s3_aliases() -> Result<()> {

@@ -15,11 +15,18 @@
 mod common;
 
 use common::TestWarehouse;
+use common::catalog_info;
 use common::catalog_info_with_secret;
 use common::databend_table_with_catalog;
 use common::filesystem_catalog;
 use common::setup_append_table;
+use databend_common_base::base::GlobalInstance;
+use databend_common_catalog::catalog::Catalog as _;
 use databend_common_catalog::table::Table;
+use databend_common_exception::ErrorCode;
+use databend_common_meta_app::tenant::Tenant;
+use databend_common_storage::StorageSecurityRegistry;
+use databend_common_storages_paimon::PaimonCatalog;
 use databend_common_storages_paimon::PaimonTable;
 use databend_common_storages_paimon::PaimonTableDescriptor;
 use paimon::Catalog;
@@ -90,4 +97,34 @@ fn test_worker_can_rebuild_catalog_options_from_table_info() {
             .expect("load");
         assert_eq!(loaded.identifier().database(), "db");
     });
+}
+
+#[test]
+fn test_local_warehouse_fails_on_use_without_allow_insecure() {
+    let thread_name = std::thread::current().name().unwrap().to_string();
+    GlobalInstance::init_testing(&thread_name);
+    StorageSecurityRegistry::init(false);
+
+    let wh = TestWarehouse::new();
+    // Building the catalog succeeds, so listing catalogs keeps working.
+    let catalog = PaimonCatalog::try_create(catalog_info(&wh.warehouse)).expect("catalog");
+    let err = catalog.paimon_catalog().err().expect("rejected");
+    assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
+    assert!(
+        err.message().starts_with(
+            "paimon catalog `paimon_test`: insecure storage paimon warehouse scheme `file`"
+        ),
+        "{err}"
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let err = rt
+        .block_on(catalog.list_databases(&Tenant::new_literal("test")))
+        .err()
+        .expect("rejected");
+    assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
+
+    GlobalInstance::drop_testing(&thread_name);
 }
