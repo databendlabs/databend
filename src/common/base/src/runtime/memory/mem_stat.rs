@@ -40,6 +40,8 @@ struct MemoryLimit {
     limit: AtomicI64,
     set_limit: AtomicI64,
     water_height: AtomicI64,
+    /// Debug/testing: allocations fail while the whole process uses more than this; 0 is off.
+    process_limit: AtomicI64,
 }
 
 impl MemoryLimit {
@@ -48,6 +50,7 @@ impl MemoryLimit {
             limit: AtomicI64::new(0),
             set_limit: AtomicI64::new(0),
             water_height: AtomicI64::new(0),
+            process_limit: AtomicI64::new(0),
         }
     }
 }
@@ -127,6 +130,15 @@ impl MemStat {
             memory_requester: name,
             queries_memory_manager: &GLOBAL_QUERIES_MANAGER,
         })
+    }
+
+    /// Debug/testing: allocations recorded on this stat fail while the whole process
+    /// (`GLOBAL_MEM_STAT`) uses more than `size` bytes, as they would at a process memory limit
+    /// of that size. 0 turns it off.
+    pub fn set_process_limit(&self, size: i64) {
+        self.memory_limit
+            .process_limit
+            .store(size.max(0), Ordering::Relaxed);
     }
 
     pub fn set_limit(&self, mut size: i64, set_water_height: bool) {
@@ -266,6 +278,32 @@ impl MemStat {
             }
         }
 
+        if alloc_memory > 0
+            && let Err(mut cause) = self.check_process_limit()
+        {
+            if NEED_ROLLBACK {
+                self.rollback(rollback_memory);
+            }
+
+            cause.export_error |= self.memory_requester.is_some();
+            return Err(cause);
+        }
+
+        Ok(())
+    }
+
+    /// See `set_process_limit`.
+    #[inline]
+    fn check_process_limit(&self) -> Result<(), OutOfLimit> {
+        let process_limit = self.memory_limit.process_limit.load(Ordering::Relaxed);
+        if process_limit == 0 || std::thread::panicking() || LimitMemGuard::is_unlimited() {
+            return Ok(());
+        }
+
+        let process_used = GLOBAL_MEM_STAT.used.load(Ordering::Relaxed);
+        if process_used > process_limit {
+            return Err(OutOfLimit::new(process_used, process_limit));
+        }
         Ok(())
     }
 

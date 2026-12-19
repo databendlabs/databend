@@ -1,0 +1,41 @@
+# query_memory_series_interval_ms samples the query's memory, its spill bytes and the process
+# memory while it runs, and logs them when it ends.
+
+statement ok
+set query_memory_series_interval_ms = 10;
+
+query II
+select count(*), sum(c) from (select number % 1000 k, count(*) c from numbers(100000) group by k);
+----
+1000 100000
+
+query II
+select count(*), sum(a.number) from numbers(10000) a join numbers(10000) b on a.number = b.number;
+----
+10000 49995000
+
+statement ok
+set query_memory_series_interval_ms = 0;
+
+query I
+select count(*) from numbers(10000) a join numbers(10000) b on a.number = b.number;
+----
+10000
+
+statement ok
+unset query_memory_series_interval_ms;
+
+# debug_process_memory_limit fails the query's allocations while the process uses more than the
+# limit; a hint keeps it to one statement. The process always uses more than 1 byte.
+statement error 2411
+select /*+ SET_VAR(debug_process_memory_limit=1) */ count(*), sum(c) from (select number % 1000 k, count(*) c from numbers(100000) group by k);
+
+query I
+select /*+ SET_VAR(debug_process_memory_limit=0) */ count(*) from numbers(10000) a join numbers(10000) b on a.number = b.number;
+----
+10000
+
+query I
+select 1;
+----
+1
