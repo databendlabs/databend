@@ -37,6 +37,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::VirtualColumnBuilder;
 use databend_common_storages_fuse::operations::BuildVirtualColumnTransform;
 use databend_common_storages_fuse::operations::IndexRefreshPartSource;
+use databend_common_storages_fuse::operations::MutationLogEntry;
 use databend_common_storages_fuse::operations::VirtualColumnRefreshPartInfo;
 use databend_common_storages_fuse::operations::VirtualColumnRefreshSource;
 use databend_common_storages_fuse::operations::WriteVirtualColumnTransform;
@@ -102,25 +103,31 @@ fn should_distribute_refresh(
     !has_in_place_ngram && cluster_non_empty && part_count > 1
 }
 
+/// Coordinator-side commit metadata carried into [`CommitType::Refresh`].
+#[derive(Clone, Debug, Default)]
+pub struct RefreshCommitSpec {
+    pub expected_indexes: Vec<TableIndex>,
+    pub expected_stored_columns: Vec<(ColumnId, String)>,
+    pub pre_resolved_mutations: Vec<MutationLogEntry>,
+}
+
 /// Builds the shared local/distributed `RefreshSource -> [Exchange(Merge)] -> CommitSink`
 /// physical plan used by `REFRESH VIRTUAL COLUMN`, `REFRESH <type> INDEX`, and
 /// `REFRESH STORED COLUMN`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_refresh_physical_plan(
     ctx: &Arc<QueryContext>,
     fuse_table: &FuseTable,
     snapshot: Arc<TableSnapshot>,
     parts: Partitions,
     kind: RefreshKind,
-    expected_indexes: Vec<TableIndex>,
-    expected_stored_columns: Vec<(ColumnId, String)>,
+    commit_spec: RefreshCommitSpec,
     table_meta_timestamps: TableMetaTimestamps,
 ) -> Result<PhysicalPlan> {
     let table_info = fuse_table.get_table_info().clone();
     let is_distributed = should_distribute_refresh(
         !ctx.get_cluster().is_empty(),
         parts.len(),
-        &expected_indexes,
+        &commit_spec.expected_indexes,
     );
 
     let mut root = PhysicalPlan::new(RefreshSource {
@@ -144,8 +151,9 @@ pub fn build_refresh_physical_plan(
         table_info,
         snapshot: Some(snapshot),
         commit_type: CommitType::Refresh {
-            expected_indexes,
-            expected_stored_columns,
+            expected_indexes: commit_spec.expected_indexes,
+            expected_stored_columns: commit_spec.expected_stored_columns,
+            pre_resolved_mutations: commit_spec.pre_resolved_mutations,
         },
         update_stream_meta: vec![],
         recluster_info: None,

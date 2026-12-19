@@ -95,8 +95,6 @@ pub use virtual_column::VirtualColumnRefreshSource;
 pub use virtual_column::VirtualColumnVacuumResult;
 pub use virtual_column::WriteVirtualColumnTransform;
 pub use virtual_column::cleanup_vacuum_virtual_column_files;
-pub use virtual_column::commit_refresh_virtual_column;
 pub use virtual_column::do_vacuum_virtual_column;
 pub use virtual_column::plan_refresh_virtual_column;
-pub use virtual_column::prepare_refresh_virtual_column;
 pub use virtual_column::virtual_column_source_fields;

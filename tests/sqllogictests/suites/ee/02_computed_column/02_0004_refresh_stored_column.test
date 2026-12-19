@@ -1024,6 +1024,50 @@ SELECT id, s_a, s_from_cg FROM t_named_tup ORDER BY id
 2 100 101
 
 statement ok
+SET sql_dialect = 'Default'
+
+## Authoritative 0-path (`S1`) virtual-column blocks transition to `S0` when a newly
+## added STORED VARIANT column is materialized via REFRESH STORED COLUMN, so ordinary
+## REFRESH VIRTUAL COLUMN builds `_vb_v2` without requiring OVERWRITE.
+statement ok
+CREATE TABLE t_s1_stored_vc (
+    id INT NOT NULL,
+    v_arr VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_s1_stored_vc VALUES (1, '[1, 2]'), (2, '{}')
+
+query I
+REFRESH VIRTUAL COLUMN ON t_s1_stored_vc
+----
+0
+
+statement ok
+ALTER TABLE t_s1_stored_vc ADD COLUMN v_obj VARIANT AS (object_construct('k', id * 10)) STORED
+
+query I
+REFRESH STORED COLUMN v_obj ON t_s1_stored_vc
+----
+1
+
+query I
+REFRESH VIRTUAL COLUMN ON t_s1_stored_vc
+----
+1
+
+query I
+REFRESH VIRTUAL COLUMN ON t_s1_stored_vc
+----
+0
+
+query II
+SELECT id, v_obj['k']::INT FROM t_s1_stored_vc ORDER BY id
+----
+1 10
+2 20
+
+statement ok
 USE default
 
 statement ok
