@@ -12,13 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fs;
+use std::net::SocketAddr;
+use std::net::ToSocketAddrs;
+
+use anyhow::Context;
 use databend_meta::Secret;
 use databend_meta_admin::v1::features::FeatureResponse;
+use reqwest::Certificate;
 use reqwest::Client;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use crate::admin_client_config::AdminClientConfig;
+use crate::admin_client_config::AdminClientTlsConfig;
 
 /// HTTP client for the `databend-meta` admin API.
 pub struct MetaAdminClient {
@@ -29,12 +38,63 @@ pub struct MetaAdminClient {
 }
 
 impl MetaAdminClient {
-    pub fn new(addr: &str, token: Option<Secret>) -> Self {
-        MetaAdminClient {
-            client: Client::new(),
-            endpoint: format!("http://{}", addr),
+    /// A client of the admin API at `addr`, a `host:port`.
+    ///
+    /// With TLS configured, it fails when the CA certificate cannot be read or
+    /// `addr` cannot be resolved.
+    pub fn new(addr: &str, config: &AdminClientConfig) -> anyhow::Result<Self> {
+        let token = config.token.clone();
+        let Some(tls) = &config.tls else {
+            return Ok(MetaAdminClient {
+                client: Client::new(),
+                endpoint: format!("http://{}", addr),
+                token,
+            });
+        };
+
+        let (client, endpoint) = Self::tls_client(addr, tls)?;
+        Ok(MetaAdminClient {
+            client,
+            endpoint,
             token,
-        }
+        })
+    }
+
+    /// An HTTPS client that trusts only the configured CA, and the URL to send
+    /// its requests to.
+    ///
+    /// The URL names `domain_name`, so that the server certificate is checked
+    /// against it, and the client resolves that name to `addr`: an operator can
+    /// reach a node by its IP address while its certificate names a domain.
+    fn tls_client(addr: &str, tls: &AdminClientTlsConfig) -> anyhow::Result<(Client, String)> {
+        let pem = fs::read(&tls.ca_cert).with_context(|| {
+            format!(
+                "failed to read admin TLS CA certificate from {:?}",
+                tls.ca_cert
+            )
+        })?;
+        let ca = Certificate::from_pem(&pem).with_context(|| {
+            format!(
+                "admin TLS CA certificate {:?} is not a PEM certificate",
+                tls.ca_cert
+            )
+        })?;
+
+        let addrs: Vec<SocketAddr> = addr
+            .to_socket_addrs()
+            .with_context(|| format!("failed to resolve admin API address {addr}"))?
+            .collect();
+        let Some(port) = addrs.first().map(|a| a.port()) else {
+            anyhow::bail!("admin API address {addr} resolves to no address");
+        };
+
+        let client = Client::builder()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(ca)
+            .resolve_to_addrs(&tls.domain_name, &addrs)
+            .build()?;
+        let endpoint = format!("https://{}:{port}", tls.domain_name);
+        Ok((client, endpoint))
     }
 
     /// Send a GET request and return the response on success,
