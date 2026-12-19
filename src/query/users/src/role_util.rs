@@ -15,8 +15,12 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::fmt::Debug;
+use std::fmt::Display;
 
+use databend_common_exception::ErrorCode;
 use databend_common_meta_app::principal::RoleInfo;
+use databend_common_meta_app::principal::UserIdentity;
 
 use crate::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use crate::BUILTIN_ROLE_PUBLIC;
@@ -53,4 +57,21 @@ pub fn find_all_related_roles(
         }
     }
     result
+}
+
+/// The error of a privilege check that `user`, with `roles` in effect, fails on `object`.
+pub fn privilege_denied(
+    privilege: &dyn Debug,
+    object: &dyn Display,
+    user: &UserIdentity,
+    roles: &str,
+) -> ErrorCode {
+    ErrorCode::PermissionDenied(format!(
+        "Permission denied: privilege [{:?}] is required on {} for user {} with roles [{}]. \
+        Note: Please ensure that your current role have the appropriate permissions to create a new Object",
+        privilege,
+        object,
+        user.display(),
+        roles,
+    ))
 }
