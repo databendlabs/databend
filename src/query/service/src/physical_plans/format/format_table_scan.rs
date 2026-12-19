@@ -144,7 +144,7 @@ impl<'a> PhysicalFormat for TableScanFormatter<'a> {
             }
         }
 
-        // Stored columns transparently routed by StoredColumnRewriteOptimizer.
+        // Stored columns transparently routed during semantic type-checking.
         if !self.inner.rewritten_stored_columns.is_empty() {
             children.push(FormatTreeNode::new(format!(
                 "stored columns: [{}]",

@@ -48,7 +48,7 @@ pub(super) fn inc_stored_column_rewrite_prefix(count: u64) {
 }
 
 /// Incremented once per `TableScan` / `FuseBlockRead` pipeline build that reads or
-/// filters on at least one transparently rewritten `STORED` column (accurate even when
+/// filters on at least one transparently routed `STORED` column (accurate even when
 /// reusing a cached plan under `enable_planner_cache = 1`, and not incremented by dry-run `EXPLAIN`).
 pub fn inc_stored_column_rewrite_scans() {
     STORED_COLUMN_REWRITE_SCANS.inc();

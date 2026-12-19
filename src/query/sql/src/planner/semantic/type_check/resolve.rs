@@ -30,6 +30,8 @@ use crate::BindContext;
 use crate::MetadataRef;
 use crate::NameResolutionContext;
 use crate::binder::AliasLookup;
+use crate::binder::GroupingScopeState;
+use crate::planner::semantic::rewrite_scalar_with_stored_columns;
 use crate::plans::ScalarExpr;
 
 impl<'a, A> TypeChecker<'a, A>
@@ -60,6 +62,7 @@ where A: TypeCheckAdapter
     ) -> Result<Self> {
         let func_ctx = adapter.function_context()?;
         let dialect = adapter.sql_dialect()?;
+        let allow_stored_column_rewrite = adapter.allow_stored_column_rewrite();
         Ok(Self {
             bind_context,
             adapter,
@@ -83,6 +86,8 @@ where A: TypeCheckAdapter
             pre_fold_expr_validator: None,
             binding_table_key: false,
             binding_udf_body: false,
+            allow_stored_column_rewrite,
+            stored_rewrite_depth: 0,
         })
     }
 
@@ -178,7 +183,53 @@ where A: TypeCheckAdapter
                 "The expression may depend on the session context",
             ));
         }
-        self.with_own_grouping_key_memo(|type_checker| type_checker.resolve_core(arena, root))
+        self.stored_rewrite_depth += 1;
+        let resolved =
+            self.with_own_grouping_key_memo(|type_checker| type_checker.resolve_core(arena, root));
+        self.stored_rewrite_depth -= 1;
+        let mut pair = resolved?;
+        if self.stored_rewrite_depth == 0 {
+            self.try_rewrite_stored_columns(&mut pair.0, true)?;
+        }
+        Ok(pair)
+    }
+
+    pub(super) fn can_rewrite_stored_columns(&self) -> bool {
+        if !self.allow_stored_column_rewrite
+            || self.in_masking_policy
+            || self.binding_table_key
+            || self.binding_udf_body
+            || self.forbid_virtual_computed_column
+            || self.pre_fold_expr_validator.is_some()
+        {
+            return false;
+        }
+        if self.binding_item_form()
+            && self
+                .bind_context
+                .grouping_scope_state()
+                .is_some_and(GroupingScopeState::after_aggregate)
+        {
+            return false;
+        }
+        self.metadata.read().has_stored_table_indexes()
+    }
+
+    pub(super) fn try_rewrite_stored_columns(
+        &self,
+        scalar: &mut ScalarExpr,
+        skip_aggregates: bool,
+    ) -> Result<()> {
+        if !self.can_rewrite_stored_columns() {
+            return Ok(());
+        }
+        rewrite_scalar_with_stored_columns(
+            scalar,
+            self.bind_context,
+            &self.metadata,
+            &self.func_ctx,
+            skip_aggregates,
+        )
     }
 
     pub(super) fn can_lower_core_scalar_function(func_name: &str) -> bool {

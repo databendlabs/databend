@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod canonical;
-mod catalog;
+mod index;
+mod key;
 mod metrics;
-mod optimizer;
-mod rewriter;
-mod safety;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use index::StoredTableIndex;
+pub(crate) use index::StoredTableTemplate;
+pub(crate) use index::rewrite_scalar_with_stored_columns;
 pub use metrics::inc_stored_column_rewrite_scans;
-pub use optimizer::StoredColumnRewriteOptimizer;

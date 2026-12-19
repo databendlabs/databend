@@ -137,7 +137,7 @@ impl IPhysicalPlan for FuseBlockRead {
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         if !self.rewritten_stored_columns.is_empty() {
-            databend_common_sql::optimizer::optimizers::inc_stored_column_rewrite_scans();
+            databend_common_sql::inc_stored_column_rewrite_scans();
         }
         let old_injector = builder.exchange_injector.clone();
         builder.exchange_injector = FusePartExchangeInjector::create();

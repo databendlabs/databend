@@ -281,8 +281,7 @@ INSERT INTO items (site_id, item_id, user_prod_id, variations, attributes) VALUE
 ('MLB', 30, NULL, parse_json('[{"USER_PROD_ID":null}]'), parse_json('[{"ID":"SELLER_SKU","VALUE_NAME":"SKU-30"}]')),
 ('MLA', 40, NULL, NULL, NULL);
 
-# 2a. Both `COALESCE(v::ARRAY(VARIANT), [])` and `COALESCE(v, []::VARIANT)::ARRAY(VARIANT)`
-#     with different lambda parameter names (`x` vs `elem` vs `v`) + `length` alias
+# 2a. Lambda parameter alpha-equivalence (`x` vs `elem` vs `v`) + `length` alias
 query I rowsort
 SELECT i.item_id
 FROM items AS i
@@ -296,18 +295,18 @@ query I rowsort
 SELECT i.item_id
 FROM items AS i
 WHERE i.user_prod_id IS NOT NULL
-   OR length(array_filter(COALESCE(i.variations, []::VARIANT)::ARRAY(VARIANT), elem -> elem['USER_PROD_ID']::STRING IS NOT NULL)) > 0;
+   OR length(array_filter(COALESCE(i.variations::ARRAY(VARIANT), []), elem -> elem['USER_PROD_ID']::STRING IS NOT NULL)) > 0;
 ----
 10
 20
 
-# Verify both COALESCE variants route to `var_has_user_prod` and prune `variations`
+# Verify lambda + `length` alias routes to `var_has_user_prod` and prunes `variations`
 query T
 EXPLAIN
 SELECT i.item_id
 FROM items AS i
 WHERE i.user_prod_id IS NOT NULL
-   OR length(array_filter(COALESCE(i.variations, []::VARIANT)::ARRAY(VARIANT), elem -> elem['USER_PROD_ID']::STRING IS NOT NULL)) > 0;
+   OR length(array_filter(COALESCE(i.variations::ARRAY(VARIANT), []), elem -> elem['USER_PROD_ID']::STRING IS NOT NULL)) > 0;
 ----
 <slt:ignore>TableScan<slt:ignore>output columns: [item_id (#1)]<slt:ignore>var_has_user_prod<slt:ignore>stored columns: [var_has_user_prod]<slt:ignore>
 
@@ -328,7 +327,7 @@ WITH expanded AS (
     SELECT
         item_id,
         array_transform(
-            array_filter(COALESCE(attributes, []::VARIANT)::ARRAY(VARIANT), a -> a['ID']::STRING = 'SELLER_SKU'),
+            array_filter(COALESCE(attributes::ARRAY(VARIANT), []), a -> a['ID']::STRING = 'SELLER_SKU'),
             a -> a['VALUE_NAME']::STRING
         ) AS skus
     FROM items

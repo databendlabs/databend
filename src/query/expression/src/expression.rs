@@ -24,6 +24,7 @@ use enum_as_inner::EnumAsInner;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::FunctionContext;
 use crate::FunctionKind;
 use crate::Symbol;
 use crate::cast_plan::resolve_cast_plan;
@@ -999,6 +1000,54 @@ impl<Index: ColumnIndex> Expr<Index> {
                         .all(|arg| arg.is_context_independent(registry))
             }
             Expr::LambdaFunctionCall(_) => false,
+        }
+    }
+
+    /// Whether this expression is deterministic and session-safe for transparent routing
+    /// to a persisted `STORED` column in `func_ctx`.
+    ///
+    /// Compared with [`Self::is_context_independent`], this predicate:
+    /// 1. Recurses into composite `CastStep`s (`VariantToArray`, `VariantToMap`, `Elements`, `Tuple`)
+    ///    and `LambdaFunctionCall` bodies (`array_filter`, `array_transform`, ...);
+    /// 2. Allows rounding-only numeric/decimal casts registered via
+    ///    [`FunctionRegistry::register_rounding_dependent`] when `func_ctx.rounding_mode` matches
+    ///    Databend's default `STORED` materialization mode;
+    /// 3. Strictly rejects non-deterministic functions and session-sensitive conversions
+    ///    (timezone, date/binary/geometry formats, `now()`, `today()`, `current_user()`, etc.).
+    #[recursive::recursive]
+    pub fn is_stored_eval_safe(
+        &self,
+        func_ctx: &FunctionContext,
+        registry: &FunctionRegistry,
+    ) -> bool {
+        match self {
+            Expr::ColumnRef(_) | Expr::Constant(_) => true,
+            Expr::Cast(cast) => {
+                resolve_cast_plan(cast.expr.data_type(), &cast.dest_type, registry)
+                    .is_some_and(|plan| plan.is_stored_eval_safe(func_ctx, registry))
+                    && cast.expr.is_stored_eval_safe(func_ctx, registry)
+            }
+            Expr::FunctionCall(call) => {
+                registry.is_stored_eval_safe_function(
+                    &call.id,
+                    &call.function.signature.name,
+                    &call.function.signature.args_type,
+                    func_ctx,
+                ) && call
+                    .args
+                    .iter()
+                    .all(|arg| arg.is_stored_eval_safe(func_ctx, registry))
+            }
+            Expr::LambdaFunctionCall(call) => {
+                registry
+                    .get_property(&call.name)
+                    .is_none_or(|p| p.kind == FunctionKind::Scalar && !p.non_deterministic)
+                    && call
+                        .args
+                        .iter()
+                        .all(|arg| arg.is_stored_eval_safe(func_ctx, registry))
+                    && call.lambda_expr.is_stored_eval_safe(func_ctx, registry)
+            }
         }
     }
 

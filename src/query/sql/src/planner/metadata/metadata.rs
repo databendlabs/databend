@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
 use std::fmt::Debug;
@@ -40,6 +41,8 @@ use parking_lot::RwLock;
 use crate::BoundQueryLineage;
 use crate::QueryLineageRelationKind;
 use crate::optimizer::ir::SExpr;
+use crate::planner::semantic::StoredTableIndex;
+use crate::planner::semantic::StoredTableTemplate;
 
 /// Planner use [`usize`] as its index type.
 ///
@@ -106,7 +109,16 @@ pub struct Metadata {
     /// Source table indexes folded away when eliminating a constant `DummyTableScan` join,
     /// preserved so query result cache invalidation still tracks mutations on those tables.
     folded_source_table_indexes: std::collections::BTreeSet<IndexType>,
-    /// Base-table `STORED` column symbols introduced by `StoredColumnRewriteOptimizer`,
+    /// Schema-level parsed `STORED` column templates cached by `TableSchema` pointer.
+    stored_table_templates: HashMap<usize, Arc<StoredTableTemplate>>,
+    /// Per-physical-table materialized `STORED` column IDs cached by `Table` pointer.
+    stored_materialized_cache: HashMap<usize, HashSet<ColumnId>>,
+    /// Per-`Scan(table_index)` `STORED` column lookup indexes populated during table binding.
+    stored_table_indexes: HashMap<IndexType, Arc<StoredTableIndex>>,
+    /// Derived nullable wrapper symbols created by outer joins mapped back to their root
+    /// `BaseTableColumn` symbol.
+    derived_base_columns: HashMap<Symbol, Symbol>,
+    /// Base-table `STORED` column symbols transparently routed during semantic type-checking,
     /// keyed by `table_index`.
     rewritten_stored_columns: HashMap<IndexType, ColumnSet>,
 }
@@ -150,6 +162,77 @@ impl Metadata {
 
     pub fn rewritten_stored_columns(&self, table_index: IndexType) -> Option<&ColumnSet> {
         self.rewritten_stored_columns.get(&table_index)
+    }
+
+    pub fn has_stored_table_indexes(&self) -> bool {
+        !self.stored_table_indexes.is_empty()
+    }
+
+    pub(crate) fn stored_table_index(
+        &self,
+        table_index: IndexType,
+    ) -> Option<&Arc<StoredTableIndex>> {
+        self.stored_table_indexes.get(&table_index)
+    }
+
+    pub(crate) fn set_stored_table_index(
+        &mut self,
+        table_index: IndexType,
+        index: Arc<StoredTableIndex>,
+    ) {
+        self.stored_table_indexes.insert(table_index, index);
+    }
+
+    pub(crate) fn cached_stored_template(
+        &self,
+        schema_key: usize,
+    ) -> Option<Arc<StoredTableTemplate>> {
+        self.stored_table_templates.get(&schema_key).cloned()
+    }
+
+    pub(crate) fn cache_stored_template(
+        &mut self,
+        schema_key: usize,
+        template: Arc<StoredTableTemplate>,
+    ) {
+        self.stored_table_templates.insert(schema_key, template);
+    }
+
+    pub(crate) fn cached_materialized_stored_cols(
+        &self,
+        table_key: usize,
+    ) -> Option<HashSet<ColumnId>> {
+        self.stored_materialized_cache.get(&table_key).cloned()
+    }
+
+    pub(crate) fn cache_materialized_stored_cols(
+        &mut self,
+        table_key: usize,
+        cols: HashSet<ColumnId>,
+    ) {
+        self.stored_materialized_cache.insert(table_key, cols);
+    }
+
+    pub(crate) fn record_derived_base_column(&mut self, derived_sym: Symbol, source_sym: Symbol) {
+        let root = self
+            .derived_base_columns
+            .get(&source_sym)
+            .copied()
+            .unwrap_or(source_sym);
+        if matches!(
+            self.columns.get(root.as_usize()),
+            Some(ColumnEntry::BaseTableColumn(_))
+        ) {
+            self.derived_base_columns.insert(derived_sym, root);
+        }
+    }
+
+    pub(crate) fn base_column_of_symbol(&self, sym: Symbol) -> Option<&BaseTableColumn> {
+        let resolved = self.derived_base_columns.get(&sym).copied().unwrap_or(sym);
+        match self.columns.get(resolved.as_usize())? {
+            ColumnEntry::BaseTableColumn(base) if base.path_indices.is_none() => Some(base),
+            _ => None,
+        }
     }
 
     /// Return the logical source table IDs referenced by the query.

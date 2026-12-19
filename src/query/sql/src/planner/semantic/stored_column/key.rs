@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ops::Deref;
 
 use databend_common_expression::ColumnId;
@@ -40,7 +41,7 @@ impl ColumnIndex for StoredColId {
     }
 }
 
-/// `Ord`-capable wrapper around `DataType` so `CanonicalExpr` derives total ordering
+/// `Ord`-capable wrapper around `DataType` so [`ExprKey`] derives total ordering
 /// directly for deterministic commutative-operand sorting.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct CanonicalType(pub(super) DataType);
@@ -69,7 +70,7 @@ impl Ord for CanonicalType {
     }
 }
 
-/// How a column reference inside a typed `Expr<I>` resolves for canonicalization.
+/// How a column reference inside a typed `Expr<I>` resolves when computing [`ExprKey`].
 pub(super) enum ResolvedColumn {
     /// Physical base column of the target table.
     Base(ColumnId),
@@ -84,14 +85,14 @@ pub(super) enum ResolvedColumn {
     },
 }
 
-/// Canonical, hashable representation of a single-table deterministic scalar expression.
+/// Normalized structural lookup key for a single-table deterministic scalar expression.
 ///
-/// Built from type-checked `databend_common_expression::Expr`, so all built-in function
-/// aliases (`array_contains`/`contains`, `array_length`/`length`, `substring`/`substr`, ...)
-/// are already resolved to their canonical `FunctionSignature::name`, and lambda bodies
-/// are already normalized to positional parameters.
+/// Built from type-checked [`databend_common_expression::Expr`], where built-in function
+/// aliases (`array_contains`/`contains`, `array_length`/`length`, `substring`/`substr`,
+/// `lower`/`lcase`) are already resolved to `FunctionSignature::name` and lambda bodies
+/// are already normalized to positional parameter indices.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum CanonicalExpr {
+pub(crate) enum ExprKey {
     Column(ColumnId),
     LambdaParam(usize),
     Constant {
@@ -99,71 +100,72 @@ pub(super) enum CanonicalExpr {
         scalar: Scalar,
     },
     VariantPath {
-        base: Box<CanonicalExpr>,
+        base: Box<ExprKey>,
         path: Vec<OwnedKeyPath>,
     },
     /// Unified `Variant -> Nullable(String)` conversion across `CAST`, `TRY_CAST`,
     /// `to_string`, `try_to_string`, `get_string`, `get_by_keypath_string`, and
     /// String-typed `VirtualColumn`.
-    VariantToString(Box<CanonicalExpr>),
+    VariantToString(Box<ExprKey>),
     Cast {
         is_try: bool,
         dest_type: CanonicalType,
-        expr: Box<CanonicalExpr>,
+        expr: Box<ExprKey>,
     },
     FunctionCall {
         name: String,
         params: Vec<Scalar>,
-        args: Vec<CanonicalExpr>,
+        args: Vec<ExprKey>,
         return_type: CanonicalType,
     },
     LambdaFunctionCall {
         name: String,
-        args: Vec<CanonicalExpr>,
-        lambda_expr: Box<CanonicalExpr>,
+        args: Vec<ExprKey>,
+        lambda_expr: Box<ExprKey>,
         return_type: CanonicalType,
     },
 }
 
-impl CanonicalExpr {
+impl ExprKey {
     pub(super) fn from_expr<I: ColumnIndex>(
         expr: &Expr<I>,
         func_ctx: &FunctionContext,
         registry: &FunctionRegistry,
+        stored_keys: Option<&HashMap<ColumnId, ExprKey>>,
         resolve_col: &dyn Fn(&I) -> Option<ResolvedColumn>,
     ) -> Option<Self> {
         let untracked_ctx = func_ctx.untracked();
-        canonicalize_expr(expr, &untracked_ctx, registry, resolve_col)
+        build_expr_key(expr, &untracked_ctx, registry, stored_keys, resolve_col)
     }
 
-    pub(super) fn variant_path(base: CanonicalExpr, mut segments: Vec<OwnedKeyPath>) -> Self {
+    pub(super) fn variant_path(base: ExprKey, mut segments: Vec<OwnedKeyPath>) -> Self {
         if segments.is_empty() {
             return base;
         }
         match base {
-            CanonicalExpr::VariantPath {
+            ExprKey::VariantPath {
                 base: inner_base,
                 mut path,
             } => {
                 path.append(&mut segments);
-                CanonicalExpr::VariantPath {
+                ExprKey::VariantPath {
                     base: inner_base,
                     path,
                 }
             }
-            other => CanonicalExpr::VariantPath {
+            other => ExprKey::VariantPath {
                 base: Box::new(other),
                 path: segments,
             },
         }
     }
 
-    /// If this expression is a pure static path off a single base column (`v['a']['b']`),
+    /// If this key is a pure static path off a single base column (`v['a']['b']`),
     /// return `(source_column_id, path)`.
     pub(super) fn as_column_variant_path(&self) -> Option<(ColumnId, &[OwnedKeyPath])> {
         match self {
-            CanonicalExpr::VariantPath { base, path } => match base.as_ref() {
-                CanonicalExpr::Column(col_id) => Some((*col_id, path.as_slice())),
+            ExprKey::VariantPath { base, path } => match base.as_ref() {
+                ExprKey::Column(col_id) => Some((*col_id, path.as_slice())),
                 _ => None,
             },
             _ => None,
@@ -172,45 +174,54 @@ impl CanonicalExpr {
 }
 
 #[recursive::recursive]
-fn canonicalize_expr<I: ColumnIndex>(
+fn build_expr_key<I: ColumnIndex>(
     expr: &Expr<I>,
     func_ctx: &FunctionContext,
     registry: &FunctionRegistry,
+    stored_keys: Option<&HashMap<ColumnId, ExprKey>>,
     resolve_col: &dyn Fn(&I) -> Option<ResolvedColumn>,
-) -> Option<CanonicalExpr> {
-    // Fold column-free subexpressions to canonical constants.
+) -> Option<ExprKey> {
     if !matches!(expr, Expr::Constant(_))
         && expr.column_refs().is_empty()
         && let Some(scalar) = FoldRules::eval_constant(func_ctx, registry, expr)
     {
-        return Some(CanonicalExpr::Constant {
+        return Some(ExprKey::Constant {
             data_type: CanonicalType(expr.data_type().clone()),
             scalar,
         });
     }
 
     match expr {
-        Expr::Constant(c) => Some(CanonicalExpr::Constant {
+        Expr::Constant(c) => Some(ExprKey::Constant {
             data_type: CanonicalType(c.data_type.clone()),
             scalar: c.scalar.clone(),
         }),
         Expr::ColumnRef(col_ref) => match resolve_col(&col_ref.id)? {
-            ResolvedColumn::Base(col_id) => Some(CanonicalExpr::Column(col_id)),
-            ResolvedColumn::LambdaParam(idx) => Some(CanonicalExpr::LambdaParam(idx)),
+            ResolvedColumn::Base(col_id) => {
+                if let Some(expanded) = stored_keys.and_then(|m| m.get(&col_id)) {
+                    Some(expanded.clone())
+                } else {
+                    Some(ExprKey::Column(col_id))
+                }
+            }
+            ResolvedColumn::LambdaParam(idx) => Some(ExprKey::LambdaParam(idx)),
             ResolvedColumn::Virtual {
                 source_column_id,
                 key_paths,
                 data_type,
                 is_try,
             } => {
-                let path_node = CanonicalExpr::variant_path(
-                    CanonicalExpr::Column(source_column_id),
-                    key_paths.paths,
-                );
+                let base =
+                    if let Some(expanded) = stored_keys.and_then(|m| m.get(&source_column_id)) {
+                        expanded.clone()
+                    } else {
+                        ExprKey::Column(source_column_id)
+                    };
+                let path_node = ExprKey::variant_path(base, key_paths.paths);
                 match data_type.remove_nullable() {
                     DataType::Variant => Some(path_node),
-                    DataType::String => Some(CanonicalExpr::VariantToString(Box::new(path_node))),
-                    _ => Some(CanonicalExpr::Cast {
+                    DataType::String => Some(ExprKey::VariantToString(Box::new(path_node))),
+                    _ => Some(ExprKey::Cast {
                         is_try,
                         dest_type: CanonicalType(data_type.wrap_nullable()),
                         expr: Box::new(path_node),
@@ -218,28 +229,29 @@ fn canonicalize_expr<I: ColumnIndex>(
                 }
             }
         },
-        Expr::Cast(cast) => canonicalize_cast(
+        Expr::Cast(cast) => build_cast_key(
             cast.is_try,
             &cast.dest_type,
             &cast.expr,
             func_ctx,
             registry,
+            stored_keys,
             resolve_col,
         ),
         Expr::FunctionCall(call) => {
-            canonicalize_function_call(call, func_ctx, registry, resolve_col)
+            build_function_call_key(call, func_ctx, registry, stored_keys, resolve_col)
         }
         Expr::LambdaFunctionCall(call) => {
             let args = call
                 .args
                 .iter()
-                .map(|arg| canonicalize_expr(arg, func_ctx, registry, resolve_col))
+                .map(|arg| build_expr_key(arg, func_ctx, registry, stored_keys, resolve_col))
                 .collect::<Option<Vec<_>>>()?;
             let lambda_expr =
-                canonicalize_expr(&call.lambda_expr, func_ctx, registry, &|param_idx| {
+                build_expr_key(&call.lambda_expr, func_ctx, registry, None, &|param_idx| {
                     Some(ResolvedColumn::LambdaParam(*param_idx))
                 })?;
-            Some(CanonicalExpr::LambdaFunctionCall {
+            Some(ExprKey::LambdaFunctionCall {
                 name: call.name.clone(),
                 args,
                 lambda_expr: Box::new(lambda_expr),
@@ -249,33 +261,17 @@ fn canonicalize_expr<I: ColumnIndex>(
     }
 }
 
-fn canonicalize_cast<I: ColumnIndex>(
+fn build_cast_key<I: ColumnIndex>(
     is_try: bool,
     dest_type: &DataType,
     inner_expr: &Expr<I>,
     func_ctx: &FunctionContext,
     registry: &FunctionRegistry,
+    stored_keys: Option<&HashMap<ColumnId, ExprKey>>,
     resolve_col: &dyn Fn(&I) -> Option<ResolvedColumn>,
-) -> Option<CanonicalExpr> {
+) -> Option<ExprKey> {
     let src_type = inner_expr.data_type();
-
-    // Normalize `CAST(COALESCE(v, []::VARIANT) AS ARRAY(T))` and
-    // `COALESCE(CAST(v AS ARRAY(T)), [])` to the exact same canonical node.
-    if let DataType::Array(elem_ty) = dest_type.remove_nullable()
-        && let Some((base_variant, default_expr)) = extract_coalesce_if_parts(
-            unwrap_variant_nullability(inner_expr),
-            func_ctx,
-            registry,
-            resolve_col,
-        )
-        && base_variant.data_type().remove_nullable() == DataType::Variant
-        && is_empty_json_array_constant(default_expr, func_ctx, registry)
-    {
-        let base = canonicalize_expr(base_variant, func_ctx, registry, resolve_col)?;
-        return Some(coalesce_variant_array_node(base, elem_ty.clone(), is_try));
-    }
-
-    let inner = canonicalize_expr(inner_expr, func_ctx, registry, resolve_col)?;
+    let inner = build_expr_key(inner_expr, func_ctx, registry, stored_keys, resolve_col)?;
 
     // Idempotent cast to identical type (e.g. `TRY_CAST(v['k']::STRING AS STRING)`).
     if src_type == dest_type {
@@ -283,12 +279,12 @@ fn canonicalize_cast<I: ColumnIndex>(
     }
 
     // `Variant -> Nullable(String)` is identical across `CAST` and `TRY_CAST`
-    // (neither ever throws; JSON null becomes SQL NULL).
+    // (neither throws; JSON null becomes SQL NULL).
     if src_type.remove_nullable() == DataType::Variant
         && dest_type.remove_nullable() == DataType::String
         && (dest_type.is_nullable() || is_try)
     {
-        return Some(CanonicalExpr::VariantToString(Box::new(inner)));
+        return Some(ExprKey::VariantToString(Box::new(inner)));
     }
 
     // Widening `Variant` to `Nullable(Variant)` preserves JSON semantics and path flattening.
@@ -299,29 +295,20 @@ fn canonicalize_cast<I: ColumnIndex>(
         return Some(inner);
     }
 
-    // Widening `__coalesce_variant_array` (always non-null) to `Nullable(Array(T))` aligns
-    // `COALESCE(v::ARRAY(T), [])` with `COALESCE(v, []::VARIANT)::ARRAY(T)`.
-    if !is_try
-        && src_type.remove_nullable() == dest_type.remove_nullable()
-        && dest_type.is_nullable()
-        && matches!(&inner, CanonicalExpr::FunctionCall { name, .. } if name == "__coalesce_variant_array")
-    {
-        return Some(inner);
-    }
-
-    Some(CanonicalExpr::Cast {
+    Some(ExprKey::Cast {
         is_try,
         dest_type: CanonicalType(dest_type.clone()),
         expr: Box::new(inner),
     })
 }
 
-fn canonicalize_function_call<I: ColumnIndex>(
+fn build_function_call_key<I: ColumnIndex>(
     call: &databend_common_expression::expr::FunctionCall<I>,
     func_ctx: &FunctionContext,
     registry: &FunctionRegistry,
+    stored_keys: Option<&HashMap<ColumnId, ExprKey>>,
     resolve_col: &dyn Fn(&I) -> Option<ResolvedColumn>,
-) -> Option<CanonicalExpr> {
+) -> Option<ExprKey> {
     let name = call.function.signature.name.as_str();
 
     match name {
@@ -332,10 +319,11 @@ fn canonicalize_function_call<I: ColumnIndex>(
                 && let Ok(key_paths) = parse_key_paths(path_str.as_bytes())
                 && !key_paths.paths.is_empty()
             {
-                let base = canonicalize_expr(&call.args[0], func_ctx, registry, resolve_col)?;
-                let path_node = CanonicalExpr::variant_path(base, key_paths.to_owned().paths);
+                let base =
+                    build_expr_key(&call.args[0], func_ctx, registry, stored_keys, resolve_col)?;
+                let path_node = ExprKey::variant_path(base, key_paths.to_owned().paths);
                 return Some(if name == "get_by_keypath_string" {
-                    CanonicalExpr::VariantToString(Box::new(path_node))
+                    ExprKey::VariantToString(Box::new(path_node))
                 } else {
                     path_node
                 });
@@ -349,10 +337,11 @@ fn canonicalize_function_call<I: ColumnIndex>(
                 && let Some(Scalar::String(key)) =
                     eval_const_scalar(&call.args[1], func_ctx, registry)
             {
-                let base = canonicalize_expr(&call.args[0], func_ctx, registry, resolve_col)?;
-                let path_node = CanonicalExpr::variant_path(base, vec![OwnedKeyPath::Name(key)]);
+                let base =
+                    build_expr_key(&call.args[0], func_ctx, registry, stored_keys, resolve_col)?;
+                let path_node = ExprKey::variant_path(base, vec![OwnedKeyPath::Name(key)]);
                 return Some(if name == "get_string" {
-                    CanonicalExpr::VariantToString(Box::new(path_node))
+                    ExprKey::VariantToString(Box::new(path_node))
                 } else {
                     path_node
                 });
@@ -364,35 +353,18 @@ fn canonicalize_function_call<I: ColumnIndex>(
                     eval_const_scalar(&call.args[1], func_ctx, registry)
                 && let Some(segments) = parse_simple_json_path(&path_str)
             {
-                let base = canonicalize_expr(&call.args[0], func_ctx, registry, resolve_col)?;
-                return Some(CanonicalExpr::variant_path(base, segments));
+                let base =
+                    build_expr_key(&call.args[0], func_ctx, registry, stored_keys, resolve_col)?;
+                return Some(ExprKey::variant_path(base, segments));
             }
         }
-        "to_string" | "try_to_string" if call.args.len() == 1 => {
-            if call.args[0].data_type().remove_nullable() == DataType::Variant {
-                let inner = canonicalize_expr(&call.args[0], func_ctx, registry, resolve_col)?;
-                return Some(CanonicalExpr::VariantToString(Box::new(inner)));
-            }
-        }
-        // `COALESCE(CAST(v AS ARRAY(T)), [])` lowered by `TypeChecker::resolve_coalesce`
-        // into `if(is_not_null(cast_v), assume_not_null(cast_v), [true,] [] [, NULL])`.
-        "if" if matches!(call.args.len(), 3 | 5)
-            && matches!(call.return_type.remove_nullable(), DataType::Array(_)) =>
+        "to_string" | "try_to_string"
+            if call.args.len() == 1
+                && call.args[0].data_type().remove_nullable() == DataType::Variant =>
         {
-            if let Some((first_expr, default_expr)) =
-                extract_coalesce_if_args(&call.args, func_ctx, registry, resolve_col)
-                && is_empty_array_constant(default_expr, func_ctx, registry)
-                && let Expr::Cast(cast) = first_expr
-                && cast.expr.data_type().remove_nullable() == DataType::Variant
-                && let DataType::Array(elem_ty) = cast.dest_type.remove_nullable()
-            {
-                let base = canonicalize_expr(&cast.expr, func_ctx, registry, resolve_col)?;
-                return Some(coalesce_variant_array_node(
-                    base,
-                    elem_ty.clone(),
-                    cast.is_try,
-                ));
-            }
+            let inner =
+                build_expr_key(&call.args[0], func_ctx, registry, stored_keys, resolve_col)?;
+            return Some(ExprKey::VariantToString(Box::new(inner)));
         }
         _ => {}
     }
@@ -400,7 +372,7 @@ fn canonicalize_function_call<I: ColumnIndex>(
     let mut args = call
         .args
         .iter()
-        .map(|arg| canonicalize_expr(arg, func_ctx, registry, resolve_col))
+        .map(|arg| build_expr_key(arg, func_ctx, registry, stored_keys, resolve_col))
         .collect::<Option<Vec<_>>>()?;
 
     let is_commutative = matches!(name, "and" | "or" | "plus" | "multiply")
@@ -416,28 +388,12 @@ fn canonicalize_function_call<I: ColumnIndex>(
         databend_common_expression::FunctionID::Builtin { .. } => vec![],
     };
 
-    Some(CanonicalExpr::FunctionCall {
+    Some(ExprKey::FunctionCall {
         name: name.to_string(),
         params,
         args,
         return_type: CanonicalType(call.return_type.clone()),
     })
-}
-
-fn coalesce_variant_array_node(
-    base: CanonicalExpr,
-    elem_ty: Box<DataType>,
-    is_try: bool,
-) -> CanonicalExpr {
-    // `VariantToArray` with `Variant` element never fails (both CAST and TRY_CAST map
-    // non-array JSON to `[]`), while typed elements preserve strict vs try distinction.
-    let effective_try = is_try && elem_ty.remove_nullable() != DataType::Variant;
-    CanonicalExpr::FunctionCall {
-        name: "__coalesce_variant_array".to_string(),
-        params: vec![Scalar::Boolean(effective_try)],
-        args: vec![base],
-        return_type: CanonicalType(DataType::Array(elem_ty)),
-    }
 }
 
 fn eval_const_scalar<I: ColumnIndex>(
@@ -449,112 +405,6 @@ fn eval_const_scalar<I: ColumnIndex>(
         Expr::Constant(c) => Some(c.scalar.clone()),
         _ if expr.column_refs().is_empty() => FoldRules::eval_constant(func_ctx, registry, expr),
         _ => None,
-    }
-}
-
-fn is_empty_json_array_constant<I: ColumnIndex>(
-    expr: &Expr<I>,
-    func_ctx: &FunctionContext,
-    registry: &FunctionRegistry,
-) -> bool {
-    let Some(Scalar::Variant(bytes)) = eval_const_scalar(expr, func_ctx, registry) else {
-        return false;
-    };
-    matches!(jsonb::RawJsonb::new(&bytes).array_length(), Ok(Some(0)))
-}
-
-fn is_empty_array_constant<I: ColumnIndex>(
-    expr: &Expr<I>,
-    func_ctx: &FunctionContext,
-    registry: &FunctionRegistry,
-) -> bool {
-    match eval_const_scalar(expr, func_ctx, registry) {
-        Some(Scalar::EmptyArray) => true,
-        Some(Scalar::Array(col)) => col.len() == 0,
-        _ => false,
-    }
-}
-
-fn extract_coalesce_if_parts<'a, I: ColumnIndex>(
-    expr: &'a Expr<I>,
-    func_ctx: &FunctionContext,
-    registry: &FunctionRegistry,
-    resolve_col: &dyn Fn(&I) -> Option<ResolvedColumn>,
-) -> Option<(&'a Expr<I>, &'a Expr<I>)> {
-    let Expr::FunctionCall(call) = expr else {
-        return None;
-    };
-    if call.function.signature.name != "if" {
-        return None;
-    }
-    extract_coalesce_if_args(&call.args, func_ctx, registry, resolve_col)
-}
-
-/// Match the `if` arguments emitted by `TypeChecker::resolve_coalesce(a, default_val)`:
-/// - `if(is_not_null(a), assume_not_null(a), default_val)` (3 args)
-/// - `if(is_not_null(a), assume_not_null(a), true, default_val, NULL)` (5 args)
-fn extract_coalesce_if_args<'a, I: ColumnIndex>(
-    args: &'a [Expr<I>],
-    func_ctx: &FunctionContext,
-    registry: &FunctionRegistry,
-    resolve_col: &dyn Fn(&I) -> Option<ResolvedColumn>,
-) -> Option<(&'a Expr<I>, &'a Expr<I>)> {
-    let default_expr = match args {
-        [_, _, default_expr] => default_expr,
-        [_, _, cond2, default_expr, fallback] => {
-            if eval_const_scalar(cond2, func_ctx, registry) != Some(Scalar::Boolean(true))
-                || eval_const_scalar(fallback, func_ctx, registry) != Some(Scalar::Null)
-            {
-                return None;
-            }
-            default_expr
-        }
-        _ => return None,
-    };
-
-    let Expr::FunctionCall(cond_call) = unwrap_to_nullable_bool(&args[0]) else {
-        return None;
-    };
-    if cond_call.function.signature.name != "is_not_null" || cond_call.args.len() != 1 {
-        return None;
-    }
-    let Expr::FunctionCall(then_call) = &args[1] else {
-        return None;
-    };
-    if then_call.function.signature.name != "assume_not_null" || then_call.args.len() != 1 {
-        return None;
-    }
-
-    let a1 = &cond_call.args[0];
-    let a2 = &then_call.args[0];
-    if canonicalize_expr(a1, func_ctx, registry, resolve_col)?
-        != canonicalize_expr(a2, func_ctx, registry, resolve_col)?
-    {
-        return None;
-    }
-    Some((a1, default_expr))
-}
-
-fn unwrap_variant_nullability<I: ColumnIndex>(mut expr: &Expr<I>) -> &Expr<I> {
-    while let Expr::Cast(cast) = expr
-        && cast.expr.data_type().remove_nullable() == DataType::Variant
-        && cast.dest_type.remove_nullable() == DataType::Variant
-        && (cast.dest_type.is_nullable() || cast.expr.data_type() == &cast.dest_type)
-    {
-        expr = &cast.expr;
-    }
-    expr
-}
-
-fn unwrap_to_nullable_bool<I: ColumnIndex>(expr: &Expr<I>) -> &Expr<I> {
-    if let Expr::Cast(cast) = expr
-        && !cast.is_try
-        && cast.expr.data_type() == &DataType::Boolean
-        && cast.dest_type == DataType::Nullable(Box::new(DataType::Boolean))
-    {
-        &cast.expr
-    } else {
-        expr
     }
 }
 

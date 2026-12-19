@@ -211,7 +211,7 @@ impl IPhysicalPlan for TableScan {
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         if !self.rewritten_stored_columns.is_empty() {
-            databend_common_sql::optimizer::optimizers::inc_stored_column_rewrite_scans();
+            databend_common_sql::inc_stored_column_rewrite_scans();
         }
         let table = builder.ctx.build_table_from_source_plan(&self.source)?;
         builder.ctx.set_partitions(self.source.parts.clone())?;

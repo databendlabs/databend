@@ -448,6 +448,9 @@ pub struct FunctionRegistry {
     /// per overload avoids disabling context-free folding for unrelated overloads that share a
     /// name, such as numeric and timestamp arithmetic.
     context_dependent_functions: HashMap<String, HashSet<usize>>,
+    /// Subset of `context_dependent_functions` whose evaluation or domain calculation reads
+    /// [`FunctionContext`] *only* through `FunctionContext::rounding_mode`.
+    rounding_dependent_functions: HashMap<String, HashSet<usize>>,
     /// How overloads take nullable arguments where their signatures do not,
     /// see [`NullableInput`]. The key is the canonical function name and the
     /// registry-local function ID, as for `context_dependent_functions`.
@@ -677,6 +680,68 @@ impl FunctionRegistry {
         self.context_dependent_functions
             .get(id.name().as_ref())
             .is_some_and(|ids| ids.contains(&id.id()))
+    }
+
+    /// Register a group of numeric/decimal conversion functions whose result or domain can
+    /// depend on [`FunctionContext`] *only* through `FunctionContext::rounding_mode`.
+    ///
+    /// Registered overloads remain marked context-dependent for partition/cluster keys, while
+    /// persisted `STORED` column routing can allow single-value conversions when the session
+    /// uses the default `rounding_mode`.
+    pub fn register_rounding_dependent(&mut self, register: impl FnOnce(&mut FunctionRegistry)) {
+        let existing = self.registered_function_ids();
+        register(self);
+
+        for (name, id) in self.registered_function_ids().difference(&existing) {
+            self.context_dependent_functions
+                .entry(name.clone())
+                .or_default()
+                .insert(*id);
+            self.rounding_dependent_functions
+                .entry(name.clone())
+                .or_default()
+                .insert(*id);
+        }
+    }
+
+    pub fn is_rounding_dependent(&self, id: &FunctionID) -> bool {
+        self.rounding_dependent_functions
+            .get(id.name().as_ref())
+            .is_some_and(|ids| ids.contains(&id.id()))
+    }
+
+    /// Whether invoking `id` (`sig_name`, `args_type`) is deterministic and session-safe for
+    /// transparent routing to a persisted `STORED` column in `func_ctx`.
+    pub fn is_stored_eval_safe_function(
+        &self,
+        id: &FunctionID,
+        sig_name: &str,
+        args_type: &[DataType],
+        func_ctx: &FunctionContext,
+    ) -> bool {
+        let Some(property) = self.get_property(sig_name) else {
+            return false;
+        };
+        if property.kind != crate::FunctionKind::Scalar
+            || property.non_deterministic
+            || !property.context_deps.is_empty()
+        {
+            return false;
+        }
+        if !self.is_context_dependent(id) {
+            return true;
+        }
+        func_ctx.rounding_mode
+            && self.is_rounding_dependent(id)
+            && args_type.len() == 1
+            && matches!(
+                args_type[0].remove_nullable(),
+                DataType::String
+                    | DataType::Number(_)
+                    | DataType::Decimal(_)
+                    | DataType::Boolean
+                    | DataType::Variant
+            )
     }
 
     fn registered_function_ids(&self) -> HashSet<(String, usize)> {

@@ -178,7 +178,7 @@ impl Binder {
             left_context.clone(),
             right_context.clone(),
         );
-        replacements.apply(&mut bind_context);
+        replacements.apply(&mut bind_context, &self.metadata);
 
         bind_context
             .cte_context
@@ -234,7 +234,7 @@ impl Binder {
         )?;
         let mut bind_context =
             join_bind_context(join_type, bind_context, left_context.clone(), right_context);
-        replacements.apply(&mut bind_context);
+        replacements.apply(&mut bind_context, &self.metadata);
         Ok((s_expr, bind_context))
     }
 
@@ -273,10 +273,14 @@ impl Binder {
             }
             // If the column is not nullable, generate a new column wrap nullable.
             let target_type = column.data_type.wrap_nullable();
+            let old_index = column.index;
             let new_index = self
                 .metadata
                 .write()
                 .add_derived_column(column.column_name.clone(), target_type.clone());
+            self.metadata
+                .write()
+                .record_derived_base_column(new_index, old_index);
             let old_scalar = ScalarExpr::BoundColumnRef(BoundColumnRef {
                 span: None,
                 column: column.clone(),
@@ -311,10 +315,14 @@ impl Binder {
             if !left_indexes.contains(&column.index) {
                 continue;
             }
+            let old_index = column.index;
             let new_index = self
                 .metadata
                 .write()
                 .add_derived_column(column.column_name.clone(), *column.data_type.clone());
+            self.metadata
+                .write()
+                .record_derived_base_column(new_index, old_index);
             right_derived_scalars.push(ScalarItem {
                 scalar: ScalarExpr::BoundColumnRef(BoundColumnRef {
                     span: None,
@@ -1228,8 +1236,11 @@ impl RightColumnReplacements {
         self.0.is_empty()
     }
 
-    pub(crate) fn apply(&self, bind_context: &mut BindContext) {
+    pub(crate) fn apply(&self, bind_context: &mut BindContext, metadata: &MetadataRef) {
         for (old_index, column) in self.0.iter() {
+            metadata
+                .write()
+                .record_derived_base_column(column.index, *old_index);
             for binding in bind_context.columns.iter_mut() {
                 if binding.index == *old_index {
                     binding.index = column.index;
@@ -1240,15 +1251,56 @@ impl RightColumnReplacements {
     }
 }
 
+fn collect_context_tables(ctx: &BindContext, out: &mut HashSet<crate::IndexType>) {
+    out.extend(ctx.null_padded_tables.iter().copied());
+    for col in &ctx.columns {
+        if let Some(table_index) = col.table_index {
+            out.insert(table_index);
+        }
+    }
+}
+
 fn join_bind_context(
     join_type: JoinType,
-    bind_context: BindContext,
+    mut bind_context: BindContext,
     left_context: BindContext,
     right_context: BindContext,
 ) -> BindContext {
     match join_type {
         JoinType::LeftSemi | JoinType::LeftAnti => left_context,
         JoinType::RightSemi | JoinType::RightAnti => right_context,
-        _ => bind_context,
+        _ => {
+            bind_context
+                .null_padded_tables
+                .extend(left_context.null_padded_tables.iter().copied());
+            bind_context
+                .null_padded_tables
+                .extend(right_context.null_padded_tables.iter().copied());
+            if matches!(
+                join_type,
+                JoinType::Left
+                    | JoinType::LeftAsof
+                    | JoinType::LeftAny
+                    | JoinType::LeftSingle
+                    | JoinType::RightMark
+                    | JoinType::Full
+                    | JoinType::FullAsof
+            ) {
+                collect_context_tables(&right_context, &mut bind_context.null_padded_tables);
+            }
+            if matches!(
+                join_type,
+                JoinType::Right
+                    | JoinType::RightAsof
+                    | JoinType::RightAny
+                    | JoinType::RightSingle
+                    | JoinType::LeftMark
+                    | JoinType::Full
+                    | JoinType::FullAsof
+            ) {
+                collect_context_tables(&left_context, &mut bind_context.null_padded_tables);
+            }
+            bind_context
+        }
     }
 }

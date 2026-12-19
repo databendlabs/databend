@@ -341,10 +341,19 @@ where A: TypeCheckAdapter
                 // The set-returning functions in the arguments are evaluated
                 // before the aggregate.
                 let suspended = self.suspend_grouping_key_scope();
-                let srfs = SetReturningAnalyzer::new(self.bind_context, self.metadata.clone())
-                    .visit(scalar);
+                let rewrite_res = (|| -> Result<()> {
+                    if let ScalarExpr::UDAFCall(udaf) = scalar
+                        && self.can_rewrite_stored_columns()
+                    {
+                        for arg in &mut udaf.arguments {
+                            self.try_rewrite_stored_columns(arg, false)?;
+                        }
+                    }
+                    SetReturningAnalyzer::new(self.bind_context, self.metadata.clone())
+                        .visit(scalar)
+                })();
                 self.resume_grouping_key_scope(suspended);
-                srfs?;
+                rewrite_res?;
                 AggregateRewriter::rewrite_expr(
                     &mut self.bind_context.aggregate_info,
                     self.metadata.clone(),
