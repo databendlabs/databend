@@ -211,8 +211,8 @@ count_finished_queries() {
 }
 
 for _ in $(seq 1 10); do
-    script_finished=$(count_finished_queries 'insert\s+into\s+t_script')
-    sql_finished=$(count_finished_queries 'insert\s+into\s+session_target')
+    script_finished=$(count_finished_queries '^insert\s+into\s+t_script')
+    sql_finished=$(count_finished_queries '^insert\s+into\s+session_target')
     [ "$script_finished" = "2" ] && [ "$sql_finished" = "1" ] && break
     sleep 1
 done
