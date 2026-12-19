@@ -34,6 +34,7 @@ use poem::Endpoint;
 use poem::EndpointExt;
 use poem::Request;
 use poem::Route;
+use poem::RouteMethod;
 use poem::get;
 
 use crate::HttpServiceConfig;
@@ -85,7 +86,7 @@ impl<SP: SpawnApi> HttpService<SP> {
             .at("/v1/config", get(crate::v1::config::config_handler))
             .at("/v1/ctrl/trigger_snapshot", {
                 let mh = mh.clone();
-                get(poem::endpoint::make(move |req: Request| {
+                post_and_deprecated_get(poem::endpoint::make(move |req: Request| {
                     let mh = mh.clone();
                     let token = token_name(&req);
                     async move { Self::trigger_snapshot(mh, &token).await }
@@ -93,7 +94,7 @@ impl<SP: SpawnApi> HttpService<SP> {
             })
             .at("/v1/ctrl/trigger_transfer_leader", {
                 let mh = mh.clone();
-                get(poem::endpoint::make(move |req: Request| {
+                post_and_deprecated_get(poem::endpoint::make(move |req: Request| {
                     let mh = mh.clone();
                     let token = token_name(&req);
                     async move {
@@ -114,7 +115,7 @@ impl<SP: SpawnApi> HttpService<SP> {
             })
             .at("/v1/features/set", {
                 let mh = mh.clone();
-                get(poem::endpoint::make(move |req: Request| {
+                post_and_deprecated_get(poem::endpoint::make(move |req: Request| {
                     let mh = mh.clone();
                     let token = token_name(&req);
                     async move {
@@ -219,6 +220,27 @@ impl<SP: SpawnApi> HttpService<SP> {
     pub async fn do_stop(&mut self, force: Option<BoxFuture<'static, ()>>) {
         self.shutdown_handler.stop(force).await;
     }
+}
+
+/// Serves `ep`, an endpoint that changes the cluster, for POST and, until the
+/// clients that still send GET are gone, for GET.
+///
+/// A crawler, a link preview or a forged request that can only send GET does
+/// not reach a POST endpoint, so a later version serves these endpoints for
+/// POST only. Until then a GET request, or a HEAD one that poem serves as GET,
+/// is served and logs a deprecation warning with the name of its token.
+fn post_and_deprecated_get(ep: impl Endpoint + 'static) -> RouteMethod {
+    let ep = Arc::new(ep);
+    let deprecated_get = ep.clone().before(|req: Request| async move {
+        warn!(
+            "Admin API: GET {} is deprecated for an endpoint that changes the cluster, \
+             send POST; token name: {}",
+            req.uri().path(),
+            token_name(&req)
+        );
+        Ok(req)
+    });
+    RouteMethod::new().post(ep).get(deprecated_get)
 }
 
 #[async_trait::async_trait]
