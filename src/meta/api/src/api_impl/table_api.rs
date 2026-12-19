@@ -1483,6 +1483,8 @@ where
                     // `CommitTableMetaReq::catalog_name`.
                     if req.catalog_name.is_some() {
                         // Drop the replaced table as CREATE OR REPLACE does in `create_table`.
+                        // `TableEngineMismatch` above rules out replacing a materialized view,
+                        // so `mv_changes` stays empty and no source MV count needs rewriting.
                         let mut mv_changes = MVSourceChanges::default();
                         construct_drop_table_txn_operations(
                             self,
@@ -1498,14 +1500,6 @@ where
                             false,
                             &mut txn_req,
                             &mut mv_changes,
-                        )
-                        .await?;
-                        put_source_table_metas(
-                            self,
-                            &tenant_dbname_tbname.tenant,
-                            None,
-                            &mv_changes,
-                            &mut txn_req,
                         )
                         .await?;
                     }
