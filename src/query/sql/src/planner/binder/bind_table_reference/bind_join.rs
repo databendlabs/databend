@@ -72,6 +72,7 @@ impl Binder {
         bind_context: &mut BindContext,
         join: &databend_common_ast::ast::Join,
     ) -> Result<(SExpr, BindContext)> {
+        let tables_before_left = self.metadata.read().tables().len();
         let (left_child, mut left_context) = self.bind_table_reference(bind_context, &join.left)?;
         let mut left_column_bindings = left_context.columns.clone();
 
@@ -89,6 +90,7 @@ impl Binder {
                 self.bind_lateral_table_function(&mut left_context, left_child, &join.right)?;
             return Ok((result_expr, bind_context));
         }
+        let tables_before_right = self.metadata.read().tables().len();
         let (right_child, mut right_context) = if join.right.is_lateral_subquery() {
             self.bind_table_reference(&mut left_context, &join.right)?
         } else {
@@ -98,12 +100,19 @@ impl Binder {
                 .merge(left_context.cte_context.clone());
             self.bind_table_reference(bind_context, &join.right)?
         };
+        let tables_after_right = self.metadata.read().tables().len();
 
         let mut right_column_bindings = right_context.columns.clone();
 
         let mut bind_context = bind_context.replace();
         bind_context.allow_virtual_column =
             left_context.allow_virtual_column || right_context.allow_virtual_column;
+        bind_context
+            .null_padded_tables
+            .extend(left_context.null_padded_tables.iter().copied());
+        bind_context
+            .null_padded_tables
+            .extend(right_context.null_padded_tables.iter().copied());
 
         self.check_table_name_and_condition(
             &left_column_bindings,
@@ -118,8 +127,10 @@ impl Binder {
             &join.op,
             &mut left_derived_scalars,
             &mut left_column_bindings,
+            tables_before_left..tables_before_right,
             &mut right_derived_scalars,
             &mut right_column_bindings,
+            tables_before_right..tables_after_right,
         );
         if join.right.is_lateral_subquery()
             && matches!(join.op, JoinOperator::LeftOuter | JoinOperator::FullOuter)
@@ -178,7 +189,7 @@ impl Binder {
             left_context.clone(),
             right_context.clone(),
         );
-        replacements.apply(&mut bind_context, &self.metadata);
+        replacements.apply(&mut bind_context);
 
         bind_context
             .cte_context
@@ -214,6 +225,12 @@ impl Binder {
         );
 
         let mut bind_context = bind_context.replace();
+        bind_context
+            .null_padded_tables
+            .extend(left_context.null_padded_tables.iter().copied());
+        bind_context
+            .null_padded_tables
+            .extend(right_context.null_padded_tables.iter().copied());
 
         let join_conditions = self.generate_join_condition(
             &mut bind_context,
@@ -234,29 +251,48 @@ impl Binder {
         )?;
         let mut bind_context =
             join_bind_context(join_type, bind_context, left_context.clone(), right_context);
-        replacements.apply(&mut bind_context, &self.metadata);
+        replacements.apply(&mut bind_context);
         Ok((s_expr, bind_context))
     }
 
     // Replace not nullable columns with derived nullable columns
+    #[allow(clippy::too_many_arguments)]
     fn replace_column_bindings(
         &mut self,
         join_op: &JoinOperator,
         left_derived_scalars: &mut Vec<ScalarItem>,
         left_column_bindings: &mut Vec<ColumnBinding>,
+        left_local_tables: std::ops::Range<crate::IndexType>,
         right_derived_scalars: &mut Vec<ScalarItem>,
         right_column_bindings: &mut Vec<ColumnBinding>,
+        right_local_tables: std::ops::Range<crate::IndexType>,
     ) {
         match join_op {
             JoinOperator::LeftOuter => {
-                self.replace_column_binding(right_derived_scalars, right_column_bindings);
+                self.replace_column_binding(
+                    right_derived_scalars,
+                    right_column_bindings,
+                    right_local_tables,
+                );
             }
             JoinOperator::RightOuter => {
-                self.replace_column_binding(left_derived_scalars, left_column_bindings);
+                self.replace_column_binding(
+                    left_derived_scalars,
+                    left_column_bindings,
+                    left_local_tables,
+                );
             }
             JoinOperator::FullOuter => {
-                self.replace_column_binding(left_derived_scalars, left_column_bindings);
-                self.replace_column_binding(right_derived_scalars, right_column_bindings);
+                self.replace_column_binding(
+                    left_derived_scalars,
+                    left_column_bindings,
+                    left_local_tables,
+                );
+                self.replace_column_binding(
+                    right_derived_scalars,
+                    right_column_bindings,
+                    right_local_tables,
+                );
             }
             _ => {}
         }
@@ -266,6 +302,7 @@ impl Binder {
         &mut self,
         derived_scalars: &mut Vec<ScalarItem>,
         column_bindings: &mut Vec<ColumnBinding>,
+        local_tables: std::ops::Range<crate::IndexType>,
     ) {
         for column in column_bindings {
             if column.data_type.is_nullable_or_null() {
@@ -278,9 +315,16 @@ impl Binder {
                 .metadata
                 .write()
                 .add_derived_column(column.column_name.clone(), target_type.clone());
-            self.metadata
-                .write()
-                .record_derived_base_column(new_index, old_index);
+            // Only link back to the underlying base column when the table belongs to this
+            // join arm rather than being projected from an outer/left scope via LATERAL.
+            if column
+                .table_index
+                .is_some_and(|table_index| local_tables.contains(&table_index))
+            {
+                self.metadata
+                    .write()
+                    .record_derived_base_column(new_index, old_index);
+            }
             let old_scalar = ScalarExpr::BoundColumnRef(BoundColumnRef {
                 span: None,
                 column: column.clone(),
@@ -315,14 +359,10 @@ impl Binder {
             if !left_indexes.contains(&column.index) {
                 continue;
             }
-            let old_index = column.index;
             let new_index = self
                 .metadata
                 .write()
                 .add_derived_column(column.column_name.clone(), *column.data_type.clone());
-            self.metadata
-                .write()
-                .record_derived_base_column(new_index, old_index);
             right_derived_scalars.push(ScalarItem {
                 scalar: ScalarExpr::BoundColumnRef(BoundColumnRef {
                     span: None,
@@ -1236,11 +1276,8 @@ impl RightColumnReplacements {
         self.0.is_empty()
     }
 
-    pub(crate) fn apply(&self, bind_context: &mut BindContext, metadata: &MetadataRef) {
+    pub(crate) fn apply(&self, bind_context: &mut BindContext) {
         for (old_index, column) in self.0.iter() {
-            metadata
-                .write()
-                .record_derived_base_column(column.index, *old_index);
             for binding in bind_context.columns.iter_mut() {
                 if binding.index == *old_index {
                     binding.index = column.index;

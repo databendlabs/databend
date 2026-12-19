@@ -322,8 +322,13 @@ impl StoredScalarRewriter<'_> {
             return Ok(None);
         }
 
-        let (table_index, owner_depth, is_vc_backed, table_index_entry) = {
+        let (table_index, owner_depth, is_vc_backed, required_qualifier, table_index_entry) = {
             let md = self.metadata_ref.read();
+            let required_qualifier = match check_non_vc_qualifier(scalar, &md) {
+                QualifierCheck::NoBaseRefs => None,
+                QualifierCheck::Consistent(q) => Some(q),
+                QualifierCheck::Conflict => return Ok(None),
+            };
             let mut target_table: Option<IndexType> = None;
             let mut target_owner_depth: Option<usize> = None;
             let mut is_vc_backed = false;
@@ -376,7 +381,13 @@ impl StoredScalarRewriter<'_> {
             let Some(index_entry) = md.stored_table_index(table_index).cloned() else {
                 return Ok(None);
             };
-            (table_index, owner_depth, is_vc_backed, index_entry)
+            (
+                table_index,
+                owner_depth,
+                is_vc_backed,
+                required_qualifier,
+                index_entry,
+            )
         };
 
         let Some(owner) = std::iter::successors(Some(self.bind_context), |c| c.parent.as_deref())
@@ -407,8 +418,12 @@ impl StoredScalarRewriter<'_> {
         if let Some(target) = table_index_entry.lookup_exact(&key)
             && (!is_null_padded || target.strict_null_preserving)
             && target.data_type.remove_nullable() == orig_type.remove_nullable()
-            && let Some(binding) =
-                find_target_binding_in_owner(owner, &self.metadata_ref.read(), target.base_symbol)
+            && let Some(binding) = find_target_binding_in_owner(
+                owner,
+                &self.metadata_ref.read(),
+                target.base_symbol,
+                required_qualifier.as_ref(),
+            )
         {
             self.record_rewrite(table_index, target.base_symbol, true);
             let col_type = (*binding.data_type).clone();
@@ -444,6 +459,7 @@ impl StoredScalarRewriter<'_> {
                     owner,
                     &self.metadata_ref.read(),
                     target.base_symbol,
+                    required_qualifier.as_ref(),
                 )
             {
                 let suffix_keypaths = OwnedKeyPaths {
@@ -542,19 +558,72 @@ fn resolve_query_symbol(
     }
 }
 
+type BindingQualifier = (Option<String>, Option<String>);
+
+enum QualifierCheck {
+    NoBaseRefs,
+    Consistent(BindingQualifier),
+    Conflict,
+}
+
+fn check_non_vc_qualifier(scalar: &ScalarExpr, md: &Metadata) -> QualifierCheck {
+    struct Collector<'a> {
+        md: &'a Metadata,
+        state: QualifierCheck,
+    }
+
+    impl<'a> ScalarExprVisitor<'a> for Collector<'_> {
+        fn visit_bound_column_ref(&mut self, col_ref: &'a BoundColumnRef) -> Result<()> {
+            if matches!(
+                self.md.columns().get(col_ref.column.index.as_usize()),
+                Some(ColumnEntry::VirtualColumn(_))
+            ) {
+                return Ok(());
+            }
+            let q = (
+                col_ref.column.database_name.clone(),
+                col_ref.column.table_name.clone(),
+            );
+            match &self.state {
+                QualifierCheck::NoBaseRefs => {
+                    self.state = QualifierCheck::Consistent(q);
+                }
+                QualifierCheck::Consistent(prev) if *prev != q => {
+                    self.state = QualifierCheck::Conflict;
+                }
+                QualifierCheck::Consistent(_) | QualifierCheck::Conflict => {}
+            }
+            Ok(())
+        }
+    }
+
+    let mut collector = Collector {
+        md,
+        state: QualifierCheck::NoBaseRefs,
+    };
+    let _ = collector.visit(scalar);
+    collector.state
+}
+
 fn find_target_binding_in_owner(
     owner: &BindContext,
     md: &Metadata,
     target_base_sym: Symbol,
+    required_qualifier: Option<&BindingQualifier>,
 ) -> Option<ColumnBinding> {
     owner
         .columns
         .iter()
         .find(|col| {
-            col.index == target_base_sym
+            let sym_matches = col.index == target_base_sym
                 || md
                     .base_column_of_symbol(col.index)
-                    .is_some_and(|base| base.column_index == target_base_sym)
+                    .is_some_and(|base| base.column_index == target_base_sym);
+            sym_matches
+                && required_qualifier.is_none_or(|(db, tbl)| {
+                    col.database_name.as_deref() == db.as_deref()
+                        && col.table_name.as_deref() == tbl.as_deref()
+                })
         })
         .cloned()
 }

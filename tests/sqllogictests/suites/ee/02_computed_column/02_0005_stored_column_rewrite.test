@@ -447,6 +447,34 @@ LEFT JOIN rhs r ON l.id = r.id;
 <slt:ignore>TableScan<slt:ignore>table: default.test_stored_col_rewrite.rhs<slt:ignore>output columns: [id (#1), v (#2)]<slt:ignore>push downs: [filters: [], limit: NONE]
     │   └── estimated rows:<slt:ignore>
 
+# Chained join ON-clause must inherit prior outer-join NULL-padding on `r`
+query I rowsort
+SELECT l.id
+FROM lhs l
+LEFT JOIN rhs r ON l.id = r.id
+JOIN (SELECT FALSE AS flag) f ON COALESCE(r.v['flag']::BOOLEAN, FALSE) = f.flag;
+----
+2
+
+# Lateral NULL-extended copies of outer columns (both nullable and NOT NULL) must stay distinct from unpadded outer STORED columns
+statement ok
+CREATE TABLE lateral_copy_guard (
+    a BIGINT,
+    b BIGINT NOT NULL,
+    sa BIGINT AS (a + 1) STORED,
+    sb BIGINT NOT NULL AS (b + 1) STORED
+);
+
+statement ok
+INSERT INTO lateral_copy_guard (a, b) VALUES (5, 5);
+
+query II
+SELECT q.a + 1, q.b + 1
+FROM lateral_copy_guard o
+LEFT JOIN LATERAL (SELECT o.a, o.b) q ON q.a = 0;
+----
+NULL NULL
+
 # 4b. Strict cast semantics: 1-step vs 2-step TRY_CAST, CAST vs TRY_CAST error behavior,
 #     distinct target widths, and JSON key case sensitivity
 statement ok
