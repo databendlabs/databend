@@ -30,7 +30,6 @@ use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
-use crate::ColumnSet;
 use crate::IndexType;
 use crate::Metadata;
 use crate::ScalarBinder;
@@ -144,10 +143,6 @@ impl Binder {
             expected_ttl,
         } = mutation;
 
-        let update_from = matches!(&expression, MutationExpression::Update {
-            from: Some(_),
-            ..
-        });
         let (catalog_name, database_name, table_name, table_name_alias) = (
             target_table_identifier.catalog_name(),
             target_table_identifier.database_name(),
@@ -295,7 +290,6 @@ impl Binder {
             &input,
             &mutation_type,
             &mutation_strategy,
-            update_from,
             target_table_index,
             target_table_row_id_index,
             &mut matched_evaluators,
@@ -303,29 +297,7 @@ impl Binder {
         if in_place.is_some() {
             // The matched clauses read target columns from the target blocks, not the input.
             input = reset_target_scan(&input, target_table_index);
-            // The input carries `_row_id` and the source columns the clauses read; the joins
-            // and filters below the mutation add the columns of their own conditions.
-            let mut used_columns = ColumnSet::new();
-            for evaluator in &matched_evaluators {
-                let update_list = evaluator.update.iter().flat_map(|update| update.values());
-                for expr in evaluator.condition.iter().chain(update_list) {
-                    expr.collect_used_columns(&mut used_columns);
-                }
-            }
-            for evaluator in &unmatched_evaluators {
-                for expr in evaluator.condition.iter().chain(&evaluator.values) {
-                    expr.collect_used_columns(&mut used_columns);
-                }
-            }
-            used_columns.extend(bind_context.bound_internal_columns.values().copied());
-            {
-                let metadata = self.metadata.read();
-                required_columns.retain(|column| {
-                    *column == target_table_row_id_index
-                        || (metadata.column(*column).table_index() != Some(target_table_index)
-                            && used_columns.contains(column))
-                });
-            }
+            required_columns.retain(|column| *column == target_table_row_id_index);
             // A few small target columns the matched conditions read are scanned, so that the
             // rows no clause takes are filtered out before they are shuffled and sorted.
             if all_matched_clauses_guarded(&mutation_strategy, &matched_evaluators) {
@@ -342,7 +314,6 @@ impl Binder {
             catalog_name,
             database_name,
             table_name,
-            table_name_alias,
             bind_context: Box::new(bind_context.clone()),
             metadata: self.metadata.clone(),
             mutation_type,
@@ -379,9 +350,12 @@ impl Binder {
         s_expr = self.rewrite_udf(&mut bind_context, s_expr)?;
         if matches!(
             s_expr.plan(),
-            RelOperator::Mutation(m) if m.mutation_type == MutationType::Merge
+            RelOperator::Mutation(m) if m.strategy != MutationStrategy::Direct
         ) {
-            if self.ctx.get_settings().get_enable_merge_into_row_fetch()?
+            if matches!(
+                s_expr.plan(),
+                RelOperator::Mutation(m) if m.mutation_type == MutationType::Merge
+            ) && self.ctx.get_settings().get_enable_merge_into_row_fetch()?
                 && let Some(child_arc) = s_expr.children.first().cloned()
             {
                 let mut child = Arc::unwrap_or_clone(child_arc);
@@ -405,7 +379,7 @@ impl Binder {
                 }
             }
             if let RelOperator::Mutation(mutation) = Arc::make_mut(&mut s_expr.plan) {
-                mutation.refresh_merge_required_columns();
+                mutation.refresh_clause_required_columns();
             }
         }
 

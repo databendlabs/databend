@@ -44,13 +44,11 @@ use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
-use databend_common_sql::BindContext;
-use databend_common_sql::ColumnEntry;
 use databend_common_sql::ColumnSet;
-use databend_common_sql::MetadataRef;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
 use databend_common_sql::binder::MutationStrategy;
+use databend_common_sql::binder::MutationType;
 use databend_common_sql::binder::stored_computed_fields;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::executor::physical_plans::FragmentKind;
@@ -453,12 +451,9 @@ struct TargetField {
 /// The target table of an in-place mutation. Three column numberings meet here: fields of
 /// `table.schema()`, fields of `schema_with_stream()` (the clauses' `FieldIndex`), and positions
 /// in a stored block, the fields of `schema_with_stream().remove_virtual_computed_fields()`.
-/// They are mapped by name.
+/// Physical columns are resolved via `Metadata` so column-alias lists cannot rename them.
 struct InPlaceTarget<'a> {
     table: &'a dyn Table,
-    /// The database and the name that qualify the target columns in the statement.
-    database: Option<&'a str>,
-    name: String,
     schema_with_stream: Arc<TableSchema>,
     stored_schema: TableSchema,
     /// The binding of each stored field, by symbol.
@@ -466,35 +461,15 @@ struct InPlaceTarget<'a> {
 }
 
 impl<'a> InPlaceTarget<'a> {
-    fn try_create(
-        table: &'a dyn Table,
-        mutation: &'a Mutation,
-        metadata: &MetadataRef,
-    ) -> Result<Self> {
-        let (database, name) = match &mutation.table_name_alias {
-            None => (
-                Some(mutation.database_name.as_str()),
-                mutation.table_name.clone(),
-            ),
-            Some(alias) => (None, alias.clone()),
-        };
+    fn try_create(table: &'a dyn Table, mutation: &'a Mutation) -> Result<Self> {
         let schema_with_stream = table.schema_with_stream();
         let stored_schema = schema_with_stream.remove_virtual_computed_fields();
-        let meta = metadata.read();
         let mut fields = BTreeMap::new();
         for (field_index, field) in schema_with_stream.fields().iter().enumerate() {
             if matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))) {
                 continue;
             }
-            let Some(binding) = mutation.bind_context.columns.iter().find(|binding| {
-                matches!(
-                    meta.column(binding.index),
-                    ColumnEntry::BaseTableColumn(col)
-                        if col.table_index == mutation.target_table_index
-                            && col.path_indices.is_none()
-                            && col.virtual_expr.is_none()
-                ) && BindContext::match_column_binding(database, Some(&name), field.name(), binding)
-            }) else {
+            let Some(binding) = mutation.target_column_binding(field.name()) else {
                 continue;
             };
             fields.insert(binding.index, TargetField {
@@ -505,8 +480,6 @@ impl<'a> InPlaceTarget<'a> {
         }
         Ok(Self {
             table,
-            database,
-            name,
             schema_with_stream,
             stored_schema,
             fields,
@@ -605,7 +578,7 @@ impl PhysicalPlanBuilder {
             row_id_shuffle,
             ..
         } = mutation;
-        let target = InPlaceTarget::try_create(table, mutation, &self.metadata)?;
+        let target = InPlaceTarget::try_create(table, mutation)?;
         let pre_input_schema = plan.output_schema()?;
         let matched_guard = if all_matched_guarded {
             build_matched_pre_filter(
@@ -777,12 +750,16 @@ impl PhysicalPlanBuilder {
             });
         }
 
+        let kind = match mutation.mutation_type {
+            MutationType::Update | MutationType::Merge => MutationKind::Update,
+            MutationType::Delete => MutationKind::Delete,
+        };
         let mut plan = PhysicalPlan::new(CommitSink {
             input: plan,
             snapshot: mutation_build_info.table_snapshot,
             table_info,
             commit_type: CommitType::Mutation {
-                kind: MutationKind::Update,
+                kind,
                 merge_meta: false,
             },
             update_stream_meta: mutation_build_info.update_stream_meta,
@@ -895,13 +872,11 @@ impl PhysicalPlanBuilder {
             };
             let update_list = generate_update_list(
                 self.ctx.clone(),
-                &mutation.bind_context,
+                mutation,
                 update_list,
                 target.schema_with_stream.as_ref().into(),
                 col_indices,
                 PREDICATE_COLUMN_INDEX,
-                target.database,
-                &target.name,
             )?
             .into_iter()
             .map(|(field_index, expr)| {

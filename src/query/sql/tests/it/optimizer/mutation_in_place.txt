@@ -161,3 +161,153 @@ target_table: default.default.target
 
 mutation_state: strategy=MixedMatched, distributed=true, row_id_shuffle=false, source_columns=["k", "v", "x1"], target_columns=["v"]
 
+=== subquery_delete ===
+description: In-place mutation: pruned source columns, scanned target guard columns; a broadcast source keeps the target rows of an inner join on their node.
+sql: DELETE FROM target WHERE k IN (SELECT k FROM source)
+requested_distributed: false
+mutation_state: strategy=MatchedOnly, distributed=false, row_id_shuffle=true, source_columns=[], target_columns=[]
+
+requested_distributed: true
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched delete: [condition: None]
+└── Join(LeftSemi)
+    ├── build keys: [source.k (#3)]
+    ├── probe keys: [target.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#0: source.k (#3) -> target.k (#0)]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.source (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: target.k (#0)]
+
+mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=false, source_columns=[], target_columns=[]
+
+=== subquery_not_in_delete ===
+description: In-place mutation: pruned source columns, scanned target guard columns; a broadcast source keeps the target rows of an inner join on their node.
+sql: DELETE FROM target WHERE k NOT IN (SELECT k FROM source)
+requested_distributed: false
+mutation_state: strategy=MatchedOnly, distributed=false, row_id_shuffle=true, source_columns=[], target_columns=[]
+
+requested_distributed: true
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched delete: [condition: None]
+└── Filter
+    ├── filters: [not(marker (#10))]
+    └── Join(RightMark)
+        ├── build keys: [source.k (#3)]
+        ├── probe keys: [target.k (#0)]
+        ├── other filters: []
+        ├── Exchange(Broadcast)
+        │   └── Scan
+        │       ├── table: default.source (#1)
+        │       ├── filters: []
+        │       ├── order by: []
+        │       └── limit: NONE
+        └── Scan
+            ├── table: default.target (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=false, source_columns=[], target_columns=[]
+
+=== subquery_update ===
+description: In-place mutation: pruned source columns, scanned target guard columns; a broadcast source keeps the target rows of an inner join on their node.
+sql: UPDATE target SET v = v + 1 WHERE k IN (SELECT k FROM source)
+requested_distributed: false
+mutation_state: strategy=MatchedOnly, distributed=false, row_id_shuffle=true, source_columns=[], target_columns=[]
+
+requested_distributed: true
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
+└── Join(LeftSemi)
+    ├── build keys: [source.k (#3)]
+    ├── probe keys: [target.k (#0)]
+    ├── other filters: []
+    ├── runtime filters: [#0: source.k (#3) -> target.k (#0)]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.source (#1)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: target.k (#0)]
+
+mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=false, source_columns=[], target_columns=[]
+
+=== folded_constant_update_from ===
+description: In-place mutation: pruned source columns, scanned target guard columns; a broadcast source keeps the target rows of an inner join on their node.
+sql: UPDATE target SET v = s.v FROM (SELECT 42 AS v) s WHERE target.k > 10
+requested_distributed: false
+mutation_state: strategy=MatchedOnly, distributed=false, row_id_shuffle=true, source_columns=["v"], target_columns=[]
+
+requested_distributed: true
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = v (#3)]
+└── EvalScalar
+    ├── scalars: [42 AS (#3)]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: [gt(target.k (#0), 10)]
+        ├── order by: []
+        └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=false, source_columns=["v"], target_columns=[]
+
+=== column_alias_merge ===
+description: In-place mutation: pruned source columns, scanned target guard columns; a broadcast source keeps the target rows of an inner join on their node.
+sql: MERGE INTO target AS d(w, k, v) USING source s ON d.w = s.k WHEN MATCHED THEN UPDATE SET w = d.v + s.v
+requested_distributed: false
+mutation_state: strategy=MatchedOnly, distributed=false, row_id_shuffle=true, source_columns=["v"], target_columns=[]
+
+requested_distributed: true
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set w = plus(target.w (#8), source.v (#1))]
+└── Join(Inner)
+    ├── build keys: [source.k (#0)]
+    ├── probe keys: [target.k (#6)]
+    ├── other filters: []
+    ├── runtime filters: [#0: source.k (#0) -> target.k (#6)]
+    ├── Exchange(Broadcast)
+    │   └── Scan
+    │       ├── table: default.source (#0)
+    │       ├── filters: []
+    │       ├── order by: []
+    │       └── limit: NONE
+    └── Scan
+        ├── table: default.target (#1)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: target.k (#6)]
+
+mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=false, source_columns=["v"], target_columns=[]
+

@@ -101,6 +101,7 @@ impl Binder {
             },
         };
 
+        let has_from = from.is_some();
         let from = from.as_ref().map(|from| from.transform_table_reference());
         let mutation = Mutation {
             target_table_identifier,
@@ -116,6 +117,9 @@ impl Binder {
         };
 
         let plan = self.bind_mutation(bind_context, mutation).await?;
+        if !has_from {
+            return Ok(plan);
+        }
 
         let in_place = matches!(
             Self::nondeterministic_update_input(&plan)?,
@@ -362,15 +366,7 @@ fn target_field_bindings(mutation: &crate::plans::Mutation) -> Vec<ColumnBinding
             if field.computed_expr.is_some() {
                 return None;
             }
-            mutation
-                .bind_context
-                .columns
-                .iter()
-                .find(|binding| {
-                    binding.table_index == Some(mutation.target_table_index)
-                        && binding.column_name == field.name
-                })
-                .cloned()
+            mutation.target_column_binding(&field.name).cloned()
         })
         .collect()
 }

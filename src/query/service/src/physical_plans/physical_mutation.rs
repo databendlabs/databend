@@ -127,9 +127,7 @@ impl PartialUpdate {
     fn try_create(
         ctx: Arc<dyn TableContext>,
         table: &dyn Table,
-        bind_context: &BindContext,
-        database: Option<&str>,
-        table_name: &str,
+        mutation: &databend_common_sql::plans::Mutation,
         update_list: &HashMap<FieldIndex, ScalarExpr>,
     ) -> Result<Option<Self>> {
         let Ok(fuse_table) = FuseTable::try_from_table(table) else {
@@ -173,9 +171,7 @@ impl PartialUpdate {
         let mut written_columns = ColumnSet::new();
         for index in &fields {
             let name = schema.field(*index).name();
-            let Some(binding) = bind_context.columns.iter().find(|binding| {
-                BindContext::match_column_binding(database, Some(table_name), name, binding)
-            }) else {
+            let Some(binding) = mutation.target_column_binding(name) else {
                 return Ok(None);
             };
             written_columns.insert(binding.index);
@@ -346,7 +342,6 @@ impl PhysicalPlanBuilder {
             catalog_name,
             database_name,
             table_name,
-            table_name_alias,
             matched_evaluators,
             unmatched_evaluators,
             mutation_type,
@@ -368,18 +363,12 @@ impl PhysicalPlanBuilder {
             .ctx
             .get_table(catalog_name, database_name, table_name)
             .await?;
-        let (target_database, target_table_name) = match table_name_alias {
-            None => (Some(database_name.as_str()), table_name.clone()),
-            Some(table_name_alias) => (None, table_name_alias.to_lowercase()),
-        };
         let partial_update = match (strategy, &matched_evaluators[..]) {
             (MutationStrategy::Direct, [evaluator]) => match &evaluator.update {
                 Some(update_list) => PartialUpdate::try_create(
                     self.ctx.clone(),
                     table.as_ref(),
-                    bind_context,
-                    target_database,
-                    &target_table_name,
+                    mutation,
                     update_list,
                 )?,
                 None => None,
@@ -475,7 +464,6 @@ impl PhysicalPlanBuilder {
         }
 
         let table_info = table.get_table_info();
-        let table_name = table_name.clone();
 
         let mutation_build_info = self.mutation_build_info.clone().unwrap();
         let mutation_input_schema = plan.output_schema()?;
@@ -515,19 +503,15 @@ impl PhysicalPlanBuilder {
                 if let Some(update_list) = &matched_evaluators[0].update {
                     let mutation_expr = mutation_update_expr(
                         self.ctx.clone(),
-                        bind_context,
+                        mutation,
                         update_list,
                         table.schema_with_stream().into(),
                         mutation_input_schema.clone(),
                         *predicate_column_index,
-                        target_database,
-                        &target_table_name,
                     )?;
 
                     build_field_id_to_schema_index(
-                        target_database,
-                        &target_table_name,
-                        bind_context,
+                        mutation,
                         table.schema_with_stream(),
                         mutation_input_schema.clone(),
                         only_fields,
@@ -539,11 +523,9 @@ impl PhysicalPlanBuilder {
                     } else {
                         generate_stored_computed_list(
                             self.ctx.clone(),
-                            bind_context,
+                            mutation,
                             Arc::new(table.schema().into()),
                             mutation_input_schema.clone(),
-                            target_database,
-                            &target_table_name,
                             update_list,
                         )?
                     };
@@ -852,19 +834,13 @@ impl PhysicalPlanBuilder {
                 } else {
                     vec![Symbol::DUMMY_COLUMN.as_usize()]
                 };
-                let (database, table_name) = match table_name_alias {
-                    None => (Some(database_name.as_str()), table_name.clone()),
-                    Some(table_name_alias) => (None, table_name_alias.to_lowercase()),
-                };
                 let update_list = generate_update_list(
                     self.ctx.clone(),
-                    bind_context,
+                    mutation,
                     update_list,
                     table.schema_with_stream().into(),
                     col_indices,
                     PREDICATE_COLUMN_INDEX,
-                    database,
-                    &table_name,
                 )?;
                 let update_list = update_list
                     .iter()
@@ -1360,16 +1336,13 @@ fn build_mutation_row_fetch(
     Ok((row_fetch, next_schema))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn generate_update_list(
     ctx: Arc<dyn TableContext>,
-    bind_context: &BindContext,
+    mutation: &databend_common_sql::plans::Mutation,
     update_list: &HashMap<FieldIndex, ScalarExpr>,
     schema: DataSchema,
     col_indices: Vec<usize>,
     use_column_name_index: Symbol,
-    database: Option<&str>,
-    table: &str,
 ) -> Result<Vec<(FieldIndex, RemoteExpr<String>)>> {
     let column = ColumnBindingBuilder::new(
         PREDICATE_COLUMN_NAME.to_string(),
@@ -1399,29 +1372,21 @@ pub fn generate_update_list(
             } else {
                 // Replace column to the result of the following expression:
                 // if(condition, CAST(expression, type), column)
-                let mut right = None;
-                for column_binding in bind_context.columns.iter() {
-                    if BindContext::match_column_binding(
-                        database,
-                        Some(table),
-                        field.name(),
-                        column_binding,
-                    ) {
-                        right = Some(ScalarExpr::BoundColumnRef(BoundColumnRef {
+                let right = mutation
+                    .target_column_binding(field.name())
+                    .map(|binding| {
+                        ScalarExpr::BoundColumnRef(BoundColumnRef {
                             span: None,
-                            column: column_binding.clone(),
-                        }));
-                        break;
-                    }
-                }
-
-                let right = right.ok_or_else(|| {
-                    ErrorCode::Internal(format!(
-                        "Can not find column {} in table {}",
-                        field.name(),
-                        table
-                    ))
-                })?;
+                            column: binding.clone(),
+                        })
+                    })
+                    .ok_or_else(|| {
+                        ErrorCode::Internal(format!(
+                            "Can not find column {} in table {}",
+                            field.name(),
+                            mutation.table_name
+                        ))
+                    })?;
 
                 // If right is nullable, left must also be wrapped in nullable to ensure both have the same type.
                 let target_type = if right.data_type().is_nullable() {
@@ -1457,16 +1422,13 @@ pub fn generate_update_list(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn mutation_update_expr(
     ctx: Arc<dyn TableContext>,
-    bind_context: &BindContext,
+    mutation: &databend_common_sql::plans::Mutation,
     update_list: &HashMap<FieldIndex, ScalarExpr>,
     schema: DataSchema,
     input_schema: Arc<DataSchema>,
     predicate_column_index: Option<Symbol>,
-    database: Option<&str>,
-    table: &str,
 ) -> Result<Vec<(FieldIndex, RemoteExpr)>> {
     let predicate = if let Some(predicate_column_index) = predicate_column_index {
         let column = ColumnBindingBuilder::new(
@@ -1493,28 +1455,21 @@ pub fn mutation_update_expr(
 
             // Replace column to the result of the following expression:
             // if(condition, CAST(expression, type), column)
-            let mut right = None;
-            for column_binding in bind_context.columns.iter() {
-                if BindContext::match_column_binding(
-                    database,
-                    Some(table),
-                    field.name(),
-                    column_binding,
-                ) {
-                    right = Some(ScalarExpr::BoundColumnRef(BoundColumnRef {
+            let right = mutation
+                .target_column_binding(field.name())
+                .map(|binding| {
+                    ScalarExpr::BoundColumnRef(BoundColumnRef {
                         span: None,
-                        column: column_binding.clone(),
-                    }));
-                    break;
-                }
-            }
-            let right = right.ok_or_else(|| {
-                ErrorCode::Internal(format!(
-                    "Can not find column {} in table {}",
-                    field.name(),
-                    table
-                ))
-            })?;
+                        column: binding.clone(),
+                    })
+                })
+                .ok_or_else(|| {
+                    ErrorCode::Internal(format!(
+                        "Can not find column {} in table {}",
+                        field.name(),
+                        mutation.table_name
+                    ))
+                })?;
 
             // If right is nullable, left must also be wrapped in nullable to ensure both have the same type.
             let target_type = if right.data_type().is_nullable() {
@@ -1548,11 +1503,9 @@ pub fn mutation_update_expr(
 
 pub fn generate_stored_computed_list(
     ctx: Arc<dyn TableContext>,
-    bind_context: &BindContext,
+    mutation: &databend_common_sql::plans::Mutation,
     schema: DataSchemaRef,
     input_schema: Arc<DataSchema>,
-    database: Option<&str>,
-    table: &str,
     update_list: &HashMap<FieldIndex, ScalarExpr>,
 ) -> Result<Vec<(FieldIndex, RemoteExpr)>> {
     let mut remote_exprs = Vec::new();
@@ -1572,19 +1525,17 @@ pub fn generate_stored_computed_list(
             }
             if need_update {
                 let expr = expr.project_column_ref(|field| {
-                    let mut column_index = None;
-                    for column_binding in bind_context.columns.iter() {
-                        if BindContext::match_column_binding(
-                            database,
-                            Some(table),
-                            schema.field(*field).name(),
-                            column_binding,
-                        ) {
-                            column_index = Some(column_binding.index);
-                            break;
-                        }
-                    }
-                    input_schema.index_of(&column_index.unwrap().to_string())
+                    let column_index = mutation
+                        .target_column_binding(schema.field(*field).name())
+                        .ok_or_else(|| {
+                            ErrorCode::Internal(format!(
+                                "Can not find column {} in table {}",
+                                schema.field(*field).name(),
+                                mutation.table_name
+                            ))
+                        })?
+                        .index;
+                    input_schema.index_of(&column_index.to_string())
                 })?;
                 let (expr, _) = ConstantFolder::fold(
                     Cow::Owned(expr),
@@ -1599,9 +1550,7 @@ pub fn generate_stored_computed_list(
 }
 
 fn build_field_id_to_schema_index(
-    database: Option<&str>,
-    table_name: &str,
-    bind_context: &BindContext,
+    mutation: &databend_common_sql::plans::Mutation,
     table_schema_with_stream: Arc<TableSchema>,
     mutation_input_schema: Arc<DataSchema>,
     only_fields: Option<&[FieldIndex]>,
@@ -1613,20 +1562,11 @@ fn build_field_id_to_schema_index(
         {
             continue;
         }
-        for column_binding in bind_context.columns.iter() {
-            if BindContext::match_column_binding(
-                database,
-                Some(table_name),
-                field.name(),
-                column_binding,
-            ) {
-                let column_index = column_binding.index;
-                let schema_index = mutation_input_schema
-                    .index_of(&column_index.to_string())
-                    .unwrap();
-                field_id_to_schema_index.insert(field_id, schema_index);
-                break;
-            }
+        if let Some(binding) = mutation.target_column_binding(field.name()) {
+            let schema_index = mutation_input_schema
+                .index_of(&binding.index.to_string())
+                .unwrap();
+            field_id_to_schema_index.insert(field_id, schema_index);
         }
     }
 }

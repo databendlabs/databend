@@ -18,7 +18,7 @@ target_table: default.default.target
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Update, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(34..35), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(38..40), value: Number(10_i64) })] })], predicate_column_index: Some(2), read_partition_columns: {0} })
 
-mutation_state: strategy=Direct, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=Some(2), direct_filter_count=1, matched_update_count=1
+mutation_state: strategy=Direct, in_place=false, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=Some(2), direct_filter_count=1, matched_update_count=1
 
 requested_distributed: true
 optimized_plan:
@@ -28,7 +28,7 @@ target_table: default.default.target
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Update, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(34..35), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(38..40), value: Number(10_i64) })] })], predicate_column_index: Some(2), read_partition_columns: {0} })
 
-mutation_state: strategy=Direct, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=Some(2), direct_filter_count=1, matched_update_count=1
+mutation_state: strategy=Direct, in_place=false, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=Some(2), direct_filter_count=1, matched_update_count=1
 
 === direct_update_false ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -50,7 +50,7 @@ target_table: default.default.target
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── EmptyResultScan
 
-mutation_state: strategy=Direct, distributed=false, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=Direct, in_place=false, distributed=false, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 requested_distributed: true
 optimized_plan:
@@ -60,7 +60,7 @@ target_table: default.default.target
 ├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
 └── EmptyResultScan
 
-mutation_state: strategy=Direct, distributed=true, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=Direct, in_place=false, distributed=true, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 === direct_delete_filter ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -82,7 +82,7 @@ target_table: default.default.target
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(25..26), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(29..31), value: Number(10_i64) })] })], predicate_column_index: None, read_partition_columns: {0} })
 
-mutation_state: strategy=Direct, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=1, matched_update_count=0
+mutation_state: strategy=Direct, in_place=false, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=1, matched_update_count=0
 
 requested_distributed: true
 optimized_plan:
@@ -92,7 +92,7 @@ target_table: default.default.target
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(25..26), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(29..31), value: Number(10_i64) })] })], predicate_column_index: None, read_partition_columns: {0} })
 
-mutation_state: strategy=Direct, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=1, matched_update_count=0
+mutation_state: strategy=Direct, in_place=false, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=1, matched_update_count=0
 
 === direct_delete_all ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -112,7 +112,7 @@ target_table: default.default.target
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
 
-mutation_state: strategy=Direct, distributed=false, row_id_shuffle=true, no_effect=false, truncate=true, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=Direct, in_place=false, distributed=false, row_id_shuffle=true, no_effect=false, truncate=true, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 requested_distributed: true
 optimized_plan:
@@ -122,7 +122,7 @@ target_table: default.default.target
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
 
-mutation_state: strategy=Direct, distributed=true, row_id_shuffle=true, no_effect=false, truncate=true, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=Direct, in_place=false, distributed=true, row_id_shuffle=true, no_effect=false, truncate=true, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 === direct_delete_true ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -144,7 +144,7 @@ target_table: default.default.target
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
 
-mutation_state: strategy=Direct, distributed=false, row_id_shuffle=true, no_effect=false, truncate=true, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=Direct, in_place=false, distributed=false, row_id_shuffle=true, no_effect=false, truncate=true, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 requested_distributed: true
 optimized_plan:
@@ -154,7 +154,7 @@ target_table: default.default.target
 ├── matched delete: [condition: None]
 └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
 
-mutation_state: strategy=Direct, distributed=true, row_id_shuffle=true, no_effect=false, truncate=true, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=Direct, in_place=false, distributed=true, row_id_shuffle=true, no_effect=false, truncate=true, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 === direct_delete_false ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -176,7 +176,7 @@ target_table: default.default.target
 ├── matched delete: [condition: None]
 └── EmptyResultScan
 
-mutation_state: strategy=Direct, distributed=false, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=Direct, in_place=false, distributed=false, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 requested_distributed: true
 optimized_plan:
@@ -186,7 +186,7 @@ target_table: default.default.target
 ├── matched delete: [condition: None]
 └── EmptyResultScan
 
-mutation_state: strategy=Direct, distributed=true, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=Direct, in_place=false, distributed=true, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 === subquery_update ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -238,7 +238,7 @@ target_table: default.default.target
         ├── limit: NONE
         └── runtime filters: [#0: target.k (#0)]
 
-mutation_state: strategy=MatchedOnly, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MatchedOnly, in_place=true, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 requested_distributed: true
 optimized_plan:
@@ -266,7 +266,7 @@ target_table: default.default.target
             ├── limit: NONE
             └── runtime filters: [#0: target.k (#0)]
 
-mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MatchedOnly, in_place=true, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 === subquery_delete ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -318,7 +318,7 @@ target_table: default.default.target
         ├── limit: NONE
         └── runtime filters: [#0: target.k (#0)]
 
-mutation_state: strategy=MatchedOnly, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=MatchedOnly, in_place=true, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 requested_distributed: true
 optimized_plan:
@@ -346,7 +346,7 @@ target_table: default.default.target
             ├── limit: NONE
             └── runtime filters: [#0: target.k (#0)]
 
-mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=MatchedOnly, in_place=true, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 === matched_merge ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -394,7 +394,7 @@ target_table: default.default.target
         ├── limit: NONE
         └── runtime filters: [#0: target.k (#2)]
 
-mutation_state: strategy=MatchedOnly, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MatchedOnly, in_place=true, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 requested_distributed: true
 optimized_plan:
@@ -422,7 +422,7 @@ target_table: default.default.target
             ├── limit: NONE
             └── runtime filters: [#0: target.k (#2)]
 
-mutation_state: strategy=MatchedOnly, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MatchedOnly, in_place=true, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 === insert_only_merge ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -468,7 +468,7 @@ target_table: default.default.target
         ├── order by: []
         └── limit: NONE
 
-mutation_state: strategy=NotMatchedOnly, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=NotMatchedOnly, in_place=false, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 requested_distributed: true
 optimized_plan:
@@ -494,7 +494,7 @@ target_table: default.default.target
             ├── order by: []
             └── limit: NONE
 
-mutation_state: strategy=NotMatchedOnly, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=NotMatchedOnly, in_place=false, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 === mixed_merge ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -542,7 +542,7 @@ target_table: default.default.target
         ├── order by: []
         └── limit: NONE
 
-mutation_state: strategy=MixedMatched, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MixedMatched, in_place=true, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 requested_distributed: true
 optimized_plan:
@@ -572,7 +572,7 @@ target_table: default.default.target
                 ├── order by: []
                 └── limit: NONE
 
-mutation_state: strategy=MixedMatched, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MixedMatched, in_place=true, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 === aggregate_source_local_retry ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -635,7 +635,7 @@ target_table: default.default.target
         ├── limit: NONE
         └── runtime filters: [#0: target.k (#4)]
 
-mutation_state: strategy=MixedMatched, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MixedMatched, in_place=true, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 requested_distributed: true
 optimized_plan:
@@ -667,7 +667,7 @@ target_table: default.default.target
         ├── limit: NONE
         └── runtime filters: [#0: target.k (#4)]
 
-mutation_state: strategy=MixedMatched, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MixedMatched, in_place=true, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 === empty_target_local_retry ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -726,7 +726,7 @@ target_table: default.default.target
                 ├── order by: []
                 └── limit: NONE
 
-mutation_state: strategy=MixedMatched, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=MixedMatched, in_place=true, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 requested_distributed: true
 optimized_plan:
@@ -752,7 +752,7 @@ target_table: default.default.target
                 ├── order by: []
                 └── limit: NONE
 
-mutation_state: strategy=MixedMatched, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=MixedMatched, in_place=true, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 === empty_target_merge ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -798,7 +798,7 @@ target_table: default.default.target
         ├── order by: []
         └── limit: NONE
 
-mutation_state: strategy=MixedMatched, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=MixedMatched, in_place=true, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 requested_distributed: true
 optimized_plan:
@@ -824,7 +824,7 @@ target_table: default.default.target
                 ├── order by: []
                 └── limit: NONE
 
-mutation_state: strategy=MixedMatched, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+mutation_state: strategy=MixedMatched, in_place=true, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
 === empty_source_merge ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
@@ -863,7 +863,7 @@ target_table: default.default.target
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── EmptyResultScan
 
-mutation_state: strategy=MixedMatched, distributed=false, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MixedMatched, in_place=true, distributed=false, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
 requested_distributed: true
 optimized_plan:
@@ -874,5 +874,5 @@ target_table: default.default.target
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(source.k (#0) AS Int64),CAST(source.v (#1) AS Int64))]
 └── EmptyResultScan
 
-mutation_state: strategy=MixedMatched, distributed=true, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+mutation_state: strategy=MixedMatched, in_place=true, distributed=true, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
