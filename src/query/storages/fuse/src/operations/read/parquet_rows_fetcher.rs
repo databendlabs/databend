@@ -458,6 +458,7 @@ impl ParquetRowsFetcher {
 
     fn build_metadata(&self, block_meta: &BlockMeta) -> Result<RowsFetchMetadataImpl> {
         let part_info = FuseTable::projection_part(
+            Some(&self.reader.original_schema),
             block_meta,
             &None,
             &self.column_nodes,

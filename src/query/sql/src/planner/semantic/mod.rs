@@ -74,6 +74,7 @@ pub(crate) use type_check::adjacent_day_function;
 pub(crate) use type_check::column_masking_policy;
 pub(crate) use type_check::extract_function;
 pub(crate) use type_check::is_context_function;
+pub(crate) use type_check::is_value_function;
 pub(crate) use type_check::is_vector_distance_function;
 pub(crate) use type_check::last_day_function;
 pub(crate) use type_check::masking_policy_signature;

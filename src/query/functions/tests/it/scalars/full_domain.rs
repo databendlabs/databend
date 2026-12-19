@@ -51,7 +51,7 @@ fn test_full_domain_functions_do_not_fail() {
         if PANICS_ON_RANDOM_INPUT.contains(&name.as_str()) {
             continue;
         }
-        for (function, id) in overloads {
+        for (id, function) in overloads {
             let signature = &function.signature;
             // The nullable variants share the kernel of their base overload.
             if signature.return_type.has_generic()
@@ -102,7 +102,8 @@ fn test_full_domain_functions_do_not_fail() {
                 eval.eval(&args, &mut ctx);
                 if let Some(errors) = ctx.errors {
                     failures.push(format!(
-                        "{name} (overload {id}, {:?}): {}",
+                        "{name} (overload {}, {:?}): {}",
+                        id.id(),
                         signature.args_type,
                         errors.message()
                     ));

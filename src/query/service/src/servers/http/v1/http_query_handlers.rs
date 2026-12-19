@@ -669,7 +669,7 @@ async fn query_page_handler(
                     .map_err(HttpErrorCode::bad_request)?,
                     arrow_features: resp.state.arrow_features.clone(),
                 };
-                reader.finish(resp.is_data_drained(), resp.has_active_cursor());
+                reader.finish(resp.is_data_drained());
                 Ok(QueryResponse::from_internal(
                     query_id, resp, false, encoding,
                 ))
@@ -867,7 +867,7 @@ pub(crate) async fn query_handler(
                 if is_outcome_unknown(&resp) {
                     // Refused by `check_replay_safe_plan` after the syntax check passed.
                     // Retained, so later retries are refused too, but expires as a finished query.
-                    reader.finish(true, false);
+                    reader.finish(true);
                     return Ok(submission_outcome_unknown(
                         ctx,
                         attempt,
@@ -887,7 +887,7 @@ pub(crate) async fn query_handler(
                     "Initial response for query_id={}, state={:?}, rows={}, next_page={:?}",
                     query.id, resp.state.state, rows, next_page
                 );
-                reader.finish(resp.is_data_drained(), resp.has_active_cursor());
+                reader.finish(resp.is_data_drained());
                 Ok(QueryResponse::from_internal(
                     query.id.to_string(),
                     resp,
@@ -985,17 +985,10 @@ async fn recover_submitted_query(
         // and is kept from expiring the same way.
         let reader = query.begin_read();
         let response = query.recover_initial_response().await;
-        if let Ok(resp) = &response {
-            reader.finish(resp.is_data_drained(), resp.has_active_cursor());
-        }
+        reader.finish(response.as_ref().is_ok_and(|resp| resp.is_data_drained()));
         response
     } else {
-        let reader = query.begin_read();
-        let response = query.get_response_page(0).await;
-        if let Ok(resp) = &response {
-            reader.finish(resp.is_data_drained(), resp.has_active_cursor());
-        }
-        response
+        query.get_response_page(0).await
     };
     let resp = match response {
         Ok(resp) => resp,

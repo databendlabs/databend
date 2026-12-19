@@ -239,7 +239,15 @@ impl PruningContext {
             .flat_map(|f| f.column_refs())
             .filter_map(|(name, _)| {
                 let field = table_schema.field_with_name(&name).ok()?;
-                let default_scalar = default_exprs_binder.get_scalar(field).ok()?;
+                // A STORED computed column absent from a legacy block is evaluated from
+                // its base columns on read rather than filled with its type default, so
+                // substituting default_stats would falsely prune or short-circuit legacy blocks.
+                if field.computed_expr().is_some() {
+                    return None;
+                }
+                let default_scalar = default_exprs_binder
+                    .get_missing_scalar(&table_schema, field)
+                    .ok()?;
 
                 let stats =
                     ColumnStatistics::new(default_scalar.clone(), default_scalar, 0, 0, Some(1));
@@ -306,7 +314,12 @@ impl PruningContext {
         let virtual_column_pruner = if lightweight_pruning {
             None
         } else {
-            VirtualColumnPruner::try_create(dal.clone(), ctx.cache_policy(), push_down)?
+            VirtualColumnPruner::try_create(
+                dal.clone(),
+                ctx.cache_policy(),
+                push_down,
+                &table_schema,
+            )?
         };
 
         let virtual_column_paths: Option<Arc<[(ColumnId, ProjectedVirtualPath)]>> = push_down

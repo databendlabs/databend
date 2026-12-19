@@ -66,14 +66,16 @@ impl SelectExprBuilder {
         SelectExprBuilder {
             not_function: funcs
                 .iter()
-                .find(|(_id, func)| func.signature.return_type.is_boolean())
+                .find(|candidate| candidate.1.signature.return_type.is_boolean())
                 .unwrap()
-                .clone(),
+                .clone()
+                .into_owned(),
             nullable_not_function: funcs
                 .iter()
-                .find(|(_id, func)| func.signature.return_type.is_nullable())
+                .find(|candidate| candidate.1.signature.return_type.is_nullable())
                 .unwrap()
-                .clone(),
+                .clone()
+                .into_owned(),
         }
     }
 

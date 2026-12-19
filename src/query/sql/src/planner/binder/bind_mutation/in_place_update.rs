@@ -56,7 +56,6 @@ use crate::plans::UDFLambdaCall;
 use crate::plans::Visitor;
 
 const FUSE_ENGINE: &str = "FUSE";
-const FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN: &str = "enable_virtual_column";
 
 /// The stored computed fields of `table`, with their expressions over the fields of
 /// `table.schema()`, cast to the field type. Every updated row recomputes all of them, matching
@@ -367,15 +366,7 @@ impl Binder {
             MutationType::Update => update_from && *strategy == MutationStrategy::MatchedOnly,
             MutationType::Delete => false,
         };
-        let virtual_column = table
-            .options()
-            .get(FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN)
-            .is_some_and(|value| value.parse::<bool>().unwrap_or(false));
-        if !supported
-            || table.engine() != FUSE_ENGINE
-            || table.is_column_oriented()
-            || virtual_column
-        {
+        if !supported || table.engine() != FUSE_ENGINE || table.is_column_oriented() {
             return Ok(None);
         }
         // The not matched rows of a MixedMatched MERGE are sorted for the cluster or partition

@@ -57,6 +57,7 @@ use crate::binder::bind_query::ExpressionScanContext;
 use crate::binder::parse_file_format;
 use crate::binder::show::get_show_options;
 use crate::binder::util::illegal_ident_name;
+use crate::binder::util::normalize_mysql_catalog_database_pair;
 use crate::normalize_identifier;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::ScanRequiredColumns;
@@ -117,6 +118,12 @@ pub struct Binder {
     pub enable_result_cache: bool,
 
     pub enable_materialized_view_rewrite: bool,
+
+    /// The statement maintains the stored data for another statement that holds the table
+    /// lock, such as the UPDATE that fills the existing rows after ADD COLUMN: a mutation
+    /// reads every stored row, not only those a row access policy shows, and acquires no
+    /// table lock of its own.
+    pub(crate) maintains_stored_data: bool,
 
     pub subquery_executor: Option<Arc<dyn QueryExecutor>>,
 }
@@ -192,6 +199,7 @@ impl Binder {
             definition_scope: DefinitionScope::session(),
             enable_result_cache,
             enable_materialized_view_rewrite,
+            maintains_stored_data: false,
             subquery_executor: None,
         }
     }
@@ -221,6 +229,11 @@ impl Binder {
 
     pub fn with_materialized_view_rewrite(mut self, enable: bool) -> Self {
         self.enable_materialized_view_rewrite = enable;
+        self
+    }
+
+    pub(crate) fn maintaining_stored_data(mut self) -> Self {
+        self.maintains_stored_data = true;
         self
     }
 
@@ -482,6 +495,9 @@ impl Binder {
             Statement::ShowVirtualColumns(stmt) => {
                 self.bind_show_virtual_columns(bind_context, stmt).await?
             }
+
+            // Stored Columns
+            Statement::RefreshStoredColumn(stmt) => self.bind_refresh_stored_column(stmt).await?,
 
             // Users
             Statement::CreateUser(stmt) => self.bind_create_user(stmt).await?,
@@ -1063,38 +1079,6 @@ impl Binder {
             .build()
     }
 
-    /// Normalize MySQL-style catalog and database identifiers.
-    ///
-    /// This handles the special case where MySQL clients may emit `db`.``.`table`,
-    /// where the empty middle segment should be treated as the absence of a catalog,
-    /// and the first segment should be interpreted as the database name.
-    ///
-    /// Returns: (Option<catalog_name>, Option<database_name>)
-    /// - Empty string identifiers are filtered out (treated as None)
-    /// - If database is None but catalog is Some, catalog is promoted to database
-    pub(crate) fn normalize_mysql_catalog_database_pair(
-        &self,
-        catalog: &Option<Identifier>,
-        database: &Option<Identifier>,
-    ) -> (Option<String>, Option<String>) {
-        // Normalize and filter out empty strings
-        let mut catalog_name = catalog
-            .as_ref()
-            .map(|ident| self.normalize_identifier(ident).name)
-            .filter(|name| !name.is_empty());
-        let mut database_name = database
-            .as_ref()
-            .map(|ident| self.normalize_identifier(ident).name)
-            .filter(|name| !name.is_empty());
-
-        // Handle MySQL's `db`.``.`table` syntax by promoting catalog to database
-        if database_name.is_none() && catalog_name.is_some() {
-            database_name = catalog_name.take();
-        }
-
-        (catalog_name, database_name)
-    }
-
     /// Normalize [[<catalog>].<database>].<object>
     /// object like table, view ...
     pub fn normalize_object_identifier_triple(
@@ -1104,7 +1088,7 @@ impl Binder {
         object: &Identifier,
     ) -> (String, String, String) {
         let (catalog_name, database_name) =
-            self.normalize_mysql_catalog_database_pair(catalog, database);
+            normalize_mysql_catalog_database_pair(&self.name_resolution_ctx, catalog, database);
 
         let catalog_name = catalog_name.unwrap_or_else(|| self.ctx.get_current_catalog());
         let database_name = database_name.unwrap_or_else(|| self.ctx.get_current_database());

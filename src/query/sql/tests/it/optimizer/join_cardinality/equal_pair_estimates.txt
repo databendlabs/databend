@@ -46,8 +46,6 @@ input stat    : right.k2 min=1, max=100, ndv=Some(100), null=0
 join          : LEFT SEMI cardinality=10.000
 stat          : l.k1 (#0) min=1, max=10, ndv=10.000, null=0.000, histogram=rows=10.000, ndv=10.000, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000, 3..3:1.000/1.000, 4..4:1.000/1.000, 5..5:1.000/1.000, 6..6:1.000/1.000, 7..7:1.000/1.000, 8..8:1.000/1.000, 9..9:1.000/1.000, 10..10:1.000/1.000]
 stat          : l.k2 (#1) min=1, max=10, ndv=6.513 (upper=10.000), null=0.000, histogram=rows=10.000, ndv=6.513, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000, 3..3:1.000/1.000, 4..4:1.000/1.000, 5..5:1.000/1.000, 6..6:1.000/1.000, 7..7:1.000/1.000, 8..8:1.000/1.000, 9..9:1.000/1.000, 10..10:1.000/1.000]
-stat          : r.k1 (#2) min=1, max=10, ndv=10.000, null=0.000, histogram=none
-stat          : r.k2 (#3) min=1, max=10, ndv=10.000, null=0.000, histogram=none
 
 === left_semi ===
 description: Equal pair estimates with opposite side coverage combine all conditions independently of ON order.
@@ -63,8 +61,6 @@ input stat    : right.k2 min=1, max=100, ndv=Some(100), null=0
 join          : LEFT SEMI cardinality=10.000
 stat          : l.k1 (#0) min=1, max=10, ndv=10.000, null=0.000, histogram=rows=10.000, ndv=10.000, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000, 3..3:1.000/1.000, 4..4:1.000/1.000, 5..5:1.000/1.000, 6..6:1.000/1.000, 7..7:1.000/1.000, 8..8:1.000/1.000, 9..9:1.000/1.000, 10..10:1.000/1.000]
 stat          : l.k2 (#1) min=1, max=10, ndv=6.513 (upper=10.000), null=0.000, histogram=rows=10.000, ndv=6.513, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000, 3..3:1.000/1.000, 4..4:1.000/1.000, 5..5:1.000/1.000, 6..6:1.000/1.000, 7..7:1.000/1.000, 8..8:1.000/1.000, 9..9:1.000/1.000, 10..10:1.000/1.000]
-stat          : r.k1 (#2) min=1, max=10, ndv=10.000, null=0.000, histogram=none
-stat          : r.k2 (#3) min=1, max=10, ndv=10.000, null=0.000, histogram=none
 
 === right_semi ===
 description: Equal pair estimates with opposite side coverage combine all conditions independently of ON order.
@@ -78,8 +74,6 @@ right rows     : 100
 input stat    : right.k1 min=1, max=10, ndv=Some(10), null=0
 input stat    : right.k2 min=1, max=100, ndv=Some(100), null=0
 join          : LEFT SEMI cardinality=10.000
-stat          : l.k1 (#0) min=1, max=10, ndv=10.000, null=0.000, histogram=none
-stat          : l.k2 (#1) min=1, max=10, ndv=10.000, null=0.000, histogram=none
 stat          : r.k1 (#2) min=1, max=10, ndv=6.513 (upper=10.000), null=0.000, histogram=rows=10.000, ndv=6.513, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000, 3..3:1.000/1.000, 4..4:1.000/1.000, 5..5:1.000/1.000, 6..6:1.000/1.000, 7..7:1.000/1.000, 8..8:1.000/1.000, 9..9:1.000/1.000, 10..10:1.000/1.000]
 stat          : r.k2 (#3) min=1, max=10, ndv=10.000, null=0.000, histogram=rows=10.000, ndv=10.000, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000, 3..3:1.000/1.000, 4..4:1.000/1.000, 5..5:1.000/1.000, 6..6:1.000/1.000, 7..7:1.000/1.000, 8..8:1.000/1.000, 9..9:1.000/1.000, 10..10:1.000/1.000]
 
@@ -95,8 +89,6 @@ right rows     : 100
 input stat    : right.k1 min=1, max=10, ndv=Some(10), null=0
 input stat    : right.k2 min=1, max=100, ndv=Some(100), null=0
 join          : LEFT SEMI cardinality=10.000
-stat          : l.k1 (#0) min=1, max=10, ndv=10.000, null=0.000, histogram=none
-stat          : l.k2 (#1) min=1, max=10, ndv=10.000, null=0.000, histogram=none
 stat          : r.k1 (#2) min=1, max=10, ndv=6.513 (upper=10.000), null=0.000, histogram=rows=10.000, ndv=6.513, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000, 3..3:1.000/1.000, 4..4:1.000/1.000, 5..5:1.000/1.000, 6..6:1.000/1.000, 7..7:1.000/1.000, 8..8:1.000/1.000, 9..9:1.000/1.000, 10..10:1.000/1.000]
 stat          : r.k2 (#3) min=1, max=10, ndv=10.000, null=0.000, histogram=rows=10.000, ndv=10.000, buckets=[1..1:1.000/1.000, 2..2:1.000/1.000, 3..3:1.000/1.000, 4..4:1.000/1.000, 5..5:1.000/1.000, 6..6:1.000/1.000, 7..7:1.000/1.000, 8..8:1.000/1.000, 9..9:1.000/1.000, 10..10:1.000/1.000]
 
@@ -114,8 +106,6 @@ input stat    : right.k2 min=1, max=100, ndv=Some(100), null=0
 join          : LEFT ANTI cardinality=90.000
 stat          : l.k1 (#0) min=1, max=100, ndv=90.000, null=0.000, histogram=none
 stat          : l.k2 (#1) min=1, max=10, ndv=10.000, null=0.000, histogram=none
-stat          : r.k1 (#2) min=1, max=10, ndv=10.000, null=0.000, histogram=none
-stat          : r.k2 (#3) min=1, max=100, ndv=90.000, null=0.000, histogram=none
 
 === left_anti ===
 description: Equal pair estimates with opposite side coverage combine all conditions independently of ON order.
@@ -131,8 +121,6 @@ input stat    : right.k2 min=1, max=100, ndv=Some(100), null=0
 join          : LEFT ANTI cardinality=90.000
 stat          : l.k1 (#0) min=1, max=100, ndv=90.000, null=0.000, histogram=none
 stat          : l.k2 (#1) min=1, max=10, ndv=10.000, null=0.000, histogram=none
-stat          : r.k1 (#2) min=1, max=10, ndv=10.000, null=0.000, histogram=none
-stat          : r.k2 (#3) min=1, max=100, ndv=90.000, null=0.000, histogram=none
 
 === right_anti ===
 description: Equal pair estimates with opposite side coverage combine all conditions independently of ON order.
@@ -146,8 +134,6 @@ right rows     : 100
 input stat    : right.k1 min=1, max=10, ndv=Some(10), null=0
 input stat    : right.k2 min=1, max=100, ndv=Some(100), null=0
 join          : LEFT ANTI cardinality=90.000
-stat          : l.k1 (#0) min=1, max=100, ndv=90.000, null=0.000, histogram=none
-stat          : l.k2 (#1) min=1, max=10, ndv=10.000, null=0.000, histogram=none
 stat          : r.k1 (#2) min=1, max=10, ndv=10.000, null=0.000, histogram=none
 stat          : r.k2 (#3) min=1, max=100, ndv=90.000, null=0.000, histogram=none
 
@@ -163,8 +149,6 @@ right rows     : 100
 input stat    : right.k1 min=1, max=10, ndv=Some(10), null=0
 input stat    : right.k2 min=1, max=100, ndv=Some(100), null=0
 join          : LEFT ANTI cardinality=90.000
-stat          : l.k1 (#0) min=1, max=100, ndv=90.000, null=0.000, histogram=none
-stat          : l.k2 (#1) min=1, max=10, ndv=10.000, null=0.000, histogram=none
 stat          : r.k1 (#2) min=1, max=10, ndv=10.000, null=0.000, histogram=none
 stat          : r.k2 (#3) min=1, max=100, ndv=90.000, null=0.000, histogram=none
 

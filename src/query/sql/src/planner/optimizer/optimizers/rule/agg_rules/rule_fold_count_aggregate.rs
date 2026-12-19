@@ -30,7 +30,6 @@ use crate::optimizer::ir::StatContext;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
 use crate::plans::ConstantExpr;
 use crate::plans::DummyTableScan;
@@ -39,6 +38,7 @@ use crate::plans::Operator;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
+use crate::plans::ScalarItem;
 use crate::plans::Scan;
 
 /// Fold simple `COUNT` and `SUM` aggregates with statistics information. `AVG`
@@ -77,7 +77,9 @@ impl Rule for RuleFoldCountAggregate {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let agg: Aggregate = s_expr.plan().clone().try_into()?;
+        let RelOperator::Aggregate(agg) = s_expr.plan() else {
+            return Ok(());
+        };
         if !agg.group_items.is_empty() {
             return Ok(());
         }
@@ -101,8 +103,8 @@ impl Rule for RuleFoldCountAggregate {
         let column_stats = &input_stat_info.statistics.column_stats;
         let full_scan = full_table_scan(s_expr.child(0)?, table_card);
 
-        let mut scalars = agg.aggregate_functions;
-        for item in scalars.iter_mut() {
+        let mut scalars = Vec::with_capacity(agg.aggregate_functions.len());
+        for item in agg.aggregate_functions.iter() {
             let ScalarExpr::AggregateFunction(agg_func) = &item.scalar else {
                 return Ok(());
             };
@@ -113,7 +115,10 @@ impl Rule for RuleFoldCountAggregate {
             let Some(folded) = folded else {
                 return Ok(());
             };
-            item.scalar = folded;
+            scalars.push(ScalarItem {
+                index: item.index,
+                scalar: folded,
+            });
         }
         if reads_non_deterministic(s_expr.child(0)?) {
             // The count is computed from statistics derived with e.g. `now()`, which the

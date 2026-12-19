@@ -188,9 +188,9 @@ error:
   |          ^ no function matches signature `eq(Tuple(UInt8, String), Tuple(UInt8,))`, you might need to add explicit type casts.
 
 candidate functions:
-  eq(Variant, Variant) :: Boolean                               : unable to unify `Tuple(UInt8, String)` with `Variant`
-  eq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Tuple(UInt8, String)` with `Variant`
-  eq(String, String) :: Boolean                                 : unable to unify `Tuple(UInt8, String)` with `String`
+  eq(Variant, Variant) :: Boolean
+  eq(Variant NULL, Variant NULL) :: Boolean NULL
+  eq(String, String) :: Boolean
 ... and 80 more
 
 
@@ -502,9 +502,9 @@ error:
   |          ^^ no function matches signature `noteq(Tuple(UInt8, String), Tuple(UInt8,))`, you might need to add explicit type casts.
 
 candidate functions:
-  noteq(Variant, Variant) :: Boolean                               : unable to unify `Tuple(UInt8, String)` with `Variant`
-  noteq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Tuple(UInt8, String)` with `Variant`
-  noteq(String, String) :: Boolean                                 : unable to unify `Tuple(UInt8, String)` with `String`
+  noteq(Variant, Variant) :: Boolean
+  noteq(Variant NULL, Variant NULL) :: Boolean NULL
+  noteq(String, String) :: Boolean
 ... and 80 more
 
 

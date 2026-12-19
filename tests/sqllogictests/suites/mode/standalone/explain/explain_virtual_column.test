@@ -263,6 +263,9 @@ select v['d']::string, v['d']::int from t2;
 20 20
 
 # A subquery of a grouped SELECT still reads virtual columns.
+statement ok
+SET optimizer_skip_list = 'FoldScalarSubqueryOptimizer';
+
 query T
 explain select number, (select max(get(v, 'd')) from t2) from numbers(10) group by number
 ----
@@ -318,6 +321,36 @@ EvalScalar
                 ├── push downs: [filters: [], limit: NONE]
                 ├── virtual columns: [v['d']]
                 └── estimated rows: 1.00
+
+statement ok
+UNSET optimizer_skip_list;
+
+query T
+explain select number, (select max(get(v, 'd')) from t2) from numbers(10) group by number
+----
+EvalScalar
+├── output columns: [numbers.number (#0), (SELECT max(get(v, 'd')) FROM t2) (#5)]
+├── expressions: ['20']
+├── estimated rows: 3.33
+└── AggregateFinal
+    ├── output columns: [numbers.number (#0)]
+    ├── group by: [number]
+    ├── aggregate functions: []
+    ├── estimated rows: 3.33
+    └── AggregatePartial
+        ├── group by: [number]
+        ├── aggregate functions: []
+        ├── estimated rows: 3.33
+        └── TableScan
+            ├── table: default.system.numbers
+            ├── scan id: 0
+            ├── output columns: [number (#0)]
+            ├── read rows: 10
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── push downs: [filters: [], limit: NONE]
+            └── estimated rows: 10.00
 
 # Typed virtual-column pruning uses the final query type even when the JSONB
 # materialization uses UInt64 physically. Two inserts create two blocks with
@@ -877,52 +910,47 @@ UPDATE SET
   );
 ----
 CommitSink
-└── DataMutation
+└── MutationInPlace
     ├── target table: default.test_virtual_db.data_main
-    └── MutationManipulate
-        ├── matched update: [condition: None, update set data_object = object_insert(target.data_object (#6), 'metadata', object_insert(object_insert(get_by_keypath(target.data_object (#6), '{"metadata"}'), 'reference_time', CAST(source.reference_time (#3) AS Variant), true), 'time_difference', if(CAST(is_not_null((TRY_CAST(get_by_keypath(target.data_object (#6), '{"metadata","timestamp"}') AS UInt8 NULL) - CAST(source.reference_time (#3) AS UInt64 NULL)) / 24 / 60 / 60 / NULL) AS Boolean NULL), CAST(assume_not_null((TRY_CAST(get_by_keypath(target.data_object (#6), '{"metadata","timestamp"}') AS UInt8 NULL) - CAST(source.reference_time (#3) AS UInt64 NULL)) / 24 / 60 / 60 / NULL) AS Float64 NULL), NULL), true), true)]
-        └── RowFetch
-            ├── output columns: [target.record_id (#4), target.category_id (#5), target._row_id (#7), reference_time (#3), target.data_object (#6)]
-            ├── columns to fetch: [data_object]
-            └── HashJoin
-                ├── output columns: [target.record_id (#4), target.category_id (#5), target._row_id (#7), reference_time (#3)]
-                ├── join type: INNER
-                ├── build keys: [CAST(source.record_id (#1) AS String NULL), CAST(source.category_id (#2) AS String NULL)]
-                ├── probe keys: [target.record_id (#4), target.category_id (#5)]
-                ├── keys is null equal: [false, false]
-                ├── filters: []
-                ├── build join filters:
-                │   ├── filter id:0, build key:CAST(source.record_id (#1) AS String NULL), probe targets:[target.record_id (#4)@scan1], filter type:bloom,inlist,min_max
-                │   └── filter id:1, build key:CAST(source.category_id (#2) AS String NULL), probe targets:[target.category_id (#5)@scan1], filter type:bloom,inlist,min_max
-                ├── estimated rows: 1.00
-                ├── EvalScalar(Build)
-                │   ├── output columns: [data_staging.data_object['unique_key'] (#1), data_staging.data_object['metadata']['category_id'] (#2), reference_time (#3)]
-                │   ├── expressions: [1624900000000]
-                │   ├── estimated rows: 1.00
-                │   └── TableScan
-                │       ├── table: default.test_virtual_db.data_staging
-                │       ├── scan id: 0
-                │       ├── output columns: [data_object['unique_key'] (#1), data_object['metadata']['category_id'] (#2)]
-                │       ├── read rows: 1
-                │       ├── read size: < 1 KiB
-                │       ├── partitions total: 1
-                │       ├── partitions scanned: 1
-                │       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                │       ├── push downs: [filters: [], limit: NONE]
-                │       ├── virtual columns: [data_object['metadata']['category_id'], data_object['unique_key']]
-                │       └── estimated rows: 1.00
-                └── TableScan(Probe)
-                    ├── table: default.test_virtual_db.data_main
-                    ├── scan id: 1
-                    ├── output columns: [record_id (#4), category_id (#5), _row_id (#7)]
-                    ├── read rows: 1
-                    ├── read size: < 1 KiB
-                    ├── partitions total: 1
-                    ├── partitions scanned: 1
-                    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                    ├── push downs: [filters: [], limit: NONE]
-                    ├── apply join filters: [#0, #1]
-                    └── estimated rows: 1.00
+    └── HashJoin
+        ├── output columns: [target._row_id (#7), reference_time (#3)]
+        ├── join type: INNER
+        ├── build keys: [CAST(source.record_id (#1) AS String NULL), CAST(source.category_id (#2) AS String NULL)]
+        ├── probe keys: [target.record_id (#4), target.category_id (#5)]
+        ├── keys is null equal: [false, false]
+        ├── filters: []
+        ├── build join filters:
+        │   ├── filter id:0, build key:CAST(source.record_id (#1) AS String NULL), probe targets:[target.record_id (#4)@scan1], filter type:bloom,inlist,min_max
+        │   └── filter id:1, build key:CAST(source.category_id (#2) AS String NULL), probe targets:[target.category_id (#5)@scan1], filter type:bloom,inlist,min_max
+        ├── estimated rows: 1.00
+        ├── EvalScalar(Build)
+        │   ├── output columns: [data_staging.data_object['unique_key'] (#1), data_staging.data_object['metadata']['category_id'] (#2), reference_time (#3)]
+        │   ├── expressions: [1624900000000]
+        │   ├── estimated rows: 1.00
+        │   └── TableScan
+        │       ├── table: default.test_virtual_db.data_staging
+        │       ├── scan id: 0
+        │       ├── output columns: [data_object['unique_key'] (#1), data_object['metadata']['category_id'] (#2)]
+        │       ├── read rows: 1
+        │       ├── read size: < 1 KiB
+        │       ├── partitions total: 1
+        │       ├── partitions scanned: 1
+        │       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+        │       ├── push downs: [filters: [], limit: NONE]
+        │       ├── virtual columns: [data_object['metadata']['category_id'], data_object['unique_key']]
+        │       └── estimated rows: 1.00
+        └── TableScan(Probe)
+            ├── table: default.test_virtual_db.data_main
+            ├── scan id: 1
+            ├── output columns: [record_id (#4), category_id (#5), _row_id (#7)]
+            ├── read rows: 1
+            ├── read size: < 1 KiB
+            ├── partitions total: 1
+            ├── partitions scanned: 1
+            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            ├── push downs: [filters: [], limit: NONE]
+            ├── apply join filters: [#0, #1]
+            └── estimated rows: 1.00
 
 statement ok
 refresh virtual column on data_main

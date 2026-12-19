@@ -162,8 +162,8 @@ databend-storages-common-stage = { path = "src/query/storages/common/stage" }
 databend-storages-common-table-meta = { path = "src/query/storages/common/table_meta" }
 
 # External meta service
-databend-meta = "260629.13.0"
-databend-meta-test-harness = "260629.13.0"
+databend-meta = "261129.0.0"
+databend-meta-test-harness = "261129.0.0"
 
 # External meta client
 databend-meta-client = "260205.13.7"
@@ -662,13 +662,13 @@ async-recursion = { git = "https://github.com/datafuse-extras/async-recursion.gi
 backtrace = { git = "https://github.com/rust-lang/backtrace-rs.git", rev = "72265be" }
 csv-core = { git = "https://github.com/youngsofun/rust-csv.git", rev = "44a0b3c" }
 databend-base = { git = "https://github.com/databendlabs/databend-base", tag = "v0.4.0" }
-databend-meta = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v260629.13.0" }
+databend-meta = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v261129.0.0" }
 databend-meta-client = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v260205.13.7" }
-databend-meta-test-harness = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v260629.13.0" }
-map-api = { git = "https://github.com/databendlabs/map-api", tag = "v0.5.1" }
+databend-meta-test-harness = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v261129.0.0" }
+map-api = { git = "https://github.com/databendlabs/map-api", tag = "v0.5.2" }
 # dev: v0.2.0 plus the reqwest rustls fix (datafuse-extras/paimon-rust#1).
 paimon = { git = "https://github.com/datafuse-extras/paimon-rust", branch = "dev" }
-parquet = { git = "https://github.com/datafuse-extras/arrow-rs.git", rev = "8ea9852" }
+parquet = { git = "https://github.com/datafuse-extras/arrow-rs.git", rev = "6cfabec" }
 recursive = { git = "https://github.com/datafuse-extras/recursive.git", rev = "16e433a" }
 reqwest-hickory-resolver = { git = "https://github.com/datafuse-extras/reqwest-hickory-resolver", rev = "5ad03257a3c702d34b9643878efb5a3536323d2d" }
 # Explicit unit return type in PromiseFuture::poll is required by never-type fallback.

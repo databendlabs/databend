@@ -113,6 +113,18 @@ impl Settings {
         }
     }
 
+    /// A decimal setting holds a whole number as UInt64 and a fraction as a string.
+    fn try_get_f64(&self, key: &str) -> Result<f64> {
+        DefaultSettings::check_setting_mode(key, SettingMode::Read)?;
+
+        let value = self.get_string_without_mode_check(key)?;
+        value.trim().parse::<f64>().map_err(|_| {
+            ErrorCode::BadDataValueType(format!(
+                "Unexpected value {value:?} of {key} to get f64 number"
+            ))
+        })
+    }
+
     fn try_get_string(&self, key: &str) -> Result<String> {
         DefaultSettings::check_setting_mode(key, SettingMode::Read)?;
 
@@ -493,6 +505,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_join_runtime_filter")? != 0)
     }
 
+    pub fn get_enable_runtime_filter_two_phase_read(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_runtime_filter_two_phase_read")? != 0)
+    }
+
     pub fn get_enable_spatial_join(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_spatial_join")? != 0)
     }
@@ -723,6 +739,10 @@ impl Settings {
 
     pub fn get_enable_compatible_masking_policy(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_compatible_masking_policy")? != 0)
+    }
+
+    pub fn get_enable_experimental_column_initial_default(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_experimental_column_initial_default")? != 0)
     }
 
     pub fn get_enable_experimental_row_access_policy(&self) -> Result<bool> {
@@ -1148,8 +1168,8 @@ impl Settings {
         Ok(self.try_get_u64("enable_prune_cache")? == 1)
     }
 
-    pub fn get_vector_refine_factor(&self) -> Result<u64> {
-        self.try_get_u64("vector_refine_factor")
+    pub fn get_vector_refine_factor(&self) -> Result<f64> {
+        self.try_get_f64("vector_refine_factor")
     }
 
     pub fn get_vector_search_ef(&self) -> Result<u64> {

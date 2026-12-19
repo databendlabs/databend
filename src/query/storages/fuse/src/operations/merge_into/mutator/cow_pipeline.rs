@@ -20,6 +20,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use databend_common_base::base::Progress;
+use databend_common_base::base::ProgressValues;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
@@ -52,12 +54,44 @@ pub(super) fn limit_matched_io_operator(op: Operator, max_io_requests: usize) ->
     op.layer(ConcurrentLimitLayer::new(max_io_requests.max(1)))
 }
 
+pub fn is_remote_object_storage(op: &Operator) -> bool {
+    !matches!(op.info().scheme(), "fs" | "memory" | "moka")
+}
+
 pub fn compute_matched_prefetch_width(max_threads: usize, max_io_requests: usize) -> usize {
     matched_io_width(max_threads, max_io_requests, 2, 32)
 }
 
 pub fn compute_matched_upload_width(max_threads: usize, max_io_requests: usize) -> usize {
     matched_io_width(max_threads, max_io_requests, 4, 64)
+}
+
+/// Prefetch pipeline width for in-place block patching. On remote object storage, scale smoothly
+/// with `max_threads` and `max_io_requests` (up to `96`) to hide object-store TTFB.
+pub fn compute_in_place_prefetch_width(
+    max_threads: usize,
+    max_io_requests: usize,
+    is_remote: bool,
+) -> usize {
+    if is_remote {
+        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 6, 96)
+    } else {
+        compute_matched_prefetch_width(max_threads, max_io_requests)
+    }
+}
+
+/// Upload pipeline width for in-place block patching. On remote object storage, scale smoothly
+/// with `max_threads` and `max_io_requests` (up to `128`) alongside separate GET/PUT limiters.
+pub fn compute_in_place_upload_width(
+    max_threads: usize,
+    max_io_requests: usize,
+    is_remote: bool,
+) -> usize {
+    if is_remote {
+        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 8, 128)
+    } else {
+        compute_matched_upload_width(max_threads, max_io_requests)
+    }
 }
 
 #[derive(Clone)]
@@ -179,6 +213,8 @@ pub(crate) type UploadPayload = (
     usize,
     (u64, u64),
     Option<ByteBudgetPermit>,
+    bool,
+    Option<Arc<Progress>>,
     bool,
 );
 
@@ -318,19 +354,56 @@ impl MatchedBlockUploadTask {
         match self {
             Self::Log(logs, c) => Ok((logs, c)),
             Self::Upload(u, completion) => {
-                let (dal, index, serialized, origin_num_rows, (upd, del), permit, concurrent) = *u;
+                let (
+                    dal,
+                    index,
+                    serialized,
+                    origin_num_rows,
+                    (upd, del),
+                    permit,
+                    concurrent,
+                    write_progress,
+                    partial_hll,
+                ) = *u;
                 let meta = if concurrent {
                     BlockWriter::write_down_serialized_block_concurrent(&dal, serialized).await?
                 } else {
                     BlockWriter::write_down(&dal, serialized).await?
                 };
                 drop(permit);
+                if let Some(write_progress) = write_progress
+                    && upd > 0
+                {
+                    let bytes =
+                        if let Some(draft_virtual_block_meta) = &meta.draft_virtual_block_meta {
+                            (meta.block_meta.block_size
+                                + draft_virtual_block_meta
+                                    .virtual_columns
+                                    .as_ref()
+                                    .map(|vc| vc.virtual_column_size)
+                                    .unwrap_or_default()) as usize
+                        } else {
+                            meta.block_meta.block_size as usize
+                        };
+                    write_progress.incr(&ProgressValues {
+                        rows: upd as usize,
+                        bytes,
+                    });
+                }
                 metrics_inc_merge_into_replace_blocks_counter(1);
                 metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
-                let entries = vec![MutationLogEntry::ReplacedBlock {
-                    index,
-                    block_meta: Arc::new(meta),
-                }];
+                let entry = if partial_hll {
+                    MutationLogEntry::ReplacedBlockPartialHll {
+                        index,
+                        block_meta: Arc::new(meta),
+                    }
+                } else {
+                    MutationLogEntry::ReplacedBlock {
+                        index,
+                        block_meta: Arc::new(meta),
+                    }
+                };
+                let entries = vec![entry];
                 Ok((
                     MutationLogs {
                         entries,
@@ -357,7 +430,7 @@ impl MatchedBlockUploadTask {
         };
         let ser = tests::make_test_serialized(bp, b"pq", fp, b"bf");
         Self::Upload(
-            Box::new((dal, idx, ser, 8, (3, 1), permit, true)),
+            Box::new((dal, idx, ser, 8, (3, 1), permit, true, None, false)),
             BatchCompletion(Some(batch)),
         )
     }
@@ -657,7 +730,7 @@ mod tests {
                         b"bf",
                     );
                     let task = MatchedBlockUploadTask::Upload(
-                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1)),
+                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1, None, false)),
                         BatchCompletion(Some(b)),
                     );
                     let (_, c) = task.write_down().await.unwrap();

@@ -18,6 +18,7 @@ pub mod block_reader_merge_io;
 mod block_reader_merge_io_async;
 mod block_reader_parquet_deserialize;
 pub mod parquet;
+mod stored_column_fallback;
 
 pub use block_reader::BlockReadContext;
 pub use block_reader::BlockReader;

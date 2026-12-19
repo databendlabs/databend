@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_meta::Secret;
 use databend_meta_admin::v1::features::FeatureResponse;
 use reqwest::Client;
+use reqwest::StatusCode;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -22,32 +24,45 @@ use serde::de::DeserializeOwned;
 pub struct MetaAdminClient {
     client: Client,
     endpoint: String,
+    /// Sent as `Authorization: Bearer <token>` with every request, when set.
+    token: Option<Secret>,
 }
 
 impl MetaAdminClient {
-    pub fn new(addr: &str) -> Self {
+    pub fn new(addr: &str, token: Option<Secret>) -> Self {
         MetaAdminClient {
             client: Client::new(),
             endpoint: format!("http://{}", addr),
+            token,
         }
     }
 
     /// Send a GET request and return the response on success,
     /// or an error containing the status code and response body on failure.
+    ///
+    /// The status code stays in the error, so that a caller can tell a refused
+    /// token, `401`, from a node that is not the leader, `404`.
     async fn checked_get(&self, path: &str) -> anyhow::Result<reqwest::Response> {
-        let resp = self
-            .client
-            .get(format!("{}{path}", self.endpoint))
-            .send()
-            .await?;
+        let mut req = self.client.get(format!("{}{path}", self.endpoint));
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token.expose());
+        }
+        let resp = req.send().await?;
         let status = resp.status();
         if status.is_success() {
-            Ok(resp)
-        } else {
-            let data = resp.bytes().await?;
-            let msg = String::from_utf8_lossy(&data);
-            Err(anyhow::anyhow!("status code: {status}, msg: {msg}"))
+            return Ok(resp);
         }
+
+        let data = resp.bytes().await?;
+        let msg = String::from_utf8_lossy(&data);
+        if status == StatusCode::UNAUTHORIZED {
+            let hint = match self.token {
+                None => "the admin API requires a token: pass it with --admin-token-file",
+                Some(_) => "the admin API does not accept the token of --admin-token-file",
+            };
+            return Err(anyhow::anyhow!("status code: {status}, msg: {msg}; {hint}"));
+        }
+        Err(anyhow::anyhow!("status code: {status}, msg: {msg}"))
     }
 
     /// Send a GET request and deserialize the JSON response.
