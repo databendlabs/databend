@@ -35,6 +35,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
+use databend_common_expression::reset_null_values;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::try_vectorize_with_row_builder_1_arg;
@@ -67,6 +68,9 @@ use databend_common_io::number::FmtCacheEntry;
 use rand::Rng;
 use rand::SeedableRng;
 use uuid::Uuid;
+
+/// The internal function that resets the values under the NULL rows of a masking policy value.
+pub const SANITIZE_NULLABLE: &str = "__sanitize_nullable";
 
 pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("inet_aton", &["ipv4_string_to_num"]);
@@ -206,6 +210,34 @@ pub fn register(registry: &mut FunctionRegistry) {
         }))
     }));
     registry.register_function_factory("__runtime_filter", runtime_filter);
+
+    // Wraps the value of a masking policy: a NULL row the policy returns may still hold the
+    // value of the masked column underneath, which a function that reads past the validity,
+    // such as `assume_not_null`, would return. The domain is the one of the argument, as the
+    // NULL rows stay NULL.
+    let sanitize_nullable = FunctionFactory::Closure(Box::new(|params, args_type: &[DataType]| {
+        if !params.is_empty() || args_type.len() != 1 {
+            return None;
+        }
+        Some(Arc::new(Function {
+            signature: FunctionSignature {
+                name: SANITIZE_NULLABLE.to_string(),
+                args_type: args_type.to_vec(),
+                return_type: args_type[0].clone(),
+            },
+            eval: FunctionEval::Scalar {
+                calc_domain: domain_evaluator(|_, args_domain| {
+                    FunctionDomain::Domain(args_domain[0].clone())
+                }),
+                eval: scalar_evaluator(|args, _| match &args[0] {
+                    Value::Scalar(scalar) => Value::Scalar(scalar.clone()),
+                    Value::Column(col) => Value::Column(reset_null_values(col.clone())),
+                }),
+                derive_stat: None,
+            },
+        }))
+    }));
+    registry.register_function_factory(SANITIZE_NULLABLE, sanitize_nullable);
 
     registry.register_1_arg_core::<NullableType<GenericType<0>>, GenericType<0>, _, _>(
         "assume_not_null",

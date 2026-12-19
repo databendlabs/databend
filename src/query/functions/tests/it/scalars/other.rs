@@ -35,6 +35,7 @@ fn test_other() {
     test_typeof(file);
     test_ignore(file);
     test_assume_not_null(file);
+    test_sanitize_nullable(file);
     test_inet_aton(file);
     test_try_inet_aton(file);
     test_inet_ntoa(file);
@@ -193,6 +194,16 @@ fn test_assume_not_null(file: &mut impl Write) {
     run_ast(file, "assume_not_null(a2)", &[(
         "a2",
         UInt8Type::from_data_with_validity(vec![1u8, 2, 3], vec![true, true, false]),
+    )]);
+}
+
+fn test_sanitize_nullable(file: &mut impl Write) {
+    run_ast(file, "__sanitize_nullable(a)", &[(
+        "a",
+        StringType::from_data_with_validity(
+            vec!["shown", "hidden, longer than an inlined view"],
+            vec![true, false],
+        ),
     )]);
 }
 

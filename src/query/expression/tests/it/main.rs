@@ -48,6 +48,7 @@ mod kernel;
 mod meta_scalar;
 mod nullable_input;
 
+mod reset_null_values;
 mod scalar_hash;
 mod schema;
 mod serde;
