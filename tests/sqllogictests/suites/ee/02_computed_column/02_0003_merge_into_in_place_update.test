@@ -335,7 +335,7 @@ SELECT min, max FROM clustering_statistics('test_computed_in_place_update', 'vc_
 ## rows via subquery stays in place; updating the virtual key's underlying column falls back to
 ## copy-on-write and relocates the row to a new partition block.
 statement ok
-CREATE TABLE vc_part(id INT, a INT, b INT, p INT AS (a % 2) VIRTUAL) PARTITION BY (p)
+CREATE TABLE vc_part(id INT, a INT, b INT, p SMALLINT AS (a % 2) VIRTUAL) PARTITION BY (p)
 
 statement ok
 INSERT INTO vc_part (id, a, b) VALUES (1, 2, 10), (2, 4, 20), (3, 6, 30)

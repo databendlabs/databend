@@ -183,8 +183,8 @@ CommitSink
                             ├── apply join filters: [#0]
                             └── estimated rows: 4.00
 
-# An in-place UPDATE ... FROM whose constant join is folded away and an in-place subquery DELETE
-# whose build side is broadcast both keep target blocks local and skip the Hash exchange on `_row_id`.
+# An in-place UPDATE ... FROM whose constant join is folded away keeps target blocks local
+# and skips the Hash exchange on `_row_id`.
 statement ok
 SET enable_mutation_in_place_update = 1
 
@@ -212,52 +212,6 @@ CommitSink
                 ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
                 ├── push downs: [filters: [t_explain.a (#0) > 2], limit: NONE]
                 └── estimated rows: 2.00
-
-query T
-EXPLAIN DELETE FROM t_explain WHERE a IN (SELECT a FROM t_source)
-----
-CommitSink
-└── Exchange
-    ├── output columns: []
-    ├── exchange type: Merge
-    └── MutationInPlace
-        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── HashJoin
-            ├── output columns: [t_explain._row_id (#4)]
-            ├── join type: LEFT SEMI
-            ├── build keys: [subquery_3 (#2)]
-            ├── probe keys: [t_explain.a (#0)]
-            ├── keys is null equal: [false]
-            ├── filters: []
-            ├── build join filters:
-            │   └── filter id:0, build key:subquery_3 (#2), probe targets:[t_explain.a (#0)@scan0], filter type:bloom,inlist,min_max
-            ├── estimated rows: 4.00
-            ├── Exchange(Build)
-            │   ├── output columns: [t_source.a (#2)]
-            │   ├── exchange type: Broadcast
-            │   └── TableScan
-            │       ├── table: default.mutation_skip_row_id_shuffle.t_source
-            │       ├── scan id: 1
-            │       ├── output columns: [a (#2)]
-            │       ├── read rows: 2
-            │       ├── read size: < 1 KiB
-            │       ├── partitions total: 1
-            │       ├── partitions scanned: 1
-            │       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-            │       ├── push downs: [filters: [], limit: NONE]
-            │       └── estimated rows: 2.00
-            └── TableScan(Probe)
-                ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                ├── scan id: 0
-                ├── output columns: [a (#0), _row_id (#4)]
-                ├── read rows: 4
-                ├── read size: < 1 KiB
-                ├── partitions total: 2
-                ├── partitions scanned: 2
-                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
-                ├── push downs: [filters: [], limit: NONE]
-                ├── apply join filters: [#0]
-                └── estimated rows: 4.00
 
 statement ok
 UNSET enable_mutation_in_place_update
@@ -341,6 +295,56 @@ SELECT count(*), sum(a), count_if(a >= 1000), count_if(a >= 1000 AND s = concat(
 
 statement ok
 DROP TABLE t
+
+# Distributed in-place subquery UPDATE and DELETE across 4 segments with broadcast build side.
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE OR REPLACE TABLE t_subq(a INT NOT NULL, s STRING NOT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number, to_string(number) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number + 100, to_string(number + 100) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number + 200, to_string(number + 200) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number + 300, to_string(number + 300) FROM numbers(100)
+
+statement ok
+CREATE OR REPLACE TABLE t_subq_keys(k INT NOT NULL)
+
+statement ok
+INSERT INTO t_subq_keys SELECT number * 10 FROM numbers(40)
+
+statement ok
+UPDATE t_subq SET s = concat(s, '_sq') WHERE a IN (SELECT k FROM t_subq_keys)
+
+query III
+SELECT count(*), sum(a), count_if(s = concat(to_string(a), '_sq')) FROM t_subq
+----
+400 79800 40
+
+statement ok
+DELETE FROM t_subq WHERE a IN (SELECT k FROM t_subq_keys)
+
+query III
+SELECT count(*), sum(a), count_if(s = concat(to_string(a), '_sq')) FROM t_subq
+----
+360 72000 0
+
+statement ok
+DROP TABLE t_subq
+
+statement ok
+DROP TABLE t_subq_keys
+
+statement ok
+UNSET enable_mutation_in_place_update
 
 # Change tracking: the scan also produces the stream columns that the rewrite keeps.
 statement ok

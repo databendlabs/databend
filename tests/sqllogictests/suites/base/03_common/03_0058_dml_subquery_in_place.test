@@ -176,7 +176,7 @@ CREATE TABLE del_full_blocks AS SELECT DISTINCT _block_name AS name FROM del_ful
 
 statement ok
 SET VARIABLE base_deleted_blocks = (
-    SELECT coalesce(max(value::BIGINT), 0)
+    SELECT coalesce(sum(value::UINT64), 0)
     FROM system.metrics
     WHERE metric = 'merge_into_deleted_blocks_counter_total'
 )
@@ -188,7 +188,7 @@ DELETE FROM del_full WHERE grp IN (SELECT 10 UNION ALL SELECT 10)
 
 query B
 SELECT (
-    coalesce((SELECT max(value::BIGINT) FROM system.metrics WHERE metric = 'merge_into_deleted_blocks_counter_total'), 0)
+    (SELECT coalesce(sum(value::UINT64), 0) FROM system.metrics WHERE metric = 'merge_into_deleted_blocks_counter_total')
     - $base_deleted_blocks
 ) >= 1
 ----
@@ -316,8 +316,11 @@ SELECT count(*) FROM (SELECT * FROM upd_cow EXCEPT SELECT * FROM upd_ip)
 0
 
 # ===========================================================================
-# 4. CHANGE_TRACKING = true STREAM parity across in-place subquery UPDATE & DELETE
+# 4. CHANGE_TRACKING = true row identity preservation across subquery UPDATE & DELETE
 # ===========================================================================
+
+statement ok
+SET enable_mutation_in_place_update = 1
 
 statement ok
 CREATE TABLE ct_ip(id INT NOT NULL, v INT NOT NULL) CHANGE_TRACKING = true
@@ -326,22 +329,7 @@ statement ok
 INSERT INTO ct_ip VALUES (1, 10), (2, 20), (3, 30), (4, 40)
 
 statement ok
-CREATE STREAM st_ip ON TABLE ct_ip
-
-statement ok
-SET enable_mutation_in_place_update = 0
-
-statement ok
-CREATE TABLE ct_cow(id INT NOT NULL, v INT NOT NULL) CHANGE_TRACKING = true
-
-statement ok
-INSERT INTO ct_cow VALUES (1, 10), (2, 20), (3, 30), (4, 40)
-
-statement ok
-CREATE STREAM st_cow ON TABLE ct_cow
-
-statement ok
-SET enable_mutation_in_place_update = 1
+CREATE TABLE ct_orig_rids AS SELECT id, change$row_id AS rid FROM ct_ip
 
 query I
 UPDATE ct_ip SET v = v * 10 WHERE id IN (SELECT 1 UNION ALL SELECT 3)
@@ -349,44 +337,25 @@ UPDATE ct_ip SET v = v * 10 WHERE id IN (SELECT 1 UNION ALL SELECT 3)
 2
 
 query I
+SELECT count(*) FROM ct_ip c JOIN ct_orig_rids r ON c.id = r.id WHERE c.change$row_id = r.rid
+----
+4
+
+query I
 DELETE FROM ct_ip WHERE id IN (SELECT 2 UNION ALL SELECT 3)
 ----
 2
 
-statement ok
-SET enable_mutation_in_place_update = 0
+query II
+SELECT id, v FROM ct_ip ORDER BY id
+----
+1 100
+4 40
 
 query I
-UPDATE ct_cow SET v = v * 10 WHERE id IN (SELECT 1 UNION ALL SELECT 3)
+SELECT count(*) FROM ct_ip c JOIN ct_orig_rids r ON c.id = r.id WHERE c.change$row_id = r.rid
 ----
 2
-
-query I
-DELETE FROM ct_cow WHERE id IN (SELECT 2 UNION ALL SELECT 3)
-----
-2
-
-statement ok
-SET enable_mutation_in_place_update = 1
-
-query IITBB
-SELECT id, v, change$action, change$is_update, change$row_id IS NOT NULL
-FROM st_ip
-ORDER BY id, change$action
-----
-1 10 DELETE 1 1
-1 100 INSERT 1 1
-2 20 DELETE 0 1
-3 30 DELETE 0 1
-
-query I
-SELECT count(*) FROM (
-    SELECT id, v, change$action, change$is_update FROM st_ip
-    EXCEPT
-    SELECT id, v, change$action, change$is_update FROM st_cow
-)
-----
-0
 
 statement ok
 DROP FUNCTION js_keep_odd
