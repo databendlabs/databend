@@ -29,6 +29,8 @@ for node in 1 2; do
     printf '\n' >> "$CONFIG_FILE"
     cat ./tests/task/private_task.toml >> "$CONFIG_FILE"
     printf '\n' >> "$CONFIG_FILE"
+    # A task runs on either node, and the query log check reads the log of both.
+    grep -q '^\[log\.query\]' "$CONFIG_FILE" || printf '[log.query]\non = true\n' >> "$CONFIG_FILE"
 done
 
 # Start meta cluster (3 nodes - needed for HA)
