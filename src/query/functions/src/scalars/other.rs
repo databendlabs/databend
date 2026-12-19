@@ -211,10 +211,13 @@ pub fn register(registry: &mut FunctionRegistry) {
     }));
     registry.register_function_factory("__runtime_filter", runtime_filter);
 
-    // Wraps the value of a masking policy: a NULL row the policy returns may still hold the
-    // value of the masked column underneath, which a function that reads past the validity,
-    // such as `assume_not_null`, would return. The domain is the one of the argument, as the
-    // NULL rows stay NULL.
+    // Wraps the value of a masking policy, which may still hold the masked value in rows that it
+    // does not show: under the NULL rows it returns, and in the rows outside the validity of the
+    // call, which `if` leaves as they are when it returns a branch for the rows it selects. An
+    // outer `if(cond, masked, NULL)` turns the latter into NULL rows too, and a function that
+    // reads past the validity, such as `assume_not_null`, would return them. Those rows become
+    // NULL rows, or hold the default value for a type that is not nullable. The domain is the
+    // one of the argument: the rows of the caller are left as they are.
     let sanitize_nullable = FunctionFactory::Closure(Box::new(|params, args_type: &[DataType]| {
         if !params.is_empty() || args_type.len() != 1 {
             return None;
@@ -229,9 +232,21 @@ pub fn register(registry: &mut FunctionRegistry) {
                 calc_domain: domain_evaluator(|_, args_domain| {
                     FunctionDomain::Domain(args_domain[0].clone())
                 }),
-                eval: scalar_evaluator(|args, _| match &args[0] {
+                eval: scalar_evaluator(|args, ctx| match &args[0] {
                     Value::Scalar(scalar) => Value::Scalar(scalar.clone()),
-                    Value::Column(col) => Value::Column(reset_null_values(col.clone())),
+                    Value::Column(col) => {
+                        // The active rows, when some rows are not.
+                        let active = ctx.validity.as_ref().filter(|v| v.null_count() > 0);
+                        Value::Column(match active {
+                            None => reset_null_values(col.clone()),
+                            Some(active) => {
+                                let nullable = matches!(col, Column::Nullable(_));
+                                let col = col.clone().wrap_nullable(Some(active.clone()));
+                                let col = reset_null_values(col);
+                                if nullable { col } else { col.remove_nullable() }
+                            }
+                        })
+                    }
                 }),
                 derive_stat: None,
             },

@@ -301,23 +301,22 @@ where A: TypeCheckAdapter
         Some(result)
     }
 
-    /// The value of a masking policy, with the values under its NULL rows reset: a NULL row may
-    /// still hold the value of the masked column, as in `CASE WHEN .. THEN val ELSE NULL END`.
+    /// The value of a masking policy, in `__sanitize_nullable`: the rows it does not show may
+    /// still hold the value of the masked column, as in `CASE WHEN .. THEN val ELSE .. END`.
+    ///
+    /// A policy that folds to a column or a constant, as `CASE WHEN current_role() IN (..)`
+    /// does, hides nothing in any row, and is left as it is, so that the column keeps its
+    /// index pruning.
     pub(crate) fn sanitize_masked_value(
         &self,
         span: Span,
         scalar: ScalarExpr,
         data_type: DataType,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        fn has_nullable(data_type: &DataType) -> bool {
-            match data_type {
-                DataType::Nullable(_) => true,
-                DataType::Array(ty) | DataType::Map(ty) => has_nullable(ty),
-                DataType::Tuple(tys) => tys.iter().any(has_nullable),
-                _ => false,
-            }
-        }
-        if !has_nullable(&data_type) {
+        if matches!(
+            scalar,
+            ScalarExpr::BoundColumnRef(_) | ScalarExpr::ConstantExpr(_)
+        ) {
             return Ok(Box::new((scalar, data_type)));
         }
         self.resolve_scalar_function_call(span, SANITIZE_NULLABLE, vec![], vec![scalar])

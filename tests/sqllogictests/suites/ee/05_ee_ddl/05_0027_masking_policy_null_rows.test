@@ -1,31 +1,63 @@
-# A masking policy that returns NULL for some rows: the value of the masked column under those
-# rows is not returned by a function that reads past the validity, such as assume_not_null.
+# A masking policy that hides some rows: the masked value of those rows is not returned by a
+# function that reads past the validity, such as assume_not_null, also when an outer `if`
+# evaluates the policy for some rows only.
 
 statement ok
 DROP TABLE IF EXISTS masking_null_rows
 
 statement ok
-DROP MASKING POLICY IF EXISTS masking_null_rows_policy
+DROP MASKING POLICY IF EXISTS masking_null_rows_string
 
 statement ok
-CREATE MASKING POLICY masking_null_rows_policy AS (val STRING, visible BOOLEAN) RETURNS STRING -> CASE WHEN visible THEN val ELSE NULL END
+DROP MASKING POLICY IF EXISTS masking_null_rows_stars
 
 statement ok
-CREATE TABLE masking_null_rows(id INT, secret STRING NULL, visible BOOLEAN)
+DROP MASKING POLICY IF EXISTS masking_null_rows_int
 
 statement ok
-INSERT INTO masking_null_rows VALUES (1, 'shown, longer than an inlined view', true), (2, 'hidden, longer than an inlined view', false), (3, 'short', true), (4, 'hidden', false)
+DROP MASKING POLICY IF EXISTS masking_null_rows_variant
 
 statement ok
-ALTER TABLE masking_null_rows MODIFY COLUMN secret SET MASKING POLICY masking_null_rows_policy USING (secret, visible)
+CREATE MASKING POLICY masking_null_rows_string AS (val STRING, visible BOOLEAN) RETURNS STRING -> CASE WHEN visible THEN val ELSE NULL END
 
-query IT
-SELECT id, secret FROM masking_null_rows ORDER BY id
+statement ok
+CREATE MASKING POLICY masking_null_rows_stars AS (val STRING, visible BOOLEAN) RETURNS STRING -> CASE WHEN visible THEN val ELSE '***' END
+
+statement ok
+CREATE MASKING POLICY masking_null_rows_int AS (val INT, visible BOOLEAN) RETURNS INT -> CASE WHEN visible THEN val ELSE NULL END
+
+statement ok
+CREATE MASKING POLICY masking_null_rows_variant AS (val VARIANT, visible BOOLEAN) RETURNS VARIANT -> CASE WHEN visible THEN val ELSE NULL END
+
+statement ok
+CREATE TABLE masking_null_rows(id INT, secret STRING NULL, starred STRING NOT NULL, num INT NULL, doc VARIANT NULL, visible BOOLEAN)
+
+statement ok
+INSERT INTO masking_null_rows VALUES
+    (1, 'shown, longer than an inlined view', 'shown, longer than an inlined view', 10, parse_json('{"a":10}'), true),
+    (2, 'hidden, longer than an inlined view', 'hidden, longer than an inlined view', 20, parse_json('{"a":20}'), false),
+    (3, 'short', 'short', 30, parse_json('{"a":30}'), true),
+    (4, 'hidden', 'hidden', 40, parse_json('{"a":40}'), false)
+
+statement ok
+ALTER TABLE masking_null_rows MODIFY COLUMN secret SET MASKING POLICY masking_null_rows_string USING (secret, visible)
+
+statement ok
+ALTER TABLE masking_null_rows MODIFY COLUMN starred SET MASKING POLICY masking_null_rows_stars USING (starred, visible)
+
+statement ok
+ALTER TABLE masking_null_rows MODIFY COLUMN num SET MASKING POLICY masking_null_rows_int USING (num, visible)
+
+statement ok
+ALTER TABLE masking_null_rows MODIFY COLUMN doc SET MASKING POLICY masking_null_rows_variant USING (doc, visible)
+
+query ITTIT
+SELECT id, secret, starred, num, doc FROM masking_null_rows ORDER BY id
 ----
-1 shown, longer than an inlined view
-2 NULL
-3 short
-4 NULL
+1 shown, longer than an inlined view shown, longer than an inlined view 10 {"a":10}
+2 NULL *** NULL NULL
+3 short short 30 {"a":30}
+4 NULL *** NULL NULL
 
 query IT
 SELECT id, assume_not_null(secret) FROM masking_null_rows ORDER BY id
@@ -40,8 +72,60 @@ SELECT count(*) FROM masking_null_rows WHERE assume_not_null(secret) LIKE 'hidde
 ----
 0
 
+# An outer `if` evaluates the policy for the rows it selects only, which all take its first
+# branch.
+query IT
+SELECT id, assume_not_null(if(visible, secret, NULL)) FROM masking_null_rows ORDER BY id
+----
+1 shown, longer than an inlined view
+2 (empty)
+3 short
+4 (empty)
+
+query IT
+SELECT id, assume_not_null(if(id = 1, secret, NULL)) FROM masking_null_rows ORDER BY id
+----
+1 shown, longer than an inlined view
+2 (empty)
+3 (empty)
+4 (empty)
+
+# A policy whose value is not nullable.
+query IT
+SELECT id, assume_not_null(if(id % 2 = 1, starred, NULL)) FROM masking_null_rows ORDER BY id
+----
+1 shown, longer than an inlined view
+2 (empty)
+3 short
+4 (empty)
+
+query II
+SELECT id, assume_not_null(if(id % 2 = 1, num, NULL)) FROM masking_null_rows ORDER BY id
+----
+1 10
+2 0
+3 30
+4 0
+
+query IT
+SELECT id, assume_not_null(if(id % 2 = 1, doc, NULL)) FROM masking_null_rows ORDER BY id
+----
+1 {"a":10}
+2 null
+3 {"a":30}
+4 null
+
 statement ok
 DROP TABLE masking_null_rows
 
 statement ok
-DROP MASKING POLICY masking_null_rows_policy
+DROP MASKING POLICY masking_null_rows_string
+
+statement ok
+DROP MASKING POLICY masking_null_rows_stars
+
+statement ok
+DROP MASKING POLICY masking_null_rows_int
+
+statement ok
+DROP MASKING POLICY masking_null_rows_variant
