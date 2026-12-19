@@ -144,6 +144,12 @@ impl BlockReadContext {
 
             if let Some(column_meta) = columns_meta.get(column_id) {
                 let (offset, len) = column_meta.offset_length();
+                if matches!(data_type.remove_nullable(), DataType::Variant) {
+                    Profile::record_usize_profile(
+                        ProfileStatisticsName::VariantScanBytes,
+                        len as usize,
+                    );
+                }
 
                 let column_array_cache_key = column_cache_key_builder.array_cache_key(
                     column_id,

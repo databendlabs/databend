@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::profile::Profile;
+use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -254,7 +256,17 @@ impl VirtualColumnReader {
             )
             .await;
         let block_read_res = match units {
-            Ok(units) => BlockReadResult::from(units),
+            Ok(units) => {
+                for (id, range) in &ranges {
+                    if !units.cached.contains_key(id) {
+                        Profile::record_usize_profile(
+                            ProfileStatisticsName::ScanBytesFromRemote,
+                            (range.end - range.start) as usize,
+                        );
+                    }
+                }
+                BlockReadResult::from(units)
+            }
             Err(error) => {
                 warn!(
                     "failed to read virtual sidecar, fallback to source columns: stage=merge_io, location={}, range_count={}, error={}",

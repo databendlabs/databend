@@ -91,6 +91,7 @@ where A: super::TypeCheckAdapter
             && !in_grouping_key
             && !self.binding_table_key
             && !self.binding_udf_body
+            && self.pre_fold_expr_validator.is_none()
         {
             let deref!((expr_scalar, expr_ty)) = self.resolve_core(arena, expr)?;
             let deref!((subquery, data_type)) =

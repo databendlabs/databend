@@ -991,7 +991,15 @@ impl QueryContextShared {
             self.add_query_profiles(&executor.fetch_profiling(false));
         }
 
-        self.query_profiles.read().values().cloned().collect()
+        self.query_profiles
+            .read()
+            .values()
+            .cloned()
+            .map(|mut p| {
+                p.annotate_variant_optimization_hint();
+                p
+            })
+            .collect()
     }
 
     pub fn add_query_profiles(&self, profiles: &HashMap<u32, PlanProfile>) {

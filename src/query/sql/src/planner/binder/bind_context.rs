@@ -484,6 +484,9 @@ pub struct BindContext {
     /// Whether allow rewrite as virtual column and pushdown.
     pub allow_virtual_column: bool,
 
+    /// Base-table `table_index`es that may be NULL-padded by an enclosing outer join.
+    pub null_padded_tables: HashSet<IndexType>,
+
     pub expr_context: ExprContext,
 
     /// If true, the query is binding materialized-view rewrite candidates.
@@ -633,6 +636,7 @@ impl BindContext {
             inverted_index_map: Box::default(),
             vector_index_map: Box::default(),
             allow_virtual_column: false,
+            null_padded_tables: HashSet::new(),
             expr_context: ExprContext::default(),
             planning_materialized_view_rewrite: false,
             window_definitions: DashMap::new(),
@@ -685,6 +689,7 @@ impl BindContext {
             inverted_index_map: Box::default(),
             vector_index_map: Box::default(),
             allow_virtual_column: parent.allow_virtual_column,
+            null_padded_tables: parent.null_padded_tables.clone(),
             expr_context: ExprContext::default(),
             planning_materialized_view_rewrite: parent.planning_materialized_view_rewrite,
             window_definitions: DashMap::new(),
@@ -701,6 +706,7 @@ impl BindContext {
         bind_context.definition_scope = self.definition_scope.clone();
         bind_context.udf_cache = self.udf_cache.clone();
         bind_context.binding_views = self.binding_views.clone();
+        bind_context.null_padded_tables = self.null_padded_tables.clone();
         bind_context
     }
 
@@ -753,6 +759,11 @@ impl BindContext {
         std::iter::successors(Some(self), |context| context.parent.as_deref())
             .enumerate()
             .find(|(_, context)| context.owns_symbol(index))
+    }
+
+    pub fn is_table_null_padded(&self, table_index: IndexType) -> bool {
+        std::iter::successors(Some(self), |context| context.parent.as_deref())
+            .any(|context| context.null_padded_tables.contains(&table_index))
     }
 
     pub fn next_column_index(&self) -> Symbol {

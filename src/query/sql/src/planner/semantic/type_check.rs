@@ -511,6 +511,10 @@ pub trait TypeCheckAdapter: Clone + Sized {
         false
     }
 
+    fn allow_stored_column_rewrite(&self) -> bool {
+        false
+    }
+
     fn validate_sequence(&self, _sequence_name: &str) -> Result<()> {
         Err(missing_type_check_adapter_dependency("sequence resolver"))
     }
@@ -613,10 +617,15 @@ pub struct TypeChecker<'a, A> {
     // innermost last, see `lambda.rs`.
     lambda_params: Vec<Vec<ColumnBinding>>,
     require_context_independent: bool,
+    pre_fold_expr_validator: Option<
+        fn(&databend_common_expression::Expr, &databend_common_expression::FunctionContext) -> bool,
+    >,
     // Whether a persisted table key is being bound, see `set_binding_table_key`.
     binding_table_key: bool,
     // Whether the body of a SQL UDF is being bound, see `resolve_udf_definition`.
     binding_udf_body: bool,
+    allow_stored_column_rewrite: bool,
+    stored_rewrite_depth: usize,
 }
 
 #[cfg(test)]
