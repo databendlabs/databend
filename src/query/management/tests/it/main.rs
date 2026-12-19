@@ -16,6 +16,7 @@
 
 mod empty_kv;
 mod owned_object_ownership;
+mod procedure;
 mod quota;
 mod role;
 mod setting;
