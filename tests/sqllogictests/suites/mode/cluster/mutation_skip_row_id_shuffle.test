@@ -58,7 +58,8 @@ CommitSink
 statement ok
 CREATE OR REPLACE FUNCTION mutation_skip_row_id_shuffle_inc(INT) RETURNS INT LANGUAGE javascript HANDLER = 'inc' AS $$ export function inc(x) { return x + 1; } $$
 
-# A UDF in the filter adds Udf and EvalScalar between the Filter and the scan.
+# A UDF in the filter runs in place and adds Udf and EvalScalar between the Filter and the scan,
+# without a Hash exchange on `_row_id`.
 query T
 EXPLAIN DELETE FROM t_explain WHERE mutation_skip_row_id_shuffle_inc(a) = 3
 ----
@@ -66,33 +67,31 @@ CommitSink
 └── Exchange
     ├── output columns: []
     ├── exchange type: Merge
-    └── DataMutation
+    └── MutationInPlace
         ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── MutationManipulate
-            ├── matched delete: [condition: None]
-            └── Filter
-                ├── output columns: [t_explain._row_id (#2)]
-                ├── filters: [is_true(inc(a) (#4) = 3)]
-                ├── estimated rows: 2.00
-                └── Udf
-                    ├── output columns: [t_explain._row_id (#2), inc(a)_arg_0 (#3), inc(a) (#4)]
+        └── Filter
+            ├── output columns: [t_explain._row_id (#2)]
+            ├── filters: [is_true(inc(a) (#4) = 3)]
+            ├── estimated rows: 2.00
+            └── Udf
+                ├── output columns: [t_explain._row_id (#2), inc(a)_arg_0 (#3), inc(a) (#4)]
+                ├── estimated rows: 4.00
+                ├── udf functions: inc(inc(a)_arg_0 (#3))
+                └── EvalScalar
+                    ├── output columns: [t_explain._row_id (#2), inc(a)_arg_0 (#3)]
+                    ├── expressions: [CAST(t_explain.a (#0) AS Int32 NULL)]
                     ├── estimated rows: 4.00
-                    ├── udf functions: inc(inc(a)_arg_0 (#3))
-                    └── EvalScalar
-                        ├── output columns: [t_explain._row_id (#2), inc(a)_arg_0 (#3)]
-                        ├── expressions: [CAST(t_explain.a (#0) AS Int32 NULL)]
-                        ├── estimated rows: 4.00
-                        └── TableScan
-                            ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                            ├── scan id: 0
-                            ├── output columns: [a (#0), _row_id (#2)]
-                            ├── read rows: 4
-                            ├── read size: < 1 KiB
-                            ├── partitions total: 2
-                            ├── partitions scanned: 2
-                            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
-                            ├── push downs: [filters: [], limit: NONE]
-                            └── estimated rows: 4.00
+                    └── TableScan
+                        ├── table: default.mutation_skip_row_id_shuffle.t_explain
+                        ├── scan id: 0
+                        ├── output columns: [a (#0), _row_id (#2)]
+                        ├── read rows: 4
+                        ├── read size: < 1 KiB
+                        ├── partitions total: 2
+                        ├── partitions scanned: 2
+                        ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
+                        ├── push downs: [filters: [], limit: NONE]
+                        └── estimated rows: 4.00
 
 statement ok
 DROP FUNCTION mutation_skip_row_id_shuffle_inc
@@ -184,7 +183,8 @@ CommitSink
                             ├── apply join filters: [#0]
                             └── estimated rows: 4.00
 
-# An in-place UPDATE ... FROM keeps the Hash exchange on `_row_id` when its join is folded away.
+# An in-place UPDATE ... FROM whose constant join is folded away and an in-place subquery DELETE
+# whose build side is broadcast both keep target blocks local and skip the Hash exchange on `_row_id`.
 statement ok
 SET enable_mutation_in_place_update = 1
 
@@ -197,24 +197,67 @@ CommitSink
     ├── exchange type: Merge
     └── MutationInPlace
         ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── Exchange
+        └── EvalScalar
             ├── output columns: [t_explain._row_id (#3), x (#2)]
-            ├── exchange type: Hash(bit_and(bit_shift_right(t_explain._row_id (#3), 31), 2047))
-            └── EvalScalar
-                ├── output columns: [t_explain._row_id (#3), x (#2)]
-                ├── expressions: ['x']
-                ├── estimated rows: 2.00
-                └── TableScan
-                    ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                    ├── scan id: 0
-                    ├── output columns: [_row_id (#3)]
-                    ├── read rows: 2
-                    ├── read size: < 1 KiB
-                    ├── partitions total: 2
-                    ├── partitions scanned: 1
-                    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                    ├── push downs: [filters: [t_explain.a (#0) > 2], limit: NONE]
-                    └── estimated rows: 2.00
+            ├── expressions: ['x']
+            ├── estimated rows: 2.00
+            └── TableScan
+                ├── table: default.mutation_skip_row_id_shuffle.t_explain
+                ├── scan id: 0
+                ├── output columns: [_row_id (#3)]
+                ├── read rows: 2
+                ├── read size: < 1 KiB
+                ├── partitions total: 2
+                ├── partitions scanned: 1
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+                ├── push downs: [filters: [t_explain.a (#0) > 2], limit: NONE]
+                └── estimated rows: 2.00
+
+query T
+EXPLAIN DELETE FROM t_explain WHERE a IN (SELECT a FROM t_source)
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── MutationInPlace
+        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
+        └── HashJoin
+            ├── output columns: [t_explain._row_id (#4)]
+            ├── join type: LEFT SEMI
+            ├── build keys: [subquery_3 (#2)]
+            ├── probe keys: [t_explain.a (#0)]
+            ├── keys is null equal: [false]
+            ├── filters: []
+            ├── build join filters:
+            │   └── filter id:0, build key:subquery_3 (#2), probe targets:[t_explain.a (#0)@scan0], filter type:bloom,inlist,min_max
+            ├── estimated rows: 4.00
+            ├── Exchange(Build)
+            │   ├── output columns: [t_source.a (#2)]
+            │   ├── exchange type: Broadcast
+            │   └── TableScan
+            │       ├── table: default.mutation_skip_row_id_shuffle.t_source
+            │       ├── scan id: 1
+            │       ├── output columns: [a (#2)]
+            │       ├── read rows: 2
+            │       ├── read size: < 1 KiB
+            │       ├── partitions total: 1
+            │       ├── partitions scanned: 1
+            │       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
+            │       ├── push downs: [filters: [], limit: NONE]
+            │       └── estimated rows: 2.00
+            └── TableScan(Probe)
+                ├── table: default.mutation_skip_row_id_shuffle.t_explain
+                ├── scan id: 0
+                ├── output columns: [a (#0), _row_id (#4)]
+                ├── read rows: 4
+                ├── read size: < 1 KiB
+                ├── partitions total: 2
+                ├── partitions scanned: 2
+                ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
+                ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
+                └── estimated rows: 4.00
 
 statement ok
 UNSET enable_mutation_in_place_update

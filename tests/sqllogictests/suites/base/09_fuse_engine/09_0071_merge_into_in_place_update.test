@@ -897,7 +897,7 @@ SELECT id, v FROM ct2 ORDER BY id
 1 1
 2 20
 
-## A quoted target alias keeps its case.
+## A quoted target alias keeps its case across MERGE, Direct UPDATE, and UPDATE ... FROM.
 statement ok
 CREATE OR REPLACE TABLE qa(id INT, v INT)
 
@@ -909,13 +909,21 @@ MERGE INTO qa AS "Dst" USING (SELECT 1 AS id, 11 AS v UNION ALL SELECT 2, 0) s O
 ----
 1 1
 
+query I
+UPDATE qa AS "Dst" SET v = "Dst".v + 1 WHERE "Dst".id = 3
+----
+1
+
 query II
 SELECT id, v FROM qa ORDER BY id
 ----
 1 11
-3 30
+3 31
 
-## A column alias list renames the target columns: `d.a` is the stored column `b`.
+## A column alias list renames the target columns (`d.a` is stored column `b`, `d.b` is stored
+## column `a`) while `SET` targets physical fields: both in-place and copy-on-write paths resolve
+## physical columns accurately without confusing swapped or disjoint alias names, and in-place
+## keeps the updated rows in their block.
 statement ok
 CREATE OR REPLACE TABLE ca(a INT, b INT, c INT)
 
@@ -927,11 +935,72 @@ MERGE INTO ca AS d(b, a, c) USING (SELECT 1 AS id UNION ALL SELECT 99) s ON d.b 
 ----
 1
 
+query I
+SELECT count(DISTINCT _block_name) FROM ca
+----
+1
+
 query III
 SELECT a, b, c FROM ca ORDER BY a
 ----
 1 10 10
 2 20 0
+
+## Multi-clause conditional MERGE assigning an aliased physical column (`a`, aliased to `b` or `x`)
+## preserves untouched columns when a later clause matches, on both in-place and CoW paths.
+statement ok
+CREATE OR REPLACE TABLE ca_cow(a INT, b INT, c INT)
+
+statement ok
+INSERT INTO ca_cow SELECT * FROM ca
+
+query I
+MERGE INTO ca AS d(b, a, c) USING (SELECT 1 AS id, 1 AS tag UNION ALL SELECT 2, 2) s ON d.b = s.id
+WHEN MATCHED AND s.tag = 1 THEN UPDATE SET a = 100
+WHEN MATCHED THEN UPDATE SET c = d.a + 5
+----
+2
+
+query I
+SELECT count(DISTINCT _block_name) FROM ca
+----
+1
+
+query I
+MERGE INTO ca AS d(x, y, z) USING (SELECT 2 AS id) s ON d.x = s.id
+WHEN MATCHED AND d.y = 20 THEN UPDATE SET b = d.z + 1
+----
+1
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+MERGE INTO ca_cow AS d(b, a, c) USING (SELECT 1 AS id, 1 AS tag UNION ALL SELECT 2, 2) s ON d.b = s.id
+WHEN MATCHED AND s.tag = 1 THEN UPDATE SET a = 100
+WHEN MATCHED THEN UPDATE SET c = d.a + 5
+----
+2
+
+query I
+MERGE INTO ca_cow AS d(x, y, z) USING (SELECT 2 AS id) s ON d.x = s.id
+WHEN MATCHED AND d.y = 20 THEN UPDATE SET b = d.z + 1
+----
+1
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query III
+SELECT a, b, c FROM ca ORDER BY a
+----
+2 26 25
+100 10 10
+
+query I
+SELECT count(*) FROM (SELECT * FROM ca EXCEPT SELECT * FROM ca_cow)
+----
+0
 
 ## Dropping a column before an in-place MERGE that falls back (DELETE) succeeds.
 statement ok

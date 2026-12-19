@@ -276,8 +276,9 @@ async fn test_mutation_preparation() -> Result<()> {
             )?;
             writeln!(
                 file,
-                "mutation_state: strategy={:?}, distributed={}, row_id_shuffle={}, no_effect={}, truncate={}, predicate_column={:?}, direct_filter_count={}, matched_update_count={}",
+                "mutation_state: strategy={:?}, in_place={}, distributed={}, row_id_shuffle={}, no_effect={}, truncate={}, predicate_column={:?}, direct_filter_count={}, matched_update_count={}",
                 mutation.strategy,
+                mutation.in_place.is_some(),
                 mutation.distributed,
                 mutation.row_id_shuffle,
                 mutation.no_effect,
@@ -348,6 +349,41 @@ async fn test_in_place_mutation_planning() -> Result<()> {
             sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED AND t.v < s.v THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (k, v, w) VALUES (s.k, s.v, s.x1)",
             source_columns: &["k", "v", "x1"],
             target_columns: &["v"],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "subquery_delete",
+            sql: "DELETE FROM target WHERE k IN (SELECT k FROM source)",
+            source_columns: &[],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "subquery_not_in_delete",
+            sql: "DELETE FROM target WHERE k NOT IN (SELECT k FROM source)",
+            source_columns: &[],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "subquery_update",
+            sql: "UPDATE target SET v = v + 1 WHERE k IN (SELECT k FROM source)",
+            source_columns: &[],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "folded_constant_update_from",
+            sql: "UPDATE target SET v = s.v FROM (SELECT 42 AS v) s WHERE target.k > 10",
+            source_columns: &["v"],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "column_alias_merge",
+            sql: "MERGE INTO target AS d(w, k, v) USING source s ON d.w = s.k WHEN MATCHED THEN UPDATE SET w = d.v + s.v",
+            source_columns: &["v"],
+            target_columns: &[],
             row_id_shuffle: false,
         },
     ];

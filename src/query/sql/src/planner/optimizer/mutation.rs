@@ -182,32 +182,30 @@ pub(super) async fn optimize_mutation(
                     planned_input
                 }
             } else {
+                if mutation.distributed
+                    && mutation.in_place.is_some()
+                    && mutation.strategy == MutationStrategy::MatchedOnly
+                    && in_place_matched_target_stays_local(
+                        &planned_input,
+                        mutation.target_table_index,
+                    )?
+                {
+                    mutation.row_id_shuffle = false;
+                }
                 planned_input
             }
         }
         MutationType::Update | MutationType::Delete => {
-            // Without a join, target rows flow locally from the target `Scan`, which gives
-            // each block to exactly one node. Every node then already holds all matched rows
-            // of the blocks it rewrites, so the post-scan block_id shuffle can be skipped.
-            // A `Direct` mutation needs no check: its input ends at `MutationSource`, not
-            // `Scan`, and it has no such shuffle. An in-place UPDATE ... FROM whose join was
-            // folded away keeps the shuffle; only the join case below lifts it.
-            if mutation.distributed
-                && mutation.in_place.is_none()
-                && target_is_local_input(&planned_input, mutation.target_table_index)?
-            {
-                mutation.row_id_shuffle = false;
-            }
-            // An in-place UPDATE ... FROM is an inner join: with the source broadcast and each
-            // target row kept on the node that scanned it, all the matched rows of a target
-            // block are on that node. Any other join (e.g. a decorrelated subquery) keeps the
-            // shuffle.
-            if mutation.distributed && mutation.in_place.is_some() && inner_rel_op == RelOp::Join {
-                let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
-                if broadcast_to_shuffle.matcher.matches(&planned_input)
-                    && broadcast_to_shuffle.is_broadcast(&planned_input)?
-                    && target_is_local_probe(&planned_input, mutation.target_table_index)?
-                {
+            if mutation.distributed {
+                let keep_local = if mutation.in_place.is_some() {
+                    in_place_matched_target_stays_local(
+                        &planned_input,
+                        mutation.target_table_index,
+                    )?
+                } else {
+                    target_is_local_input(&planned_input, mutation.target_table_index)?
+                };
+                if keep_local {
                     mutation.row_id_shuffle = false;
                 }
             }
@@ -243,8 +241,8 @@ fn prepare_empty_input(input: &SExpr, mutation: &mut Mutation) {
                         condition: None,
                         update: None,
                     }];
-                    if mutation.mutation_type == MutationType::Merge {
-                        mutation.refresh_merge_required_columns();
+                    if mutation.strategy != MutationStrategy::Direct {
+                        mutation.refresh_clause_required_columns();
                     }
                     break;
                 }
@@ -293,6 +291,13 @@ fn contains_target_table(s_expr: &PExpr, target_table_index: usize) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum JoinWalk {
+    Disallow,
+    ProbeOnly,
+    BroadcastBuildProbeOnly,
+}
+
 /// Returns true only if the join's probe side (`child(0)`) reaches the target `Scan`
 /// exclusively through block-locality-preserving unary operators and left-probe `child(0)`
 /// edges, with no `Exchange` and no `Broadcast` distribution along the path.
@@ -300,22 +305,32 @@ fn target_is_local_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bo
     if !matches!(s_expr.plan(), PhysicalRelOperator::Join(_)) {
         return Ok(false);
     }
-    walk_local_target(s_expr.child(0)?, target_table_index, true)
+    walk_local_target(s_expr.child(0)?, target_table_index, JoinWalk::ProbeOnly)
 }
 
 /// Returns true only if `s_expr` itself reaches the target `Scan` exclusively through
 /// block-locality-preserving unary operators, with no `Join`, no `Exchange` and no
 /// `Broadcast` or `Serial` distribution along the path.
 fn target_is_local_input(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
-    walk_local_target(s_expr, target_table_index, false)
+    walk_local_target(s_expr, target_table_index, JoinWalk::Disallow)
 }
 
-/// Walks from `s_expr` down to the target `Scan`. `through_join` allows passing a `Join`
-/// along its probe side (`child(0)`).
+/// Returns true if an in-place `MatchedOnly` input keeps every target row on the node that
+/// scanned its block: unary row-preserving operators and probe-side (`child(0)`) joins whose
+/// build side (`child(1)`) is broadcast in full to every node, with no `Exchange`, `Broadcast`,
+/// or `Serial` distribution along the target probe path.
+fn in_place_matched_target_stays_local(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
+    walk_local_target(
+        s_expr,
+        target_table_index,
+        JoinWalk::BroadcastBuildProbeOnly,
+    )
+}
+
 fn walk_local_target(
     s_expr: &PExpr,
     target_table_index: usize,
-    through_join: bool,
+    join_walk: JoinWalk,
 ) -> Result<bool> {
     if matches!(
         RelExpr::with_p_expr(s_expr)
@@ -332,11 +347,32 @@ fn walk_local_target(
         | PhysicalRelOperator::EvalScalar(_)
         | PhysicalRelOperator::Udf(_)
         | PhysicalRelOperator::AsyncFunction(_) => {
-            walk_local_target(s_expr.child(0)?, target_table_index, through_join)
+            walk_local_target(s_expr.child(0)?, target_table_index, join_walk)
         }
-        PhysicalRelOperator::Join(_) if through_join => {
-            walk_local_target(s_expr.child(0)?, target_table_index, through_join)
-        }
+        PhysicalRelOperator::Join(join) => match join_walk {
+            JoinWalk::Disallow => Ok(false),
+            JoinWalk::ProbeOnly => {
+                walk_local_target(s_expr.child(0)?, target_table_index, join_walk)
+            }
+            JoinWalk::BroadcastBuildProbeOnly => {
+                if !matches!(
+                    join.join_type,
+                    JoinType::Inner
+                        | JoinType::Cross
+                        | JoinType::Left
+                        | JoinType::LeftSemi
+                        | JoinType::LeftAnti
+                        | JoinType::RightMark
+                        | JoinType::LeftSingle
+                ) || !matches!(
+                    s_expr.child(1)?.plan(),
+                    PhysicalRelOperator::Exchange(crate::plans::Exchange::Broadcast)
+                ) {
+                    return Ok(false);
+                }
+                walk_local_target(s_expr.child(0)?, target_table_index, join_walk)
+            }
+        },
         _ => Ok(false),
     }
 }

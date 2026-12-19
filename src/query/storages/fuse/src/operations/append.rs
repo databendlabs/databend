@@ -21,18 +21,12 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::ColumnRef;
-use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::Expr;
-use databend_common_expression::ExprVisitor;
 use databend_common_expression::LimitType;
-use databend_common_expression::TableSchema;
-use databend_common_expression::type_check::check_cast;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
-use databend_common_expression::visit_expr;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline_transforms::BlockCompactBuilder;
 use databend_common_pipeline_transforms::TransformCompactBlock;
@@ -45,8 +39,8 @@ use databend_common_sql::ClusterKeys;
 use databend_common_sql::bind_normalized_key_exprs;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::executor::physical_plans::MutationKind;
+use databend_common_sql::inline_virtual_computed_fields;
 use databend_common_sql::parse_cluster_keys;
-use databend_common_sql::parse_computed_field_index_expr;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::FuseTable;
@@ -405,40 +399,4 @@ impl FuseTable {
     pub fn get_option<T: FromStr>(&self, opt_key: &str, default: T) -> T {
         self.table_info.get_option(opt_key, default)
     }
-}
-
-/// `expr`, over the fields of `table_schema`, with each virtual computed field replaced by its
-/// expression, cast to the field type.
-pub(crate) fn inline_virtual_computed_fields(
-    ctx: Arc<dyn TableContext>,
-    table_schema: &TableSchema,
-    expr: Expr<usize>,
-) -> Result<Expr<usize>> {
-    struct Inliner<'a> {
-        ctx: Arc<dyn TableContext>,
-        table_schema: &'a TableSchema,
-    }
-
-    impl ExprVisitor<usize> for Inliner<'_> {
-        type Error = ErrorCode;
-
-        fn enter_column_ref(&mut self, column: &ColumnRef<usize>) -> Result<Option<Expr<usize>>> {
-            let field = self.table_schema.field(column.id);
-            let Some(ComputedExpr::Virtual(sql)) = field.computed_expr() else {
-                return Ok(None);
-            };
-            let data_schema = Arc::new(DataSchema::from(self.table_schema));
-            let expr = parse_computed_field_index_expr(self.ctx.clone(), data_schema, sql)?;
-            let expr = check_cast(
-                column.span,
-                false,
-                expr,
-                &column.data_type,
-                &BUILTIN_FUNCTIONS,
-            )?;
-            Ok(Some(visit_expr(&expr, self)?.unwrap_or(expr)))
-        }
-    }
-
-    Ok(visit_expr(&expr, &mut Inliner { ctx, table_schema })?.unwrap_or(expr))
 }

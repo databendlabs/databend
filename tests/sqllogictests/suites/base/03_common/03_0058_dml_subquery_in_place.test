@@ -1,0 +1,395 @@
+## Non-Direct DELETE and UPDATE (subqueries, CTEs, UDF filters, and `_row_id` filters) execute
+## through `MutationInPlace` when `enable_mutation_in_place_update = 1`: target blocks stay in
+## place, full-block deletes skip target block reads/writes, and results match the RowFetch CoW
+## fallback (`enable_mutation_in_place_update = 0`).
+
+statement ok
+CREATE OR REPLACE DATABASE test_dml_subquery_in_place
+
+statement ok
+USE test_dml_subquery_in_place
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE OR REPLACE FUNCTION js_keep_odd(INT) RETURNS BOOLEAN LANGUAGE javascript HANDLER = 'f' AS $$
+export function f(x) { return (x % 2) === 1; }
+$$
+
+# ===========================================================================
+# 1. Subquery / CTE / UDF DELETE: in-place parity with CoW & block preservation
+# ===========================================================================
+
+statement ok
+CREATE TABLE src_del(k INT NULL, grp INT NOT NULL, flag STRING NOT NULL)
+
+statement ok
+INSERT INTO src_del VALUES
+    (2, 1, 'drop'),
+    (2, 1, 'drop'),
+    (4, 1, 'keep'),
+    (6, 2, 'drop'),
+    (NULL, 2, 'null_key')
+
+statement ok
+CREATE TABLE del_ip(id INT NOT NULL, grp INT NOT NULL, payload STRING NOT NULL) CLUSTER BY (id)
+
+statement ok
+INSERT INTO del_ip VALUES
+    (1, 1, 'p1'), (2, 1, 'p2'), (3, 1, 'p3'), (4, 1, 'p4')
+
+statement ok
+INSERT INTO del_ip VALUES
+    (5, 2, 'p5'), (6, 2, 'p6'), (7, 2, 'p7'), (8, 2, 'p8')
+
+statement ok
+CREATE TABLE del_cow(id INT NOT NULL, grp INT NOT NULL, payload STRING NOT NULL) CLUSTER BY (id)
+
+statement ok
+INSERT INTO del_cow VALUES
+    (1, 1, 'p1'), (2, 1, 'p2'), (3, 1, 'p3'), (4, 1, 'p4')
+
+statement ok
+INSERT INTO del_cow VALUES
+    (5, 2, 'p5'), (6, 2, 'p6'), (7, 2, 'p7'), (8, 2, 'p8')
+
+## 1a. IN subquery with duplicate keys and NULLs in subquery output
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query I
+DELETE FROM del_ip WHERE id IN (SELECT k FROM src_del WHERE flag = 'drop')
+----
+2
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+DELETE FROM del_cow WHERE id IN (SELECT k FROM src_del WHERE flag = 'drop')
+----
+2
+
+## Partial deletes keep the 2 target blocks in place and maintain cluster bounds.
+query I
+SELECT block_count FROM fuse_snapshot('test_dml_subquery_in_place', 'del_ip') LIMIT 1
+----
+2
+
+query TT
+SELECT min, max FROM clustering_statistics('test_dml_subquery_in_place', 'del_ip') ORDER BY min
+----
+[1] [4]
+[5] [8]
+
+## 1b. Null-aware NOT IN: presence of NULL in subquery yields 0 deleted rows on both paths.
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query I
+DELETE FROM del_ip WHERE id NOT IN (SELECT k FROM src_del)
+----
+0
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+DELETE FROM del_cow WHERE id NOT IN (SELECT k FROM src_del)
+----
+0
+
+## 1c. Non-null NOT IN + correlated EXISTS + CTE + self-subquery + JS UDF filter
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query I
+WITH active_ids AS (SELECT k AS id FROM src_del WHERE k IS NOT NULL UNION ALL SELECT 1 UNION ALL SELECT 3 UNION ALL SELECT 5 UNION ALL SELECT 7)
+DELETE FROM del_ip WHERE id NOT IN (SELECT id FROM active_ids)
+----
+1
+
+query I
+DELETE FROM del_ip t WHERE EXISTS (SELECT 1 FROM src_del s WHERE s.k = t.id AND s.flag = 'keep')
+----
+1
+
+query I
+DELETE FROM del_ip t WHERE t.id < (SELECT avg(t2.id) FROM del_ip t2 WHERE t2.grp = t.grp) AND js_keep_odd(t.id)
+----
+2
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+WITH active_ids AS (SELECT k AS id FROM src_del WHERE k IS NOT NULL UNION ALL SELECT 1 UNION ALL SELECT 3 UNION ALL SELECT 5 UNION ALL SELECT 7)
+DELETE FROM del_cow WHERE id NOT IN (SELECT id FROM active_ids)
+----
+1
+
+query I
+DELETE FROM del_cow t WHERE EXISTS (SELECT 1 FROM src_del s WHERE s.k = t.id AND s.flag = 'keep')
+----
+1
+
+query I
+DELETE FROM del_cow t WHERE t.id < (SELECT avg(t2.id) FROM del_cow t2 WHERE t2.grp = t.grp) AND js_keep_odd(t.id)
+----
+2
+
+query IIT
+SELECT id, grp, payload FROM del_ip ORDER BY id
+----
+3 1 p3
+7 2 p7
+
+query I
+SELECT count(*) FROM (SELECT * FROM del_ip EXCEPT SELECT * FROM del_cow)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM del_cow EXCEPT SELECT * FROM del_ip)
+----
+0
+
+# ===========================================================================
+# 2. Zero-IO full-block DELETE via subquery (skips reading/writing deleted block)
+# ===========================================================================
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE del_full(id INT NOT NULL, grp INT NOT NULL, payload STRING NOT NULL)
+
+statement ok
+INSERT INTO del_full VALUES (1, 10, 'b1_1'), (2, 10, 'b1_2'), (3, 10, 'b1_3')
+
+statement ok
+INSERT INTO del_full VALUES (4, 20, 'b2_1'), (5, 20, 'b2_2')
+
+statement ok
+CREATE TABLE del_full_blocks AS SELECT DISTINCT _block_name AS name FROM del_full WHERE grp = 20
+
+statement ok
+SET VARIABLE base_deleted_blocks = (
+    SELECT coalesce(max(value::BIGINT), 0)
+    FROM system.metrics
+    WHERE metric = 'merge_into_deleted_blocks_counter_total'
+)
+
+query I
+DELETE FROM del_full WHERE grp IN (SELECT 10 UNION ALL SELECT 10)
+----
+3
+
+query B
+SELECT (
+    coalesce((SELECT max(value::BIGINT) FROM system.metrics WHERE metric = 'merge_into_deleted_blocks_counter_total'), 0)
+    - $base_deleted_blocks
+) >= 1
+----
+1
+
+query I
+SELECT block_count FROM fuse_snapshot('test_dml_subquery_in_place', 'del_full') LIMIT 1
+----
+1
+
+query I
+SELECT count(*) FROM del_full WHERE _block_name IN (SELECT name FROM del_full_blocks)
+----
+2
+
+# ===========================================================================
+# 3. Subquery / CTE / UDF UPDATE (without FROM): in-place parity & dedup safety
+# ===========================================================================
+
+statement ok
+CREATE TABLE upd_ip(id INT NOT NULL, ck INT NOT NULL, v INT NOT NULL, note STRING NOT NULL) CLUSTER BY (ck)
+
+statement ok
+INSERT INTO upd_ip VALUES
+    (1, 10, 100, 'n1'),
+    (2, 20, 200, 'n2'),
+    (3, 30, 300, 'n3'),
+    (4, 40, 400, 'n4')
+
+statement ok
+CREATE TABLE upd_cow(id INT NOT NULL, ck INT NOT NULL, v INT NOT NULL, note STRING NOT NULL) CLUSTER BY (ck)
+
+statement ok
+INSERT INTO upd_cow SELECT * FROM upd_ip
+
+## 3a. Duplicate keys inside `IN (SELECT ...)` must NOT trigger error 1135 even with
+## `error_on_nondeterministic_update = 1`, and must work identically with `= 0`.
+statement ok
+SET error_on_nondeterministic_update = 1
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query I
+UPDATE upd_ip SET v = v + 5, note = concat(note, '_in') WHERE id IN (SELECT k FROM src_del WHERE flag = 'drop')
+----
+1
+
+statement ok
+SET error_on_nondeterministic_update = 0
+
+query I
+WITH cte_ids AS (SELECT 3 AS id UNION ALL SELECT 3)
+UPDATE upd_ip SET v = v + 7 WHERE id IN (SELECT id FROM cte_ids)
+----
+1
+
+statement ok
+SET error_on_nondeterministic_update = 1
+
+## Scalar subquery returning >1 row must still raise runtime error on in-place UPDATE.
+statement error
+UPDATE upd_ip SET v = 0 WHERE id = (SELECT grp FROM src_del WHERE grp = 1)
+
+## 3b. Correlated scalar subquery + UDF filter + cluster-key update re-sorting block in place.
+query I
+UPDATE upd_ip t
+SET ck = 5, v = t.v * 2
+WHERE t.id = (SELECT max(k) FROM src_del WHERE flag = 'keep')
+   OR (js_keep_odd(t.id) AND t.v = 100)
+----
+2
+
+query I
+SELECT count(DISTINCT _block_name) FROM upd_ip
+----
+1
+
+query TT
+SELECT min, max FROM clustering_statistics('test_dml_subquery_in_place', 'upd_ip')
+----
+[5] [30]
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+UPDATE upd_cow SET v = v + 5, note = concat(note, '_in') WHERE id IN (SELECT k FROM src_del WHERE flag = 'drop')
+----
+1
+
+query I
+WITH cte_ids AS (SELECT 3 AS id UNION ALL SELECT 3)
+UPDATE upd_cow SET v = v + 7 WHERE id IN (SELECT id FROM cte_ids)
+----
+1
+
+query I
+UPDATE upd_cow t
+SET ck = 5, v = t.v * 2
+WHERE t.id = (SELECT max(k) FROM src_del WHERE flag = 'keep')
+   OR (js_keep_odd(t.id) AND t.v = 100)
+----
+2
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query IIIB
+SELECT id, ck, v, note = 'n2_in' FROM upd_ip ORDER BY id
+----
+1 5 200 0
+2 20 205 1
+3 30 307 0
+4 5 800 0
+
+query I
+SELECT count(*) FROM (SELECT * FROM upd_ip EXCEPT SELECT * FROM upd_cow)
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM upd_cow EXCEPT SELECT * FROM upd_ip)
+----
+0
+
+# ===========================================================================
+# 4. CHANGE_TRACKING = true STREAM parity across in-place subquery UPDATE & DELETE
+# ===========================================================================
+
+statement ok
+CREATE TABLE ct_ip(id INT NOT NULL, v INT NOT NULL) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ct_ip VALUES (1, 10), (2, 20), (3, 30), (4, 40)
+
+statement ok
+CREATE STREAM st_ip ON TABLE ct_ip
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+CREATE TABLE ct_cow(id INT NOT NULL, v INT NOT NULL) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ct_cow VALUES (1, 10), (2, 20), (3, 30), (4, 40)
+
+statement ok
+CREATE STREAM st_cow ON TABLE ct_cow
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query I
+UPDATE ct_ip SET v = v * 10 WHERE id IN (SELECT 1 UNION ALL SELECT 3)
+----
+2
+
+query I
+DELETE FROM ct_ip WHERE id IN (SELECT 2 UNION ALL SELECT 3)
+----
+2
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+UPDATE ct_cow SET v = v * 10 WHERE id IN (SELECT 1 UNION ALL SELECT 3)
+----
+2
+
+query I
+DELETE FROM ct_cow WHERE id IN (SELECT 2 UNION ALL SELECT 3)
+----
+2
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query IITBB
+SELECT id, v, change$action, change$is_update, change$row_id IS NOT NULL
+FROM st_ip
+ORDER BY id, change$action
+----
+1 10 DELETE 1 1
+1 100 INSERT 1 1
+2 20 DELETE 0 1
+3 30 DELETE 0 1
+
+query I
+SELECT count(*) FROM (
+    SELECT id, v, change$action, change$is_update FROM st_ip
+    EXCEPT
+    SELECT id, v, change$action, change$is_update FROM st_cow
+)
+----
+0
+
+statement ok
+DROP FUNCTION js_keep_odd
+
+statement ok
+DROP DATABASE test_dml_subquery_in_place
