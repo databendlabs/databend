@@ -535,6 +535,22 @@ SELECT id1, COALESCE(v['flag']::BOOLEAN, FALSE) FROM s;
 2 0
 2 0
 
+# Registering or querying a table without an outer-join match must not eagerly evaluate synthetic NULL rows
+statement ok
+CREATE TABLE lazy_null_probe_guard (
+    a BIGINT,
+    s BIGINT AS (TRY_CAST(length(range(0, COALESCE(a, 500000000))) AS BIGINT)) STORED
+);
+
+statement ok
+INSERT INTO lazy_null_probe_guard (a) VALUES (2);
+
+query II
+SELECT a, TRY_CAST(length(range(0, COALESCE(a, 500000000))) AS BIGINT)
+FROM lazy_null_probe_guard;
+----
+2 2
+
 # 4b. Strict cast semantics: 1-step vs 2-step TRY_CAST, CAST vs TRY_CAST error behavior,
 #     distinct target widths, and JSON key case sensitivity
 statement ok
@@ -587,7 +603,8 @@ CREATE TABLE tz_guard (
     ts TIMESTAMP,
     xs ARRAY(STRING),
     d DATE AS (to_date(ts)) STORED,
-    rs STRING AS (array_reduce(xs, (x, y) -> ts)) STORED
+    rs STRING AS (array_reduce(xs, (x, y) -> ts)) STORED,
+    nested_rs ARRAY(STRING) AS (array_transform(xs, p -> array_reduce(['a', 'b'], (x, y) -> to_timestamp(0)))) STORED
 );
 
 statement ok
@@ -596,16 +613,18 @@ INSERT INTO tz_guard (id, ts, xs) VALUES (1, '2026-01-01 00:30:00', ['a', 'b']);
 statement ok
 SET timezone = 'America/Los_Angeles';
 
-query ITTTT
+query ITTTTTT
 SELECT
     id,
     to_string(to_date(ts)),
     to_string(d),
     substr(array_reduce(xs, (x, y) -> ts), 1, 10),
-    substr(rs, 1, 10)
+    substr(rs, 1, 10),
+    substr(array_transform(xs, p -> array_reduce(['a', 'b'], (x, y) -> to_timestamp(0)))[1], 1, 10),
+    substr(nested_rs[1], 1, 10)
 FROM tz_guard;
 ----
-1 2025-12-31 2026-01-01 2025-12-31 2026-01-01
+1 2025-12-31 2026-01-01 2025-12-31 2026-01-01 1969-12-31 1970-01-01
 
 statement ok
 UNSET timezone;
