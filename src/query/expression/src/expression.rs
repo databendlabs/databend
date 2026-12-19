@@ -1039,9 +1039,26 @@ impl<Index: ColumnIndex> Expr<Index> {
                     .all(|arg| arg.is_stored_eval_safe(func_ctx, registry))
             }
             Expr::LambdaFunctionCall(call) => {
-                registry
-                    .get_property(&call.name)
-                    .is_none_or(|p| p.kind == FunctionKind::Scalar && !p.non_deterministic)
+                // `Evaluator::run_array_reduce` casts each lambda iteration result back to the
+                // array element type outside `lambda_expr`; validate that implicit cast plan too.
+                let reduce_cast_safe = !call.name.eq_ignore_ascii_case("array_reduce")
+                    || match call
+                        .args
+                        .last()
+                        .map(|arg| arg.data_type().remove_nullable())
+                    {
+                        Some(DataType::Array(elem_ty))
+                            if call.lambda_expr.data_type() != elem_ty.as_ref() =>
+                        {
+                            resolve_cast_plan(call.lambda_expr.data_type(), &elem_ty, registry)
+                                .is_some_and(|plan| plan.is_stored_eval_safe(func_ctx, registry))
+                        }
+                        _ => true,
+                    };
+                reduce_cast_safe
+                    && registry
+                        .get_property(&call.name)
+                        .is_none_or(|p| p.kind == FunctionKind::Scalar && !p.non_deterministic)
                     && call
                         .args
                         .iter()

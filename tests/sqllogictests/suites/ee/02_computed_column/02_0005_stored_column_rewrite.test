@@ -585,19 +585,27 @@ statement ok
 CREATE TABLE tz_guard (
     id INT,
     ts TIMESTAMP,
-    d DATE AS (to_date(ts)) STORED
+    xs ARRAY(STRING),
+    d DATE AS (to_date(ts)) STORED,
+    rs STRING AS (array_reduce(xs, (x, y) -> ts)) STORED
 );
 
 statement ok
-INSERT INTO tz_guard (id, ts) VALUES (1, '2026-01-01 00:30:00');
+INSERT INTO tz_guard (id, ts, xs) VALUES (1, '2026-01-01 00:30:00', ['a', 'b']);
 
 statement ok
 SET timezone = 'America/Los_Angeles';
 
-query ITT
-SELECT id, to_string(to_date(ts)), to_string(d) FROM tz_guard;
+query ITTTT
+SELECT
+    id,
+    to_string(to_date(ts)),
+    to_string(d),
+    substr(array_reduce(xs, (x, y) -> ts), 1, 10),
+    substr(rs, 1, 10)
+FROM tz_guard;
 ----
-1 2025-12-31 2026-01-01
+1 2025-12-31 2026-01-01 2025-12-31 2026-01-01
 
 statement ok
 UNSET timezone;
