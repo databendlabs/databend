@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::PermitEntry;
 use crate::PermitKey;
+use crate::PermitSeq;
 #[cfg(doc)]
 use crate::acquirer::Acquirer;
 use crate::errors::AcquirerClosed;
@@ -43,6 +44,14 @@ pub(crate) struct Processor {
 
     /// Contains descriptive information about the context of this watcher.
     pub(crate) watcher_name: String,
+
+    /// The permit entry of the [`Acquirer`], inserted before this watch started.
+    ///
+    /// The initial flush of the watch contains the entry unless the entry was removed before the
+    /// watch started, such as when its lease expired while nothing watched it. No event reports
+    /// such a removal, so if the flush ends without the entry, this processor reports it as
+    /// removed.
+    pub(crate) enqueued_permit: Option<(PermitSeq, PermitEntry)>,
 }
 
 impl Processor {
@@ -55,6 +64,7 @@ impl Processor {
             queue: SemaphoreQueue::new(capacity),
             tx_to_acquirer,
             watcher_name: "".to_string(),
+            enqueued_permit: None,
         }
     }
 
@@ -64,11 +74,22 @@ impl Processor {
         self
     }
 
+    /// Set the permit entry that the initial flush must contain: see [`Self::enqueued_permit`].
+    pub(crate) fn with_enqueued_permit(mut self, seq: PermitSeq, entry: PermitEntry) -> Self {
+        self.enqueued_permit = Some((seq, entry));
+        self
+    }
+
     /// Parse the watch response, feed key-value changes to local queue, emit semaphore events.
     pub(crate) async fn process_watch_response(
         &mut self,
         watch_response: WatchResponse,
     ) -> Result<(), ProcessorError> {
+        if watch_response.is_initialization_complete_flag() {
+            self.process_initialization_complete().await?;
+            return Ok(());
+        }
+
         let Some((key, prev, current)) =
             Self::decode_watch_response(watch_response, &self.watcher_name)?
         else {
@@ -76,6 +97,31 @@ impl Processor {
         };
 
         self.process_kv_change(key, prev, current).await?;
+
+        Ok(())
+    }
+
+    /// At the end of the initial flush, report the enqueued permit as removed if the flush did
+    /// not contain it.
+    async fn process_initialization_complete(&mut self) -> Result<(), AcquirerClosed> {
+        let Some((seq, entry)) = self.enqueued_permit.take() else {
+            return Ok(());
+        };
+
+        if self.queue.contains(seq) {
+            return Ok(());
+        }
+
+        warn!(
+            "{} initial flush does not contain the enqueued permit {}->{}: it was removed before the watch started",
+            self.watcher_name, seq, entry
+        );
+
+        let event = PermitEvent::new_removed(seq, entry);
+        self.tx_to_acquirer.send(Ok(event)).await.map_err(|e| {
+            AcquirerClosed::new(format!("Semaphore-Watcher fail to send {}", e.0.unwrap()))
+                .context(&self.watcher_name)
+        })?;
 
         Ok(())
     }
@@ -241,6 +287,19 @@ mod tests {
         Ok(())
     }
 
+    /// When the initial flush ends, the processor reports the enqueued permit as removed if the
+    /// flush did not contain it, and reports nothing more if it did.
+    #[tokio::test]
+    async fn test_initialization_complete_checks_enqueued_permit() -> anyhow::Result<()> {
+        assert_eq!(initial_flush_events(&[1]).await?, vec![
+            acquired(1, 1),
+            removed(2, 1)
+        ]);
+        assert_eq!(initial_flush_events(&[1, 2]).await?, vec![acquired(1, 1)]);
+
+        Ok(())
+    }
+
     #[test]
     fn test_decode_watch_response() -> anyhow::Result<()> {
         // Non-empty watch response.
@@ -273,6 +332,30 @@ mod tests {
 
     fn key(seq: u64) -> PermitKey {
         PermitKey::new("foo".to_string(), seq)
+    }
+
+    /// The events that a processor of capacity 1, whose enqueued permit is 2, sends for an
+    /// initial flush of the permits `flushed`, each of 1 permit, followed by the end of the flush.
+    async fn initial_flush_events(flushed: &[PermitSeq]) -> anyhow::Result<Vec<PermitEvent>> {
+        let (tx, mut rx) = mpsc::channel(100);
+        let mut processor = Processor::new(1, tx).with_enqueued_permit(2, ent(1).unwrap());
+
+        for seq in flushed {
+            let value = SeqV::new(1, ent(1).unwrap().encode_to_vec()?);
+            let event = WatchResponse::new_initialization_event(key(*seq).format_key(), value);
+            processor.process_watch_response(event).await?;
+        }
+        processor
+            .process_watch_response(WatchResponse::new_initialization_complete())
+            .await?;
+
+        drop(processor);
+
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event?);
+        }
+        Ok(events)
     }
 
     /// Create a semaphore entry for testing.
