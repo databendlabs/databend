@@ -52,5 +52,45 @@ DROP TABLE ctas_owned
 statement ok
 DROP TABLE ctas_owned_new
 
+# CREATE OR REPLACE ... CLONE publishes through the same staged commit.
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+CREATE TABLE clone_src AS SELECT 3 AS x
+
+statement ok
+CREATE TABLE clone_owned AS SELECT 1 AS x
+
+statement ok
+GRANT OWNERSHIP ON clone_owned TO ROLE ctas_old_role
+
+query I
+SELECT count(*) FROM show_grants('role', 'ctas_old_role') WHERE privileges = 'OWNERSHIP'
+----
+1
+
+statement ok
+CREATE OR REPLACE TABLE clone_owned CLONE clone_src
+
+query I
+SELECT count(*) FROM show_grants('role', 'ctas_old_role') WHERE privileges = 'OWNERSHIP'
+----
+0
+
+query I
+SELECT count(*) FROM system.tables WHERE database = current_database() AND name = 'clone_owned' AND owner = current_role()
+----
+1
+
+statement ok
+SET enable_experimental_clone_table = 0
+
+statement ok
+DROP TABLE clone_owned
+
+statement ok
+DROP TABLE clone_src
+
 statement ok
 DROP ROLE ctas_old_role

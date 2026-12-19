@@ -703,6 +703,10 @@ pub struct CommitTableMetaReq {
     pub table_id: MetaId,
     pub prev_table_id: Option<MetaId>,
     /// Revoke ownership of the visible table replaced by this commit, if any.
+    ///
+    /// Set only for CREATE OR REPLACE. A visible table at commit time does not imply
+    /// a replace: a concurrent UNDROP can restore the history tail without changing
+    /// the history list, so `prev_table_id` still matches and a plain CREATE commits.
     pub revoke_previous_ownership: bool,
     pub orphan_table_name: Option<String>,
 }

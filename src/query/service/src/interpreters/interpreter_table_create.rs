@@ -645,7 +645,7 @@ impl CreateTableInterpreter {
             db_id: reply.db_id,
             table_id,
             prev_table_id: reply.prev_table_id,
-            revoke_previous_ownership: false,
+            revoke_previous_ownership: self.plan.create_option.is_overriding(),
             orphan_table_name: reply.orphan_table_name.clone(),
         };
         catalog.commit_table_meta(commit_req).await?;
@@ -964,7 +964,7 @@ impl CreateTableInterpreter {
                     db_id: reply.db_id,
                     table_id: reply.table_id,
                     prev_table_id: reply.prev_table_id,
-                    revoke_previous_ownership: false,
+                    revoke_previous_ownership: self.plan.create_option.is_overriding(),
                     orphan_table_name: reply.orphan_table_name.clone(),
                 })
                 .await?;

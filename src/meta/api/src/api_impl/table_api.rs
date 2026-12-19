@@ -1481,11 +1481,13 @@ where
                         .push(txn_cond_seq(&visible_table_id, Eq, previous.seq));
 
                     // The history tail alone can refer to an already dropped table.
+                    // Do not infer a replace from the visible table: see
+                    // `CommitTableMetaReq::revoke_previous_ownership`.
                     if req.revoke_previous_ownership {
                         let owner = TenantOwnershipObjectIdent::new(
                             &tenant_dbname_tbname.tenant,
                             OwnershipObject::Table {
-                                // Only the default catalog stages CTAS here; external catalogs commit directly.
+                                // Only default-catalog tables are staged and committed here.
                                 catalog_name: OwnershipObject::DEFAULT_CATALOG.to_string(),
                                 db_id,
                                 table_id: visible_table_id.table_id,
