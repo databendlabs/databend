@@ -516,16 +516,19 @@ impl RefreshPlanCollector {
             layout,
         } = planned;
         let Some(layout) = layout else {
-            self.empty_path_mutations
-                .extend(selected.into_iter().filter_map(|(block_idx, bm)| {
-                    empty_virtual_paths_mutation(
-                        BlockMetaIndex {
-                            segment_idx,
-                            block_idx,
-                        },
-                        bm,
-                    )
-                }));
+            for (block_idx, bm) in selected {
+                if let Some(progress) = sampled_empty.get(&bm.location.0) {
+                    self.bypassed_progress.rows += progress.rows;
+                    self.bypassed_progress.bytes += progress.bytes;
+                    let index = BlockMetaIndex {
+                        segment_idx,
+                        block_idx,
+                    };
+                    if let Some(entry) = empty_virtual_paths_mutation(index, bm) {
+                        self.empty_path_mutations.push(entry);
+                    }
+                }
+            }
             return if self.block_filter.is_some() {
                 ControlFlow::Break(())
             } else {
@@ -2479,13 +2482,26 @@ mod tests {
             }),
         ]);
 
-        // 1. Whole-segment pathless (`layout == None`) collects only non-`S1` blocks into
-        //    `empty_path_mutations` and does not consume `LIMIT` or `selected_blocks`.
+        // 1. Whole-segment pathless (`layout == None`) collects only actually sampled
+        //    non-`S1` blocks into `empty_path_mutations` (never stamping unsampled
+        //    blocks), records scan progress, and does not consume `LIMIT` or
+        //    `selected_blocks`.
+        let mut unsampled_sidecar = test_block_meta(Some(VirtualBlockMeta {
+            virtual_column_metas: HashMap::new(),
+            virtual_column_size: 64,
+            virtual_location: ("1/_vb_v2/unsampled.parquet".to_string(), 0),
+            virtual_columns_complete: true,
+        }));
+        unsampled_sidecar.location = ("1/b/unsampled.parquet".to_string(), 0);
         let mut c = RefreshPlanCollector::new(2, true, None, false);
         assert!(
             c.accept(PlannedSegment {
                 segment_idx: 0,
-                selected: vec![(0, Arc::new(s0_a)), (1, Arc::new(s1_existing.clone()))],
+                selected: vec![
+                    (0, Arc::new(s0_a)),
+                    (1, Arc::new(s1_existing.clone())),
+                    (2, Arc::new(unsampled_sidecar)),
+                ],
                 sampled_empty: empty_cache.clone(),
                 layout: None,
             })
@@ -2499,6 +2515,8 @@ mod tests {
             MutationLogEntry::ReplacedBlock { block_meta, .. }
                 if block_meta.block_meta.location.0 == "1/b/s0_a.parquet"
         ));
+        assert_eq!(c.bypassed_progress.rows, 40);
+        assert_eq!(c.bypassed_progress.bytes, 400);
 
         // 2. Mixed segment (`layout == Some(...)`) counts all selected blocks toward
         //    `selected_blocks`/`LIMIT`, routes sampled empty `S0` blocks to
@@ -2525,7 +2543,7 @@ mod tests {
             MutationLogEntry::ReplacedBlock { block_meta, .. }
                 if block_meta.block_meta.location.0 == "1/b/s0_b.parquet"
         ));
-        assert_eq!(c.bypassed_progress.rows, 50);
-        assert_eq!(c.bypassed_progress.bytes, 500);
+        assert_eq!(c.bypassed_progress.rows, 90);
+        assert_eq!(c.bypassed_progress.bytes, 900);
     }
 }

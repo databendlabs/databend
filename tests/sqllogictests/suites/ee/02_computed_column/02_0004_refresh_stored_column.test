@@ -1024,7 +1024,7 @@ SELECT id, s_a, s_from_cg FROM t_named_tup ORDER BY id
 2 100 101
 
 statement ok
-SET sql_dialect = 'Default'
+UNSET sql_dialect
 
 ## Authoritative 0-path (`S1`) virtual-column blocks transition to `S0` when a newly
 ## added STORED VARIANT column is materialized via REFRESH STORED COLUMN, so ordinary
