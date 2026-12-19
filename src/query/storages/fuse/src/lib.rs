@@ -61,6 +61,7 @@ pub(crate) mod test_utils {
     }
 }
 
+pub mod block_directory;
 pub mod io;
 pub mod operations;
 pub mod pruning;
