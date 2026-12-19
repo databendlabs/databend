@@ -223,6 +223,13 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
         self.forbid_udf
     }
 
+    fn allow_stored_column_rewrite(&self) -> bool {
+        self.ctx
+            .get_settings()
+            .get_enable_stored_column_rewrite()
+            .unwrap_or(false)
+    }
+
     fn validate_sequence(&self, sequence_name: &str) -> Result<()> {
         if self.skip_sequence_check {
             return Ok(());

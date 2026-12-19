@@ -276,6 +276,7 @@ where A: super::TypeCheckAdapter
             Ok(renamed) => renamed.unwrap_or(expr),
             Err(never) => match never {},
         };
+        self.check_context_independent(&expr)?;
         let (expr, _) = ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
         let names = params
             .iter()

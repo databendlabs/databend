@@ -1361,6 +1361,14 @@ impl Settings {
         self.try_set_u64("enable_auto_materialize_cte", val)
     }
 
+    pub fn get_enable_stored_column_rewrite(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_stored_column_rewrite")? != 0)
+    }
+
+    pub fn set_enable_stored_column_rewrite(&self, val: u64) -> Result<()> {
+        self.try_set_u64("enable_stored_column_rewrite", val)
+    }
+
     pub fn get_enable_parallel_union_all(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_parallel_union_all")? == 1)
     }

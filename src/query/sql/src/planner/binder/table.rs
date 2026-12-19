@@ -207,6 +207,7 @@ impl Binder {
             inverted_index_map: Box::default(),
             vector_index_map: Box::default(),
             allow_virtual_column: false,
+            null_padded_tables: std::collections::HashSet::new(),
             expr_context: ExprContext::default(),
             planning_materialized_view_rewrite: false,
             window_definitions: DashMap::new(),
@@ -486,6 +487,7 @@ impl Binder {
             .write()
             .add_base_column_scan_id(base_column_scan_id);
 
+        let is_change_scan = change_type.is_some();
         let scan_s_expr = SExpr::create_leaf(Arc::new(
             Scan {
                 table_index,
@@ -532,6 +534,15 @@ impl Binder {
         } else {
             scan_s_expr
         };
+
+        if !is_change_scan {
+            crate::planner::semantic::StoredTableIndex::register_for_table(
+                &self.ctx,
+                &self.metadata,
+                table_index,
+                &table.table(),
+            )?;
+        }
 
         Ok((final_s_expr, bind_context))
     }

@@ -45,6 +45,8 @@ use crate::binder::AliasLookup;
 use crate::binder::SelectItemId;
 use crate::binder::VisibleAliases;
 use crate::planner::semantic::normalize_identifier;
+use crate::binder::GroupingScopeState;
+use crate::planner::semantic::rewrite_scalar_with_stored_columns;
 use crate::plans::ScalarExpr;
 
 impl<'a, A> TypeChecker<'a, A>
@@ -76,6 +78,7 @@ where A: TypeCheckAdapter
         let func_ctx = adapter.function_context()?;
         let dialect = adapter.sql_dialect()?;
         let item_values = aliases.values();
+        let allow_stored_column_rewrite = adapter.allow_stored_column_rewrite();
         Ok(Self {
             bind_context,
             adapter,
@@ -96,9 +99,12 @@ where A: TypeCheckAdapter
             grouping_key_memo: Default::default(),
             lambda_params: Vec::new(),
             require_context_independent: false,
+            pre_fold_expr_validator: None,
             binding_table_key: false,
             binding_udf_body: false,
             scope: BindingScope::query(),
+            allow_stored_column_rewrite,
+            stored_rewrite_depth: 0,
         })
     }
 
@@ -125,6 +131,20 @@ where A: TypeCheckAdapter
     /// parts already folded to constants while binding.
     pub(crate) fn set_require_context_independent(&mut self, require: bool) {
         self.require_context_independent = require;
+    }
+
+    /// Validate every pre-fold checked scalar/cast expression (and reject session-reading
+    /// core expressions) before bind-time constant folding can erase context dependence.
+    pub(crate) fn set_pre_fold_expr_validator(
+        &mut self,
+        validator: Option<
+            fn(
+                &databend_common_expression::Expr,
+                &databend_common_expression::FunctionContext,
+            ) -> bool,
+        >,
+    ) {
+        self.pre_fold_expr_validator = validator;
     }
 
     /// Bind a persisted partition or cluster key. The key is evaluated on each
@@ -159,7 +179,7 @@ where A: TypeCheckAdapter
         // access becomes `get`-style calls or a virtual column, and a literal array
         // casts its constants without the session. Other nodes may fold values of
         // the session into constants, such as `timezone()`.
-        if self.require_context_independent
+        if (self.require_context_independent || self.pre_fold_expr_validator.is_some())
             && (arena.reads_session_context
                 || !arena.nodes.iter().all(|node| match node {
                     CoreExpr::ColumnRef { .. }
@@ -172,6 +192,7 @@ where A: TypeCheckAdapter
                     | CoreExpr::Cast { .. }
                     | CoreExpr::MapAccess { .. }
                     | CoreExpr::InList { .. } => true,
+                    CoreExpr::LambdaFunction { .. } => !self.require_context_independent,
                     CoreExpr::SpecialFunction { function, .. } => {
                         function.binds_through_checked_calls()
                     }
@@ -182,7 +203,53 @@ where A: TypeCheckAdapter
                 "The expression may depend on the session context",
             ));
         }
-        self.with_own_grouping_key_memo(|type_checker| type_checker.resolve_core(arena, root))
+        self.stored_rewrite_depth += 1;
+        let resolved =
+            self.with_own_grouping_key_memo(|type_checker| type_checker.resolve_core(arena, root));
+        self.stored_rewrite_depth -= 1;
+        let mut pair = resolved?;
+        if self.stored_rewrite_depth == 0 {
+            self.try_rewrite_stored_columns(&mut pair.0, true)?;
+        }
+        Ok(pair)
+    }
+
+    pub(super) fn can_rewrite_stored_columns(&self) -> bool {
+        if !self.allow_stored_column_rewrite
+            || matches!(self.scope.kind, ScopeKind::Definition(_))
+            || self.binding_table_key
+            || self.binding_udf_body
+            || self.forbid_virtual_computed_column
+            || self.pre_fold_expr_validator.is_some()
+        {
+            return false;
+        }
+        if self.binding_item_form()
+            && self
+                .bind_context
+                .grouping_scope_state()
+                .is_some_and(GroupingScopeState::after_aggregate)
+        {
+            return false;
+        }
+        self.metadata.read().has_stored_table_indexes()
+    }
+
+    pub(super) fn try_rewrite_stored_columns(
+        &self,
+        scalar: &mut ScalarExpr,
+        skip_aggregates: bool,
+    ) -> Result<()> {
+        if !self.can_rewrite_stored_columns() {
+            return Ok(());
+        }
+        rewrite_scalar_with_stored_columns(
+            scalar,
+            self.bind_context,
+            &self.metadata,
+            &self.func_ctx,
+            skip_aggregates,
+        )
     }
 
     pub(super) fn can_lower_core_scalar_function(func_name: &str) -> bool {

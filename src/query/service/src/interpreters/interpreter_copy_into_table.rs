@@ -301,6 +301,7 @@ impl CopyIntoTableInterpreter {
                     internal_column: None,
                     source: Box::new(data_source_plan),
                     meta: PhysicalPlanMeta::new("TableScan"),
+                    rewritten_stored_columns: Vec::new(),
                 })),
                 None,
             )

@@ -342,14 +342,20 @@ where A: TypeCheckAdapter
             self.in_aggregate_arguments(|this| this.resolve_expr_args(arena, args));
         self.in_aggregate_function = false;
         let (mut arguments, mut arg_types) = arguments_result?;
+        if self.can_rewrite_stored_columns() {
+            for arg in &mut arguments {
+                self.try_rewrite_stored_columns(arg, false)?;
+            }
+        }
 
         self.try_widen_sum_decimal_argument(func_name, &mut arguments, &mut arg_types)?;
 
         let sort_descs = order_by
             .iter()
             .map(|order_by| {
-                let deref!((scalar_expr, _)) =
+                let deref!((mut scalar_expr, _)) =
                     self.in_aggregate_arguments(|this| this.resolve_core(arena, order_by.expr))?;
+                self.try_rewrite_stored_columns(&mut scalar_expr, false)?;
 
                 Ok(AggregateFunctionScalarSortDesc {
                     expr: scalar_expr,
