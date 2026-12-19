@@ -184,7 +184,12 @@ impl PerformanceContext {
         function_context: FunctionContext,
     ) -> Self {
         let max_block_size = max_block_size.max(1);
-        let filter_executor = desc.other_predicate.as_ref().map(|predicate| {
+        // Mark joins evaluate their condition to three values themselves.
+        let predicate = match desc.join_type.is_mark_join() {
+            true => None,
+            false => desc.other_predicate.as_ref(),
+        };
+        let filter_executor = predicate.map(|predicate| {
             FilterExecutor::new(
                 predicate.clone(),
                 function_context,

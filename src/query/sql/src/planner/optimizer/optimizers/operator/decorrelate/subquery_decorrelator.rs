@@ -734,6 +734,7 @@ impl SubqueryDecorrelatorOptimizer {
                     non_equi_conditions,
                     join_type: JoinType::RightMark,
                     marker_index: Some(marker_index),
+                    mark_nulls_from_key: !is_non_equi_condition,
                     ..Join::default()
                 };
                 let s_expr = SExpr::create_binary(
