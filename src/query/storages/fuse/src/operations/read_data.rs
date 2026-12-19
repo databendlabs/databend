@@ -28,6 +28,7 @@ use databend_common_expression::TableDataType;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::EmptySource;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_table_meta::meta::TableSnapshot;
 
 use crate::FuseLazyPartInfo;
 use crate::FuseTable;
@@ -48,13 +49,16 @@ impl FuseTable {
         policy: CachePolicy,
     ) -> Result<Arc<BlockReader>> {
         let table_schema = self.schema_with_stream();
-        BlockReader::create(
+        let enable_stored_fallback = self.change_tracking_enabled()
+            || self.snapshot_format_version(None)? == TableSnapshot::UNMATERIALIZED_STORED_VERSION;
+        BlockReader::create_with_stored_fallback(
             ctx,
             self.file_owner(),
             self.operator.clone(),
             table_schema,
             projection,
             policy,
+            enable_stored_fallback,
         )
     }
 
@@ -99,6 +103,30 @@ impl FuseTable {
         let max_io_requests = ctx.get_settings().get_max_storage_io_requests()? as usize;
 
         Ok(std::cmp::max(max_threads, max_io_requests))
+    }
+
+    pub(crate) fn adjust_io_request_for_plan(
+        &self,
+        ctx: &Arc<dyn TableContext>,
+        plan: &DataSourcePlan,
+    ) -> Result<usize> {
+        let base = self.adjust_io_request(ctx)?;
+        if matches!(self.operator.info().scheme(), "fs" | "memory" | "moka") {
+            return Ok(base);
+        }
+        // Narrow remote projections read tiny ranges per block and are TTFB-bound rather than
+        // bandwidth-bound. Scale concurrency smoothly inversely with projected column count,
+        // bounded by memory budget and a safe per-node ceiling (`256`) to stay under object-store
+        // per-prefix rate limits.
+        let projected_cols = plan.schema().num_fields().max(1);
+        let scale = (24 / projected_cols).clamp(1, 4);
+        let max_mem = ctx.get_settings().get_max_memory_usage()?;
+        let mem_cap = if max_mem > 0 {
+            ((max_mem / (64 << 20)) as usize).max(base)
+        } else {
+            256
+        };
+        Ok(base.saturating_mul(scale).min(256).min(mem_cap))
     }
 
     fn build_data_readers(
@@ -161,7 +189,7 @@ impl FuseTable {
         self.check_format_supported()?;
         let (block_reader, virtual_reader) = self.build_data_readers(ctx.clone(), plan, policy)?;
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let max_io_requests = self.adjust_io_request(&ctx)?;
+        let max_io_requests = self.adjust_io_request_for_plan(&ctx, plan)?;
 
         build_fuse_read_transform_pipeline(
             ctx,
@@ -187,7 +215,7 @@ impl FuseTable {
         policy: CachePolicy,
     ) -> Result<()> {
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let max_io_requests = self.adjust_io_request(&ctx)?;
+        let max_io_requests = self.adjust_io_request_for_plan(&ctx, plan)?;
         self.do_read_data_with_parallelism(
             ctx,
             plan,

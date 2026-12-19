@@ -20,7 +20,9 @@ use databend_common_exception::Result;
 use crate::ColumnBinding;
 use crate::Visibility;
 use crate::optimizer::Optimizer;
+use crate::optimizer::ir::ExprVisitor;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::VisitAction;
 use crate::plans::Aggregate;
 use crate::plans::BoundColumnRef;
 use crate::plans::ConstantExpr;
@@ -37,25 +39,14 @@ impl RuleNormalizeAggregateOptimizer {
         RuleNormalizeAggregateOptimizer {}
     }
 
-    #[recursive::recursive]
-    pub fn optimize_sync(&self, mut s_expr: SExpr) -> Result<SExpr> {
-        let mut children = Vec::with_capacity(s_expr.children.len());
-        for child in std::mem::take(&mut s_expr.children) {
-            let child = self.optimize_sync(Arc::unwrap_or_clone(child))?;
-            children.push(Arc::new(child));
-        }
-        let s_expr = s_expr.replace_children(children);
-        if let RelOperator::Aggregate(_) = s_expr.plan.as_ref() {
-            self.normalize_aggregate(s_expr)
-        } else {
-            Ok(s_expr)
-        }
+    pub fn optimize_sync(&mut self, s_expr: SExpr) -> Result<SExpr> {
+        Ok(s_expr.accept(self)?.unwrap_or(s_expr))
     }
 
-    fn normalize_aggregate(&self, mut s_expr: SExpr) -> Result<SExpr> {
-        let aggregate: Aggregate = s_expr.plan().clone().try_into()?;
-        if let Some(rewritten) = self.rewrite_distinct_count(&aggregate, &s_expr)? {
-            return Ok(rewritten);
+    /// Returns `None` if the aggregate is already normalized.
+    fn normalize_aggregate(&self, aggregate: &Aggregate, s_expr: &SExpr) -> Result<Option<SExpr>> {
+        if let Some(rewritten) = self.rewrite_distinct_count(aggregate, s_expr)? {
+            return Ok(Some(rewritten));
         }
         let mut work_expr = None;
         let mut alias_functions_index = vec![];
@@ -71,7 +62,8 @@ impl RuleNormalizeAggregateOptimizer {
                     && (function.args.is_empty()
                         || !function.args[0].data_type().is_nullable_or_null())
                 {
-                    rewritten = true;
+                    // A single `count()` is already normalized.
+                    rewritten |= !function.args.is_empty() || work_expr.is_some();
                     if work_expr.is_none() {
                         let mut new_function = function.clone();
                         new_function.args = vec![];
@@ -166,26 +158,23 @@ impl RuleNormalizeAggregateOptimizer {
             new_aggregate_functions.push(aggregate_function.clone());
         }
 
-        let mut group_items = aggregate.group_items;
         // Recreate literal keys above the aggregate with their original symbols.
         // Keep all-constant groups intact: removing the last key would produce
         // a global aggregate, which returns a row even on empty input.
-        if aggregate.grouping_sets.is_none()
+        let is_constant = |item: &ScalarItem| matches!(item.scalar, ScalarExpr::ConstantExpr(_));
+        let move_constant_keys = aggregate.grouping_sets.is_none()
             && aggregate.rank_limit.is_none()
-            && group_items.len() > 1
-            && group_items
-                .iter()
-                .any(|item| !matches!(item.scalar, ScalarExpr::ConstantExpr(_)))
-        {
-            let before = group_items.len();
-            post_aggregate_scalars.extend(group_items.extract_if(.., |item| {
-                matches!(item.scalar, ScalarExpr::ConstantExpr(_))
-            }));
-            rewritten |= group_items.len() != before;
+            && aggregate.group_items.len() > 1
+            && aggregate.group_items.iter().any(is_constant)
+            && !aggregate.group_items.iter().all(is_constant);
+
+        if !rewritten && !move_constant_keys {
+            return Ok(None);
         }
 
-        if !rewritten {
-            return Ok(s_expr);
+        let mut group_items = aggregate.group_items.clone();
+        if move_constant_keys {
+            post_aggregate_scalars.extend(group_items.extract_if(.., |item| is_constant(item)));
         }
 
         let new_aggregate = Aggregate {
@@ -193,12 +182,11 @@ impl RuleNormalizeAggregateOptimizer {
             group_items,
             aggregate_functions: new_aggregate_functions,
             from_distinct: aggregate.from_distinct,
-            rank_limit: aggregate.rank_limit,
-            grouping_sets: aggregate.grouping_sets,
+            rank_limit: aggregate.rank_limit.clone(),
+            grouping_sets: aggregate.grouping_sets.clone(),
         };
 
-        assert_eq!(s_expr.children.len(), 1);
-        let mut new_aggregate = SExpr::create_unary(new_aggregate, s_expr.children.pop().unwrap());
+        let mut new_aggregate = SExpr::create_unary(new_aggregate, s_expr.unary_child_arc());
 
         let mut scalar_items = Vec::new();
 
@@ -242,7 +230,7 @@ impl RuleNormalizeAggregateOptimizer {
             );
         }
 
-        Ok(new_aggregate)
+        Ok(Some(new_aggregate))
     }
 
     // Rewrite `count(distinct a, b, ..)` to `count(*)` over an inner `GROUP BY`
@@ -329,9 +317,24 @@ impl RuleNormalizeAggregateOptimizer {
             Arc::new(outer_aggregate.into()),
             Arc::new(SExpr::create_unary(
                 Arc::new(inner_aggregate.into()),
-                Arc::new(s_expr.child(0)?.clone()),
+                s_expr.unary_child_arc(),
             )),
         )))
+    }
+}
+
+impl ExprVisitor for RuleNormalizeAggregateOptimizer {
+    fn visit(&mut self, _: &SExpr) -> Result<VisitAction> {
+        Ok(VisitAction::Continue)
+    }
+
+    fn post_visit(&mut self, s_expr: &SExpr) -> Result<VisitAction> {
+        if let RelOperator::Aggregate(aggregate) = s_expr.plan()
+            && let Some(rewritten) = self.normalize_aggregate(aggregate, s_expr)?
+        {
+            return Ok(VisitAction::Replace(rewritten));
+        }
+        Ok(VisitAction::Continue)
     }
 }
 

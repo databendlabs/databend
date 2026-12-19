@@ -126,6 +126,7 @@ impl Interpreter for RefreshTableIndexInterpreter {
                     table_meta_timestamps: planned.table_meta_timestamps,
                 },
                 planned.indexes,
+                vec![],
                 planned.table_meta_timestamps,
             )?;
             let commit_res =

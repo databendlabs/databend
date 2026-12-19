@@ -18,9 +18,13 @@ use databend_common_catalog::table::is_temp_table_by_table_info;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::parse_computed_expr;
+use databend_common_sql::parse_computed_field_index_expr;
 
 use crate::sessions::TableContext;
 
@@ -78,6 +82,40 @@ pub fn check_referenced_computed_columns(
                     )));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_policy_column(field: &TableField) -> Result<()> {
+    if field.computed_expr().is_some() {
+        return Err(ErrorCode::AlterTableError(format!(
+            "Cannot bind a security policy to computed column '{}'",
+            field.name()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_computed_mask_dependencies(
+    ctx: Arc<dyn TableContext>,
+    schema: &TableSchema,
+    field: &TableField,
+    is_masked: impl Fn(&TableField) -> bool,
+) -> Result<()> {
+    let Some(ComputedExpr::Stored(sql) | ComputedExpr::Virtual(sql)) = field.computed_expr() else {
+        return Ok(());
+    };
+    let data_schema = Arc::new(DataSchema::from(schema));
+    let expr = parse_computed_field_index_expr(ctx, data_schema, sql)?;
+    for &index in expr.column_refs().keys() {
+        let input = schema.field(index);
+        if is_masked(input) {
+            return Err(ErrorCode::AlterTableError(format!(
+                "Computed column '{}' cannot depend on masked column '{}'",
+                field.name(),
+                input.name()
+            )));
         }
     }
     Ok(())

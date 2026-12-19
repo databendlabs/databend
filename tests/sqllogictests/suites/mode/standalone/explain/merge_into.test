@@ -1,3 +1,9 @@
+## EXPLAIN coverage for the RowFetch-based MutationManipulate fallback path
+## (enable_mutation_in_place_update = 0); default-on MutationInPlace EXPLAIN is covered by
+## explain/merge_into_in_place_update.test.
+statement ok
+set enable_mutation_in_place_update = 0;
+
 statement ok
 DROP TABLE IF EXISTS employees2;
 
@@ -35,17 +41,19 @@ CommitSink
         ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── HashJoin
-            ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2.salary (#4), salaries2._row_id (#5)]
-            ├── join type: LEFT OUTER
-            ├── build keys: [salaries2.employee_id (#3)]
-            ├── probe keys: [employees2.employee_id (#0)]
+            ├── output columns: [salaries2.employee_id (#3), salaries2.salary (#4), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2)]
+            ├── join type: RIGHT OUTER
+            ├── build keys: [employees2.employee_id (#0)]
+            ├── probe keys: [salaries2.employee_id (#3)]
             ├── keys is null equal: [false]
             ├── filters: []
+            ├── build join filters:
+            │   └── filter id:0, build key:employees2.employee_id (#0), probe targets:[salaries2.employee_id (#3)@scan1], filter type:bloom,inlist,min_max
             ├── estimated rows: 4.00
             ├── TableScan(Build)
-            │   ├── table: default.default.salaries2
-            │   ├── scan id: 1
-            │   ├── output columns: [employee_id (#3), salary (#4), _row_id (#5)]
+            │   ├── table: default.default.employees2
+            │   ├── scan id: 0
+            │   ├── output columns: [employee_id (#0), department (#2)]
             │   ├── read rows: 4
             │   ├── read size: < 1 KiB
             │   ├── partitions total: 1
@@ -54,15 +62,16 @@ CommitSink
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 4.00
             └── TableScan(Probe)
-                ├── table: default.default.employees2
-                ├── scan id: 0
-                ├── output columns: [employee_id (#0), department (#2)]
+                ├── table: default.default.salaries2
+                ├── scan id: 1
+                ├── output columns: [employee_id (#3), salary (#4), _row_id (#5)]
                 ├── read rows: 4
                 ├── read size: < 1 KiB
                 ├── partitions total: 1
                 ├── partitions scanned: 1
                 ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 4.00
 
 statement ok
@@ -79,20 +88,22 @@ CommitSink
         ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
-            ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5), salaries2.salary (#4)]
+            ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2), salaries2.salary (#4)]
             ├── columns to fetch: [salary]
             └── HashJoin
-                ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5)]
-                ├── join type: LEFT OUTER
-                ├── build keys: [salaries2.employee_id (#3)]
-                ├── probe keys: [employees2.employee_id (#0)]
+                ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2)]
+                ├── join type: RIGHT OUTER
+                ├── build keys: [employees2.employee_id (#0)]
+                ├── probe keys: [salaries2.employee_id (#3)]
                 ├── keys is null equal: [false]
                 ├── filters: []
+                ├── build join filters:
+                │   └── filter id:0, build key:employees2.employee_id (#0), probe targets:[salaries2.employee_id (#3)@scan1], filter type:bloom,inlist,min_max
                 ├── estimated rows: 4.00
                 ├── TableScan(Build)
-                │   ├── table: default.default.salaries2
-                │   ├── scan id: 1
-                │   ├── output columns: [employee_id (#3), _row_id (#5)]
+                │   ├── table: default.default.employees2
+                │   ├── scan id: 0
+                │   ├── output columns: [employee_id (#0), department (#2)]
                 │   ├── read rows: 4
                 │   ├── read size: < 1 KiB
                 │   ├── partitions total: 1
@@ -101,15 +112,16 @@ CommitSink
                 │   ├── push downs: [filters: [], limit: NONE]
                 │   └── estimated rows: 4.00
                 └── TableScan(Probe)
-                    ├── table: default.default.employees2
-                    ├── scan id: 0
-                    ├── output columns: [employee_id (#0), department (#2)]
+                    ├── table: default.default.salaries2
+                    ├── scan id: 1
+                    ├── output columns: [employee_id (#3), _row_id (#5)]
                     ├── read rows: 4
                     ├── read size: < 1 KiB
                     ├── partitions total: 1
                     ├── partitions scanned: 1
                     ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
                     ├── push downs: [filters: [], limit: NONE]
+                    ├── apply join filters: [#0]
                     └── estimated rows: 4.00
 
 ## issue 16588
@@ -159,20 +171,22 @@ CommitSink
         ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
-            ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5), salaries2.salary (#4)]
+            ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2), salaries2.salary (#4)]
             ├── columns to fetch: [salary]
             └── HashJoin
-                ├── output columns: [employees2.employee_id (#0), employees2.department (#2), salaries2.employee_id (#3), salaries2._row_id (#5)]
-                ├── join type: LEFT OUTER
-                ├── build keys: [salaries2.employee_id (#3)]
-                ├── probe keys: [employees2.employee_id (#0)]
+                ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2)]
+                ├── join type: RIGHT OUTER
+                ├── build keys: [employees2.employee_id (#0)]
+                ├── probe keys: [salaries2.employee_id (#3)]
                 ├── keys is null equal: [false]
                 ├── filters: []
+                ├── build join filters:
+                │   └── filter id:0, build key:employees2.employee_id (#0), probe targets:[salaries2.employee_id (#3)@scan1], filter type:bloom,inlist,min_max
                 ├── estimated rows: 4.00
                 ├── TableScan(Build)
-                │   ├── table: default.default.salaries2
-                │   ├── scan id: 1
-                │   ├── output columns: [employee_id (#3), _row_id (#5)]
+                │   ├── table: default.default.employees2
+                │   ├── scan id: 0
+                │   ├── output columns: [employee_id (#0), department (#2)]
                 │   ├── read rows: 4
                 │   ├── read size: < 1 KiB
                 │   ├── partitions total: 1
@@ -181,15 +195,16 @@ CommitSink
                 │   ├── push downs: [filters: [], limit: NONE]
                 │   └── estimated rows: 4.00
                 └── TableScan(Probe)
-                    ├── table: default.default.employees2
-                    ├── scan id: 0
-                    ├── output columns: [employee_id (#0), department (#2)]
+                    ├── table: default.default.salaries2
+                    ├── scan id: 1
+                    ├── output columns: [employee_id (#3), _row_id (#5)]
                     ├── read rows: 4
                     ├── read size: < 1 KiB
                     ├── partitions total: 1
                     ├── partitions scanned: 1
                     ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
                     ├── push downs: [filters: [], limit: NONE]
+                    ├── apply join filters: [#0]
                     └── estimated rows: 4.00
 
 statement ok
@@ -316,17 +331,19 @@ CommitSink
         ├── matched update: [condition: None, update set b = t2.b (#1)]
         ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
         └── HashJoin
-            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
-            ├── join type: LEFT OUTER
-            ├── build keys: [t1.a (#2)]
-            ├── probe keys: [t2.a (#0)]
+            ├── output columns: [t1.a (#2), t1._row_id (#4), t2.a (#0), t2.b (#1)]
+            ├── join type: RIGHT OUTER
+            ├── build keys: [t2.a (#0)]
+            ├── probe keys: [t1.a (#2)]
             ├── keys is null equal: [false]
             ├── filters: []
+            ├── build join filters:
+            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#2)@scan1], filter type:bloom,inlist,min_max
             ├── estimated rows: 0.00
             ├── TableScan(Build)
-            │   ├── table: default.default.column_only_optimization_target
-            │   ├── scan id: 1
-            │   ├── output columns: [a (#2), _row_id (#4)]
+            │   ├── table: default.default.column_only_optimization_source
+            │   ├── scan id: 0
+            │   ├── output columns: [a (#0), b (#1)]
             │   ├── read rows: 0
             │   ├── read size: 0
             │   ├── partitions total: 0
@@ -334,14 +351,15 @@ CommitSink
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 0.00
             └── TableScan(Probe)
-                ├── table: default.default.column_only_optimization_source
-                ├── scan id: 0
-                ├── output columns: [a (#0), b (#1)]
+                ├── table: default.default.column_only_optimization_target
+                ├── scan id: 1
+                ├── output columns: [a (#2), _row_id (#4)]
                 ├── read rows: 0
                 ├── read size: 0
                 ├── partitions total: 0
                 ├── partitions scanned: 0
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 0.00
 
 query T
@@ -355,17 +373,19 @@ CommitSink
         ├── matched update: [condition: None, update set a = a (#0),b = b (#1)]
         ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
         └── HashJoin
-            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
-            ├── join type: LEFT OUTER
-            ├── build keys: [t1.a (#2)]
-            ├── probe keys: [t2.a (#0)]
+            ├── output columns: [t1.a (#2), t1._row_id (#4), t2.a (#0), t2.b (#1)]
+            ├── join type: RIGHT OUTER
+            ├── build keys: [t2.a (#0)]
+            ├── probe keys: [t1.a (#2)]
             ├── keys is null equal: [false]
             ├── filters: []
+            ├── build join filters:
+            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#2)@scan1], filter type:bloom,inlist,min_max
             ├── estimated rows: 0.00
             ├── TableScan(Build)
-            │   ├── table: default.default.column_only_optimization_target
-            │   ├── scan id: 1
-            │   ├── output columns: [a (#2), _row_id (#4)]
+            │   ├── table: default.default.column_only_optimization_source
+            │   ├── scan id: 0
+            │   ├── output columns: [a (#0), b (#1)]
             │   ├── read rows: 0
             │   ├── read size: 0
             │   ├── partitions total: 0
@@ -373,14 +393,15 @@ CommitSink
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 0.00
             └── TableScan(Probe)
-                ├── table: default.default.column_only_optimization_source
-                ├── scan id: 0
-                ├── output columns: [a (#0), b (#1)]
+                ├── table: default.default.column_only_optimization_target
+                ├── scan id: 1
+                ├── output columns: [a (#2), _row_id (#4)]
                 ├── read rows: 0
                 ├── read size: 0
                 ├── partitions total: 0
                 ├── partitions scanned: 0
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 0.00
 
 statement ok
@@ -397,17 +418,19 @@ CommitSink
         ├── matched update: [condition: None, update set b = 'test']
         ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
         └── HashJoin
-            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
-            ├── join type: LEFT OUTER
-            ├── build keys: [t1.a (#2)]
-            ├── probe keys: [t2.a (#0)]
+            ├── output columns: [t1.a (#2), t1._row_id (#4), t2.a (#0), t2.b (#1)]
+            ├── join type: RIGHT OUTER
+            ├── build keys: [t2.a (#0)]
+            ├── probe keys: [t1.a (#2)]
             ├── keys is null equal: [false]
             ├── filters: []
+            ├── build join filters:
+            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#2)@scan1], filter type:bloom,inlist,min_max
             ├── estimated rows: 0.00
             ├── TableScan(Build)
-            │   ├── table: default.default.column_only_optimization_target
-            │   ├── scan id: 1
-            │   ├── output columns: [a (#2), _row_id (#4)]
+            │   ├── table: default.default.column_only_optimization_source
+            │   ├── scan id: 0
+            │   ├── output columns: [a (#0), b (#1)]
             │   ├── read rows: 0
             │   ├── read size: 0
             │   ├── partitions total: 0
@@ -415,14 +438,15 @@ CommitSink
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 0.00
             └── TableScan(Probe)
-                ├── table: default.default.column_only_optimization_source
-                ├── scan id: 0
-                ├── output columns: [a (#0), b (#1)]
+                ├── table: default.default.column_only_optimization_target
+                ├── scan id: 1
+                ├── output columns: [a (#2), _row_id (#4)]
                 ├── read rows: 0
                 ├── read size: 0
                 ├── partitions total: 0
                 ├── partitions scanned: 0
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 0.00
 
 query T
@@ -436,17 +460,19 @@ CommitSink
         ├── matched update: [condition: None, update set b = concat(t2.b (#1), 'test')]
         ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
         └── HashJoin
-            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#2), t1._row_id (#4)]
-            ├── join type: LEFT OUTER
-            ├── build keys: [t1.a (#2)]
-            ├── probe keys: [t2.a (#0)]
+            ├── output columns: [t1.a (#2), t1._row_id (#4), t2.a (#0), t2.b (#1)]
+            ├── join type: RIGHT OUTER
+            ├── build keys: [t2.a (#0)]
+            ├── probe keys: [t1.a (#2)]
             ├── keys is null equal: [false]
             ├── filters: []
+            ├── build join filters:
+            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#2)@scan1], filter type:bloom,inlist,min_max
             ├── estimated rows: 0.00
             ├── TableScan(Build)
-            │   ├── table: default.default.column_only_optimization_target
-            │   ├── scan id: 1
-            │   ├── output columns: [a (#2), _row_id (#4)]
+            │   ├── table: default.default.column_only_optimization_source
+            │   ├── scan id: 0
+            │   ├── output columns: [a (#0), b (#1)]
             │   ├── read rows: 0
             │   ├── read size: 0
             │   ├── partitions total: 0
@@ -454,14 +480,15 @@ CommitSink
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 0.00
             └── TableScan(Probe)
-                ├── table: default.default.column_only_optimization_source
-                ├── scan id: 0
-                ├── output columns: [a (#0), b (#1)]
+                ├── table: default.default.column_only_optimization_target
+                ├── scan id: 1
+                ├── output columns: [a (#2), _row_id (#4)]
                 ├── read rows: 0
                 ├── read size: 0
                 ├── partitions total: 0
                 ├── partitions scanned: 0
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 0.00
 
 ## test pruning unused source columns in MERGE INTO
@@ -599,17 +626,19 @@ CommitSink
         ├── matched update: [condition: None, update set a = a (#0),b = b (#1)]
         ├── unmatched insert: [condition: None, insert into (a,b) values(a (#0),b (#1))]
         └── HashJoin
-            ├── output columns: [t2.a (#0), t2.b (#1), t1.a (#4), t1._row_id (#6)]
-            ├── join type: LEFT OUTER
-            ├── build keys: [t1.a (#4)]
-            ├── probe keys: [t2.a (#0)]
+            ├── output columns: [t1.a (#4), t1._row_id (#6), t2.a (#0), t2.b (#1)]
+            ├── join type: RIGHT OUTER
+            ├── build keys: [t2.a (#0)]
+            ├── probe keys: [t1.a (#4)]
             ├── keys is null equal: [false]
             ├── filters: []
+            ├── build join filters:
+            │   └── filter id:0, build key:t2.a (#0), probe targets:[t1.a (#4)@scan1], filter type:bloom,inlist,min_max
             ├── estimated rows: 0.00
             ├── TableScan(Build)
-            │   ├── table: default.default.column_only_optimization_target
-            │   ├── scan id: 1
-            │   ├── output columns: [a (#4), _row_id (#6)]
+            │   ├── table: default.default.prune_source_cols
+            │   ├── scan id: 0
+            │   ├── output columns: [a (#0), b (#1)]
             │   ├── read rows: 0
             │   ├── read size: 0
             │   ├── partitions total: 0
@@ -617,14 +646,15 @@ CommitSink
             │   ├── push downs: [filters: [], limit: NONE]
             │   └── estimated rows: 0.00
             └── TableScan(Probe)
-                ├── table: default.default.prune_source_cols
-                ├── scan id: 0
-                ├── output columns: [a (#0), b (#1)]
+                ├── table: default.default.column_only_optimization_target
+                ├── scan id: 1
+                ├── output columns: [a (#4), _row_id (#6)]
                 ├── read rows: 0
                 ├── read size: 0
                 ├── partitions total: 0
                 ├── partitions scanned: 0
                 ├── push downs: [filters: [], limit: NONE]
+                ├── apply join filters: [#0]
                 └── estimated rows: 0.00
 
 statement ok

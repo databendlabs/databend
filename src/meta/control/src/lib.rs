@@ -15,6 +15,7 @@
 #![allow(clippy::unnecessary_unwrap, clippy::uninlined_format_args)]
 
 pub mod admin;
+pub mod admin_token;
 pub mod args;
 pub mod dump_raft_log_wal;
 pub mod export_from_disk;

@@ -620,6 +620,10 @@ impl InterpreterFactory {
             Plan::VacuumVirtualColumn(vacuum_virtual_column) => Ok(Arc::new(
                 VacuumVirtualColumnInterpreter::try_create(ctx, *vacuum_virtual_column.clone())?,
             )),
+            // Stored columns
+            Plan::RefreshStoredColumn(refresh_stored_column) => Ok(Arc::new(
+                RefreshStoredColumnInterpreter::try_create(ctx, *refresh_stored_column.clone())?,
+            )),
             // Users
             Plan::CreateUser(create_user) => Ok(Arc::new(CreateUserInterpreter::try_create(
                 ctx,

@@ -629,9 +629,9 @@ target_table: default.default.target
     │       ├── order by: []
     │       └── limit: NONE
     └── Exchange(Hash)
-        ├── Exchange(Hash): keys: [source.k (#0)]
+        ├── Exchange(Hash): keys: [CAST(source.k (#0) AS Int64 NULL)]
         └── Exchange(Hash)
-            ├── Exchange(Hash): keys: [source.k (#0)]
+            ├── Exchange(Hash): keys: [CAST(source.k (#0) AS Int64 NULL)]
             └── Scan
                 ├── table: default.source (#0)
                 ├── filters: []
@@ -682,26 +682,28 @@ target_table: default.default.target
 ├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = max(v) (#3)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(max(k) (#2) AS Int64),CAST(max(v) (#3) AS Int64))]
-└── Join(Left)
-    ├── build keys: [target.k (#4)]
-    ├── probe keys: [max(k) (#2)]
+└── Join(Right)
+    ├── build keys: [max(k) (#2)]
+    ├── probe keys: [target.k (#4)]
     ├── other filters: []
-    ├── Scan
-    │   ├── table: default.target (#1)
-    │   ├── filters: []
-    │   ├── order by: []
-    │   └── limit: NONE
-    └── Aggregate(Final)
-        ├── group items: []
-        ├── aggregate functions: [max(source.k (#0)) AS (#2), max(source.v (#1)) AS (#3)]
-        └── Aggregate(Partial)
-            ├── group items: []
-            ├── aggregate functions: [max(source.k (#0)) AS (#2), max(source.v (#1)) AS (#3)]
-            └── Scan
-                ├── table: default.source (#0)
-                ├── filters: []
-                ├── order by: []
-                └── limit: NONE
+    ├── runtime filters: [#0: max(k) (#2) -> target.k (#4)]
+    ├── Aggregate(Final)
+    │   ├── group items: []
+    │   ├── aggregate functions: [max(source.k (#0)) AS (#2), max(source.v (#1)) AS (#3)]
+    │   └── Aggregate(Partial)
+    │       ├── group items: []
+    │       ├── aggregate functions: [max(source.k (#0)) AS (#2), max(source.v (#1)) AS (#3)]
+    │       └── Scan
+    │           ├── table: default.source (#0)
+    │           ├── filters: []
+    │           ├── order by: []
+    │           └── limit: NONE
+    └── Scan
+        ├── table: default.target (#1)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: target.k (#4)]
 
 mutation_state: strategy=MixedMatched, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
@@ -714,26 +716,28 @@ target_table: default.default.target
 ├── can_try_update_column_only: true
 ├── matched update: [condition: None,update set v = max(v) (#3)]
 ├── unmatched insert: [condition: None,insert into (k,v) values(CAST(max(k) (#2) AS Int64),CAST(max(v) (#3) AS Int64))]
-└── Join(Left)
-    ├── build keys: [target.k (#4)]
-    ├── probe keys: [max(k) (#2)]
+└── Join(Right)
+    ├── build keys: [max(k) (#2)]
+    ├── probe keys: [target.k (#4)]
     ├── other filters: []
-    ├── Scan
-    │   ├── table: default.target (#1)
-    │   ├── filters: []
-    │   ├── order by: []
-    │   └── limit: NONE
-    └── Aggregate(Final)
-        ├── group items: []
-        ├── aggregate functions: [max(source.k (#0)) AS (#2), max(source.v (#1)) AS (#3)]
-        └── Aggregate(Partial)
-            ├── group items: []
-            ├── aggregate functions: [max(source.k (#0)) AS (#2), max(source.v (#1)) AS (#3)]
-            └── Scan
-                ├── table: default.source (#0)
-                ├── filters: []
-                ├── order by: []
-                └── limit: NONE
+    ├── runtime filters: [#0: max(k) (#2) -> target.k (#4)]
+    ├── Aggregate(Final)
+    │   ├── group items: []
+    │   ├── aggregate functions: [max(source.k (#0)) AS (#2), max(source.v (#1)) AS (#3)]
+    │   └── Aggregate(Partial)
+    │       ├── group items: []
+    │       ├── aggregate functions: [max(source.k (#0)) AS (#2), max(source.v (#1)) AS (#3)]
+    │       └── Scan
+    │           ├── table: default.source (#0)
+    │           ├── filters: []
+    │           ├── order by: []
+    │           └── limit: NONE
+    └── Scan
+        ├── table: default.target (#1)
+        ├── filters: []
+        ├── order by: []
+        ├── limit: NONE
+        └── runtime filters: [#0: target.k (#4)]
 
 mutation_state: strategy=MixedMatched, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
 
@@ -895,9 +899,9 @@ target_table: default.default.target
     │   ├── Exchange(Hash): keys: [target.k (#2)]
     │   └── EmptyResultScan
     └── Exchange(Hash)
-        ├── Exchange(Hash): keys: [source.k (#0)]
+        ├── Exchange(Hash): keys: [CAST(source.k (#0) AS Int64 NULL)]
         └── Exchange(Hash)
-            ├── Exchange(Hash): keys: [source.k (#0)]
+            ├── Exchange(Hash): keys: [CAST(source.k (#0) AS Int64 NULL)]
             └── Scan
                 ├── table: default.source (#0)
                 ├── filters: []

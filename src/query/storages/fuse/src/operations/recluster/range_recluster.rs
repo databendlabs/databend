@@ -1488,6 +1488,15 @@ impl FuseTable {
         );
         let key_types: Vec<_> = prepared.iter().map(|k| k.data_type.clone()).collect();
         let allow_tight = !self.change_tracking_enabled();
+        let stored_leaf_ids = crate::operations::stored_leaf_column_ids(&self.schema());
+        let has_unmat_stored = |idxs: &[usize], blocks: &[&ReclusterBlock]| {
+            !stored_leaf_ids.is_empty()
+                && idxs.iter().any(|&i| {
+                    stored_leaf_ids
+                        .iter()
+                        .any(|id| blocks[i].meta.column_meta(id).is_none())
+                })
+        };
         let table_supports_lineage = !carry.lineage_disabled
             && matches!(self.get_storage_format(), crate::FuseStorageFormat::Parquet)
             && !self.change_tracking_enabled()
@@ -1558,6 +1567,7 @@ impl FuseTable {
                     let merge_ok = group_has_mergeable_inverted_index(&merge_specs, cands, &blocks)
                         .unwrap_or(false);
                     table_supports_lineage
+                        && !has_unmat_stored(cands, &blocks)
                         && estimate_lineage_stream_costs(
                             cands,
                             &blocks,
@@ -1588,14 +1598,16 @@ impl FuseTable {
                 continue;
             };
 
-            let has_mergeable_index = table_supports_lineage
+            let group_supports_lineage =
+                table_supports_lineage && !has_unmat_stored(&group_idxs, &blocks);
+            let has_mergeable_index = group_supports_lineage
                 && group_has_mergeable_inverted_index(&merge_specs, &group_idxs, &blocks)?;
             let lineage_min_blocks = if nodes == 1 && has_mergeable_index {
                 2
             } else {
                 base_min_blocks
             };
-            let lineage_costs = table_supports_lineage
+            let lineage_costs = group_supports_lineage
                 .then(|| {
                     estimate_lineage_stream_costs(
                         &group_idxs,

@@ -77,7 +77,6 @@ use crate::io::VirtualColumnBuilder;
 use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::operations::BlockMetaIndex;
-use crate::operations::ensure_legacy_block;
 
 /// Equidistant blocks sampled per legacy segment lacking persisted path stats.
 /// Retained in memory (up to `MAX_PRESAMPLED_BYTES`) so local workers build
@@ -339,7 +338,7 @@ fn estimated_sample_bytes(
 ) -> usize {
     let compressed: u64 = source_column_ids
         .iter()
-        .filter_map(|id| bm.col_metas.get(id))
+        .filter_map(|id| bm.column_meta(id))
         .map(|meta| meta.offset_length().1)
         .sum();
     let decoded: u64 = source_column_ids
@@ -351,7 +350,7 @@ fn estimated_sample_bytes(
     let defaults: u64 = source_column_ids
         .iter()
         .zip(default_scalar_bytes)
-        .filter(|(id, _)| !bm.col_metas.contains_key(id))
+        .filter(|(id, _)| bm.column_meta(id).is_none())
         .map(|(_, bytes)| *bytes as u64)
         .sum();
     (compressed + decoded + defaults) as usize
@@ -697,7 +696,6 @@ impl SegmentPlanner {
                 segment.segment_idx,
                 segment.info.summary.virtual_segment_schema.as_ref(),
                 &block_metas,
-                &selected,
                 sample_workers,
             )
             .await?;
@@ -713,13 +711,8 @@ impl SegmentPlanner {
         segment_idx: usize,
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
-        selected: &[(usize, Arc<BlockMeta>)],
         sample_workers: usize,
     ) -> Result<Option<VirtualColumnLayout>> {
-        for (_, bm) in selected {
-            ensure_legacy_block(bm, "virtual column refresh")?;
-        }
-
         let mut planner = VirtualColumnLayoutPlanner::create(self.layout_policy);
         planner.add_blocks(
             virtual_segment_schema,
@@ -1341,7 +1334,6 @@ mod tests {
 
         use databend_common_expression::FromData;
         use databend_common_expression::types::VariantType;
-        use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
         use databend_storages_common_table_meta::meta::VirtualColumnPathStatistics;
         use databend_storages_common_table_meta::meta::VirtualSegmentColumnPath;
         use databend_storages_common_table_meta::meta::VirtualSegmentPath;
@@ -1375,19 +1367,7 @@ mod tests {
             "LIMIT 1 must stop before polling segment beyond window"
         );
 
-        // 2. Loophole 7: segment budget check precedes ensure_legacy_block validation.
-        let mut split_bm = test_block_meta(None);
-        split_bm.column_groups = vec![ColumnGroupFileMeta {
-            location: ("1/_cg/g1.parquet".to_string(), 0),
-            file_size: 16,
-            leaf_column_metas: HashMap::new(),
-            bloom: None,
-            compression: Compression::Lz4,
-        }];
-        assert!(
-            ensure_legacy_block(&split_bm, "virtual column refresh").is_err(),
-            "explicitly selected split block must still error"
-        );
+        // 2. Split blocks are supported via `BlockMeta::data_files()`, and LIMIT skips trailing segments.
         assert!(
             exceeds_segment_limit(2, 1, 2),
             "LIMIT 2 with 1 selected block skips a 2-block trailing segment before validation"

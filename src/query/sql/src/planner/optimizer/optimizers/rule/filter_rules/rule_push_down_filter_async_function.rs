@@ -22,9 +22,9 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::AsyncFunction;
 use crate::plans::Filter;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 
 /// Push predicates that do not use the computed items below `AsyncFunction`.
 ///
@@ -73,9 +73,13 @@ impl Rule for RulePushDownFilterAsyncFunction {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(());
+        };
         let async_func_expr = s_expr.child(0)?;
-        let async_func: AsyncFunction = async_func_expr.plan().clone().try_into()?;
+        let RelOperator::AsyncFunction(async_func) = async_func_expr.plan() else {
+            return Ok(());
+        };
         if async_func
             .items
             .iter()
@@ -87,7 +91,8 @@ impl Rule for RulePushDownFilterAsyncFunction {
 
         let (pushed_down_predicates, remaining_predicates): (Vec<_>, Vec<_>) = filter
             .predicates
-            .into_iter()
+            .iter()
+            .cloned()
             .partition(|pred| pred.used_columns().is_subset(&child_prop.output_columns));
         if pushed_down_predicates.is_empty() {
             return Ok(());
@@ -100,7 +105,7 @@ impl Rule for RulePushDownFilterAsyncFunction {
                 }
                 .into(),
             ),
-            Arc::new(async_func_expr.child(0)?.clone()),
+            async_func_expr.unary_child_arc(),
         );
         let mut result = async_func_expr.replace_children([Arc::new(pushed_down)]);
         if !remaining_predicates.is_empty() {

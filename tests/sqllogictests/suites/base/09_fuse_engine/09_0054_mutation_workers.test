@@ -1,6 +1,10 @@
-# Regression coverage for fixed-width MERGE INTO / REPLACE INTO block mutation workers.
+# Regression coverage for fixed-width MERGE INTO / REPLACE INTO block mutation workers
+# (the copy-on-write MutationManipulate pipeline when enable_mutation_in_place_update = 0).
 # Each case is run with max_threads=1 and max_threads=4. Multiple INSERT statements
 # deliberately create multiple segments so the parallel run exercises fan-out workers.
+
+statement ok
+set enable_mutation_in_place_update = 0
 
 statement ok
 create or replace database mutation_worker_regression

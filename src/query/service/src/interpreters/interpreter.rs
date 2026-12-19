@@ -352,6 +352,18 @@ pub async fn auto_commit_if_not_allowed_in_transaction(
     Ok(())
 }
 
+/// A replayed query must bind only the tables its replay check allowed, and a
+/// materialized view rewrite, or a cached plan, may add one.
+async fn plan_stmt(ctx: &QueryContext, planner: &mut Planner, stmt: &Statement) -> Result<Plan> {
+    if ctx.is_nested_execution_forbidden() {
+        planner
+            .plan_stmt_without_materialized_view_rewrite(stmt, false)
+            .await
+    } else {
+        planner.plan_stmt(stmt, false).await
+    }
+}
+
 // Note: Please synchronize the changes made in the plan_sql function to src/query/service/src/interpreters/interpreter_report_issue.rs
 async fn plan_sql(
     ctx: Arc<QueryContext>,
@@ -374,7 +386,7 @@ async fn plan_sql(
     auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
     if !acquire_queue {
         // If queue guard is not required, plan the statement directly.
-        let plan = planner.plan_stmt(&extras.statement, false).await?;
+        let plan = plan_stmt(&ctx, &mut planner, &extras.statement).await?;
         return Ok((plan, extras, AcquireQueueGuard::create(vec![])));
     }
 
@@ -385,11 +397,11 @@ async fn plan_sql(
         // See PR https://github.com/databendlabs/databend/pull/16632
         let query_entry = QueryEntry::create_entry(&ctx, true)?;
         let guard = QueriesQueueManager::instance().acquire(query_entry).await?;
-        let plan = planner.plan_stmt(&extras.statement, false).await?;
+        let plan = plan_stmt(&ctx, &mut planner, &extras.statement).await?;
         Ok((plan, extras, guard))
     } else {
         // No lock is needed, plan the statement first, then acquire the queue guard.
-        let plan = planner.plan_stmt(&extras.statement, false).await?;
+        let plan = plan_stmt(&ctx, &mut planner, &extras.statement).await?;
         let query_entry = QueryEntry::create(&ctx, &plan)?;
         let guard = QueriesQueueManager::instance().acquire(query_entry).await?;
         Ok((plan, extras, guard))

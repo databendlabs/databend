@@ -23,6 +23,7 @@ use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::Limit;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 
 /// Rule to merge consecutive Limit operators.
 ///
@@ -77,10 +78,13 @@ impl Rule for RuleMergeLimit {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let outer_limit: Limit = s_expr.plan().clone().try_into()?;
+        let RelOperator::Limit(outer_limit) = s_expr.plan() else {
+            return Ok(());
+        };
         let inner_limit_expr = s_expr.child(0)?;
-        let inner_limit: Limit = inner_limit_expr.plan().clone().try_into()?;
-        let input = inner_limit_expr.child(0)?;
+        let RelOperator::Limit(inner_limit) = inner_limit_expr.plan() else {
+            return Ok(());
+        };
 
         // Merge offset: the total offset is the sum of inner and outer offsets.
         let merged_offset = inner_limit.offset + outer_limit.offset;
@@ -112,8 +116,10 @@ impl Rule for RuleMergeLimit {
                 .collect(),
         };
 
-        let merged_expr =
-            SExpr::create_unary(Arc::new(merged_limit_op.into()), Arc::new(input.clone()));
+        let merged_expr = SExpr::create_unary(
+            Arc::new(merged_limit_op.into()),
+            inner_limit_expr.unary_child_arc(),
+        );
 
         state.add_result(merged_expr);
         Ok(())

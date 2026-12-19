@@ -23,6 +23,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
@@ -42,11 +43,14 @@ use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
+use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::create_dummy_item;
 use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
 use databend_common_sql::BindContext;
+use databend_common_sql::ColumnEntry;
 use databend_common_sql::ColumnSet;
+use databend_common_sql::MetadataRef;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
 use databend_common_sql::binder::MutationStrategy;
@@ -72,8 +76,8 @@ use databend_common_storages_fuse::operations::TransformInPlacePrefetch;
 use databend_common_storages_fuse::operations::TransformMatchedBlockUpload;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::UnMatchedExprs;
-use databend_common_storages_fuse::operations::compute_matched_prefetch_width;
-use databend_common_storages_fuse::operations::compute_matched_upload_width;
+use databend_common_storages_fuse::operations::compute_in_place_prefetch_width;
+use databend_common_storages_fuse::operations::compute_in_place_upload_width;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -281,6 +285,7 @@ impl MutationInPlace {
     ) -> Result<()> {
         let settings = builder.settings.clone();
         let max_threads = settings.get_max_threads()? as usize;
+        let max_block_size = settings.get_max_block_size()? as usize;
         let max_io = settings.get_max_storage_io_requests()? as usize;
         let ctx = builder.ctx.clone();
         let func_ctx = builder.func_ctx.clone();
@@ -335,10 +340,19 @@ impl MutationInPlace {
                         input_schema.num_fields(),
                     )
                 });
+                // Coalesce micro-blocks (e.g. post-HashJoin / Flight Exchange streaming batches)
+                // before scattering across lanes and before `_row_id` sort so `LoserTreeSort`
+                // merges compact payload runs instead of hundreds of thousands of tiny slices.
+                pipeline.add_accumulating_transformer(|| {
+                    CoalesceBlocks::new(max_block_size, COALESCE_PAYLOAD_BLOCK_BYTES)
+                });
                 // Route all the rows of a target block to one lane.
                 if max_threads > 1 {
                     pipeline
                         .exchange(max_threads, Arc::new(BlockIdPartitionExchange::create(0)))?;
+                    pipeline.add_accumulating_transformer(|| {
+                        CoalesceBlocks::new(max_block_size, COALESCE_PAYLOAD_BLOCK_BYTES)
+                    });
                 } else {
                     pipeline.try_resize(1)?;
                 }
@@ -353,13 +367,14 @@ impl MutationInPlace {
                     None,
                     settings.get_enable_fixed_rows_sort()?,
                 )?
-                .with_block_size_hit(settings.get_max_block_size()? as usize)
+                .with_block_size_hit(max_block_size)
                 .build_local_full_sort_pipeline(pipeline, false)?;
                 pipeline
                     .add_accumulating_transformer(|| TransformBlockTaskPacker::create(&self.spec));
 
                 // Each task goes to the first worker that takes one.
-                let width = compute_matched_prefetch_width(max_threads, max_io);
+                let is_remote = shared.is_remote_storage();
+                let width = compute_in_place_prefetch_width(max_threads, max_io, is_remote);
                 pipeline.resize(width, true)?;
                 let items = (0..width)
                     .map(|_| TransformInPlacePrefetch::into_pipe_item(shared.clone()))
@@ -376,7 +391,7 @@ impl MutationInPlace {
                     })
                     .collect::<Result<_>>()?;
                 pipeline.add_pipe(Pipe::create(max_threads, max_threads, items));
-                let width = compute_matched_upload_width(max_threads, max_io);
+                let width = compute_in_place_upload_width(max_threads, max_io, is_remote);
                 pipeline.resize(width, true)?;
                 let items = (0..width)
                     .map(|_| TransformMatchedBlockUpload::into_pipe_item())
@@ -399,6 +414,17 @@ impl MutationInPlace {
     ) -> Result<()> {
         let table = FuseTable::try_from_table(tbl.as_ref())?;
         let lanes = builder.main_pipeline.output_len() - 1;
+        let max_block_size = builder.settings.get_max_block_size()? as usize;
+        if lanes > 0 {
+            builder
+                .main_pipeline
+                .build_on_outputs(1..lanes + 1, |pipeline| {
+                    pipeline.add_accumulating_transformer(|| {
+                        CoalesceBlocks::new(max_block_size, COALESCE_PAYLOAD_BLOCK_BYTES)
+                    });
+                    Ok(())
+                })?;
+        }
         let mut items = Vec::with_capacity(lanes + 1);
         items.push(create_dummy_item());
         for _ in 0..lanes {
@@ -475,7 +501,11 @@ struct InPlaceTarget<'a> {
 }
 
 impl<'a> InPlaceTarget<'a> {
-    fn try_create(table: &'a dyn Table, mutation: &'a Mutation) -> Result<Self> {
+    fn try_create(
+        table: &'a dyn Table,
+        mutation: &'a Mutation,
+        metadata: &MetadataRef,
+    ) -> Result<Self> {
         let (database, name) = match &mutation.table_name_alias {
             None => (
                 Some(mutation.database_name.as_str()),
@@ -485,13 +515,20 @@ impl<'a> InPlaceTarget<'a> {
         };
         let schema_with_stream = table.schema_with_stream();
         let stored_schema = schema_with_stream.remove_virtual_computed_fields();
+        let meta = metadata.read();
         let mut fields = BTreeMap::new();
         for (field_index, field) in schema_with_stream.fields().iter().enumerate() {
             if matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))) {
                 continue;
             }
             let Some(binding) = mutation.bind_context.columns.iter().find(|binding| {
-                BindContext::match_column_binding(database, Some(&name), field.name(), binding)
+                matches!(
+                    meta.column(binding.index),
+                    ColumnEntry::BaseTableColumn(col)
+                        if col.table_index == mutation.target_table_index
+                            && col.path_indices.is_none()
+                            && col.virtual_expr.is_none()
+                ) && BindContext::match_column_binding(database, Some(&name), field.name(), binding)
             }) else {
                 continue;
             };
@@ -603,7 +640,7 @@ impl PhysicalPlanBuilder {
             row_id_shuffle,
             ..
         } = mutation;
-        let target = InPlaceTarget::try_create(table, mutation)?;
+        let target = InPlaceTarget::try_create(table, mutation, &self.metadata)?;
         let pre_input_schema = plan.output_schema()?;
         let matched_guard = if all_matched_guarded {
             build_matched_pre_filter(
@@ -962,5 +999,122 @@ impl PhysicalPlanBuilder {
                 Ok((evaluator.source_schema.clone(), condition, values))
             })
             .collect()
+    }
+}
+
+const COALESCE_PAYLOAD_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Coalesces tiny streaming `DataBlock`s into bounded batches (`max_rows` / `max_bytes`) while
+/// passing already-large blocks (`RowFetch` `10 MiB` slices) and metadata blocks straight through.
+struct CoalesceBlocks {
+    max_rows: usize,
+    max_bytes: usize,
+    pending: Vec<DataBlock>,
+    rows: usize,
+    bytes: usize,
+}
+
+impl CoalesceBlocks {
+    fn new(max_rows: usize, max_bytes: usize) -> Self {
+        Self {
+            max_rows: max_rows.max(1),
+            max_bytes: max_bytes.max(1),
+            pending: Vec::new(),
+            rows: 0,
+            bytes: 0,
+        }
+    }
+
+    fn flush(&mut self) -> Result<Vec<DataBlock>> {
+        self.rows = 0;
+        self.bytes = 0;
+        match self.pending.len() {
+            0 => Ok(vec![]),
+            1 => Ok(std::mem::take(&mut self.pending)),
+            _ => {
+                let blocks = std::mem::take(&mut self.pending);
+                Ok(vec![DataBlock::concat(&blocks)?])
+            }
+        }
+    }
+}
+
+impl AccumulatingTransform for CoalesceBlocks {
+    const NAME: &'static str = "CoalesceBlocks";
+
+    fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
+        if data.get_meta().is_some() {
+            let mut out = self.flush()?;
+            out.push(data);
+            return Ok(out);
+        }
+        let num_rows = data.num_rows();
+        if num_rows == 0 {
+            return Ok(vec![]);
+        }
+        let num_bytes = data.estimate_block_size(data.num_columns());
+        if self.pending.is_empty() && (num_rows >= self.max_rows || num_bytes >= self.max_bytes) {
+            return Ok(vec![data]);
+        }
+        self.rows += num_rows;
+        self.bytes += num_bytes;
+        self.pending.push(data);
+        if self.rows >= self.max_rows || self.bytes >= self.max_bytes {
+            self.flush()
+        } else {
+            Ok(vec![])
+        }
+    }
+
+    fn on_finish(&mut self, output: bool) -> Result<Vec<DataBlock>> {
+        if !output {
+            self.pending.clear();
+            self.rows = 0;
+            self.bytes = 0;
+            return Ok(vec![]);
+        }
+        self.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::UInt64Type;
+
+    use super::*;
+
+    #[test]
+    fn test_coalesce_blocks_merges_micro_blocks_and_passes_large_blocks() -> Result<()> {
+        let mut c = CoalesceBlocks::new(4, 1 << 20);
+        // Large block (>= max_rows) passes straight through without buffering.
+        let large = DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![1, 2, 3, 4])]);
+        let out = c.transform(large)?;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].num_rows(), 4);
+
+        // Micro-blocks accumulate until max_rows, then flush concatenated, with tail on_finish.
+        assert!(
+            c.transform(DataBlock::new_from_columns(vec![UInt64Type::from_data(
+                vec![10, 11]
+            )]))?
+            .is_empty()
+        );
+        let flushed = c.transform(DataBlock::new_from_columns(vec![UInt64Type::from_data(
+            vec![12, 13],
+        )]))?;
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].num_rows(), 4);
+
+        assert!(
+            c.transform(DataBlock::new_from_columns(vec![UInt64Type::from_data(
+                vec![20]
+            )]))?
+            .is_empty()
+        );
+        let tail = c.on_finish(true)?;
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].num_rows(), 1);
+        Ok(())
     }
 }

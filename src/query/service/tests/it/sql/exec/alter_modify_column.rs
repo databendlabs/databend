@@ -18,8 +18,9 @@ use chrono::Duration;
 use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_exception::Result;
 use databend_common_expression::TableDataType;
+use databend_common_sql::RewriteItem;
 use databend_common_sql::executor::physical_plans::FragmentKind;
-use databend_query::interpreters::build_modify_column_physical_plan;
+use databend_query::interpreters::build_table_rewrite_physical_plan;
 use databend_query::physical_plans::DistributedInsertSelect;
 use databend_query::physical_plans::Exchange;
 use databend_query::physical_plans::PhysicalPlan;
@@ -47,10 +48,17 @@ async fn build_rewrite_plan(ctx: Arc<QueryContext>, db: &str, table: &str) -> Re
     let new_schema = Arc::new(new_schema);
     table_info.meta.schema = new_schema.clone();
 
-    let sql = format!("SELECT `a`, CAST(`b` AS STRING) AS `b` FROM `{db}`.`{table}`");
-    let (plan, _) = build_modify_column_physical_plan(
+    let items = tbl
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| RewriteItem::Column(field.column_id))
+        .collect();
+    let (plan, _) = build_table_rewrite_physical_plan(
         ctx,
-        &sql,
+        tbl,
+        db,
+        items,
         table_info,
         new_schema,
         TableMetaTimestamps::new(None, Duration::hours(1)),

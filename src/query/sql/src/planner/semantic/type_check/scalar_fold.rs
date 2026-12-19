@@ -23,18 +23,16 @@
 //! ranges and `if` branch selection. They come from
 //! `databend_common_expression::FoldRules`.
 //!
-//! Every expression folds the same way, keys included. Ordinary keys are
-//! compared with forms as folded, keys of grouping sets as written, see
-//! `grouping_key/identity.rs`: `SELECT a + 2 FROM t GROUP BY a + (1 + 1)`
-//! binds, and with `ROLLUP(a + (1 + 1))` it is rejected.
+//! Every expression folds the same way, keys included. Keys are compared as
+//! written, see `grouping_key/identity.rs`: `SELECT a + 2 FROM t GROUP BY
+//! a + (1 + 1)` is rejected.
 //!
 //! # Layers of folding
 //!
 //! - `FoldRules`: the node-local rules, shared by the layers below.
 //! - Bind time, this module: applies the rules to `ScalarExpr` as it is
 //!   bound, with [`ScalarFacts`] for the parents. Its results are visible to
-//!   binding: ordinary keys and forms compare as folded, and a folded
-//!   constant types its parent as a literal does.
+//!   binding: a folded constant types its parent as a literal does.
 //! - The optimizer: rules that evaluate predicates with `ConstantFolder`,
 //!   e.g. selectivity estimation and the conversion of outer joins to inner
 //!   joins.

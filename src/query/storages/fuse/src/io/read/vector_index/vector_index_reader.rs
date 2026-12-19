@@ -282,7 +282,7 @@ mod tests {
                 version: "v1".to_owned(),
                 column_id: COLUMN_ID,
             },
-            VectorIndexSearchOptions::new(&options, 4, 0)?,
+            VectorIndexSearchOptions::new(&options, 4.0, 0)?,
         ))
     }
 

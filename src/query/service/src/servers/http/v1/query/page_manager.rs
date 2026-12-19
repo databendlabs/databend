@@ -20,6 +20,7 @@ use databend_common_exception::Result;
 use super::Wait;
 use super::blocks_serializer::BlocksSerializer;
 use super::http_query::PaginationConf;
+use super::sized_spsc::SendBlocked;
 use super::sized_spsc::SizedChannelReceiver;
 use super::sized_spsc::SizedChannelSender;
 use super::sized_spsc::sized_spsc;
@@ -58,6 +59,10 @@ impl PageManager {
             },
             sender,
         )
+    }
+
+    pub fn send_blocked(&self) -> SendBlocked {
+        self.receiver.send_blocked()
     }
 
     pub fn next_page_no(&mut self) -> Option<usize> {

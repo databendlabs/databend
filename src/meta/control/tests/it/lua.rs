@@ -58,7 +58,7 @@ async fn test_lua_scripts() -> anyhow::Result<()> {
         error("meta-service did not become ready for gRPC writes")
         "#
     );
-    run_lua_script(&readiness, &client_config).await?;
+    run_lua_script(&readiness, &client_config, None).await?;
 
     let mut scripts = std::fs::read_dir(LUA_TEST_DIR)?
         .map(|entry| Ok(entry?.path()))
@@ -84,7 +84,7 @@ async fn test_lua_scripts() -> anyhow::Result<()> {
         let banner = format!("--- running Lua test: {name}");
         let script = format!("print({banner:?}) TEST_GRPC_ADDRESS = {grpc_address:?}\n{body}");
 
-        run_lua_script(&script, &client_config)
+        run_lua_script(&script, &client_config, None)
             .await
             .map_err(|e| anyhow::anyhow!("Lua test `{name}` failed: {e}"))?;
 

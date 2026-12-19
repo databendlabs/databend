@@ -52,12 +52,12 @@ type ColumnDefault = (Scalar, DataType, bool);
 /// of the segment, by the writer of the segment and by ANALYZE for the snapshot summary,
 /// and ADD COLUMN completes the snapshot summary once, when it creates the column.
 ///
-/// Holds the leaf columns of a stored field whose type has statistics and whose default
-/// is the same value in every session, see `DefaultExprBinder::get_session_independent_scalar`.
-/// Changing the default rewrites the data (`do_set_data_type` in
-/// `interpreter_table_modify_column.rs`). A timestamp stored
-/// without an offset before #21319 is read in the reader's session time zone, so it
-/// cannot contribute to shared statistics.
+/// Holds the leaf columns of a stored field whose type has statistics and whose missing value
+/// is the same in every session: an initial default, or a default literal, see
+/// `DefaultExprBinder::get_session_independent_missing_scalar`. Changing the default must
+/// preserve that value or rewrite the rows to keep statistics valid. A timestamp stored
+/// without an offset before #21319 is read in the reader's session time zone, so it cannot
+/// contribute to shared statistics.
 #[derive(Default)]
 pub struct ColumnDefaults {
     /// The leaf columns of the stored fields whose type has statistics: the columns a
@@ -124,9 +124,14 @@ impl ColumnDefaults {
         for field in schema.fields() {
             let value = if !wanted(field) || field.computed_expr().is_some() {
                 None
-            } else if field.default_expr().is_some() {
+            } else if field.default_expr().is_some()
+                || schema.initial_default(field.column_id).is_some()
+            {
                 match binder.get_or_insert_with(|| DefaultExprBinder::try_new(ctx.clone())) {
-                    Ok(binder) => binder.get_session_independent_scalar(field).ok().flatten(),
+                    Ok(binder) => binder
+                        .get_session_independent_missing_scalar(schema, field)
+                        .ok()
+                        .flatten(),
                     Err(_) => None,
                 }
             } else {

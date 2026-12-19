@@ -28,7 +28,7 @@ error:
   | ^^^^^^^^^^ no function matches signature `array(Int8, Boolean)`, you might need to add explicit type casts.
 
 candidate functions:
-  array(T0, T0) :: Array(T0)  : unable to find a common super type for `Int8` and `Boolean`
+  array(T0, T0) :: Array(T0)
 
 
 
@@ -57,7 +57,7 @@ error:
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no function matches signature `array(String, UInt8, Variant)`, you might need to add explicit type casts.
 
 candidate functions:
-  array(T0, T0, T0) :: Array(T0)  : unable to find a common super type for `Decimal(38, 5)` and `Variant`
+  array(T0, T0, T0) :: Array(T0)
 
 
 
@@ -624,7 +624,7 @@ error:
   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no function matches signature `array(UInt8, String, UInt8, UInt8, UInt8, Boolean)`, you might need to add explicit type casts.
 
 candidate functions:
-  array(T0, T0, T0, T0, T0, T0) :: Array(T0)  : unable to find a common super type for `Decimal(38, 5)` and `Boolean`
+  array(T0, T0, T0, T0, T0, T0) :: Array(T0)
 
 
 
@@ -798,9 +798,9 @@ error:
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no function matches signature `array_concat(Array(Boolean), Array(UInt8))`, you might need to add explicit type casts.
 
 candidate functions:
-  array_concat(Variant, Variant) :: Variant                                      : unable to unify `Array(Boolean)` with `Variant`
-  array_concat(Variant NULL, Variant NULL) :: Variant NULL                       : unable to unify `Array(Boolean)` with `Variant`
-  array_concat(Array(Nothing), Array(Nothing)) :: Array(Nothing)                 : unable to unify `Array(Boolean)` with `Array(Nothing)`
+  array_concat(Variant, Variant) :: Variant
+  array_concat(Variant NULL, Variant NULL) :: Variant NULL
+  array_concat(Array(Nothing), Array(Nothing)) :: Array(Nothing)
 ... and 3 more
 
 
@@ -1067,9 +1067,9 @@ error:
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no function matches signature `array_indexof(Array(Boolean), UInt8)`, you might need to add explicit type casts.
 
 candidate functions:
-  array_indexof(NULL, T0) :: NULL                        : unable to unify `Array(Boolean)` with `NULL`
-  array_indexof(Variant, T0) :: UInt64 NULL              : unable to unify `Array(Boolean)` with `Variant`
-  array_indexof(Variant NULL, T0 NULL) :: UInt64 NULL    : unable to unify `Array(Boolean)` with `Variant`
+  array_indexof(NULL, T0) :: NULL
+  array_indexof(Variant, T0) :: UInt64 NULL
+  array_indexof(Variant NULL, T0 NULL) :: UInt64 NULL
 ... and 2 more
 
 

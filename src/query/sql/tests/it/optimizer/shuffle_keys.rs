@@ -19,6 +19,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_catalog::table_context::TableContextSettings;
 use databend_common_exception::Result;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberDataType;
 use databend_common_sql::ColumnBindingBuilder;
 use databend_common_sql::Symbol;
@@ -33,6 +34,7 @@ use databend_common_sql::plans::Exchange;
 use databend_common_sql::plans::FunctionCall;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinEquiCondition;
+use databend_common_sql::plans::JoinKeyType;
 use databend_common_sql::plans::JoinType;
 use databend_common_sql::plans::PhysicalOperator;
 use databend_common_sql::plans::ScalarExpr;
@@ -83,6 +85,14 @@ fn extra_pair() -> JoinEquiCondition {
     pair(column(4, DataType::Boolean), column(7, DataType::Boolean))
 }
 
+// The keys of `condition` as the inputs are shuffled by them: cast to the type they are
+// compared as.
+fn shuffle_pair(condition: &JoinEquiCondition) -> (ScalarExpr, ScalarExpr) {
+    let (left, right) = condition.canonical_keys();
+    let key_type = JoinKeyType::equality(&left.data_type(), &right.data_type()).unwrap();
+    (key_type.cast_scalar(left), key_type.cast_scalar(right))
+}
+
 // Check the complete requirements from both entry points, not just a private selection helper.
 fn assert_keys(
     ctx: Arc<dyn TableContext>,
@@ -95,7 +105,7 @@ fn assert_keys(
             distribution: Distribution::GlobalHash(
                 indices
                     .iter()
-                    .map(|&i| conditions[i].left.clone())
+                    .map(|&i| shuffle_pair(&conditions[i]).0)
                     .collect(),
             ),
         },
@@ -103,7 +113,7 @@ fn assert_keys(
             distribution: Distribution::GlobalHash(
                 indices
                     .iter()
-                    .map(|&i| conditions[i].right.clone())
+                    .map(|&i| shuffle_pair(&conditions[i]).1)
                     .collect(),
             ),
         },
@@ -405,6 +415,91 @@ async fn test_paired_shuffle_key_selection() -> Result<()> {
         ],
         &[0, 1, 2],
     )?;
+    Ok(())
+}
+
+// Both inputs are shuffled by keys of the type they are compared as, so that an input already
+// partitioned by the uncast key does not satisfy the requirement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_shuffle_keys_are_cast_to_compare_type() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(2);
+    ctx.get_settings()
+        .set_setting("enforce_shuffle_join".to_string(), "1".to_string())?;
+    let integer = DataType::Number(NumberDataType::Int32);
+    let decimal = DataType::Decimal(DecimalSize::new_unchecked(10, 2));
+    let compare_type = DataType::Decimal(DecimalSize::new_unchecked(12, 2));
+    let join = Join {
+        equi_conditions: vec![pair(column(3, integer.clone()), column(6, decimal.clone()))],
+        join_type: JoinType::Inner,
+        ..Default::default()
+    };
+    let plan = PExpr::create_binary(
+        join.clone(),
+        PExpr::create_unary(
+            Exchange::GlobalHash(vec![column(3, integer.clone())]),
+            PExpr::create_leaf(Scan::default()),
+        ),
+        PExpr::create_leaf(Scan::default()),
+    );
+    let rel = RelExpr::with_p_expr(&plan);
+    let required = RequiredProperty {
+        distribution: Distribution::Any,
+    };
+    let probe = join.compute_required_prop_child(ctx.clone(), &rel, 0, &required)?;
+    let build = join.compute_required_prop_child(ctx, &rel, 1, &required)?;
+    assert_eq!(
+        probe.distribution,
+        Distribution::GlobalHash(vec![cast(
+            column(3, integer.clone()),
+            compare_type.clone(),
+            false
+        )])
+    );
+    assert_eq!(
+        build.distribution,
+        Distribution::GlobalHash(vec![cast(column(6, decimal), compare_type, false)])
+    );
+    assert!(!probe.satisfied_by(&rel.derive_physical_prop_child(0)?));
+    Ok(())
+}
+
+// A cast to a wider or nullable integer keeps how a key hashes, so an input partitioned by the
+// uncast key is not partitioned again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_integer_shuffle_keys_keep_their_partitioning() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.set_cluster_node_num(2);
+    ctx.get_settings()
+        .set_setting("enforce_shuffle_join".to_string(), "1".to_string())?;
+    let integer = DataType::Number(NumberDataType::Int32);
+    let nullable_bigint = DataType::Number(NumberDataType::Int64).wrap_nullable();
+    let join = Join {
+        equi_conditions: vec![pair(
+            column(3, integer.clone()),
+            column(6, nullable_bigint.clone()),
+        )],
+        join_type: JoinType::Inner,
+        ..Default::default()
+    };
+    let plan = PExpr::create_binary(
+        join.clone(),
+        PExpr::create_unary(
+            Exchange::GlobalHash(vec![column(3, integer.clone())]),
+            PExpr::create_leaf(Scan::default()),
+        ),
+        PExpr::create_leaf(Scan::default()),
+    );
+    let rel = RelExpr::with_p_expr(&plan);
+    let required = RequiredProperty {
+        distribution: Distribution::Any,
+    };
+    let probe = join.compute_required_prop_child(ctx, &rel, 0, &required)?;
+    assert_eq!(
+        probe.distribution,
+        Distribution::GlobalHash(vec![cast(column(3, integer), nullable_bigint, false)])
+    );
+    assert!(probe.satisfied_by(&rel.derive_physical_prop_child(0)?));
     Ok(())
 }
 

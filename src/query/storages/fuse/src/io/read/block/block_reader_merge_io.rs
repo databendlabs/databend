@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use bytes::Bytes;
 use databend_common_exception::Result;
@@ -21,6 +22,7 @@ use databend_storages_common_cache::CacheRef;
 use databend_storages_common_cache::SizedColumnArray;
 use databend_storages_common_cache::UnitsRead;
 use databend_storages_common_io::MergeIOReadResult;
+use databend_storages_common_io::OwnerMemory;
 use enum_as_inner::EnumAsInner;
 use opendal::Buffer;
 
@@ -54,6 +56,29 @@ impl From<UnitsRead> for BlockReadResult {
 }
 
 impl BlockReadResult {
+    /// Builds a zero-copy `BlockReadResult` from a single contiguous read buffer covering all
+    /// column chunks of one data file.
+    pub fn from_single_file(
+        block_path: String,
+        buffer: Buffer,
+        col_ranges: HashMap<ColumnId, Range<usize>>,
+    ) -> Self {
+        let offsets = col_ranges
+            .into_iter()
+            .map(|(col_id, range)| (col_id, (0usize, range)))
+            .collect();
+        let merge_res = MergeIOReadResult::create(
+            OwnerMemory::create(vec![(0usize, buffer)]),
+            offsets,
+            block_path,
+        );
+        BlockReadResult {
+            merge_io_results: vec![merge_res],
+            disk_column_data: vec![],
+            cached_column_array: vec![],
+        }
+    }
+
     pub fn with_column_arrays(mut self, arrays: CachedColumnArray) -> Self {
         self.cached_column_array = arrays;
         self

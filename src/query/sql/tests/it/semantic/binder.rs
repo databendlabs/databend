@@ -1000,8 +1000,8 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT unnest([1, 2]), unnest([10, 20, 30]), count(*) FROM t GROUP BY unnest([1, 2])",
         },
         SqlTestCase {
-            name: "constant_srf_inside_composite_key_cannot_expand_again",
-            description: "A constant SRF hidden inside a composite key is rejected instead of expanding again above the aggregate.",
+            name: "composite_constant_srf_key_written_again_reads_key_output",
+            description: "A composite key with a constant SRF, written the same in the SELECT list, reads the key output instead of expanding the SRF again above the aggregate.",
             setup_sqls: T,
             sql: "SELECT unnest([1, 2]) + 10, count(*) FROM t GROUP BY unnest([1, 2]) + 10",
         },

@@ -23,7 +23,6 @@ use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::types::StringType;
 use databend_common_expression::utils::FromData;
-use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
@@ -53,6 +52,9 @@ impl SyncSystemTable for SettingsTable {
         let mut descs: Vec<String> = vec![];
         let mut types: Vec<String> = vec![];
         for item in settings.into_iter() {
+            // Types, before the fields are moved out.
+            types.push(item.type_name().to_string());
+
             // Name.
             names.push(item.name);
 
@@ -82,13 +84,6 @@ impl SyncSystemTable for SettingsTable {
 
             // Desc.
             descs.push(item.desc.to_string());
-
-            let typename = match item.user_value {
-                UserSettingValue::UInt64(_) => "UInt64",
-                UserSettingValue::String(_) => "String",
-            };
-            // Types.
-            types.push(typename.to_string());
         }
 
         Ok(DataBlock::new_from_columns(vec![
