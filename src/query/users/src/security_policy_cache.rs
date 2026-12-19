@@ -43,6 +43,9 @@ pub struct CachedSecurityPolicy {
     /// Parameter definitions: Vec<(param_name, param_type)>.
     /// Parameter names are already normalized to lowercase at creation time.
     pub args: Vec<(String, String)>,
+    /// Whether a data mask was created with the strict syntax, whose body
+    /// reads only its parameters, see `DatamaskMeta::strict`.
+    pub strict: bool,
 }
 
 /// Distinguishes which internal cache to use.
@@ -66,6 +69,8 @@ impl PolicyType {
 pub struct RawPolicyDef {
     pub body: String,
     pub args: Vec<(String, String)>,
+    /// See `CachedSecurityPolicy::strict`.
+    pub strict: bool,
 }
 
 /// Cache key: (tenant, policy_id).
@@ -134,6 +139,7 @@ impl PolicyCache {
                         .into_iter()
                         .map(|(k, v)| (k.to_lowercase(), v))
                         .collect(),
+                    strict: raw.strict,
                 }))
             })
             .await?;
@@ -304,6 +310,7 @@ mod tests {
                 Ok(RawPolicyDef {
                     body: body.to_string(),
                     args: vec![("a".to_string(), "INT".to_string())],
+                    strict: true,
                 })
             })
         }
@@ -374,6 +381,7 @@ mod tests {
                             Ok(RawPolicyDef {
                                 body: "a + 1".to_string(),
                                 args: vec![],
+                                strict: true,
                             })
                         })
                     })

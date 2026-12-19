@@ -73,6 +73,7 @@ use serde_json::json;
 use serde_json::to_string;
 use unicase::Ascii;
 
+use super::AstPool;
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
@@ -82,6 +83,7 @@ use super::StageLocationParam;
 use super::TypeChecker;
 use super::UdafNames;
 use super::UdfAdapter;
+use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
 use crate::BindContext;
 use crate::ColumnBindingBuilder;
@@ -89,7 +91,6 @@ use crate::Metadata;
 use crate::NameResolutionContext;
 use crate::Symbol;
 use crate::Visibility;
-use crate::binder::ExprContext;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
 use crate::binder::wrap_cast;
@@ -758,7 +759,7 @@ where A: super::TypeCheckAdapter
         has_window: bool,
         filter: Option<&Expr>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let udf_name = normalize_identifier(name, self.name_resolution_ctx).to_string();
+        let udf_name = normalize_identifier(name, self.object_names()).to_string();
         if self.adapter.forbid_udf() {
             return Err(self.unknown_function_error(span, &udf_name));
         }
@@ -793,22 +794,26 @@ where A: super::TypeCheckAdapter
             .set_span(span));
         }
 
-        if let Some(body) = self.aggregating_sql_udf_body(&udf)? {
+        let aggregating_body = self.aggregating_sql_udf_body(&udf)?;
+        if (aggregating_body.is_some() || udf.definition.is_aggregate())
+            && let Some(kind) = self.scope.definition_kind()
+        {
+            return Err(aggregate_in_definition(kind).set_span(span));
+        }
+        if let Some(body) = aggregating_body {
             return self.resolve_aggregating_sql_udf(span, udf, body, ast_args);
         }
 
         let is_udaf = matches!(&udf.definition, UDFDefinition::UDAFScript(_));
-        let original_context = self.bind_context.expr_context;
-        let disallow_alias_resolution =
-            is_udaf && self.bind_context.expr_context.prefer_resolve_alias();
-        if disallow_alias_resolution {
-            self.bind_context.expr_context = ExprContext::InAggregateFunction;
-        }
         let suspended = udf.definition.is_aggregate() && self.suspend_grouping_key_scope();
         let arguments = args
             .iter()
             .map(|(display_name, arg)| {
-                let deref!((scalar, data_type)) = self.resolve_core(arena, *arg)?;
+                let deref!((scalar, data_type)) = if is_udaf {
+                    self.in_aggregate_arguments(|this| this.resolve_core(arena, *arg))?
+                } else {
+                    self.resolve_core(arena, *arg)?
+                };
                 Ok(UdfArgument {
                     display_name: display_name.clone(),
                     scalar,
@@ -817,9 +822,6 @@ where A: super::TypeCheckAdapter
             })
             .collect::<Result<Vec<_>>>();
         self.resume_grouping_key_scope(suspended);
-        if disallow_alias_resolution {
-            self.bind_context.expr_context = original_context;
-        }
         let arguments = arguments?;
         let udf = {
             let mut udf_resolver = UdfCallResolver {
@@ -869,7 +871,7 @@ where A: super::TypeCheckAdapter
         let Some(body) = sql_udf_body(udf, dialect)? else {
             return Ok(None);
         };
-        let name_resolution_ctx = self.name_resolution_ctx;
+        let name_resolution_ctx = self.object_names();
         let aggregates = sql_udf_aggregates(
             &body,
             name_resolution_ctx,
@@ -942,7 +944,7 @@ where A: super::TypeCheckAdapter
         let mut expr = body;
         expr.walk_mut(&mut SqlUdfParameterSubstitution {
             arguments: &arguments,
-            name_resolution_ctx: self.name_resolution_ctx,
+            name_resolution_ctx: self.object_names(),
             lambda_params: Vec::new(),
             subquery_depth: 0,
             lenient: false,
@@ -956,15 +958,14 @@ where A: super::TypeCheckAdapter
             };
         }
 
-        let mut arena = CoreExprArena::with_aggregate_function_registry(
-            self.func_ctx.week_start as u64,
-            self.adapter.aggregate_function_registry(),
-            self.name_resolution_ctx,
-        );
+        // The expanded body is bound on its own, see `SqlUdfParameterSubstitution`.
+        let ast_pool = AstPool::new();
+        let mut arena = self.core_expr_arena(&ast_pool);
         let root = arena.lower_ast_expr(&expr)?;
         if !self.lambda_params.is_empty() {
             arena.reject_lambda_body_nodes(0)?;
         }
+        self.resolve_names_here(&mut arena, root);
         let deref!((scalar, data_type)) = self.resolve_checked_core(&arena, root)?;
         let scalar = UDFLambdaCall {
             span,
@@ -975,7 +976,10 @@ where A: super::TypeCheckAdapter
         Ok(Box::new((scalar, data_type)))
     }
 
-    fn resolve_udf_from_cache(&mut self, udf_name: &str) -> Result<Option<UserDefinedFunction>> {
+    pub(super) fn resolve_udf_from_cache(
+        &mut self,
+        udf_name: &str,
+    ) -> Result<Option<UserDefinedFunction>> {
         // A shared binding cache must not grant a capability the adapter lacks.
         let adapter = self.adapter.udf_adapter()?;
         if let Some(udf) = self.bind_context.udf_cache.read().get(udf_name).cloned() {
@@ -1023,7 +1027,7 @@ where A: super::TypeCheckAdapter
 
         let name_resolution_ctx = NameResolutionContext {
             deny_column_reference: false,
-            ..self.name_resolution_ctx.clone()
+            ..self.object_names().clone()
         };
         let mut type_checker = TypeChecker::try_create_with_adapter(
             &mut bind_context,
@@ -1038,7 +1042,8 @@ where A: super::TypeCheckAdapter
         // list is kept rather than turned into one. A UDF called in the body is
         // checked when it is bound.
         type_checker.binding_udf_body = true;
-        let mut arena = type_checker.core_expr_arena();
+        let ast_pool = AstPool::new();
+        let mut arena = type_checker.core_expr_arena(&ast_pool);
         let root = arena.lower_ast_expr(&expr)?;
         if arena.contains_subquery(root) {
             return Err(ErrorCode::SemanticError(format!(
@@ -1057,6 +1062,7 @@ where A: super::TypeCheckAdapter
             arena.reject_lambda_body_nodes(0)?;
             type_checker.lambda_params.push(Vec::new());
         }
+        type_checker.resolve_names_here(&mut arena, root);
         let deref!((scalar, data_type)) = type_checker.resolve_checked_core(&arena, root)?;
 
         // The definition body is resolved with its own `BindContext`, so any runtime
@@ -1541,7 +1547,8 @@ pub(crate) fn sql_udf_aggregates(
     load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
     depth: usize,
 ) -> Result<bool> {
-    let mut arena = CoreExprArena::new(0, name_resolution_ctx);
+    let ast_pool = AstPool::new();
+    let mut arena = CoreExprArena::new(&ast_pool, 0, name_resolution_ctx);
     let root = arena.lower_ast_expr(body)?;
     let mut aggregating = HashSet::new();
     for name in arena.udf_call_names(root) {

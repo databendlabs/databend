@@ -52,6 +52,7 @@ use serde_json::to_string;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::AstPool;
 use super::AuthFunction;
 use super::FullTypeCheckAdapter;
 use super::FullTypeCheckAdapterDependencies;
@@ -374,12 +375,19 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
 
     fn bind_subquery(
         &self,
+        ast_pool: &AstPool,
         parent_context: &BindContext,
         name_resolution_ctx: &NameResolutionContext,
         metadata: MetadataRef,
         subquery: &Query,
     ) -> Result<TypeCheckSubqueryPlan> {
-        self.bind_subquery(parent_context, name_resolution_ctx, metadata, subquery)
+        self.bind_subquery(
+            ast_pool,
+            parent_context,
+            name_resolution_ctx,
+            metadata,
+            subquery,
+        )
     }
 
     fn resolve_namespace_function(&self, function: NamespaceFunction) -> Result<Scalar> {
@@ -533,6 +541,7 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
                 Ok(RawPolicyDef {
                     body: meta.body,
                     args: meta.args,
+                    strict: meta.strict,
                 })
             },
         ))?;

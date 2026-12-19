@@ -737,6 +737,10 @@ impl Settings {
         self.try_set_u64("enable_table_lock", value)
     }
 
+    pub fn get_enable_compatible_masking_policy(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_compatible_masking_policy")? != 0)
+    }
+
     pub fn get_enable_experimental_column_initial_default(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_experimental_column_initial_default")? != 0)
     }

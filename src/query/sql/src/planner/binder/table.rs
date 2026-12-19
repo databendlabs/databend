@@ -61,6 +61,8 @@ use databend_common_users::security_policy_cache::RawPolicyDef;
 use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
 use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
 use databend_storages_common_table_meta::table::ChangeType;
+use derive_visitor::DriveMut;
+use derive_visitor::VisitorMut;
 use log::debug;
 
 use crate::BaseTableColumn;
@@ -592,6 +594,8 @@ impl Binder {
                     Ok(RawPolicyDef {
                         body: meta.body,
                         args: meta.args,
+                        // Only a data mask has a compatible syntax.
+                        strict: true,
                     })
                 },
             )
@@ -615,7 +619,7 @@ impl Binder {
             .zip(arguments.iter())
             .collect();
 
-        let expr = TypeChecker::<()>::clone_expr_with_replacement(&res.expr, |nest_expr| {
+        let expr = clone_expr_with_replacement(&res.expr, |nest_expr| {
             if let Expr::ColumnRef { column, .. } = nest_expr {
                 // Parameter names are normalized to lowercase in row_access_policy.rs
                 // So we need to normalize the lookup key to match
@@ -887,4 +891,26 @@ impl Binder {
             Ok(NavigationPoint::StreamInfo(info))
         })
     }
+}
+
+/// A copy of `original_expr` in which each expression that `replacement_fn`
+/// gives a replacement for is replaced, outermost first.
+fn clone_expr_with_replacement<F>(original_expr: &Expr, replacement_fn: F) -> Result<Expr>
+where F: Fn(&Expr) -> Result<Option<Expr>> {
+    #[derive(VisitorMut)]
+    #[visitor(Expr(enter))]
+    struct ReplacerVisitor<F: Fn(&Expr) -> Result<Option<Expr>>>(F);
+
+    impl<F: Fn(&Expr) -> Result<Option<Expr>>> ReplacerVisitor<F> {
+        fn enter_expr(&mut self, expr: &mut Expr) {
+            let replacement_opt = (self.0)(expr);
+            if let Ok(Some(replacement)) = replacement_opt {
+                *expr = replacement;
+            }
+        }
+    }
+    let mut visitor = ReplacerVisitor(replacement_fn);
+    let mut expr = original_expr.clone();
+    expr.drive_mut(&mut visitor);
+    Ok(expr)
 }

@@ -1303,6 +1303,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_compatible_masking_policy", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Creates masking policies with the compatible syntax, checked as before: the body may name columns that are not its parameters. Disabled by default: the body must read only its parameters.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_experimental_column_initial_default", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Experimental: let ALTER record initial defaults instead of rewriting rows. Older versions misread such tables; enable only after all nodes, including rollback targets, are upgraded.",

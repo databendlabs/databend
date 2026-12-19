@@ -123,6 +123,24 @@ SELECT a + 1 AS k, k + 1, sum(b) AS s, s + 1 FROM (VALUES (1, 3), (1, 4), (2, 5)
 2 3 7 8
 3 4 5 6
 
+# An aggregate in the window of a window function makes its item no key,
+# whether the window is written in place or named.
+query II
+SELECT a, row_number() OVER (ORDER BY sum(b)) FROM (VALUES (1, 10), (1, 20), (2, 5)) t(a, b) GROUP BY ALL ORDER BY a
+----
+1 2
+2 1
+
+query II
+SELECT a, row_number() OVER w FROM (VALUES (1, 10), (1, 20), (2, 5)) t(a, b) GROUP BY ALL WINDOW w AS (ORDER BY sum(b)) ORDER BY a
+----
+1 2
+2 1
+
+# A window function without an aggregate is a key, which cannot be.
+statement error (?s)1065.*GROUP BY items can't contain aggregate functions or window functions
+SELECT a, row_number() OVER w FROM (VALUES (1, 10), (1, 20), (2, 5)) t(a, b) GROUP BY ALL WINDOW w AS (ORDER BY a)
+
 # `b` is the input column, not the alias of the aggregate item.
 query II rowsort
 SELECT sum(a) AS b, b FROM t GROUP BY ALL

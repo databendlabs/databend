@@ -12,25 +12,40 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use databend_common_ast::ast::Expr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FunctionKind;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_meta_app::principal::UDFDefinition;
+use databend_common_meta_app::principal::UserDefinedFunction;
 use unicase::Ascii;
 
+use super::AstPool;
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
+use super::NameEnv;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use super::definition::BindingScope;
+use super::definition::ScopeKind;
+use super::resolve_names::ClauseScope;
+use super::resolve_names::ImplicitParams;
 use super::rewrite_function;
 use crate::BindContext;
 use crate::MetadataRef;
 use crate::NameResolutionContext;
 use crate::binder::AliasLookup;
 use crate::binder::GroupingScopeState;
+use crate::binder::SelectItemId;
+use crate::binder::VisibleAliases;
+use crate::planner::semantic::normalize_identifier;
 use crate::planner::semantic::rewrite_scalar_with_stored_columns;
 use crate::plans::ScalarExpr;
 
@@ -62,19 +77,20 @@ where A: TypeCheckAdapter
     ) -> Result<Self> {
         let func_ctx = adapter.function_context()?;
         let dialect = adapter.sql_dialect()?;
+        let item_values = aliases.values();
         let allow_stored_column_rewrite = adapter.allow_stored_column_rewrite();
         Ok(Self {
             bind_context,
             adapter,
             dialect,
             func_ctx,
-            name_resolution_ctx,
+            session_names: name_resolution_ctx,
             metadata,
             aliases,
+            item_values,
             select_items: None,
             in_aggregate_function: false,
             in_window_function: false,
-            in_masking_policy: false,
             apply_masking_policy: true,
             masking_where_aliases: None,
             resolving_masking_where_aliases: Vec::new(),
@@ -86,6 +102,7 @@ where A: TypeCheckAdapter
             pre_fold_expr_validator: None,
             binding_table_key: false,
             binding_udf_body: false,
+            scope: BindingScope::query(),
             allow_stored_column_rewrite,
             stored_rewrite_depth: 0,
         })
@@ -101,7 +118,7 @@ where A: TypeCheckAdapter
     pub(crate) fn set_masking_where_aliases(
         &mut self,
         arena: &'a CoreExprArena<'a>,
-        aliases: &'a [(String, CoreExprId)],
+        aliases: &'a [(SelectItemId, CoreExprId)],
     ) {
         self.masking_where_aliases = Some((arena, aliases));
     }
@@ -137,11 +154,14 @@ where A: TypeCheckAdapter
         self.binding_table_key = binding;
     }
 
-    pub(super) fn core_expr_arena(&self) -> CoreExprArena<'a> {
+    /// An arena for expressions that this type checker binds, in a statement
+    /// whose pool is `ast_pool`.
+    pub(super) fn core_expr_arena<'p>(&self, ast_pool: &'p AstPool) -> CoreExprArena<'p> {
         CoreExprArena::with_aggregate_function_registry(
+            ast_pool,
             self.func_ctx.week_start as u64,
             self.adapter.aggregate_function_registry(),
-            self.name_resolution_ctx,
+            self.column_names(),
         )
     }
 
@@ -196,7 +216,7 @@ where A: TypeCheckAdapter
 
     pub(super) fn can_rewrite_stored_columns(&self) -> bool {
         if !self.allow_stored_column_rewrite
-            || self.in_masking_policy
+            || matches!(self.scope.kind, ScopeKind::Definition(_))
             || self.binding_table_key
             || self.binding_udf_body
             || self.forbid_virtual_computed_column
@@ -246,8 +266,129 @@ where A: TypeCheckAdapter
 
     #[recursive::recursive]
     pub fn resolve(&mut self, expr: &Expr) -> Result<Box<(ScalarExpr, DataType)>> {
-        let mut arena = self.core_expr_arena();
+        // An expression bound on its own, such as a DDL expression or a
+        // masking policy, has a pool of its own.
+        let ast_pool = AstPool::new();
+        let mut arena = self.core_expr_arena(&ast_pool);
         let root = arena.lower_ast_expr(expr)?;
+        self.resolve_names_here(&mut arena, root);
         self.resolve_checked_core(&arena, root)
+    }
+
+    /// How the names of columns, SELECT aliases and lambda parameters in
+    /// what is being bound are normalized: as the session does for a query,
+    /// as the definition does for its body, see `BindingScope`. A definition
+    /// decides only the names in its own namespace, see `object_names`.
+    pub(super) fn column_names(&self) -> &'a NameResolutionContext {
+        match &self.scope.kind {
+            ScopeKind::Query => self.session_names,
+            ScopeKind::Definition(binding) => binding.signature.names(),
+        }
+    }
+
+    /// How the names of the objects that an expression calls or reads are
+    /// normalized, such as UDFs, sequences and dictionaries, and the body of
+    /// a SQL UDF it calls: as the session does, in the body of a definition
+    /// too. These are names of the catalog, not of the namespace of the
+    /// expression, see `column_names`.
+    pub(super) fn object_names(&self) -> &'a NameResolutionContext {
+        self.session_names
+    }
+
+    /// Run `f`, which binds a node written at `env`, see `NameEnv`.
+    pub(super) fn with_name_env<T>(
+        &mut self,
+        env: Option<&Arc<NameEnv>>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let env = std::mem::replace(&mut self.scope.written_at, env.cloned());
+        let result = f(self);
+        self.scope.written_at = env;
+        result
+    }
+
+    /// Resolve the names under `root`, an expression that this type checker
+    /// binds next, see `resolve_names.rs`. An expression built while binding
+    /// a node resolves its names where the node is written, see `NameEnv`;
+    /// one bound on its own in the clause this type checker binds, with the
+    /// aliases it binds with.
+    pub(super) fn resolve_names_here(&mut self, arena: &mut CoreExprArena<'_>, root: CoreExprId) {
+        let env = match &self.scope.written_at {
+            Some(env) => env.clone(),
+            None => Arc::new(NameEnv {
+                order: self.bind_context.expr_context.name_order(),
+                aliases: self.aliases.visible(),
+                lambda_params: Vec::new(),
+            }),
+        };
+        // An expression built while binding the body of a definition, such
+        // as the expanded body of a SQL UDF that it calls, is in the
+        // definition, see `CoreExprArena::resolve_definition`.
+        if let ScopeKind::Definition(binding) = &self.scope.kind {
+            let signature = binding.signature.clone();
+            let implicit = signature
+                .implicit_names()
+                .map(|names| ImplicitParams::known(names, binding.implicit.clone()));
+            arena.resolve_definition(
+                root,
+                signature.params(),
+                implicit,
+                env.lambda_params.clone(),
+                signature.names(),
+            );
+            return;
+        }
+        arena.lower_window_references(&self.bind_context.window_definitions, self.session_names);
+        // Whether a UDF is a UDAF script decides only which aliases its
+        // arguments see, so it is loaded only where they see some.
+        let sees_aliases = match &env.aliases {
+            VisibleAliases::None => false,
+            VisibleAliases::All => true,
+            VisibleAliases::Items { end, .. } => *end > 0,
+        };
+        let udaf_scripts = if env.order.prefers_aliases() && sees_aliases {
+            self.udaf_scripts_called(arena, root)
+        } else {
+            HashSet::new()
+        };
+        let grouping_aliases = match &self.select_items {
+            Some(items) => items.exprs().group_by_aliases(),
+            None => AliasLookup::all(&[]),
+        };
+        arena.resolve_names(root, &ClauseScope {
+            input: self.bind_context,
+            name_resolution_ctx: self.column_names(),
+            order: env.order,
+            aliases: self.aliases.restrict(&env.aliases),
+            grouping_aliases,
+            udaf_scripts: &udaf_scripts,
+            lambda_params: env.lambda_params.clone(),
+        });
+    }
+
+    /// The UDAF scripts that the expression under `root` calls, by normalized
+    /// name. A UDF that does not load is none: binding the call reports why.
+    fn udaf_scripts_called(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        root: CoreExprId,
+    ) -> HashSet<String> {
+        let names = arena
+            .udf_call_names(root)
+            .into_iter()
+            .map(|name| normalize_identifier(name, self.object_names()).name)
+            .collect::<BTreeSet<_>>();
+        names
+            .into_iter()
+            .filter(|name| {
+                matches!(
+                    self.resolve_udf_from_cache(name),
+                    Ok(Some(UserDefinedFunction {
+                        definition: UDFDefinition::UDAFScript(_),
+                        ..
+                    }))
+                )
+            })
+            .collect()
     }
 }
