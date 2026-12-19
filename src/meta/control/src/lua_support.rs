@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
@@ -37,6 +38,7 @@ use mlua::UserData;
 use mlua::UserDataMethods;
 use mlua::Value;
 use serde::Serialize;
+use serde::Serializer;
 use tokio::time;
 
 use crate::admin::MetaAdminClient;
@@ -296,6 +298,39 @@ where
     }
 }
 
+/// A JSON value that Lua gets with every number as a Lua number.
+///
+/// A dependency turns on serde_json's `arbitrary_precision`, with which a
+/// `serde_json::Number` serializes as a one-entry map: `lua.to_value` of a
+/// `serde_json::Value` would give a table in place of each number. This
+/// serializes a number as an integer when it is one, and as a float otherwise.
+struct LuaJson<V>(V);
+
+impl<V: Borrow<serde_json::Value>> Serialize for LuaJson<V> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde_json::Value as Json;
+
+        match self.0.borrow() {
+            Json::Null => serializer.serialize_unit(),
+            Json::Bool(b) => serializer.serialize_bool(*b),
+            Json::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    serializer.serialize_i64(i)
+                } else if let Some(u) = n.as_u64() {
+                    serializer.serialize_u64(u)
+                } else {
+                    serializer.serialize_f64(n.as_f64().unwrap_or(f64::NAN))
+                }
+            }
+            Json::String(s) => serializer.serialize_str(s),
+            Json::Array(items) => serializer.collect_seq(items.iter().map(LuaJson)),
+            Json::Object(fields) => {
+                serializer.collect_map(fields.iter().map(|(k, v)| (k, LuaJson(v))))
+            }
+        }
+    }
+}
+
 pub struct LuaGrpcClient {
     client: Arc<ClientHandle<DatabendRuntime>>,
 }
@@ -352,7 +387,10 @@ impl UserData for LuaAdminClient {
         });
 
         methods.add_async_method("status", |lua, this, ()| async move {
-            lua_call(&lua, "Admin API error", || this.client.status()).await
+            lua_call(&lua, "Admin API error", || async {
+                this.client.status().await.map(LuaJson)
+            })
+            .await
         });
 
         methods.add_async_method("transfer_leader", |lua, this, to: Option<u64>| async move {
@@ -723,6 +761,50 @@ pub async fn run_lua_script_with_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lua gets every number of a JSON value as a number, with or without
+    /// serde_json's `arbitrary_precision`.
+    #[test]
+    fn test_lua_json_numbers() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let json = serde_json::json!({
+            "id": 1,
+            "big": u64::MAX,
+            "negative": -2,
+            "ratio": 0.5,
+            "leader": null,
+            "voters": [{"id": 3}],
+        });
+        lua.globals()
+            .set("status", lua.to_value(&LuaJson(&json))?)?;
+        lua.globals().set("null", lua.null())?;
+
+        let checks: Vec<String> = lua
+            .load(
+                r#"
+                return {
+                    math.type(status.id) .. " " .. status.id,
+                    math.type(status.big),
+                    math.type(status.negative) .. " " .. status.negative,
+                    math.type(status.ratio) .. " " .. status.ratio,
+                    tostring(status.leader == null),
+                    math.type(status.voters[1].id) .. " " .. status.voters[1].id,
+                }
+                "#,
+            )
+            .set_name("test_lua_json_numbers")
+            .eval()?;
+
+        assert_eq!(checks, vec![
+            "integer 1",
+            "float",
+            "integer -2",
+            "float 0.5",
+            "true",
+            "integer 3",
+        ]);
+        Ok(())
+    }
 
     #[test]
     fn test_grpc_client_options_inherit_auth() -> anyhow::Result<()> {
