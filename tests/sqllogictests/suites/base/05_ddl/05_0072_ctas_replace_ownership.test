@@ -1,0 +1,56 @@
+statement ok
+CREATE ROLE ctas_old_role
+
+statement ok
+CREATE TABLE ctas_owned AS SELECT 1 AS x
+
+statement ok
+GRANT OWNERSHIP ON ctas_owned TO ROLE ctas_old_role
+
+# A failed pipeline must leave the visible table and its owner intact.
+statement error divided by zero
+CREATE OR REPLACE TABLE ctas_owned AS SELECT 1 DIV number AS x FROM numbers(2)
+
+query T
+SELECT owner FROM system.tables WHERE database = current_database() AND name = 'ctas_owned'
+----
+ctas_old_role
+
+statement ok
+CREATE OR REPLACE TABLE ctas_owned AS SELECT 2 AS x
+
+query I
+SELECT count(*) FROM show_grants('role', 'ctas_old_role') WHERE privileges = 'OWNERSHIP'
+----
+0
+
+query I
+SELECT count(*) FROM system.tables WHERE database = current_database() AND name = 'ctas_owned' AND owner = current_role()
+----
+1
+
+# Moving the replacement makes the old ID restorable, but not its old ownership.
+statement ok
+ALTER TABLE ctas_owned RENAME TO ctas_owned_new
+
+statement ok
+UNDROP TABLE ctas_owned
+
+query I
+SELECT x FROM ctas_owned
+----
+1
+
+query I
+SELECT count(*) FROM system.tables WHERE database = current_database() AND name = 'ctas_owned' AND owner IS NULL
+----
+1
+
+statement ok
+DROP TABLE ctas_owned
+
+statement ok
+DROP TABLE ctas_owned_new
+
+statement ok
+DROP ROLE ctas_old_role

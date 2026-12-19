@@ -86,7 +86,7 @@ impl OwnershipObject {
     // Thus we follow the same rule, if catalog is `"default"`, we don't encode it.
     //
     // This issue is introduced in https://github.com/drmingdrmer/databend/blob/7681763dc54306e55b5e0326af0510292d244be3/src/query/management/src/role/role_mgr.rs#L86
-    const DEFAULT_CATALOG: &'static str = "default";
+    pub const DEFAULT_CATALOG: &'static str = "default";
 }
 
 impl fmt::Display for OwnershipObject {

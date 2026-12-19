@@ -702,6 +702,8 @@ pub struct CommitTableMetaReq {
     pub db_id: MetaId,
     pub table_id: MetaId,
     pub prev_table_id: Option<MetaId>,
+    /// Revoke ownership of the visible table replaced by this commit, if any.
+    pub revoke_previous_ownership: bool,
     pub orphan_table_name: Option<String>,
 }
 

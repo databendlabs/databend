@@ -51,6 +51,8 @@ use databend_common_meta_app::data_mask::MaskPolicyTableId;
 use databend_common_meta_app::data_mask::MaskPolicyTableIdIdent;
 use databend_common_meta_app::id_generator::IdGenerator;
 use databend_common_meta_app::principal::AutoIncrementKey;
+use databend_common_meta_app::principal::OwnershipObject;
+use databend_common_meta_app::principal::TenantOwnershipObjectIdent;
 use databend_common_meta_app::row_access_policy::RowAccessPolicyTableId;
 use databend_common_meta_app::row_access_policy::RowAccessPolicyTableIdIdent;
 use databend_common_meta_app::row_access_policy::row_access_policy_table_id_ident::RowAccessPolicyIdTableId;
@@ -1477,6 +1479,20 @@ where
                     txn_req
                         .condition
                         .push(txn_cond_seq(&visible_table_id, Eq, previous.seq));
+
+                    // The history tail alone can refer to an already dropped table.
+                    if req.revoke_previous_ownership {
+                        let owner = TenantOwnershipObjectIdent::new(
+                            &tenant_dbname_tbname.tenant,
+                            OwnershipObject::Table {
+                                // Only the default catalog stages CTAS here; external catalogs commit directly.
+                                catalog_name: OwnershipObject::DEFAULT_CATALOG.to_string(),
+                                db_id,
+                                table_id: visible_table_id.table_id,
+                            },
+                        );
+                        txn_req.if_then.push(txn_del(&owner));
+                    }
                 }
 
                 // undrop a table with no drop_on time
