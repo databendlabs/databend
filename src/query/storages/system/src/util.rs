@@ -135,7 +135,7 @@ pub fn should_use_optimized_visibility_path(db_count: usize, table_count: usize)
 }
 
 /// Unified visibility checker strategy.
-enum VisibilityStrategy {
+pub(crate) enum VisibilityStrategy {
     /// No permission check (external catalogs)
     NoCheck,
     /// Preloaded ownership checker (for list all queries)
@@ -163,13 +163,13 @@ enum VisibilityStrategy {
 /// * `filtered_table_names` - Table names from filter (empty = list all)
 ///
 /// # Returns
-/// Vector of (db_name, db_id, visible_tables)
-pub async fn collect_visible_tables(
+/// Visible tables and the strategy to reuse for related tables such as stream sources.
+pub(crate) async fn collect_visible_tables(
     ctx: &Arc<dyn TableContext>,
     catalog: &Arc<dyn Catalog>,
     filtered_db_names: &[String],
     filtered_table_names: &[String],
-) -> Result<Vec<DatabaseWithTables>> {
+) -> Result<(Vec<DatabaseWithTables>, VisibilityStrategy)> {
     let tenant = ctx.get_tenant();
 
     // Determine visibility strategy
@@ -248,7 +248,7 @@ pub async fn collect_visible_tables(
         }
     }
 
-    Ok(result)
+    Ok((result, strategy))
 }
 
 /// Check if database is visible based on strategy.
@@ -274,7 +274,7 @@ fn is_database_visible(
 }
 
 /// Filter visible tables based on strategy.
-async fn filter_visible_tables(
+pub(crate) async fn filter_visible_tables(
     strategy: &VisibilityStrategy,
     catalog_name: &str,
     db_name: &str,

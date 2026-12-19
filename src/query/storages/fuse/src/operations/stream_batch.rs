@@ -31,6 +31,7 @@ use futures::TryStreamExt;
 use log::warn;
 use opendal::EntryMode;
 
+use super::SnapshotSchema;
 use super::changes::estimate_change_rows;
 use crate::FUSE_TBL_SNAPSHOT_PREFIX;
 use crate::FuseTable;
@@ -172,6 +173,10 @@ impl FuseTable {
     ///
     /// The limit is a hint: a single commit larger than it is selected so the consumer can always
     /// make progress. Snapshot selection is shared by STREAM and materialized-view refresh.
+    ///
+    /// With `SnapshotSchema::Current`, the returned table reads the snapshot with the current schema
+    /// and policies, so a stream returns the same columns with or without a batch. Otherwise it
+    /// takes the schema recorded in the snapshot, as time travel does.
     pub async fn find_stream_batch_snapshot(
         &self,
         base_location: Option<&String>,
@@ -179,6 +184,7 @@ impl FuseTable {
         batch_limit: u64,
         enable_snapshot_forward_scan: bool,
         s3_storage_class: S3StorageClass,
+        schema: SnapshotSchema,
     ) -> Result<Option<(Arc<FuseTable>, u64)>> {
         let base_snapshot = match base_location {
             Some(location) => Some(self.changes_read_offset_snapshot(location).await?),
@@ -249,8 +255,13 @@ impl FuseTable {
                 let source_seq = snapshot
                     .prev_table_seq
                     .map_or(self.get_table_info().ident.seq, |seq| seq + 1);
-                self.load_table_by_snapshot(snapshot.as_ref(), format_version, s3_storage_class)
-                    .map(|table| (table, source_seq))
+                self.load_snapshot_table(
+                    snapshot.as_ref(),
+                    format_version,
+                    s3_storage_class,
+                    schema,
+                )
+                .map(|table| (table, source_seq))
             })
             .transpose()
     }

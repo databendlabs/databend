@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_catalog::catalog::Catalog;
@@ -44,9 +45,12 @@ use log::warn;
 use crate::generate_default_catalog_meta;
 use crate::table::AsyncOneBlockSystemTable;
 use crate::table::AsyncSystemTable;
+use crate::util::DatabaseWithTables;
+use crate::util::VisibilityStrategy;
 use crate::util::collect_visible_tables;
 use crate::util::disable_catalog_refresh;
 use crate::util::extract_leveled_strings;
+use crate::util::filter_visible_tables;
 
 pub struct ColumnsTable {
     table_info: TableInfo,
@@ -178,11 +182,12 @@ impl ColumnsTable {
         push_downs: Option<PushDownInfo>,
         catalog: &Arc<dyn Catalog>,
     ) -> Result<Vec<TableColumnInfo>> {
-        let database_and_tables = dump_tables(&ctx, push_downs, catalog).await?;
-
-        let mut rows: Vec<TableColumnInfo> = vec![];
-        for (database, tables) in database_and_tables {
-            for table in tables {
+        let (databases, strategy) = dump_tables(&ctx, push_downs, catalog).await?;
+        let sources = collect_visible_stream_sources(&ctx, catalog, &strategy, &databases).await?;
+        let mut rows = Vec::new();
+        for db in databases {
+            let database = db.name;
+            for table in db.tables {
                 match table.engine() {
                     VIEW_ENGINE => {
                         let fields = if let Some(query) = table.options().get(QUERY) {
@@ -215,25 +220,16 @@ impl ColumnsTable {
                         }
                     }
                     STREAM_ENGINE => {
-                        let stream = StreamTable::try_from_table(table.as_ref())?;
-                        match stream.source_table(ctx.clone()).await {
-                            Ok(source_table) => {
-                                for field in source_table.schema().fields() {
-                                    rows.push(TableColumnInfo {
-                                        database_name: database.clone(),
-                                        table_name: table.name().into(),
-                                        column: field.clone(),
-                                        column_comment: "".to_string(),
-                                    })
-                                }
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "failed to get columns for {}: {}",
-                                    table.get_table_info().desc,
-                                    e
-                                );
-                            }
+                        let Some(source) = sources.get(&table.get_id()) else {
+                            continue;
+                        };
+                        for field in source.schema().fields() {
+                            rows.push(TableColumnInfo {
+                                database_name: database.clone(),
+                                table_name: table.name().into(),
+                                column: field.clone(),
+                                column_comment: String::new(),
+                            });
                         }
                     }
                     _ => {
@@ -265,11 +261,70 @@ impl ColumnsTable {
     }
 }
 
+/// Returns the visible base table of each stream, by stream ID. Each stream's offset is
+/// validated, and visibility is checked once per distinct base table.
+async fn collect_visible_stream_sources(
+    ctx: &Arc<dyn TableContext>,
+    catalog: &Arc<dyn Catalog>,
+    strategy: &VisibilityStrategy,
+    databases: &[DatabaseWithTables],
+) -> Result<HashMap<u64, Arc<dyn Table>>> {
+    #[derive(Default)]
+    struct Sources {
+        tables: Vec<Arc<dyn Table>>,
+        stream_ids: HashMap<u64, Vec<u64>>,
+    }
+    let mut groups = HashMap::<(String, u64), Sources>::new();
+    for table in databases.iter().flat_map(|db| &db.tables) {
+        if table.engine() != STREAM_ENGINE {
+            continue;
+        }
+        let stream = StreamTable::try_from_table(table.as_ref())?;
+        let (source, name, id) = match stream
+            .source_table_with_database(ctx.clone(), catalog.as_ref())
+            .await
+        {
+            Ok(source) => source,
+            Err(e) => {
+                warn!(
+                    "failed to get columns for {}: {}",
+                    table.get_table_info().desc,
+                    e
+                );
+                continue;
+            }
+        };
+
+        let group = groups.entry((name, id)).or_default();
+        group
+            .stream_ids
+            .entry(source.get_id())
+            .or_insert_with(|| {
+                group.tables.push(source);
+                Vec::new()
+            })
+            .push(table.get_id());
+    }
+
+    let catalog_name = catalog.name();
+    let mut visible = HashMap::new();
+    for ((name, id), group) in groups {
+        let tables =
+            filter_visible_tables(strategy, &catalog_name, &name, id, group.tables).await?;
+        for source in tables {
+            for &stream_id in &group.stream_ids[&source.get_id()] {
+                visible.insert(stream_id, source.clone());
+            }
+        }
+    }
+    Ok(visible)
+}
+
 pub(crate) async fn dump_tables(
     ctx: &Arc<dyn TableContext>,
     push_downs: Option<PushDownInfo>,
     catalog: &Arc<dyn Catalog>,
-) -> Result<Vec<(String, Vec<Arc<dyn Table>>)>> {
+) -> Result<(Vec<DatabaseWithTables>, VisibilityStrategy)> {
     // An ATTACH table's current schema only exists in its source storage. Use the original catalog
     // when freshness is requested; otherwise avoid remote storage access and use the schema kept
     // in the meta server.
@@ -284,15 +339,7 @@ pub(crate) async fn dump_tables(
     let func_ctx = ctx.get_function_context()?;
     let (filtered_db_names, filtered_table_names) = extract_filters(&push_downs, &func_ctx)?;
 
-    // Use unified visibility collection from util.rs
-    let db_with_tables =
-        collect_visible_tables(ctx, &catalog, &filtered_db_names, &filtered_table_names).await?;
-
-    // Convert to the expected return format.
-    Ok(db_with_tables
-        .into_iter()
-        .map(|db| (db.name, db.tables))
-        .collect())
+    collect_visible_tables(ctx, &catalog, &filtered_db_names, &filtered_table_names).await
 }
 
 fn extract_filters(

@@ -45,6 +45,7 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
 use databend_common_storage::StorageMetrics;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::operations::SnapshotSchema;
 use databend_common_storages_fuse::operations::StreamBacklog;
 use databend_storages_common_table_meta::table::ChangeType;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
@@ -74,15 +75,24 @@ impl StreamTable {
         }))
     }
 
-    pub fn create(
-        info: TableInfo,
+    /// Bind the stream to the current schema and policies, even when reading an older batch.
+    pub fn bind_source(
+        &self,
+        source: Arc<dyn Table>,
         max_batch_size: Option<u64>,
-        source_table: Option<Arc<dyn Table>>,
     ) -> Arc<dyn Table> {
-        Arc::new(StreamTable {
+        let mut info = self.info.clone();
+        let meta = &source.get_table_info().meta;
+        info.meta.schema = source.schema();
+        info.meta.column_mask_policy = meta.column_mask_policy.clone();
+        info.meta.column_mask_policy_columns_ids = meta.column_mask_policy_columns_ids.clone();
+        info.meta.masking_where_use_unmasked_value = meta.masking_where_use_unmasked_value.clone();
+        info.meta.row_access_policy = meta.row_access_policy.clone();
+        info.meta.row_access_policy_columns_ids = meta.row_access_policy_columns_ids.clone();
+        Arc::new(Self {
             info,
             max_batch_size,
-            source_table,
+            source_table: Some(source),
         })
     }
 
@@ -104,6 +114,25 @@ impl StreamTable {
     }
 
     pub async fn source_table(&self, ctx: Arc<dyn TableContext>) -> Result<Arc<dyn Table>> {
+        self.resolve_source(ctx, None).await
+    }
+
+    /// Resolve the database once for both the table lookup and column visibility checks.
+    pub async fn source_table_with_database(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        catalog: &dyn Catalog,
+    ) -> Result<(Arc<dyn Table>, String, u64)> {
+        let (name, id) = self.source_database(catalog, &ctx.get_tenant()).await?;
+        let source = self.resolve_source(ctx, Some(&name)).await?;
+        Ok((source, name, id))
+    }
+
+    async fn resolve_source(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        database: Option<&str>,
+    ) -> Result<Arc<dyn Table>> {
         if self.source_shared_database_id()?.is_some() {
             LicenseManagerSwitch::instance()
                 .check_enterprise_enabled(ctx.get_license_key(), Feature::DataSharing)?;
@@ -122,28 +151,36 @@ impl StreamTable {
         } else {
             let catalog = ctx.get_catalog(self.info.catalog()).await?;
             let source_table_name = self.source_table_name(catalog.as_ref()).await?;
-            let source_database_name = self
-                .source_database_name(catalog.as_ref(), &ctx.get_tenant())
-                .await?;
-            ctx.get_table(
-                self.info.catalog(),
-                &source_database_name,
-                &source_table_name,
-            )
-            .await?
+            let resolved;
+            let database = match database {
+                Some(name) => name,
+                None => {
+                    resolved = self
+                        .source_database_name(catalog.as_ref(), &ctx.get_tenant())
+                        .await?;
+                    &resolved
+                }
+            };
+            ctx.get_table(self.info.catalog(), database, &source_table_name)
+                .await?
         };
 
-        let desc = &source.get_table_info().desc;
-        if source.get_table_info().ident.table_id != self.source_table_id()? {
+        self.check_source_id(source.as_ref())?;
+        let fuse_table = FuseTable::try_from_table(source.as_ref())?;
+        fuse_table.check_changes_valid(&source.get_table_info().desc, self.offset()?)?;
+        Ok(source)
+    }
+
+    fn check_source_id(&self, source: &dyn Table) -> Result<()> {
+        // A dropped table's name may have been reused.
+        if source.get_id() != self.source_table_id()? {
             return Err(ErrorCode::IllegalStream(format!(
                 "Base table {} dropped, cannot read from stream {}",
-                desc, self.info.desc,
+                source.get_table_info().desc,
+                self.info.desc,
             )));
         }
-
-        let fuse_table = FuseTable::try_from_table(source.as_ref())?;
-        fuse_table.check_changes_valid(desc, self.offset()?)?;
-        Ok(source)
+        Ok(())
     }
 
     pub async fn navigate_within_batch_limit(
@@ -153,21 +190,13 @@ impl StreamTable {
         enable_snapshot_forward_scan: bool,
         s3_storage_class: S3StorageClass,
     ) -> Result<Arc<dyn Table>> {
-        let stream_desc = &self.info.desc;
+        self.check_source_id(source.as_ref())?;
         let Some(batch_limit) = batch_limit else {
             return Ok(source);
         };
 
-        let source_desc = &source.get_table_info().desc;
-        if source.get_table_info().ident.table_id != self.source_table_id()? {
-            return Err(ErrorCode::IllegalStream(format!(
-                "Base table {} dropped, cannot read from stream {}",
-                source_desc, stream_desc,
-            )));
-        }
-
         let fuse_table = FuseTable::try_from_table(source.as_ref())?;
-        fuse_table.check_changes_valid(source_desc, self.offset()?)?;
+        fuse_table.check_changes_valid(&source.get_table_info().desc, self.offset()?)?;
 
         let Some((batch_table, _)) = fuse_table
             .find_stream_batch_snapshot(
@@ -176,6 +205,7 @@ impl StreamTable {
                 batch_limit,
                 enable_snapshot_forward_scan,
                 s3_storage_class,
+                SnapshotSchema::Current,
             )
             .await?
         else {
@@ -281,6 +311,14 @@ impl StreamTable {
         catalog: &dyn Catalog,
         tenant: &Tenant,
     ) -> Result<String> {
+        Ok(self.source_database(catalog, tenant).await?.0)
+    }
+
+    async fn source_database(
+        &self,
+        catalog: &dyn Catalog,
+        tenant: &Tenant,
+    ) -> Result<(String, u64)> {
         let source_db_id = self.source_database_id(catalog).await?;
         let name = catalog.get_db_name_by_id(source_db_id).await?;
         if self.source_shared_database_id()?.is_some() {
@@ -294,7 +332,7 @@ impl StreamTable {
                 )));
             }
         }
-        Ok(name)
+        Ok((name, source_db_id))
     }
 
     #[async_backtrace::framed]
