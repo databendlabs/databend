@@ -702,6 +702,14 @@ pub struct CommitTableMetaReq {
     pub db_id: MetaId,
     pub table_id: MetaId,
     pub prev_table_id: Option<MetaId>,
+    /// Catalog of the visible table replaced by this commit, which is dropped like the
+    /// table replaced by CREATE OR REPLACE, revoking its ownership.
+    ///
+    /// Same convention as `CreateTableReq::catalog_name`: set only for CREATE OR REPLACE.
+    /// A visible table at commit time does not imply a replace: a concurrent UNDROP can
+    /// restore the history tail without changing the history list, so `prev_table_id`
+    /// still matches and a plain CREATE commits.
+    pub catalog_name: Option<String>,
     pub orphan_table_name: Option<String>,
 }
 

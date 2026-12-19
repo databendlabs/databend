@@ -1477,6 +1477,32 @@ where
                     txn_req
                         .condition
                         .push(txn_cond_seq(&visible_table_id, Eq, previous.seq));
+
+                    // The history tail alone can refer to an already dropped table.
+                    // Do not infer a replace from the visible table: see
+                    // `CommitTableMetaReq::catalog_name`.
+                    if req.catalog_name.is_some() {
+                        // Drop the replaced table as CREATE OR REPLACE does in `create_table`.
+                        // `TableEngineMismatch` above rules out replacing a materialized view,
+                        // so `mv_changes` stays empty and no source MV count needs rewriting.
+                        let mut mv_changes = MVSourceChanges::default();
+                        construct_drop_table_txn_operations(
+                            self,
+                            tenant_dbname_tbname.table_name.clone(),
+                            &tenant_dbname_tbname.tenant,
+                            req.catalog_name.clone(),
+                            VersionedTable {
+                                id: visible_table_id,
+                                meta: previous,
+                            },
+                            db_id,
+                            true,
+                            false,
+                            &mut txn_req,
+                            &mut mv_changes,
+                        )
+                        .await?;
+                    }
                 }
 
                 // undrop a table with no drop_on time

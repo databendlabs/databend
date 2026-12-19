@@ -1495,10 +1495,11 @@ async fn test_vacuum_drop_create_or_replace_impl(vacuum_stmts: &[&str]) -> anyho
     let items = meta.list_kv_collect(ListOptions::unlimited(prefix)).await?;
     assert_eq!(items.len(), 6);
 
-    // there should be ownerships for 2 db ids and 5 table ids, one of the ownership is revoked by drop table
+    // there should be ownerships for 2 db ids and 1 table id: CREATE OR REPLACE revokes the
+    // replaced table's ownership, and DROP TABLE revokes db2.t1's
     let prefix = "__fd_object_owners";
     let items = meta.list_kv_collect(ListOptions::unlimited(prefix)).await?;
-    assert_eq!(items.len(), 7);
+    assert_eq!(items.len(), 3);
 
     for sql in vacuum_stmts {
         fixture.execute_command(sql).await?;
