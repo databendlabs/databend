@@ -1044,7 +1044,7 @@ REFRESH VIRTUAL COLUMN ON t_s1_stored_vc
 0
 
 statement ok
-ALTER TABLE t_s1_stored_vc ADD COLUMN v_obj VARIANT AS (object_construct('k', id * 10)) STORED
+ALTER TABLE t_s1_stored_vc ADD COLUMN v_obj VARIANT NOT NULL AS (object_construct('k', id * 10)) STORED
 
 query I
 REFRESH STORED COLUMN v_obj ON t_s1_stored_vc
