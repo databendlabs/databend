@@ -1,5 +1,26 @@
 statement ok
+DROP TABLE IF EXISTS ctas_owned
+
+statement ok
+DROP TABLE IF EXISTS ctas_owned_new
+
+statement ok
+DROP TABLE IF EXISTS clone_owned
+
+statement ok
+DROP TABLE IF EXISTS clone_src
+
+statement ok
+DROP ROLE IF EXISTS ctas_old_role
+
+statement ok
+DROP TAG IF EXISTS ctas_replace_tag
+
+statement ok
 CREATE ROLE ctas_old_role
+
+statement ok
+CREATE TAG ctas_replace_tag
 
 statement ok
 CREATE TABLE ctas_owned AS SELECT 1 AS x
@@ -7,7 +28,10 @@ CREATE TABLE ctas_owned AS SELECT 1 AS x
 statement ok
 GRANT OWNERSHIP ON ctas_owned TO ROLE ctas_old_role
 
-# A failed pipeline must leave the visible table and its owner intact.
+statement ok
+ALTER TABLE ctas_owned SET TAG ctas_replace_tag = 'old'
+
+# A failed pipeline must leave the visible table, its owner and its tag intact.
 statement error divided by zero
 CREATE OR REPLACE TABLE ctas_owned AS SELECT 1 DIV number AS x FROM numbers(2)
 
@@ -15,6 +39,11 @@ query T
 SELECT owner FROM system.tables WHERE database = current_database() AND name = 'ctas_owned'
 ----
 ctas_old_role
+
+query I
+SELECT count(*) FROM TAG_REFERENCES('ctas_owned', 'TABLE')
+----
+1
 
 statement ok
 CREATE OR REPLACE TABLE ctas_owned AS SELECT 2 AS x
@@ -29,7 +58,8 @@ SELECT count(*) FROM system.tables WHERE database = current_database() AND name 
 ----
 1
 
-# Moving the replacement makes the old ID restorable, but not its old ownership.
+# Moving the replacement makes the old ID restorable, but not its old ownership or tags,
+# as for a table replaced by CREATE OR REPLACE without AS SELECT.
 statement ok
 ALTER TABLE ctas_owned RENAME TO ctas_owned_new
 
@@ -45,6 +75,11 @@ query I
 SELECT count(*) FROM system.tables WHERE database = current_database() AND name = 'ctas_owned' AND owner IS NULL
 ----
 1
+
+query I
+SELECT count(*) FROM TAG_REFERENCES('ctas_owned', 'TABLE')
+----
+0
 
 statement ok
 DROP TABLE ctas_owned
@@ -94,3 +129,6 @@ DROP TABLE clone_src
 
 statement ok
 DROP ROLE ctas_old_role
+
+statement ok
+DROP TAG ctas_replace_tag

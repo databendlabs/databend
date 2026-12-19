@@ -51,8 +51,6 @@ use databend_common_meta_app::data_mask::MaskPolicyTableId;
 use databend_common_meta_app::data_mask::MaskPolicyTableIdIdent;
 use databend_common_meta_app::id_generator::IdGenerator;
 use databend_common_meta_app::principal::AutoIncrementKey;
-use databend_common_meta_app::principal::OwnershipObject;
-use databend_common_meta_app::principal::TenantOwnershipObjectIdent;
 use databend_common_meta_app::row_access_policy::RowAccessPolicyTableId;
 use databend_common_meta_app::row_access_policy::RowAccessPolicyTableIdIdent;
 use databend_common_meta_app::row_access_policy::row_access_policy_table_id_ident::RowAccessPolicyIdTableId;
@@ -1483,16 +1481,33 @@ where
                     // The history tail alone can refer to an already dropped table.
                     // Do not infer a replace from the visible table: see
                     // `CommitTableMetaReq::catalog_name`.
-                    if let Some(catalog_name) = &req.catalog_name {
-                        let owner = TenantOwnershipObjectIdent::new(
+                    if req.catalog_name.is_some() {
+                        // Drop the replaced table as CREATE OR REPLACE does in `create_table`.
+                        let mut mv_changes = MVSourceChanges::default();
+                        construct_drop_table_txn_operations(
+                            self,
+                            tenant_dbname_tbname.table_name.clone(),
                             &tenant_dbname_tbname.tenant,
-                            OwnershipObject::Table {
-                                catalog_name: catalog_name.clone(),
-                                db_id,
-                                table_id: visible_table_id.table_id,
+                            req.catalog_name.clone(),
+                            VersionedTable {
+                                id: visible_table_id,
+                                meta: previous,
                             },
-                        );
-                        txn_req.if_then.push(txn_del(&owner));
+                            db_id,
+                            true,
+                            false,
+                            &mut txn_req,
+                            &mut mv_changes,
+                        )
+                        .await?;
+                        put_source_table_metas(
+                            self,
+                            &tenant_dbname_tbname.tenant,
+                            None,
+                            &mv_changes,
+                            &mut txn_req,
+                        )
+                        .await?;
                     }
                 }
 
