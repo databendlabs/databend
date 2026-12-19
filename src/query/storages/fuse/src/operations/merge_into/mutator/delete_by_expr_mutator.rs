@@ -30,8 +30,6 @@ pub struct DeleteByExprMutator {
     row_id_idx: usize,
     func_ctx: FunctionContext,
     origin_input_columns: usize,
-    // if use target_build_optimization, we don't need to give row ids to `matched mutator`
-    target_build_optimization: bool,
 }
 
 impl DeleteByExprMutator {
@@ -40,14 +38,12 @@ impl DeleteByExprMutator {
         func_ctx: FunctionContext,
         row_id_idx: usize,
         origin_input_columns: usize,
-        target_build_optimization: bool,
     ) -> Self {
         Self {
             expr,
             row_id_idx,
             func_ctx,
             origin_input_columns,
-            target_build_optimization,
         }
     }
 
@@ -74,14 +70,10 @@ impl DeleteByExprMutator {
     }
 
     pub(crate) fn get_row_id_block(&self, block: DataBlock) -> DataBlock {
-        if self.target_build_optimization {
-            DataBlock::empty()
-        } else {
-            DataBlock::new(
-                vec![block.get_by_offset(self.row_id_idx).clone()],
-                block.num_rows(),
-            )
-        }
+        DataBlock::new(
+            vec![block.get_by_offset(self.row_id_idx).clone()],
+            block.num_rows(),
+        )
     }
 
     fn get_result_block(

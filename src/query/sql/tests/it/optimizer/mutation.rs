@@ -244,7 +244,6 @@ async fn test_mutation_preparation() -> Result<()> {
                         .iter()
                         .all(|action| action.update.is_none())
                 );
-                assert!(!mutation.can_try_update_column_only);
             }
             if expected.local_retry && distributed {
                 assert!(

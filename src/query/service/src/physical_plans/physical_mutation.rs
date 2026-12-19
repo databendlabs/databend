@@ -42,12 +42,9 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
 use databend_common_meta_app::schema::TableInfo;
-use databend_common_pipeline::basic::create_resize_item;
-use databend_common_pipeline::core::InputPort;
-use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
+use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Pipeline;
-use databend_common_pipeline_transforms::create_dummy_item;
 use databend_common_sql::BindContext;
 use databend_common_sql::ColumnBindingBuilder;
 use databend_common_sql::ColumnEntry;
@@ -75,7 +72,6 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformMatchedBlockMutation;
 use databend_common_storages_fuse::operations::TransformMatchedBlockPrefetch;
 use databend_common_storages_fuse::operations::TransformMatchedBlockUpload;
-use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::compute_matched_prefetch_width;
 use databend_common_storages_fuse::operations::compute_matched_upload_width;
 use databend_storages_common_table_meta::meta::Location;
@@ -213,7 +209,6 @@ pub struct Mutation {
     pub target_table_index: usize,
     pub need_match: bool,
     pub distributed: bool,
-    pub target_build_optimization: bool,
     pub table_meta_timestamps: TableMetaTimestamps,
 }
 
@@ -260,7 +255,6 @@ impl IPhysicalPlan for Mutation {
             target_table_index: self.target_table_index,
             need_match: self.need_match,
             distributed: self.distributed,
-            target_build_optimization: self.target_build_optimization,
             table_meta_timestamps: self.table_meta_timestamps,
         })
     }
@@ -271,101 +265,59 @@ impl IPhysicalPlan for Mutation {
         let tbl = builder
             .ctx
             .build_table_by_table_info(&self.table_info, None)?;
-
         let table = FuseTable::try_from_table(tbl.as_ref())?;
-        let block_thresholds = table.get_block_thresholds();
 
-        let input_schema =
-            DataSchema::from(&table.schema_with_stream().remove_virtual_computed_fields()).into();
-        let cluster_stats_gen =
-            table.get_cluster_stats_gen(builder.ctx.clone(), 0, block_thresholds, input_schema)?;
-
-        let max_threads = builder.settings.get_max_threads()? as usize;
-
-        // For row_id port, create rowid_aggregate_mutator
-        // For matched data port and unmatched port, do serialize
-        let serialize_len = match self.strategy {
-            MutationStrategy::NotMatchedOnly => builder.main_pipeline.output_len(),
-            MutationStrategy::MixedMatched | MutationStrategy::MatchedOnly => {
-                // remove row id port
-                builder.main_pipeline.output_len() - 1
-            }
-            MutationStrategy::Direct => unreachable!(),
-        };
-
-        // 1. Fill default and computed columns
-        builder.build_fill_columns_in_merge_into(
-            tbl.clone(),
-            serialize_len,
-            self.need_match,
-            self.unmatched.clone(),
-        )?;
-
-        // 2. Add cluster‘s blocksort if it's a cluster table
-        builder.build_compact_and_cluster_sort_in_merge_into(
-            table,
-            self.need_match,
-            serialize_len,
-            block_thresholds,
-        )?;
-
-        let mut pipe_items = Vec::with_capacity(builder.main_pipeline.output_len());
-
-        // 3.1 Add rowid_aggregate_mutator for row_id port
-        if self.need_match {
-            pipe_items.push(table.rowid_aggregate_mutator(
-                builder.ctx.clone(),
-                cluster_stats_gen.clone(),
-                self.segments.clone(),
-                false,
-                self.table_meta_timestamps,
-            )?);
-        }
-
-        // 3.2 Add serialize_block_transform for data port
-        for _ in 0..serialize_len {
-            let serialize_block_transform = TransformSerializeBlock::try_create(
-                builder.ctx.clone(),
-                InputPort::create(),
-                OutputPort::create(),
-                table,
-                cluster_stats_gen.clone(),
-                MutationKind::MergeInto,
+        // The input holds the `_row_id`s of the matched rows on output 0, unless the MERGE has
+        // NOT MATCHED clauses only, and the rows to write on the other outputs.
+        let data_start = usize::from(self.need_match);
+        let output_len = builder.main_pipeline.output_len();
+        if data_start < output_len {
+            builder.build_mutation_append(
+                &tbl,
+                data_start..output_len,
+                &self.unmatched,
                 self.table_meta_timestamps,
             )?;
-            pipe_items.push(serialize_block_transform.into_pipe_item());
+        }
+        if !self.need_match {
+            return Ok(());
         }
 
-        let output_len = pipe_items.iter().map(|item| item.outputs_port.len()).sum();
-        builder.main_pipeline.add_pipe(Pipe::create(
-            builder.main_pipeline.output_len(),
-            output_len,
-            pipe_items,
-        ));
-
-        if self.need_match {
-            let max_io = builder.settings.get_max_storage_io_requests()? as usize;
+        // Rewrite the target blocks without the updated and deleted rows.
+        let block_thresholds = table.get_block_thresholds();
+        let stored_schema =
+            DataSchema::from(&table.schema_with_stream().remove_virtual_computed_fields()).into();
+        let cluster_stats_gen =
+            table.get_cluster_stats_gen(builder.ctx.clone(), 0, block_thresholds, stored_schema)?;
+        let aggregator = table.rowid_aggregate_mutator(
+            builder.ctx.clone(),
+            cluster_stats_gen,
+            self.segments.clone(),
+            self.table_meta_timestamps,
+        )?;
+        let max_threads = builder.settings.get_max_threads()? as usize;
+        let max_io = builder.settings.get_max_storage_io_requests()? as usize;
+        builder.main_pipeline.build_on_outputs(0..1, |pipeline| {
+            pipeline.add_pipe(Pipe::create(1, 1, vec![aggregator]));
             add_matched_mutation_workers(
-                &mut builder.main_pipeline,
-                serialize_len,
+                pipeline,
                 compute_matched_prefetch_width(max_threads, max_io),
                 max_threads,
                 compute_matched_upload_width(max_threads, max_io),
-            );
-        }
-
-        Ok(())
+            )
+        })
     }
 }
 
+/// Prefetches, rewrites and uploads the target blocks of the tasks of `MatchedAggregator`,
+/// each stage on its own number of workers, and ends in one output.
 fn add_matched_mutation_workers(
     pipeline: &mut Pipeline,
-    passthrough_width: usize,
     prefetch_width: usize,
     worker_width: usize,
     upload_width: usize,
-) {
-    let stages: [(usize, fn() -> _); 3] = [
+) -> Result<()> {
+    let stages: [(usize, fn() -> PipeItem); 3] = [
         (
             prefetch_width,
             TransformMatchedBlockPrefetch::into_pipe_item,
@@ -373,39 +325,12 @@ fn add_matched_mutation_workers(
         (worker_width, TransformMatchedBlockMutation::into_pipe_item),
         (upload_width, TransformMatchedBlockUpload::into_pipe_item),
     ];
-    let mut prev = 1;
-    for (i, (w, make)) in stages.into_iter().enumerate() {
-        if i == 0 || prev != w {
-            let mut items = Vec::with_capacity(passthrough_width + 1);
-            items.push(create_resize_item(prev, w));
-            items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-            pipeline.add_pipe(Pipe::create(
-                passthrough_width + prev,
-                passthrough_width + w,
-                items,
-            ));
-        }
-        let mut items = Vec::with_capacity(passthrough_width + w);
-        items.extend((0..w).map(|_| make()));
-        items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-        pipeline.add_pipe(Pipe::create(
-            passthrough_width + w,
-            passthrough_width + w,
-            items,
-        ));
-        prev = w;
+    for (width, make) in stages {
+        pipeline.try_resize(width)?;
+        let items = (0..width).map(|_| make()).collect();
+        pipeline.add_pipe(Pipe::create(width, width, items));
     }
-
-    if prev > 1 {
-        let mut items = Vec::with_capacity(passthrough_width + 1);
-        items.push(create_resize_item(prev, 1));
-        items.extend((0..passthrough_width).map(|_| create_dummy_item()));
-        pipeline.add_pipe(Pipe::create(
-            passthrough_width + prev,
-            passthrough_width + 1,
-            items,
-        ));
-    }
+    pipeline.try_resize(1)
 }
 
 impl PhysicalPlanBuilder {
@@ -1018,7 +943,6 @@ impl PhysicalPlanBuilder {
             strategy: strategy.clone(),
             target_table_index: *target_table_index,
             need_match: !is_not_matched_only,
-            target_build_optimization: false,
             meta: PhysicalPlanMeta::new("Mutation"),
             table_meta_timestamps: mutation_build_info.table_meta_timestamps,
         });
@@ -1713,15 +1637,10 @@ mod mutation_worker_tests {
 
     #[test]
     fn test_matched_mutation_worker_width() -> Result<()> {
-        for (passthrough_width, pw, ww, uw) in
-            [(0, 2, 1, 1), (0, 2, 1, 4), (0, 8, 4, 16), (4, 4, 4, 4)]
-        {
+        for (pw, ww, uw) in [(2, 1, 1), (2, 1, 4), (8, 4, 16), (4, 4, 4)] {
             let mut pipeline = Pipeline::create();
-            pipeline.add_source(
-                databend_common_pipeline::sources::EmptySource::create,
-                1 + passthrough_width,
-            )?;
-            add_matched_mutation_workers(&mut pipeline, passthrough_width, pw, ww, uw);
+            pipeline.add_source(databend_common_pipeline::sources::EmptySource::create, 1)?;
+            add_matched_mutation_workers(&mut pipeline, pw, ww, uw)?;
             let cnt = |n| {
                 pipeline
                     .graph
@@ -1732,7 +1651,7 @@ mod mutation_worker_tests {
             assert_eq!(cnt("MatchedBlockPrefetchWorker"), pw);
             assert_eq!(cnt("MatchedBlockMutationWorker"), ww);
             assert_eq!(cnt("MatchedBlockUploadWorker"), uw);
-            assert_eq!(pipeline.output_len(), 1 + passthrough_width);
+            assert_eq!(pipeline.output_len(), 1);
         }
         Ok(())
     }

@@ -40,12 +40,9 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_license::license::Feature::ComputedColumn;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::schema::TableInfo;
-use databend_common_pipeline::core::InputPort;
-use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
-use databend_common_pipeline_transforms::create_dummy_item;
 use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
 use databend_common_sql::BindContext;
 use databend_common_sql::ColumnEntry;
@@ -74,7 +71,6 @@ use databend_common_storages_fuse::operations::TransformBlockTaskPacker;
 use databend_common_storages_fuse::operations::TransformInPlacePatch;
 use databend_common_storages_fuse::operations::TransformInPlacePrefetch;
 use databend_common_storages_fuse::operations::TransformMatchedBlockUpload;
-use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::UnMatchedExprs;
 use databend_common_storages_fuse::operations::compute_in_place_prefetch_width;
 use databend_common_storages_fuse::operations::compute_in_place_upload_width;
@@ -112,8 +108,8 @@ use crate::pipelines::builders::SortPipelineBuilder;
 ///            [MixedMatched: MutationSplitProcessor, drops by matched_guard]
 ///             matched |                 | not matched
 ///   project to payload                  MergeIntoNotMatchedProcessor
-///   BlockIdPartitionExchange            fill columns, compact, cluster sort
-///   sort by _row_id (spills)            TransformSerializeBlock
+///   BlockIdPartitionExchange            build_mutation_append: fill
+///   sort by _row_id (spills)            columns, write as INSERT does
 ///   TransformBlockTaskPacker                  |
 ///   TransformInPlacePrefetch                  |
 ///   TransformInPlacePatch                     |
@@ -235,7 +231,7 @@ impl IPhysicalPlan for MutationInPlace {
         };
         self.build_matched(builder, table, &cluster_stats_gen, matched_lanes, mixed)?;
         if mixed {
-            self.build_not_matched(builder, &tbl, &cluster_stats_gen)?;
+            self.build_not_matched(builder, &tbl)?;
         }
         Ok(())
     }
@@ -406,73 +402,36 @@ impl MutationInPlace {
 
     /// Inserts the not matched rows as the RowFetch-based path does. Output 0 holds the logs of
     /// the patched blocks and passes through.
-    fn build_not_matched(
-        &self,
-        builder: &mut PipelineBuilder,
-        tbl: &Arc<dyn Table>,
-        cluster_stats_gen: &ClusterStatsGenerator,
-    ) -> Result<()> {
-        let table = FuseTable::try_from_table(tbl.as_ref())?;
-        let lanes = builder.main_pipeline.output_len() - 1;
+    fn build_not_matched(&self, builder: &mut PipelineBuilder, tbl: &Arc<dyn Table>) -> Result<()> {
+        let lanes = 1..builder.main_pipeline.output_len();
+        if lanes.is_empty() {
+            return Ok(());
+        }
         let max_block_size = builder.settings.get_max_block_size()? as usize;
-        if lanes > 0 {
-            builder
-                .main_pipeline
-                .build_on_outputs(1..lanes + 1, |pipeline| {
-                    pipeline.add_accumulating_transformer(|| {
-                        CoalesceBlocks::new(max_block_size, COALESCE_PAYLOAD_BLOCK_BYTES)
-                    });
-                    Ok(())
-                })?;
-        }
-        let mut items = Vec::with_capacity(lanes + 1);
-        items.push(create_dummy_item());
-        for _ in 0..lanes {
-            items.push(
-                MergeIntoNotMatchedProcessor::create(
-                    self.unmatched.clone(),
-                    self.unmatched_schema.clone(),
-                    builder.func_ctx.clone(),
-                    builder.ctx.clone(),
-                )?
-                .into_pipe_item(),
-            );
-        }
+        let ctx = builder.ctx.clone();
+        let func_ctx = builder.func_ctx.clone();
         builder
             .main_pipeline
-            .add_pipe(Pipe::create(lanes + 1, lanes + 1, items));
-        builder.build_fill_columns_in_merge_into(
-            tbl.clone(),
-            lanes,
-            true,
-            self.unmatched.clone(),
-        )?;
-        builder.build_compact_and_cluster_sort_in_merge_into(
-            table,
-            true,
-            lanes,
-            table.get_block_thresholds(),
-        )?;
-        let mut items = Vec::with_capacity(lanes + 1);
-        items.push(create_dummy_item());
-        for _ in 0..lanes {
-            items.push(
-                TransformSerializeBlock::try_create(
-                    builder.ctx.clone(),
-                    InputPort::create(),
-                    OutputPort::create(),
-                    table,
-                    cluster_stats_gen.clone(),
-                    MutationKind::MergeInto,
-                    self.table_meta_timestamps,
-                )?
-                .into_pipe_item(),
-            );
-        }
-        builder
-            .main_pipeline
-            .add_pipe(Pipe::create(lanes + 1, lanes + 1, items));
-        Ok(())
+            .build_on_outputs(lanes.clone(), |pipeline| {
+                pipeline.add_accumulating_transformer(|| {
+                    CoalesceBlocks::new(max_block_size, COALESCE_PAYLOAD_BLOCK_BYTES)
+                });
+                let width = pipeline.output_len();
+                let items = (0..width)
+                    .map(|_| {
+                        Ok(MergeIntoNotMatchedProcessor::create(
+                            self.unmatched.clone(),
+                            self.unmatched_schema.clone(),
+                            func_ctx.clone(),
+                            ctx.clone(),
+                        )?
+                        .into_pipe_item())
+                    })
+                    .collect::<Result<_>>()?;
+                pipeline.add_pipe(Pipe::create(width, width, items));
+                Ok(())
+            })?;
+        builder.build_mutation_append(tbl, lanes, &self.unmatched, self.table_meta_timestamps)
     }
 }
 

@@ -183,7 +183,6 @@ impl PatchSpec {
             &spec.matched,
             spec.field_index_of_input_schema.clone(),
             spec.payload_num_columns + spec.target_columns.len(),
-            false,
         );
         Ok(Self {
             wrap_row_id: spec.wrap_row_id,

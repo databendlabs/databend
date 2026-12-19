@@ -243,7 +243,6 @@ fn prepare_empty_input(input: &SExpr, mutation: &mut Mutation) {
                         condition: None,
                         update: None,
                     }];
-                    mutation.can_try_update_column_only = false;
                     if mutation.mutation_type == MutationType::Merge {
                         mutation.refresh_merge_required_columns();
                     }
