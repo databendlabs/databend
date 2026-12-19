@@ -252,6 +252,8 @@ impl ConnectionFactory {
             }
         })?;
 
+        // tonic builds the rustls config from the process-wide default provider.
+        databend_common_base::tls::ensure_crypto_provider();
         let tls_config = ClientTlsConfig::new()
             .domain_name(&conf.domain_name)
             .ca_certificate(Certificate::from_pem(cert));

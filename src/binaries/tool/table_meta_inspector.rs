@@ -125,6 +125,8 @@ async fn run(config: &InspectorConfig) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    databend_common_base::tls::ensure_crypto_provider();
+
     let mut log_config = LogConfig::default();
     log_config.stderr.on = true;
     let _guards = init_logging("table_meta_inspector", &log_config, BTreeMap::new());

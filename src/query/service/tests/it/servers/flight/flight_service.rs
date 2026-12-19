@@ -24,18 +24,17 @@ use databend_common_grpc::GrpcConnectionError;
 use databend_common_grpc::RpcClientTlsConfig;
 use databend_query::servers::flight::FlightService;
 use databend_query::test_kits::*;
+use rustls::NamedGroup;
+use rustls::ProtocolVersion;
 
 use crate::tests::tls_constants::TEST_CA_CERT;
 use crate::tests::tls_constants::TEST_CN_NAME;
 use crate::tests::tls_constants::TEST_SERVER_CERT;
 use crate::tests::tls_constants::TEST_SERVER_KEY;
+use crate::tests::tls_probe::probe_tls;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_tls_rpc_server() -> anyhow::Result<()> {
-    // Set default crypto provider to use
-    // See: https://docs.rs/rustls/latest/rustls/crypto/struct.CryptoProvider.html#using-the-per-process-default-cryptoprovider
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let mut rpc_service = FlightService::create(
         ConfigBuilder::create()
             .rpc_tls_server_key(TEST_SERVER_KEY)
@@ -57,6 +56,11 @@ async fn test_tls_rpc_server() -> anyhow::Result<()> {
     let mut f_client = FlightServiceClient::new(conn);
     let r = f_client.list_actions(Empty {}).await;
     assert!(r.is_ok());
+
+    // tonic builds the server config from the process-wide provider: post-quantum first.
+    let (group, version) = probe_tls(listener_address).await?;
+    assert_eq!(group, NamedGroup::X25519MLKEM768);
+    assert_eq!(version, ProtocolVersion::TLSv1_3);
 
     // client access without tls enabled will be failed
     // - channel can still be created, but communication will be failed
