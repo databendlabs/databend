@@ -475,6 +475,37 @@ LEFT JOIN LATERAL (SELECT o.a, o.b) q ON q.a = 0;
 ----
 NULL NULL
 
+# Non-strict STORED column reference (`r.s`) on a NULL-padded table must preserve `r.s = NULL`
+statement ok
+CREATE TABLE stored_ref_pad_guard (
+    id INT,
+    a BIGINT,
+    s BIGINT AS (COALESCE(a, 1)) STORED,
+    d BIGINT AS (IF(COALESCE(a, 1) = 1, NULL, 0::BIGINT)) STORED
+);
+
+statement ok
+INSERT INTO stored_ref_pad_guard (id, a) VALUES (1, NULL), (3, 2);
+
+query III rowsort
+SELECT
+    l.id,
+    IF(r.s = 1, NULL, 0::BIGINT) AS via_s,
+    IF(COALESCE(r.a, 1) = 1, NULL, 0::BIGINT) AS via_a
+FROM lhs l
+LEFT JOIN stored_ref_pad_guard r ON l.id = r.id;
+----
+1 NULL NULL
+2 0 NULL
+
+# Unpadded table still expands `s` and routes `IF(s = 1, NULL, 0::BIGINT)` directly to `d`
+query T
+EXPLAIN
+SELECT IF(s = 1, NULL, 0::BIGINT)
+FROM stored_ref_pad_guard;
+----
+<slt:ignore>TableScan<slt:ignore>output columns: [d (#3)]<slt:ignore>stored columns: [d]<slt:ignore>
+
 # 4b. Strict cast semantics: 1-step vs 2-step TRY_CAST, CAST vs TRY_CAST error behavior,
 #     distinct target widths, and JSON key case sensitivity
 statement ok

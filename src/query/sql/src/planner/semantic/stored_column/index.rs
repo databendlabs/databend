@@ -86,7 +86,7 @@ struct StoredColumnEntry {
 /// Schema-level index of eligible `STORED` columns for a physical table.
 /// Cached once per physical `TableSchema` inside `Metadata` so `UNION ALL` / self-join /
 /// subquery scans never re-parse or re-type-check the same `STORED` column definitions.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct StoredTableTemplate {
     exact: HashMap<ExprKey, StoredColumnEntry>,
     /// Keyed by source `VARIANT` `ColumnId`, sorted by descending prefix length so
@@ -95,6 +95,9 @@ pub(crate) struct StoredTableTemplate {
     /// Map from `STORED` column `ColumnId` to its normalized [`ExprKey`] so aliases or
     /// composed expressions referencing an already-rewritten `STORED` column still match.
     stored_keys: HashMap<ColumnId, ExprKey>,
+    /// Subset of `stored_keys` whose definitions are `strict_null_preserving`, safe to
+    /// expand even when the table is NULL-padded by an enclosing outer join.
+    strict_stored_keys: HashMap<ColumnId, ExprKey>,
 }
 
 /// Bound, fully materialized target `STORED` column for a concrete `Scan(table_index)`.
@@ -242,6 +245,10 @@ impl StoredTableIndex {
 
     fn stored_keys(&self) -> &HashMap<ColumnId, ExprKey> {
         &self.template.stored_keys
+    }
+
+    fn strict_stored_keys(&self) -> &HashMap<ColumnId, ExprKey> {
+        &self.template.strict_stored_keys
     }
 }
 
@@ -396,13 +403,19 @@ impl StoredScalarRewriter<'_> {
             return Ok(None);
         };
 
+        let is_null_padded = self.bind_context.is_table_null_padded(table_index);
         let key = {
             let md = self.metadata_ref.read();
+            let expandable_keys = if is_null_padded {
+                table_index_entry.strict_stored_keys()
+            } else {
+                table_index_entry.stored_keys()
+            };
             ExprKey::from_expr(
                 &typed_expr,
                 self.func_ctx,
                 &BUILTIN_FUNCTIONS,
-                Some(table_index_entry.stored_keys()),
+                Some(expandable_keys),
                 &|sym| resolve_query_symbol(&md, *sym, table_index),
             )
         };
@@ -410,13 +423,18 @@ impl StoredScalarRewriter<'_> {
             return Ok(None);
         };
 
-        let is_null_padded = self.bind_context.is_table_null_padded(table_index);
         let orig_type = scalar.data_type().into_owned();
         let span = scalar.span();
 
         // 1. Exact match.
         if let Some(target) = table_index_entry.lookup_exact(&key)
-            && (!is_null_padded || target.strict_null_preserving)
+            && (!is_null_padded
+                || (target.strict_null_preserving
+                    && probe_strict_null_preserving(
+                        scalar,
+                        &self.metadata_ref.read(),
+                        self.func_ctx,
+                    )))
             && target.data_type.remove_nullable() == orig_type.remove_nullable()
             && let Some(binding) = find_target_binding_in_owner(
                 owner,
@@ -454,7 +472,13 @@ impl StoredScalarRewriter<'_> {
             if let Some((src_col_id, full_path, as_string)) = prefix_req
                 && let Some((target, suffix)) =
                     table_index_entry.lookup_variant_prefix(src_col_id, full_path)
-                && (!is_null_padded || target.strict_null_preserving)
+                && (!is_null_padded
+                    || (target.strict_null_preserving
+                        && probe_strict_null_preserving(
+                            scalar,
+                            &self.metadata_ref.read(),
+                            self.func_ctx,
+                        )))
                 && let Some(binding) = find_target_binding_in_owner(
                     owner,
                     &self.metadata_ref.read(),
@@ -693,24 +717,17 @@ fn build_table_template(
     let mut exact = HashMap::new();
     let mut variant_prefixes: HashMap<ColumnId, Vec<StoredColumnEntry>> = HashMap::new();
     let mut stored_keys: HashMap<ColumnId, ExprKey> = HashMap::new();
+    let mut strict_stored_keys: HashMap<ColumnId, ExprKey> = HashMap::new();
 
     let schema = table.schema().clone();
     let masked_col_ids = &table.get_table_info().meta.column_mask_policy_columns_ids;
 
     let settings = ctx.get_settings();
     let Ok(base_adapter) = PersistedTypeCheckAdapter::new(&settings, func_ctx.clone()) else {
-        return StoredTableTemplate {
-            exact,
-            variant_prefixes,
-            stored_keys,
-        };
+        return StoredTableTemplate::default();
     };
     let Ok((mut bind_context, temp_metadata)) = bind_table(table.clone()) else {
-        return StoredTableTemplate {
-            exact,
-            variant_prefixes,
-            stored_keys,
-        };
+        return StoredTableTemplate::default();
     };
     let mut hive_bind_context = bind_context.clone();
     let names = NameResolutionContext::preserve_identifier_case();
@@ -721,11 +738,7 @@ fn build_table_template(
         temp_metadata.clone(),
         &[],
     ) else {
-        return StoredTableTemplate {
-            exact,
-            variant_prefixes,
-            stored_keys,
-        };
+        return StoredTableTemplate::default();
     };
     let Ok(mut hive_type_checker) = TypeChecker::try_create_with_adapter(
         &mut hive_bind_context,
@@ -734,11 +747,7 @@ fn build_table_template(
         temp_metadata.clone(),
         &[],
     ) else {
-        return StoredTableTemplate {
-            exact,
-            variant_prefixes,
-            stored_keys,
-        };
+        return StoredTableTemplate::default();
     };
 
     type_checker.set_apply_masking_policy(false);
@@ -854,8 +863,11 @@ fn build_table_template(
             }
         }
 
-        let strict_null_preserving =
-            probe_strict_null_preserving(&scalar_expr, &temp_metadata.read(), func_ctx);
+        let inputs_strict = referenced_cols.keys().all(|col_id| {
+            !stored_keys.contains_key(&col_id.0) || strict_stored_keys.contains_key(&col_id.0)
+        });
+        let strict_null_preserving = inputs_strict
+            && probe_strict_null_preserving(&scalar_expr, &temp_metadata.read(), func_ctx);
         let variant_prefix = if field_type.remove_nullable() == DataType::Variant {
             key.as_column_variant_path()
                 .map(|(src_col_id, path)| (src_col_id, path.to_vec()))
@@ -870,6 +882,9 @@ fn build_table_template(
         };
 
         stored_keys.insert(stored_col_id, key.clone());
+        if strict_null_preserving {
+            strict_stored_keys.insert(stored_col_id, key.clone());
+        }
         exact
             .entry(key)
             .and_modify(|existing: &mut StoredColumnEntry| {
@@ -898,6 +913,7 @@ fn build_table_template(
         exact,
         variant_prefixes,
         stored_keys,
+        strict_stored_keys,
     }
 }
 
