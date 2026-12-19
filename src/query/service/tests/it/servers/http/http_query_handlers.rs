@@ -2996,7 +2996,10 @@ async fn test_arrow_query_page_rejects_unnegotiated_version_switch() -> anyhow::
         "application/vnd.apache.arrow.stream".parse().unwrap(),
     );
 
+    let final_uri = response.final_uri.unwrap();
     let response = get_uri_with_headers(&ep, &next_uri, headers).await;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response.into_body().into_string().await?;
     assert!(
@@ -3029,7 +3032,10 @@ async fn test_arrow_query_retry_rejects_unnegotiated_version_switch() -> anyhow:
         header::ACCEPT,
         "application/vnd.apache.arrow.stream".parse().unwrap(),
     );
+    let final_uri = response.final_uri.unwrap();
     let response = post_uri(&ep, "/v1/query", &json, start_headers).await?;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response.into_body().into_string().await?;
     assert!(
@@ -3272,7 +3278,10 @@ async fn test_arrow_query_page_keeps_disabled_decimal64_feature() -> anyhow::Res
 
     let ep = create_endpoint()?;
     let next_uri = response.header.next_uri.clone().expect("expected next uri");
+    let final_uri = response.header.final_uri.unwrap();
     let response = get_arrow_uri(&ep, &next_uri, headers).await?;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.0, StatusCode::OK);
     assert_eq!(
         response.1.schema.field(0).data_type(),
@@ -3830,7 +3839,10 @@ async fn test_arrow_query_page_keeps_negotiated_decimal64_feature() -> anyhow::R
 
     let ep = create_endpoint()?;
     let next_uri = response.header.next_uri.clone().expect("expected next uri");
+    let final_uri = response.header.final_uri.unwrap();
     let response = get_arrow_uri(&ep, &next_uri, headers).await?;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.0, StatusCode::OK);
     assert_eq!(
         response
