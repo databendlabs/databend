@@ -8,7 +8,11 @@ SCRIPT_PATH="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)"
 cd "$SCRIPT_PATH/../.." || exit
 
 echo "Build(RELEASE) start..."
+TARGET_ARGS=()
 if [[ "$(uname -s)" == "Linux" && -f "scripts/build/databend_rustc_wrapper.rs" ]]; then
+	if [[ -z "${CARGO_TARGET_DIR:-}" && "${DATABEND_DISABLE_SELECTIVE_LTO:-}" == "1" ]]; then
+		export CARGO_TARGET_DIR="target/full-lto"
+	fi
 	TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
 	WRAPPER_DIR="${TARGET_ROOT}/databend-tools"
 	WRAPPER_BIN="${WRAPPER_DIR}/databend-rustc-wrapper"
@@ -24,6 +28,10 @@ if [[ "$(uname -s)" == "Linux" && -f "scripts/build/databend_rustc_wrapper.rs" ]
 		export RUSTC_WRAPPER="${WRAPPER_BIN}"
 	fi
 	export DATABEND_THINLTO_CACHE_DIR="${DATABEND_THINLTO_CACHE_DIR:-${TARGET_ROOT}/thinlto-cache}"
+	HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+	if [[ -n "${HOST_TRIPLE}" ]]; then
+		TARGET_ARGS=(--target "${HOST_TRIPLE}")
+	fi
 fi
-cargo build --bin=databend-query --bin=databend-meta --bin=databend-metactl --bin=databend-metabench --release
+cargo build "${TARGET_ARGS[@]}" --bin=databend-query --bin=databend-meta --bin=databend-metactl --bin=databend-metabench --release
 echo "All done..."

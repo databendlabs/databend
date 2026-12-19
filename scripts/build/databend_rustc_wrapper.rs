@@ -12,32 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Production Selective-ThinLTO & Tiered Release compiler driver (`RUSTC_WRAPPER`) for Databend.
+//! Selective-ThinLTO & tiered Release compiler driver (`RUSTC_WRAPPER`) for Databend.
 //!
-//! Architecture:
-//! 1. Standard Rust/LLVM semantics only: uses zero unstable `-Z` codegen flags and zero binary patching.
-//! 2. Zero SQL runtime regression via static hot-path isolation across Databend's 5 CPU-bound subsystems
-//!    (identified by `Event::Sync` / `Processor::process` operators, `#[inline]`/SIMD/`unsafe` density,
-//!    and direct per-row dependency closure):
-//!    - Memory, Column (`BinView`), Arena (`bumpalo`), and HashTable primitives
-//!    - Vectorized expression evaluator & all scalar/aggregate function kernels (numeric, decimal,
-//!      string/regex, datetime/tz, Variant/JSONB, geo, hash/HLL)
-//!    - Synchronous pipeline execution operators (HashJoin, HashGroupBy, LoserTree Sort/TopN, Exchange)
-//!    - Columnar decode/encode & block compression (Fuse, Parquet, ORC, Stage, Arrow, ZSTD/LZ4/deflate)
-//!    - Indexing & pruning kernels (Xor8 Bloom, Tantivy inverted index, Roaring bitmap, Vector index)
-//!    All crates in these 5 hot subsystems compile at `-C opt-level=3 -C linker-plugin-lto` with
-//!    `codegen-units=1` on all hot kernel crates (including `expression` and `functions`, matching
-//!    `Cargo.toml`, with `codegen-units=4` only on the `databend-query`/`databend-binaries` service
-//!    entrypoints), preserving full single-module intra-crate and cross-crate LLVM ThinLTO inlining.
-//! 3. Fast CI / Release / Sandbox builds & full `sccache` hit rate:
-//!    - Compiles the ~700+ non-hot crates (SQL parser/AST, planner, metadata/Raft, cloud/catalog SDKs,
-//!      embedded WASM/JS/Lua UDF runtimes, RPC/HTTP servers, telemetry) directly to pure native ELF
-//!      `.rlib` archives (`-C opt-level=s -C lto=off -C embed-bitcode=no`) across 16-32 CGUs, making
-//!      their native machine code 100% cacheable by `sccache` with zero link-time LTO cost.
-//!    - Preserves `debuginfo=line-tables-only` on all `databend_*` crates while setting `debuginfo=0` on
-//!      external crates and compressing DWARF sections (`-Wl,--compress-debug-sections=zlib`).
-//!    - Supports `DATABEND_FAST_NO_LTO=1` in development sandboxes to emit native `-O3` ELF objects for
-//!      hot crates as well and link via `mold` in seconds.
+//! Focuses strictly on the three highest-leverage Release build optimizations:
+//! 1. Core execution Selective ThinLTO (`-C opt-level=3 -C linker-plugin-lto`) across the ~20
+//!    per-row SQL execution crates (`query`, `pipeline`, `expression`, `functions`, `column`,
+//!    `hashtable`, `blocks`, `index`, `formats`, `io`, `jsonb`, `bumpalo`, `hashbrown`, `ethnum`),
+//!    parallelizing the four giant monomorphized crate families across 8 codegen units.
+//! 2. Native ELF `.rlib` emission (`-C lto=off -C embed-bitcode=no`, 100% `sccache`-cacheable,
+//!    zero link-time LTO overhead) for all other crates: `-C opt-level=3` on storage/codec/kernel
+//!    libraries (`storages-fuse`, Arrow/Parquet/ORC, Tantivy/Roaring, codecs, regex/chrono/geo)
+//!    and `-C opt-level=s -C codegen-units=16` on the ~700+ control-plane, SDK, RPC, and WASM crates.
+//! 3. Parallel, cached `rust-lld` final linking (`--thinlto-jobs`, `--thinlto-cache-dir`) while
+//!    preserving uncompressed `line-tables-only` DWARF on `databend_*` crates for Databend's
+//!    in-process ELF symbolizer (`src/common/exception/src/elf/dwarf.rs`) and `origin/main`
+//!    baseline ISA compatibility (`+sse4.2` on x86_64, ARMv8.0 on aarch64).
 
 use std::env;
 use std::fs;
@@ -45,164 +34,107 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Returns true for crates belonging to Databend's 5 per-row / per-column / per-page CPU hot paths
-/// and their direct compute leaf dependencies. All crates here participate in `-O3` + LLVM ThinLTO.
-fn is_hot_lto_engine_crate(name: &str) -> bool {
-    const EXACT_OR_PREFIX: &[&str] = &[
-        // 1. Memory, Column (`BinView`), Arena & HashTable primitives
+/// Core per-row execution closure participating in cross-crate ThinLTO (`-C opt-level=3`).
+fn is_core_lto_crate(name: &str) -> bool {
+    const CORE_EXACT_OR_PREFIX: &[&str] = &[
+        "databend_query",
         "databend_common_base",
         "databend_common_column",
         "databend_common_hashtable",
         "databend_common_datavalues",
         "databend_common_vector",
-        "bumpalo",
-        "bytes",
-        "bytemuck",
-        "zerocopy",
-        "foreign_vec",
-        "smallvec",
-        "tikv_jemalloc_sys",
-        // 2. Vectorized expression evaluator & all scalar/aggregate SQL function kernels
         "databend_common_expression",
         "databend_common_functions",
         "databend_functions_",
-        "databend_common_timezone",
-        // Numeric, decimal, float, vector & fast number parsing/formatting
-        "argminmax",
-        "strength_reduce",
-        "ethnum",
-        "rust_decimal",
-        "half",
-        "ordered_float",
-        "ndarray",
-        "libm",
-        "fast_float2",
-        "lexical_",
-        "ryu",
-        "itoa",
-        "zmij",
-        // Semi-structured Variant / JSONB / JSON / jq kernels
-        "jsonb",
-        "cbordata",
-        "sonic_rs",
-        "sonic_simd",
-        "serde_json",
-        "jaq_core",
-        "jaq_json",
-        "jaq_std",
-        // String, UTF-8, Regex, LIKE, base64 & hex kernels
-        "simdutf8",
-        "memchr",
-        "bstr",
-        "aho_corasick",
-        "regex",
-        "regex_automata",
-        "regex_syntax",
-        "encoding_rs",
-        "unicode_segmentation",
-        "unicase",
-        "base64",
-        "base64_simd",
-        "vsimd",
-        "hex",
-        // Hashing, HyperLogLog, checksum & digest SQL scalar/aggregate kernels
-        "ahash",
-        "foldhash",
-        "xxhash_rust",
-        "twox_hash",
-        "naive_cityhash",
-        "rustc_hash",
-        "siphasher",
-        "hashbrown",
-        "simple_hll",
-        "crc32fast",
-        "crc32c",
-        "blake3",
-        "sha1",
-        "sha2",
-        "md5",
-        "md_5",
-        "uuid",
-        // DateTime, timezone & geospatial SQL kernels
-        "chrono",
-        "chrono_tz",
-        "jiff",
-        "dtparse",
-        "geo",
-        "geo_types",
-        "geo_index",
-        "geohash",
-        "geozero",
-        "h3o",
-        "proj4rs",
-        "wkt",
-        // 3. Synchronous pipeline operators (HashJoin, HashGroupBy, LoserTree Sort/TopN, Exchange)
-        "databend_query",
-        "databend_binaries",
         "databend_common_pipeline",
         "databend_common_pipeline_transforms",
-        // 4. Columnar decode/encode, formats & block compression (Fuse, Parquet, ORC, Stage, Arrow)
+        "databend_common_formats",
+        "databend_common_io",
+        "databend_storages_common_blocks",
+        "databend_storages_common_index",
+        "databend_storages_common_pruner",
+        "jsonb",
+        "bumpalo",
+        "hashbrown",
+        "ethnum",
+    ];
+    CORE_EXACT_OR_PREFIX
+        .iter()
+        .any(|prefix| name == *prefix || name.starts_with(prefix))
+}
+
+/// CPU-intensive storage, codec, index, and scalar kernel libraries compiled at `-C opt-level=3`
+/// directly to native ELF `.rlib`s (`embed-bitcode=no`, 100% `sccache`-cacheable).
+fn is_hot_native_crate(name: &str) -> bool {
+    const HOT_NATIVE_EXACT_OR_PREFIX: &[&str] = &[
         "databend_common_storages_fuse",
         "databend_common_storages_parquet",
         "databend_common_storages_orc",
         "databend_common_storages_stage",
-        "databend_storages_common_blocks",
         "databend_storages_common_parquet",
-        "databend_common_formats",
-        "databend_common_io",
         "databend_common_compress",
+        "databend_common_statistics",
+        "databend_common_timezone",
         "arrow",
-        "arrow_arith",
-        "arrow_array",
-        "arrow_buffer",
-        "arrow_cast",
-        "arrow_csv",
-        "arrow_data",
-        "arrow_ipc",
-        "arrow_json",
-        "arrow_ord",
-        "arrow_row",
-        "arrow_schema",
-        "arrow_select",
-        "arrow_string",
         "parquet",
         "orc_rust",
         "csv_core",
+        "tantivy",
+        "lindera_tantivy",
+        "bitpacking",
+        "roaring",
+        "xorfilter",
+        "xorf",
         "zstd",
-        "zstd_safe",
-        "zstd_sys",
         "lz4_flex",
         "flate2",
         "zlib_rs",
         "miniz_oxide",
         "snap",
         "compression_codecs",
-        // 5. Indexing & pruning kernels (Xor8 Bloom, Tantivy full-text, Roaring bitmap, Histograms)
-        "databend_storages_common_index",
-        "databend_storages_common_pruner",
-        "databend_common_statistics",
-        "tantivy",
-        "tantivy_",
-        "lindera_tantivy",
-        "bitpacking",
-        "roaring",
-        "xorfilter",
-        "xorf",
+        "bytes",
+        "smallvec",
+        "foreign_vec",
+        "tikv_jemalloc_sys",
+        "argminmax",
+        "rust_decimal",
+        "fast_float2",
+        "lexical_",
+        "cbordata",
+        "sonic_",
+        "serde_json",
+        "jaq_",
+        "simdutf8",
+        "memchr",
+        "bstr",
+        "aho_corasick",
+        "regex",
+        "base64",
+        "vsimd",
+        "ahash",
+        "foldhash",
+        "xxhash_rust",
+        "twox_hash",
+        "naive_cityhash",
+        "simple_hll",
+        "crc32",
+        "blake3",
+        "chrono",
+        "jiff",
+        "geo",
+        "h3o",
     ];
-    EXACT_OR_PREFIX
+    HOT_NATIVE_EXACT_OR_PREFIX
         .iter()
         .any(|prefix| name == *prefix || name.starts_with(prefix))
 }
 
 struct WrapperEnv {
     disable_selective_lto: bool,
-    fast_no_lto: bool,
-    target_cpu: Option<String>,
     thinlto_cache_dir: String,
     host_is_linux_gnu: bool,
     host_arch: &'static str,
     ncpus: usize,
-    has_mold: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -231,15 +163,12 @@ fn find_gcc_ld_in_toolchain(toolchain_root: &Path) -> Option<String> {
 }
 
 fn find_gcc_ld_dir(real_rustc: &str) -> Option<String> {
-    // Fast path when `real_rustc` points directly into `<sysroot>/bin/rustc`.
     let rustc_path = PathBuf::from(real_rustc);
     if let Some(toolchain_root) = rustc_path.parent().and_then(Path::parent) {
         if let Some(found) = find_gcc_ld_in_toolchain(toolchain_root) {
             return Some(found);
         }
     }
-    // Works when `real_rustc` is a `rustup` proxy shim (e.g. `/opt/rust/cargo/bin/rustc`)
-    // as well as during cross-compilation (`--print sysroot` always returns the host toolchain root).
     let out = Command::new(real_rustc)
         .args(["--print", "sysroot"])
         .output()
@@ -251,10 +180,6 @@ fn find_gcc_ld_dir(real_rustc: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn has_mold_linker() -> bool {
-    Path::new("/usr/local/bin/mold").exists() || Path::new("/usr/bin/mold").exists()
 }
 
 fn emit_includes_codegen(emit_values: &[String]) -> bool {
@@ -350,9 +275,6 @@ where
         None => env_cfg.host_is_linux_gnu,
     };
 
-    // Activate Selective ThinLTO strictly on Linux GNU optimized Release builds (where Cargo's
-    // profile enables LTO). Pass `dev`, `ci`, `test`, `cargo check`, `clippy`, `macos`, and `musl`
-    // straight through untouched.
     let is_release_lto_build = !env_cfg.disable_selective_lto
         && !is_print_probe
         && !is_driver_wrapper
@@ -381,14 +303,11 @@ where
         .iter()
         .any(|t| t == "bin" || t == "cdylib" || t == "dylib")
         || has_test_flag;
-    let is_hot = is_hot_lto_engine_crate(&cname);
 
     let effective_arch = target_triple.as_deref().unwrap_or(env_cfg.host_arch);
-    let is_aarch64 = effective_arch.starts_with("aarch64");
     let is_x86_64 = effective_arch.starts_with("x86_64");
 
-    // Strip profile-global LTO / CGU / opt-level / debuginfo / linker flags managed per tier below.
-    let mut args: Vec<String> = Vec::with_capacity(orig_args.len() + 24);
+    let mut args: Vec<String> = Vec::with_capacity(orig_args.len() + 20);
     let mut j = 0;
     while j < orig_args.len() {
         let arg = &orig_args[j];
@@ -412,8 +331,8 @@ where
         j += 1;
     }
 
-    // Preserve line tables on all `databend_*` crates for production backtraces & profiling;
-    // omit redundant DWARF strings on 3rd-party dependencies.
+    // Keep uncompressed `line-tables-only` on all `databend_*` crates so Databend's ELF symbolizer
+    // (`src/common/exception/src/elf/dwarf.rs`) resolves `file:line`; strip 3rd-party DWARF.
     let debug_opt = if cname.starts_with("databend_") {
         "debuginfo=line-tables-only"
     } else {
@@ -421,81 +340,47 @@ where
     };
     args.extend(["-C".into(), debug_opt.into()]);
 
-    // Ensure production-safe baseline ISA features unless caller already specified target-cpu/target-feature.
+    // Preserve `origin/main` baseline ISA (`+sse4.2` on x86_64, ARMv8.0 on aarch64) unless the
+    // caller explicitly passed `-C target-cpu=...` or `-C target-feature=...` via `RUSTFLAGS`.
     let user_set_isa = args
         .iter()
         .any(|x| x.contains("target-cpu=") || x.contains("target-feature="));
-    if let Some(custom_cpu) = env_cfg.target_cpu.as_deref() {
-        if !custom_cpu.is_empty() && !args.iter().any(|x| x.contains("target-cpu=")) {
-            args.extend(["-C".into(), format!("target-cpu={custom_cpu}")]);
-        }
-    } else if !user_set_isa {
-        if is_aarch64 {
-            // ARMv8.1 LSE hardware atomics + CRC32C + AES (Graviton 2/3/4, Yitian 710, Kunpeng 920, Altra)
-            args.extend(["-C".into(), "target-feature=+lse,+crc,+aes".into()]);
-        } else if is_x86_64 {
-            args.extend(["-C".into(), "target-feature=+sse4.2".into()]);
-        }
+    if !user_set_isa && is_x86_64 {
+        args.extend(["-C".into(), "target-feature=+sse4.2".into()]);
     }
 
     if !is_final_link {
-        if is_hot {
-            // Keep `codegen-units=1` on all hot kernel crates (including `databend_common_expression`,
-            // `databend_common_functions`, `databend_functions_*`, `databend_common_column`,
-            // `databend_common_hashtable`, `databend_common_storages_fuse`, etc.) for full single-module
-            // intra-crate LLVM inlining & vectorization; only top-level service/entrypoint crates
-            // (`databend_query`, `databend_binaries`) use `codegen-units=4` as in `Cargo.toml`.
-            let is_service_entry = matches!(cname.as_str(), "databend_query" | "databend_binaries");
-            if env_cfg.fast_no_lto {
-                let is_mega_hot = is_service_entry
-                    || matches!(
-                        cname.as_str(),
-                        "databend_common_storages_fuse"
-                            | "databend_common_expression"
-                            | "databend_common_functions"
-                    );
-                let cgu = if is_mega_hot { "16" } else { "4" };
-                args.extend([
-                    "-C".into(),
-                    "opt-level=3".into(),
-                    "-C".into(),
-                    format!("codegen-units={cgu}"),
-                    "-C".into(),
-                    "lto=off".into(),
-                    "-C".into(),
-                    "embed-bitcode=no".into(),
-                ]);
-            } else {
-                let cgu = if is_service_entry { "4" } else { "1" };
-                // Emit LLVM ThinLTO bitcode only (skips duplicate pre-link machine codegen).
-                args.extend([
-                    "-C".into(),
-                    "opt-level=3".into(),
-                    "-C".into(),
-                    format!("codegen-units={cgu}"),
-                    "-C".into(),
-                    "linker-plugin-lto".into(),
-                ]);
-            }
+        if is_core_lto_crate(&cname) {
+            let is_large_monomorphized = cname == "databend_query"
+                || cname == "databend_common_expression"
+                || cname == "databend_common_functions"
+                || cname.starts_with("databend_functions_");
+            let cgu = if is_large_monomorphized { "8" } else { "1" };
+            args.extend([
+                "-C".into(),
+                "opt-level=3".into(),
+                "-C".into(),
+                format!("codegen-units={cgu}"),
+                "-C".into(),
+                "linker-plugin-lto".into(),
+            ]);
+        } else if is_hot_native_crate(&cname) {
+            args.extend([
+                "-C".into(),
+                "opt-level=3".into(),
+                "-C".into(),
+                "codegen-units=8".into(),
+                "-C".into(),
+                "lto=off".into(),
+                "-C".into(),
+                "embed-bitcode=no".into(),
+            ]);
         } else {
-            // Cold control-plane / SDK / protocol / parser / planner crates (~700+ crates):
-            // Emit pure native ELF `.o` objects (`embed-bitcode=no`), zero link-time LTO, 100% sccache hit.
-            let cgu = if cname == "databend_common_ast"
-                || cname == "databend_common_sql"
-                || cname == "opendal"
-                || cname.starts_with("iceberg")
-                || cname.starts_with("aws_sdk_")
-                || cname.starts_with("wasmtime")
-            {
-                "32"
-            } else {
-                "16"
-            };
             args.extend([
                 "-C".into(),
                 "opt-level=s".into(),
                 "-C".into(),
-                format!("codegen-units={cgu}"),
+                "codegen-units=16".into(),
                 "-C".into(),
                 "lto=off".into(),
                 "-C".into(),
@@ -510,47 +395,6 @@ where
     }
 
     // Final executable / shared library link (`bin`, `cdylib`, `dylib`, or `--test`).
-    if env_cfg.fast_no_lto {
-        args.extend([
-            "-C".into(),
-            "opt-level=3".into(),
-            "-C".into(),
-            "codegen-units=16".into(),
-            "-C".into(),
-            "lto=off".into(),
-            "-C".into(),
-            "embed-bitcode=no".into(),
-            "-C".into(),
-            "link-arg=-Wl,--compress-debug-sections=zlib".into(),
-        ]);
-        if env_cfg.has_mold {
-            args.extend(["-C".into(), "link-arg=-fuse-ld=mold".into()]);
-        } else if let Some(gcc_ld_dir) = find_gcc_ld() {
-            args.extend([
-                "-C".into(),
-                format!("link-arg=-B{gcc_ld_dir}"),
-                "-C".into(),
-                "link-arg=-fuse-ld=lld".into(),
-            ]);
-        }
-        return PlannedAction::Rewrite {
-            args,
-            allow_sccache: false,
-            ensure_cache_dir: None,
-        };
-    }
-
-    args.extend([
-        "-C".into(),
-        "opt-level=3".into(),
-        "-C".into(),
-        "codegen-units=4".into(),
-        "-C".into(),
-        "lto=off".into(),
-        "-C".into(),
-        "linker-plugin-lto".into(),
-    ]);
-
     let Some(gcc_ld_dir) = find_gcc_ld() else {
         return PlannedAction::MissingRustLld;
     };
@@ -558,6 +402,14 @@ where
     let ncpus = env_cfg.ncpus;
     let cache_dir = &env_cfg.thinlto_cache_dir;
     args.extend([
+        "-C".into(),
+        "opt-level=3".into(),
+        "-C".into(),
+        "codegen-units=16".into(),
+        "-C".into(),
+        "lto=off".into(),
+        "-C".into(),
+        "embed-bitcode=no".into(),
         "-C".into(),
         format!("link-arg=-B{gcc_ld_dir}"),
         "-C".into(),
@@ -568,8 +420,6 @@ where
         format!("link-arg=-Wl,--thinlto-cache-dir={cache_dir}"),
         "-C".into(),
         "link-arg=-Wl,--thinlto-cache-policy=cache_size_bytes=8g".into(),
-        "-C".into(),
-        "link-arg=-Wl,--compress-debug-sections=zlib".into(),
     ]);
 
     PlannedAction::Rewrite {
@@ -589,8 +439,6 @@ fn main() {
 
     let env_cfg = WrapperEnv {
         disable_selective_lto: env::var("DATABEND_DISABLE_SELECTIVE_LTO").as_deref() == Ok("1"),
-        fast_no_lto: env::var("DATABEND_FAST_NO_LTO").as_deref() == Ok("1"),
-        target_cpu: env::var("DATABEND_TARGET_CPU").ok(),
         thinlto_cache_dir: env::var("DATABEND_THINLTO_CACHE_DIR")
             .unwrap_or_else(|_| "/tmp/databend-thinlto-cache".to_string()),
         host_is_linux_gnu: cfg!(all(target_os = "linux", target_env = "gnu")),
@@ -598,7 +446,6 @@ fn main() {
         ncpus: std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(16),
-        has_mold: has_mold_linker(),
     };
 
     match plan_invocation(real_rustc, orig_args, &env_cfg, || {
@@ -683,13 +530,10 @@ mod tests {
     fn test_env() -> WrapperEnv {
         WrapperEnv {
             disable_selective_lto: false,
-            fast_no_lto: false,
-            target_cpu: None,
             thinlto_cache_dir: "/tmp/test-thinlto-cache".to_string(),
             host_is_linux_gnu: true,
             host_arch: "x86_64",
             ncpus: 16,
-            has_mold: true,
         }
     }
 
@@ -708,7 +552,6 @@ mod tests {
             }
         );
 
-        // `ci` profile has `opt-level=s` but `lto=false` (no `-C lto=...`).
         let ci_args = to_vec(&[
             "--crate-name",
             "databend_query",
@@ -810,13 +653,11 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_hot_kernels_service_entry_and_cold_rlibs_appropriately() {
+    fn rewrites_core_lto_hot_native_and_cold_crates() {
         let env_cfg = test_env();
-        // Hot kernel crates (including `databend_common_functions` and `databend_common_expression`)
-        // get `opt-level=3`, `codegen-units=1`, and `linker-plugin-lto`.
-        let fn_in = to_vec(&[
+        let col_in = to_vec(&[
             "--crate-name",
-            "databend_common_functions",
+            "databend_common_column",
             "--crate-type",
             "lib",
             "--target",
@@ -826,33 +667,31 @@ mod tests {
             "-C",
             "codegen-units=1",
             "-C",
-            "linker-plugin-lto",
+            "lto=thin",
             "-C",
             "link-arg=-fuse-ld=mold",
-            "-C",
-            "link-arg=-flto=thin",
         ]);
         let PlannedAction::Rewrite {
-            args: fn_out,
+            args: col_out,
             allow_sccache,
             ensure_cache_dir,
-        } = plan_invocation("rustc", &fn_in, &env_cfg, || None)
+        } = plan_invocation("rustc", &col_in, &env_cfg, || None)
         else {
-            panic!("expected Rewrite for hot functions crate");
+            panic!("expected Rewrite for core column crate");
         };
         assert!(allow_sccache);
         assert!(ensure_cache_dir.is_none());
-        assert!(fn_out.contains(&"opt-level=3".to_string()));
-        assert!(fn_out.contains(&"codegen-units=1".to_string()));
-        assert!(fn_out.contains(&"linker-plugin-lto".to_string()));
-        assert!(fn_out.contains(&"debuginfo=line-tables-only".to_string()));
-        assert!(fn_out.contains(&"target-feature=+lse,+crc,+aes".to_string()));
-        assert!(!fn_out.contains(&"link-arg=-fuse-ld=mold".to_string()));
+        assert!(col_out.contains(&"opt-level=3".to_string()));
+        assert!(col_out.contains(&"codegen-units=1".to_string()));
+        assert!(col_out.contains(&"linker-plugin-lto".to_string()));
+        assert!(col_out.contains(&"debuginfo=line-tables-only".to_string()));
+        assert!(!col_out.iter().any(|x| x.contains("+lse")));
+        assert!(!col_out.contains(&"link-arg=-fuse-ld=mold".to_string()));
 
-        // Service entrypoint crate (`databend_query`) keeps `codegen-units=4` as in `Cargo.toml`.
-        let svc_in = to_vec(&[
+        // Large scalar arithmetic crate is parallelized across 8 CGUs in ThinLTO.
+        let fn_in = to_vec(&[
             "--crate-name",
-            "databend_query",
+            "databend_functions_scalar_arithmetic",
             "--crate-type",
             "lib",
             "--target",
@@ -862,16 +701,40 @@ mod tests {
             "-C",
             "lto=thin",
         ]);
-        let PlannedAction::Rewrite { args: svc_out, .. } =
-            plan_invocation("rustc", &svc_in, &env_cfg, || None)
+        let PlannedAction::Rewrite { args: fn_out, .. } =
+            plan_invocation("rustc", &fn_in, &env_cfg, || None)
         else {
-            panic!("expected Rewrite for databend_query service crate");
+            panic!("expected Rewrite for scalar arithmetic crate");
         };
-        assert!(svc_out.contains(&"opt-level=3".to_string()));
-        assert!(svc_out.contains(&"codegen-units=4".to_string()));
-        assert!(svc_out.contains(&"linker-plugin-lto".to_string()));
+        assert!(fn_out.contains(&"opt-level=3".to_string()));
+        assert!(fn_out.contains(&"codegen-units=8".to_string()));
+        assert!(fn_out.contains(&"linker-plugin-lto".to_string()));
 
-        // Cold 3rd-party SDK crate gets native ELF (`embed-bitcode=no`), `opt-level=s`, `debuginfo=0`.
+        // Hot 3rd-party kernel (`arrow_cast`) emits native `-O3` ELF (`embed-bitcode=no`).
+        let arrow_in = to_vec(&[
+            "--crate-name",
+            "arrow_cast",
+            "--crate-type",
+            "rlib",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "lto=thin",
+        ]);
+        let PlannedAction::Rewrite {
+            args: arrow_out, ..
+        } = plan_invocation("rustc", &arrow_in, &env_cfg, || None)
+        else {
+            panic!("expected Rewrite for arrow_cast");
+        };
+        assert!(arrow_out.contains(&"opt-level=3".to_string()));
+        assert!(arrow_out.contains(&"codegen-units=8".to_string()));
+        assert!(arrow_out.contains(&"embed-bitcode=no".to_string()));
+        assert!(arrow_out.contains(&"debuginfo=0".to_string()));
+
+        // Cold 3rd-party SDK crate emits native `-Os` ELF (`embed-bitcode=no`).
         let cold_in = to_vec(&[
             "--crate-name",
             "aws_sdk_s3",
@@ -898,7 +761,7 @@ mod tests {
         };
         assert!(cold_sccache);
         assert!(cold_out.contains(&"opt-level=s".to_string()));
-        assert!(cold_out.contains(&"codegen-units=32".to_string()));
+        assert!(cold_out.contains(&"codegen-units=16".to_string()));
         assert!(cold_out.contains(&"lto=off".to_string()));
         assert!(cold_out.contains(&"embed-bitcode=no".to_string()));
         assert!(cold_out.contains(&"debuginfo=0".to_string()));
@@ -912,36 +775,8 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_final_links_including_test_harnesses_and_fast_no_lto() {
-        let mut env_cfg = test_env();
-        let test_exe = to_vec(&[
-            "--crate-name",
-            "it",
-            "--test",
-            "-C",
-            "opt-level=s",
-            "-C",
-            "lto=thin",
-        ]);
-        let PlannedAction::Rewrite {
-            args: link_out,
-            allow_sccache,
-            ensure_cache_dir,
-        } = plan_invocation("rustc", &test_exe, &env_cfg, || {
-            Some("/sysroot/gcc-ld".to_string())
-        })
-        else {
-            panic!("expected Rewrite for --test release binary");
-        };
-        assert!(!allow_sccache);
-        assert_eq!(ensure_cache_dir.as_deref(), Some("/tmp/test-thinlto-cache"));
-        assert!(link_out.contains(&"linker-plugin-lto".to_string()));
-        assert!(link_out.contains(&"link-arg=-B/sysroot/gcc-ld".to_string()));
-        assert!(link_out.contains(&"link-arg=-fuse-ld=lld".to_string()));
-        assert!(link_out.contains(&"link-arg=-Wl,--thinlto-jobs=16".to_string()));
-        assert!(link_out.contains(&"link-arg=-Wl,--compress-debug-sections=zlib".to_string()));
-
-        env_cfg.fast_no_lto = true;
+    fn rewrites_final_links_with_parallel_cached_lld_and_uncompressed_dwarf() {
+        let env_cfg = test_env();
         let bin_in = to_vec(&[
             "--crate-name",
             "databend_query",
@@ -953,16 +788,22 @@ mod tests {
             "lto=thin",
         ]);
         let PlannedAction::Rewrite {
-            args: fast_out,
-            allow_sccache: fast_sccache,
-            ..
-        } = plan_invocation("rustc", &bin_in, &env_cfg, || None)
+            args: link_out,
+            allow_sccache,
+            ensure_cache_dir,
+        } = plan_invocation("rustc", &bin_in, &env_cfg, || {
+            Some("/sysroot/gcc-ld".to_string())
+        })
         else {
-            panic!("expected Rewrite for fast_no_lto binary");
+            panic!("expected Rewrite for release binary");
         };
-        assert!(!fast_sccache);
-        assert!(fast_out.contains(&"lto=off".to_string()));
-        assert!(fast_out.contains(&"embed-bitcode=no".to_string()));
-        assert!(fast_out.contains(&"link-arg=-fuse-ld=mold".to_string()));
+        assert!(!allow_sccache);
+        assert_eq!(ensure_cache_dir.as_deref(), Some("/tmp/test-thinlto-cache"));
+        assert!(link_out.contains(&"link-arg=-B/sysroot/gcc-ld".to_string()));
+        assert!(link_out.contains(&"link-arg=-fuse-ld=lld".to_string()));
+        assert!(link_out.contains(&"link-arg=-Wl,--thinlto-jobs=16".to_string()));
+        assert!(!link_out
+            .iter()
+            .any(|x| x.contains("--compress-debug-sections")));
     }
 }

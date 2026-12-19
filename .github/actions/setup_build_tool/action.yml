@@ -149,7 +149,6 @@ runs:
           ~/.cargo/registry/index
           ~/.cargo/git/db
           ~/.cache/lindera
-          target/thinlto-cache
         key: |
           ${{ runner.os }}/${{ inputs.target }}/${{ hashFiles('**/Cargo.lock') }}
         restore-keys: |
