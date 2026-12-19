@@ -652,6 +652,52 @@ pub fn analyze_cluster_keys(
     Ok((cluster_by_str, exprs))
 }
 
+/// `expr`, over the fields of `table_schema`, with each virtual computed field replaced by its
+/// expression, cast to the field type.
+pub fn inline_virtual_computed_fields(
+    ctx: Arc<dyn TableContext>,
+    table_schema: &TableSchema,
+    expr: Expr<FieldIndex>,
+) -> Result<Expr<FieldIndex>> {
+    struct Inliner<'a> {
+        ctx: Arc<dyn TableContext>,
+        table_schema: &'a TableSchema,
+    }
+
+    impl databend_common_expression::ExprVisitor<FieldIndex> for Inliner<'_> {
+        type Error = ErrorCode;
+
+        fn enter_column_ref(
+            &mut self,
+            column: &databend_common_expression::ColumnRef<FieldIndex>,
+        ) -> Result<Option<Expr<FieldIndex>>> {
+            let field = self.table_schema.field(column.id);
+            let Some(ComputedExpr::Virtual(sql)) = field.computed_expr() else {
+                return Ok(None);
+            };
+            let data_schema = Arc::new(databend_common_expression::DataSchema::from(
+                self.table_schema,
+            ));
+            let expr = parse_computed_field_index_expr(self.ctx.clone(), data_schema, sql)?;
+            let expr = databend_common_expression::type_check::check_cast(
+                column.span,
+                false,
+                expr,
+                &column.data_type,
+                &BUILTIN_FUNCTIONS,
+            )?;
+            Ok(Some(
+                databend_common_expression::visit_expr(&expr, self)?.unwrap_or(expr),
+            ))
+        }
+    }
+
+    Ok(
+        databend_common_expression::visit_expr(&expr, &mut Inliner { ctx, table_schema })?
+            .unwrap_or(expr),
+    )
+}
+
 /// Re-validate a persisted TTL expression against `table_meta`'s current schema.
 ///
 /// Used by schema-changing DDL to reject a target schema on which the stored

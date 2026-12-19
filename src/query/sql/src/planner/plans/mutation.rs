@@ -26,6 +26,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
+use crate::ColumnBinding;
 use crate::ColumnEntry;
 use crate::ColumnSet;
 use crate::MetadataRef;
@@ -145,7 +146,6 @@ pub struct Mutation {
     pub catalog_name: String,
     pub database_name: String,
     pub table_name: String,
-    pub table_name_alias: Option<String>,
     pub bind_context: Box<BindContext>,
     pub required_columns: Box<ColumnSet>,
     pub metadata: MetadataRef,
@@ -258,11 +258,27 @@ impl Mutation {
         self.mutation_table_schema().unwrap()
     }
 
+    /// Finds the `ColumnBinding` of top-level target column `field_name` (from `table.schema()` or
+    /// `schema_with_stream()`), matching its physical `Metadata` entry so a table column-alias list
+    /// such as `t AS d(b, a)` cannot confuse or hide the stored column.
+    pub fn target_column_binding(&self, field_name: &str) -> Option<&ColumnBinding> {
+        let meta = self.metadata.read();
+        self.bind_context.columns.iter().find(|binding| {
+            matches!(
+                meta.column(binding.index),
+                ColumnEntry::BaseTableColumn(col)
+                    if col.table_index == self.target_table_index
+                        && col.path_indices.is_none()
+                        && col.column_name == field_name
+            )
+        })
+    }
+
     /// Replaces non-target columns in `required_columns` with those referenced by the
-    /// current MERGE clauses, preserving target table columns already required and
+    /// current mutation clauses, preserving target table columns already required and
     /// deferring `source_lazy_tables` payload columns in favor of their `_row_id`.
-    pub fn refresh_merge_required_columns(&mut self) {
-        debug_assert_eq!(self.mutation_type, MutationType::Merge);
+    pub fn refresh_clause_required_columns(&mut self) {
+        debug_assert_ne!(self.strategy, MutationStrategy::Direct);
         let metadata = self.metadata.read();
         let is_target_col =
             |col| metadata.column(col).table_index() == Some(self.target_table_index);

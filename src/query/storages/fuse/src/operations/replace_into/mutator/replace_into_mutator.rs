@@ -43,11 +43,11 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::aggregates::eval_aggr;
 use databend_common_metrics::storage::*;
 use databend_common_sql::executor::physical_plans::OnConflictField;
+use databend_common_sql::inline_virtual_computed_fields;
 use databend_storages_common_index::BloomIndex;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use log::info;
 
-use crate::operations::append::inline_virtual_computed_fields;
 use crate::operations::replace_into::meta::DeletionByColumn;
 use crate::operations::replace_into::meta::ReplaceIntoOperation;
 use crate::operations::replace_into::meta::UniqueKeyDigest;

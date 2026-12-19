@@ -41,6 +41,7 @@ use crate::binder::Binder;
 use crate::binder::MutationStrategy;
 use crate::binder::MutationType;
 use crate::binder::conjunctions;
+use crate::inline_virtual_computed_fields;
 use crate::optimizer::ir::SExpr;
 use crate::parse_cluster_keys;
 use crate::parse_computed_field_index_expr;
@@ -346,7 +347,6 @@ impl Binder {
         input: &SExpr,
         mutation_type: &MutationType,
         strategy: &MutationStrategy,
-        update_from: bool,
         target_table_index: IndexType,
         row_id_index: Symbol,
         matched_evaluators: &mut [MatchedEvaluator],
@@ -363,8 +363,9 @@ impl Binder {
                 strategy,
                 MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched
             ),
-            MutationType::Update => update_from && *strategy == MutationStrategy::MatchedOnly,
-            MutationType::Delete => false,
+            MutationType::Update | MutationType::Delete => {
+                *strategy == MutationStrategy::MatchedOnly
+            }
         };
         if !supported || table.engine() != FUSE_ENGINE || table.is_column_oriented() {
             return Ok(None);
@@ -382,21 +383,6 @@ impl Binder {
         }
 
         let metadata = self.metadata.read();
-        // The physical planner maps the target columns to the stored fields by name: a column
-        // alias list such as `t AS d(b, a)` must not rename them.
-        if bind_context
-            .columns
-            .iter()
-            .any(|binding| match metadata.column(binding.index) {
-                ColumnEntry::BaseTableColumn(column) => {
-                    column.table_index == target_table_index
-                        && column.column_name != binding.column_name
-                }
-                _ => false,
-            })
-        {
-            return Ok(None);
-        }
         let is_target =
             |column: Symbol| metadata.column(column).table_index() == Some(target_table_index);
         // The target scan of the in-place path does not fill in the stream columns, see
@@ -472,7 +458,8 @@ impl Binder {
         // A rewritten block keeps its partition, so a partition key must not change. A block
         // whose cluster key values change is sorted again and gets new cluster statistics,
         // except for a vector cluster key, whose blocks are grouped by a kmeans over the rows of
-        // a write. A key over a virtual computed field cannot be evaluated over a stored block.
+        // a write. Keys referencing virtual computed fields are inlined over the stored columns,
+        // matching `FuseTable::get_cluster_stats_gen`.
         let has_update = matched_evaluators.iter().any(|e| e.update.is_some());
         let mut write_set = update_set.clone();
         if has_update {
@@ -483,21 +470,14 @@ impl Binder {
             );
         }
         let table_schema = table.schema();
-        let is_virtual = |field: &FieldIndex| {
-            matches!(
-                table_schema.field(*field).computed_expr(),
-                Some(ComputedExpr::Virtual(_))
-            )
-        };
         let mut cluster_key_writes = BTreeSet::new();
         if let Some(cluster_keys) = table.resolve_cluster_keys() {
             let cluster_keys = parse_cluster_keys(self.ctx.clone(), table.clone(), cluster_keys)?;
             let vector = matches!(cluster_keys, ClusterKeys::Vector { .. });
             for key in cluster_keys.into_keys() {
+                let key =
+                    inline_virtual_computed_fields(self.ctx.clone(), table_schema.as_ref(), key)?;
                 for field in key.column_refs().keys() {
-                    if is_virtual(field) {
-                        return Ok(None);
-                    }
                     if write_set.contains(field) {
                         cluster_key_writes.insert(*field);
                     }
@@ -511,12 +491,16 @@ impl Binder {
             let partition_keys = parse_cluster_key_exprs(partition_keys)?;
             let partition_keys =
                 bind_normalized_key_exprs(self.ctx.clone(), table.clone(), partition_keys)?;
-            if partition_keys.iter().any(|key| {
-                key.column_refs()
+            for key in partition_keys {
+                let key =
+                    inline_virtual_computed_fields(self.ctx.clone(), table_schema.as_ref(), key)?;
+                if key
+                    .column_refs()
                     .keys()
-                    .any(|field| write_set.contains(field) || is_virtual(field))
-            }) {
-                return Ok(None);
+                    .any(|field| write_set.contains(field))
+                {
+                    return Ok(None);
+                }
             }
         }
 

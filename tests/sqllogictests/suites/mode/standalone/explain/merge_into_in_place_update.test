@@ -442,9 +442,8 @@ CommitSink
             └── estimated rows: 2.00
 
 ## Eligibility and fallback checks: expressions that depend on other rows (including inside
-## lambda bodies) and target column alias lists that rename columns fall back to copy-on-write,
-## while row-local expressions, table aliases, identity column alias lists, and clustered mixed
-## merges stay in place.
+## lambda bodies) fall back to copy-on-write, while row-local expressions, table aliases,
+## column alias lists (including renamed columns), and clustered mixed merges stay in place.
 statement ok
 CREATE TABLE fb_t(k BIGINT NOT NULL, v BIGINT NOT NULL, doc VARIANT)
 
@@ -516,7 +515,7 @@ EXPLAIN MERGE INTO fb_abc AS d(a, b, c) USING (SELECT 1 AS id UNION ALL SELECT 9
 query T
 EXPLAIN MERGE INTO fb_abc AS d(b, a, c) USING (SELECT 1 AS id UNION ALL SELECT 99) s ON d.b = s.id WHEN MATCHED THEN UPDATE SET c = d.a
 ----
-<slt:ignore>DataMutation<slt:ignore>
+<slt:ignore>MutationInPlace<slt:ignore>
 
 query T
 EXPLAIN MERGE INTO c t USING fb_s s ON t.id = s.k WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.k, s.v)
