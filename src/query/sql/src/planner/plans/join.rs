@@ -1043,7 +1043,7 @@ fn shuffle_expr_is_covered(expr: &Expr<Symbol>, direct: &[&JoinEquiCondition], s
             BUILTIN_FUNCTIONS
                 .get_property(&function.function.signature.name)
                 .is_some_and(|property| {
-                    property.kind == FunctionKind::Scalar && !property.non_deterministic
+                    property.kind == FunctionKind::Scalar && property.is_deterministic()
                 })
                 && !BUILTIN_FUNCTIONS.is_context_dependent(&function.id)
                 && function

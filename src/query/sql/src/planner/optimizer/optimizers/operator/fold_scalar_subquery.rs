@@ -344,7 +344,7 @@ fn scalar_is_foldable(expr: &ScalarExpr) -> bool {
         | ScalarExpr::TypedConstantExpr(_, _) => true,
         ScalarExpr::FunctionCall(func) => {
             if let Some(property) = BUILTIN_FUNCTIONS.get_property(&func.func_name)
-                && (property.kind == FunctionKind::SRF || property.non_deterministic)
+                && (property.kind == FunctionKind::SRF || !property.is_deterministic())
             {
                 return false;
             }

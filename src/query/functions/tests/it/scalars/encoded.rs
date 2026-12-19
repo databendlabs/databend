@@ -22,6 +22,7 @@ use databend_common_expression::Column;
 use databend_common_expression::ConstantFolder;
 use databend_common_expression::DataBlock;
 use databend_common_expression::EvaluateOptions;
+use databend_common_expression::EvaluationStability;
 use databend_common_expression::Evaluator;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FromData;
@@ -571,11 +572,12 @@ fn test_dictionary_function_evaluates_entries_not_rows() {
     assert_eq!(EVALUATED.load(Ordering::Relaxed), 3);
 
     // Opt-in cannot override volatility. The normal row kernel must still run N times.
-    registry
-        .properties
-        .get_mut("counted_length")
-        .unwrap()
-        .non_deterministic = true;
+    registry.properties.insert(
+        "counted_length".into(),
+        FunctionProperty::default()
+            .dictionary_eval()
+            .with_evaluation_stability(EvaluationStability::Volatile),
+    );
     EVALUATED.store(0, Ordering::Relaxed);
     let result = Evaluator::new(&block, &ctx, &registry)
         .partial_run(&expr, None, &mut EvaluateOptions::default(), true)

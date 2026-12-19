@@ -243,7 +243,7 @@ impl ScalarExpr {
             | ScalarExpr::TypedConstantExpr(_, _) => true,
             ScalarExpr::FunctionCall(func) => {
                 if let Some(property) = BUILTIN_FUNCTIONS.get_property(&func.func_name) {
-                    if property.kind == FunctionKind::SRF || property.non_deterministic {
+                    if property.kind == FunctionKind::SRF || !property.is_deterministic() {
                         return false;
                     }
                 }
@@ -1431,7 +1431,7 @@ fn hash_column_set<H: Hasher>(columns: &ColumnSet, state: &mut H) {
     columns.iter().for_each(|c| c.hash(state));
 }
 
-/// UDFCall includes script & lambda call
+/// A bound scalar script or server UDF call.
 #[derive(Clone, Debug, Educe)]
 #[educe(PartialEq, Eq, Hash)]
 pub struct UDFCall {
@@ -1444,6 +1444,7 @@ pub struct UDFCall {
     pub handler: String,
     pub headers: BTreeMap<String, String>,
     pub display_name: String,
+    pub immutable: Option<bool>,
     pub arg_types: Vec<DataType>,
     pub return_type: Box<DataType>,
     pub arguments: Vec<ScalarExpr>,

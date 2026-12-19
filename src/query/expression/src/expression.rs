@@ -995,7 +995,7 @@ impl<Index: ColumnIndex> Expr<Index> {
                 registry
                     .get_property(&call.function.signature.name)
                     .is_some_and(|property| {
-                        property.kind == FunctionKind::Scalar && !property.non_deterministic
+                        property.kind == FunctionKind::Scalar && property.is_deterministic()
                     })
                     && !registry.is_context_dependent(&call.id)
                     && call
@@ -1024,11 +1024,11 @@ impl<Index: ColumnIndex> Expr<Index> {
 
                 let FunctionCall { function, .. } = expr;
 
-                if self
+                if !self
                     .registry
                     .get_property(&function.signature.name)
                     .unwrap()
-                    .non_deterministic
+                    .is_deterministic()
                 {
                     self.non_deterministic = true;
                     Ok(None)

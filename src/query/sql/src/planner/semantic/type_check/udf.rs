@@ -1263,10 +1263,13 @@ where A: UdfAdapter
                 .headers
                 .insert("databend-stage-mapping".to_string(), stage_location_value);
         }
-        let immutable = udf_definition.immutable.unwrap_or_default();
+        let immutable = udf_definition.immutable;
         // Keep policy-controlled calls in the execution plan so a cached plan
         // cannot bypass subsequent integration/rule changes.
-        if immutable && all_args_const && udf_definition.external_access_integrations.is_empty() {
+        if immutable == Some(true)
+            && all_args_const
+            && udf_definition.external_access_integrations.is_empty()
+        {
             let arg_scalars = args.iter().map(|arg| match arg {
                 ScalarExpr::ConstantExpr(constant) => constant.value.clone(),
                 ScalarExpr::CastExpr(cast) => {
@@ -1299,6 +1302,7 @@ where A: UdfAdapter
                 handler: udf_definition.handler,
                 headers: udf_definition.headers,
                 display_name,
+                immutable,
                 external_access_integrations: udf_definition.external_access_integrations.clone(),
                 udf_type: UDFType::Server(udf_definition.address.clone()),
                 arg_types,
@@ -1349,7 +1353,7 @@ where A: UdfAdapter
             runtime_version,
             imports,
             packages,
-            immutable: _,
+            immutable,
         } = udf_definition;
         let scalar_arguments = cast_arguments(arguments, &arg_types);
         let udf_type = self.script_udf_type(
@@ -1374,6 +1378,7 @@ where A: UdfAdapter
                 // fail-closed distributed-plan variant. This field is remote-only.
                 external_access_integrations: Vec::new(),
                 display_name,
+                immutable,
                 arg_types,
                 return_type: Box::new(return_type.clone()),
                 udf_type,

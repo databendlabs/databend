@@ -18,6 +18,7 @@ use chrono_tz::Tz;
 use databend_common_column::types::months_days_micros;
 use databend_common_column::types::timestamp_tz;
 use databend_common_exception::ErrorCode;
+use databend_common_expression::ContextDeps;
 use databend_common_expression::EvalContext;
 use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionProperty;
@@ -51,12 +52,10 @@ use crate::date_arithmetic::timestamp_tz_components_via_lut;
 use crate::date_conversion::calc_date_to_timestamp;
 
 pub fn register(registry: &mut FunctionRegistry) {
-    // `age(ts)` is the age of `ts` at midnight of the current date. A function property holds for
-    // all the overloads of a name, so `age(t1, t2)` is non-deterministic too: no cache reuses the
-    // value of an `age` call.
+    // age(ts) uses the query's current date. Keep the same conservative guarantee for age(t1, t2).
     registry.properties.insert(
         "age".to_string(),
-        FunctionProperty::default().non_deterministic(),
+        FunctionProperty::default().depends_on(ContextDeps::EMPTY),
     );
 
     // cast(xx AS interval)

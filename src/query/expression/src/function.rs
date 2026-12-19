@@ -50,6 +50,7 @@ use crate::cast_plan::resolve_registered_cast;
 use crate::function_stat::DeriveStat;
 use crate::function_stat::ScalarFunctionStat;
 use crate::property::Domain;
+use crate::property::EvaluationStability;
 use crate::property::FunctionProperty;
 use crate::type_check::try_unify_signature;
 use crate::types::*;
@@ -660,26 +661,38 @@ impl FunctionRegistry {
         )
     }
 
-    /// Register a group of functions whose result or domain can depend on [`FunctionContext`].
-    ///
-    /// Only functions and factories added by `register` are marked. Existing overloads with the
-    /// same name remain context independent.
+    /// Mark the overloads added by `register` as dependent on [`FunctionContext`].
+    /// Query-stable functions already imply this dependency and need no overload marker.
     pub fn register_context_dependent(&mut self, register: impl FnOnce(&mut FunctionRegistry)) {
         let existing = self.registered_function_ids();
         register(self);
 
         for (name, id) in self.registered_function_ids().difference(&existing) {
-            self.context_dependent_functions
-                .entry(name.clone())
-                .or_default()
-                .insert(*id);
+            if !self.is_query_stable(name) {
+                self.context_dependent_functions
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(*id);
+            }
         }
     }
 
     pub fn is_context_dependent(&self, id: &FunctionID) -> bool {
-        self.context_dependent_functions
-            .get(id.name().as_ref())
-            .is_some_and(|ids| ids.contains(&id.id()))
+        let name = id.name();
+        self.is_query_stable(&name)
+            || self
+                .context_dependent_functions
+                .get(name.as_ref())
+                .is_some_and(|ids| ids.contains(&id.id()))
+    }
+
+    fn is_query_stable(&self, name: &str) -> bool {
+        self.properties.get(name).is_some_and(|property| {
+            matches!(
+                property.evaluation_stability(),
+                EvaluationStability::QueryStable(_)
+            )
+        })
     }
 
     /// Register a group of numeric/decimal conversion functions whose result or domain can

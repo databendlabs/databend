@@ -485,6 +485,43 @@ async fn test_python_script_udf_cloud_path_uses_adapter_config() -> Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_bound_udf_preserves_stability_declaration() -> Result<()> {
+    for immutable in [None, Some(false), Some(true)] {
+        let mut script = script_udf();
+        let mut server = server_udf();
+        let mut cloud = cloud_udf();
+        for udf in [&mut script, &mut server, &mut cloud] {
+            match &mut udf.definition {
+                UDFDefinition::UDFScript(script) => script.immutable = immutable,
+                UDFDefinition::UDFServer(server) => server.immutable = immutable,
+                _ => unreachable!(),
+            }
+        }
+        let mut udf_adapter =
+            TestUdfAdapter::with_definitions([script, server, cloud]).with_enable_udf_sandbox();
+        udf_adapter.validation_config.enable_udf_server = true;
+        udf_adapter.validation_config.udf_server_allow_insecure = true;
+        udf_adapter.validation_config.udf_server_allow_list = vec!["http://127.0.0.1:8815".into()];
+        let adapter = TestTypeCheckAdapter::new(test_settings()).with_udf_adapter(udf_adapter);
+
+        for sql in [
+            "script_udf(text)",
+            "server_udf(number)",
+            "cloud_udf(number)",
+        ] {
+            let mut bind_context = test_bind_context(ExprContext::Unknown);
+            let (scalar, _) = resolve_type_check_sql(sql, adapter.clone(), &mut bind_context)?;
+            assert!(!scalar.is_deterministic(), "{sql}");
+            let ScalarExpr::UDFCall(udf) = scalar else {
+                panic!("expected a runtime UDF call: {sql}");
+            };
+            assert_eq!(udf.immutable, immutable, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_udaf_script_loads_code_and_marks_runtime_state() -> Result<()> {
     let (adapter, udf_adapter) = adapter_with_udfs([udaf_script("udaf_script")]);
     let result_cache = adapter.clone();
