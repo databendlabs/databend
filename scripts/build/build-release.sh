@@ -8,5 +8,22 @@ SCRIPT_PATH="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)"
 cd "$SCRIPT_PATH/../.." || exit
 
 echo "Build(RELEASE) start..."
+if [[ "$(uname -s)" == "Linux" && -f "scripts/build/databend_rustc_wrapper.rs" ]]; then
+	TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
+	WRAPPER_DIR="${TARGET_ROOT}/databend-tools"
+	WRAPPER_BIN="${WRAPPER_DIR}/databend-rustc-wrapper"
+	mkdir -p "${WRAPPER_DIR}" "${TARGET_ROOT}/thinlto-cache"
+	if [[ ! -x "${WRAPPER_BIN}" || "scripts/build/databend_rustc_wrapper.rs" -nt "${WRAPPER_BIN}" ]]; then
+		rustc --edition=2021 -O scripts/build/databend_rustc_wrapper.rs -o "${WRAPPER_BIN}.$$"
+		mv -f "${WRAPPER_BIN}.$$" "${WRAPPER_BIN}"
+	fi
+	if [[ "${RUSTC_WRAPPER:-}" != *"databend-rustc-wrapper"* ]]; then
+		if [[ -n "${RUSTC_WRAPPER:-}" && -z "${DATABEND_INNER_SCCACHE:-}" ]]; then
+			export DATABEND_INNER_SCCACHE="${RUSTC_WRAPPER}"
+		fi
+		export RUSTC_WRAPPER="${WRAPPER_BIN}"
+	fi
+	export DATABEND_THINLTO_CACHE_DIR="${DATABEND_THINLTO_CACHE_DIR:-${TARGET_ROOT}/thinlto-cache}"
+fi
 cargo build --bin=databend-query --bin=databend-meta --bin=databend-metactl --bin=databend-metabench --release
 echo "All done..."

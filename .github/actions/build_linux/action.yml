@@ -34,7 +34,7 @@ runs:
       uses: ./.github/actions/setup_build_tool
       with:
         target: ${{ inputs.target }}
-        bypass_env_vars: RUSTFLAGS,CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS,CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS,RUST_LOG,DATABEND_RELEASE_VERSION,DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY,DATABEND_ENTERPRISE_LICENSE_EMBEDDED,DATABEND_TELEMETRY_ENDPOINT,DATABEND_TELEMETRY_API_KEY,DATABEND_TELEMETRY_SOURCE,CARGO_PROFILE_RELEASE_OPT_LEVEL
+        bypass_env_vars: RUSTFLAGS,CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS,CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS,CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS,CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS,DATABEND_DISABLE_SELECTIVE_LTO,DATABEND_FAST_NO_LTO,DATABEND_TARGET_CPU,RUST_LOG,DATABEND_RELEASE_VERSION,DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY,DATABEND_ENTERPRISE_LICENSE_EMBEDDED,DATABEND_TELEMETRY_ENDPOINT,DATABEND_TELEMETRY_API_KEY,DATABEND_TELEMETRY_SOURCE,CARGO_PROFILE_RELEASE_OPT_LEVEL
 
     - name: Cross setup
       if: startsWith(inputs.target, 'aarch64-')
@@ -53,17 +53,17 @@ runs:
             flags="-C target-feature=+sse4.2"
             ;;
           aarch64-unknown-linux-gnu)
-            flags=""
+            flags="-C target-feature=+lse,+crc,+aes"
             ;;
           aarch64-unknown-linux-musl)
-            flags=""
+            flags="-C target-feature=+lse,+crc,+aes"
             ;;
           *)
             flags=""
             ;;
         esac
         # Per-target rustflags are joined with the `cfg(target_os = "linux")` rustflags in
-        # .cargo/config.toml (mold, -flto=thin). RUSTFLAGS would replace them instead.
+        # .cargo/config.toml (mold). RUSTFLAGS would replace them instead.
         if [[ ! -z "${flags}" ]]; then
           target_env=$(echo "${{ inputs.target }}" | tr 'a-z-' 'A-Z_')
           echo "CARGO_TARGET_${target_env}_RUSTFLAGS=${flags}" >> $GITHUB_ENV
