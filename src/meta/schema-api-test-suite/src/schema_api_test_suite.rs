@@ -1981,7 +1981,7 @@ impl SchemaApiTestSuite {
             db_id: reply.db_id,
             table_id: reply.table_id,
             prev_table_id: reply.prev_table_id,
-            revoke_previous_ownership: false,
+            catalog_name: None,
             orphan_table_name: reply.orphan_table_name.clone(),
         };
 
@@ -3419,7 +3419,7 @@ impl SchemaApiTestSuite {
                     db_id: create_table_as_dropped_resp.db_id,
                     table_id: create_table_as_dropped_resp.table_id,
                     prev_table_id: create_table_as_dropped_resp.prev_table_id,
-                    revoke_previous_ownership: false,
+                    catalog_name: None,
                     orphan_table_name: create_table_as_dropped_resp.orphan_table_name.clone(),
                 };
 
@@ -7221,7 +7221,7 @@ impl SchemaApiTestSuite {
                 db_id: create_table_as_dropped_resp.db_id,
                 table_id: create_table_as_dropped_resp.table_id,
                 prev_table_id: Some(1111),
-                revoke_previous_ownership: false,
+                catalog_name: None,
                 orphan_table_name: create_table_as_dropped_resp.orphan_table_name.clone(),
             };
             let resp = mt.commit_table_meta(commit_table_req).await;
@@ -7257,7 +7257,7 @@ impl SchemaApiTestSuite {
                 db_id: create_table_as_dropped_resp.db_id,
                 table_id: create_table_as_dropped_resp.table_id,
                 prev_table_id: create_table_as_dropped_resp.prev_table_id,
-                revoke_previous_ownership: false,
+                catalog_name: None,
                 orphan_table_name: create_table_as_dropped_resp.orphan_table_name.clone(),
             };
             let resp = mt.commit_table_meta(commit_table_req).await;
@@ -7303,7 +7303,7 @@ impl SchemaApiTestSuite {
             };
             let commit_table_req = CommitTableMetaReq {
                 name_ident: table_name_ident,
-                revoke_previous_ownership: false,
+                catalog_name: None,
                 db_id: create_table_as_dropped_resp.db_id,
                 table_id: create_table_as_dropped_resp.table_id,
                 prev_table_id: create_table_as_dropped_resp.prev_table_id,
@@ -7368,7 +7368,7 @@ impl SchemaApiTestSuite {
                 db_id: create_table_as_dropped_resp.db_id,
                 table_id: create_table_as_dropped_resp.table_id,
                 prev_table_id: create_table_as_dropped_resp.prev_table_id,
-                revoke_previous_ownership: false,
+                catalog_name: None,
                 orphan_table_name: create_table_as_dropped_resp.orphan_table_name.clone(),
             };
             mt.commit_table_meta(commit_table_req).await?;
@@ -7520,7 +7520,7 @@ impl SchemaApiTestSuite {
                 db_id: resp.db_id,
                 table_id: resp.table_id,
                 prev_table_id: resp.prev_table_id,
-                revoke_previous_ownership: false,
+                catalog_name: None,
                 orphan_table_name: resp.orphan_table_name.clone(),
             })
             .await?;
@@ -7929,7 +7929,7 @@ impl SchemaApiTestSuite {
             db_id: create_reply.db_id,
             table_id: create_reply.table_id,
             prev_table_id: create_reply.prev_table_id,
-            revoke_previous_ownership: false,
+            catalog_name: None,
             orphan_table_name: create_reply.orphan_table_name,
         })
         .await?;
@@ -8004,7 +8004,7 @@ impl SchemaApiTestSuite {
                 db_id: create_reply.db_id,
                 table_id: create_reply.table_id,
                 prev_table_id: create_reply.prev_table_id,
-                revoke_previous_ownership: false,
+                catalog_name: None,
                 orphan_table_name: create_reply.orphan_table_name,
             })
             .await
@@ -8108,7 +8108,7 @@ impl SchemaApiTestSuite {
                     db_id: *db_id,
                     table_id: resp.table_id,
                     prev_table_id: resp.prev_table_id,
-                    revoke_previous_ownership: false,
+                    catalog_name: None,
                     orphan_table_name: resp.orphan_table_name.clone(),
                 };
                 let resp = arc_mt.commit_table_meta(commit_table_req).await;

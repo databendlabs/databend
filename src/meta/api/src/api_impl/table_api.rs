@@ -1482,13 +1482,12 @@ where
 
                     // The history tail alone can refer to an already dropped table.
                     // Do not infer a replace from the visible table: see
-                    // `CommitTableMetaReq::revoke_previous_ownership`.
-                    if req.revoke_previous_ownership {
+                    // `CommitTableMetaReq::catalog_name`.
+                    if let Some(catalog_name) = &req.catalog_name {
                         let owner = TenantOwnershipObjectIdent::new(
                             &tenant_dbname_tbname.tenant,
                             OwnershipObject::Table {
-                                // Only default-catalog tables are staged and committed here.
-                                catalog_name: OwnershipObject::DEFAULT_CATALOG.to_string(),
+                                catalog_name: catalog_name.clone(),
                                 db_id,
                                 table_id: visible_table_id.table_id,
                             },
