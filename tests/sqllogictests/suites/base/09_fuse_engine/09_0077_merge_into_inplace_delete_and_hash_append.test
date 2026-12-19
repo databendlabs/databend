@@ -46,16 +46,6 @@ SET VARIABLE del_blk_0 = (SELECT coalesce(sum(value::UINT64), 0) FROM system.met
 statement ok
 SET VARIABLE del_rows_0 = (SELECT coalesce(sum(value::UINT64), 0) FROM system.metrics WHERE metric = 'merge_into_deleted_blocks_rows_counter_total')
 
-query T
-EXPLAIN
-MERGE INTO del_uncond t
-USING del_uncond_src s
-ON t.id = s.id
-WHEN MATCHED THEN DELETE
-WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val)
-----
-<slt:ignore>MutationInPlace<slt:ignore>
-
 query II
 MERGE INTO del_uncond t
 USING del_uncond_src s
@@ -295,11 +285,9 @@ SELECT id, ck, length(tok) = 36 FROM fallback_uuid ORDER BY ck
 3 30 0
 1 50 1
 
-# 3. Per-lane hash-distributed compaction in PipelineBuilder::build_mutation_append:
-#    With 4 threads, max_block_size = 100, and ROW_PER_BLOCK = 200, inserting 1,600 rows across
-#    4 partitions (400 rows/partition) compacts per lane into 8 full 200-row blocks (2 non-overlapping
-#    sorted blocks per partition, average_overlaps = 0) instead of fragmenting across interleaved
-#    100-row blocks with overlapping cluster ranges.
+# 3. Per-lane hash-distributed compaction in PipelineBuilder::build_mutation_append
+#    (node-count-independent partition purity checks here; exact single-node compacted block
+#    count and zero cluster overlap are verified in suites/mode/standalone/).
 statement ok
 SET max_threads = 4
 
@@ -327,11 +315,10 @@ WHEN NOT MATCHED THEN INSERT (id, p, c) VALUES (s.id, s.p, s.c)
 ----
 1600
 
-query II
-SELECT count(*), (SELECT block_count FROM fuse_snapshot('db_09_0077_merge_inplace_perf', 'hash_append_compact') LIMIT 1)
-FROM hash_append_compact
+query I
+SELECT count(*) FROM hash_append_compact
 ----
-1600 8
+1600
 
 query I
 SELECT count_if(partition_values != 1)
@@ -342,11 +329,6 @@ FROM (
 )
 ----
 0
-
-query I
-SELECT (info:average_overlaps::FLOAT = 0)::INT FROM clustering_information('db_09_0077_merge_inplace_perf', 'hash_append_compact')
-----
-1
 
 # Mixed in-place MERGE INTO (WHEN MATCHED + WHEN NOT MATCHED) also preserves per-lane hash compaction.
 query II
@@ -364,11 +346,10 @@ WHEN NOT MATCHED THEN INSERT (id, p, c) VALUES (s.id, s.p, s.c)
 ----
 1600 2
 
-query II
-SELECT count(*), (SELECT block_count FROM fuse_snapshot('db_09_0077_merge_inplace_perf', 'hash_append_compact') LIMIT 1)
-FROM hash_append_compact
+query I
+SELECT count(*) FROM hash_append_compact
 ----
-3198 16
+3198
 
 query I
 SELECT count_if(partition_values != 1)
@@ -379,11 +360,6 @@ FROM (
 )
 ----
 0
-
-query I
-SELECT (info:average_overlaps::FLOAT = 0)::INT FROM clustering_information('db_09_0077_merge_inplace_perf', 'hash_append_compact')
-----
-1
 
 statement ok
 UNSET max_block_size

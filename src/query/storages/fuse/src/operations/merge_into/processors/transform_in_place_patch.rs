@@ -166,6 +166,21 @@ impl Processor for TransformInPlacePrefetch {
         };
         let row_count = block_meta.row_count;
         match self.delete_precheck.as_ref() {
+            Some(PayloadDeletePrecheck::Unconditional) => {
+                if is_runs_covering_full_block(row_count, &runs) {
+                    let logs = self.shared.record_full_block_deleted_logs(index, row_count);
+                    self.state = PrefetchState::Output(DataBlock::empty_with_meta(Box::new(
+                        InPlacePrefetchedTask::Log(logs),
+                    )));
+                } else {
+                    self.state = PrefetchState::FetchFiles {
+                        index,
+                        block_meta,
+                        runs,
+                        pre_evaluated_delta: None,
+                    };
+                }
+            }
             Some(PayloadDeletePrecheck::AllPayloadDeletes(spec)) => {
                 let capacity_hint = runs
                     .iter()
@@ -202,12 +217,14 @@ impl Processor for TransformInPlacePrefetch {
                 payload_num_columns,
                 mutators,
             }) => {
-                if PayloadDeletePrecheck::leading_consumes_all_runs(
-                    *wrap_row_id,
-                    *payload_num_columns,
-                    mutators,
-                    &runs,
-                )? {
+                if is_runs_covering_full_block(row_count, &runs)
+                    && PayloadDeletePrecheck::leading_consumes_all_runs(
+                        *wrap_row_id,
+                        *payload_num_columns,
+                        mutators,
+                        &runs,
+                    )?
+                {
                     let logs = self.shared.record_full_block_deleted_logs(index, row_count);
                     self.state = PrefetchState::Output(DataBlock::empty_with_meta(Box::new(
                         InPlacePrefetchedTask::Log(logs),
@@ -221,7 +238,7 @@ impl Processor for TransformInPlacePrefetch {
                     };
                 }
             }
-            _ => {
+            None => {
                 return Err(ErrorCode::Internal(
                     "unexpected payload delete precheck state",
                 ));
@@ -234,41 +251,19 @@ impl Processor for TransformInPlacePrefetch {
         match std::mem::replace(&mut self.state, PrefetchState::Consume) {
             PrefetchState::ResolveAndFetch(task) => {
                 let (index, block_meta) = self.shared.resolve_target_block(task.prefix).await?;
-                match self.delete_precheck.as_ref() {
-                    Some(PayloadDeletePrecheck::Unconditional)
-                        if is_runs_covering_full_block(block_meta.row_count, &task.runs) =>
-                    {
-                        let logs = self
-                            .shared
-                            .record_full_block_deleted_logs(index, block_meta.row_count);
-                        self.state = PrefetchState::Output(DataBlock::empty_with_meta(Box::new(
-                            InPlacePrefetchedTask::Log(logs),
-                        )));
-                        return Ok(());
-                    }
-                    Some(PayloadDeletePrecheck::AllPayloadDeletes(_))
-                        if block_meta.row_count > 0
-                            && task.runs.iter().map(DataBlock::num_rows).sum::<usize>() as u64
-                                >= block_meta.row_count =>
-                    {
-                        self.state = PrefetchState::EvalPayloadDelete {
-                            index,
-                            block_meta,
-                            runs: task.runs,
-                        };
-                        return Ok(());
-                    }
-                    Some(PayloadDeletePrecheck::LeadingPayloadDeletes { .. })
-                        if is_runs_covering_full_block(block_meta.row_count, &task.runs) =>
-                    {
-                        self.state = PrefetchState::EvalPayloadDelete {
-                            index,
-                            block_meta,
-                            runs: task.runs,
-                        };
-                        return Ok(());
-                    }
-                    _ => {}
+                // Keep all `_row_id` coverage scans and predicate evaluation on `Event::Sync`
+                // (`QueryWorkerPool`), never on `GlobalIORuntime`.
+                if self.delete_precheck.is_some()
+                    && block_meta.row_count > 0
+                    && task.runs.iter().map(DataBlock::num_rows).sum::<usize>() as u64
+                        >= block_meta.row_count
+                {
+                    self.state = PrefetchState::EvalPayloadDelete {
+                        index,
+                        block_meta,
+                        runs: task.runs,
+                    };
+                    return Ok(());
                 }
                 let prefetched = self
                     .shared

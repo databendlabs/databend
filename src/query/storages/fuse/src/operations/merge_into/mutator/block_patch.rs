@@ -124,6 +124,9 @@ pub(crate) fn is_runs_covering_full_block(block_row_count: u64, runs: &[DataBloc
     for run in runs {
         for &rid in row_ids(run, 0).iter() {
             let off = split_row_id(rid).1;
+            if off >= block_row_count {
+                return false;
+            }
             if off == expected_next {
                 expected_next += 1;
             } else if expected_next == 0 || off + 1 != expected_next {
