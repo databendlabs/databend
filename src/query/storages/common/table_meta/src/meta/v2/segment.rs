@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_expression::types::DecimalDataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_frozen_api::FrozenAPI;
@@ -340,6 +342,24 @@ pub struct DraftVirtualBlockMeta {
     pub path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
 }
 
+impl DraftVirtualBlockMeta {
+    /// Authoritative draft stating every Variant source in the block was scanned
+    /// and yielded zero extractable JSON object paths (no `_vb_v2` file written).
+    #[inline]
+    pub fn empty_paths() -> Self {
+        Self {
+            virtual_columns: None,
+            path_statistics: Some(HashMap::new()),
+        }
+    }
+
+    #[inline]
+    pub fn is_authoritative_empty(&self) -> bool {
+        self.virtual_columns.is_none()
+            && self.path_statistics.as_ref().is_some_and(HashMap::is_empty)
+    }
+}
+
 /// A per-block index file to read. Not tied to an index type: any index stored
 /// either in the legacy combined file or in its own file uses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -603,6 +623,76 @@ impl BlockMeta {
     pub fn set_vector_column_statistics(&mut self, stats: Option<StatisticsOfVectorColumns>) {
         (self.packed_vector_stats, self.vector_stats) = pack_vector_statistics(stats);
     }
+
+    /// Unified 4-state view over persisted virtual-column metadata.
+    #[inline]
+    pub fn virtual_state(&self) -> BlockVirtualState<'_> {
+        match (&self.virtual_block_meta, &self.virtual_path_statistics) {
+            (Some(meta), path_statistics) => BlockVirtualState::Sidecar {
+                meta,
+                path_statistics: path_statistics.as_ref(),
+            },
+            (None, Some(stats)) if stats.is_empty() => BlockVirtualState::EmptyPaths,
+            (None, Some(stats)) => BlockVirtualState::PathStatsOnly(stats),
+            (None, None) => BlockVirtualState::Uninspected,
+        }
+    }
+
+    /// Whether all Variant sources in this block have been authoritatively scanned
+    /// and confirmed to contain zero extractable JSON object paths (`S1`).
+    #[inline]
+    pub fn has_authoritative_empty_virtual_paths(&self) -> bool {
+        matches!(self.virtual_state(), BlockVirtualState::EmptyPaths)
+    }
+
+    /// Clears persisted virtual sidecar and path statistics when any rewritten
+    /// leaf column belongs to a `Variant` field (`S1`/`S2`/`S3` -> `S0`).
+    pub fn invalidate_virtual_metadata_if_variant_rewritten(
+        &mut self,
+        schema: &TableSchema,
+        rewritten_leaf_ids: &HashSet<ColumnId>,
+    ) -> bool {
+        let touches_variant = schema.fields().iter().any(|f| {
+            f.data_type().remove_nullable() == TableDataType::Variant
+                && f.leaf_column_ids()
+                    .iter()
+                    .any(|id| rewritten_leaf_ids.contains(id))
+        });
+        if touches_variant {
+            self.virtual_block_meta = None;
+            self.virtual_path_statistics = None;
+        }
+        touches_variant
+    }
+
+    /// Draft path statistics to carry over when a block is patched in place without
+    /// re-running `VirtualColumnBuilder` (preserves `S1` when no `Variant` column changed).
+    #[inline]
+    pub fn retained_empty_draft_path_statistics(
+        &self,
+        touches_variant: bool,
+        virtual_enabled: bool,
+    ) -> Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>> {
+        (virtual_enabled && !touches_variant && self.has_authoritative_empty_virtual_paths())
+            .then(HashMap::new)
+    }
+}
+
+/// Logical 4-state view over a block's persisted virtual-column metadata
+/// (`virtual_block_meta` + `virtual_path_statistics`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockVirtualState<'a> {
+    /// `S0`: Never inspected for virtual paths (both fields `None`).
+    Uninspected,
+    /// `S1`: Authoritatively scanned and confirmed to contain zero extractable JSON object paths.
+    EmptyPaths,
+    /// `S2`: Path statistics collected on write, without a materialized sidecar.
+    PathStatsOnly(&'a HashMap<ColumnId, VirtualColumnPathStatistics>),
+    /// `S3`: Carries a sidecar reference (`virtual_block_meta`), with optional path statistics.
+    Sidecar {
+        meta: &'a VirtualBlockMeta,
+        path_statistics: Option<&'a HashMap<ColumnId, VirtualColumnPathStatistics>>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
@@ -824,4 +914,73 @@ where
     let entries: Option<Vec<((ColumnId, VectorDistanceType), V)>> =
         Deserialize::deserialize(deserializer)?;
     Ok(entries.map(|entries| entries.into_iter().collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_virtual_state_transitions_and_retention() {
+        let mut bm = BlockMeta::new(
+            4,
+            64,
+            64,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            ("1/_b/b.parquet".to_string(), 0),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Compression::Lz4,
+            None,
+        );
+        assert_eq!(bm.virtual_state(), BlockVirtualState::Uninspected);
+        assert!(!bm.has_authoritative_empty_virtual_paths());
+        assert!(
+            bm.retained_empty_draft_path_statistics(false, true)
+                .is_none()
+        );
+
+        bm.virtual_path_statistics = Some(HashMap::new());
+        assert_eq!(bm.virtual_state(), BlockVirtualState::EmptyPaths);
+        assert!(bm.has_authoritative_empty_virtual_paths());
+        assert_eq!(
+            bm.retained_empty_draft_path_statistics(false, true),
+            Some(HashMap::new())
+        );
+        assert!(
+            bm.retained_empty_draft_path_statistics(true, true)
+                .is_none()
+        );
+        assert!(
+            bm.retained_empty_draft_path_statistics(false, false)
+                .is_none()
+        );
+
+        let schema = TableSchema::new(vec![
+            TableField::new("tag", TableDataType::String),
+            TableField::new("payload", TableDataType::Variant),
+        ]);
+        let tag_id = schema.fields()[0].column_id();
+        let payload_id = schema.fields()[1].column_id();
+        assert!(
+            !bm.invalidate_virtual_metadata_if_variant_rewritten(&schema, &HashSet::from([tag_id]))
+        );
+        assert_eq!(bm.virtual_state(), BlockVirtualState::EmptyPaths);
+
+        assert!(bm.invalidate_virtual_metadata_if_variant_rewritten(
+            &schema,
+            &HashSet::from([payload_id]),
+        ));
+        assert_eq!(bm.virtual_state(), BlockVirtualState::Uninspected);
+    }
 }

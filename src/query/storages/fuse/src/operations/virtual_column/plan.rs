@@ -25,6 +25,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
+use databend_common_base::base::ProgressValues;
 use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::CatchUnwindFuture;
 use databend_common_base::runtime::Runtime;
@@ -51,9 +52,13 @@ use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Table;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::BlockVirtualState;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
+use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
+use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use databend_storages_common_table_meta::meta::VirtualBlockMeta;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use futures::future::Either;
 use futures_util::StreamExt;
@@ -77,6 +82,7 @@ use crate::io::VirtualColumnBuilder;
 use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::operations::BlockMetaIndex;
+use crate::operations::MutationLogEntry;
 
 /// Equidistant blocks sampled per legacy segment lacking persisted path stats.
 /// Retained in memory (up to `MAX_PRESAMPLED_BYTES`) so local workers build
@@ -135,6 +141,12 @@ pub struct PlannedVirtualColumnRefresh {
     pub parts: Partitions,
     pub segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
     pub presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
+    /// Metadata-only `ReplacedBlock` entries stamping `S1` (`DraftVirtualBlockMeta::empty_paths`)
+    /// on blocks already proven pathless during planning, committed directly on the coordinator.
+    pub empty_path_mutations: Vec<MutationLogEntry>,
+    /// SQL-visible count of refreshed blocks (excludes whole-segment pathless blocks
+    /// so `LIMIT` and `REFRESH` return counts stay unchanged).
+    pub refreshed_blocks: u64,
 }
 
 pub fn virtual_column_source_fields(table_schema: &TableSchemaRef) -> (TableSchemaRef, Vec<usize>) {
@@ -166,20 +178,29 @@ fn equidistant_sample_indices(total: usize, max_samples: usize) -> Vec<usize> {
 }
 
 #[inline]
-fn has_persisted_virtual_metadata(bm: &BlockMeta) -> bool {
-    bm.virtual_block_meta.as_ref().is_some_and(|m| {
-        !TableMetaLocationGenerator::is_legacy_virtual_block_location(&m.virtual_location.0)
-    }) || bm
-        .virtual_path_statistics
-        .as_ref()
-        .is_some_and(|s| !s.is_empty())
+fn is_valid_v2_sidecar(meta: &VirtualBlockMeta) -> bool {
+    meta.virtual_column_size > 0
+        && !TableMetaLocationGenerator::is_legacy_virtual_block_location(&meta.virtual_location.0)
 }
 
 #[inline]
-fn needs_legacy_segment_sampling(block_metas: &[Arc<BlockMeta>]) -> bool {
+fn has_persisted_virtual_metadata(bm: &BlockMeta, overwrite: bool) -> bool {
+    match bm.virtual_state() {
+        BlockVirtualState::Uninspected => false,
+        BlockVirtualState::EmptyPaths => !overwrite,
+        BlockVirtualState::PathStatsOnly(_) => true,
+        BlockVirtualState::Sidecar {
+            meta,
+            path_statistics,
+        } => is_valid_v2_sidecar(meta) || path_statistics.is_some_and(|s| !s.is_empty()),
+    }
+}
+
+#[inline]
+fn needs_legacy_segment_sampling(block_metas: &[Arc<BlockMeta>], overwrite: bool) -> bool {
     let blocks_with_meta = block_metas
         .iter()
-        .filter(|bm| has_persisted_virtual_metadata(bm))
+        .filter(|bm| has_persisted_virtual_metadata(bm, overwrite))
         .count();
     blocks_with_meta < block_metas.len().min(LEGACY_LAYOUT_SAMPLE_BLOCKS)
 }
@@ -241,13 +262,29 @@ fn exceeds_segment_limit(
     user_limit > 0 && already_selected > 0 && already_selected + segment_blocks > user_limit
 }
 
+#[inline]
 fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
-    let Some(meta) = block_meta.virtual_block_meta.as_ref() else {
-        return true;
-    };
-    overwrite
-        || meta.virtual_column_size == 0
-        || TableMetaLocationGenerator::is_legacy_virtual_block_location(&meta.virtual_location.0)
+    match block_meta.virtual_state() {
+        BlockVirtualState::Uninspected | BlockVirtualState::PathStatsOnly(_) => true,
+        BlockVirtualState::EmptyPaths => overwrite,
+        BlockVirtualState::Sidecar { meta, .. } => overwrite || !is_valid_v2_sidecar(meta),
+    }
+}
+
+#[inline]
+fn empty_virtual_paths_mutation(
+    index: BlockMetaIndex,
+    block_meta: Arc<BlockMeta>,
+) -> Option<MutationLogEntry> {
+    (!block_meta.has_authoritative_empty_virtual_paths()).then(|| MutationLogEntry::ReplacedBlock {
+        index,
+        block_meta: Arc::new(ExtendedBlockMeta {
+            block_meta: Arc::unwrap_or_clone(block_meta),
+            draft_virtual_block_meta: Some(DraftVirtualBlockMeta::empty_paths()),
+            column_hlls: None,
+            column_top_n: None,
+        }),
+    })
 }
 
 /// Sample reads one segment keeps in flight. `window` segments share a budget of
@@ -402,10 +439,12 @@ enum SegmentDecision {
     Sample(Vec<(usize, Arc<BlockMeta>)>),
 }
 
-/// A sampled segment.
+/// A sampled segment, carrying its segment-local empty-block observations.
 struct PlannedSegment {
     segment_idx: usize,
     selected: Vec<(usize, Arc<BlockMeta>)>,
+    /// Sampled block locations in this segment that decoded to zero JSON paths.
+    sampled_empty: HashMap<String, ProgressValues>,
     /// `None` when the segment has no JSON paths.
     layout: Option<VirtualColumnLayout>,
 }
@@ -422,6 +461,8 @@ struct RefreshPlanCollector {
     selected_blocks: usize,
     part_infos: Vec<PartInfoPtr>,
     segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
+    empty_path_mutations: Vec<MutationLogEntry>,
+    bypassed_progress: ProgressValues,
 }
 
 impl RefreshPlanCollector {
@@ -439,6 +480,8 @@ impl RefreshPlanCollector {
             selected_blocks: 0,
             part_infos: Vec::new(),
             segment_layouts: HashMap::new(),
+            empty_path_mutations: Vec::new(),
+            bypassed_progress: ProgressValues::default(),
         }
     }
 
@@ -469,9 +512,23 @@ impl RefreshPlanCollector {
         let PlannedSegment {
             segment_idx,
             selected,
+            sampled_empty,
             layout,
         } = planned;
         let Some(layout) = layout else {
+            for (block_idx, bm) in selected {
+                if let Some(progress) = sampled_empty.get(&bm.location.0) {
+                    self.bypassed_progress.rows += progress.rows;
+                    self.bypassed_progress.bytes += progress.bytes;
+                    let index = BlockMetaIndex {
+                        segment_idx,
+                        block_idx,
+                    };
+                    if let Some(entry) = empty_virtual_paths_mutation(index, bm) {
+                        self.empty_path_mutations.push(entry);
+                    }
+                }
+            }
             return if self.block_filter.is_some() {
                 ControlFlow::Break(())
             } else {
@@ -480,16 +537,22 @@ impl RefreshPlanCollector {
         };
         self.segment_layouts.insert(segment_idx, Arc::new(layout));
         self.selected_blocks += selected.len();
-        self.part_infos
-            .extend(selected.into_iter().map(|(block_idx, bm)| {
-                VirtualColumnRefreshPartInfo::create(
-                    BlockMetaIndex {
-                        segment_idx,
-                        block_idx,
-                    },
-                    bm,
-                )
-            }));
+        for (block_idx, bm) in selected {
+            let index = BlockMetaIndex {
+                segment_idx,
+                block_idx,
+            };
+            if let Some(progress) = sampled_empty.get(&bm.location.0) {
+                self.bypassed_progress.rows += progress.rows;
+                self.bypassed_progress.bytes += progress.bytes;
+                if let Some(entry) = empty_virtual_paths_mutation(index, bm) {
+                    self.empty_path_mutations.push(entry);
+                }
+            } else {
+                self.part_infos
+                    .push(VirtualColumnRefreshPartInfo::create(index, bm));
+            }
+        }
         if self.block_filter.is_some()
             || (self.user_limit > 0 && self.selected_blocks >= self.user_limit)
         {
@@ -642,6 +705,7 @@ struct SegmentPlanner {
     storage_format: FuseStorageFormat,
     /// Column ids of the VARIANT sources, to estimate a sample's bytes.
     source_column_ids: Vec<ColumnId>,
+    overwrite: bool,
     sample_budget: SampleBudget,
     presample: Mutex<PresampleCache>,
 }
@@ -691,7 +755,7 @@ impl SegmentPlanner {
         selected: Vec<(usize, Arc<BlockMeta>)>,
         sample_workers: usize,
     ) -> Result<PlannedSegment> {
-        let layout = self
+        let (layout, sampled_empty) = self
             .build_layout(
                 segment.segment_idx,
                 segment.info.summary.virtual_segment_schema.as_ref(),
@@ -702,6 +766,7 @@ impl SegmentPlanner {
         Ok(PlannedSegment {
             segment_idx: segment.segment_idx,
             selected,
+            sampled_empty,
             layout,
         })
     }
@@ -712,7 +777,7 @@ impl SegmentPlanner {
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
         sample_workers: usize,
-    ) -> Result<Option<VirtualColumnLayout>> {
+    ) -> Result<(Option<VirtualColumnLayout>, HashMap<String, ProgressValues>)> {
         let mut planner = VirtualColumnLayoutPlanner::create(self.layout_policy);
         planner.add_blocks(
             virtual_segment_schema,
@@ -721,10 +786,11 @@ impl SegmentPlanner {
 
         let untracked_blocks: Vec<Arc<BlockMeta>> = block_metas
             .iter()
-            .filter(|bm| !has_persisted_virtual_metadata(bm))
+            .filter(|bm| !has_persisted_virtual_metadata(bm, self.overwrite))
             .cloned()
             .collect();
-        if (!planner.has_observed_paths() || needs_legacy_segment_sampling(block_metas))
+        let sampled_empty = if (!planner.has_observed_paths()
+            || needs_legacy_segment_sampling(block_metas, self.overwrite))
             && !untracked_blocks.is_empty()
         {
             sample_legacy_segment_layout(
@@ -741,9 +807,11 @@ impl SegmentPlanner {
                 &self.sample_budget,
                 &self.source_column_ids,
             )
-            .await?;
-        }
-        Ok(planner.build())
+            .await?
+        } else {
+            HashMap::new()
+        };
+        Ok((planner.build(), sampled_empty))
     }
 }
 
@@ -824,6 +892,7 @@ pub async fn plan_refresh_virtual_column(
         read_settings: ReadSettings::from_ctx(&ctx)?,
         storage_format: fuse_table.get_write_settings().storage_format,
         source_column_ids,
+        overwrite,
         sample_budget: SampleBudget::for_query(ctx.get_settings().get_max_query_memory_usage()?),
         presample: Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES)),
     });
@@ -903,20 +972,27 @@ pub async fn plan_refresh_virtual_column(
 
     let RefreshPlanCollector {
         matched_selection,
+        selected_blocks,
         part_infos,
         segment_layouts,
+        empty_path_mutations,
+        bypassed_progress,
         ..
     } = collector;
     if let (Some(sel), false) = (selection.as_ref(), matched_selection) {
         return Err(unmatched_selection_error(sel));
     }
-    if part_infos.is_empty() {
+    if part_infos.is_empty() && empty_path_mutations.is_empty() {
         return Ok(None);
+    }
+    if bypassed_progress.rows > 0 || bypassed_progress.bytes > 0 {
+        ctx.get_scan_progress().incr(&bypassed_progress);
     }
 
     info!(
-        "Planned {} blocks across {} segments for virtual column refresh in {} ms (planning window {})",
+        "Planned {} worker blocks and {} empty-path metadata blocks across {} segments for virtual column refresh in {} ms (planning window {})",
         part_infos.len(),
+        empty_path_mutations.len(),
         segment_layouts.len().max(1),
         start.elapsed().as_millis(),
         window
@@ -927,6 +1003,8 @@ pub async fn plan_refresh_virtual_column(
         parts: Partitions::create(PartitionsShuffleKind::Mod, part_infos),
         segment_layouts,
         presampled_blocks: Arc::new(Mutex::new(presampled_blocks)),
+        empty_path_mutations,
+        refreshed_blocks: selected_blocks as u64,
     }))
 }
 
@@ -939,7 +1017,7 @@ fn admit_sampled_block(
     planner: &mut VirtualColumnLayoutPlanner,
     sampled_rows: &mut u64,
     presample: &Mutex<PresampleCache>,
-) -> Result<bool> {
+) -> Result<Option<ProgressValues>> {
     let mut path_builder =
         JsonPathStatisticsBuilder::try_create(source_schema.clone(), layout_policy)?;
     path_builder.add_block(&block)?;
@@ -950,8 +1028,13 @@ fn admit_sampled_block(
     planner.add_draft_statistics(&stats, rows);
     if has_paths {
         presample.lock().try_admit(location, block);
+        Ok(None)
+    } else {
+        Ok(Some(ProgressValues {
+            rows: block.num_rows(),
+            bytes: block.memory_size(),
+        }))
     }
-    Ok(has_paths)
 }
 
 /// Streams concurrent compressed reads (`workers` in flight), then decodes and
@@ -969,6 +1052,7 @@ async fn consume_compressed_samples<T, R, Fut>(
     planner: &mut VirtualColumnLayoutPlanner,
     sampled_rows: &mut u64,
     presample: &Mutex<PresampleCache>,
+    sampled_empty: &mut HashMap<String, ProgressValues>,
     sample_budget: &SampleBudget,
     sample_bytes: impl Fn(&T) -> usize,
 ) -> Result<usize>
@@ -995,17 +1079,20 @@ where
         let (_permit, raw) = fetched?;
         let (loc, block) = decode_one(raw)?;
         inspected += 1;
-        let has_paths = admit_sampled_block(
-            loc,
+        match admit_sampled_block(
+            loc.clone(),
             block,
             source_schema,
             layout_policy,
             planner,
             sampled_rows,
             presample,
-        )?;
-        if stop_on_first_path && has_paths {
-            break;
+        )? {
+            Some(progress) => {
+                sampled_empty.insert(loc, progress);
+            }
+            None if stop_on_first_path => break,
+            None => {}
         }
     }
     Ok(inspected)
@@ -1026,7 +1113,7 @@ async fn sample_legacy_segment_layout(
     presample: &Mutex<PresampleCache>,
     sample_budget: &SampleBudget,
     source_column_ids: &[ColumnId],
-) -> Result<()> {
+) -> Result<HashMap<String, ProgressValues>> {
     // The reader's defaults follow the projection, i.e. `source_column_ids`.
     let default_scalar_bytes: Vec<usize> = reader
         .default_vals
@@ -1035,6 +1122,25 @@ async fn sample_legacy_segment_layout(
         .collect();
     let sample_bytes =
         |bm: &Arc<BlockMeta>| estimated_sample_bytes(bm, source_column_ids, &default_scalar_bytes);
+    let fetch_one = |bm: Arc<BlockMeta>| {
+        let reader = reader.clone();
+        async move {
+            let read_res = reader
+                .read_files_by_merge_io(&read_settings, &bm.data_files(), &None)
+                .await?;
+            Result::<_>::Ok((bm, read_res))
+        }
+    };
+    let decode_one = |(bm, read_res): (Arc<BlockMeta>, crate::BlockReadResult)| {
+        let block = reader.deserialize_files(
+            bm.row_count as usize,
+            &bm.data_files(),
+            read_res.columns_chunks()?,
+            &storage_format,
+        )?;
+        Ok((bm.location.0.clone(), block))
+    };
+
     let sample_indices =
         equidistant_sample_indices(untracked_blocks.len(), LEGACY_LAYOUT_SAMPLE_BLOCKS);
     let sample_targets: Vec<Arc<BlockMeta>> = sample_indices
@@ -1042,34 +1148,20 @@ async fn sample_legacy_segment_layout(
         .map(|&idx| untracked_blocks[idx].clone())
         .collect();
     let mut sampled_rows = 0u64;
+    let mut sampled_empty = HashMap::new();
 
     let mut inspected = consume_compressed_samples(
         sample_targets,
         workers,
         false,
-        |bm| {
-            let reader = reader.clone();
-            async move {
-                let read_res = reader
-                    .read_files_by_merge_io(&read_settings, &bm.data_files(), &None)
-                    .await?;
-                Result::<_>::Ok((bm, read_res))
-            }
-        },
-        |(bm, read_res)| {
-            let block = reader.deserialize_files(
-                bm.row_count as usize,
-                &bm.data_files(),
-                read_res.columns_chunks()?,
-                &storage_format,
-            )?;
-            Ok((bm.location.0.clone(), block))
-        },
+        fetch_one,
+        decode_one,
         source_schema,
         layout_policy,
         planner,
         &mut sampled_rows,
         presample,
+        &mut sampled_empty,
         sample_budget,
         sample_bytes,
     )
@@ -1093,29 +1185,14 @@ async fn sample_legacy_segment_layout(
             remaining_targets,
             workers,
             true,
-            |bm| {
-                let reader = reader.clone();
-                async move {
-                    let read_res = reader
-                        .read_files_by_merge_io(&read_settings, &bm.data_files(), &None)
-                        .await?;
-                    Result::<_>::Ok((bm, read_res))
-                }
-            },
-            |(bm, read_res)| {
-                let block = reader.deserialize_files(
-                    bm.row_count as usize,
-                    &bm.data_files(),
-                    read_res.columns_chunks()?,
-                    &storage_format,
-                )?;
-                Ok((bm.location.0.clone(), block))
-            },
+            fetch_one,
+            decode_one,
             source_schema,
             layout_policy,
             planner,
             &mut sampled_rows,
             presample,
+            &mut sampled_empty,
             sample_budget,
             sample_bytes,
         )
@@ -1126,7 +1203,7 @@ async fn sample_legacy_segment_layout(
         "Virtual column refresh sampled {} blocks ({} rows) for segment {}",
         inspected, sampled_rows, segment_idx
     );
-    Ok(())
+    Ok(sampled_empty)
 }
 
 #[cfg(test)]
@@ -1216,6 +1293,11 @@ mod tests {
         assert!(!needs_sidecar_refresh(&fresh_v2, false));
         assert!(needs_sidecar_refresh(&fresh_v2, true));
 
+        let mut authoritative_empty = test_block_meta(None);
+        authoritative_empty.virtual_path_statistics = Some(HashMap::new());
+        assert!(!needs_sidecar_refresh(&authoritative_empty, false));
+        assert!(needs_sidecar_refresh(&authoritative_empty, true));
+
         let p1 = VirtualColumnRefreshPartInfo::create(
             BlockMetaIndex {
                 segment_idx: 2,
@@ -1281,24 +1363,30 @@ mod tests {
             })]));
         let with_stats = Arc::new(with_stats_bm);
 
-        assert!(!needs_legacy_segment_sampling(&[]));
-        assert!(needs_legacy_segment_sampling(&[
-            bare.clone(),
-            Arc::new(empty_stats_bm)
-        ]));
-        assert!(!needs_legacy_segment_sampling(&[
-            with_v2.clone(),
-            with_stats.clone()
-        ]));
+        assert!(!needs_legacy_segment_sampling(&[], false));
+        let empty_stats = Arc::new(empty_stats_bm);
+        assert!(needs_legacy_segment_sampling(
+            &[bare.clone(), empty_stats.clone()],
+            false
+        ));
+        assert!(!needs_legacy_segment_sampling(
+            &[empty_stats.clone()],
+            false
+        ));
+        assert!(needs_legacy_segment_sampling(&[empty_stats], true));
+        assert!(!needs_legacy_segment_sampling(
+            &[with_v2.clone(), with_stats.clone()],
+            false
+        ));
         let mut ten_blocks: Vec<Arc<BlockMeta>> = (0..7).map(|_| with_stats.clone()).collect();
         ten_blocks.extend((0..3).map(|_| bare.clone()));
         assert!(
-            needs_legacy_segment_sampling(&ten_blocks),
+            needs_legacy_segment_sampling(&ten_blocks, false),
             "7 < min(10, 8) must still sample"
         );
         ten_blocks[7] = with_v2;
         assert!(
-            !needs_legacy_segment_sampling(&ten_blocks),
+            !needs_legacy_segment_sampling(&ten_blocks, false),
             "8 >= min(10, 8) uses O(1) metadata layout"
         );
     }
@@ -1479,6 +1567,7 @@ mod tests {
             &mut streaming_planner,
             &mut sampled_rows,
             &presample,
+            &mut HashMap::new(),
             &SampleBudget::new(MAX_SAMPLE_BYTES),
             |_| 0,
         )
@@ -1532,10 +1621,10 @@ mod tests {
         untracked_bm.location = ("1/b/untracked.parquet".to_string(), 0);
 
         let mixed_blocks = vec![Arc::new(persisted_bm), Arc::new(untracked_bm)];
-        assert!(needs_legacy_segment_sampling(&mixed_blocks));
+        assert!(needs_legacy_segment_sampling(&mixed_blocks, false));
         let untracked_only: Vec<_> = mixed_blocks
             .iter()
-            .filter(|bm| !has_persisted_virtual_metadata(bm))
+            .filter(|bm| !has_persisted_virtual_metadata(bm, false))
             .collect();
         assert_eq!(untracked_only.len(), 1);
         assert_eq!(untracked_only[0].location.0, "1/b/untracked.parquet");
@@ -1624,6 +1713,7 @@ mod tests {
         PlannedSegment {
             segment_idx,
             selected: (0..num_selected).map(|i| (i, bm.clone())).collect(),
+            sampled_empty: HashMap::new(),
             layout,
         }
     }
@@ -2071,6 +2161,7 @@ mod tests {
             &mut planner,
             &mut rows,
             &cache,
+            &mut HashMap::new(),
             &budget,
             |_| 30 * MIB,
         )
@@ -2101,6 +2192,7 @@ mod tests {
             &mut planner,
             &mut rows,
             &cache,
+            &mut HashMap::new(),
             &budget,
             |_| 500 * MIB,
         )
@@ -2361,5 +2453,97 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_collector_routes_sampled_empty_blocks_without_double_read_or_limit_drain() {
+        let mut s0_a = test_block_meta(None);
+        s0_a.location = ("1/b/s0_a.parquet".to_string(), 0);
+        let mut s0_b = test_block_meta(None);
+        s0_b.location = ("1/b/s0_b.parquet".to_string(), 0);
+        let mut s1_existing = test_block_meta(None);
+        s1_existing.location = ("1/b/s1_existing.parquet".to_string(), 0);
+        s1_existing.virtual_path_statistics = Some(HashMap::new());
+        let mut s0_pathful = test_block_meta(None);
+        s0_pathful.location = ("1/b/s0_pathful.parquet".to_string(), 0);
+
+        let empty_cache = HashMap::from([
+            ("1/b/s0_a.parquet".to_string(), ProgressValues {
+                rows: 10,
+                bytes: 100,
+            }),
+            ("1/b/s0_b.parquet".to_string(), ProgressValues {
+                rows: 20,
+                bytes: 200,
+            }),
+            ("1/b/s1_existing.parquet".to_string(), ProgressValues {
+                rows: 30,
+                bytes: 300,
+            }),
+        ]);
+
+        // 1. Whole-segment pathless (`layout == None`) collects only actually sampled
+        //    non-`S1` blocks into `empty_path_mutations` (never stamping unsampled
+        //    blocks), records scan progress, and does not consume `LIMIT` or
+        //    `selected_blocks`.
+        let mut unsampled_sidecar = test_block_meta(Some(VirtualBlockMeta {
+            virtual_column_metas: HashMap::new(),
+            virtual_column_size: 64,
+            virtual_location: ("1/_vb_v2/unsampled.parquet".to_string(), 0),
+            virtual_columns_complete: true,
+        }));
+        unsampled_sidecar.location = ("1/b/unsampled.parquet".to_string(), 0);
+        let mut c = RefreshPlanCollector::new(2, true, None, false);
+        assert!(
+            c.accept(PlannedSegment {
+                segment_idx: 0,
+                selected: vec![
+                    (0, Arc::new(s0_a)),
+                    (1, Arc::new(s1_existing.clone())),
+                    (2, Arc::new(unsampled_sidecar)),
+                ],
+                sampled_empty: empty_cache.clone(),
+                layout: None,
+            })
+            .is_continue()
+        );
+        assert_eq!(c.selected_blocks, 0);
+        assert!(c.part_infos.is_empty());
+        assert_eq!(c.empty_path_mutations.len(), 1);
+        assert!(matches!(
+            &c.empty_path_mutations[0],
+            MutationLogEntry::ReplacedBlock { block_meta, .. }
+                if block_meta.block_meta.location.0 == "1/b/s0_a.parquet"
+        ));
+        assert_eq!(c.bypassed_progress.rows, 40);
+        assert_eq!(c.bypassed_progress.bytes, 400);
+
+        // 2. Mixed segment (`layout == Some(...)`) counts all selected blocks toward
+        //    `selected_blocks`/`LIMIT`, routes sampled empty `S0` blocks to
+        //    `empty_path_mutations` (bypassing worker re-read), skips redundant `S1`
+        //    mutations under `OVERWRITE`, and sends only remaining blocks to `part_infos`.
+        assert!(
+            c.accept(PlannedSegment {
+                segment_idx: 1,
+                selected: vec![
+                    (0, Arc::new(s0_b)),
+                    (1, Arc::new(s1_existing)),
+                    (2, Arc::new(s0_pathful)),
+                ],
+                sampled_empty: empty_cache,
+                layout: some_layout(),
+            })
+            .is_break()
+        );
+        assert_eq!(c.selected_blocks, 3);
+        assert_eq!(collected_indices(&c), vec![(1, 2)]);
+        assert_eq!(c.empty_path_mutations.len(), 2);
+        assert!(matches!(
+            &c.empty_path_mutations[1],
+            MutationLogEntry::ReplacedBlock { block_meta, .. }
+                if block_meta.block_meta.location.0 == "1/b/s0_b.parquet"
+        ));
+        assert_eq!(c.bypassed_progress.rows, 90);
+        assert_eq!(c.bypassed_progress.bytes, 900);
     }
 }

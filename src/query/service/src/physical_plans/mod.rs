@@ -123,6 +123,7 @@ pub use physical_recluster::Recluster;
 pub use physical_recluster_range::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 pub use physical_recluster_range::ReclusterRangeSink;
 pub use physical_recluster_range::ReclusterRangeSource;
+pub use physical_refresh_source::RefreshCommitSpec;
 pub use physical_refresh_source::RefreshKind;
 pub use physical_refresh_source::RefreshSource;
 pub use physical_refresh_source::build_refresh_physical_plan;

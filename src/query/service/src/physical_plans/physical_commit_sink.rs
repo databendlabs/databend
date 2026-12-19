@@ -29,6 +29,7 @@ use databend_common_sql::plans::TruncateMode;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::CommitSink as FuseCommitSink;
 use databend_common_storages_fuse::operations::MutationGenerator;
+use databend_common_storages_fuse::operations::MutationLogEntry;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformMergeCommitMeta;
 use databend_common_storages_fuse::operations::TruncateGenerator;
@@ -152,22 +153,29 @@ impl IPhysicalPlan for CommitSink {
                 })
             }
             CommitType::Mutation { .. } | CommitType::Refresh { .. } => {
-                let (kind, merge_meta, expected_indexes, expected_stored_columns) =
-                    match &self.commit_type {
-                        CommitType::Mutation { kind, merge_meta } => {
-                            (*kind, *merge_meta, &[][..], &[][..])
-                        }
-                        CommitType::Refresh {
-                            expected_indexes,
-                            expected_stored_columns,
-                        } => (
-                            MutationKind::Refresh,
-                            false,
-                            expected_indexes.as_slice(),
-                            expected_stored_columns.as_slice(),
-                        ),
-                        CommitType::Truncate { .. } => unreachable!(),
-                    };
+                let (
+                    kind,
+                    merge_meta,
+                    expected_indexes,
+                    expected_stored_columns,
+                    pre_resolved_mutations,
+                ) = match &self.commit_type {
+                    CommitType::Mutation { kind, merge_meta } => {
+                        (*kind, *merge_meta, &[][..], &[][..], &[][..])
+                    }
+                    CommitType::Refresh {
+                        expected_indexes,
+                        expected_stored_columns,
+                        pre_resolved_mutations,
+                    } => (
+                        MutationKind::Refresh,
+                        false,
+                        expected_indexes.as_slice(),
+                        expected_stored_columns.as_slice(),
+                        pre_resolved_mutations.as_slice(),
+                    ),
+                    CommitType::Truncate { .. } => unreachable!(),
+                };
                 let cluster_key_info = table.cluster_key_info();
                 let acquire_commit_lock = self
                     .recluster_info
@@ -180,7 +188,7 @@ impl IPhysicalPlan for CommitSink {
                 } else {
                     builder
                         .main_pipeline
-                        .add_async_accumulating_transformer(|| {
+                        .try_add_async_accumulating_transformer(|| {
                             let base_segments = if matches!(
                                 kind,
                                 MutationKind::Compact
@@ -209,7 +217,8 @@ impl IPhysicalPlan for CommitSink {
                                 recluster_info.merged_blocks,
                                 recluster_info.virtual_schemas,
                             )
-                        });
+                            .with_initial_log_entries(pre_resolved_mutations.iter().cloned())
+                        })?;
                 }
 
                 let snapshot_gen = MutationGenerator::new(self.snapshot.clone(), kind)
@@ -249,5 +258,7 @@ pub enum CommitType {
         expected_indexes: Vec<TableIndex>,
         #[serde(default)]
         expected_stored_columns: Vec<(ColumnId, String)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pre_resolved_mutations: Vec<MutationLogEntry>,
     },
 }

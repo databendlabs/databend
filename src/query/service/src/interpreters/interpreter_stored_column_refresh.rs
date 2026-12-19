@@ -28,6 +28,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::plan_refresh_stored_column;
 
 use crate::interpreters::Interpreter;
+use crate::physical_plans::RefreshCommitSpec;
 use crate::physical_plans::RefreshKind;
 use crate::physical_plans::build_refresh_physical_plan;
 use crate::pipelines::PipelineBuildResult;
@@ -133,8 +134,10 @@ async fn run_refresh_stored_column(
             r.snapshot,
             r.parts,
             kind,
-            vec![],
-            r.expected_stored_columns,
+            RefreshCommitSpec {
+                expected_stored_columns: r.expected_stored_columns,
+                ..Default::default()
+            },
             r.table_meta_timestamps,
         )?;
         let commit = build_query_pipeline_without_render_result_set(ctx, &plan).await?;

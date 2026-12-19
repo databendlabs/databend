@@ -344,17 +344,22 @@ impl AsyncTransform for WriteVirtualColumnTransform {
             );
         }
 
-        let entry = MutationLogEntry::ReplacedBlock {
-            index: built.index,
-            block_meta: Arc::new(ExtendedBlockMeta {
-                block_meta: Arc::unwrap_or_clone(built.block_meta),
-                draft_virtual_block_meta: Some(draft_virtual_block_meta),
-                column_hlls: None,
-                column_top_n: None,
-            }),
-        };
+        let mut entries = Vec::new();
+        if !(draft_virtual_block_meta.is_authoritative_empty()
+            && built.block_meta.has_authoritative_empty_virtual_paths())
+        {
+            entries.push(MutationLogEntry::ReplacedBlock {
+                index: built.index,
+                block_meta: Arc::new(ExtendedBlockMeta {
+                    block_meta: Arc::unwrap_or_clone(built.block_meta),
+                    draft_virtual_block_meta: Some(draft_virtual_block_meta),
+                    column_hlls: None,
+                    column_top_n: None,
+                }),
+            });
+        }
         Ok(DataBlock::from(MutationLogs {
-            entries: vec![entry],
+            entries,
             ..Default::default()
         }))
     }
@@ -442,6 +447,78 @@ mod tests {
         assert!(empty_state.data.is_empty());
         let empty_draft = write_virtual_column_sidecar(&operator, empty_state).await?;
         assert!(empty_draft.virtual_columns.is_none());
+        assert!(empty_draft.is_authoritative_empty());
+
+        // 3. `WriteVirtualColumnTransform` stamps unsampled `S0` pathless blocks once
+        //    and suppresses no-op `ReplacedBlock` mutations on already-`S1` blocks.
+        let s0_bm = Arc::new(BlockMeta::new(
+            1,
+            1,
+            1,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            ("1/100/_b/s0.parquet".to_string(), 0),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            databend_storages_common_table_meta::meta::Compression::Lz4,
+            None,
+        ));
+        let mut s1_raw = (*s0_bm).clone();
+        s1_raw.location = ("1/100/_b/s1.parquet".to_string(), 0);
+        s1_raw.virtual_path_statistics = Some(HashMap::new());
+        let s1_bm = Arc::new(s1_raw);
+
+        let mk_empty_state = |loc: &Location| {
+            build_virtual_column_state(
+                &template,
+                &layouts,
+                99,
+                &write_settings,
+                loc,
+                &clone_location_generator,
+                None,
+                DataBlock::new_from_columns(vec![VariantType::from_data(vec![jb("[1,2]")])]),
+            )
+        };
+        let mut writer =
+            WriteVirtualColumnTransform::create(operator, Arc::new(AtomicUsize::new(0)), 2);
+
+        let s0_out = writer
+            .transform(DataBlock::empty_with_meta(Box::new(
+                BuiltVirtualColumnSidecar {
+                    index: BlockMetaIndex {
+                        segment_idx: 0,
+                        block_idx: 0,
+                    },
+                    block_meta: s0_bm.clone(),
+                    state: mk_empty_state(&s0_bm.location)?,
+                },
+            )))
+            .await?;
+        assert_eq!(MutationLogs::try_from(s0_out)?.entries.len(), 1);
+
+        let s1_out = writer
+            .transform(DataBlock::empty_with_meta(Box::new(
+                BuiltVirtualColumnSidecar {
+                    index: BlockMetaIndex {
+                        segment_idx: 0,
+                        block_idx: 1,
+                    },
+                    block_meta: s1_bm.clone(),
+                    state: mk_empty_state(&s1_bm.location)?,
+                },
+            )))
+            .await?;
+        assert!(MutationLogs::try_from(s1_out)?.entries.is_empty());
         Ok(())
     }
 }

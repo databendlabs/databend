@@ -813,6 +813,17 @@ pub(super) fn try_patch_turbo(
         create_on: Some(Utc::now()),
     };
 
+    let touches_variant = rebuild_columns.iter().any(|&pos| {
+        matches!(
+            shared.stored_types[pos].remove_nullable(),
+            DataType::Variant
+        )
+    });
+    let path_statistics = block_meta.retained_empty_draft_path_statistics(
+        touches_variant,
+        shared.block_builder.json_path_statistics_builder.is_some(),
+    );
+
     shared
         .ctx
         .mutation_state()
@@ -831,7 +842,7 @@ pub(super) fn try_patch_turbo(
                     block_meta: new_block_meta,
                     block_indexes,
                     virtual_column_state: None,
-                    path_statistics: None,
+                    path_statistics,
                     column_hlls,
                     column_top_n: None,
                 },
