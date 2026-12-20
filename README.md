@@ -54,14 +54,12 @@ Reproducible results on Databend Cloud with default settings (full SQL included 
 ## Quick Start
 
 - **Databend Cloud (Serverless)** — `<500 ms` cold start with `$200` free credits: [Start Free →](https://app.databend.com/) · [Cloud Guide](https://docs.databend.com/guides/cloud)
-- **Self-Hosted (Docker)** — Launch an instance and connect with [BendSQL](https://docs.databend.com/guides/connect/bendsql):
+- **Self-Hosted** — Launch with Docker and connect via [BendSQL](https://docs.databend.com/guides/connect/bendsql) ([Docker Options](docker/README.md) · [Self-Hosted Guide](https://docs.databend.com/guides/self-hosted)):
 
 ```bash
 docker run -d -p 127.0.0.1:8000:8000 datafuselabs/databend
 bendsql -u root
 ```
-
-- **Production Cluster** — Deploy stateless compute over object storage on Kubernetes or bare metal: [Deployment Guide →](https://docs.databend.com/guides/self-hosted) · [Docker Options](docker/README.md)
 
 ## Ecosystem & Integrations
 
