@@ -64,9 +64,6 @@ grant select on stream_api_shared.t to role stream_api_role;
 SQL
 printf '%s\n' "create stream stream_api_local.s on table stream_api_shared.t" | bendsql_connect_user stream_api_user 123 --output null
 echo "shared stream creation with source SELECT"
-bendsql_connect_root_null <<SQL
-grant select on stream_api_local.s to role stream_api_role;
-SQL
 
 curl -fsS "${QUERY_ADMIN_URL:-http://localhost:8080}/v1/stream_status?database=stream_api_local&stream_name=s" | jq -r '.has_data'
 bendsql_connect_root_null <<SQL

@@ -111,21 +111,20 @@ impl StreamHandler for RealStreamHandler {
             .get_change_descriptor(
                 &ctx,
                 plan.append_only,
-                "".to_string(),
+                String::new(),
                 plan.navigation.as_ref(),
             )
             .await?;
         if source_table_option.is_none() {
-            fuse_table.check_changes_valid(&table.get_table_info().desc, change_desc.seq)?;
+            fuse_table.check_changes_valid(&table_info.desc, change_desc.seq)?;
         } else if table_seq > change_desc.seq {
             return Err(ErrorCode::IllegalStream(format!(
                 "Change tracking has been missing for the time range requested on table {}",
-                table.get_table_info().desc
+                table_info.desc
             )));
         }
 
-        let db_id = table
-            .get_table_info()
+        let db_id = table_info
             .options()
             .get(OPT_KEY_DATABASE_ID)
             .ok_or_else(|| {
@@ -168,7 +167,7 @@ impl StreamHandler for RealStreamHandler {
             table_meta: TableMeta {
                 engine: STREAM_ENGINE.to_string(),
                 options,
-                comment: plan.comment.clone().unwrap_or("".to_string()),
+                comment: plan.comment.clone().unwrap_or_default(),
                 ..Default::default()
             },
             source_table_option,

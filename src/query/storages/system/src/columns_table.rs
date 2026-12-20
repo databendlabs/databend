@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogManager;
+use databend_common_catalog::database::TableInfoFilter;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
@@ -309,9 +310,9 @@ async fn collect_visible_stream_sources(
     let catalog_name = catalog.name();
     let mut visible = HashMap::new();
     for ((name, id), group) in groups {
-        let tables =
+        let visible_sources =
             filter_visible_tables(strategy, &catalog_name, &name, id, group.tables).await?;
-        for source in tables {
+        for source in visible_sources.tables {
             for &stream_id in &group.stream_ids[&source.get_id()] {
                 visible.insert(stream_id, source.clone());
             }
@@ -335,27 +336,22 @@ pub(crate) async fn dump_tables(
         disable_catalog_refresh(catalog.clone())?
     };
 
-    // Extract filters from push_downs
-    let func_ctx = ctx.get_function_context()?;
-    let (filtered_db_names, filtered_table_names) = extract_filters(&push_downs, &func_ctx)?;
+    let (db_names, table_names) = match push_downs.as_ref().and_then(|p| p.filters.as_ref()) {
+        Some(filters) => extract_leveled_strings(
+            &filters.filter.as_expr(&BUILTIN_FUNCTIONS),
+            &["database", "table"],
+            &ctx.get_function_context()?,
+        )?,
+        None => (vec![], vec![]),
+    };
 
-    collect_visible_tables(ctx, &catalog, &filtered_db_names, &filtered_table_names).await
-}
-
-fn extract_filters(
-    push_downs: &Option<PushDownInfo>,
-    func_ctx: &databend_common_expression::FunctionContext,
-) -> Result<(Vec<String>, Vec<String>)> {
-    let mut filtered_db_names = vec![];
-    let mut filtered_table_names = vec![];
-
-    if let Some(push_downs) = push_downs {
-        if let Some(filter) = push_downs.filters.as_ref().map(|f| &f.filter) {
-            let expr = filter.as_expr(&BUILTIN_FUNCTIONS);
-            (filtered_db_names, filtered_table_names) =
-                extract_leveled_strings(&expr, &["database", "table"], func_ctx)?;
-        }
-    }
-
-    Ok((filtered_db_names, filtered_table_names))
+    collect_visible_tables(
+        ctx,
+        &catalog,
+        &db_names,
+        &table_names,
+        "",
+        TableInfoFilter::All,
+    )
+    .await
 }

@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use databend_common_catalog::database::TableInfoFilter;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -43,6 +44,7 @@ use databend_common_meta_app::schema::SetTableColumnMaskPolicyReply;
 use databend_common_meta_app::schema::SetTableColumnMaskPolicyReq;
 use databend_common_meta_app::schema::SwapTableReply;
 use databend_common_meta_app::schema::SwapTableReq;
+use databend_common_meta_app::schema::TableId;
 use databend_common_meta_app::schema::TableIdHistoryIdent;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
@@ -228,6 +230,48 @@ impl Database for DefaultDatabase {
     #[async_backtrace::framed]
     async fn list_tables(&self) -> Result<Vec<Arc<dyn Table>>> {
         let table_infos = self.list_table_infos().await?;
+        Ok(self.load_tables(table_infos))
+    }
+
+    #[async_backtrace::framed]
+    async fn list_table_ids(&self, name_prefix: &str) -> Result<Option<Vec<(String, u64)>>> {
+        let req = ListTableReq::new(self.get_tenant(), self.db_info.database_id);
+        let names_and_ids = self
+            .ctx
+            .meta
+            .list_table_ids_with_prefix(req, name_prefix)
+            .await?;
+        Ok(Some(
+            names_and_ids
+                .into_iter()
+                .map(|(name, id)| (name, id.table_id))
+                .collect(),
+        ))
+    }
+
+    #[async_backtrace::framed]
+    async fn list_tables_by_ids(
+        &self,
+        tables: Vec<(String, u64)>,
+        keep: TableInfoFilter,
+    ) -> Result<Vec<Arc<dyn Table>>> {
+        let listed = tables
+            .into_iter()
+            .map(|(name, id)| (name, TableId::new(id)))
+            .collect();
+        let metas = self.ctx.meta.mget_listed_table_metas(listed).await?;
+        let db_id = self.db_info.database_id.db_id;
+        let table_infos = metas
+            .into_iter()
+            // A table dropped since it was listed keeps its metadata until it is vacuumed.
+            .filter(|(_, _, meta)| meta.data.drop_on.is_none())
+            .map(|(name, id, meta)| {
+                let niv = TableNIV::new(DBIdTableName::new(db_id, &name), id, meta);
+                Arc::new(Self::table_info(self.get_db_name(), &name, niv))
+            })
+            // Leave out the tables `keep` rejects before building them.
+            .filter(|info| keep.keep(info))
+            .collect();
         Ok(self.load_tables(table_infos))
     }
 

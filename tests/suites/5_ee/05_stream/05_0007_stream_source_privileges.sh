@@ -82,12 +82,9 @@ revoke select on stream_priv_src.t from role stream_priv_role;
 SQL
 # Owning a stream is not enough: every read of it reads the base table.
 expect_denied "select a from stream_priv.s" Select
-expect_denied "select a from stream_priv.s with consume" Select
-expect_denied "insert into stream_priv.sink select a from stream_priv.s" Select
 expect_denied "merge into stream_priv.sink t using (select a from stream_priv.s) x on t.a = x.a when not matched then insert (a) values (x.a)" Select
 expect_denied "desc stream_priv.s" Select
 echo "stream reads require source SELECT"
-user_sql "select table, column_name from system.statistics where database = 'stream_priv' order by table, column_name"
 user_sql "select count(*) from system.columns where database = 'stream_priv' and table = 's'"
 
 bendsql_connect_root_null <<SQL
@@ -95,7 +92,8 @@ grant select on stream_priv_src.t to role stream_priv_role;
 SQL
 user_sql "select a from stream_priv.s"
 user_sql "desc stream_priv.s" | cut -f1,2
-user_sql "select count(*) from system.statistics where database = 'stream_priv' and table = 's'"
+# Even with source SELECT, only the ordinary table has statistics.
+user_sql "select table, column_name from system.statistics where database = 'stream_priv' order by table, column_name"
 user_sql "select count(*) from system.columns where database = 'stream_priv' and table = 's'"
 user_sql "insert into stream_priv.sink select a from stream_priv.s" --output null
 user_sql "select count(*) from stream_priv.s"

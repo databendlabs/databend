@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogManager;
+use databend_common_catalog::database::TableInfoFilter;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
@@ -59,7 +60,9 @@ use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_storages_basic::NullTable;
 use databend_common_storages_basic::view_table::QUERY;
+use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
 use databend_common_users::has_table_name_grants;
@@ -71,10 +74,14 @@ use log::warn;
 
 use crate::table::AsyncOneBlockSystemTable;
 use crate::table::AsyncSystemTable;
+use crate::util::VisibilityStrategy;
 use crate::util::collect_visible_tables;
 use crate::util::disable_catalog_refresh;
 use crate::util::extract_leveled_strings;
 use crate::util::generate_default_catalog_meta;
+use crate::util::is_projected;
+use crate::util::list_visible_tables;
+use crate::util::required_prefix;
 use crate::util::should_use_optimized_visibility_path;
 
 pub struct TablesTable<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> {
@@ -93,8 +100,6 @@ pub trait HistoryAware {
         catalog: &Arc<dyn Catalog>,
         tenant: &Tenant,
         database_name: &str,
-        with_history: bool,
-        without_view: bool,
         mock_table: bool,
     ) -> Result<Vec<Arc<dyn Table>>>;
 }
@@ -110,12 +115,10 @@ macro_rules! impl_history_aware {
                 catalog: &Arc<dyn Catalog>,
                 tenant: &Tenant,
                 database_name: &str,
-                with_history: bool,
-                _without_view: bool,
                 mock_table: bool,
             ) -> Result<Vec<Arc<dyn Table>>> {
                 if !mock_table {
-                    if with_history {
+                    if $with_history {
                         catalog.list_tables_history(tenant, database_name).await
                     } else {
                         catalog.list_tables(tenant, database_name).await
@@ -214,6 +217,14 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
 impl<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> TablesTable<WITH_HISTORY, WITHOUT_VIEW>
 where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
 {
+    // system.tables includes views but not streams, so information_schema.tables reads it
+    // without a union with system.views. system.views includes only views.
+    const FILTER: TableInfoFilter = if WITHOUT_VIEW {
+        TableInfoFilter::ExceptEngine(STREAM_ENGINE)
+    } else {
+        TableInfoFilter::Engine(VIEW_ENGINE)
+    };
+
     pub fn schema() -> TableSchemaRef {
         if WITHOUT_VIEW {
             TableSchemaRefExt::create(vec![
@@ -349,6 +360,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
         db_names: &[String],
         tables_ids: &[u64],
         tables_names: &mut BTreeSet<String>,
+        name_prefix: &str,
         get_owner_field: bool,
     ) -> Result<
         Option<(
@@ -386,36 +398,28 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                 }
             }
 
-            // Convert BTreeSet to Vec for the unified API
             let table_names_vec: Vec<String> = tables_names.iter().cloned().collect();
+            let (db_with_tables, _) = collect_visible_tables(
+                ctx,
+                ctl,
+                db_names,
+                &table_names_vec,
+                name_prefix,
+                Self::FILTER,
+            )
+            .await?;
 
-            // Use unified visibility collection from util.rs
-            // Note: collect_visible_tables already short-circuits for account_admin
-            // via has_global_db_table_privilege() → NoCheck strategy
-            let (db_with_tables, _) =
-                collect_visible_tables(ctx, ctl, db_names, &table_names_vec).await?;
-
-            // Process visible tables: filter views/streams and batch fetch ownership
             for db_info in db_with_tables {
                 let db_id = db_info.id;
                 let db_name = db_info.name;
-
-                let filtered_tables: Vec<_> = db_info
-                    .tables
-                    .into_iter()
-                    .filter(|table| {
-                        let is_view = table.get_table_info().engine() == "VIEW";
-                        (is_view || WITHOUT_VIEW) && !table.is_stream()
-                    })
-                    .collect();
-
-                if filtered_tables.is_empty() {
-                    continue;
-                }
+                let mut known_owners = db_info.owners;
 
                 if get_owner_field {
-                    let ownership_objects: Vec<OwnershipObject> = filtered_tables
+                    // The visibility check already read the owners of some tables.
+                    let ownership_objects: Vec<OwnershipObject> = db_info
+                        .tables
                         .iter()
+                        .filter(|t| !known_owners.contains_key(&t.get_id()))
                         .map(|t| OwnershipObject::Table {
                             catalog_name: ctl_name.to_string(),
                             db_id,
@@ -423,28 +427,36 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                         })
                         .collect();
                     let t = std::time::Instant::now();
-                    let ownerships = user_api.mget_ownerships(tenant, &ownership_objects).await?;
+                    let ownerships = if ownership_objects.is_empty() {
+                        vec![]
+                    } else {
+                        user_api.mget_ownerships(tenant, &ownership_objects).await?
+                    };
+                    for (object, ownership) in ownership_objects.iter().zip(ownerships) {
+                        if let (OwnershipObject::Table { table_id, .. }, Some(ownership)) =
+                            (object, ownership)
+                        {
+                            known_owners.insert(*table_id, ownership.role);
+                        }
+                    }
                     trace!(
                         "try_optimized_path: mget_ownerships({}) took {:?}",
                         ownership_objects.len(),
                         t.elapsed()
                     );
+                }
 
-                    for (table, ownership) in filtered_tables.into_iter().zip(ownerships) {
-                        catalogs.push(ctl_name.to_string());
-                        databases.push(db_name.clone());
-                        databases_ids.push(db_id);
-                        database_tables.push(table);
-                        owners.push(ownership.map(|o| o.role));
-                    }
-                } else {
-                    for table in filtered_tables {
-                        catalogs.push(ctl_name.to_string());
-                        databases.push(db_name.clone());
-                        databases_ids.push(db_id);
-                        database_tables.push(table);
-                        owners.push(None);
-                    }
+                for table in db_info.tables {
+                    let owner = if get_owner_field {
+                        known_owners.get(&table.get_id()).cloned()
+                    } else {
+                        None
+                    };
+                    catalogs.push(ctl_name.to_string());
+                    databases.push(db_name.clone());
+                    databases_ids.push(db_id);
+                    owners.push(owner);
+                    database_tables.push(table);
                 }
             }
         }
@@ -513,16 +525,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                 let tenant = tenant.clone();
 
                 async move {
-                    let tables = match Self::list_tables(
-                        &ctl,
-                        &tenant,
-                        &db_name,
-                        WITH_HISTORY,
-                        WITHOUT_VIEW,
-                        false,
-                    )
-                    .await
-                    {
+                    let tables = match Self::list_tables(&ctl, &tenant, &db_name, false).await {
                         Ok(tables) => tables,
                         Err(err) => {
                             let msg = format!(
@@ -539,10 +542,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
 
                     tables
                         .into_iter()
-                        .filter(|table| {
-                            let is_view = table.get_table_info().engine() == "VIEW";
-                            (is_view || WITHOUT_VIEW) && !table.is_stream()
-                        })
+                        .filter(|table| Self::FILTER.keep(table.get_table_info()))
                         .count()
                 }
             }))
@@ -556,9 +556,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
         total
     }
 
-    /// dump all the tables from all the catalogs with pushdown, this is used for `SHOW TABLES` command.
-    /// please note that this function is intended to not wrapped with Result<>, because we do not want to
-    /// break ALL the output on reading ANY of the catalog, database or table failed.
+    /// List tables for `SHOW TABLES`. Skip failed database listings but propagate visibility errors.
     #[async_backtrace::framed]
     async fn get_full_data_from_catalogs(
         &self,
@@ -577,18 +575,17 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
         let mut owners: Vec<Option<String>> = Vec::new();
         let user_api = UserApiProvider::instance();
 
-        let mut dbs = Vec::new();
+        let mut name_prefix = String::new();
         let mut tables_names: BTreeSet<String> = BTreeSet::new();
         let mut tables_ids: Vec<u64> = Vec::new();
         let mut db_name: Vec<String> = Vec::new();
         let mut catalog_name: Vec<String> = Vec::new();
 
         let mut get_stats = true;
-        let mut get_owner_field = true;
         let mut projection_empty = false;
-        let mut owner_field_indexes: HashSet<usize> = HashSet::new();
         let mut stats_fields_indexes: HashSet<usize> = HashSet::new();
-        let schema = TablesTable::<WITH_HISTORY, WITHOUT_VIEW>::schema();
+        let schema = &self.table_info.meta.schema;
+        let get_owner_field = is_projected(&push_downs, schema, "owner");
 
         let mut name_field_index: usize = 0;
         let mut only_get_name = false;
@@ -607,9 +604,6 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                 | "number_of_blocks" => {
                     stats_fields_indexes.insert(i);
                 }
-                "owner" => {
-                    owner_field_indexes.insert(i);
-                }
                 "name" => {
                     name_field_index = i;
                 }
@@ -627,13 +621,11 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                 get_stats = v
                     .iter()
                     .any(|field_index| stats_fields_indexes.contains(field_index));
-                get_owner_field = v
-                    .iter()
-                    .any(|field_index| owner_field_indexes.contains(field_index));
             }
 
             if let Some(filter) = push_downs.filters.as_ref().map(|f| &f.filter) {
                 let expr = filter.as_expr(&BUILTIN_FUNCTIONS);
+                name_prefix = required_prefix(&expr, "name", &func_ctx);
 
                 let leveld_results = FilterHelpers::find_leveled_eq_filters(
                     &expr,
@@ -746,6 +738,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                     &db_name,
                     &tables_ids,
                     &mut tables_names,
+                    &name_prefix,
                     get_owner_field,
                 )
                 .await?
@@ -760,8 +753,8 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
         }
 
         if !used_optimized_path {
-            // Slow path: need full visibility checker
-            // Load ownership once and reuse for both visibility check and owner column.
+            // The visibility checker only includes ownerships of effective roles. The owner
+            // column also needs the owners of tables visible through grants.
             let (visibility_checker, ownership) = if is_external_catalog {
                 (None, HashMap::new())
             } else {
@@ -786,6 +779,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                 .and_then(|c| c.get_visibility_database());
             for (ctl_name, ctl) in ctls.iter() {
                 let default_catalog = ctl.info().catalog_type() == CatalogType::Default;
+                let mut dbs = Vec::new();
 
                 if let Some(push_downs) = &push_downs {
                     if push_downs.filters.as_ref().map(|f| &f.filter).is_some() {
@@ -804,7 +798,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                             }
                         }
 
-                        if visibility_checker.is_some() {
+                        if visibility_checker.is_some() && !tables_ids.is_empty() {
                             match ctl
                                 .mget_table_names_by_ids(&tenant, &tables_ids, WITH_HISTORY)
                                 .await
@@ -879,49 +873,46 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                     }
                 }
 
-                let final_dbs = dbs
-                    .clone()
-                    .into_iter()
-                    .filter(|db| {
-                        visibility_checker
-                            .as_ref()
-                            .map(|c| {
-                                c.check_database_visibility(
-                                    ctl_name,
-                                    db.name(),
-                                    db.get_db_info().database_id.db_id,
-                                )
-                            })
-                            .unwrap_or(true)
-                    })
-                    .collect::<Vec<_>>();
-                // Now we get the final dbs, need to clear dbs vec.
-                dbs.clear();
+                let final_dbs = dbs.into_iter().filter(|db| {
+                    visibility_checker
+                        .as_ref()
+                        .map(|c| {
+                            c.check_database_visibility(
+                                ctl_name,
+                                db.name(),
+                                db.get_db_info().database_id.db_id,
+                            )
+                        })
+                        .unwrap_or(true)
+                });
 
                 let mock_table = ctl.is_external() && only_get_name;
                 for db in final_dbs {
                     let db_id = db.get_db_info().database_id.db_id;
                     let db_name = db.name();
                     let tables = if tables_names.is_empty() || tables_names.len() > 10 {
-                        match Self::list_tables(
-                            ctl,
-                            &tenant,
-                            db_name,
-                            WITH_HISTORY,
-                            WITHOUT_VIEW,
-                            mock_table,
-                        )
-                        .await
-                        {
+                        let listed = if !WITH_HISTORY && !mock_table {
+                            // `NoCheck` leaves visibility to the checks below, and a failed
+                            // listing is skipped like the one of `Self::list_tables`.
+                            list_visible_tables(
+                                ctl,
+                                &tenant,
+                                &VisibilityStrategy::NoCheck,
+                                &db,
+                                &[],
+                                &name_prefix,
+                                Self::FILTER,
+                            )
+                            .await
+                            .and_then(|listed| listed)
+                            .map(|visible| visible.tables)
+                        } else {
+                            Self::list_tables(ctl, &tenant, db_name, mock_table).await
+                        };
+                        match listed {
                             Ok(tables) => tables,
                             Err(err) => {
-                                // swallow the errors related with remote database or tables, avoid ANY of bad table config corrupt ALL of the results.
-                                // these databases might be:
-                                // - sharing database
-                                // - hive database
-                                // - iceberg database
-                                // - others
-                                // TODO(liyz): return the warnings in the HTTP query protocol.
+                                // A misconfigured remote database must not hide the other databases.
                                 let msg = format!(
                                     "Failed to list tables in database: {}.{}, {}",
                                     ctl.name(),
@@ -1002,6 +993,8 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
 
                     for table in tables {
                         let table_id = table.get_id();
+                        // A grant on db1.table2 makes db1 visible, but not db1.table1, so the
+                        // database check above does not decide the visibility of each table.
                         let check_table_visibility = visibility_checker
                             .as_ref()
                             .map(|c| {
@@ -1014,14 +1007,8 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                                 )
                             })
                             .unwrap_or(true);
-                        // If db1 is visible, do not mean db1.table1 is visible. A user may have a grant about db1.table2, so db1 is visible
-                        // for her, but db1.table1 may be not visible. So we need an extra check about table here after db visibility check.
-                        if (table.get_table_info().engine() == "VIEW" || WITHOUT_VIEW)
-                            && !table.is_stream()
-                            && check_table_visibility
-                        {
-                            // system.tables store view name but not store view query
-                            // decrease information_schema.tables union.
+                        // History and direct lookups bypass the listing filter.
+                        if Self::FILTER.keep(table.get_table_info()) && check_table_visibility {
                             let role = if ownership.is_empty() {
                                 None
                             } else {
@@ -1057,29 +1044,45 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
         let mut virtual_column_sizes: Vec<Option<u64>> = Vec::new();
 
         if WITHOUT_VIEW {
-            for tbl in &database_tables {
-                // ATTACH statistics in the meta server are frozen at attach time. Refresh them
-                // from the current source snapshot only when schema refresh is explicitly enabled.
-                let require_fresh =
-                    refresh && FuseTable::is_table_attached(&tbl.get_table_info().meta.options);
-                let stats = if get_stats {
-                    match tbl.table_statistics(ctx.clone(), require_fresh, None).await {
-                        Ok(stats) => stats,
-                        Err(err) => {
-                            let msg = format!(
-                                "Unable to get table statistics on table {}: {}",
-                                tbl.name(),
-                                err
-                            );
-                            warn!("{}", msg);
-                            ctx.push_warning(msg);
+            let table_stats = if get_stats {
+                // Read ATTACH and external statistics concurrently, preserving table order.
+                let concurrency =
+                    (ctx.get_settings().get_max_storage_io_requests()? as usize).max(1);
+                stream::iter(&database_tables)
+                    .map(|tbl| {
+                        let ctx = ctx.clone();
+                        async move {
+                            // ATTACH statistics in Meta are frozen at attach time. Refresh them
+                            // from the current source snapshot only when schema refresh is
+                            // explicitly enabled.
+                            let require_fresh = refresh
+                                && FuseTable::is_table_attached(&tbl.get_table_info().meta.options);
+                            match tbl.table_statistics(ctx.clone(), require_fresh, None).await {
+                                Ok(stats) => stats,
+                                Err(err) => {
+                                    let msg = format!(
+                                        "Unable to get table statistics on table {}: {}",
+                                        tbl.name(),
+                                        err
+                                    );
+                                    warn!("{}", msg);
+                                    ctx.push_warning(msg);
 
-                            None
+                                    None
+                                }
+                            }
                         }
-                    }
-                } else {
-                    None
-                };
+                    })
+                    .buffered(concurrency)
+                    // Boxed, or the `Send` future of `get_full_data` fails to compile with
+                    // "lifetime bound not satisfied" (rust-lang/rust#100013).
+                    .boxed()
+                    .collect::<Vec<_>>()
+                    .await
+            } else {
+                vec![None; database_tables.len()]
+            };
+            for stats in table_stats {
                 num_rows.push(stats.as_ref().and_then(|v| v.num_rows));
                 number_of_blocks.push(stats.as_ref().and_then(|v| v.number_of_blocks));
                 number_of_segments.push(stats.as_ref().and_then(|v| v.number_of_segments));

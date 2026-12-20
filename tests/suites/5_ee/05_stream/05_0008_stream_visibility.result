@@ -1,0 +1,20 @@
+-- ssv_r_db
+all	ssv_db	s1	account_admin	true
+all	ssv_db	s2	ssv_r_tbl	true
+db	ssv_db	s1
+db	ssv_db	s2
+prefix	s1	ssv_src.t1
+prefix	s2	ssv_src.t1
+by_name	s2	ssv_r_tbl
+-- ssv_r_tbl
+all	ssv_db	s1	account_admin	true
+all	ssv_db	s2	ssv_r_tbl	true
+db	ssv_db	s1
+db	ssv_db	s2
+prefix	s1	ssv_src.t1
+prefix	s2	ssv_src.t1
+by_name	s2	ssv_r_tbl
+-- ssv_r_own
+all	ssv_src	s	account_admin	true
+db	ssv_src	s
+owned_db	s

@@ -45,6 +45,26 @@ use dyn_clone::DynClone;
 
 use crate::table::Table;
 
+/// Which tables a listing builds and returns, decided from their metadata before building them.
+#[derive(Clone, Copy, Debug)]
+pub enum TableInfoFilter {
+    All,
+    /// Only the tables of this engine.
+    Engine(&'static str),
+    /// All tables except those of this engine.
+    ExceptEngine(&'static str),
+}
+
+impl TableInfoFilter {
+    pub fn keep(&self, info: &TableInfo) -> bool {
+        match self {
+            TableInfoFilter::All => true,
+            TableInfoFilter::Engine(engine) => info.engine() == *engine,
+            TableInfoFilter::ExceptEngine(engine) => info.engine() != *engine,
+        }
+    }
+}
+
 /// Databases that are built-in and cannot have tags set on them directly.
 /// Includes "default" which is a special user database.
 pub const BUILTIN_DATABASES: &[&str] =
@@ -142,6 +162,30 @@ pub trait Database: DynClone + Sync + Send {
     #[async_backtrace::framed]
     async fn list_tables(&self) -> Result<Vec<Arc<dyn Table>>> {
         Ok(vec![])
+    }
+
+    /// Lists the names and ids of the tables whose name starts with `name_prefix` without
+    /// reading their metadata, or `None` if this database cannot. Then list its tables through
+    /// `Catalog::list_tables`, as some catalogs list the tables of their databases themselves.
+    #[async_backtrace::framed]
+    async fn list_table_ids(&self, _name_prefix: &str) -> Result<Option<Vec<(String, u64)>>> {
+        Ok(None)
+    }
+
+    /// Builds the `tables` given by name and id, such as those of `list_table_ids`, that still
+    /// exist and whose metadata passes `keep`, leaving out the others before building them.
+    /// Like `list_tables`, a table whose metadata cannot be decoded is left out too. A database
+    /// whose `list_table_ids` returns `Some` implements this.
+    #[async_backtrace::framed]
+    async fn list_tables_by_ids(
+        &self,
+        _tables: Vec<(String, u64)>,
+        _keep: TableInfoFilter,
+    ) -> Result<Vec<Arc<dyn Table>>> {
+        Err(ErrorCode::Unimplemented(format!(
+            "Database {} cannot list tables by id",
+            self.name()
+        )))
     }
 
     #[async_backtrace::framed]

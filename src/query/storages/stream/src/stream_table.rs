@@ -165,10 +165,16 @@ impl StreamTable {
                 .await?
         };
 
-        self.check_source_id(source.as_ref())?;
-        let fuse_table = FuseTable::try_from_table(source.as_ref())?;
-        fuse_table.check_changes_valid(&source.get_table_info().desc, self.offset()?)?;
+        self.check_source(source.as_ref())?;
         Ok(source)
+    }
+
+    /// Checks that `source` is still the base table of this stream and still tracks the
+    /// changes since the stream offset.
+    pub fn check_source(&self, source: &dyn Table) -> Result<()> {
+        self.check_source_id(source)?;
+        let fuse_table = FuseTable::try_from_table(source)?;
+        fuse_table.check_changes_valid(&source.get_table_info().desc, self.offset()?)
     }
 
     fn check_source_id(&self, source: &dyn Table) -> Result<()> {
@@ -271,18 +277,22 @@ impl StreamTable {
             .transpose()
     }
 
-    pub async fn source_database_id(&self, catalog: &dyn Catalog) -> Result<u64> {
+    /// The source database id kept in the stream options. Streams created before that option
+    /// existed return `None`; `source_database_id` reads it from the source table instead.
+    pub fn source_database_id_option(&self) -> Result<Option<u64>> {
         if let Some(id) = self.source_shared_database_id()? {
-            return Ok(id);
+            return Ok(Some(id));
         }
-        let source_db_id_opt = self
+        Ok(self
             .info
             .options()
             .get(OPT_KEY_SOURCE_DATABASE_ID)
             .map(|s| s.parse::<u64>().map_err(|e| e.to_string()))
-            .transpose()?;
+            .transpose()?)
+    }
 
-        let source_db_id = match source_db_id_opt {
+    pub async fn source_database_id(&self, catalog: &dyn Catalog) -> Result<u64> {
+        let source_db_id = match self.source_database_id_option()? {
             Some(v) => v,
             None => {
                 let source_table_id = self.source_table_id()?;

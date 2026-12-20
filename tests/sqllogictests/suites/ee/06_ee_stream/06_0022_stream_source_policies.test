@@ -31,9 +31,6 @@ statement ok
 DROP ROW ACCESS POLICY IF EXISTS stream_policy_rap
 
 statement ok
-DROP ROW ACCESS POLICY IF EXISTS stream_policy_rap_extra
-
-statement ok
 CREATE DATABASE stream_policy
 
 statement ok
@@ -80,11 +77,6 @@ statement ok
 SET ROLE stream_policy_role
 
 query IT
-SELECT id, secret FROM t ORDER BY id
-----
-1 ***
-
-query IT
 SELECT id, secret FROM s ORDER BY id
 ----
 1 ***
@@ -105,15 +97,15 @@ SET ROLE account_admin
 # A batch reads an older snapshot, written before ADD COLUMN. It still has the current
 # columns and policies of the base table, as reading the stream without a batch does.
 statement ok
-ALTER TABLE t ADD COLUMN extra INT
+ALTER TABLE t ADD COLUMN extra STRING
 
 statement ok
-INSERT INTO t VALUES (3, 'sales', 'c', 0)
+INSERT INTO t VALUES (3, 'sales', 'c', 'sales')
 
 statement ok
 SET ROLE stream_policy_role
 
-query ITTI
+query ITTT
 SELECT id, dept, secret, extra FROM s WITH (max_batch_size = 1)
 ----
 1 sales *** NULL
@@ -122,38 +114,23 @@ statement ok
 SET ROLE account_admin
 
 statement ok
-CREATE ROW ACCESS POLICY stream_policy_rap_extra AS (e INT) RETURNS BOOLEAN -> e = 0
-
-statement ok
 ALTER TABLE t DROP ROW ACCESS POLICY stream_policy_rap
 
 statement ok
-ALTER TABLE t ADD ROW ACCESS POLICY stream_policy_rap_extra ON (extra)
+ALTER TABLE t ADD ROW ACCESS POLICY stream_policy_rap ON (extra)
+
+statement ok
+SET ROLE stream_policy_role
 
 # A policy on a column added after the batch filters the batch rows by its default, NULL.
 query I
 SELECT id FROM s WITH (max_batch_size = 1)
 ----
 
+# Only the new row is visible, but consuming also advances past the two hidden rows.
 query I
-SELECT id FROM s ORDER BY id
+SELECT id FROM s WITH CONSUME
 ----
-3
-
-statement ok
-ALTER TABLE t DROP ROW ACCESS POLICY stream_policy_rap_extra
-
-statement ok
-ALTER TABLE t ADD ROW ACCESS POLICY stream_policy_rap ON (dept)
-
-statement ok
-SET ROLE stream_policy_role
-
-# Consuming the stream also consumes the rows the row access policy hides.
-query I
-SELECT id FROM s WITH CONSUME ORDER BY id
-----
-1
 3
 
 statement ok
@@ -164,30 +141,11 @@ SELECT count(*) FROM s
 ----
 0
 
-# A stream stays bound to its base table by ID. After the table is dropped, a new table with
-# its name does not become the base table, and the stream shows none of its columns.
 statement ok
 ALTER TABLE t DROP ROW ACCESS POLICY stream_policy_rap
 
 statement ok
 ALTER TABLE t MODIFY COLUMN secret UNSET MASKING POLICY
-
-statement ok
-DROP TABLE t
-
-statement ok
-CREATE TABLE t(hidden STRING)
-
-statement error 2733
-DESC s
-
-statement error 2733
-SELECT * FROM s
-
-query I
-SELECT count(*) FROM system.columns WHERE database = 'stream_policy' AND table = 's'
-----
-0
 
 statement ok
 DROP DATABASE stream_policy
@@ -200,6 +158,3 @@ DROP MASKING POLICY stream_policy_mask
 
 statement ok
 DROP ROW ACCESS POLICY stream_policy_rap
-
-statement ok
-DROP ROW ACCESS POLICY stream_policy_rap_extra

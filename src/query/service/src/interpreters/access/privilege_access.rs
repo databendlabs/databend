@@ -1084,19 +1084,18 @@ impl PrivilegeAccess {
     ) -> Result<Option<PendingOwnership<'a>>> {
         let stream = StreamTable::try_from_table(stream)?;
         let catalog = self.ctx.get_catalog(catalog_name).await?;
-        let catalog = catalog.as_ref();
-        let tenant = self.ctx.get_tenant();
-        let tenant = &tenant;
         let table_id = stream.source_table_id()?;
-        let db_id = stream.source_database_id(catalog).await?;
+        let db_id = stream.source_database_id(catalog.as_ref()).await?;
         self.check_table_grants_by_id(
             catalog_name,
             db_id,
             table_id,
             UserPrivilegeType::Select,
-            move || async move {
-                let db_name = stream.source_database_name(catalog, tenant).await?;
-                let table_name = stream.source_table_name(catalog).await?;
+            || async {
+                let db_name = stream
+                    .source_database_name(catalog.as_ref(), &self.ctx.get_tenant())
+                    .await?;
+                let table_name = stream.source_table_name(catalog.as_ref()).await?;
                 Ok((db_name, table_name))
             },
         )
@@ -1165,8 +1164,9 @@ impl PrivilegeAccess {
             if Some(table.index()) == skip_table {
                 continue;
             }
+            let catalog_table = table.table();
             if table.is_source_of_stage() {
-                match table.table().get_data_source_info() {
+                match catalog_table.get_data_source_info() {
                     DataSourceInfo::StageSource(stage_info) => {
                         self.validate_stage_access(&stage_info.stage_info, UserPrivilegeType::Read)
                             .await?;
@@ -1193,12 +1193,11 @@ impl PrivilegeAccess {
                 && table.catalog() == CATALOG_DEFAULT
                 && table.database() == "system"
                 && table.name() == "tags";
-            if is_show_tags_table || table.is_source_of_view() || table.table().is_temp() {
+            if is_show_tags_table || table.is_source_of_view() || catalog_table.is_temp() {
                 continue;
             }
 
             let catalog_name = table.catalog();
-            let catalog_table = table.table();
             let db_name = table.database();
             let table_name = table.name();
             let bound_table_id = catalog_table.get_id();
