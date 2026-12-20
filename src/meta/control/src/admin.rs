@@ -165,7 +165,12 @@ impl MetaAdminClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn status(&self) -> anyhow::Result<AdminStatusResponse> {
+    /// The status of this node, as the JSON object the server sends.
+    ///
+    /// The server's status type is serialize-only, and its fields differ
+    /// across server versions, so the client keeps the JSON as it is: a Lua
+    /// script gets every field the node reports, from a node of any version.
+    pub async fn status(&self) -> anyhow::Result<serde_json::Value> {
         self.get_json("/v1/cluster/status").await
     }
 
@@ -209,11 +214,6 @@ impl MetaAdminClient {
         let resp = self.checked_get("/v1/metrics").await?;
         Ok(resp.text().await?)
     }
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct AdminStatusResponse {
-    pub name: String,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
