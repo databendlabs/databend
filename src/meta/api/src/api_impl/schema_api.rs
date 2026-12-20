@@ -191,7 +191,7 @@ pub(crate) async fn construct_drop_table_txn_operations(
     let VersionedTable { id: tbid, meta } = existing;
     let table_id = tbid.table_id;
     let tb_meta_seq = meta.seq;
-    let mut tb_meta = meta.data;
+    let tb_meta = meta.data;
 
     // Get db name, tenant name and related info for tx.
     let table_id_to_name = TableIdToName { table_id };
@@ -244,12 +244,90 @@ pub(crate) async fn construct_drop_table_txn_operations(
         };
     }
 
+    construct_drop_table_meta_operations(
+        kv_api,
+        tenant,
+        catalog_name,
+        db_id,
+        table_id,
+        tb_meta,
+        txn,
+        mv_changes,
+    )
+    .await?;
+
+    // There must NOT be concurrent txn(b) that list-then-delete tables:
+    // Otherwise, (b) may not delete all of the tables, if this txn(a) is operating on some table.
+    // We guarantee there is no `(b)` so we do not have to assert db seq.
+    txn.condition.extend(vec![
+        // assert db_meta seq so that no other txn can delete this db
+        txn_cond_seq(&DatabaseId { db_id }, Eq, db_meta_seq),
+        // table is not changed
+        txn_cond_seq(&tbid, Eq, tb_meta_seq),
+    ]);
+
+    // update db_meta seq so that no other txn can delete this db
+    txn.if_then
+        .push(txn_put_pb(&DatabaseId { db_id }, &db_meta)); // (db_id) -> db_meta
+    if if_delete {
+        // still this table id
+        txn.condition
+            .push(txn_cond_seq(&dbid_tbname, Eq, tb_id_seq));
+        // (db_id, tb_name) -> tb_id
+        txn.if_then.push(txn_del(&dbid_tbname));
+    }
+
+    // add TableIdListKey if not exist
+    if if_delete {
+        // get table id list from _fd_table_id_list/db_id/table_name
+        let dbid_tbname_idlist = TableIdHistoryIdent {
+            database_id: db_id,
+            table_name: dbid_tbname.table_name.clone(),
+        };
+        let (tb_id_list_seq, _tb_id_list_opt) =
+            kv_api.get_pb_seq_and_value(&dbid_tbname_idlist).await?;
+        if tb_id_list_seq == 0 {
+            let mut tb_id_list = TableIdList::new();
+            tb_id_list.append(table_id);
+
+            warn!(
+                "drop table:{:?}, table_id:{:?} has no TableIdList",
+                dbid_tbname, table_id
+            );
+
+            txn.condition
+                .push(txn_cond_seq(&dbid_tbname_idlist, Eq, tb_id_list_seq));
+            txn.if_then
+                .push(txn_put_pb(&dbid_tbname_idlist, &tb_id_list));
+        }
+    }
+
+    Ok((tb_id_seq, table_id))
+}
+
+/// Appends the operations that drop table `table_id` itself: set `drop_on`, write its meta, and
+/// remove its policy references, materialized view relationships, ownership and tags.
+///
+/// The caller decides the rest of the drop: it must guard the table meta and the database with
+/// seq conditions, update the database meta, and keep or remove the table name. `tb_meta` must
+/// not be dropped yet.
+pub(crate) async fn construct_drop_table_meta_operations(
+    kv_api: &(impl kvapi::KVApi<Error = MetaError> + ?Sized),
+    tenant: &Tenant,
+    catalog_name: Option<String>,
+    db_id: u64,
+    table_id: u64,
+    mut tb_meta: TableMeta,
+    txn: &mut TxnRequest,
+    mv_changes: &mut MVSourceChanges,
+) -> Result<(), KVAppError> {
+    let tbid = TableId { table_id };
     tb_meta.drop_on = Some(Utc::now());
 
     // Delete table-policy references when dropping table
     //
     // Concurrency safety:
-    // - The `table_meta.seq` condition below protects against concurrent modifications
+    // - The caller's `table_meta.seq` condition protects against concurrent modifications
     // - Using `txn_del` (instead of `txn_delete_exact`) is safe here because:
     //   1. Any concurrent unset/modify of policies will change `table_meta.seq`, causing this txn to fail
     //   2. Deleting a non-existent reference is idempotent and won't cause errors (returns success=false)
@@ -286,7 +364,7 @@ pub(crate) async fn construct_drop_table_txn_operations(
 
     if is_materialized_view_engine(&tb_meta.engine) {
         // MVDefinition and the source relationship are immutable and owned by
-        // this table ID. The TableId seq condition below prevents a concurrent
+        // this table ID. The caller's TableId seq condition prevents a concurrent
         // MV lifecycle change; txn_del is idempotent when either key is absent.
         let source_table_id = tb_meta.materialized_view_source_table_id()?;
         let def_ident = MVDefinitionIdent::new(tenant, table_id);
@@ -298,53 +376,8 @@ pub(crate) async fn construct_drop_table_txn_operations(
         mv_changes.remove(source_table_id, table_id);
     }
 
-    // There must NOT be concurrent txn(b) that list-then-delete tables:
-    // Otherwise, (b) may not delete all of the tables, if this txn(a) is operating on some table.
-    // We guarantee there is no `(b)` so we do not have to assert db seq.
-    txn.condition.extend(vec![
-        // assert db_meta seq so that no other txn can delete this db
-        txn_cond_seq(&DatabaseId { db_id }, Eq, db_meta_seq),
-        // table is not changed
-        txn_cond_seq(&tbid, Eq, tb_meta_seq),
-    ]);
-
-    txn.if_then.extend(vec![
-        // update db_meta seq so that no other txn can delete this db
-        txn_put_pb(&DatabaseId { db_id }, &db_meta), // (db_id) -> db_meta
-        txn_put_pb(&tbid, &tb_meta),                 // (tenant, db_id, tb_id) -> tb_meta
-    ]);
-    if if_delete {
-        // still this table id
-        txn.condition
-            .push(txn_cond_seq(&dbid_tbname, Eq, tb_id_seq));
-        // (db_id, tb_name) -> tb_id
-        txn.if_then.push(txn_del(&dbid_tbname));
-    }
-
-    // add TableIdListKey if not exist
-    if if_delete {
-        // get table id list from _fd_table_id_list/db_id/table_name
-        let dbid_tbname_idlist = TableIdHistoryIdent {
-            database_id: db_id,
-            table_name: dbid_tbname.table_name.clone(),
-        };
-        let (tb_id_list_seq, _tb_id_list_opt) =
-            kv_api.get_pb_seq_and_value(&dbid_tbname_idlist).await?;
-        if tb_id_list_seq == 0 {
-            let mut tb_id_list = TableIdList::new();
-            tb_id_list.append(table_id);
-
-            warn!(
-                "drop table:{:?}, table_id:{:?} has no TableIdList",
-                dbid_tbname, table_id
-            );
-
-            txn.condition
-                .push(txn_cond_seq(&dbid_tbname_idlist, Eq, tb_id_list_seq));
-            txn.if_then
-                .push(txn_put_pb(&dbid_tbname_idlist, &tb_id_list));
-        }
-    }
+    // (tenant, db_id, tb_id) -> tb_meta
+    txn.if_then.push(txn_put_pb(&tbid, &tb_meta));
 
     // Clean up ownership if catalog_name is provided (CREATE OR REPLACE case)
     if let Some(catalog_name) = catalog_name {
@@ -383,7 +416,7 @@ pub(crate) async fn construct_drop_table_txn_operations(
         txn.if_then.push(txn_del(&tag_ref_key));
     }
 
-    Ok((tb_id_seq, table_id))
+    Ok(())
 }
 
 /// Returns (db_meta_seq, db_meta)

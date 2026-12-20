@@ -153,6 +153,7 @@ use super::materialized_view_api::mget_responses;
 use super::materialized_view_api::put_source_table_metas;
 use super::materialized_view_api::records_materialized_view_count;
 use super::schema_api::VersionedTable;
+use super::schema_api::construct_drop_table_meta_operations;
 use super::schema_api::construct_drop_table_txn_operations;
 use super::schema_api::get_db_by_id_or_err;
 use super::schema_api::get_history_table_metas;
@@ -1481,23 +1482,20 @@ where
                     // The history tail alone can refer to an already dropped table.
                     // Do not infer a replace from the visible table: see
                     // `CommitTableMetaReq::catalog_name`.
-                    if req.catalog_name.is_some() {
-                        // Drop the replaced table as CREATE OR REPLACE does in `create_table`.
+                    // The seq conditions above and below already guard the replaced table and
+                    // the database, and the publish below overwrites the name, so append only
+                    // the operations that drop the replaced table itself.
+                    if req.catalog_name.is_some() && previous.drop_on.is_none() {
                         // `TableEngineMismatch` above rules out replacing a materialized view,
                         // so `mv_changes` stays empty and no source MV count needs rewriting.
                         let mut mv_changes = MVSourceChanges::default();
-                        construct_drop_table_txn_operations(
+                        construct_drop_table_meta_operations(
                             self,
-                            tenant_dbname_tbname.table_name.clone(),
                             &tenant_dbname_tbname.tenant,
                             req.catalog_name.clone(),
-                            VersionedTable {
-                                id: visible_table_id,
-                                meta: previous,
-                            },
                             db_id,
-                            true,
-                            false,
+                            visible_table_id.table_id,
+                            previous.data,
                             &mut txn_req,
                             &mut mv_changes,
                         )
