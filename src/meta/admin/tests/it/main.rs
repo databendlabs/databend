@@ -16,6 +16,7 @@ mod auth;
 mod config;
 mod features;
 mod http_service;
+mod methods;
 mod metrics;
 mod tls_constants;
 mod transfer_leader;
