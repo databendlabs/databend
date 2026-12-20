@@ -14,63 +14,24 @@
 
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::EvaluateOptions;
+use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Value;
-use databend_common_expression::types::AnyType;
-use databend_common_expression::types::BooleanType;
-use databend_common_expression::types::DataType;
+use databend_common_expression::filter_helper::FilterHelpers;
+use databend_common_expression::types::Bitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_common_functions::local_fn;
+pub(crate) use databend_common_sql::executor::prepare_short_circuit_filter_expr as prepare_filter_expr;
 
-pub(crate) fn get_and(
-    filter1: Value<BooleanType>,
-    filter2: Value<BooleanType>,
-    func_ctx: &FunctionContext,
-    rows: usize,
-) -> Result<(Value<AnyType>, DataType)> {
-    local_fn!("and").eval(
-        [
-            (filter1.upcast(), DataType::Boolean),
-            (filter2.upcast(), DataType::Boolean),
-        ],
-        func_ctx,
-        rows,
-    )
-}
-
-pub(crate) fn get_not(
-    filter: Value<BooleanType>,
-    func_ctx: &FunctionContext,
-    rows: usize,
-) -> Result<(Value<AnyType>, DataType)> {
-    local_fn!("not").eval([(filter.upcast(), DataType::Boolean)], func_ctx, rows)
-}
-
-pub(crate) fn get_or(
-    filter1: Value<BooleanType>,
-    filter2: Value<BooleanType>,
-    func_ctx: &FunctionContext,
-    rows: usize,
-) -> Result<(Value<AnyType>, DataType)> {
-    local_fn!("or").eval(
-        [
-            (filter1.upcast(), DataType::Boolean),
-            (filter2.upcast(), DataType::Boolean),
-        ],
-        func_ctx,
-        rows,
-    )
-}
-
-/// The rows of `data_block` that `filter` selects, with NULL as false.
-pub(crate) fn eval_predicate(
+/// Evaluates `filter` over `data_block` as a `Bitmap` (with NULL treated as false).
+pub(crate) fn eval_predicate_bitmap(
     data_block: &DataBlock,
     filter: &Expr,
     func_ctx: &FunctionContext,
-) -> Result<Value<BooleanType>> {
-    let bitmap = FilterExecutor::new(
+) -> Result<Bitmap> {
+    Ok(FilterExecutor::new(
         filter.clone(),
         func_ctx.clone(),
         data_block.num_rows(),
@@ -79,6 +40,72 @@ pub(crate) fn eval_predicate(
         false,
     )
     .select_to_bitmap(data_block)
-    .map_err(|e| e.add_message("eval filter failed:"))?;
-    Ok(Value::Column(bitmap.into()))
+    .map_err(|e| e.add_message("eval filter failed:"))?
+    .into())
+}
+
+/// Rows claimed by one clause out of a `num_rows` block.
+pub(crate) enum ClauseClaim {
+    /// Zero rows claimed by this clause.
+    None,
+    /// Strict subset (`0 < mask.null_count() < num_rows`) claimed by this clause.
+    Partial(Bitmap),
+    /// All `num_rows` rows of the block claimed by this clause (`unclaimed` was `None`).
+    All,
+}
+
+/// Evaluates an optional pre-normalized boolean `condition` over `unclaimed` rows (`None` = all
+/// `num_rows` currently unclaimed), returning `(claimed, all_rows_now_claimed)` and updating
+/// `unclaimed` in place for subsequent clauses.
+pub(crate) fn claim_clause_rows(
+    evaluator: &Evaluator<'_>,
+    condition: Option<&Expr>,
+    unclaimed: &mut Option<Bitmap>,
+    options: &mut EvaluateOptions,
+    num_rows: usize,
+) -> Result<(ClauseClaim, bool)> {
+    debug_assert!(num_rows > 0);
+    let Some(cond) = condition else {
+        let claim = match unclaimed.take() {
+            None => ClauseClaim::All,
+            Some(u) => ClauseClaim::Partial(u),
+        };
+        return Ok((claim, true));
+    };
+
+    let val = evaluator.partial_run(cond, unclaimed.clone(), options, false)?;
+    match FilterHelpers::decode_predicate(val) {
+        Value::Scalar(false) => Ok((ClauseClaim::None, false)),
+        Value::Scalar(true) => {
+            let claim = match unclaimed.take() {
+                None => ClauseClaim::All,
+                Some(u) => ClauseClaim::Partial(u),
+            };
+            Ok((claim, true))
+        }
+        Value::Column(pred_mask) => {
+            let claim_mask = match &*unclaimed {
+                None => pred_mask,
+                Some(u) => u & &pred_mask,
+            };
+            let zeros = claim_mask.null_count();
+            if zeros == num_rows {
+                return Ok((ClauseClaim::None, false));
+            }
+            if zeros == 0 {
+                debug_assert!(unclaimed.is_none());
+                *unclaimed = None;
+                return Ok((ClauseClaim::All, true));
+            }
+            let remaining = match unclaimed.take() {
+                None => !&claim_mask,
+                Some(u) => &u & &(!&claim_mask),
+            };
+            let exhausted = remaining.null_count() == num_rows;
+            if !exhausted {
+                *unclaimed = Some(remaining);
+            }
+            Ok((ClauseClaim::Partial(claim_mask), exhausted))
+        }
+    }
 }

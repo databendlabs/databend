@@ -279,5 +279,72 @@ SELECT id, v FROM c7_t ORDER BY id
 3 3
 4 4
 
+## Multi-clause WHEN MATCHED short-circuiting and simultaneous before-image assignment on both
+## in-place and copy-on-write paths: rows claimed by an earlier DELETE or UPDATE clause (or
+## rejected by the leading guard of an AND predicate) never evaluate subsequent `100 DIV s.denom`
+## conditions or RHS expressions, and `SET a = b, b = a + ...` reads the immutable before-image.
+statement ok
+CREATE TABLE c8_s(id INT, op STRING, denom INT)
+
+statement ok
+INSERT INTO c8_s VALUES (1, 'del_zero', 0), (2, 'upd_zero', 0), (3, 'guard_zero', 0), (4, 'swap', 10), (5, 'small_quot', 50)
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE c8_t_inplace(id INT, a INT, b INT)
+
+statement ok
+INSERT INTO c8_t_inplace VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300), (4, 40, 400), (5, 50, 500)
+
+query II
+MERGE INTO c8_t_inplace AS t USING c8_s AS s ON t.id = s.id WHEN MATCHED AND s.op = 'del_zero' THEN DELETE WHEN MATCHED AND s.op = 'upd_zero' THEN UPDATE SET t.a = -1 WHEN MATCHED AND s.denom != 0 AND 100 DIV s.denom > 5 THEN UPDATE SET t.a = t.b, t.b = t.a + (100 DIV s.denom)
+----
+2 1
+
+query III
+SELECT id, a, b FROM c8_t_inplace ORDER BY id
+----
+2 -1 200
+3 30 300
+4 400 50
+5 50 500
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+CREATE TABLE c8_t_cow(id INT, a INT, b INT)
+
+statement ok
+INSERT INTO c8_t_cow VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300), (4, 40, 400), (5, 50, 500)
+
+query II
+MERGE INTO c8_t_cow AS t USING c8_s AS s ON t.id = s.id WHEN MATCHED AND s.op = 'del_zero' THEN DELETE WHEN MATCHED AND s.op = 'upd_zero' THEN UPDATE SET t.a = -1 WHEN MATCHED AND s.denom != 0 AND 100 DIV s.denom > 5 THEN UPDATE SET t.a = t.b, t.b = t.a + (100 DIV s.denom)
+----
+2 1
+
+query III
+SELECT id, a, b FROM c8_t_cow ORDER BY id
+----
+2 -1 200
+3 30 300
+4 400 50
+5 50 500
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+## Insert-only MERGE INTO on a table engine without `_row_id` support is still rejected.
+statement ok
+CREATE TABLE c9_mem(id INT, v INT) ENGINE = Memory
+
+statement error does not support MERGE
+MERGE INTO c9_mem AS t USING (SELECT 1 AS id, 10 AS v) AS s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+
+statement ok
+UNSET enable_compact_after_write
+
 statement ok
 DROP DATABASE test_mutation_target_reference

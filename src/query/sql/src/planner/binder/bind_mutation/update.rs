@@ -316,10 +316,10 @@ impl Binder {
             }
         }
 
-        for column in mutation.field_index_map.values_mut() {
-            if let Some(col) = any_columns.iter().find(|c| c.old.to_string() == *column) {
-                *column = col.new.to_string()
-            };
+        for symbol in mutation.target_field_symbols.values_mut() {
+            if let Some(col) = any_columns.iter().find(|c| c.old == *symbol) {
+                *symbol = col.new;
+            }
         }
 
         // update required columns

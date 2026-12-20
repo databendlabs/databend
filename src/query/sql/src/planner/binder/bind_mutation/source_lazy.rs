@@ -27,10 +27,12 @@ use crate::MetadataRef;
 use crate::binder::INTERNAL_COLUMN_FACTORY;
 use crate::binder::MutationStrategy;
 use crate::optimizer::cost::row_width::ty_width;
+use crate::optimizer::ir::PExpr;
 use crate::optimizer::ir::SExpr;
 use crate::plans::JoinType;
 use crate::plans::MatchedEvaluator;
 use crate::plans::Operator;
+use crate::plans::PhysicalRelOperator;
 use crate::plans::RelOperator;
 use crate::plans::SourceLazyTable;
 use crate::plans::UnmatchedEvaluator;
@@ -43,12 +45,146 @@ const MIN_SOURCE_LAZY_COLS: usize = 4;
 /// Minimum estimated deferred payload bytes to justify source-side RowFetch for 1-3 columns.
 const MIN_SOURCE_LAZY_BYTES: f64 = 128.0;
 
-fn count_all_scans(expr: &SExpr, counts: &mut HashMap<usize, usize>) {
-    if let RelOperator::Scan(scan) = expr.plan() {
-        *counts.entry(scan.table_index).or_default() += 1;
+/// Unified view over logical (`SExpr`) and physical (`PExpr`) operator trees for counting
+/// scans and walking row-identity-preserving, non-null-producing source paths.
+enum PreservedStep<'a, N> {
+    Scan { change_free: bool },
+    Unary(&'a N),
+    Binary(&'a N, &'a N),
+    Stop,
+}
+
+trait PreservedScanNode: Sized {
+    fn scan_table_index(&self) -> Option<usize>;
+    fn preserved_step(&self) -> PreservedStep<'_, Self>;
+    fn visit_children(&self, f: &mut dyn FnMut(&Self));
+}
+
+fn classify_join<'a, N>(
+    join_type: JoinType,
+    left: Option<&'a N>,
+    right: Option<&'a N>,
+) -> PreservedStep<'a, N> {
+    match join_type {
+        JoinType::Inner | JoinType::Cross => match (left, right) {
+            (Some(l), Some(r)) => PreservedStep::Binary(l, r),
+            _ => PreservedStep::Stop,
+        },
+        JoinType::Left
+        | JoinType::LeftSemi
+        | JoinType::LeftAnti
+        | JoinType::RightMark
+        | JoinType::LeftSingle => left.map_or(PreservedStep::Stop, PreservedStep::Unary),
+        JoinType::Right
+        | JoinType::RightSemi
+        | JoinType::RightAnti
+        | JoinType::LeftMark
+        | JoinType::RightSingle => right.map_or(PreservedStep::Stop, PreservedStep::Unary),
+        _ => PreservedStep::Stop,
     }
-    for child in expr.children() {
-        count_all_scans(child, counts);
+}
+
+impl PreservedScanNode for SExpr {
+    fn scan_table_index(&self) -> Option<usize> {
+        match self.plan() {
+            RelOperator::Scan(scan) => Some(scan.table_index),
+            _ => None,
+        }
+    }
+
+    fn preserved_step(&self) -> PreservedStep<'_, Self> {
+        match self.plan() {
+            RelOperator::Scan(scan) => PreservedStep::Scan {
+                change_free: scan.change_type.is_none(),
+            },
+            RelOperator::Filter(_)
+            | RelOperator::EvalScalar(_)
+            | RelOperator::Window(_)
+            | RelOperator::WindowGroup(_)
+            | RelOperator::Sort(_)
+            | RelOperator::Udf(_)
+            | RelOperator::AsyncFunction(_) => self
+                .child(0)
+                .map_or(PreservedStep::Stop, PreservedStep::Unary),
+            RelOperator::Limit(limit) if limit.lazy_columns.is_empty() => self
+                .child(0)
+                .map_or(PreservedStep::Stop, PreservedStep::Unary),
+            RelOperator::TopN(top_n) if top_n.lazy_columns.is_empty() => self
+                .child(0)
+                .map_or(PreservedStep::Stop, PreservedStep::Unary),
+            RelOperator::Join(join) => {
+                classify_join(join.join_type, self.child(0).ok(), self.child(1).ok())
+            }
+            _ => PreservedStep::Stop,
+        }
+    }
+
+    fn visit_children(&self, f: &mut dyn FnMut(&Self)) {
+        for child in self.children() {
+            f(child);
+        }
+    }
+}
+
+impl PreservedScanNode for PExpr {
+    fn scan_table_index(&self) -> Option<usize> {
+        match self.plan() {
+            PhysicalRelOperator::Scan(scan) => Some(scan.table_index),
+            _ => None,
+        }
+    }
+
+    fn preserved_step(&self) -> PreservedStep<'_, Self> {
+        match self.plan() {
+            PhysicalRelOperator::Scan(scan) => PreservedStep::Scan {
+                change_free: scan.change_type.is_none(),
+            },
+            PhysicalRelOperator::Filter(_)
+            | PhysicalRelOperator::EvalScalar(_)
+            | PhysicalRelOperator::Window(_)
+            | PhysicalRelOperator::WindowGroup(_)
+            | PhysicalRelOperator::Sort(_)
+            | PhysicalRelOperator::Udf(_)
+            | PhysicalRelOperator::AsyncFunction(_)
+            | PhysicalRelOperator::Exchange(_) => self
+                .child(0)
+                .map_or(PreservedStep::Stop, PreservedStep::Unary),
+            PhysicalRelOperator::Limit(limit) if limit.lazy_columns.is_empty() => self
+                .child(0)
+                .map_or(PreservedStep::Stop, PreservedStep::Unary),
+            PhysicalRelOperator::TopN(top_n) if top_n.lazy_columns.is_empty() => self
+                .child(0)
+                .map_or(PreservedStep::Stop, PreservedStep::Unary),
+            PhysicalRelOperator::Join(join) => {
+                classify_join(join.join_type, self.child(0).ok(), self.child(1).ok())
+            }
+            _ => PreservedStep::Stop,
+        }
+    }
+
+    fn visit_children(&self, f: &mut dyn FnMut(&Self)) {
+        for child in self.children() {
+            f(child);
+        }
+    }
+}
+
+fn count_all_scans<N: PreservedScanNode>(node: &N, counts: &mut HashMap<usize, usize>) {
+    if let Some(table_index) = node.scan_table_index() {
+        *counts.entry(table_index).or_default() += 1;
+    }
+    node.visit_children(&mut |child| count_all_scans(child, counts));
+}
+
+fn walk_preserved_scans<'a, N: PreservedScanNode>(node: &'a N, on_scan: &mut impl FnMut(&'a N)) {
+    match node.preserved_step() {
+        PreservedStep::Scan { change_free: true } => on_scan(node),
+        PreservedStep::Scan { change_free: false } | PreservedStep::Stop => {}
+        PreservedStep::Unary(child) => walk_preserved_scans(child, on_scan),
+        PreservedStep::Binary(left, right) => {
+            walk_preserved_scans(left, on_scan);
+            walk_preserved_scans(right, on_scan);
+        }
     }
 }
 
@@ -58,64 +194,45 @@ fn collect_preserved_source_scans(
     target_table_index: usize,
     out: &mut Vec<(usize, ColumnSet)>,
 ) {
-    match expr.plan() {
-        RelOperator::Scan(scan) => {
-            if scan.table_index != target_table_index && scan.change_type.is_none() {
-                out.push((scan.table_index, scan.columns.clone()));
-            }
+    walk_preserved_scans(expr, &mut |leaf| {
+        if let RelOperator::Scan(scan) = leaf.plan()
+            && scan.table_index != target_table_index
+        {
+            out.push((scan.table_index, scan.columns.clone()));
         }
-        RelOperator::Filter(_)
-        | RelOperator::EvalScalar(_)
-        | RelOperator::Window(_)
-        | RelOperator::WindowGroup(_)
-        | RelOperator::Sort(_)
-        | RelOperator::Udf(_)
-        | RelOperator::AsyncFunction(_) => {
-            if let Ok(child) = expr.child(0) {
-                collect_preserved_source_scans(child, target_table_index, out);
-            }
-        }
-        RelOperator::Limit(limit) if limit.lazy_columns.is_empty() => {
-            if let Ok(child) = expr.child(0) {
-                collect_preserved_source_scans(child, target_table_index, out);
-            }
-        }
-        RelOperator::TopN(top_n) if top_n.lazy_columns.is_empty() => {
-            if let Ok(child) = expr.child(0) {
-                collect_preserved_source_scans(child, target_table_index, out);
-            }
-        }
-        RelOperator::Join(join) => match join.join_type {
-            JoinType::Inner | JoinType::Cross => {
-                if let Ok(c) = expr.child(0) {
-                    collect_preserved_source_scans(c, target_table_index, out);
-                }
-                if let Ok(c) = expr.child(1) {
-                    collect_preserved_source_scans(c, target_table_index, out);
-                }
-            }
-            JoinType::Left
-            | JoinType::LeftSemi
-            | JoinType::LeftAnti
-            | JoinType::RightMark
-            | JoinType::LeftSingle => {
-                if let Ok(c) = expr.child(0) {
-                    collect_preserved_source_scans(c, target_table_index, out);
-                }
-            }
-            JoinType::Right
-            | JoinType::RightSemi
-            | JoinType::RightAnti
-            | JoinType::LeftMark
-            | JoinType::RightSingle => {
-                if let Ok(c) = expr.child(1) {
-                    collect_preserved_source_scans(c, target_table_index, out);
-                }
-            }
-            _ => {}
-        },
-        _ => {}
+    });
+}
+
+/// Re-verifies candidate `SourceLazyTable`s against a finalized physical `PExpr`
+/// (for example after constant-scan folding or MV rewrite) and returns active lazy tables
+/// together with all deferred column symbols.
+pub fn verify_pexpr_source_lazy_tables(
+    input: &PExpr,
+    candidates: &[SourceLazyTable],
+) -> (Vec<SourceLazyTable>, ColumnSet) {
+    if candidates.is_empty() {
+        return (vec![], ColumnSet::new());
     }
+    let mut scan_counts = HashMap::new();
+    count_all_scans(input, &mut scan_counts);
+    let mut preserved = std::collections::BTreeSet::new();
+    walk_preserved_scans(input, &mut |leaf| {
+        if let Some(table_index) = leaf.scan_table_index() {
+            preserved.insert(table_index);
+        }
+    });
+
+    let mut active = Vec::new();
+    let mut lazy_cols = ColumnSet::new();
+    for src in candidates {
+        if preserved.contains(&src.table_index)
+            && scan_counts.get(&src.table_index).copied().unwrap_or(0) == 1
+        {
+            lazy_cols.extend(src.lazy_columns.iter().copied());
+            active.push(src.clone());
+        }
+    }
+    (active, lazy_cols)
 }
 
 /// Collect every column actively referenced by operators inside the MERGE input subtree

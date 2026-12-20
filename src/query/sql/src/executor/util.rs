@@ -70,3 +70,45 @@ pub fn cast_expr_to_non_null_boolean<Index: ColumnIndex>(expr: Expr<Index>) -> R
         )?])
     }
 }
+
+/// Normalizes a filter predicate to non-null `DataType::Boolean`, rewriting positive top-level
+/// `and` / `or` chains into short-circuiting `and_filters` / `or_filters` so both
+/// `FilterExecutor` and `Evaluator::partial_run` (including inside `if(...)` pre-filters)
+/// short-circuit conjunctions and disjunctions uniformly.
+pub fn prepare_short_circuit_filter_expr<Index: ColumnIndex>(
+    expr: Expr<Index>,
+) -> Result<Expr<Index>> {
+    fn rewrite_positive<Index: ColumnIndex>(expr: Expr<Index>) -> Result<Expr<Index>> {
+        match expr {
+            Expr::FunctionCall(mut call) => match call.function.signature.name.as_str() {
+                "and" | "and_filters" if call.args.len() >= 2 => {
+                    let args = call
+                        .args
+                        .into_iter()
+                        .map(rewrite_positive)
+                        .collect::<Result<Vec<_>>>()?;
+                    local_fn!("and_filters").call(args)
+                }
+                "or" | "or_filters" if call.args.len() >= 2 => {
+                    let args = call
+                        .args
+                        .into_iter()
+                        .map(rewrite_positive)
+                        .collect::<Result<Vec<_>>>()?;
+                    local_fn!("or_filters").call(args)
+                }
+                "is_true"
+                    if call.args.len() == 1
+                        && (call.args[0].data_type().is_null()
+                            || call.args[0].data_type().remove_nullable() == DataType::Boolean) =>
+                {
+                    rewrite_positive(call.args.pop().unwrap())
+                }
+                _ => Ok(Expr::FunctionCall(call)),
+            },
+            other => Ok(other),
+        }
+    }
+
+    cast_expr_to_non_null_boolean(rewrite_positive(expr)?)
+}
