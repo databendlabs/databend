@@ -389,6 +389,37 @@ CREATE TABLE c9_mem(id INT, v INT) ENGINE = Memory
 statement error does not support MERGE
 MERGE INTO c9_mem AS t USING (SELECT 1 AS id, 10 AS v) AS s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
 
+## CoW correlated non-equi IN UPDATE marks only the target scan lazy (not the decorrelated copy).
+statement ok
+CREATE TABLE c10_t(id INT, grp INT, v INT, pad STRING)
+
+statement ok
+INSERT INTO c10_t VALUES (1, 5, 10, 'p1'), (2, 1, 20, 'p2'), (3, 10, 30, 'p3')
+
+statement ok
+CREATE TABLE c10_s(id INT)
+
+statement ok
+INSERT INTO c10_s VALUES (1), (2), (3)
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+UPDATE c10_t SET v = v + 100 WHERE id IN (SELECT s.id FROM c10_s s WHERE s.id < c10_t.grp)
+----
+2
+
+query IIII
+SELECT id, grp, v, pad FROM c10_t ORDER BY id
+----
+1 5 110 p1
+2 1 20 p2
+3 10 130 p3
+
+statement ok
+UNSET enable_mutation_in_place_update
+
 statement ok
 UNSET enable_compact_after_write
 

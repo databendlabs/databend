@@ -121,6 +121,7 @@ impl MutationExpression {
                     target_alias,
                     false,
                 )?;
+                let target_scan_id = Self::find_target_scan_id(&target_s_expr)?;
                 let target_columns = target_context.column_set();
 
                 // Get target table index.
@@ -196,6 +197,7 @@ impl MutationExpression {
                     bind_context,
                     all_source_columns,
                     target_table_index,
+                    target_scan_id,
                     target_table_row_id_index,
                     source: None,
                     predicates: vec![],
@@ -228,6 +230,7 @@ impl MutationExpression {
                     target_alias,
                     bypass_row_access_policy,
                 )?;
+                let target_scan_id = Self::find_target_scan_id(&s_expr)?;
                 let target_columns = bind_context.column_set();
 
                 // Note: We intentionally get target table index before binding source table,
@@ -272,6 +275,7 @@ impl MutationExpression {
                     bind_context,
                     all_source_columns: None,
                     target_table_index,
+                    target_scan_id,
                     target_table_row_id_index: Symbol::DUMMY_COLUMN,
                     source: from_s_expr,
                     predicates,
@@ -449,13 +453,22 @@ impl MutationExpression {
         Ok(Some(all_columns))
     }
 
-    /// Configures CoW lazy materialization and stream-column generation on the mutation target
-    /// `Scan` (identified by `table_index` and `row_id_index`, never touching decorrelated
-    /// build-side `derive_decorrelated_scan` clones).
+    fn find_target_scan_id(s_expr: &SExpr) -> Result<usize> {
+        match s_expr.plan() {
+            RelOperator::Scan(scan) => Ok(scan.scan_id),
+            _ if s_expr.arity() == 1 => Self::find_target_scan_id(s_expr.unary_child()),
+            _ => Err(ErrorCode::Internal(
+                "Expected Scan leaf in bound mutation target".to_string(),
+            )),
+        }
+    }
+
+    /// Configures CoW lazy materialization and stream-column generation on the original mutation
+    /// target `Scan` identified by `target_scan_id`, never touching `derive_decorrelated_scan`
+    /// copies created by subquery decorrelation.
     pub(super) fn configure_cow_target_scan(
         s_expr: &SExpr,
-        target_table_index: usize,
-        row_id_index: Symbol,
+        target_scan_id: usize,
         is_lazy_table: bool,
         update_stream_columns: bool,
     ) -> SExpr {
@@ -463,10 +476,7 @@ impl MutationExpression {
             return s_expr.clone();
         }
         match s_expr.plan() {
-            RelOperator::Scan(scan)
-                if scan.table_index == target_table_index
-                    && scan.columns.contains(&row_id_index) =>
-            {
+            RelOperator::Scan(scan) if scan.scan_id == target_scan_id => {
                 let mut scan = scan.clone();
                 scan.is_lazy_table = is_lazy_table;
                 scan.set_update_stream_columns(update_stream_columns);
@@ -478,8 +488,7 @@ impl MutationExpression {
                     .map(|child| {
                         Arc::new(Self::configure_cow_target_scan(
                             child,
-                            target_table_index,
-                            row_id_index,
+                            target_scan_id,
                             is_lazy_table,
                             update_stream_columns,
                         ))
@@ -700,6 +709,7 @@ pub struct MutationExpressionBindResult {
     pub mutation_type: MutationType,
     pub mutation_strategy: MutationStrategy,
     pub target_table_index: usize,
+    pub target_scan_id: usize,
     pub target_table_row_id_index: Symbol,
     pub target_columns: ColumnSet,
     pub all_source_columns: Option<HashMap<usize, ScalarExpr>>,

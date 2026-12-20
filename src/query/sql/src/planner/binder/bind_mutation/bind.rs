@@ -254,6 +254,7 @@ impl Binder {
             mutation_type,
             mutation_strategy,
             target_table_index,
+            target_scan_id,
             target_table_row_id_index,
             target_columns,
             ..
@@ -280,6 +281,7 @@ impl Binder {
             &mutation_type,
             &mutation_strategy,
             target_table_index,
+            target_scan_id,
             target_table_row_id_index,
             &target_columns,
             &matched_evaluators,
@@ -594,6 +596,7 @@ impl Binder {
         mutation_type: &MutationType,
         mutation_strategy: &MutationStrategy,
         target_table_index: IndexType,
+        target_scan_id: usize,
         target_table_row_id_index: Symbol,
         target_columns: &ColumnSet,
         matched_evaluators: &[MatchedEvaluator],
@@ -629,8 +632,7 @@ impl Binder {
                 };
                 *input = MutationExpression::configure_cow_target_scan(
                     input,
-                    target_table_index,
-                    target_table_row_id_index,
+                    target_scan_id,
                     is_lazy_table,
                     update_stream_columns,
                 );
