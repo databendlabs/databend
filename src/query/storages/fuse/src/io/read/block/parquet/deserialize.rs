@@ -667,51 +667,6 @@ impl BlockReader {
         self.parquet_read_schema
             .single_field_levels(&self.projected_schema.fields[index])
     }
-
-    /// Like [`Self::decode_field_pages`], using precomputed [`FieldLevels`] from
-    /// [`Self::single_field_levels`] to avoid per-block schema projection overhead.
-    pub fn decode_field_pages_with_levels(
-        &self,
-        index: usize,
-        field_levels: &FieldLevels,
-        max_rows: usize,
-        chunks: &[(ColumnId, Buffer, Compression)],
-    ) -> databend_common_exception::Result<Column> {
-        GlobalIORuntime::debug_assert_not_on_io_runtime("Parquet page decode");
-        let data_type: DataType = self.projected_schema.fields[index].data_type().into();
-        let default_codec = chunks.first().map_or(Compression::None, |c| c.2);
-        let mut builder = RowGroupImplBuilder::new(
-            max_rows,
-            &self.parquet_read_schema.parquet_schema,
-            ParquetCompression::from(default_codec),
-        )
-        .with_empty_metadatas(&self.parquet_read_schema.empty_column_metadatas);
-        for (column_id, buf, codec) in chunks {
-            let dfs_id = self.parquet_read_schema.column_id_to_dfs_id[column_id];
-            builder.add_column_chunk_with_compression(
-                dfs_id,
-                buf.clone(),
-                ParquetCompression::from(*codec),
-            );
-        }
-        let row_group = Box::new(builder.build());
-        let reader = ParquetRecordBatchReader::try_new_with_row_groups(
-            field_levels,
-            row_group.as_ref(),
-            max_rows.max(1),
-            None,
-        )?;
-        let mut columns = Vec::with_capacity(1);
-        for batch in reader {
-            let array = super::column_by_name(&batch?, &self.parquet_name_paths[index]);
-            columns.push(Column::from_arrow_rs(array, &data_type)?);
-        }
-        match columns.len() {
-            0 => Ok(ColumnBuilder::with_capacity(&data_type, 0).build()),
-            1 => Ok(columns.pop().unwrap()),
-            _ => Column::concat_columns(columns),
-        }
-    }
 }
 
 #[cfg(test)]

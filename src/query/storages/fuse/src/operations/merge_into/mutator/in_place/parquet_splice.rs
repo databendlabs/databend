@@ -505,13 +505,16 @@ pub(super) fn inspect_and_splice_non_dict_column(
     }
 }
 
-/// Re-encodes ONLY the pages touched by `dirty_offsets` from an already-patched full column
-/// (e.g., high-cardinality non-dictionary `VARCHAR`) and stitches untouched compressed pages
-/// zero-copy.
+/// Re-encodes ONLY the pages containing at least one changed row (where `old_entry` differs from
+/// `new_vals` at `updated_offsets`) from an already-patched full column (e.g., high-cardinality
+/// non-dictionary `VARCHAR`), stitching untouched compressed pages zero-copy without allocating
+/// per-column dirty-row offset vectors.
 pub(super) fn splice_from_patched_column(
     raw: &Buffer,
+    old_entry: &BlockEntry,
     patched_col: &Column,
-    dirty_offsets: &[u32],
+    updated_offsets: &[u32],
+    new_vals: &Column,
     parquet_compression: ParquetCompression,
     encoder: &SingleLeafEncoder,
 ) -> Result<Option<PreEncodedColumnChunk>> {
@@ -521,12 +524,28 @@ pub(super) fn splice_from_patched_column(
     if data_pages.len() <= 1 {
         return Ok(None);
     }
-    let touched = find_touched_pages(&data_pages, dirty_offsets);
-    if touched.is_empty() || touched.len() >= data_pages.len() {
+    let touched = find_touched_pages(&data_pages, updated_offsets);
+    if touched.is_empty() {
         return Ok(None);
     }
-    let mut reencoded = HashMap::with_capacity(touched.len());
-    for (idx, _) in touched {
+    let mut dirty_pages = Vec::new();
+    for (idx, upd_range) in touched {
+        let page_dirty = upd_range.into_iter().any(|u| {
+            let off = updated_offsets[u] as usize;
+            match (old_entry.index(off), new_vals.index(u)) {
+                (Some(old), Some(new)) => !same_value(old, new),
+                _ => true,
+            }
+        });
+        if page_dirty {
+            dirty_pages.push(idx);
+        }
+    }
+    if dirty_pages.is_empty() || dirty_pages.len() >= data_pages.len() {
+        return Ok(None);
+    }
+    let mut reencoded = HashMap::with_capacity(dirty_pages.len());
+    for idx in dirty_pages {
         let sp = &data_pages[idx];
         let page_len = (sp.row_end - sp.row_start) as usize;
         let enc = encoder.encode(
@@ -624,10 +643,13 @@ mod tests {
                 .unwrap(),
             );
         }
+        let unchanged_1500 = attrs[1500].clone();
+        let new_12 = Some(r#"{"sku":"NEW"}"#.parse::<jsonb::OwnedJsonb>().unwrap().to_vec());
         let mut exp = attrs;
-        exp[12] = Some(r#"{"sku":"NEW"}"#.parse::<jsonb::OwnedJsonb>().unwrap().to_vec());
+        exp[12] = new_12.clone();
         exp[3900] = None;
         let patched = VariantType::from_opt_data(exp);
+        let new_vals = VariantType::from_opt_data(vec![new_12, unchanged_1500, None]);
         let arrow_schema = Schema::from(schema.as_ref());
         let ws = WriteSettings {
             table_compression: TableCompression::Zstd,
@@ -640,8 +662,10 @@ mod tests {
             1,
             splice_from_patched_column(
                 &col_raw(1),
+                block.get_by_offset(1),
                 &patched,
-                &[12, 3900],
+                &[12, 1500, 3900],
+                &new_vals,
                 ParquetCompression::ZSTD(Default::default()),
                 &encoder,
             )
