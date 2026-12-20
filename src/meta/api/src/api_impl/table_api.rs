@@ -1479,15 +1479,12 @@ where
                         .condition
                         .push(txn_cond_seq(&visible_table_id, Eq, previous.seq));
 
-                    // The history tail alone can refer to an already dropped table.
-                    // Do not infer a replace from the visible table: see
-                    // `CommitTableMetaReq::catalog_name`.
+                    // A concurrent UNDROP can make a table visible during a plain CREATE.
+                    // Only clean up the predecessor for CREATE OR REPLACE.
                     //
-                    // A table superseded by a staged replace is not dropped: it keeps its meta
-                    // and `drop_on = NULL`, so table history does not list every replaced version
-                    // (#20562). It only loses what a dropped table loses outside its meta. The seq
-                    // condition above guards `previous`.
-                    if req.catalog_name.is_some() && previous.drop_on.is_none() {
+                    // Keep the predecessor's meta untouched to preserve the table history
+                    // semantics established in #20562.
+                    if req.catalog_name.is_some() {
                         // `TableEngineMismatch` above rules out replacing a materialized view,
                         // so `mv_changes` stays empty and no source MV count needs rewriting.
                         let mut mv_changes = MVSourceChanges::default();
