@@ -445,6 +445,12 @@ impl Domain {
                     max: this.max.max(other.max),
                 })
             }
+            (Domain::TimestampTz(this), Domain::TimestampTz(other)) => {
+                Domain::TimestampTz(SimpleDomain {
+                    min: this.min.min(other.min),
+                    max: this.max.max(other.max),
+                })
+            }
             (Domain::TimestampNtz(this), Domain::TimestampNtz(other)) => {
                 Domain::TimestampNtz(SimpleDomain {
                     min: this.min.min(other.min),
@@ -595,16 +601,13 @@ impl Domain {
             Domain::Timestamp(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::Timestamp(*min))
             }
-            Domain::TimestampTz(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::TimestampTz(*min))
-            }
             Domain::TimestampNtz(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::TimestampNtz(*min))
             }
             Domain::Date(SimpleDomain { min, max }) if min == max => Some(Scalar::Date(*min)),
-            Domain::Interval(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::Interval(*min))
-            }
+            // `TimestampTz` and `Interval` order by UTC instant / `total_micros()`, so `min == max`
+            // does not identify a unique stored timezone offset or `(months, days, micros)` triple.
+            Domain::TimestampTz(_) | Domain::Interval(_) => None,
             Domain::Nullable(NullableDomain {
                 has_null: true,
                 value: None,
