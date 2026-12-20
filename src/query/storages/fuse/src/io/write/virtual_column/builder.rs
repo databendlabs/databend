@@ -918,6 +918,8 @@ mod tests {
     use super::VirtualColumnBuilder;
     use crate::io::VirtualColumnLayoutPolicy;
     use crate::io::write::WriteSettings;
+    use crate::io::write::virtual_column::path_trie::JsonbPathTrie;
+    use crate::io::write::virtual_column::path_trie::visit_raw_jsonb_object_leaves;
 
     #[test]
     fn invalid_jsonb_rows_are_rolled_back() {
