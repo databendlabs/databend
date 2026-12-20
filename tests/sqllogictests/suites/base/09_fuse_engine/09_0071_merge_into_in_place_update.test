@@ -1081,6 +1081,9 @@ statement ok
 CREATE OR REPLACE TABLE wide_turbo_blocks AS SELECT DISTINCT _block_name AS name FROM wide_turbo
 
 statement ok
+CREATE OR REPLACE TABLE wide_turbo_snap_before AS SELECT bytes_uncompressed FROM fuse_snapshot('test_in_place_update', 'wide_turbo') LIMIT 1
+
+statement ok
 CREATE OR REPLACE TABLE wide_turbo_src (
     id BIGINT NOT NULL,
     site VARCHAR NOT NULL,
@@ -1147,6 +1150,18 @@ query I
 SELECT count(*) FROM wide_turbo WHERE upd_ts >= to_timestamp(1800000000)
 ----
 29
+
+## Patching constant/all-NULL columns (`ver`, `ratio`, `opt_var`) must subtract full-column old
+## memory rather than scalar size (row 1507 shrinks `attrs` by ~888B and adds ~16B in `opt_var`).
+query B
+SELECT
+    (cur.bytes_uncompressed < prev.bytes_uncompressed)
+    AND (prev.bytes_uncompressed - cur.bytes_uncompressed < 2000)
+FROM
+    (SELECT bytes_uncompressed FROM fuse_snapshot('test_in_place_update', 'wide_turbo') LIMIT 1) cur,
+    wide_turbo_snap_before prev
+----
+1
 
 statement ok
 DROP DATABASE test_in_place_update

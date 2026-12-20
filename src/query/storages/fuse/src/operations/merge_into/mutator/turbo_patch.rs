@@ -950,11 +950,6 @@ pub(super) fn try_patch_turbo(
                 }
                 s
             });
-            let old_mem = if is_missing {
-                0
-            } else {
-                old_entry.value().memory_size(false) as i64
-            };
             let computed_dirty;
             let dirty_offs: &[u32] = match dirty_offsets_by_col.get(&pos) {
                 Some(d) => d.as_slice(),
@@ -965,8 +960,14 @@ pub(super) fn try_patch_turbo(
                     computed_dirty.as_slice()
                 }
             };
+            let old_col = old_entry.to_column().decode_owned();
+            let old_mem = if is_missing {
+                0
+            } else {
+                old_col.memory_size(false) as i64
+            };
             let patched = patch_column(
-                old_entry.to_column().decode_owned(),
+                old_col,
                 std::iter::once(new_vals.clone()),
                 &shared.stored_types[pos],
                 src,

@@ -25,6 +25,7 @@ use databend_common_expression::types::DataType;
 use parquet::data_type::AsBytes;
 use xorfilter::Xor8;
 
+use super::DigestAccumulator;
 use crate::Index;
 use crate::filters::Filter;
 use crate::filters::FilterBuilder;
@@ -34,7 +35,7 @@ use crate::filters::FilterBuilder;
 /// When a filter is built, the source key set should be updated(by calling `add_keys()`), although Xor8 itself allows.
 pub struct Xor8Builder {
     builder: xorfilter::Xor8Builder,
-    digests: Vec<u64>,
+    digests: DigestAccumulator,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -105,20 +106,18 @@ impl FilterBuilder for Xor8Builder {
         self.digests.extend(digests.into_iter().copied());
     }
 
-    fn add_owned_digests(&mut self, mut digests: Vec<u64>) {
-        if self.digests.is_empty() {
-            self.digests = digests;
-        } else {
-            self.digests.append(&mut digests);
-        }
+    fn add_owned_digests(&mut self, digests: Vec<u64>) {
+        self.digests.add_owned(digests);
     }
 
-    fn build(mut self) -> Result<Self::Filter, Self::Error> {
-        self.digests.sort_unstable();
-        self.digests.dedup();
-        let f = self
-            .builder
-            .build_from_digests(&self.digests)
+    fn build(self) -> Result<Self::Filter, Self::Error> {
+        let Self {
+            mut builder,
+            digests,
+        } = self;
+        let unique = digests.into_unique_digests();
+        let f = builder
+            .build_from_digests(&unique)
             .map_err(|e| Xor8BuildingError::new(&e))?;
         Ok(Xor8Filter { filter: f })
     }
@@ -128,7 +127,7 @@ impl Xor8Builder {
     pub fn create() -> Self {
         Xor8Builder {
             builder: xorfilter::Xor8Builder::default(),
-            digests: Vec::new(),
+            digests: DigestAccumulator::default(),
         }
     }
 

@@ -26,13 +26,14 @@ use xorf::DmaSerializable;
 use xorf::Filter as XorFilter;
 use xorf::FilterRef as XorFilterRef;
 
+use super::DigestAccumulator;
 use crate::Index;
 use crate::filters::Filter;
 use crate::filters::FilterBuilder;
 
 #[derive(Default)]
 pub struct BinaryFuse32Builder {
-    digests: Vec<u64>,
+    digests: DigestAccumulator,
 }
 
 // Databend-specific retry policy. The upstream xorf constructor does not expose
@@ -136,10 +137,8 @@ impl BinaryFuse32Builder {
         Self::default()
     }
 
-    pub(super) fn into_digests(mut self) -> Vec<u64> {
-        self.digests.sort_unstable();
-        self.digests.dedup();
-        self.digests
+    pub(super) fn into_digests(self) -> Vec<u64> {
+        self.digests.into_unique_digests()
     }
 
     pub(super) fn build_from_digests(
@@ -293,12 +292,8 @@ impl FilterBuilder for BinaryFuse32Builder {
         self.digests.extend(digests.into_iter().copied());
     }
 
-    fn add_owned_digests(&mut self, mut digests: Vec<u64>) {
-        if self.digests.is_empty() {
-            self.digests = digests;
-        } else {
-            self.digests.append(&mut digests);
-        }
+    fn add_owned_digests(&mut self, digests: Vec<u64>) {
+        self.digests.add_owned(digests);
     }
 
     fn build(self) -> Result<Self::Filter, Self::Error> {

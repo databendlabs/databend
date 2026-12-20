@@ -414,17 +414,25 @@ pub struct ParquetAssemblePlan {
     schema_descr: SchemaDescPtr,
     single_fields: Vec<(Arc<Schema>, SchemaDescriptor)>,
     encoded_arrow_schema: String,
+    coerce_types: bool,
 }
 
 impl ParquetAssemblePlan {
     pub fn try_new(arrow_schema: &Schema) -> Result<Self> {
-        let converter = ArrowSchemaConverter::new().with_coerce_types(false);
-        let schema_descr = Arc::new(converter.convert(arrow_schema)?);
+        Self::try_new_with_coerce(arrow_schema, false)
+    }
+
+    pub fn try_new_with_coerce(arrow_schema: &Schema, coerce_types: bool) -> Result<Self> {
+        let schema_descr = Arc::new(
+            ArrowSchemaConverter::new()
+                .with_coerce_types(coerce_types)
+                .convert(arrow_schema)?,
+        );
         let mut single_fields = Vec::with_capacity(arrow_schema.fields().len());
         for field in arrow_schema.fields() {
             let single_schema = Arc::new(Schema::new(vec![field.clone()]));
             let single_pq_schema = ArrowSchemaConverter::new()
-                .with_coerce_types(false)
+                .with_coerce_types(coerce_types)
                 .convert(&single_schema)?;
             single_fields.push((single_schema, single_pq_schema));
         }
@@ -432,8 +440,18 @@ impl ParquetAssemblePlan {
             schema_descr,
             single_fields,
             encoded_arrow_schema: encode_arrow_schema(arrow_schema),
+            coerce_types,
         })
     }
+}
+
+enum AssembleSchemaSource<'a> {
+    Planned(&'a ParquetAssemblePlan),
+    OnTheFly {
+        arrow_schema: &'a Schema,
+        coerce_types: bool,
+        flat_schema: bool,
+    },
 }
 
 /// Like [`assemble_parquet_with_passthrough`], reusing a precomputed [`ParquetAssemblePlan`].
@@ -442,10 +460,10 @@ pub fn assemble_parquet_with_passthrough_plan(
     arrow_schema: &Schema,
     props: WriterPropertiesPtr,
     num_rows: usize,
-    mut passthrough_leaves: HashMap<usize, PreEncodedColumnChunk>,
-    mut encoded_fields: HashMap<usize, BlockEntry>,
+    passthrough_leaves: HashMap<usize, PreEncodedColumnChunk>,
+    encoded_fields: HashMap<usize, BlockEntry>,
 ) -> Result<SerializedParquet> {
-    if props.coerce_types() {
+    if props.coerce_types() != plan.coerce_types {
         return assemble_parquet_with_passthrough(
             arrow_schema,
             props,
@@ -454,8 +472,63 @@ pub fn assemble_parquet_with_passthrough_plan(
             encoded_fields,
         );
     }
-    let schema_descr = plan.schema_descr.clone();
+    assemble_with_passthrough_core(
+        plan.schema_descr.clone(),
+        plan.encoded_arrow_schema.clone(),
+        AssembleSchemaSource::Planned(plan),
+        props,
+        num_rows,
+        passthrough_leaves,
+        encoded_fields,
+    )
+}
+
+/// Assembles a single-row-group Parquet file where each top-level field in `arrow_schema` either
+/// supplies all of its Parquet leaf chunks via `passthrough_leaves` (zero-copy raw bytes) or is
+/// encoded on the fly from `encoded_fields` (`field_idx -> BlockEntry`).
+pub fn assemble_parquet_with_passthrough(
+    arrow_schema: &Schema,
+    props: WriterPropertiesPtr,
+    num_rows: usize,
+    passthrough_leaves: HashMap<usize, PreEncodedColumnChunk>,
+    encoded_fields: HashMap<usize, BlockEntry>,
+) -> Result<SerializedParquet> {
+    let coerce_types = props.coerce_types();
+    let schema_descr: SchemaDescPtr = Arc::new(
+        ArrowSchemaConverter::new()
+            .with_coerce_types(coerce_types)
+            .convert(arrow_schema)?,
+    );
+    let flat_schema = schema_descr.num_columns() == arrow_schema.fields().len();
+    assemble_with_passthrough_core(
+        schema_descr,
+        encode_arrow_schema(arrow_schema),
+        AssembleSchemaSource::OnTheFly {
+            arrow_schema,
+            coerce_types,
+            flat_schema,
+        },
+        props,
+        num_rows,
+        passthrough_leaves,
+        encoded_fields,
+    )
+}
+
+fn assemble_with_passthrough_core(
+    schema_descr: SchemaDescPtr,
+    encoded_arrow_schema: String,
+    source: AssembleSchemaSource<'_>,
+    props: WriterPropertiesPtr,
+    num_rows: usize,
+    mut passthrough_leaves: HashMap<usize, PreEncodedColumnChunk>,
+    mut encoded_fields: HashMap<usize, BlockEntry>,
+) -> Result<SerializedParquet> {
     let num_leaves = schema_descr.num_columns();
+    let num_fields = match &source {
+        AssembleSchemaSource::Planned(plan) => plan.single_fields.len(),
+        AssembleSchemaSource::OnTheFly { arrow_schema, .. } => arrow_schema.fields().len(),
+    };
     let mut payload: Vec<Bytes> = Vec::with_capacity(num_leaves + 2);
     payload.push(Bytes::from_static(PARQUET_MAGIC));
     let mut file_offset = PARQUET_MAGIC.len() as i64;
@@ -463,8 +536,30 @@ pub fn assemble_parquet_with_passthrough_plan(
     let mut total_uncompressed: i64 = 0;
 
     let mut leaf_idx = 0usize;
-    for (field_idx, (single_schema, single_pq_schema)) in plan.single_fields.iter().enumerate() {
-        let field_leaf_count = single_pq_schema.num_columns();
+    for field_idx in 0..num_fields {
+        let mut owned_single: Option<(Arc<Schema>, SchemaDescriptor)> = None;
+        let field_leaf_count = match &source {
+            AssembleSchemaSource::Planned(plan) => plan.single_fields[field_idx].1.num_columns(),
+            AssembleSchemaSource::OnTheFly {
+                arrow_schema,
+                coerce_types,
+                flat_schema,
+            } => {
+                if *flat_schema {
+                    1
+                } else {
+                    let single_schema =
+                        Arc::new(Schema::new(vec![arrow_schema.fields()[field_idx].clone()]));
+                    let single_pq_schema = ArrowSchemaConverter::new()
+                        .with_coerce_types(*coerce_types)
+                        .convert(&single_schema)?;
+                    let count = single_pq_schema.num_columns();
+                    owned_single = Some((single_schema, single_pq_schema));
+                    count
+                }
+            }
+        };
+
         if (leaf_idx..leaf_idx + field_leaf_count).all(|i| passthrough_leaves.contains_key(&i)) {
             for i in leaf_idx..leaf_idx + field_leaf_count {
                 let pre = passthrough_leaves.remove(&i).unwrap();
@@ -498,6 +593,29 @@ pub fn assemble_parquet_with_passthrough_plan(
                 );
             }
         } else {
+            let (single_schema, single_pq_schema): (&Arc<Schema>, &SchemaDescriptor) = match &source
+            {
+                AssembleSchemaSource::Planned(plan) => {
+                    let (s, p) = &plan.single_fields[field_idx];
+                    (s, p)
+                }
+                AssembleSchemaSource::OnTheFly {
+                    arrow_schema,
+                    coerce_types,
+                    ..
+                } => {
+                    if owned_single.is_none() {
+                        let s =
+                            Arc::new(Schema::new(vec![arrow_schema.fields()[field_idx].clone()]));
+                        let p = ArrowSchemaConverter::new()
+                            .with_coerce_types(*coerce_types)
+                            .convert(&s)?;
+                        owned_single = Some((s, p));
+                    }
+                    let (s, p) = owned_single.as_ref().unwrap();
+                    (s, p)
+                }
+            };
             let entry = encoded_fields.remove(&field_idx).ok_or_else(|| {
                 ErrorCode::Internal(format!(
                     "missing encoded column entry for field {} (index {field_idx})",
@@ -521,120 +639,7 @@ pub fn assemble_parquet_with_passthrough_plan(
     }
 
     finish_single_row_group(
-        plan.encoded_arrow_schema.clone(),
-        &props,
-        schema_descr,
-        column_chunks,
-        total_uncompressed,
-        num_rows,
-        payload,
-    )
-}
-
-/// Assembles a single-row-group Parquet file where each top-level field in `arrow_schema` either
-/// supplies all of its Parquet leaf chunks via `passthrough_leaves` (zero-copy raw bytes) or is
-/// encoded on the fly from `encoded_fields` (`field_idx -> BlockEntry`).
-pub fn assemble_parquet_with_passthrough(
-    arrow_schema: &Schema,
-    props: WriterPropertiesPtr,
-    num_rows: usize,
-    mut passthrough_leaves: HashMap<usize, PreEncodedColumnChunk>,
-    mut encoded_fields: HashMap<usize, BlockEntry>,
-) -> Result<SerializedParquet> {
-    let schema_descr: SchemaDescPtr = Arc::new(
-        ArrowSchemaConverter::new()
-            .with_coerce_types(props.coerce_types())
-            .convert(arrow_schema)?,
-    );
-    let num_leaves = schema_descr.num_columns();
-    let mut payload: Vec<Bytes> = Vec::with_capacity(num_leaves + 2);
-    payload.push(Bytes::from_static(PARQUET_MAGIC));
-    let mut file_offset = PARQUET_MAGIC.len() as i64;
-    let mut column_chunks = Vec::with_capacity(num_leaves);
-    let mut total_uncompressed: i64 = 0;
-
-    let flat_schema = num_leaves == arrow_schema.fields().len();
-    let mut leaf_idx = 0usize;
-    for (field_idx, field) in arrow_schema.fields().iter().enumerate() {
-        let mut single_cache = None;
-        let field_leaf_count = if flat_schema {
-            1
-        } else {
-            let single_schema = Arc::new(Schema::new(vec![field.clone()]));
-            let single_pq_schema = ArrowSchemaConverter::new()
-                .with_coerce_types(props.coerce_types())
-                .convert(&single_schema)?;
-            let count = single_pq_schema.num_columns();
-            single_cache = Some((single_schema, single_pq_schema));
-            count
-        };
-        if (leaf_idx..leaf_idx + field_leaf_count).all(|i| passthrough_leaves.contains_key(&i)) {
-            for i in leaf_idx..leaf_idx + field_leaf_count {
-                let pre = passthrough_leaves.remove(&i).unwrap();
-                let write_offset = file_offset;
-                let mut written_bytes = 0i64;
-                for chunk in pre.data {
-                    written_bytes += chunk.len() as i64;
-                    file_offset += chunk.len() as i64;
-                    if !chunk.is_empty() {
-                        payload.push(chunk);
-                    }
-                }
-                let compressed_size = if pre.compressed_size > 0 {
-                    pre.compressed_size
-                } else {
-                    written_bytes
-                };
-                total_uncompressed += pre.uncompressed_size;
-                column_chunks.push(
-                    ColumnChunkMetaData::builder(schema_descr.column(i))
-                        .set_compression(pre.compression)
-                        .set_encodings(pre.encodings)
-                        .set_total_compressed_size(compressed_size)
-                        .set_total_uncompressed_size(pre.uncompressed_size)
-                        .set_num_values(pre.num_values)
-                        .set_data_page_offset(write_offset + pre.data_page_offset)
-                        .set_dictionary_page_offset(
-                            pre.dictionary_page_offset.map(|o| write_offset + o),
-                        )
-                        .build()?,
-                );
-            }
-        } else {
-            let (single_schema, single_pq_schema) = match single_cache {
-                Some(pair) => pair,
-                None => {
-                    let single_schema = Arc::new(Schema::new(vec![field.clone()]));
-                    let single_pq_schema = ArrowSchemaConverter::new()
-                        .with_coerce_types(props.coerce_types())
-                        .convert(&single_schema)?;
-                    (single_schema, single_pq_schema)
-                }
-            };
-            let entry = encoded_fields.remove(&field_idx).ok_or_else(|| {
-                ErrorCode::Internal(format!(
-                    "missing encoded column entry for field {} (index {field_idx})",
-                    field.name()
-                ))
-            })?;
-            #[allow(deprecated)]
-            let mut writers = get_column_writers(&single_pq_schema, &props, &single_schema)?;
-            write_single_field_to_writers(&single_schema, &mut writers, entry, num_rows)?;
-            for (local_i, writer) in writers.into_iter().enumerate() {
-                column_chunks.push(push_closed_writer(
-                    writer,
-                    schema_descr.column(leaf_idx + local_i),
-                    &mut payload,
-                    &mut file_offset,
-                    &mut total_uncompressed,
-                )?);
-            }
-        }
-        leaf_idx += field_leaf_count;
-    }
-
-    finish_single_row_group(
-        encode_arrow_schema(arrow_schema),
+        encoded_arrow_schema,
         &props,
         schema_descr,
         column_chunks,
