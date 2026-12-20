@@ -58,12 +58,10 @@ use crate::planner::binder::BindContext;
 use crate::planner::binder::Binder;
 use crate::planner::binder::GroupedSelectItems;
 use crate::planner::binder::GroupingScopeState;
-use crate::planner::binder::ScalarFoldingPolicy;
 use crate::planner::binder::SelectClauseExprs;
 use crate::planner::binder::SelectClauses;
 use crate::planner::binder::SelectItemForms;
 use crate::planner::binder::SelectItems;
-use crate::planner::binder::aggregate::ExpandedGroup;
 use crate::planner::binder::project::SelectInfo;
 use crate::planner::binder::select::SelectAliasCatalog;
 use crate::planner::binder::select::SelectList;
@@ -230,12 +228,7 @@ impl Binder {
         udaf_names: &HashSet<String>,
     ) -> Result<(SelectList<'a>, GroupedSelect<'a>)> {
         let group_by = self.expand_group_by(clauses, udaf_names, from_context);
-        // The keys, and every pre-aggregate form matched against them, are
-        // bound with the policy of the scope.
-        let folding_policy = group_by
-            .as_ref()
-            .map_or(ScalarFoldingPolicy::Normal, ExpandedGroup::folding_policy);
-        Self::open_grouping_scope(from_context, folding_policy);
+        Self::open_grouping_scope(from_context);
         let mut items = GroupedSelectItems::new(clauses);
         if let Some(group_by) = &group_by {
             self.analyze_group_items(
@@ -477,6 +470,7 @@ impl Binder {
             .cte_context
             .set_cte_context(from_context.cte_context.clone());
         output_context.allow_virtual_column = from_context.allow_virtual_column;
+        output_context.null_padded_tables = from_context.null_padded_tables;
         output_context.columns = from_context.columns;
 
         Ok((s_expr, output_context))
@@ -943,6 +937,9 @@ impl MaxColumnPosition {
 }
 
 impl Visitor for MaxColumnPosition {
+    type Error = !;
+    type Break = ();
+
     fn visit_expr(&mut self, expr: &Expr) -> std::result::Result<VisitControl, !> {
         if let Expr::ColumnRef { column, .. } = expr {
             match &column.column {

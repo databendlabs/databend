@@ -24,6 +24,7 @@ use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
+use super::merge_into::InPlacePatchShared;
 use super::merge_into::MatchedAggregator;
 use super::merge_into::MatchedAggregatorConfig;
 use super::mutation::SegmentIndex;
@@ -78,14 +79,14 @@ impl FuseTable {
     // |        +------------------+            +-----------------------+        +-----------+
     // +------->|ResizeProcessor(1)+----------->|TableMutationAggregator+------->|CommitSink |
     //          +------------------+            +-----------------------+        +-----------+
-    pub fn rowid_aggregate_mutator(
+    /// Rewrites the target blocks of the matched rows, as the RowFetch-based matched path does.
+    fn matched_block_builder(
         &self,
         ctx: Arc<dyn TableContext>,
         cluster_stats_gen: ClusterStatsGenerator,
-        segment_locations: Vec<(SegmentIndex, Location)>,
-        target_build_optimization: bool,
         table_meta_timestamps: TableMetaTimestamps,
-    ) -> Result<PipeItem> {
+        serialize_hll: bool,
+    ) -> Result<BlockBuilder> {
         let new_schema: TableSchemaRef = self
             .schema_with_stream()
             .remove_virtual_computed_fields()
@@ -96,7 +97,10 @@ impl FuseTable {
         let ndv_columns_map = self
             .approx_distinct_cols()
             .distinct_column_fields(new_schema.clone(), RangeIndex::supported_table_type)?;
-        let block_index_specs = create_block_index_specs(self, new_schema.clone())?;
+        let vector_build_threshold =
+            ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let block_index_specs =
+            create_block_index_specs(self, new_schema.clone(), vector_build_threshold)?;
 
         let json_path_statistics_builder = if self.enable_virtual_column() {
             JsonPathStatisticsBuilder::try_create(
@@ -108,8 +112,8 @@ impl FuseTable {
             None
         };
 
-        let block_builder = BlockBuilder {
-            ctx: ctx.clone(),
+        Ok(BlockBuilder {
+            ctx,
             operator: self.get_operator(),
             meta_locations: self.meta_location_generator().clone(),
             source_schema: new_schema,
@@ -122,12 +126,35 @@ impl FuseTable {
             virtual_column_builder: None,
             json_path_statistics_builder,
             table_meta_timestamps,
-            serialize_hll: true,
+            serialize_hll,
             column_group_file: false,
-        };
+        })
+    }
+
+    pub fn rowid_aggregate_mutator(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        cluster_stats_gen: ClusterStatsGenerator,
+        segment_locations: Vec<(SegmentIndex, Location)>,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Result<PipeItem> {
+        let block_builder =
+            self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps, true)?;
         let config = MatchedAggregatorConfig::try_create(self, block_builder)?;
-        let aggregator =
-            MatchedAggregator::create(config, segment_locations, target_build_optimization);
+        let aggregator = MatchedAggregator::create(config, segment_locations);
         Ok(aggregator.into_pipe_item())
+    }
+
+    /// What the in-place prefetch and patch workers of MERGE INTO and UPDATE ... FROM share.
+    pub fn in_place_patch_shared(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        cluster_stats_gen: ClusterStatsGenerator,
+        segment_locations: Vec<(SegmentIndex, Location)>,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Result<Arc<InPlacePatchShared>> {
+        let block_builder =
+            self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps, false)?;
+        InPlacePatchShared::try_create(self, block_builder, segment_locations)
     }
 }

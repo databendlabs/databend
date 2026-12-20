@@ -74,7 +74,6 @@ use databend_storages_common_session::abort_staged_temp_table;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_USER_DICTIONARY_LOCATION;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING_BEGIN_VER;
@@ -117,6 +116,7 @@ use crate::interpreters::common::table_option_validation::is_valid_recluster_dep
 use crate::interpreters::common::table_option_validation::is_valid_row_per_block;
 use crate::interpreters::common::table_option_validation::is_valid_s3_storage_class;
 use crate::interpreters::common::table_option_validation::is_valid_string_dictionary_page_size;
+use crate::interpreters::common::table_option_validation::is_valid_vector_block_size;
 use crate::interpreters::common::table_option_validation::is_valid_virtual_column_layout_options;
 use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
 use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
@@ -838,10 +838,11 @@ impl CreateTableInterpreter {
             cluster_key_info,
             statistics_location,
             TableMetaTimestamps::new(None, Duration::zero()),
-        )?;
+        )?
+        .with_format_version(snapshot.format_version);
         let anchor_location = target
             .meta_location_generator()
-            .gen_snapshot_location(&anchor.snapshot_id, TableSnapshot::VERSION)?;
+            .gen_snapshot_location(&anchor.snapshot_id, anchor.format_version)?;
         target
             .get_operator_ref()
             .write(&anchor_location, anchor.to_bytes()?)
@@ -1121,6 +1122,7 @@ impl CreateTableInterpreter {
         is_valid_block_per_segment(&table_meta.options)?;
         is_valid_row_per_block(&table_meta.options)?;
         is_valid_recluster_depth(&table_meta.options)?;
+        is_valid_vector_block_size(&table_meta.options)?;
         // check bloom_index_columns.
         is_valid_bloom_index_columns(&table_meta.options, table_meta.schema.clone())?;
         is_valid_bloom_index_type(&table_meta.options)?;

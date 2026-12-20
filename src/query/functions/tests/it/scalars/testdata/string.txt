@@ -1937,7 +1937,7 @@ evaluation (internal):
 | Column | Data                                                                                |
 +--------+-------------------------------------------------------------------------------------+
 | a      | Column(NullableColumn { column: StringColumn[a, b, c, d], validity: [0b____1011] }) |
-| Output | NullableColumn { column: StringColumn[a3, b3, c3, d3], validity: [0b____1011] }     |
+| Output | NullableColumn { column: StringColumn[a3, b3, , d3], validity: [0b____1011] }       |
 +--------+-------------------------------------------------------------------------------------+
 
 
@@ -2189,8 +2189,8 @@ error:
   | ^^^^^^ no function matches signature `bin(Float64)`, you might need to add explicit type casts.
 
 candidate functions:
-  bin(Int64) :: String            : unable to unify `Float64` with `Int64`
-  bin(Int64 NULL) :: String NULL  : unable to unify `Float64` with `Int64`
+  bin(Int64) :: String
+  bin(Int64 NULL) :: String NULL
 
 
 
@@ -2304,8 +2304,8 @@ error:
   | ^^^^^^ no function matches signature `oct(Float64)`, you might need to add explicit type casts.
 
 candidate functions:
-  oct(Int64) :: String            : unable to unify `Float64` with `Int64`
-  oct(Int64 NULL) :: String NULL  : unable to unify `Float64` with `Int64`
+  oct(Int64) :: String
+  oct(Int64 NULL) :: String NULL
 
 
 
@@ -2419,9 +2419,9 @@ error:
   | ^^^^^^ no function matches signature `hex(Float64)`, you might need to add explicit type casts.
 
 candidate functions:
-  hex(String) :: String            : unable to unify `Float64` with `String`
-  hex(String NULL) :: String NULL  : unable to unify `Float64` with `String`
-  hex(Int64) :: String             : unable to unify `Float64` with `Int64`
+  hex(String) :: String
+  hex(String NULL) :: String NULL
+  hex(Int64) :: String
 ... and 3 more
 
 

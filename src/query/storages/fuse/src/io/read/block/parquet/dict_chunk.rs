@@ -148,6 +148,8 @@ fn dictionary_values(page: Bytes, num_values: usize) -> Result<StringViewArray> 
     let mut views = Vec::with_capacity(num_values);
     let mut pos = 0;
     for _ in 0..num_values {
+        // The next length depends on this one. Fetch ahead on large PLAIN pages.
+        super::length_chunk::prefetch_length(data, pos);
         let prefix = data
             .get(pos..pos + 4)
             .ok_or_else(|| error("truncated dictionary page"))?;
@@ -264,10 +266,23 @@ pub(super) fn decode_hybrid<K: Key>(
 ) -> Result<()> {
     let bit_width = bit_width as usize;
     let value_bytes = bit_width.div_ceil(8);
-    let end = out.len() + num_values;
+    let end = out
+        .len()
+        .checked_add(num_values)
+        .ok_or_else(|| error("key run too long"))?;
     while out.len() < end {
-        let (header, len) = uleb128(runs).ok_or_else(|| error("truncated key runs"))?;
-        runs = &runs[len..];
+        // Most alternating RLE and packed runs have a single-byte header.
+        let header = match runs.split_first() {
+            Some((&b, rest)) if b < 128 => {
+                runs = rest;
+                b as u64
+            }
+            _ => {
+                let (header, len) = uleb128(runs).ok_or_else(|| error("truncated key runs"))?;
+                runs = &runs[len..];
+                header
+            }
+        };
         let remaining = end - out.len();
         if header & 1 == 0 {
             // RLE run: a count and the repeated value.
@@ -275,11 +290,22 @@ pub(super) fn decode_hybrid<K: Key>(
             let bytes = runs
                 .get(..value_bytes)
                 .ok_or_else(|| error("truncated key runs"))?;
-            let mut le = [0u8; 4];
-            le[..value_bytes].copy_from_slice(bytes);
+            let value = K::narrow(match bytes {
+                [] => 0,
+                [a] => *a as u32,
+                [a, b] => u16::from_le_bytes([*a, *b]) as u32,
+                [a, b, c] => u32::from_le_bytes([*a, *b, *c, 0]),
+                [a, b, c, d] => u32::from_le_bytes([*a, *b, *c, *d]),
+                _ => return Err(error("invalid bit width")),
+            });
             runs = &runs[value_bytes..];
-            let value = K::narrow(u32::from_le_bytes(le));
-            out.resize(out.len() + count.min(remaining), value);
+            let count = count.min(remaining);
+            // A slice fill specializes repeated byte keys to memset and lets
+            // LLVM broadcast wider keys. Publish the run only after filling it.
+            out.reserve(count);
+            out.spare_capacity_mut()[..count].fill(std::mem::MaybeUninit::new(value));
+            // SAFETY: all count slots immediately following len were initialized.
+            unsafe { out.set_len(out.len() + count) };
         } else {
             // Bit-packed run: groups of 8 values, the least significant bits first.
             let groups = usize::try_from(header >> 1).map_err(|_| error("key run too long"))?;
@@ -290,7 +316,7 @@ pub(super) fn decode_hybrid<K: Key>(
                 .get(..bytes)
                 .ok_or_else(|| error("truncated key runs"))?;
             runs = &runs[bytes..];
-            let count = (groups * 8).min(remaining);
+            let count = groups.saturating_mul(8).min(remaining);
             unpack(packed, bit_width, count, out);
         }
     }
@@ -303,17 +329,59 @@ fn unpack<K: Key>(packed: &[u8], bit_width: usize, count: usize, out: &mut Vec<K
         out.resize(out.len() + count, K::narrow(0));
         return;
     }
-    let mask = (1u64 << bit_width) - 1;
     out.reserve(count);
+    // Dispatch once per run so the shifts and mask are constants in the inner loop.
+    if count >= 8 {
+        macro_rules! widths {
+            ($($width:literal),*) => {
+                match bit_width {
+                    $($width => return unpack_groups::<K, $width>(packed, count, out),)*
+                    _ => (),
+                }
+            };
+        }
+        widths!(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+    }
+    unpack_scalar(packed, bit_width, count, out);
+}
+
+/// Eight W-bit keys occupy exactly W bytes. For W <= 16 a group fits in a u128.
+fn unpack_groups<K: Key, const W: usize>(packed: &[u8], count: usize, out: &mut Vec<K>) {
+    let (groups, tail) = packed.split_at(count / 8 * W);
+    for bytes in groups.as_chunks::<W>().0 {
+        let mut block = [0; 16];
+        block[..W].copy_from_slice(bytes);
+        let bits = u128::from_le_bytes(block);
+        let key = |i: usize| K::narrow((bits >> (i * W)) as u32 & ((1 << W) - 1));
+        out.extend_from_slice(&[
+            key(0),
+            key(1),
+            key(2),
+            key(3),
+            key(4),
+            key(5),
+            key(6),
+            key(7),
+        ]);
+    }
+    // Do not append padding from the final group.
+    unpack_scalar(tail, W, count % 8, out);
+}
+
+/// Wider keys and partial groups. A value spans at most five bytes including its bit offset.
+fn unpack_scalar<K: Key>(packed: &[u8], bit_width: usize, count: usize, out: &mut Vec<K>) {
+    let mask = (1u64 << bit_width) - 1;
     for i in 0..count {
         let bit = i * bit_width;
-        let byte = bit / 8;
-        // A value spans at most 5 bytes (32 bits at a 7 bit offset).
-        let mut word = [0u8; 8];
-        let available = (packed.len() - byte).min(8);
-        word[..available].copy_from_slice(&packed[byte..byte + available]);
-        let value = (u64::from_le_bytes(word) >> (bit % 8)) & mask;
-        out.push(K::narrow(value as u32));
+        let bytes = &packed[bit / 8..];
+        let word = if let Some(word) = bytes.first_chunk::<8>() {
+            u64::from_le_bytes(*word)
+        } else {
+            let mut tail = [0; 8];
+            tail[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(tail)
+        };
+        out.push(K::narrow(((word >> (bit % 8)) & mask) as u32));
     }
 }
 
@@ -465,6 +533,66 @@ mod tests {
         let mut keys = Keys::U8(Vec::new());
         keys.decode(&[9, 2 << 1, 0x00, 0x01], 2).unwrap();
         assert!(keys.finish(200, 2).is_err());
+    }
+
+    #[test]
+    fn test_repeated_keys() {
+        for width in 0..=32u8 {
+            let key = u32::MAX >> (32 - width.max(1));
+            let key = if width == 0 { 0 } else { key };
+            let bytes = key.to_le_bytes();
+            let mut runs = Vec::new();
+            for header in [&[2][..], &[128, 1], &[8]] {
+                runs.extend_from_slice(header);
+                runs.extend_from_slice(&bytes[..width.div_ceil(8) as usize]);
+            }
+            let mut out = vec![123u32];
+            decode_hybrid(&runs, width, 68, &mut out).unwrap();
+            assert_eq!(out[0], 123);
+            assert_eq!(&out[1..], &[key; 68]);
+            assert!(
+                decode_hybrid(&runs[..runs.len() - 1], width, 68, &mut Vec::<u32>::new()).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_bit_packed_widths_and_padding() {
+        // Three groups, preceded by an RLE run. The final group may be partly padding.
+        for width in 0..=32u8 {
+            let mask = ((1u64 << width) - 1) as u32;
+            let mut runs = vec![2 << 1];
+            runs.resize(1 + (width as usize).div_ceil(8), 0);
+            runs.push((3 << 1) | 1);
+            let start = runs.len();
+            runs.resize(start + 3 * width as usize, 0);
+            let mut expected = vec![42u32, 0, 0];
+            for i in 0..24usize {
+                let value = (i as u32 + 1).wrapping_mul(0x9e37_79b9) & mask;
+                expected.push(value);
+                for bit in 0..width as usize {
+                    let pos = i * width as usize + bit;
+                    runs[start + pos / 8] |= (((value >> bit) & 1) << (pos % 8)) as u8;
+                }
+            }
+            for padding in 0..8 {
+                let count = 26 - padding;
+                let mut out = vec![42u32];
+                decode_hybrid(&runs, width, count, &mut out).unwrap();
+                assert_eq!(out, &expected[..=count], "width {width}, padding {padding}");
+                let mut narrow = vec![42u8];
+                decode_hybrid(&runs, width, count, &mut narrow).unwrap();
+                assert!(
+                    narrow
+                        .iter()
+                        .zip(&out)
+                        .all(|(&a, &b)| a == b.min(255) as u8)
+                );
+            }
+            assert!(
+                decode_hybrid(&runs[..runs.len() - 1], width, 26, &mut Vec::<u32>::new()).is_err()
+            );
+        }
     }
 
     #[test]

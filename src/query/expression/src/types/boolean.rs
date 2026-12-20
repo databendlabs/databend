@@ -239,9 +239,12 @@ impl ReturnType for BooleanType {
     }
 
     fn column_from_iter(iter: impl Iterator<Item = Self::Scalar>, _: &GenericMap) -> Self::Column {
+        // Only an exact size hint is trusted; filtered iterators report a looser upper bound.
         match iter.size_hint() {
-            (_, Some(_)) => unsafe { MutableBitmap::from_trusted_len_iter_unchecked(iter).into() },
-            (_, None) => MutableBitmap::from_iter(iter).into(),
+            (lower, Some(upper)) if lower == upper => unsafe {
+                MutableBitmap::from_trusted_len_iter_unchecked(iter).into()
+            },
+            _ => MutableBitmap::from_iter(iter).into(),
         }
     }
 }

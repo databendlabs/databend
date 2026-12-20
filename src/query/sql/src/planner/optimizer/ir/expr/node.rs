@@ -122,6 +122,19 @@ impl<K: ExprKind> Expr<K> {
         }
     }
 
+    pub fn map_children(
+        &self,
+        mut f: impl FnMut(&Self) -> Result<Option<Self>>,
+    ) -> Result<Option<Self>> {
+        let mut children: Option<Vec<Arc<Self>>> = None;
+        for (index, child) in self.children.iter().enumerate() {
+            if let Some(new_child) = f(child)? {
+                children.get_or_insert_with(|| self.children.clone())[index] = Arc::new(new_child);
+            }
+        }
+        Ok(children.map(|children| self.replace_children(children)))
+    }
+
     pub fn derive_relational_prop(&self) -> Result<Arc<crate::optimizer::ir::RelationalProperty>> {
         use crate::plans::Operator;
         let prop = K::relational_cache(&self.state)
@@ -309,7 +322,10 @@ mod tests {
             None,
         );
         logical.set_applied_rule(&RuleID::EliminateEvalScalar);
-        physical.set_applied_rule(&RuleID::EliminateEvalScalar);
+        physical
+            .state
+            .applied_rules
+            .set(&RuleID::EliminateEvalScalar, true);
         let rewritten = check_traversal(
             &logical,
             SExpr::create_unary(limit.clone(), SExpr::create_leaf(DummyTableScan::new())),

@@ -336,6 +336,11 @@ where A: TypeCheckAdapter
         }
         self.in_aggregate_function = false;
         let (mut arguments, mut arg_types) = arguments_result?;
+        if self.can_rewrite_stored_columns() {
+            for arg in &mut arguments {
+                self.try_rewrite_stored_columns(arg, false)?;
+            }
+        }
 
         self.try_widen_sum_decimal_argument(func_name, &mut arguments, &mut arg_types)?;
 
@@ -349,7 +354,8 @@ where A: TypeCheckAdapter
                 if disallow_alias_resolution {
                     self.bind_context.expr_context = original_context;
                 }
-                let deref!((scalar_expr, _)) = result?;
+                let deref!((mut scalar_expr, _)) = result?;
+                self.try_rewrite_stored_columns(&mut scalar_expr, false)?;
 
                 Ok(AggregateFunctionScalarSortDesc {
                     expr: scalar_expr,

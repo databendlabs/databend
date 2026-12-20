@@ -43,7 +43,6 @@ LEGACY_ALLOWLIST: frozenset[str] = frozenset(
         "src/query/storages/common/blocks/src/parquet_writer.rs",
         "src/query/storages/common/index/src/inverted_index/bundle_builder.rs",
         "src/query/storages/common/index/src/inverted_index/merge/mod.rs",
-        "src/query/storages/common/index/src/inverted_index/merge/source.rs",
         "src/query/storages/common/io/src/blocking_write.rs",
         "src/query/storages/common/io/src/range_read/mod.rs",
         "src/query/storages/fuse/src/io/write/inverted_index_writer.rs",

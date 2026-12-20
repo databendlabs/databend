@@ -574,6 +574,9 @@ impl IcebergCommitSink {
 #[async_trait]
 impl AsyncSink for IcebergCommitSink {
     const NAME: &'static str = "IcebergCommitSink";
+    // `AsyncSinker` calls `on_finish` when the pipeline aborts, and `on_finish` commits every
+    // data file consumed so far. A failed statement must not publish part of its rows.
+    const CALL_ON_FINISH_ON_ERROR: bool = false;
 
     #[async_backtrace::framed]
     async fn consume(&mut self, data_block: DataBlock) -> Result<bool> {
@@ -858,6 +861,15 @@ mod tests {
         ] {
             let bytes = iceberg_value_bytes(&ty, &literal.as_primitive_literal().unwrap()).unwrap();
             assert_eq!(Datum::try_from_bytes(&bytes, ty).unwrap(), datum);
+        }
+    }
+
+    #[test]
+    fn test_commit_sink_does_not_commit_on_abort() {
+        // On abort `AsyncSinker` runs `on_finish` only if this is true, and `on_finish` would
+        // commit the data files consumed before the error.
+        const {
+            assert!(!IcebergCommitSink::CALL_ON_FINISH_ON_ERROR);
         }
     }
 }

@@ -82,7 +82,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     geo_func::geo_h3::register(registry);
     hash::register(registry);
     other::register(registry);
-    registry.register_context_dependent(databend_functions_scalar_decimal::register_to_decimal);
+    registry.register_rounding_dependent(databend_functions_scalar_decimal::register_to_decimal);
     vector::register(registry);
     bitmap::register(registry);
     geo_func::geometry::register(registry);

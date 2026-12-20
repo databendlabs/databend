@@ -229,6 +229,40 @@ Exchange
         ├── apply join filters: [#0]
         └── estimated rows: 2.00
 
+# system.metrics reports the nodes that actually ran the scan. Both CTE
+# consumers must see the original rows, including the duplicate.
+query I rowsort
+SETTINGS (enable_auto_materialize_cte = 1)
+WITH c AS (SELECT 7 AS k UNION ALL SELECT 7 UNION ALL SELECT 8)
+SELECT IF(COUNT(DISTINCT node) > 1, 1, 0) FROM system.metrics
+UNION ALL SELECT k FROM c
+UNION ALL SELECT k FROM c;
+----
+1
+7
+7
+7
+7
+8
+8
+
+# Both joins push filters into the CTE. The two 7s pass and the 8 is filtered
+# out. The metrics scan must still run on multiple nodes.
+query II rowsort
+SETTINGS (enable_auto_materialize_cte = 1)
+WITH c AS (SELECT 7 AS k UNION ALL SELECT 7 UNION ALL SELECT 8)
+SELECT IF(COUNT(DISTINCT node) > 1, 1, 0), 0 FROM system.metrics
+UNION ALL
+SELECT COUNT(*), COUNT(c.k) FROM numbers(10) f LEFT JOIN c ON f.number = c.k
+WHERE f.number IN (7, 9)
+UNION ALL
+SELECT COUNT(*), COUNT(c.k) FROM numbers(11) f LEFT JOIN c ON f.number = c.k
+WHERE f.number IN (7, 9, 10);
+----
+1 0
+3 2
+4 2
+
 # The grand-total MaterializedCTE is scalar and ends in Merge exchange. The
 # MCTE placement optimizer redistributes it with a constant-key GlobalHash
 # before Exchange-sensitive stage lowering, exercising Merge-input fragment

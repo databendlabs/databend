@@ -20,6 +20,11 @@ use databend_common_exception::Result;
 
 use crate::optimizer::cost::Cost;
 use crate::optimizer::cost::CostModel;
+use crate::optimizer::cost::row_width::build_weight;
+use crate::optimizer::cost::row_width::effective_cost_rows;
+use crate::optimizer::cost::row_width::estimate_row_width;
+use crate::optimizer::cost::row_width::row_width_factor;
+use crate::optimizer::cost::row_width::summarize_memo_group;
 use crate::optimizer::ir::MExpr;
 use crate::optimizer::ir::Memo;
 use crate::plans::ConstantTableScan;
@@ -120,12 +125,28 @@ impl DefaultCostModel {
     }
 
     fn compute_cost_join(&self, memo: &Memo, m_expr: &MExpr, plan: &Join) -> Result<Cost> {
-        let build_group = m_expr.child_group(memo, 1)?;
+        let build_group_id = m_expr.children[1];
+        let build_group = memo.group(build_group_id)?;
         let probe_group = m_expr.child_group(memo, 0)?;
-        let build_card = build_group.stat_info.cardinality;
         let probe_card = probe_group.stat_info.cardinality;
 
-        let mut cost = build_card * self.hash_table_per_row + probe_card * self.compute_per_row;
+        let build_cols = memo
+            .group(m_expr.group_index)?
+            .required_columns
+            .as_subset()
+            .map(|parent_req| {
+                let mut required = plan.build_required_columns(parent_req);
+                required.retain(|col| build_group.relational_prop.output_columns.contains(col));
+                required
+            });
+        let cs = build_cols
+            .as_ref()
+            .unwrap_or(&build_group.relational_prop.output_columns);
+        let build_sum = summarize_memo_group(memo, build_group_id);
+        let build_weighted_rows = build_weight(&build_group.stat_info, cs, &build_sum);
+
+        let mut cost =
+            build_weighted_rows * self.hash_table_per_row + probe_card * self.compute_per_row;
 
         if matches!(plan.join_type, JoinType::RightAnti | JoinType::RightSemi) {
             // Due to implementation reasons, right semi join is more expensive than left semi join
@@ -170,15 +191,28 @@ impl DefaultCostModel {
             .clone()
             .try_into()?;
         let group = memo.group(m_expr.group_index)?;
+        let req_cols = group.required_columns.as_subset().map(|req| {
+            let mut cols = req.clone();
+            cols.retain(|c| group.relational_prop.output_columns.contains(c));
+            cols
+        });
+        let cs = req_cols
+            .as_ref()
+            .unwrap_or(&group.relational_prop.output_columns);
+        let sum = summarize_memo_group(memo, m_expr.group_index);
+        let width_factor =
+            row_width_factor(estimate_row_width(cs, Some(&group.stat_info), &sum).row_bytes);
+        let eff_rows = effective_cost_rows(&group.stat_info, &sum);
+        let net_rows = eff_rows * width_factor;
+
         let cost = match exchange {
             Exchange::NodeToNodeHash(_) | Exchange::GlobalHash(_) => {
-                group.stat_info.cardinality * self.network_per_row
-                    + group.stat_info.cardinality * self.compute_per_row
+                net_rows * self.network_per_row + group.stat_info.cardinality * self.compute_per_row
             }
             Exchange::Merge | Exchange::MergeSort => {
                 // Merge is essentially a very expensive operation cause it will break the parallelism.
                 // Thus we give it a very high cost so we can avoid it as much as possible.
-                group.stat_info.cardinality * self.network_per_row
+                net_rows * self.network_per_row
                     + group.stat_info.cardinality
                         * self.compute_per_row
                         * self.cluster_peers as f64
@@ -186,7 +220,7 @@ impl DefaultCostModel {
                         * 100.0
             }
             Exchange::Broadcast => {
-                group.stat_info.cardinality * self.network_per_row * (self.cluster_peers - 1) as f64
+                net_rows * self.network_per_row * (self.cluster_peers - 1) as f64
             }
         };
         Ok(Cost(cost))

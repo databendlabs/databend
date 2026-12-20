@@ -100,7 +100,7 @@ pub struct TransformSerializeBlock {
     output: Arc<OutputPort>,
     output_data: Option<DataBlock>,
 
-    block_builder: BlockBuilder,
+    pub(crate) block_builder: BlockBuilder,
     dal: Operator,
     table_id: Option<u64>, // Only used in multi table insert
     kind: MutationKind,
@@ -108,7 +108,7 @@ pub struct TransformSerializeBlock {
     partial_update: Option<PartialUpdateOutput>,
     pending_merge_hll: bool,
     pending_logical_change: (u64, u64),
-    recluster_index_rows: Option<Vec<ReclusterIndexRowRange>>,
+    recluster_index_rows: Option<Arc<Vec<ReclusterIndexRowRange>>>,
     recluster_output_row: u64,
     recluster_merged_names: Vec<String>,
 }
@@ -285,7 +285,10 @@ impl TransformSerializeBlock {
         } else {
             None
         };
-        let block_index_specs = create_block_index_specs(table, source_schema.clone())?;
+        let vector_build_threshold =
+            ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let block_index_specs =
+            create_block_index_specs(table, source_schema.clone(), vector_build_threshold)?;
 
         // Recluster/compact/refresh materialize virtual columns and reuse the
         // path frequencies collected by VirtualColumnBuilder. Other mutations
@@ -598,7 +601,8 @@ impl Processor for TransformSerializeBlock {
                 group,
                 index,
             } => {
-                let merge_hll = std::mem::take(&mut self.pending_merge_hll);
+                let merge_hll = std::mem::take(&mut self.pending_merge_hll)
+                    || matches!(self.kind, MutationKind::MergeInto);
                 let (logical_updated_rows, logical_deleted_rows) =
                     std::mem::take(&mut self.pending_logical_change);
                 let extended_block_meta = match group {
@@ -741,7 +745,7 @@ fn column_group_builder(
 }
 
 /// The column group file that `written` describes, as a block of only the written columns.
-fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
+pub(crate) fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
     let block = written.block_meta;
     RewrittenColumnGroup {
         group: ColumnGroupFileMeta {

@@ -112,6 +112,8 @@ pub struct TableScan {
 
     pub table_index: Option<IndexType>,
     pub stat_info: Option<PlanStatsInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewritten_stored_columns: Vec<String>,
 }
 
 #[typetag::serde]
@@ -163,7 +165,7 @@ impl IPhysicalPlan for TableScan {
     }
 
     fn get_labels(&self) -> Result<HashMap<String, Vec<String>>> {
-        Ok(HashMap::from([
+        let mut labels = HashMap::from([
             (String::from("Full table name"), vec![format!(
                 "{}.{}",
                 self.source.source_info.catalog_name(),
@@ -183,7 +185,14 @@ impl IPhysicalPlan for TableScan {
             (String::from("Total partitions"), vec![
                 self.source.statistics.partitions_total.to_string(),
             ]),
-        ]))
+        ]);
+        if !self.rewritten_stored_columns.is_empty() {
+            labels.insert(
+                String::from("Stored columns"),
+                self.rewritten_stored_columns.clone(),
+            );
+        }
+        Ok(labels)
     }
 
     fn derive(&self, children: Vec<PhysicalPlan>) -> PhysicalPlan {
@@ -196,10 +205,14 @@ impl IPhysicalPlan for TableScan {
             internal_column: self.internal_column.clone(),
             table_index: self.table_index,
             stat_info: self.stat_info.clone(),
+            rewritten_stored_columns: self.rewritten_stored_columns.clone(),
         })
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        if !self.rewritten_stored_columns.is_empty() {
+            databend_common_sql::inc_stored_column_rewrite_scans();
+        }
         let table = builder.ctx.build_table_from_source_plan(&self.source)?;
         builder.ctx.set_partitions(self.source.parts.clone())?;
 
@@ -263,14 +276,14 @@ pub(crate) fn build_scan_output_pipeline(
 }
 
 impl TableScan {
-    pub fn create(
+    fn new(
         scan_id: usize,
         name_mapping: BTreeMap<String, String>,
         source: Box<DataSourcePlan>,
         table_index: Option<IndexType>,
         stat_info: Option<PlanStatsInfo>,
         internal_column: Option<BTreeMap<FieldIndex, InternalColumn>>,
-    ) -> PhysicalPlan {
+    ) -> Self {
         let name = match &source.source_info {
             DataSourceInfo::TableSource(_) => "TableScan".to_string(),
             DataSourceInfo::StageSource(_) => "StageScan".to_string(),
@@ -279,7 +292,7 @@ impl TableScan {
             DataSourceInfo::ORCSource(_) => "OrcScan".to_string(),
         };
 
-        PhysicalPlan::new(TableScan {
+        Self {
             meta: PhysicalPlanMeta::new(name),
             source,
             scan_id,
@@ -287,7 +300,26 @@ impl TableScan {
             table_index,
             stat_info,
             internal_column,
-        })
+            rewritten_stored_columns: Vec::new(),
+        }
+    }
+
+    pub fn create(
+        scan_id: usize,
+        name_mapping: BTreeMap<String, String>,
+        source: Box<DataSourcePlan>,
+        table_index: Option<IndexType>,
+        stat_info: Option<PlanStatsInfo>,
+        internal_column: Option<BTreeMap<FieldIndex, InternalColumn>>,
+    ) -> PhysicalPlan {
+        PhysicalPlan::new(Self::new(
+            scan_id,
+            name_mapping,
+            source,
+            table_index,
+            stat_info,
+            internal_column,
+        ))
     }
 
     pub fn output_fields(
@@ -541,7 +573,13 @@ impl PhysicalPlanBuilder {
             Some(project_internal_columns)
         };
 
-        if scan.is_lazy_table {
+        if scan.is_lazy_table
+            || self
+                .metadata
+                .read()
+                .row_id_index_by_table_index(scan.table_index)
+                .is_some()
+        {
             let mut metadata = self.metadata.write();
             metadata.set_table_source(scan.table_index, source.clone());
         }
@@ -558,7 +596,32 @@ impl PhysicalPlanBuilder {
             self.distributed_fuse_pruning_scans.insert(scan.scan_id);
         }
 
-        let mut plan = TableScan::create(
+        let rewritten_stored_columns: Vec<String> = metadata
+            .rewritten_stored_columns(scan.table_index)
+            .map(|rewritten| {
+                let mut used_cols = scan.columns.clone();
+                if let Some(pw) = &scan.prewhere {
+                    used_cols.extend(pw.prewhere_columns.iter().copied());
+                }
+                for pred in scan
+                    .push_down_predicates
+                    .iter()
+                    .chain(scan.secure_predicates.iter())
+                    .flatten()
+                {
+                    pred.collect_used_columns(&mut used_cols);
+                }
+                let mut names: Vec<String> = rewritten
+                    .intersection(&used_cols)
+                    .map(|sym| metadata.column(*sym).name())
+                    .collect();
+                names.sort();
+                names.dedup();
+                names
+            })
+            .unwrap_or_default();
+
+        let mut table_scan = TableScan::new(
             scan.scan_id,
             name_mapping,
             Box::new(source),
@@ -566,6 +629,8 @@ impl PhysicalPlanBuilder {
             Some(stat_info.clone()),
             internal_column,
         );
+        table_scan.rewritten_stored_columns = rewritten_stored_columns;
+        let mut plan = PhysicalPlan::new(table_scan);
 
         // Update stream columns if needed.
         if scan.update_stream_columns {

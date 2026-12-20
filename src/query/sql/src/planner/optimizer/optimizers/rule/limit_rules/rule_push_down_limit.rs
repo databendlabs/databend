@@ -26,7 +26,6 @@ use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::ConstantTableScan;
-use crate::plans::Limit;
 use crate::plans::Operator;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
@@ -56,7 +55,9 @@ impl Rule for RulePushDownLimit {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let limit: Limit = s_expr.plan().clone().try_into()?;
+        let RelOperator::Limit(limit) = s_expr.plan() else {
+            return Ok(());
+        };
         if let Some(limit_val) = limit.limit
             && limit_val == 0
         {

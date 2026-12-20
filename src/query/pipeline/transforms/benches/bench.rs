@@ -172,7 +172,7 @@ mod topn_boundary {
     }
 
     fn bench_filter<R: Rows>(bencher: divan::Bencher, shape: &str) {
-        let column = StringType::from_data((0..ROWS).map(|row| value(shape, row)).collect());
+        let column = StringType::from_data((0..ROWS).map(|row| value(shape, row)));
         let rows = R::from_column(&column).unwrap();
         // About one row in a hundred passes, as after the candidates fill up.
         let mut values = (0..ROWS).map(|row| value(shape, row)).collect::<Vec<_>>();
@@ -251,12 +251,10 @@ mod window_partition {
                     .map(|r| (b * BLOCK_ROWS + r) / PARTITION_ROWS)
                     .collect::<Vec<_>>();
                 let keys = |shape| -> Column {
-                    StringType::from_data(partitions.iter().map(|&p| key(shape, p)).collect())
+                    StringType::from_data(partitions.iter().map(|&p| key(shape, p)))
                 };
                 let columns = match shape {
-                    "int64" => vec![Int64Type::from_data(
-                        partitions.iter().map(|&p| p as i64).collect(),
-                    )],
+                    "int64" => vec![Int64Type::from_data(partitions.iter().map(|&p| p as i64))],
                     "two_columns" => vec![
                         StringType::from_data(vec!["tenant"; BLOCK_ROWS]),
                         keys("short"),

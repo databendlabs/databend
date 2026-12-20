@@ -25,6 +25,7 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::ReclusterTask;
 use databend_common_catalog::plan::ReclusterTaskKind;
 use databend_common_catalog::table::Table;
@@ -38,6 +39,7 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::LimitType;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::TableDataType;
+use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::schema::TableInfo;
@@ -58,12 +60,15 @@ use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_sql::StreamContext;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FUSE_OPT_KEY_RECLUSTER_DEPTH;
+use databend_common_storages_fuse::FUSE_OPT_KEY_VECTOR_BLOCK_SIZE;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::HilbertRangeExchange;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::ReclusterTaskBudget;
+use databend_common_storages_fuse::operations::SharedVectorLayout;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
 use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
@@ -150,7 +155,14 @@ impl IPhysicalPlan for Recluster {
         let threads = settings.get_max_threads()? as usize;
         let io_requests = threads.max(settings.get_max_storage_io_requests()? as usize);
         if self.tasks.len() == 1 && self.task_batches.is_none() {
-            return self.build_task_pipeline(builder, &self.tasks[0], threads, io_requests, 0);
+            return self.build_task_pipeline(
+                builder,
+                &self.tasks[0],
+                threads,
+                io_requests,
+                0,
+                true,
+            );
         }
         let bytes = self.validate_node_batch(&builder.ctx)?;
         log::info!(
@@ -160,7 +172,14 @@ impl IPhysicalPlan for Recluster {
             "Building isolated recluster branches with node-local concurrency limits"
         );
         if self.tasks.len() == 1 {
-            return self.build_task_pipeline(builder, &self.tasks[0], threads, io_requests, 0);
+            return self.build_task_pipeline(
+                builder,
+                &self.tasks[0],
+                threads,
+                io_requests,
+                0,
+                true,
+            );
         }
         let sequential = self.tasks.len() > threads;
         let active_tasks = if sequential { 1 } else { self.tasks.len() };
@@ -180,7 +199,8 @@ impl IPhysicalPlan for Recluster {
             }
             let parent_ctx = std::mem::replace(&mut builder.ctx, child_ctx);
             // Restore the parent even if constructing this branch fails.
-            let result = self.build_task_pipeline(builder, task, task_threads, task_io, idx);
+            let result =
+                self.build_task_pipeline(builder, task, task_threads, task_io, idx, !sequential);
             builder.ctx = parent_ctx;
             result?;
             let sinks = builder.main_pipeline.take_sinks();
@@ -250,6 +270,9 @@ impl Recluster {
                     && matches!(table.get_storage_format(), FuseStorageFormat::Parquet)
                     && !table.schema().fields().iter().any(|field| {
                         matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                    })
+                    && !self.tasks.iter().any(|task| {
+                        has_unmaterialized_stored_column(table.schema().as_ref(), &task.parts)
                     });
             if !multiway_merge {
                 // Only concurrent, non-streaming tasks without spill need a joint
@@ -273,6 +296,7 @@ impl Recluster {
         max_threads: usize,
         max_io_requests: usize,
         task_index: usize,
+        index_merge_allowed: bool,
     ) -> Result<()> {
         let table = builder
             .ctx
@@ -292,7 +316,8 @@ impl Recluster {
                 .schema()
                 .fields()
                 .iter()
-                .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))));
+                .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))))
+            && !has_unmaterialized_stored_column(table.schema().as_ref(), &task.parts);
         let block_thresholds = table.get_block_thresholds();
         let schema = table.schema_with_stream();
         let mut cluster_stats_gen = table.get_cluster_stats_gen(
@@ -389,16 +414,44 @@ impl Recluster {
             );
         }
 
-        let index_merge = match multiway_merge {
+        // The index merge opens its sources as soon as the pipeline starts, which a sequential
+        // node batch cannot hold back, so such a batch rebuilds the indexes instead.
+        let index_merge = match multiway_merge && index_merge_allowed {
             true if settings.get_enable_recluster_inverted_index_merge()?
                 && !table.schema().fields().iter().any(|field| {
                     matches!(field.data_type(), TableDataType::AggregateState { .. })
                 }) =>
             {
-                ReclusterIndexMergeInputs::try_create(table, task)?
+                let vector_build_threshold = settings.get_vector_index_build_threshold()? as usize;
+                ReclusterIndexMergeInputs::try_create(table, task, vector_build_threshold)?
             }
             _ => None,
         };
+        let index_merge = index_merge.map(|inputs| {
+            let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
+            let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
+            let query_mem = settings.get_max_memory_usage().unwrap_or(0) as usize;
+            let avail_mem = match (max_mem > 0, query_mem > 0) {
+                (true, true) => max_mem.saturating_sub(used_mem).min(query_mem),
+                (true, false) => max_mem.saturating_sub(used_mem),
+                (false, true) => query_mem,
+                (false, false) => 0,
+            };
+            let task_budget = (avail_mem / 2) / self.tasks.len().max(1);
+            let max_live_writer_bytes = if task_budget > 0 {
+                (task_budget / 2).max(256 << 20)
+            } else {
+                usize::MAX
+            };
+            ReclusterIndexMergeState::create(
+                builder.ctx.clone(),
+                table,
+                inputs,
+                max_threads,
+                max_live_writer_bytes,
+                self.table_meta_timestamps,
+            )
+        });
         if multiway_merge {
             if !cluster_stats_gen.is_linear() {
                 return Err(ErrorCode::Internal(
@@ -472,9 +525,24 @@ impl Recluster {
         // Cut lines never drop below the table thresholds, so every output block,
         // including a constant-key one, is large enough to be judged complete.
         // The layout pipelines keep the task-scaled `rows_per_block`: Hilbert sizes
-        // its partitions and vector clustering sizes its KMeans batches with it.
+        // its partitions and vector clustering sizes its layout model with it.
+        // A vector cluster key raises the cut lines only, to blocks of
+        // `vector_block_size` bytes: a larger model budget would give coarser leaves.
+        let vector_targets = cluster_stats_gen.vector_operator().and_then(|_| {
+            let block_size = table_info
+                .options()
+                .get(FUSE_OPT_KEY_VECTOR_BLOCK_SIZE)
+                .and_then(|size| size.parse::<usize>().ok());
+            BlockThresholds::vector_block_targets(block_size)
+        });
+        let (output_rows, output_bytes) = BlockThresholds::raise_recluster_targets(
+            task.total_rows,
+            task.total_bytes,
+            (rows_per_block, bytes_per_block),
+            vector_targets,
+        );
         let compact_thresholds =
-            block_thresholds.recluster_output_thresholds(rows_per_block, bytes_per_block);
+            block_thresholds.recluster_output_thresholds(output_rows, output_bytes);
 
         if task.kind == ReclusterTaskKind::MergeBlocks && !cluster_stats_gen.is_linear() {
             return Err(ErrorCode::Internal(
@@ -538,7 +606,7 @@ impl Recluster {
         }
 
         if let Some(index_merge) = &index_merge {
-            let merged_names = index_merge.merged_names();
+            let merged_names = index_merge.inputs.merged_names();
             builder
                 .main_pipeline
                 .add_transformer(move || TransformPrepareReclusterIndex {
@@ -549,7 +617,6 @@ impl Recluster {
         let query_ctx = builder.ctx.clone();
         // All layouts share the ordinary block statistics and serialization path after
         // they have formed output blocks and removed layout-only temporary columns.
-        let index_merge_table = table.clone();
         builder.main_pipeline.add_transform(
             move |transform_input_port, transform_output_port| {
                 let proc = match &virtual_column_layout {
@@ -578,16 +645,26 @@ impl Recluster {
         )?;
         if let Some(index_merge) = index_merge {
             builder.main_pipeline.try_resize(1)?;
-            builder.main_pipeline.add_accumulating_transformer(|| {
-                TransformReclusterIndexMerge::new(
-                    builder.ctx.clone(),
-                    index_merge_table.clone(),
-                    index_merge.clone(),
-                )
+            builder.main_pipeline.add_accumulating_transformer(move || {
+                TransformReclusterIndexMerge::new(index_merge.clone())
             });
         }
         Ok(())
     }
+}
+
+/// Returns true if any input block in `parts` lacks a `STORED` column's physical data.
+pub(super) fn has_unmaterialized_stored_column(schema: &TableSchema, parts: &Partitions) -> bool {
+    let leaves = databend_common_storages_fuse::operations::stored_leaf_column_ids(schema);
+    !leaves.is_empty()
+        && parts.partitions.iter().any(|p| {
+            FuseBlockPartInfo::from_part(p).is_ok_and(|p| {
+                let files = p.data_files();
+                leaves
+                    .iter()
+                    .any(|id| !files.iter().any(|f| f.col_metas.contains_key(id)))
+            })
+        })
 }
 
 impl Recluster {
@@ -704,19 +781,16 @@ impl Recluster {
             let vector_column_input_offset = vector_operator.vector_column_input_offset;
             let dimension = vector_operator.info.dimension;
             let distance_type = vector_operator.info.distance_type;
+            let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
             builder.main_pipeline.try_resize(1)?;
             builder.main_pipeline.add_accumulating_transformer(move || {
-                TransformVectorCluster::new(
-                    vector_column_input_offset,
-                    dimension,
-                    distance_type,
-                    rows_per_block,
-                )
+                TransformVectorCluster::new(vector_column_input_offset, layout.clone())
             });
             builder.main_pipeline.try_resize(max_threads)?;
         }
 
-        // Linear and vector clustering use their regular global row-sort pipeline.
+        // Linear and vector clustering use their regular global row-sort pipeline. The
+        // shared vector layout model gives comparable keys to every batch.
         let schema = DataSchemaRefExt::create(cluster_stats_gen.out_fields.clone());
         let sort_descs = cluster_stats_gen.sort_descs();
         let sort_pipeline_builder = SortPipelineBuilder::create(
@@ -1006,7 +1080,7 @@ mod tests {
                     let mut task = source.tasks[0].clone();
                     task.kind = ReclusterTaskKind::SortBlocks;
                     let err = source
-                        .build_task_pipeline(&mut builder, &task, 1, 1, 0)
+                        .build_task_pipeline(&mut builder, &task, 1, 1, 0, true)
                         .unwrap_err();
                     assert_eq!(err.code(), ErrorCode::MEMORY_EXCEEDS_LIMIT);
                 }

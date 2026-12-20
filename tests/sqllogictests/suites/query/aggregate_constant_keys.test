@@ -1,0 +1,45 @@
+# Ordinal 1 refers to a literal. Preserve the output even when it is not a key.
+query III
+select 1, number % 2 as k, count(*) from numbers(5) group by 1, k order by k
+----
+1 0 3
+1 1 2
+
+# Multiple literal keys with a nullable key and no aggregate functions.
+query TII
+select 'tag', null, k from (values (1), (null), (1)) as t(k) group by 1, 2, k order by k nulls last
+----
+tag NULL 1
+tag NULL NULL
+
+# A literal used by HAVING and duplicate counts restored by normalization.
+query TIII
+select 'x' as tag, number, count(*), count(number) from numbers(2) group by tag, number having tag = 'x' order by number
+----
+x 0 1 1
+x 1 1 1
+
+# Empty input must not synthesize a global aggregate row.
+query I
+select count(*) from (select 1, number, count(*) from numbers(0) group by 1, number) t
+----
+0
+
+query I
+select count(*) from (select 1, 'x', count(*) from numbers(0) group by 1, 2) t
+----
+0
+
+query ITI
+select 1, 'x', count(*) from numbers(3) group by 1, 2
+----
+1 x 3
+
+# A grouping set that omits the literal must still output NULL for it.
+query TII
+select 'tag' as label, number, count(*) from numbers(2) group by grouping sets ((label, number), (number)) order by number, label nulls last
+----
+tag 0 1
+NULL 0 1
+tag 1 1
+NULL 1 1

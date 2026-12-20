@@ -52,6 +52,10 @@ create inverted index mv_inv on mv_idx(content)
 statement error 1601
 create async inverted index mv_tags on mv_idx(tags)
 
+# The MV blocks are smaller than the default build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
 statement ok
 create vector index mv_vec on mv_idx(embedding)
     m = 10 ef_construct = 40 distance = 'cosine'

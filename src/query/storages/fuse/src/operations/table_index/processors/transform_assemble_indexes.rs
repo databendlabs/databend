@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Merge per-index contributions into one replacement block metadata.
+//! Stage 3 (Async I/O): upload built index artifacts, merge metadata, and emit `MutationLogs`.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use databend_common_catalog::table_context::TableContext;
@@ -35,11 +37,13 @@ use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::VectorIndexMeta;
 use databend_storages_common_index::filters::BlockFilter;
 use databend_storages_common_io::ReadSettings;
-use databend_storages_common_table_meta::meta::BlockHLLState;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::Versioned;
+use futures::future::try_join_all;
+use log::debug;
 use log::info;
 use opendal::Operator;
 use parquet::file::metadata::KeyValue;
@@ -55,43 +59,81 @@ use crate::io::read::load_spatial_index_files;
 use crate::io::read::load_vector_index_meta;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
-use crate::operations::table_index::meta::BuiltIndexes;
+use crate::operations::table_index::inverted_index::write_pending_inverted_index;
 use crate::operations::table_index::meta::BuiltSpatialIndex;
-use crate::operations::table_index::meta::ExistingIndexes;
+use crate::operations::table_index::meta::BuiltTableIndex;
 use crate::operations::table_index::meta::IndexArtifact;
 use crate::operations::table_index::meta::WrittenVectorIndex;
+use crate::operations::table_index::plan::load_existing_bloom_meta;
+use crate::operations::table_index::plan::load_existing_spatial_meta;
+
+const INDEX_REFRESH_PROGRESS_LOG_STEP: usize = 10;
 
 #[derive(Clone)]
-pub struct AssembleIndexes {
+pub struct WriteTableIndexTransform {
     ctx: Arc<dyn TableContext>,
     operator: Operator,
     locations: TableMetaLocationGenerator,
+    table_meta_timestamps: TableMetaTimestamps,
     active_vector_versions: BTreeMap<String, String>,
+    processed: Arc<AtomicUsize>,
+    total_blocks: usize,
 }
+
 #[async_trait::async_trait]
-impl AsyncTransform for AssembleIndexes {
-    const NAME: &'static str = "AssembleRefreshIndexes";
+impl AsyncTransform for WriteTableIndexTransform {
+    const NAME: &'static str = "WriteTableIndexTransform";
+
     async fn transform(&mut self, block: DataBlock) -> Result<DataBlock> {
-        let BuiltIndexes { plan, artifacts } = block
+        let BuiltTableIndex { part, artifacts } = block
             .get_owned_meta()
-            .and_then(BuiltIndexes::downcast_from)
+            .and_then(BuiltTableIndex::downcast_from)
             .ok_or_else(|| ErrorCode::Internal("Missing built refresh indexes"))?;
-        let mut updated = (*plan.meta).clone();
+
+        let mut pending_inverted = Vec::new();
+        let mut pending_vectors = Vec::new();
         let mut blooms = Vec::new();
         let mut spatial = Vec::new();
-        let mut vectors = Vec::new();
-        let mut inverted = Vec::new();
         for artifact in artifacts {
             match artifact {
-                IndexArtifact::Inverted(index) => inverted.push(index),
-                IndexArtifact::Vector(index) => vectors.push(index),
-                IndexArtifact::PendingVector(_) => {
-                    return Err(ErrorCode::Internal("Unwritten vector refresh artifact"));
-                }
+                IndexArtifact::PendingInverted(index) => pending_inverted.push(index),
+                IndexArtifact::PendingVector(index) => pending_vectors.push(index),
                 IndexArtifact::Bloom(index) => blooms.push(index),
                 IndexArtifact::Spatial(index) => spatial.push(index),
             }
         }
+
+        let inverted = if pending_inverted.is_empty() {
+            Vec::new()
+        } else {
+            let operator = &self.operator;
+            try_join_all(
+                pending_inverted
+                    .into_iter()
+                    .map(|pending| write_pending_inverted_index(operator, pending)),
+            )
+            .await?
+        };
+
+        let vectors = if pending_vectors.is_empty() {
+            Vec::new()
+        } else {
+            let operator = &self.operator;
+            try_join_all(pending_vectors.into_iter().map(|pending| async move {
+                if pending.files.is_empty() {
+                    return Err(ErrorCode::RefreshIndexError("Failed to build vector index"));
+                }
+                let metas = pending.files.iter().map(|(meta, _)| meta.clone()).collect();
+                BlockWriter::write_down_vector_index_files(operator, pending.files).await?;
+                Ok::<_, ErrorCode>(WrittenVectorIndex {
+                    metas,
+                    statistics: pending.statistics,
+                })
+            }))
+            .await?
+        };
+
+        let mut updated = (*part.block_meta).clone();
         if !inverted.is_empty() {
             let mut metas = updated.inverted_index_metas.take().unwrap_or_default();
             metas.retain(|old| !inverted.iter().any(|new| new.index_name == old.index_name));
@@ -112,21 +154,38 @@ impl AsyncTransform for AssembleIndexes {
             self.merge_vectors(&mut updated, vectors).await?;
         }
         if !blooms.is_empty() {
-            self.merge_blooms(&mut updated, blooms, &plan.existing)
-                .await?;
+            self.merge_blooms(&mut updated, blooms).await?;
         }
         if !spatial.is_empty() {
-            self.merge_spatial(&mut updated, spatial, &plan.existing)
-                .await?;
+            self.merge_spatial(&mut updated, spatial).await?;
         }
+
+        let done = self.processed.fetch_add(1, Ordering::Relaxed) + 1;
+        if done == 1
+            || done == self.total_blocks
+            || done.is_multiple_of(INDEX_REFRESH_PROGRESS_LOG_STEP)
+        {
+            info!(
+                "Table index refresh progress: {}/{}",
+                done, self.total_blocks
+            );
+        } else {
+            debug!(
+                "Table index refresh progress: {}/{}",
+                done, self.total_blocks
+            );
+        }
+
+        // `TableMutationAggregator::inherit_existing_on_refresh` preserves existing
+        // block HLL, Top-N, and virtual metadata from the segment on `MutationKind::Refresh`.
         Ok(MutationLogs {
             entries: vec![MutationLogEntry::ReplacedBlock {
-                index: plan.index.clone(),
+                index: part.index,
                 block_meta: Arc::new(ExtendedBlockMeta {
                     block_meta: updated,
                     draft_virtual_block_meta: None,
-                    column_hlls: plan.hlls.clone().map(BlockHLLState::Serialized),
-                    column_top_n: plan.top_n.clone(),
+                    column_hlls: None,
+                    column_top_n: None,
                 }),
             }],
             ..Default::default()
@@ -135,18 +194,24 @@ impl AsyncTransform for AssembleIndexes {
     }
 }
 
-impl AssembleIndexes {
-    pub fn new(
+impl WriteTableIndexTransform {
+    pub fn create(
         ctx: Arc<dyn TableContext>,
         operator: Operator,
         locations: TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
         active_vector_versions: BTreeMap<String, String>,
+        processed: Arc<AtomicUsize>,
+        total_blocks: usize,
     ) -> Self {
         Self {
             ctx,
             operator,
             locations,
+            table_meta_timestamps,
             active_vector_versions,
+            processed,
+            total_blocks,
         }
     }
 
@@ -169,7 +234,7 @@ impl AssembleIndexes {
         metas.retain(|meta| {
             self.active_vector_versions.get(&meta.index_name) == Some(&meta.index_version)
         });
-        let mut stats = block.vector_stats.take().unwrap_or_default();
+        let mut stats = block.all_vector_column_statistics();
         for result in results {
             for meta in result.metas {
                 metas.retain(|old| old.index_name != meta.index_name);
@@ -200,22 +265,19 @@ impl AssembleIndexes {
             + if keep_legacy { legacy_size } else { 0 };
         block.vector_index_size = (total != 0).then_some(total);
         block.vector_index_metas = Some(metas);
-        block.vector_stats = (!stats.is_empty()).then_some(stats);
+        block.set_vector_column_statistics((!stats.is_empty()).then_some(stats));
         Ok(())
     }
 
-    async fn merge_blooms(
-        &self,
-        block: &mut BlockMeta,
-        results: Vec<BloomIndex>,
-        existing: &ExistingIndexes,
-    ) -> Result<()> {
+    async fn merge_blooms(&self, block: &mut BlockMeta, results: Vec<BloomIndex>) -> Result<()> {
         // Preserve Ngram refresh's fixed path and read/modify/write semantics.
         // Only combine contributions here: ordinary Bloom filters are reused,
         // never rebuilt or migrated as part of refresh.
         let path = TableMetaLocationGenerator::gen_bloom_index_location_from_block_location(
             &block.location.0,
         );
+        let existing_bloom =
+            load_existing_bloom_meta(&self.operator, block, self.ctx.cache_policy()).await?;
         let mut fields = Vec::new();
         let mut filters = Vec::new();
         let mut replaced_prefixes = HashSet::new();
@@ -230,7 +292,7 @@ impl AssembleIndexes {
             }
         }
         let mut old_ngram_names = Vec::new();
-        if let Some(meta) = &existing.bloom {
+        if let Some(meta) = &existing_bloom {
             let names = meta
                 .columns
                 .iter()
@@ -293,13 +355,14 @@ impl AssembleIndexes {
         &self,
         block: &mut BlockMeta,
         results: Vec<BuiltSpatialIndex>,
-        existing: &ExistingIndexes,
     ) -> Result<()> {
         let start = Instant::now();
         info!(
             "Start assemble spatial indexes for block: {}",
             block.location.0
         );
+        let existing_spatial =
+            load_existing_spatial_meta(&self.operator, block, self.ctx.cache_policy()).await?;
         let mut columns = BTreeMap::new();
         let mut metadata = BTreeMap::new();
         let mut stats = block.spatial_stats.take().unwrap_or_default();
@@ -327,7 +390,7 @@ impl AssembleIndexes {
                 }
             }
         }
-        if let Some(old) = &existing.spatial {
+        if let Some(old) = &existing_spatial {
             let location = block
                 .spatial_index_location
                 .as_ref()
@@ -382,7 +445,9 @@ impl AssembleIndexes {
         } else {
             Some(SpatialIndexBuilder::serialize_spatial_index(
                 result,
-                &self.locations.block_spatial_index_location(),
+                &self
+                    .locations
+                    .block_spatial_index_location(self.table_meta_timestamps),
             )?)
         };
         block.spatial_index_size = state.as_ref().map(|state| state.size);

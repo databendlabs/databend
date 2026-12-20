@@ -436,10 +436,27 @@ impl JoinStatsEstimator {
         let column_stats = if output_rows == 0.0 {
             HashMap::new()
         } else {
+            // A semi, anti or mark join outputs the columns of one side only, see
+            // `Join::derive_relational_prop`; the other side is not rebuilt.
+            let (left, right) = match self.join_type {
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightMark => (true, false),
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::LeftMark => (false, true),
+                _ => (true, true),
+            };
+            let none = HashMap::new();
+            let left_stats = if left {
+                &self.left_input.statistics.column_stats
+            } else {
+                &none
+            };
+            let right_stats = if right {
+                &self.right_input.statistics.column_stats
+            } else {
+                &none
+            };
             std::iter::chain(
-                stats.output_column_stats(&self.left_input.statistics.column_stats, Side::Left)?,
-                stats
-                    .output_column_stats(&self.right_input.statistics.column_stats, Side::Right)?,
+                stats.output_column_stats(left_stats, Side::Left)?,
+                stats.output_column_stats(right_stats, Side::Right)?,
             )
             .collect()
         };

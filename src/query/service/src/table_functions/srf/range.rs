@@ -291,9 +291,7 @@ impl<const INCLUSIVE: bool> SyncSource for RangeSource<INCLUSIVE> {
         let column = match self.data_type {
             DataType::Number(_) => Int64Type::from_data(values),
             DataType::Timestamp => TimestampType::from_data(values),
-            DataType::Date => {
-                DateType::from_data(values.into_iter().map(|val| val as i32).collect())
-            }
+            DataType::Date => DateType::from_data(values.into_iter().map(|val| val as i32)),
             _ => unreachable!(),
         };
 

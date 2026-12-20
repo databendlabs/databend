@@ -114,6 +114,7 @@ async fn test_fuse_do_vacuum_drop_tables() -> anyhow::Result<()> {
 
     {
         vacuum_drop_tables(
+            ctx.clone(),
             threads_nums,
             vec![table.get_table_info().clone()],
             HashSet::new(),
@@ -182,20 +183,31 @@ async fn test_vacuum_drop_clone_group_reclaims_only_authorized_leaf() -> anyhow:
         OPT_KEY_CLONE_GROUP_ID.to_string(),
         "not-a-table-id".to_string(),
     );
-    let failed =
-        vacuum_drop_tables(1, vec![malformed_info], HashSet::from([source.get_id()])).await?;
+    let failed = vacuum_drop_tables(
+        ctx.clone(),
+        1,
+        vec![malformed_info],
+        HashSet::from([source.get_id()]),
+    )
+    .await?;
     assert_eq!(failed, HashSet::from([source.get_id()]));
     source_fuse.get_operator_ref().stat(&source_marker).await?;
 
     // An ancestor is deferred unless the coordinator proves it has no existing clone child.
-    let failed =
-        vacuum_drop_tables(1, vec![source.get_table_info().clone()], HashSet::new()).await?;
+    let failed = vacuum_drop_tables(
+        ctx.clone(),
+        1,
+        vec![source.get_table_info().clone()],
+        HashSet::new(),
+    )
+    .await?;
     assert_eq!(failed, HashSet::from([source.get_id()]));
     source_fuse.get_operator_ref().stat(&source_marker).await?;
     clone_fuse.get_operator_ref().stat(&clone_marker).await?;
 
     // A leaf clone can be reclaimed independently while its live source directory remains.
     let failed = vacuum_drop_tables(
+        ctx.clone(),
         1,
         vec![clone.get_table_info().clone()],
         HashSet::from([clone.get_id()]),
@@ -676,7 +688,7 @@ async fn test_fuse_do_vacuum_drop_table_deletion_error() -> anyhow::Result<()> {
     let operator = OperatorBuilder::new(faulty_accessor.clone()).finish();
 
     let tables = vec![(table_info, operator)];
-    let failed_tables = do_vacuum_drop_table(tables).await?;
+    let failed_tables = do_vacuum_drop_table(None, tables).await?;
     assert!(!failed_tables.is_empty());
     // verify that accessor.delete() was called
     assert!(faulty_accessor.hit_delete_operation());
@@ -704,7 +716,7 @@ async fn test_fuse_vacuum_drop_tables_in_parallel_with_deletion_error() -> anyho
         // with one table and one thread, `vacuum_drop_tables_by_table_info` will NOT run in parallel
         let tables = vec![table];
         let num_threads = 1;
-        let failed_tables = vacuum_drop_tables_by_table_info(num_threads, tables).await?;
+        let failed_tables = vacuum_drop_tables_by_table_info(None, num_threads, tables).await?;
         // verify that accessor.delete() was called
         assert!(faulty_accessor.hit_delete_operation());
 
@@ -721,7 +733,7 @@ async fn test_fuse_vacuum_drop_tables_in_parallel_with_deletion_error() -> anyho
         // with 2 tables and 2 threads, `vacuum_drop_tables_by_table_info` will run in parallel (one table per thread)
         let tables = vec![table.clone(), table];
         let num_threads = 2;
-        let failed_tables = vacuum_drop_tables_by_table_info(num_threads, tables).await?;
+        let failed_tables = vacuum_drop_tables_by_table_info(None, num_threads, tables).await?;
         // verify that accessor.delete() was called
         assert!(faulty_accessor.hit_delete_operation());
         // verify that errors of deletions are not swallowed
@@ -752,11 +764,208 @@ async fn test_fuse_do_vacuum_drop_table_external_storage() -> anyhow::Result<()>
     let operator = OperatorBuilder::new(accessor.clone()).finish();
 
     let tables = vec![(table_info, operator)];
-    let failed_tables = do_vacuum_drop_table(tables).await?;
+    let failed_tables = do_vacuum_drop_table(None, tables).await?;
     assert!(!failed_tables.is_empty());
 
     // verify that accessor.delete() was NOT called
     assert!(!accessor.hit_delete_operation());
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fuse_vacuum_drop_tables_abort_and_status() -> anyhow::Result<()> {
+    use databend_common_catalog::table_context::TableContext;
+    use opendal::raw::OpList;
+    use opendal::raw::RpList;
+    use opendal::raw::oio;
+
+    #[derive(Debug)]
+    struct BlockingListAccessor {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    struct PendingLister;
+    impl oio::List for PendingLister {
+        async fn next(&mut self) -> opendal::Result<Option<oio::Entry>> {
+            std::future::pending().await
+        }
+    }
+
+    impl Access for BlockingListAccessor {
+        type Reader = ();
+        type Writer = ();
+        type Lister = PendingLister;
+        type Deleter = ();
+
+        fn info(&self) -> Arc<AccessorInfo> {
+            let info = AccessorInfo::default();
+            info.set_native_capability(opendal::Capability {
+                stat: true,
+                list: true,
+                list_with_recursive: true,
+                delete: true,
+                ..Default::default()
+            });
+            Arc::new(info)
+        }
+
+        async fn stat(&self, _path: &str, _args: OpStat) -> opendal::Result<RpStat> {
+            Ok(RpStat::new(Metadata::new(EntryMode::DIR)))
+        }
+
+        async fn list(
+            &self,
+            _path: &str,
+            _args: OpList,
+        ) -> opendal::Result<(RpList, Self::Lister)> {
+            self.started.notify_one();
+            Ok((RpList::default(), PendingLister))
+        }
+    }
+
+    #[derive(Debug)]
+    struct EmptyListAccessor {
+        finished: Arc<tokio::sync::Notify>,
+    }
+
+    struct EmptyLister {
+        finished: Option<Arc<tokio::sync::Notify>>,
+    }
+    impl oio::List for EmptyLister {
+        async fn next(&mut self) -> opendal::Result<Option<oio::Entry>> {
+            if let Some(finished) = self.finished.take() {
+                finished.notify_one();
+            }
+            Ok(None)
+        }
+    }
+
+    impl Access for EmptyListAccessor {
+        type Reader = ();
+        type Writer = ();
+        type Lister = EmptyLister;
+        type Deleter = ();
+
+        fn info(&self) -> Arc<AccessorInfo> {
+            let info = AccessorInfo::default();
+            info.set_native_capability(opendal::Capability {
+                stat: true,
+                list: true,
+                list_with_recursive: true,
+                delete: true,
+                ..Default::default()
+            });
+            Arc::new(info)
+        }
+
+        async fn stat(&self, _path: &str, _args: OpStat) -> opendal::Result<RpStat> {
+            Err(opendal::Error::new(
+                opendal::ErrorKind::NotFound,
+                "not found",
+            ))
+        }
+
+        async fn list(&self, _path: &str, args: OpList) -> opendal::Result<(RpList, Self::Lister)> {
+            // Only signal completion for the actual removal listing, not a limit=1 stat probe.
+            let finished = args.limit().is_none().then(|| self.finished.clone());
+            Ok((RpList::default(), EmptyLister { finished }))
+        }
+    }
+
+    let fixture = TestFixture::setup().await?;
+
+    let mut table_a = TableInfo {
+        name: "dropped_a".to_string(),
+        ident: databend_common_meta_app::schema::TableIdent::new(101, 0),
+        ..Default::default()
+    };
+    table_a
+        .meta
+        .options
+        .insert(OPT_KEY_DATABASE_ID.to_owned(), "1".to_owned());
+
+    let mut table_b = table_a.clone();
+    table_b.name = "dropped_b".to_string();
+    table_b.ident.table_id = 102;
+
+    // 1. Parallel mode: table A stalls while table B finishes immediately; status stays
+    //    stage-level instead of blaming finished table B, and kill aborts promptly.
+    {
+        let ctx = fixture.new_query_ctx().await?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let blocking_op = OperatorBuilder::new(BlockingListAccessor {
+            started: started.clone(),
+        })
+        .finish();
+        let empty_op = OperatorBuilder::new(EmptyListAccessor {
+            finished: finished.clone(),
+        })
+        .finish();
+
+        let session = ctx.get_current_session();
+        let table_ctx: Arc<dyn TableContext> = ctx.clone();
+        let kill_ctx = table_ctx.clone();
+        let killer = databend_common_base::runtime::spawn(async move {
+            started.notified().await;
+            finished.notified().await;
+            let status = kill_ctx.get_status_info();
+            assert_eq!(status, "Vacuuming dropped tables in parallel (2 tables)");
+            session.force_kill_query(ErrorCode::AbortedQuery("killed in parallel test"));
+        });
+
+        let (res, kill_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            let res = vacuum_drop_tables_by_table_info(Some(table_ctx), 2, vec![
+                (table_a.clone(), blocking_op),
+                (table_b, empty_op),
+            ])
+            .await;
+            (res, killer.await)
+        })
+        .await
+        .expect("parallel vacuum_drop_tables_by_table_info must exit promptly on abort");
+        kill_res?;
+
+        let err = res.expect_err("abort must return Err instead of swallowing into failed_tables");
+        assert!(err.is_abort(), "expected abort error, got: {err:?}");
+    }
+
+    // 2. Serial mode: reports table-specific status and aborts promptly on kill.
+    {
+        let ctx = fixture.new_query_ctx().await?;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let blocking_op = OperatorBuilder::new(BlockingListAccessor {
+            started: started.clone(),
+        })
+        .finish();
+
+        let session = ctx.get_current_session();
+        let table_ctx: Arc<dyn TableContext> = ctx.clone();
+        let kill_ctx = table_ctx.clone();
+        let killer = databend_common_base::runtime::spawn(async move {
+            started.notified().await;
+            let status = kill_ctx.get_status_info();
+            assert!(
+                status.contains("Vacuuming dropped table \"dropped_a\" dir"),
+                "unexpected serial status: {status}"
+            );
+            session.force_kill_query(ErrorCode::AbortedQuery("killed in serial test"));
+        });
+
+        let (res, kill_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            let res =
+                vacuum_drop_tables_by_table_info(Some(table_ctx), 1, vec![(table_a, blocking_op)])
+                    .await;
+            (res, killer.await)
+        })
+        .await
+        .expect("serial vacuum_drop_tables_by_table_info must exit promptly on abort");
+        kill_res?;
+
+        let err = res.expect_err("abort must return Err instead of swallowing into failed_tables");
+        assert!(err.is_abort(), "expected abort error, got: {err:?}");
+    }
 
     Ok(())
 }

@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use ExecuteState::*;
@@ -40,10 +41,12 @@ use log::info;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::Notify;
 
 use super::http_query::HttpSessionConf;
 use super::http_query::ResponseState;
 use super::http_query_manager::HttpQueryManager;
+use super::replay_safety::check_replay_safe_plan;
 use super::sized_spsc::SizedChannelSender;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterFactory;
@@ -162,6 +165,7 @@ pub struct ExecuteStopped {
     pub session_state: ExecutorSessionState,
     pub query_duration_ms: i64,
     pub warnings: Vec<String>,
+    pub stopped_at: Instant,
 }
 
 pub struct Executor {
@@ -169,6 +173,7 @@ pub struct Executor {
     pub state: ExecuteState,
     pub(super) last_session_conf: Option<HttpSessionConf>,
     pub(super) txn_saved: bool,
+    pub(super) stopped_notify: Option<Arc<Notify>>,
 }
 
 // ExecutorSessionState is used to record the session state when the query is stopped.
@@ -346,12 +351,27 @@ impl Executor {
         }
     }
 
+    pub(super) fn stopped_at(&self) -> Option<Instant> {
+        match &self.state {
+            Stopped(s) => Some(s.stopped_at),
+            Starting(_) | Running(_) => None,
+        }
+    }
+
     pub fn fail_to_start(this: &Arc<Mutex<Executor>>, stopped: ExecuteStopped) {
-        let mut guard = this.lock();
-        if let Starting(_) = &guard.state {
-            // Publish the failed transaction state before any page can return it.
-            stopped.session_state.txn_manager.lock().set_fail();
-            guard.state = Stopped(Box::new(stopped));
+        let notify = {
+            let mut guard = this.lock();
+            if let Starting(_) = &guard.state {
+                // Publish the failed transaction state before any page can return it.
+                stopped.session_state.txn_manager.lock().set_fail();
+                guard.state = Stopped(Box::new(stopped));
+                guard.stopped_notify.take()
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
         }
     }
 
@@ -392,6 +412,7 @@ impl Executor {
                     query_duration_ms: s.ctx.get_query_duration_ms(),
                     warnings: s.ctx.pop_warnings(),
                     affect: Default::default(),
+                    stopped_at: Instant::now(),
                 }
             }
             Running(r) => {
@@ -415,6 +436,7 @@ impl Executor {
                     query_duration_ms: r.ctx.get_query_duration_ms(),
                     warnings: r.ctx.pop_warnings(),
                     affect: r.ctx.get_affect(),
+                    stopped_at: Instant::now(),
                 }
             }
             Stopped(s) => {
@@ -431,6 +453,11 @@ impl Executor {
         );
         guard.state = Stopped(Box::new(state));
         guard.save_active_txn();
+        let notify = guard.stopped_notify.take();
+        drop(guard);
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 }
 
@@ -441,6 +468,7 @@ impl ExecuteState {
         executor: Arc<Mutex<Executor>>,
         sql: String,
         params: Option<serde_json::Value>,
+        require_read_only: bool,
         session: Arc<Session>,
         ctx: Arc<QueryContext>,
         arrow_result_version: Option<u64>,
@@ -457,6 +485,11 @@ impl ExecuteState {
             .await
             .map_err(|err| err.display_with_sql(&sql))
             .with_context(make_error)?;
+
+        // The handler approved this statement from its syntax; check what it bound to.
+        if require_read_only {
+            check_replay_safe_plan(&ctx, &plan).with_context(make_error)?;
+        }
 
         Self::apply_settings(
             &ctx,

@@ -1,8 +1,8 @@
 # Values of ordinary GROUP BY and global aggregates, which bind along the
 # same path as grouping sets: keys named by position and alias, GROUP BY ALL,
 # aggregates only outside the SELECT list, set-returning functions below and
-# above the aggregate, and ungrouped columns. The grouping-sets forms are in
-# key_binding.test and null_injection.test.
+# above the aggregate, async functions in keys, and ungrouped columns. The
+# grouping-sets forms are in key_binding.test and null_injection.test.
 
 statement ok
 CREATE OR REPLACE DATABASE grouping_ordinary
@@ -32,18 +32,87 @@ SELECT a + 1 AS k, sum(k) FROM (VALUES (1), (1), (2)) t(a) WHERE k > 0 GROUP BY 
 2 4
 3 3
 
+# A key may refer to an alias, which stands for the expression of its item,
+# as under grouping sets.
+query III rowsort
+SELECT a + 1 AS x, x * 2 AS y, count(*) FROM (VALUES (1), (2)) t(a) GROUP BY x, y
+----
+2 4 1
+3 6 1
+
 # A subquery key named by position.
 query II
 SELECT (SELECT max(a) FROM t) AS k, count(*) FROM t GROUP BY 1
 ----
 2 3
 
-# A lambda function is a key as written, like any expression.
+# A lambda function is a key as written, like any expression, whatever its
+# parameters are named.
 query TI rowsort
 SELECT array_transform([a], x -> x + 1), count(*) FROM t GROUP BY array_transform([a], x -> x + 1)
 ----
 [2] 2
 [3] 1
+
+query TI rowsort
+SELECT array_transform([a], y -> y + 1), count(*) FROM t GROUP BY array_transform([a], x -> x + 1)
+----
+[2] 2
+[3] 1
+
+# Keys are matched as written, not as folded, as under grouping sets.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a + (1 + 1), count(*) FROM t GROUP BY a + 2
+
+# Lambda keys in HAVING and ORDER BY.
+query T rowsort
+SELECT array_transform([b], x -> x + a) AS k FROM t GROUP BY array_transform([b], x -> x + a) HAVING array_transform([b], x -> x + a) <> [4]
+----
+[5]
+[7]
+
+query I
+SELECT count(*) FROM t GROUP BY array_transform([a], x -> x + 1) ORDER BY array_transform([a], x -> x + 1)[1]
+----
+2
+1
+
+query TI rowsort
+SELECT array_transform([1], x -> x + a), count(*) FROM t GROUP BY a
+----
+[2] 2
+[3] 1
+
+# `b` in a lambda body is `t.b`, not the alias.
+query II
+SELECT 1 AS b, count(*) FROM (VALUES (10), (20)) t(b) GROUP BY t.b, array_transform([1], x -> x + 1) HAVING array_transform([1], x -> x + b) = [2]
+----
+
+query III
+SELECT 1 AS b, t.b AS c, count(*) FROM (VALUES (10), (20)) t(b) GROUP BY t.b, array_transform([1], x -> x + 1) ORDER BY array_transform([1], x -> x + b)[1] DESC
+----
+1 20 1
+1 10 1
+
+# Session functions in keys.
+query TI rowsort
+SELECT concat(current_database(), a::STRING), count(*) FROM t GROUP BY concat(current_database(), a::STRING)
+----
+grouping_ordinary1 2
+grouping_ordinary2 1
+
+# UDF arguments match however they are written.
+statement ok
+CREATE OR REPLACE FUNCTION grouping_ordinary_inc AS (x) -> x + 1
+
+query II rowsort
+SELECT grouping_ordinary_inc(t.a), count(*) FROM t GROUP BY grouping_ordinary_inc(a)
+----
+2 2
+3 1
+
+statement ok
+DROP FUNCTION grouping_ordinary_inc
 
 ## GROUP BY ALL
 
@@ -219,15 +288,48 @@ SELECT a, unnest([a, a + 1]) AS s, count(*) FROM (VALUES (1), (1), (2)) t(a) GRO
 2 2 1
 2 3 1
 
-# The default grouping-sets UNION rewrite emits an empty-input grand total;
-# the SELECT reads its NULL key rather than expanding the constant SRF again.
-query III rowsort
-SELECT unnest([1, 2]), grouping(unnest([1, 2])), count(*) FROM (VALUES (1)) v(a) WHERE false GROUP BY ROLLUP(unnest([1, 2]))
+# A set-returning function that WHERE refers to is evaluated before WHERE.
+query II rowsort
+SELECT unnest([a, a + 10]) AS u, count(*) FROM (VALUES (1), (2)) t(a) WHERE u > 2 GROUP BY u
 ----
-NULL 1 0
+11 1
+12 1
 
 statement error (?s)1065.*set-returning functions evaluated before the aggregate can't contain aggregate functions
 SELECT unnest([sum(a)]) AS s FROM t GROUP BY s
+
+## Async functions
+
+# Unlike under grouping sets, a key may call an async function. Calls of the
+# same name share one value, so after the aggregate one reads the key output.
+statement ok
+CREATE OR REPLACE SEQUENCE grouping_ordinary_seq
+
+query BI rowsort
+SELECT nextval(grouping_ordinary_seq) IS NULL, count(*) FROM (VALUES (1), (2)) t(a) GROUP BY nextval(grouping_ordinary_seq)
+----
+0 1
+0 1
+
+# A key written out reads as by alias.
+query II rowsort
+SELECT sleep(0) + number AS k, count(*) FROM numbers(2) GROUP BY sleep(0) + number
+----
+0 1
+1 1
+
+query II rowsort
+SELECT sleep(0) + number AS k, count(*) FROM numbers(2) GROUP BY k
+----
+0 1
+1 1
+
+# A call in WHERE is no key, so it cannot be read after the aggregate.
+statement error (?s)1065.*async function nextval\(grouping_ordinary_seq\) is used both before and after aggregation
+SELECT a, nextval(grouping_ordinary_seq) IS NULL FROM t WHERE nextval(grouping_ordinary_seq) > 0 GROUP BY a
+
+statement ok
+DROP SEQUENCE grouping_ordinary_seq
 
 ## What makes a SELECT grouped
 
@@ -309,6 +411,17 @@ SELECT * FROM t GROUP BY a
 
 statement error (?s)1065.*column "a" must appear in the GROUP BY clause
 SELECT a, sum(b) FROM t
+
+# A subquery that aggregates without keys checks its own columns.
+statement error (?s)1065.*column "number" must appear in the GROUP BY clause
+SELECT a + 1, (SELECT number + count(*) FROM numbers(3)) FROM t GROUP BY a + 1
+
+# The key `get(j, 'x')` is matched inside the `get` chain, as with grouping
+# sets, see key_binding.test.
+query T
+SELECT get(get(j, 'x'), 'y') FROM (SELECT parse_json('{"x":{"y":7}}') AS j) s GROUP BY get(j, 'x')
+----
+7
 
 statement ok
 USE default

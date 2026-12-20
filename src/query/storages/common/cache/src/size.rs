@@ -158,6 +158,9 @@ pub(crate) fn block_meta(b: &BlockMeta) -> usize {
         + option(&b.spatial_index_location, location)
         + option(&b.spatial_stats, |m| hash_map(m, |_, _| 0))
         + option(&b.vector_stats, |m| hash_map(m, |_, _| 0))
+        + option(&b.packed_vector_stats, |m| {
+            hash_map(m, |_, s| s.centroid.capacity())
+        })
         + option(&b.virtual_block_meta, |v| {
             hash_map(&v.virtual_column_metas, |_, _| 0) + location(&v.virtual_location)
         })

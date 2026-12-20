@@ -2411,6 +2411,10 @@ impl AccessChecker for PrivilegeAccess {
             Plan::VacuumVirtualColumn(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
             }
+            // Stored Column.
+            Plan::RefreshStoredColumn(plan) => {
+                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Alter, false, false).await?
+            }
 
             // Table.
             Plan::ShowCreateTable(plan) => {

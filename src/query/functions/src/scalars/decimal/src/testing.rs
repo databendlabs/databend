@@ -230,8 +230,7 @@ pub fn column(data_type: &DataType, values: &[BigInt]) -> Column {
             NumberDataType::NUM => NumberType::<NUM>::from_data(
                 values
                     .iter()
-                    .map(|value| NUM::try_from(value.clone()).unwrap())
-                    .collect(),
+                    .map(|value| NUM::try_from(value.clone()).unwrap()),
             ),
             _ => unreachable!("integer operand"),
         }),

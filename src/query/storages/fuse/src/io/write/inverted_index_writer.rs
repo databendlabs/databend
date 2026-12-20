@@ -39,6 +39,7 @@ use databend_storages_common_io::BLOCKING_WRITE_MAX_CHUNKS;
 use databend_storages_common_io::BlockingWrite;
 use databend_storages_common_io::create_blocking_write;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_FILTERS;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_INDEX_RECORD;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_MODE;
@@ -102,8 +103,9 @@ impl InvertedIndexBuilder {
     pub fn gen_inverted_index_location(
         &self,
         location_generator: &TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
     ) -> String {
-        location_generator.gen_inverted_index_v2_location(&self.version)
+        location_generator.gen_inverted_index_v2_location(&self.version, table_meta_timestamps)
     }
 
     pub(crate) fn into_write_spec(self) -> InvertedIndexWriteSpec {
@@ -129,8 +131,10 @@ impl BlockIndexSpec for InvertedIndexWriteSpec {
 
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>> {
         let location = (
-            self.builder
-                .gen_inverted_index_location(&context.meta_locations),
+            self.builder.gen_inverted_index_location(
+                &context.meta_locations,
+                context.table_meta_timestamps,
+            ),
             INVERTED_INDEX_FILE_FORMAT_VERSION,
         );
         Ok(Box::new(InvertedIndexBlockWriter {
@@ -162,7 +166,11 @@ impl BlockIndexWriter for InvertedIndexBlockWriter {
         self.writer.add_block(&self.source_schema, block)
     }
 
-    fn finish(self: Box<Self>) -> Result<PendingBlockIndexOutput> {
+    fn finish(
+        self: Box<Self>,
+        _block_size: usize,
+        _file_size: usize,
+    ) -> Result<PendingBlockIndexOutput> {
         let start = Instant::now();
         let sizes = self.writer.finalize()?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -389,6 +397,18 @@ impl InvertedIndexWriter {
         let sizes = builder.write_to(&mut sink)?;
         sink.close()?;
         Ok(sizes)
+    }
+
+    /// Finalizes the Tantivy segment and serializes the inline bundle into memory
+    /// so an async pipeline stage can upload it without blocking a CPU worker thread.
+    pub fn finalize_to_bytes(self) -> Result<(Vec<u8>, BundleSizes)> {
+        let index = self.index_writer.finalize()?;
+        let external_files = self.directory.external_files();
+        let builder =
+            InvertedIndexBundleBuilder::try_create(self.directory, index, external_files)?;
+        let mut data = Vec::new();
+        let sizes = builder.write_to(&mut data)?;
+        Ok((data, sizes))
     }
 }
 
@@ -844,10 +864,11 @@ mod merge_tests {
     use databend_common_expression::types::VariantType;
     use databend_storages_common_cache::CachePolicy;
     use databend_storages_common_index::BundleSizes;
-    use databend_storages_common_index::InvertedIndexMerger;
+    use databend_storages_common_index::MergeOptions;
     use databend_storages_common_index::MergeOutput;
     use databend_storages_common_index::MergeSource;
     use databend_storages_common_index::SourceRows;
+    use databend_storages_common_index::merge_in_process;
     use opendal::services::Memory;
     use tantivy::query::QueryParser;
     use tantivy::query_grammar::parse_query;
@@ -970,7 +991,7 @@ mod merge_tests {
         let outputs = vec![
             MergeOutput {
                 location: "o/0.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 0..700,
@@ -983,11 +1004,11 @@ mod merge_tests {
                         source: 2,
                         rows: 0..100,
                     },
-                ],
+                ]),
             },
             MergeOutput {
                 location: "o/1.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 700..1500,
@@ -1000,17 +1021,27 @@ mod merge_tests {
                         source: 2,
                         rows: 100..400,
                     },
-                ],
+                ]),
             },
         ];
-        let sizes: Vec<BundleSizes> = InvertedIndexMerger::try_create_with_stream_threshold(
+        let (schema, _) = schemas();
+        let (index_schema, _) = create_index_schema(schema, &index_options()).unwrap();
+        let sizes: Vec<BundleSizes> = merge_in_process(
             operator.clone(),
-            sources,
+            &sources,
             outputs,
-            4096,
+            &index_schema,
+            IndexSettings {
+                docstore_compress_dedicated_thread: false,
+                ..Default::default()
+            },
+            MergeOptions {
+                window_bytes: 4096,
+                stream_threshold: 4096,
+                ..Default::default()
+            },
+            Arc::new(|| Ok(())),
         )
-        .unwrap()
-        .finish()
         .unwrap();
 
         // Output rows in order, as data set ids.

@@ -1,0 +1,21 @@
+# Lineage is on and system history is off: log_history exists only to feed lineage_history, so it
+# is not listed. lineage_history itself stays visible.
+query T
+SHOW TABLES FROM system_history
+----
+lineage_history
+
+# A filter on the table name takes a different path from listing the whole database.
+query T
+SELECT name FROM system.tables WHERE database = 'system_history' AND name IN ('log_history', 'lineage_history')
+----
+lineage_history
+
+query T
+SELECT DISTINCT name FROM system.tables_with_history WHERE database = 'system_history' AND name = 'log_history'
+----
+
+query T
+SELECT DISTINCT table FROM system.columns WHERE database = 'system_history'
+----
+lineage_history

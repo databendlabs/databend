@@ -31,6 +31,7 @@ use crate::pipelines::processors::transforms::InnerHashJoin;
 use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::memory::AntiLeftHashJoin;
 use crate::pipelines::processors::transforms::memory::AntiRightHashJoin;
+use crate::pipelines::processors::transforms::memory::OuterFullHashJoin;
 use crate::pipelines::processors::transforms::memory::OuterRightHashJoin;
 use crate::pipelines::processors::transforms::memory::SemiLeftHashJoin;
 use crate::pipelines::processors::transforms::memory::SemiRightHashJoin;
@@ -91,7 +92,7 @@ impl HashJoinFactory {
                 self.desc.clone(),
                 basic_state,
             )?)),
-            JoinType::Left => Ok(Box::new(OuterLeftHashJoin::create(
+            JoinType::Left | JoinType::LeftSingle => Ok(Box::new(OuterLeftHashJoin::create(
                 &settings,
                 self.function_ctx.clone(),
                 self.hash_method.clone(),
@@ -112,7 +113,7 @@ impl HashJoinFactory {
                 self.desc.clone(),
                 basic_state,
             )?)),
-            JoinType::Right => Ok(Box::new(OuterRightHashJoin::create(
+            JoinType::Right | JoinType::RightSingle => Ok(Box::new(OuterRightHashJoin::create(
                 &settings,
                 self.function_ctx.clone(),
                 self.hash_method.clone(),
@@ -127,6 +128,13 @@ impl HashJoinFactory {
                 basic_state,
             )?)),
             JoinType::RightAnti => Ok(Box::new(AntiRightHashJoin::create(
+                &settings,
+                self.function_ctx.clone(),
+                self.hash_method.clone(),
+                self.desc.clone(),
+                basic_state,
+            )?)),
+            JoinType::Full => Ok(Box::new(OuterFullHashJoin::create(
                 &settings,
                 self.function_ctx.clone(),
                 self.hash_method.clone(),

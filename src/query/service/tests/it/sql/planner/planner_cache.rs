@@ -353,3 +353,125 @@ async fn test_planner_cache_reuses_plans_for_other_literals() -> Result<()> {
     }
     Ok(())
 }
+
+// A statement that reads CTEs, views, or functions the binder rewrites, such as `coalesce`, is
+// cached, and is cached again once a table or a view it reads changes. That a changed table or
+// view is read is checked in `20_0020_planner_cache.test`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_planner_cache_caches_ctes_and_views() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+    for sql in [
+        format!("CREATE TABLE {db}.t (n INT)"),
+        format!("INSERT INTO {db}.t VALUES (1), (2)"),
+        format!("CREATE VIEW {db}.v AS SELECT n FROM {db}.t WHERE n > 0"),
+        format!("CREATE VIEW {db}.vv AS SELECT n FROM {db}.v"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    let statements = [
+        format!("WITH c AS (SELECT n FROM {db}.t) SELECT n FROM c"),
+        // A CTE read twice is materialized.
+        format!("WITH c AS (SELECT n FROM {db}.t) SELECT a.n FROM c AS a JOIN c AS b ON a.n = b.n"),
+        format!("SELECT n FROM {db}.v"),
+        format!("SELECT n FROM {db}.vv"),
+        format!("WITH c AS (SELECT n FROM {db}.v) SELECT n FROM c"),
+        // The plan does not read the view of an unused CTE.
+        format!("WITH u AS (SELECT n FROM {db}.v) SELECT n FROM {db}.t"),
+        format!("SETTINGS (max_threads = 2) WITH c AS (SELECT n FROM {db}.t) SELECT n FROM c"),
+        format!(
+            "WITH RECURSIVE r AS (SELECT max(n) AS n FROM {db}.t \
+             UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r"
+        ),
+        format!("SELECT n, coalesce(nullif(n, 1), 0) FROM {db}.t"),
+    ];
+    let changes = [
+        None,
+        Some(format!("INSERT INTO {db}.t VALUES (3)")),
+        Some(format!(
+            "CREATE OR REPLACE VIEW {db}.v AS SELECT n + 10 AS n FROM {db}.t"
+        )),
+    ];
+    for (step, change) in changes.iter().enumerate() {
+        if let Some(change) = change {
+            fixture.execute_command(change).await?;
+        }
+        for sql in &statements {
+            let root = plan_root(&fixture, sql).await?;
+            assert!(
+                Arc::ptr_eq(&root, &plan_root(&fixture, sql).await?),
+                "{sql} must be cached at step {step}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// A plan is reused only while the names of the statement are the tables it was planned with, and
+// holds those names, which the access check reads. What such a statement returns is tested by
+// `20_0020_planner_cache.test`; whether the plan is reused, and its names, show only here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_planner_cache_reuses_plans_for_the_same_tables() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    for sql in [
+        "CREATE DATABASE pc_a",
+        "CREATE DATABASE pc_b",
+        "CREATE TABLE pc_a.t (n INT)",
+        "CREATE TABLE pc_b.t (n INT)",
+        "INSERT INTO pc_a.t VALUES (1)",
+        "INSERT INTO pc_b.t VALUES (2)",
+        "USE pc_a",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+
+    // Planned in `pc_a`: a statement that names its tables in full, and one that does not.
+    let qualified = "SELECT n FROM pc_a.t";
+    let unqualified = "SELECT n FROM t";
+    let mut cached = Vec::new();
+    for sql in [qualified, unqualified] {
+        let root = plan_root(&fixture, sql).await?;
+        assert!(
+            Arc::ptr_eq(&root, &plan_root(&fixture, sql).await?),
+            "{sql} must be cached"
+        );
+        cached.push(root);
+    }
+
+    // Another database has its own plan of the unqualified name, and takes away neither.
+    fixture.execute_command("USE pc_b").await?;
+    assert!(Arc::ptr_eq(
+        &cached[0],
+        &plan_root(&fixture, qualified).await?
+    ));
+    let other = plan_root(&fixture, unqualified).await?;
+    assert!(!Arc::ptr_eq(&cached[1], &other));
+    let cte = "WITH t AS (SELECT n FROM pc_a.t) SELECT n FROM t";
+    assert!(
+        Arc::ptr_eq(
+            &plan_root(&fixture, cte).await?,
+            &plan_root(&fixture, cte).await?
+        ),
+        "{cte} must be cached"
+    );
+    fixture.execute_command("USE pc_a").await?;
+    assert!(Arc::ptr_eq(
+        &cached[1],
+        &plan_root(&fixture, unqualified).await?
+    ));
+
+    // The table of a renamed database keeps its id and its metadata.
+    fixture
+        .execute_command("ALTER DATABASE pc_a RENAME TO pc_c")
+        .await?;
+    fixture.execute_command("USE pc_c").await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let (plan, _) = Planner::new(ctx).plan_sql(unqualified).await?;
+    let Plan::Query { metadata, .. } = plan else {
+        panic!("expected a query plan for {unqualified}");
+    };
+    assert_eq!(metadata.read().table(0).database(), "pc_c");
+    Ok(())
+}

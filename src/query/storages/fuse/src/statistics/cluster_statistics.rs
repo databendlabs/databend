@@ -236,6 +236,14 @@ impl ClusterStatsGenerator {
         matches!(self.layout, ClusterStatsLayout::Hilbert)
     }
 
+    pub fn stats_keys(&self) -> &[ClusterStatsKey] {
+        &self.stats_keys
+    }
+
+    pub fn matches_origin_cluster_key(&self, origin_stats: Option<&ClusterStatistics>) -> bool {
+        origin_stats.is_some_and(|s| s.cluster_key_id == self.cluster_key_id)
+    }
+
     /// Physical offsets of the two evaluated Hilbert dimensions.
     pub fn hilbert_dimension_offsets(&self) -> Result<[usize; HILBERT_CLUSTER_DIMENSIONS]> {
         if !self.is_hilbert() {
@@ -682,9 +690,9 @@ pub(crate) fn calculate_block_depths(
 
 #[derive(Clone)]
 pub(crate) struct PreparedClusterKeyExpr {
-    expr: Expr<usize>,
-    data_type: DataType,
-    column_refs: Vec<(usize, DataType, Vec<ColumnId>)>,
+    pub(crate) expr: Expr<usize>,
+    pub(crate) data_type: DataType,
+    pub(crate) column_refs: Vec<(usize, DataType, Vec<ColumnId>)>,
 }
 
 pub(crate) fn prepare_cluster_key_exprs(

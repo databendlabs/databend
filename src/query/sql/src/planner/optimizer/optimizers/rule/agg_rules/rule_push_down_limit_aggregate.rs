@@ -25,14 +25,12 @@ use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::optimizer::optimizers::rule::scan_order::push_down_scan_order;
 use crate::plans::Aggregate;
-use crate::plans::Limit;
 use crate::plans::Operator;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
 use crate::plans::ScalarItem;
 use crate::plans::Sort;
 use crate::plans::SortItem;
-use crate::plans::TopN;
 
 /// Input:  Limit | Sort | TopN
 ///           \
@@ -74,7 +72,9 @@ impl RulePushDownRankLimitAggregate {
         s_expr: &SExpr,
         state: &mut TransformResult,
     ) -> databend_common_exception::Result<()> {
-        let limit: Limit = s_expr.plan().clone().try_into()?;
+        let RelOperator::Limit(limit) = s_expr.plan() else {
+            return Ok(());
+        };
         let Some(mut count) = limit.limit else {
             return Ok(());
         };
@@ -83,7 +83,9 @@ impl RulePushDownRankLimitAggregate {
             return Ok(());
         }
         let agg = s_expr.unary_child();
-        let mut agg_limit: Aggregate = agg.plan().clone().try_into()?;
+        let RelOperator::Aggregate(agg_limit) = agg.plan() else {
+            return Ok(());
+        };
 
         // The rank limit drops rows of the groups that rank after `count`, so only the first
         // `count` groups by all the group keys are whole. With aggregate functions, the sort
@@ -114,7 +116,10 @@ impl RulePushDownRankLimitAggregate {
         // The scans below can prune by the runtime rank-limit boundary on the first key.
         let aggregate_input = push_down_scan_order(agg.unary_child(), &rank_items)
             .map_or_else(|| agg.unary_child_arc(), Arc::new);
-        agg_limit.rank_limit = Some((rank_items, count));
+        let agg_limit = Aggregate {
+            rank_limit: Some((rank_items, count)),
+            ..agg_limit.clone()
+        };
 
         let agg = aggregate_input.ref_build_unary(agg_limit);
         let mut result = if sort_items.is_empty() {
@@ -139,12 +144,9 @@ impl RulePushDownRankLimitAggregate {
         s_expr: &SExpr,
         state: &mut TransformResult,
     ) -> databend_common_exception::Result<()> {
-        let (order_items, order_limit): (Vec<SortItem>, Option<usize>) = match s_expr.plan() {
-            RelOperator::Sort(sort) => (sort.items.clone(), sort.limit),
-            RelOperator::TopN(top_n) => {
-                let top_n: TopN = top_n.clone();
-                (top_n.items.clone(), Some(top_n.candidate_count()))
-            }
+        let (order_items, order_limit): (&[SortItem], Option<usize>) = match s_expr.plan() {
+            RelOperator::Sort(sort) => (&sort.items, sort.limit),
+            RelOperator::TopN(top_n) => (&top_n.items, Some(top_n.candidate_count())),
             _ => return Ok(()),
         };
         let mut has_eval_scalar = false;
@@ -161,7 +163,9 @@ impl RulePushDownRankLimitAggregate {
             return Ok(());
         };
 
-        let mut agg_limit: Aggregate = agg_limit_expr.plan().clone().try_into()?;
+        let RelOperator::Aggregate(agg_limit) = agg_limit_expr.plan() else {
+            return Ok(());
+        };
 
         let is_order_subset = order_items
             .iter()
@@ -187,7 +191,7 @@ impl RulePushDownRankLimitAggregate {
         // group keys so that each rank identifies exactly one group. A repeated ORDER BY
         // column is redundant after its first occurrence, so keep only the first one.
         let mut sort_items: Vec<SortItem> = Vec::with_capacity(agg_limit.group_items.len());
-        for order_item in &order_items {
+        for order_item in order_items {
             if !sort_items.iter().any(|k| k.index == order_item.index) {
                 sort_items.push(order_item.clone());
             }
@@ -213,17 +217,25 @@ impl RulePushDownRankLimitAggregate {
             });
         }
 
-        let mut order_plan = s_expr.plan().clone();
-        if break_ties {
+        let with_tie_breakers;
+        let s_expr = if break_ties {
+            let mut order_plan = s_expr.plan().clone();
             let tie_breakers = sort_items[ordered..].iter().cloned();
             match &mut order_plan {
                 RelOperator::Sort(sort) => sort.items.extend(tie_breakers),
                 RelOperator::TopN(top_n) => top_n.items.extend(tie_breakers),
                 _ => {}
             }
-        }
+            with_tie_breakers = s_expr.replace_plan(order_plan);
+            &with_tie_breakers
+        } else {
+            s_expr
+        };
 
-        agg_limit.rank_limit = Some((sort_items.clone(), limit));
+        let agg_limit = Aggregate {
+            rank_limit: Some((sort_items.clone(), limit)),
+            ..agg_limit.clone()
+        };
 
         // The group keys also let the scans below, including every branch of a
         // UNION ALL, prune by the runtime rank-limit boundary on the first key.
@@ -232,7 +244,6 @@ impl RulePushDownRankLimitAggregate {
             .flatten()
             .map_or_else(|| agg_limit_expr.unary_child_arc(), Arc::new);
         let agg = aggregate_input.ref_build_unary(agg_limit);
-        let s_expr = s_expr.replace_plan(order_plan);
         let mut result = if has_eval_scalar {
             let eval_scalar = s_expr.unary_child().replace_children(vec![Arc::new(agg)]);
             s_expr.replace_children(vec![Arc::new(eval_scalar)])

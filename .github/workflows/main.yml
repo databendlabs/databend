@@ -48,9 +48,8 @@ jobs:
       runner_arch: ARM64
       license_type: enterprise
       telemetry_source: "ci-main"
-      # Same opt-level as the aarch64 build in release.yml, so every merge warms the
-      # sccache entries the weekly Release reads (keys include opt-level).
-      release_opt_level: "3"
+      # Selective ThinLTO (`databend-rustc-wrapper`) unifies per-tier optimization flags
+      # across main.yml, cloud.yml, and release.yml so every merge warms sccache for all.
 
   # macOS safety net: PRs only run this for platform-sensitive paths, so
   # every merge is checked here. Not a gate; failures surface as a red Main run.

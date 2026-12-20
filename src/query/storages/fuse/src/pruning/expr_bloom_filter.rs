@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::sbbf::Sbbf;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
@@ -30,6 +31,7 @@ impl<'a> ExprBloomFilter<'a> {
     }
 
     pub fn apply(&self, column: Column) -> Result<MutableBitmap> {
+        GlobalIORuntime::debug_assert_not_on_io_runtime("runtime bloom filter apply");
         let hashes = bloom_hashes(column.remove_nullable())?;
         Ok(self.filter.check_hash_batch(&hashes))
     }
@@ -95,7 +97,7 @@ mod tests {
     fn test_bloom_hashes_of_encoded_columns() {
         // Several chunks, the last one partial.
         let rows = ENCODED_HASH_CHUNK * 2 + 17;
-        let ints = Int64Type::from_data((0..rows as i64).map(|i| 1_000_000 + i * 7).collect());
+        let ints = Int64Type::from_data((0..rows as i64).map(|i| 1_000_000 + i * 7));
         let encoded = ForColumn::try_encode(&ints).unwrap();
         assert_same_hashes(ints, EncodedColumn::For(encoded));
 

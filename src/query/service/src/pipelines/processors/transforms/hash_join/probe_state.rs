@@ -57,8 +57,8 @@ pub struct ProbeState {
     pub(crate) func_ctx: FunctionContext,
     // The `row_state` is used to record whether a row in probe input is matched.
     pub(crate) row_state: Option<Vec<usize>>,
-    // The row_state_indexes[idx] = i records the row_state[i] has been increased 1 by the idx,
-    // if idx is filtered by other conditions, we will set row_state[idx] = row_state[idx] - 1.
+    // The row_state_indexes[idx] = i records that the matched row idx comes from probe row i.
+    // If the matched row idx passes other conditions, row_state[i] is set to 1.
     // Safe to unwrap.
     pub(crate) row_state_indexes: Option<Vec<usize>>,
     // The `probe_unmatched_indexes` is used to store unmatched keys index of input.

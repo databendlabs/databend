@@ -37,6 +37,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::schema::Constraint;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_pipeline::sources::AsyncSourcer;
+use databend_common_pipeline::sources::SyncSourcer;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 #[cfg(feature = "storage-stage")]
 use databend_common_pipeline_transforms::columns::TransformAddConstColumns;
@@ -68,6 +69,7 @@ use crate::interpreters::HookOperator;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterPtr;
 use crate::interpreters::common::build_update_stream_reqs;
+use crate::interpreters::common::requires_local_write;
 use crate::physical_plans::AggregateFinal;
 use crate::physical_plans::ConstantTableScan;
 use crate::physical_plans::DistributedInsertSelect;
@@ -178,6 +180,7 @@ pub fn build_insert_select_physical_plan(
     let input_prepared = input_prepared || needs_pk_route;
 
     if table.support_distributed_insert()
+        && !requires_local_write(&table_info)
         && let Some(exchange) = Exchange::from_physical_plan(&select_plan)
         && exchange.kind == FragmentKind::Merge
     {
@@ -526,7 +529,7 @@ impl Interpreter for InsertInterpreter {
                     build_res.main_pipeline.add_source(
                         |output| {
                             let inner = ValueSource::new(rows.clone(), self.plan.dest_schema());
-                            AsyncSourcer::create(self.ctx.get_scan_progress(), output, inner)
+                            SyncSourcer::create(self.ctx.get_scan_progress(), output, inner)
                         },
                         1,
                     )?;
@@ -595,7 +598,8 @@ impl Interpreter for InsertInterpreter {
                     let select_schema = plan.schema();
                     let insert_schema = self.plan.dest_schema();
                     let cast_needed = self.check_schema_cast(plan)?;
-                    let distributed = self.ctx.get_cluster().get_nodes().len() > 1;
+                    let distributed = self.ctx.get_cluster().get_nodes().len() > 1
+                        && !requires_local_write(table1.get_table_info());
                     let (select_plan, input_prepared) = if distributed {
                         if table1.support_distributed_insert()
                             && let Some(exchange) = Exchange::from_physical_plan(&select_plan)
@@ -698,15 +702,13 @@ impl Interpreter for InsertInterpreter {
                 }
             };
             if !table_constraints.is_empty() {
-                build_res
-                    .main_pipeline
-                    .try_add_async_accumulating_transformer(|| {
-                        Ok(TransformConstraintVerify::new(
-                            table_constraints.clone(),
-                            self.ctx.get_function_context()?,
-                            table.name().to_string(),
-                        ))
-                    })?;
+                build_res.main_pipeline.try_add_transformer(|| {
+                    Ok(TransformConstraintVerify::new(
+                        table_constraints.clone(),
+                        self.ctx.get_function_context()?,
+                        table.name().to_string(),
+                    ))
+                })?;
             }
 
             PipelineBuilder::build_append2table_with_commit_pipeline(

@@ -295,7 +295,20 @@ pub(super) fn visit_raw_jsonb_object_paths_bounded(
         max_paths,
         weight,
     };
-    RawJsonb::new(row_bytes).visit_leaf_paths(Some(ROOT_NODE_ID), &mut counter)
+    let raw = RawJsonb::new(row_bytes);
+    let is_container = matches!(raw.is_object(), Ok(true)) || matches!(raw.is_array(), Ok(true));
+    match raw.visit_leaf_paths(Some(ROOT_NODE_ID), &mut counter) {
+        // The root is not readable as JSONB, which leaves `trie`/`counts`
+        // untouched. Fall back via `jsonb::from_slice` (e.g. legacy UTF-8 text
+        // JSON rows), keeping path-statistics extraction aligned with
+        // `VirtualColumnBuilder`'s canonicalization fallback.
+        Err(_) if !is_container => {
+            let canonical =
+                canonicalize_noncanonical_jsonb(row_bytes).ok_or(jsonb::Error::InvalidJsonb)?;
+            RawJsonb::new(&canonical).visit_leaf_paths(Some(ROOT_NODE_ID), &mut counter)
+        }
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -542,5 +555,42 @@ mod tests {
             trie.clear();
             assert_eq!(trie.num_paths(), 0);
         }
+    }
+
+    #[test]
+    fn test_bounded_path_walker_falls_back_on_raw_text_json() {
+        let mut trie = JsonbPathTrie::default();
+        let mut counts = Vec::new();
+        let mut complete = true;
+
+        visit_raw_jsonb_object_paths_bounded(
+            br#"  {"a": 1, "nested": {"b": "x"}}"#,
+            &mut trie,
+            &mut counts,
+            &mut complete,
+            16,
+            2,
+        )
+        .unwrap();
+        assert!(complete);
+        assert_eq!(trie.num_paths(), 2);
+        assert_eq!(counts, vec![2, 2]);
+        let mut paths = vec![trie.canonical_path(0), trie.canonical_path(1)];
+        paths.sort();
+        assert_eq!(paths, vec!["a".to_string(), "nested.b".to_string()]);
+
+        assert!(
+            visit_raw_jsonb_object_paths_bounded(
+                b"{not valid json",
+                &mut trie,
+                &mut counts,
+                &mut complete,
+                16,
+                1,
+            )
+            .is_err()
+        );
+        assert_eq!(trie.num_paths(), 2);
+        assert_eq!(counts, vec![2, 2]);
     }
 }

@@ -428,7 +428,7 @@ error:
   | ^^^^^^^^^^^^^^^^^^^^^^^^ no function matches signature `regexp_like(String, Int64)`, you might need to add explicit type casts.
 
 candidate functions:
-  regexp_like(String, String) :: Boolean  : unable to unify `Int64` with `String`
+  regexp_like(String, String) :: Boolean
 
 
 

@@ -64,6 +64,8 @@ pub use fuse_time_travel_size::FuseTimeTravelSize;
 pub use fuse_time_travel_size::FuseTimeTravelSizeFunc;
 pub use fuse_vacuum_drop_aggregating_index::FuseVacuumDropAggregatingIndex;
 pub use fuse_vacuum_drop_inverted_index::FuseVacuumDropInvertedIndex;
+pub use fuse_vacuum_drop_inverted_index::VacuumedDroppedIndex;
+pub use fuse_vacuum_drop_inverted_index::vacuum_dropped_table_indexes;
 pub use fuse_vacuum_temporary_table::FuseVacuumTemporaryTable;
 pub use fuse_vacuum_temporary_table::vacuum_inactive_temp_tables;
 pub use fuse_virtual_column_block_meta::FuseVirtualColumnBlockMetaFunc;

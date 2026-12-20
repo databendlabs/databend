@@ -18,6 +18,7 @@ pub mod block_reader_merge_io;
 mod block_reader_merge_io_async;
 mod block_reader_parquet_deserialize;
 pub mod parquet;
+mod stored_column_fallback;
 
 pub use block_reader::BlockReadContext;
 pub use block_reader::BlockReader;
@@ -30,7 +31,10 @@ pub use low_level_block_reader::FuseLowLevelColumnReader;
 pub use low_level_block_reader::FuseLowLevelDataReader;
 pub use low_level_block_reader::FuseLowLevelFullRowReader;
 pub use parquet::FieldLevelsCache;
+pub use parquet::PageCut;
+pub use parquet::PageHeader;
 pub(crate) use parquet::ParquetBatches;
 pub use parquet::RowSelection;
 pub use parquet::column_chunks_to_record_batch;
+pub use parquet::cut_page;
 mod low_level_block_reader;
