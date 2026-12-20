@@ -36,7 +36,7 @@ Databend replaces separate OLAP, search, and ETL clusters with a single stateles
 | **[Analytics & Hybrid Search](https://docs.databend.com/guides/query)** | Vectorized MPP SQL, BM25 full-text search, HNSW vector search, `VARIANT` JSON, and Geo on one copy of data. |
 | **[Built-in Incremental ETL](https://docs.databend.com/guides/pipelines)** | Bulk ingestion (`Stage` + `COPY INTO`) and transactional change pipelines (`Stream` + `Task` + `Dynamic Table`) without external orchestrators. |
 | **[Zero-Copy Agent Sandboxes](https://docs.databend.com/guides/data-management/zero-copy-clone)** | Instant `CREATE TABLE ... CLONE`, atomic `SWAP WITH` promotion, and Time Travel (`AT`) so agents test mutations without touching production. |
-| **[Security & SQL Auditability](https://docs.databend.com/guides/security)** | RBAC, clone-inherited column masking and row policies, OS-sandboxed Python/WASM UDFs with SQL egress rules, and `system_history` audit logs. |
+| **[Security & SQL Auditability](https://docs.databend.com/guides/security)** | RBAC, clone-inherited column masking and row policies, OS-sandboxed Python UDFs with SQL egress rules, and `system_history` audit logs. |
 
 ![Databend Architecture](https://github.com/user-attachments/assets/288dea8d-0243-4c45-8d18-d4d402b08075)
 
