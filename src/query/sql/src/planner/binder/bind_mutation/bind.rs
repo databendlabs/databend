@@ -299,6 +299,7 @@ impl Binder {
             matched_evaluators,
             unmatched_evaluators,
             target_table_index,
+            target_scan_id,
             target_field_symbols,
             strategy: mutation_strategy.clone(),
             distributed: false,

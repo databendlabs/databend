@@ -48,7 +48,6 @@ use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::schema::types::ColumnPath;
 
 use super::block_patch::patch_column;
-use super::block_patch::same_value;
 use crate::io::WriteSettings;
 use crate::io::read::DATA_PAGE;
 use crate::io::read::DATA_PAGE_V2;
@@ -338,7 +337,7 @@ pub(super) fn col_nulls(col: &Column) -> i64 {
 ///
 /// Each page containing at least one offset in `updated_offsets` is decompressed AT MOST ONCE:
 /// 1. Only the `updated_offsets` falling inside that page are probed from the decompressed page in
-///    memory and compared with `new_values` via [`same_value`].
+///    memory and compared with `new_values` via [`ScalarRef::same_stored_value`].
 /// 2. Clean pages (all matched rows equal) are NOT decoded in full or re-compressed; their raw
 ///    compressed bytes are stitched zero-copy.
 /// 3. Dirty pages are decoded from the already-decompressed in-memory page (zero second
@@ -435,7 +434,7 @@ pub(super) fn inspect_and_splice_non_dict_column(
         let mut dirty_in_page: Vec<(u32, u32)> = Vec::new();
         for (j, u) in upd_range.clone().enumerate() {
             let same = match (probed.index(j), new_values.index(u)) {
-                (Some(old), Some(new)) => same_value(old, new),
+                (Some(old), Some(new)) => old.same_stored_value(&new),
                 _ => false,
             };
             if !same {
@@ -533,7 +532,7 @@ pub(super) fn splice_from_patched_column(
         let page_dirty = upd_range.into_iter().any(|u| {
             let off = updated_offsets[u] as usize;
             match (old_entry.index(off), new_vals.index(u)) {
-                (Some(old), Some(new)) => !same_value(old, new),
+                (Some(old), Some(new)) => !old.same_stored_value(&new),
                 _ => true,
             }
         });

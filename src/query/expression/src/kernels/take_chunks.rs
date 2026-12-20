@@ -88,8 +88,12 @@ impl DataBlock {
                 }
 
                 if let Some((scalar, data_type, _)) = entries[0].as_const() {
-                    let all_same_scalar =
-                        entries.iter().copied().map(BlockEntry::value).all_equal();
+                    let s0 = scalar.as_ref();
+                    let all_same_scalar = entries[1..].iter().all(|entry| {
+                        entry
+                            .as_scalar()
+                            .is_some_and(|s| s0.same_stored_value(&s.as_ref()))
+                    });
                     if all_same_scalar {
                         return BlockEntry::new_const_column(
                             data_type.clone(),

@@ -38,6 +38,7 @@ mod map;
 
 mod obfuscator;
 mod other;
+mod stored_value_eq;
 mod string;
 mod string_multi_args;
 mod topk_count;
@@ -71,6 +72,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     boolean::register(registry);
     control::register(registry);
     comparison::register(registry);
+    stored_value_eq::register(registry);
     dt_func::datetime::register(registry);
     math_func::math::register(registry);
     map::register(registry);
