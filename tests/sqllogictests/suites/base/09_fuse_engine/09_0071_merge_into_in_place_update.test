@@ -1163,5 +1163,24 @@ FROM
 ----
 1
 
+## A nullable 1-field Tuple holding `(NULL)` has leaf `null_count == row_count`, which is NOT a
+## top-level NULL tuple: assigning SQL `NULL` must still replace `(NULL)` with `NULL`.
+statement ok
+CREATE OR REPLACE TABLE tup1_null (id INT NOT NULL, c TUPLE(x INT NULL) NULL)
+
+statement ok
+INSERT INTO tup1_null VALUES (1, (NULL)), (2, (NULL))
+
+query I
+MERGE INTO tup1_null t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET c = NULL
+----
+1
+
+query IBB
+SELECT id, c IS NULL, c IS NOT NULL FROM tup1_null ORDER BY id
+----
+1 1 0
+2 0 1
+
 statement ok
 DROP DATABASE test_in_place_update

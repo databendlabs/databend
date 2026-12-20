@@ -37,6 +37,7 @@ use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::DataType;
@@ -240,8 +241,15 @@ impl InPlacePatchShared {
         for (i, field) in stored_schema.fields.iter().enumerate() {
             single_field_levels.push(block_reader.single_field_levels(i)?);
             let leaves = block_reader.field_leaves(i);
-            let is_single_non_repeated =
-                leaves.len() == 1 && !leaves[0].1 && leaves[0].0 == field.column_id();
+            let is_single_non_repeated = !matches!(
+                field.data_type().remove_nullable(),
+                TableDataType::Tuple { .. }
+                    | TableDataType::Array(_)
+                    | TableDataType::Map(_)
+                    | TableDataType::Vector(_)
+            ) && leaves.len() == 1
+                && !leaves[0].1
+                && leaves[0].0 == field.column_id();
             field_leaf_info.push((leaves, is_single_non_repeated));
             let encoder = if is_single_non_repeated {
                 let props = build_non_dict_page_props(&block_builder.write_settings, field);

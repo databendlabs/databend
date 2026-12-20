@@ -137,6 +137,17 @@ fn scalar_matches_exact_ordered_type(scalar: &Scalar, inner_dt: &DataType) -> bo
     }
 }
 
+/// Whether `dt` is a top-level non-nested nullable column whose leaf `ColumnStatistics.null_count`
+/// counts nulls of the column itself (excluding `Tuple` / `Array` / `Map` / `Vector`, where a
+/// single leaf's `null_count` counts inner field/element nulls such as `tuple(NULL)`).
+fn is_top_level_nullable_scalar(dt: &DataType) -> bool {
+    dt.is_nullable()
+        && !matches!(
+            dt.remove_nullable(),
+            DataType::Tuple(_) | DataType::Array(_) | DataType::Map(_) | DataType::Vector(_)
+        )
+}
+
 /// Whether `old_st` proves every row in the block holds the exact non-null value `old_st.min`.
 fn is_exact_const_stat(
     dt: &DataType,
@@ -472,7 +483,7 @@ pub(super) fn try_patch_turbo(
         if *is_single {
             let col_id = leaves[0].0;
             if let Some(old_st) = block_meta.col_stats.get(&col_id) {
-                if dt.is_nullable() && old_st.null_count == origin_num_rows as u64 {
+                if is_top_level_nullable_scalar(dt) && old_st.null_count == origin_num_rows as u64 {
                     before_on_updated.insert(
                         pos,
                         BlockEntry::new_const_column(dt.clone(), Scalar::Null, updated_len),
@@ -1349,5 +1360,13 @@ mod tests {
             &dec_st,
             &empty_trunc
         ));
+
+        // 5. Nullable 1-field Tuple must NOT be treated as top-level all-NULL from leaf stats.
+        let nullable_tup1 =
+            DataType::Nullable(Box::new(DataType::Tuple(vec![DataType::Nullable(
+                Box::new(DataType::Number(NumberDataType::Int32)),
+            )])));
+        assert!(!is_top_level_nullable_scalar(&nullable_tup1));
+        assert!(is_top_level_nullable_scalar(&i64_dt));
     }
 }
