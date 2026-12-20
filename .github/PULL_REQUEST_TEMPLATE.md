@@ -5,10 +5,10 @@ I hereby agree to the terms of the CLA available at: https://docs.databend.com/d
 <!--
 Keep Summary concise and scannable (up to 3 compact blocks; no walls of prose):
 1. 1-2 sentence lead-in or 2-4 single-line bullets stating What & Why (do NOT narrate the diff file-by-file).
-2. Minimal synthetic SQL example, or a pure operator-flow ASCII diagram (`main` vs `this PR`) when plans/pipelines/storage flow change.
+2. Optional minimal synthetic SQL, or `Execution Paths (main vs this PR)` ASCII diagram (short `OpA -> OpB` stage tokens only in `<= 12` lines; NO sentences, `Step N:` prose, or long parenthetical descriptions; omit if topology is unchanged).
 3. Compact `main` vs `This PR` table for behavior diffs or real-S3 benchmark + non-regression metrics.
 
-Do NOT add `Key Changes` / `Subsystems` / `Validation` / `Test Plan` sections, model transcripts, logs, stack traces, leftover placeholders, or customer/internal identifiers.
+Do NOT add `Key Changes` / `Subsystems` / `Validation` / `Test Plan` sections, long prose inside diagrams, model transcripts, logs, stack traces, leftover placeholders, or customer/internal identifiers.
 The automated PR Assistant checks reject bloated, repetitive, or template-placeholder descriptions.
 
 - fixes: #[Link the issue here]
