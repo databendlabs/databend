@@ -12,31 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod block_patch;
-mod bloom_splice;
-mod cluster_order;
 mod cow_pipeline;
 mod delete_by_expr_mutator;
-mod in_place_pipeline;
+mod in_place;
 mod matched_mutator;
 mod matched_ops;
 mod merge_into_split_mutator;
-mod parquet_splice;
 mod split_by_expr_mutator;
-mod turbo_patch;
 mod update_by_expr_mutator;
 mod utils;
-pub(crate) use block_patch::BlockPatch;
-pub(crate) use block_patch::EvaluatedPatchDelta;
-pub use block_patch::InPlaceUpdateSpec;
-pub(crate) use block_patch::PatchSpec;
-pub(crate) use block_patch::PatchedBlock;
-pub(crate) use block_patch::PayloadDeletePrecheck;
-pub(crate) use block_patch::is_runs_covering_full_block;
-pub(crate) use block_patch::multiple_source_rows_matched;
-pub(crate) use block_patch::row_ids;
-pub(crate) use block_patch::row_offsets;
-pub(crate) use block_patch::split_runs;
+
 pub(crate) use cow_pipeline::BatchCompletion;
 #[cfg(test)]
 pub(crate) use cow_pipeline::ByteBudget;
@@ -51,10 +36,19 @@ pub use cow_pipeline::compute_in_place_upload_width;
 pub use cow_pipeline::compute_matched_prefetch_width;
 pub use cow_pipeline::compute_matched_upload_width;
 pub use delete_by_expr_mutator::DeleteByExprMutator;
-pub use in_place_pipeline::BlockPatchTask;
-pub use in_place_pipeline::InPlacePatchShared;
-pub(crate) use in_place_pipeline::InPlacePrefetchedBlock;
-pub(crate) use in_place_pipeline::InPlacePrefetchedTask;
+pub use in_place::BlockPatchTask;
+pub(crate) use in_place::EvaluatedPatchDelta;
+pub use in_place::InPlacePatchShared;
+pub(crate) use in_place::InPlacePrefetchedBlock;
+pub(crate) use in_place::InPlacePrefetchedTask;
+pub use in_place::InPlaceUpdateSpec;
+pub(crate) use in_place::PatchSpec;
+pub(crate) use in_place::PayloadDeletePrecheck;
+pub(crate) use in_place::is_runs_covering_full_block;
+pub(crate) use in_place::multiple_source_rows_matched;
+pub(crate) use in_place::row_ids;
+pub(crate) use in_place::row_offsets;
+pub(crate) use in_place::split_runs;
 pub use matched_mutator::MatchedAggregator;
 pub use matched_mutator::MatchedAggregatorConfig;
 pub(crate) use matched_ops::MatchedOps;

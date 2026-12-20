@@ -37,18 +37,23 @@ use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_expression::types::DataType;
 use databend_common_metrics::storage::*;
 use databend_common_sql::StreamContext;
 use databend_common_storage::MutationStatus;
+use databend_storages_common_blocks::ParquetAssemblePlan;
+use databend_storages_common_blocks::SingleLeafEncoder;
+use databend_storages_common_blocks::build_parquet_writer_properties;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_index::filters::BlockFilter;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::Versioned;
 use itertools::Itertools;
 use opendal::Buffer;
@@ -58,20 +63,21 @@ use parquet::arrow::FieldLevels;
 use parquet::file::properties::WriterPropertiesPtr;
 use tokio::sync::OnceCell;
 
+use super::super::cow_pipeline::BatchCompletion;
+use super::super::cow_pipeline::ByteBudget;
+use super::super::cow_pipeline::ByteBudgetPermit;
+use super::super::cow_pipeline::MatchedBlockUploadTask;
+use super::super::cow_pipeline::compute_in_place_prefetch_width;
+use super::super::cow_pipeline::compute_in_place_upload_width;
+use super::super::cow_pipeline::impl_stage_meta;
+use super::super::cow_pipeline::is_remote_object_storage;
+use super::super::cow_pipeline::limit_matched_io_operator;
 use super::BlockPatch;
 use super::EvaluatedPatchDelta;
 use super::PatchSpec;
 use super::PatchedBlock;
 use super::block_patch::start_prefix;
-use super::cow_pipeline::BatchCompletion;
-use super::cow_pipeline::ByteBudget;
-use super::cow_pipeline::ByteBudgetPermit;
-use super::cow_pipeline::MatchedBlockUploadTask;
-use super::cow_pipeline::compute_in_place_prefetch_width;
-use super::cow_pipeline::compute_in_place_upload_width;
-use super::cow_pipeline::impl_stage_meta;
-use super::cow_pipeline::is_remote_object_storage;
-use super::cow_pipeline::limit_matched_io_operator;
+use super::bloom_splice::BloomSplicePlan;
 use super::parquet_splice::build_non_dict_page_props;
 use super::turbo_patch::TurboPatchOutcome;
 use super::turbo_patch::try_patch_turbo;
@@ -137,11 +143,14 @@ pub struct InPlacePatchShared {
     pub(super) upload_operator: Operator,
     pub(super) stored_schema: TableSchemaRef,
     pub(super) arrow_schema: Arc<Schema>,
+    pub(super) assemble_plan: ParquetAssemblePlan,
+    pub(super) base_writer_props: WriterPropertiesPtr,
+    pub(super) bloom_splice_plan: BloomSplicePlan,
     pub(crate) stored_types: Vec<DataType>,
     pub(super) single_field_levels: Vec<FieldLevels>,
     /// Per stored field: `(leaf_column_ids_with_repeated_flag, is_single_non_repeated_leaf)`.
     pub(super) field_leaf_info: Vec<(Vec<(ColumnId, bool)>, bool)>,
-    pub(super) non_dict_page_props: Vec<WriterPropertiesPtr>,
+    pub(super) single_leaf_encoders: Vec<Option<SingleLeafEncoder>>,
     /// Leaf column IDs of `stored_schema`, used to exclude dropped columns from single-file reads.
     schema_leaf_ids: HashSet<ColumnId>,
     turbo_eligible_table: bool,
@@ -180,7 +189,7 @@ impl InPlacePatchShared {
         };
         let prefetch_width = compute_in_place_prefetch_width(max_threads, max_io, is_remote) as u64;
         let upload_width = compute_in_place_upload_width(max_threads, max_io, is_remote) as u64;
-        let mem_cap = if max_mem > 0 { max_mem / 32 } else { u64::MAX };
+        let mem_cap = if max_mem > 0 { max_mem / 16 } else { u64::MAX };
         let per_task = if is_remote { 24 << 20 } else { 16 << 20 };
         let prefetch_budget_bytes = (prefetch_width * per_task)
             .min(mem_cap)
@@ -211,20 +220,44 @@ impl InPlacePatchShared {
             None
         };
         let arrow_schema = Arc::new(Schema::from(stored_schema.as_ref()));
+        let assemble_plan = ParquetAssemblePlan::try_new(&arrow_schema)?;
+        let ws = &block_builder.write_settings;
+        let base_writer_props = Arc::new(build_parquet_writer_properties(
+            ws.table_compression,
+            ws.enable_parquet_dictionary,
+            None::<&StatisticsOfColumns>,
+            None,
+            0,
+            &stored_schema,
+            ws.data_page_rows,
+            ws.data_page_bytes,
+            ws.string_dictionary_page_size,
+        ));
+        let bloom_splice_plan = BloomSplicePlan::try_new(&block_builder.bloom_columns_map)?;
         let num_fields = stored_schema.num_fields();
         let mut single_field_levels = Vec::with_capacity(num_fields);
         let mut field_leaf_info = Vec::with_capacity(num_fields);
-        let mut non_dict_page_props = Vec::with_capacity(num_fields);
+        let mut single_leaf_encoders = Vec::with_capacity(num_fields);
         for (i, field) in stored_schema.fields.iter().enumerate() {
             single_field_levels.push(block_reader.single_field_levels(i)?);
             let leaves = block_reader.field_leaves(i);
-            let is_single_non_repeated =
-                leaves.len() == 1 && !leaves[0].1 && leaves[0].0 == field.column_id();
+            let is_single_non_repeated = !matches!(
+                field.data_type().remove_nullable(),
+                TableDataType::Tuple { .. }
+                    | TableDataType::Array(_)
+                    | TableDataType::Map(_)
+                    | TableDataType::Vector(_)
+            ) && leaves.len() == 1
+                && !leaves[0].1
+                && leaves[0].0 == field.column_id();
             field_leaf_info.push((leaves, is_single_non_repeated));
-            non_dict_page_props.push(build_non_dict_page_props(
-                &block_builder.write_settings,
-                field,
-            ));
+            let encoder = if is_single_non_repeated {
+                let props = build_non_dict_page_props(&block_builder.write_settings, field);
+                SingleLeafEncoder::try_new(arrow_schema.fields()[i].clone(), props).ok()
+            } else {
+                None
+            };
+            single_leaf_encoders.push(encoder);
         }
         let turbo_eligible_table = stream_ctx.is_none()
             && !block_builder.column_group_file
@@ -261,10 +294,13 @@ impl InPlacePatchShared {
             upload_operator,
             stored_schema,
             arrow_schema,
+            assemble_plan,
+            base_writer_props,
+            bloom_splice_plan,
             stored_types,
             single_field_levels,
             field_leaf_info,
-            non_dict_page_props,
+            single_leaf_encoders,
             schema_leaf_ids,
             turbo_eligible_table,
             stream_ctx,

@@ -1047,5 +1047,140 @@ SELECT a, b FROM bf_narrow WHERE b = 'old_42_updated'
 ----
 42 old_42_updated
 
+## Wide in-place MERGE INTO covering:
+## - Single conditional UPDATE clause with fallible RHS (`1000 / s.denom` when `s.denom > 0`, while
+##   non-matching rows have `s.denom = 0`),
+## - All-NULL and exact-constant columns (`opt_var`, `site`),
+## - Out-of-range monotonic timestamp updates (`upd_ts`),
+## - Multi-page VARIANT column where matched rows touch every page while only one row modifies JSON.
+statement ok
+CREATE OR REPLACE TABLE wide_turbo (
+    id BIGINT NOT NULL,
+    site VARCHAR NOT NULL,
+    ver BIGINT NOT NULL,
+    ratio BIGINT,
+    upd_ts TIMESTAMP NOT NULL,
+    opt_var VARIANT,
+    attrs VARIANT
+)
+
+statement ok
+INSERT INTO wide_turbo
+SELECT
+    number,
+    'SITE_A',
+    10,
+    5,
+    to_timestamp(1700000000 + number),
+    NULL,
+    parse_json(concat('{"k":', to_string(number), ',"pad":"', repeat('x', 900), '"}'))
+FROM numbers(3000)
+ORDER BY number
+
+statement ok
+CREATE OR REPLACE TABLE wide_turbo_blocks AS SELECT DISTINCT _block_name AS name FROM wide_turbo
+
+statement ok
+CREATE OR REPLACE TABLE wide_turbo_snap_before AS SELECT bytes_uncompressed FROM fuse_snapshot('test_in_place_update', 'wide_turbo') LIMIT 1
+
+statement ok
+CREATE OR REPLACE TABLE wide_turbo_src (
+    id BIGINT NOT NULL,
+    site VARCHAR NOT NULL,
+    ver BIGINT NOT NULL,
+    denom BIGINT NOT NULL,
+    upd_ts TIMESTAMP NOT NULL,
+    opt_var VARIANT,
+    attrs VARIANT
+)
+
+statement ok
+INSERT INTO wide_turbo_src
+SELECT
+    number * 100 + 7,
+    'SITE_A',
+    CASE WHEN number = 0 THEN 5 ELSE 20 END,
+    CASE WHEN number = 0 THEN 0 ELSE 10 END,
+    to_timestamp(1800000000 + number),
+    CASE WHEN number = 15 THEN parse_json('{"extra":true}') ELSE NULL END,
+    CASE
+        WHEN number = 15 THEN parse_json(concat('{"k":1507,"pad":"UPDATED_1507"}'))
+        ELSE parse_json(concat('{"k":', to_string(number * 100 + 7), ',"pad":"', repeat('x', 900), '"}'))
+    END
+FROM numbers(30)
+
+query I
+MERGE INTO wide_turbo t
+USING wide_turbo_src s
+ON t.id = s.id
+WHEN MATCHED AND s.ver > t.ver AND s.denom > 0 THEN
+    UPDATE SET
+        site = s.site,
+        ver = s.ver,
+        ratio = (1000 / s.denom)::BIGINT,
+        upd_ts = s.upd_ts,
+        opt_var = s.opt_var,
+        attrs = s.attrs
+----
+29
+
+query BI
+SELECT
+    (SELECT count(DISTINCT _block_name) FROM wide_turbo) = (SELECT count(*) FROM wide_turbo_blocks),
+    count(*)
+FROM wide_turbo
+WHERE _block_name IN (SELECT name FROM wide_turbo_blocks)
+----
+1 0
+
+query IIIITTT
+SELECT
+    count(*),
+    sum(CASE WHEN ver = 20 THEN 1 ELSE 0 END),
+    sum(CASE WHEN ratio = 100 THEN 1 ELSE 0 END),
+    sum(CASE WHEN opt_var IS NOT NULL THEN 1 ELSE 0 END),
+    max(CASE WHEN id = 7 THEN to_string(ver) ELSE '' END),
+    max(CASE WHEN id = 1507 THEN attrs['pad']::VARCHAR ELSE '' END),
+    max(CASE WHEN id = 2907 THEN to_string(length(attrs['pad']::VARCHAR)) ELSE '' END)
+FROM wide_turbo
+----
+3000 29 29 1 10 UPDATED_1507 900
+
+query I
+SELECT count(*) FROM wide_turbo WHERE upd_ts >= to_timestamp(1800000000)
+----
+29
+
+## Patching constant/all-NULL columns (`ver`, `ratio`, `opt_var`) must subtract full-column old
+## memory rather than scalar size (row 1507 shrinks `attrs` by ~888B and adds ~16B in `opt_var`).
+query B
+SELECT
+    (cur.bytes_uncompressed < prev.bytes_uncompressed)
+    AND (prev.bytes_uncompressed - cur.bytes_uncompressed < 2000)
+FROM
+    (SELECT bytes_uncompressed FROM fuse_snapshot('test_in_place_update', 'wide_turbo') LIMIT 1) cur,
+    wide_turbo_snap_before prev
+----
+1
+
+## A nullable 1-field Tuple holding `(NULL)` has leaf `null_count == row_count`, which is NOT a
+## top-level NULL tuple: assigning SQL `NULL` must still replace `(NULL)` with `NULL`.
+statement ok
+CREATE OR REPLACE TABLE tup1_null (id INT NOT NULL, c TUPLE(x INT NULL) NULL)
+
+statement ok
+INSERT INTO tup1_null VALUES (1, (NULL)), (2, (NULL))
+
+query I
+MERGE INTO tup1_null t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET c = NULL
+----
+1
+
+query IBB
+SELECT id, c IS NULL, c IS NOT NULL FROM tup1_null ORDER BY id
+----
+1 1 0
+2 0 1
+
 statement ok
 DROP DATABASE test_in_place_update
