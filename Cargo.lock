@@ -8979,7 +8979,7 @@ dependencies = [
 [[package]]
 name = "jsonb"
 version = "0.6.0"
-source = "git+https://github.com/b41sh/jsonb?rev=b3668de651b12a0243e863f3a716e9b2bfbe5e8d#b3668de651b12a0243e863f3a716e9b2bfbe5e8d"
+source = "git+https://github.com/b41sh/jsonb?rev=b4b2c6ba328109e1a4c3d4dda33e9e5093a44377#b4b2c6ba328109e1a4c3d4dda33e9e5093a44377"
 dependencies = [
  "byteorder",
  "ethnum",

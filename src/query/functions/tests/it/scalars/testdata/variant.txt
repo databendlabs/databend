@@ -74,7 +74,7 @@ error:
   --> SQL:1:1
   |
 1 | parse_json('{"k":"v","k":"v2"}')
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ duplicate object attribute "k", pos 12 while evaluating function `parse_json('{"k":"v","k":"v2"}')` in expr `CAST('{"k":"v","k":"v2"}' AS Variant)`
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ duplicate object attribute "k", pos 10 while evaluating function `parse_json('{"k":"v","k":"v2"}')` in expr `CAST('{"k":"v","k":"v2"}' AS Variant)`
 
 
 
@@ -276,7 +276,7 @@ error:
   --> SQL:1:1
   |
 1 | parse_json('{"k":"v","k":"v2"}', 's')
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ duplicate object attribute "k", pos 12 while evaluating function `parse_json('{"k":"v","k":"v2"}', 's')` in expr `parse_json('{"k":"v","k":"v2"}', 's')`
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ duplicate object attribute "k", pos 10 while evaluating function `parse_json('{"k":"v","k":"v2"}', 's')` in expr `parse_json('{"k":"v","k":"v2"}', 's')`
 
 
 
