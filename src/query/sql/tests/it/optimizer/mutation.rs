@@ -567,7 +567,7 @@ async fn test_cow_correlated_update_marks_only_target_scan_lazy() -> Result<()> 
         "0".to_string(),
     )?;
     ctx.register_setup_sql(
-        "CREATE TABLE target_corr(id Int64, grp Int64, v Int64, pad String) ENGINE = FUSE test_lazy_materialize = 'true'",
+        "CREATE TABLE target_corr(id Int64, grp Int64, v Int64, pad String) ENGINE = FUSE",
     )
     .await?;
     ctx.register_setup_sql("CREATE TABLE src_corr(id Int64)")

@@ -410,7 +410,7 @@ UPDATE c10_t SET v = v + 100 WHERE id IN (SELECT s.id FROM c10_s s WHERE s.id < 
 ----
 2
 
-query IIII
+query IIIT
 SELECT id, grp, v, pad FROM c10_t ORDER BY id
 ----
 1 5 110 p1

@@ -365,10 +365,7 @@ impl Table for FakeTable {
     }
 
     fn supported_lazy_materialize(&self) -> bool {
-        self.table_info
-            .options()
-            .get("test_lazy_materialize")
-            .is_some_and(|v| v == "true")
+        self.table_info.engine().eq_ignore_ascii_case("FUSE")
     }
 
     fn has_exact_total_row_count(&self) -> bool {
