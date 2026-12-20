@@ -333,6 +333,52 @@ SELECT id, a, b FROM c8_t_cow ORDER BY id
 4 400 50
 5 50 500
 
+## Multi-clause WHEN MATCHED negated predicate short-circuiting (`NOT (denom = 0 OR 100 DIV denom > 5)`)
+## followed by an unconditional final clause (no pre-filter guard), preserving SQL NULL semantics.
+statement ok
+CREATE TABLE c8_neg_s(id INT, denom INT NULL)
+
+statement ok
+INSERT INTO c8_neg_s VALUES (1, 0), (2, 5), (3, 50), (4, NULL)
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE c8_neg_inplace(id INT, v INT NULL)
+
+statement ok
+INSERT INTO c8_neg_inplace VALUES (1, 10), (2, 20), (3, 30), (4, 40)
+
+query II
+MERGE INTO c8_neg_inplace AS t USING c8_neg_s AS s ON t.id = s.id WHEN MATCHED AND NOT (s.denom = 0 OR 100 DIV s.denom > 5) THEN UPDATE SET t.v = 100 DIV s.denom WHEN MATCHED THEN DELETE
+----
+1 3
+
+query II
+SELECT id, v FROM c8_neg_inplace ORDER BY id
+----
+3 2
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+CREATE TABLE c8_neg_cow(id INT, v INT NULL)
+
+statement ok
+INSERT INTO c8_neg_cow VALUES (1, 10), (2, 20), (3, 30), (4, 40)
+
+query II
+MERGE INTO c8_neg_cow AS t USING c8_neg_s AS s ON t.id = s.id WHEN MATCHED AND NOT (s.denom = 0 OR 100 DIV s.denom > 5) THEN UPDATE SET t.v = 100 DIV s.denom WHEN MATCHED THEN DELETE
+----
+1 3
+
+query II
+SELECT id, v FROM c8_neg_cow ORDER BY id
+----
+3 2
+
 statement ok
 UNSET enable_mutation_in_place_update
 

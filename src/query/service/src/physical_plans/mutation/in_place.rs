@@ -70,11 +70,11 @@ use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
 
-use super::common::RowIdMutationPrefix;
-use super::common::build_source_row_fetch_all;
-use super::common::build_source_row_fetch_split;
-use super::common::mutation_commit_kind;
-use super::common::wrap_mutation_commit;
+use super::row_id_pipeline::RowIdMutationPrefix;
+use super::row_id_pipeline::build_source_row_fetch_all;
+use super::row_id_pipeline::build_source_row_fetch_split;
+use super::row_id_pipeline::mutation_commit_kind;
+use super::row_id_pipeline::wrap_mutation_commit;
 use crate::physical_plans::CommitType;
 use crate::physical_plans::MutationBuildInfo;
 use crate::physical_plans::MutationSplit;

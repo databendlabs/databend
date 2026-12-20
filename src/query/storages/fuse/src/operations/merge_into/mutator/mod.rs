@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod clause_claim;
 mod cow_pipeline;
 mod in_place;
 mod matched_mutator;
 mod matched_ops;
 mod merge_into_split_mutator;
 mod split_by_expr_mutator;
-mod utils;
 
+pub(crate) use clause_claim::eval_predicate_bitmap;
+pub(crate) use clause_claim::prepare_filter_expr;
 pub(crate) use cow_pipeline::BatchCompletion;
 #[cfg(test)]
 pub(crate) use cow_pipeline::ByteBudget;
@@ -52,5 +54,3 @@ pub(crate) use matched_ops::MatchedOps;
 pub(crate) use matched_ops::MatchedOpsResult;
 pub use merge_into_split_mutator::MutationSplitMutator;
 pub use split_by_expr_mutator::SplitByExprMutator;
-pub(crate) use utils::eval_predicate_bitmap;
-pub(crate) use utils::prepare_filter_expr;

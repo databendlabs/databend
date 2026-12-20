@@ -16,15 +16,17 @@
 //! - [`direct`]: block-level predicate scan / partial-column rewrite (`ColumnMutation`, `MutationSource`);
 //! - [`in_place`]: row-ID in-place block patching (`MutationInPlace`);
 //! - [`cow`]: row-ID copy-on-write fallback (`Mutation`, `MutationSplit`, `MutationManipulate`, `MutationOrganize`);
-//! - [`common`] & [`guard`]: shared pipeline/expression construction and pre-filter/lazy-column guards.
+//! - [`row_id_pipeline`], [`clause_expr`], and [`guard`]: shared row-ID pipeline/commit builders,
+//!   clause expression compilation, and pre-filter/lazy-column guards.
 
-mod common;
+mod clause_expr;
 mod cow;
 mod direct;
 mod guard;
 mod in_place;
 mod manipulate;
 mod organize;
+mod row_id_pipeline;
 mod source;
 mod split;
 

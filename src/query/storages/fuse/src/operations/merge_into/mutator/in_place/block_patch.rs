@@ -51,8 +51,8 @@ use databend_common_sql::executor::physical_plans::MatchExpr;
 
 use super::super::MatchedOps;
 use super::super::MatchedOpsResult;
-use super::super::utils::claim_clause_rows;
-use super::super::utils::prepare_filter_expr;
+use super::super::clause_claim::claim_clause_rows;
+use super::super::clause_claim::prepare_filter_expr;
 use super::cluster_order::evaluated_cluster_keys_changed as check_eval_cluster_keys_changed;
 use crate::statistics::ClusterStatsGenerator;
 

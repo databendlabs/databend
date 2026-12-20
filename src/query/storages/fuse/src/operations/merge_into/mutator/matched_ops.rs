@@ -30,15 +30,35 @@ use databend_common_expression::types::Bitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_sql::executor::physical_plans::MatchExpr;
 
-use super::utils::ClauseClaim;
-use super::utils::claim_clause_rows;
-use super::utils::prepare_filter_expr;
+use super::clause_claim::ClauseClaim;
+use super::clause_claim::claim_clause_rows;
+use super::clause_claim::prepare_filter_expr;
+
+fn expr_depends_on_other_rows(expr: &Expr) -> bool {
+    match expr {
+        Expr::Constant(_) | Expr::ColumnRef(_) => false,
+        Expr::Cast(c) => expr_depends_on_other_rows(&c.expr),
+        Expr::FunctionCall(c) => {
+            BUILTIN_FUNCTIONS
+                .get_property(&c.function.signature.name)
+                .is_some_and(|p| p.depends_on_other_rows)
+                || c.args.iter().any(expr_depends_on_other_rows)
+        }
+        Expr::LambdaFunctionCall(c) => {
+            c.args.iter().any(expr_depends_on_other_rows)
+                || expr_depends_on_other_rows(&c.lambda_expr)
+        }
+    }
+}
 
 enum ClauseAction {
     /// `WHEN MATCHED [AND cond] THEN DELETE`
     Delete,
     /// `WHEN MATCHED [AND cond] THEN UPDATE SET ...` as `(input_col_offset, rhs_expr)`.
-    Update(Vec<(usize, Expr)>),
+    Update {
+        assignments: Vec<(usize, Expr)>,
+        row_independent: bool,
+    },
 }
 
 struct CompiledClause {
@@ -104,7 +124,13 @@ impl MatchedOps {
                             Ok((col_offset, remote_expr.as_expr(&BUILTIN_FUNCTIONS)))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    ClauseAction::Update(assignments)
+                    let row_independent = !assignments
+                        .iter()
+                        .any(|(_, expr)| expr_depends_on_other_rows(expr));
+                    ClauseAction::Update {
+                        assignments,
+                        row_independent,
+                    }
                 }
             };
             clauses.push(CompiledClause { condition, action });
@@ -143,7 +169,7 @@ impl MatchedOps {
         let mut patched_entries: Option<Vec<BlockEntry>> = None;
         let mut updated_mask = UpdatedMask::None;
 
-        for clause in &self.clauses {
+        for (clause_idx, clause) in self.clauses.iter().enumerate() {
             let (claim, exhausted) = claim_clause_rows(
                 &evaluator,
                 clause.condition.as_ref(),
@@ -168,7 +194,7 @@ impl MatchedOps {
                     .filter_with_bitmap(&mask)?;
                     delete_row_ids.push(row_ids);
                 }
-                (ClauseAction::Update(assignments), ClauseClaim::All) => {
+                (ClauseAction::Update { assignments, .. }, ClauseClaim::All) => {
                     let entries = patched_entries.get_or_insert_with(|| block.columns().to_vec());
                     for (col_offset, expr) in assignments {
                         let val = evaluator.run(expr)?;
@@ -177,7 +203,31 @@ impl MatchedOps {
                     }
                     updated_mask = UpdatedMask::All;
                 }
-                (ClauseAction::Update(assignments), ClauseClaim::Partial(mask)) => {
+                (
+                    ClauseAction::Update {
+                        assignments,
+                        row_independent: true,
+                    },
+                    ClauseClaim::Partial(mask),
+                ) if matches!(updated_mask, UpdatedMask::None)
+                    && (exhausted || clause_idx + 1 == self.clauses.len()) =>
+                {
+                    let filtered = block.filter_with_bitmap(&mask)?;
+                    let filtered_rows = filtered.num_rows();
+                    let filtered_eval =
+                        Evaluator::new(&filtered, &self.func_ctx, &BUILTIN_FUNCTIONS);
+                    let mut entries = filtered.columns().to_vec();
+                    for (col_offset, expr) in assignments {
+                        let val = filtered_eval.run(expr)?;
+                        entries[*col_offset] =
+                            BlockEntry::new(val, || (expr.data_type().clone(), filtered_rows));
+                    }
+                    return Ok(MatchedOpsResult {
+                        delete_row_ids,
+                        updated: DataBlock::new(entries, filtered_rows),
+                    });
+                }
+                (ClauseAction::Update { assignments, .. }, ClauseClaim::Partial(mask)) => {
                     let entries = patched_entries.get_or_insert_with(|| block.columns().to_vec());
                     for (col_offset, expr) in assignments {
                         let then_val =
@@ -574,6 +624,68 @@ mod tests {
         assert_eq!(i32_col(&res.updated, ops.value_position(0)), vec![
             200, 100, 200
         ]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_matched_ops_negated_or_short_circuits_div_by_zero_and_nulls() -> Result<()> {
+        // Multi-clause MERGE with negated disjunction followed by unconditional DELETE:
+        //   Clause 0: WHEN MATCHED AND NOT (denom = 0 OR 100 DIV denom > 5) THEN UPDATE SET v = 100 DIV denom
+        //   Clause 1: WHEN MATCHED THEN DELETE
+        // For denom = [Some(0), Some(5), Some(50), None]:
+        //   - row 0 (denom = 0): `denom = 0` is TRUE -> NOT (...) short-circuits `100 DIV 0`, falls through to DELETE;
+        //   - row 1 (denom = 5): `100 DIV 5 = 20 > 5` is TRUE -> NOT (...) is FALSE, falls through to DELETE;
+        //   - row 2 (denom = 50): `100 DIV 50 = 2 > 5` is FALSE -> NOT (...) is TRUE, UPDATE sets v = 2;
+        //   - row 3 (denom = NULL): `NOT (NULL OR NULL) = NULL` -> treated as FALSE, falls through to DELETE.
+        let null_i32 = DataType::Nullable(Box::new(int32_dt()));
+        let cond0 = compile_remote(fn_call("not", vec![fn_call("or", vec![
+            fn_call("eq", vec![
+                col_ref(1, "denom", null_i32.clone()),
+                int32_lit(0),
+            ]),
+            fn_call("gt", vec![
+                fn_call("div", vec![
+                    int32_lit(100),
+                    col_ref(1, "denom", null_i32.clone()),
+                ]),
+                int32_lit(5),
+            ]),
+        ])]));
+        let rhs0 = compile_remote(cast_to(
+            fn_call("div", vec![int32_lit(100), col_ref(1, "denom", null_i32)]),
+            DataType::Nullable(Box::new(int32_dt())),
+        ));
+        let matched: MatchExpr = vec![(Some(cond0), Some(vec![(0, rhs0)])), (None, None)];
+        let ops = MatchedOps::create(
+            &FunctionContext::default(),
+            0,
+            &matched,
+            HashMap::from([(0, 2)]),
+        )?;
+
+        let block = DataBlock::new(
+            vec![
+                UInt64Type::from_data(vec![101, 102, 103, 104]).into(),
+                Int32Type::from_opt_data(vec![Some(0), Some(5), Some(50), None]).into(),
+                Int32Type::from_opt_data(vec![Some(9), Some(9), Some(9), Some(9)]).into(),
+            ],
+            4,
+        );
+        let res = ops.apply(block)?;
+        assert_eq!(res.delete_row_ids.len(), 1);
+        assert_eq!(u64_col(&res.delete_row_ids[0], 0), vec![101, 102, 104]);
+        assert_eq!(u64_col(&res.updated, 0), vec![103]);
+        let v_col = res
+            .updated
+            .get_by_offset(ops.value_position(0))
+            .to_column()
+            .remove_nullable();
+        let vals: Vec<i32> = Int32Type::try_downcast_column(&v_col)
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(vals, vec![2]);
         Ok(())
     }
 }

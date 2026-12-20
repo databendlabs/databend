@@ -17,8 +17,8 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 
-use super::utils::eval_predicate_bitmap;
-use super::utils::prepare_filter_expr;
+use super::clause_claim::eval_predicate_bitmap;
+use super::clause_claim::prepare_filter_expr;
 
 pub struct SplitByExprMutator {
     expr: Option<Expr>,

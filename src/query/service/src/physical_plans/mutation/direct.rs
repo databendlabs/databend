@@ -52,7 +52,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
-use super::common::wrap_mutation_commit;
+use super::row_id_pipeline::wrap_mutation_commit;
 use crate::physical_plans::CommitType;
 use crate::physical_plans::MutationBuildInfo;
 use crate::physical_plans::PhysicalPlanBuilder;
