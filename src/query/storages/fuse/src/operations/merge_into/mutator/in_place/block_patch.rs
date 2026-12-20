@@ -48,9 +48,9 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_hashtable::RowPtr;
 use databend_common_sql::executor::physical_plans::MatchExpr;
 
-use super::DeleteByExprMutator;
-use super::MatchedOps;
-use super::MatchedOpsResult;
+use super::super::DeleteByExprMutator;
+use super::super::MatchedOps;
+use super::super::MatchedOpsResult;
 use super::cluster_order::evaluated_cluster_keys_changed as check_eval_cluster_keys_changed;
 use crate::statistics::ClusterStatsGenerator;
 
