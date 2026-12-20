@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod clause_claim;
 mod cow_pipeline;
-mod delete_by_expr_mutator;
 mod in_place;
 mod matched_mutator;
 mod matched_ops;
 mod merge_into_split_mutator;
 mod split_by_expr_mutator;
-mod update_by_expr_mutator;
-mod utils;
 
+pub(crate) use clause_claim::eval_predicate_bitmap;
+pub(crate) use clause_claim::prepare_filter_expr;
 pub(crate) use cow_pipeline::BatchCompletion;
 #[cfg(test)]
 pub(crate) use cow_pipeline::ByteBudget;
@@ -35,7 +35,6 @@ pub use cow_pipeline::compute_in_place_prefetch_width;
 pub use cow_pipeline::compute_in_place_upload_width;
 pub use cow_pipeline::compute_matched_prefetch_width;
 pub use cow_pipeline::compute_matched_upload_width;
-pub use delete_by_expr_mutator::DeleteByExprMutator;
 pub use in_place::BlockPatchTask;
 pub(crate) use in_place::EvaluatedPatchDelta;
 pub use in_place::InPlacePatchShared;
@@ -55,5 +54,3 @@ pub(crate) use matched_ops::MatchedOps;
 pub(crate) use matched_ops::MatchedOpsResult;
 pub use merge_into_split_mutator::MutationSplitMutator;
 pub use split_by_expr_mutator::SplitByExprMutator;
-pub use update_by_expr_mutator::UpdateByExprMutator;
-pub(crate) use utils::eval_predicate;

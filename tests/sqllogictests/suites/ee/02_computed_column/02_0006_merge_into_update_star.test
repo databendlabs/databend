@@ -99,5 +99,58 @@ SELECT a, b, c, d FROM t ORDER BY a
 1 2 100 u
 2 3 2 y
 
+## WHEN NOT MATCHED THEN INSERT VALUES (...) without an explicit column list skips VIRTUAL and
+## STORED computed columns on both copy-on-write and in-place paths (mixed and insert-only).
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+CREATE OR REPLACE TABLE t_virt(a INT, b BIGINT AS (a + 1) VIRTUAL, c INT, d STRING)
+
+statement ok
+INSERT INTO t_virt (a, c, d) VALUES (1, 1, 'x'), (2, 2, 'y')
+
+query II
+MERGE INTO t_virt USING src ON t_virt.a = src.a WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT VALUES (src.a, src.c, src.d)
+----
+1 1
+
+query IIIT
+SELECT a, b, c, d FROM t_virt ORDER BY a
+----
+1 2 100 u
+2 3 2 y
+3 4 300 w
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE OR REPLACE TABLE t_stored(a INT, b BIGINT AS (a + 10) STORED, c INT, d STRING)
+
+statement ok
+INSERT INTO t_stored (a, c, d) VALUES (1, 1, 'x'), (2, 2, 'y')
+
+query II
+MERGE INTO t_stored USING src ON t_stored.a = src.a WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT VALUES (src.a, src.c, src.d)
+----
+1 1
+
+query I
+MERGE INTO t_stored USING (SELECT 4 AS a, 400 AS c, 'n' AS d) s ON t_stored.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.c, s.d)
+----
+1
+
+query IIIT
+SELECT a, b, c, d FROM t_stored ORDER BY a
+----
+1 11 100 u
+2 12 2 y
+3 13 300 w
+4 14 400 n
+
+statement ok
+UNSET enable_mutation_in_place_update
+
 statement ok
 DROP DATABASE test_update_star_computed

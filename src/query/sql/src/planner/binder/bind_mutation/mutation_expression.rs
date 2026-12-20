@@ -26,6 +26,7 @@ use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ROW_ID_COL_NAME;
+use databend_common_expression::ROW_ID_COLUMN_ID;
 use databend_common_expression::Symbol;
 use databend_common_expression::TableSchema;
 use log::error;
@@ -89,8 +90,6 @@ impl MutationExpression {
         bypass_row_access_policy: bool,
     ) -> Result<MutationExpressionBindResult> {
         let mutation_type = self.mutation_type();
-        let mut required_columns = ColumnSet::new();
-        let mut update_stream_columns = target_table.change_tracking_enabled();
 
         match self {
             MutationExpression::Merge {
@@ -122,6 +121,8 @@ impl MutationExpression {
                     target_alias,
                     false,
                 )?;
+                let target_scan_id = Self::find_target_scan_id(&target_s_expr)?;
+                let target_columns = target_context.column_set();
 
                 // Get target table index.
                 let target_table_index = binder
@@ -147,43 +148,30 @@ impl MutationExpression {
                     target_table_schema,
                 )?;
 
-                // TODO(Dousir9): do not add row_id column for insert only.
-                // Add internal column _row_id for target_table.
-                let target_table_row_id_index = binder.add_row_id_column(
-                    &mut target_context,
-                    target_table_identifier,
-                    target_table_index,
-                    &mut target_s_expr,
-                    MutationType::Merge,
-                )?;
+                // Insert-only (`NotMatchedOnly`) never reads or rewrites matched target rows, so it
+                // must not bind or scan `_row_id` on the target table.
+                let target_table_row_id_index =
+                    if *mutation_strategy == MutationStrategy::NotMatchedOnly {
+                        if !target_table.supported_internal_column(ROW_ID_COLUMN_ID) {
+                            return Err(ErrorCode::Unimplemented(format!(
+                                "Table {} does not support {}",
+                                target_table_identifier.table_name(),
+                                MutationType::Merge,
+                            )));
+                        }
+                        Symbol::DUMMY_COLUMN
+                    } else {
+                        binder.add_row_id_column(
+                            &mut target_context,
+                            target_table_identifier,
+                            target_table_index,
+                            &mut target_s_expr,
+                            MutationType::Merge,
+                        )?
+                    };
 
-                // Add target table row_id column to required columns.
-                if *mutation_strategy != MutationStrategy::NotMatchedOnly {
-                    required_columns.insert(target_table_row_id_index);
-                }
-
-                // If it is insert only, we don't need to update stream columns.
-                if *mutation_strategy == MutationStrategy::NotMatchedOnly {
-                    update_stream_columns = false;
-                }
-                let is_lazy_table = {
-                    let settings = binder.ctx.get_settings();
-                    let metadata = binder.metadata.read();
-                    *mutation_strategy != MutationStrategy::NotMatchedOnly
-                        && settings.get_enable_merge_into_row_fetch()?
-                        && metadata
-                            .table(target_table_index)
-                            .table()
-                            .supported_lazy_materialize()
-                };
-                target_s_expr =
-                    Self::update_target_scan(&target_s_expr, is_lazy_table, update_stream_columns)?;
-
-                if !is_lazy_table && *mutation_strategy != MutationStrategy::NotMatchedOnly {
-                    required_columns.extend(target_context.column_set());
-                }
-
-                // Construct join, we use _row_id to check duplicate join rows.
+                // Target scan starts clean (`is_lazy_table = false`, `update_stream_columns = false`);
+                // `bind_mutation` configures CoW scan flags once only if in-place execution declines.
                 let (join_s_expr, bind_context) = binder
                     .bind_merge_into_join(
                         bind_context,
@@ -205,10 +193,11 @@ impl MutationExpression {
                     input: join_s_expr,
                     mutation_type,
                     mutation_strategy: mutation_strategy.clone(),
-                    required_columns,
+                    target_columns,
                     bind_context,
                     all_source_columns,
                     target_table_index,
+                    target_scan_id,
                     target_table_row_id_index,
                     source: None,
                     predicates: vec![],
@@ -241,6 +230,8 @@ impl MutationExpression {
                     target_alias,
                     bypass_row_access_policy,
                 )?;
+                let target_scan_id = Self::find_target_scan_id(&s_expr)?;
+                let target_columns = bind_context.column_set();
 
                 // Note: We intentionally get target table index before binding source table,
                 // because source table may contain tables with same name as target table,
@@ -264,7 +255,6 @@ impl MutationExpression {
                         !column_entry.is_stream_column()
                     });
                     for column in from_context.columns.iter() {
-                        required_columns.insert(column.index);
                         bind_context.add_column_binding(column.clone());
                     }
                     Some(from_s_expr)
@@ -281,10 +271,11 @@ impl MutationExpression {
                     input: s_expr,
                     mutation_type,
                     mutation_strategy,
-                    required_columns,
+                    target_columns,
                     bind_context,
                     all_source_columns: None,
                     target_table_index,
+                    target_scan_id,
                     target_table_row_id_index: Symbol::DUMMY_COLUMN,
                     source: from_s_expr,
                     predicates,
@@ -327,7 +318,7 @@ impl MutationExpression {
                 .remove_virtual_computed_fields();
             let mutation_source = MutationSource {
                 schema: table_schema,
-                columns: result.bind_context.column_set(),
+                columns: result.target_columns.clone(),
                 table_index: result.target_table_index,
                 mutation_type: result.mutation_type.clone(),
                 secure_predicates: vec![],
@@ -346,25 +337,11 @@ impl MutationExpression {
                 );
             }
 
-            result
-                .required_columns
-                .extend(result.bind_context.column_set());
             return Ok(result);
         }
 
-        let update_stream_columns = target_table.change_tracking_enabled();
-        let is_lazy_table = {
-            let metadata = binder.metadata.read();
-            result.mutation_type != MutationType::Delete
-                && metadata
-                    .table(result.target_table_index)
-                    .table()
-                    .supported_lazy_materialize()
-        };
-        result.input =
-            Self::update_target_scan(&result.input, is_lazy_table, update_stream_columns)?;
-
-        // Add internal column _row_id for target table.
+        // Add internal column `_row_id` to the target scan before decorrelating subqueries so
+        // `derive_decorrelated_scan` clones never carry `target_table_row_id_index`.
         result.target_table_row_id_index = binder.add_row_id_column(
             &mut result.bind_context,
             target_table_identifier,
@@ -372,9 +349,6 @@ impl MutationExpression {
             &mut result.input,
             result.mutation_type.clone(),
         )?;
-        result
-            .required_columns
-            .insert(result.target_table_row_id_index);
 
         if let Some(source) = source {
             let join_plan = Join {
@@ -408,13 +382,6 @@ impl MutationExpression {
         );
         let mut rewriter = SubqueryDecorrelatorOptimizer::new(opt_ctx, None);
         result.input = rewriter.optimize_sync(result.input)?;
-
-        // DELETE only needs the row ID; a non-lazy UPDATE needs all bound target columns.
-        if !is_lazy_table && result.mutation_type != MutationType::Delete {
-            result
-                .required_columns
-                .extend(result.bind_context.column_set());
-        }
 
         Ok(result)
     }
@@ -486,29 +453,52 @@ impl MutationExpression {
         Ok(Some(all_columns))
     }
 
-    pub fn update_target_scan(
+    fn find_target_scan_id(s_expr: &SExpr) -> Result<usize> {
+        match s_expr.plan() {
+            RelOperator::Scan(scan) => Ok(scan.scan_id),
+            _ if s_expr.arity() == 1 => Self::find_target_scan_id(s_expr.unary_child()),
+            _ => Err(ErrorCode::Internal(
+                "Expected Scan leaf in bound mutation target".to_string(),
+            )),
+        }
+    }
+
+    /// Configures CoW lazy materialization and stream-column generation on the original mutation
+    /// target `Scan` identified by `target_scan_id`, never touching `derive_decorrelated_scan`
+    /// copies created by subquery decorrelation.
+    pub(super) fn configure_cow_target_scan(
         s_expr: &SExpr,
+        target_scan_id: usize,
         is_lazy_table: bool,
         update_stream_columns: bool,
-    ) -> Result<SExpr> {
+    ) -> SExpr {
         if !is_lazy_table && !update_stream_columns {
-            return Ok(s_expr.clone());
+            return s_expr.clone();
         }
         match s_expr.plan() {
-            RelOperator::Scan(scan) => {
+            RelOperator::Scan(scan) if scan.scan_id == target_scan_id => {
                 let mut scan = scan.clone();
                 scan.is_lazy_table = is_lazy_table;
                 scan.set_update_stream_columns(update_stream_columns);
-                Ok(SExpr::create_leaf(Arc::new(scan.into())))
+                SExpr::create_leaf(Arc::new(scan.into()))
             }
             _ => {
-                let mut children = Vec::with_capacity(s_expr.arity());
-                for child in s_expr.children() {
-                    let child =
-                        Self::update_target_scan(child, is_lazy_table, update_stream_columns)?;
-                    children.push(Arc::new(child));
+                let children: Vec<_> = s_expr
+                    .children()
+                    .map(|child| {
+                        Arc::new(Self::configure_cow_target_scan(
+                            child,
+                            target_scan_id,
+                            is_lazy_table,
+                            update_stream_columns,
+                        ))
+                    })
+                    .collect();
+                if children.is_empty() {
+                    s_expr.clone()
+                } else {
+                    s_expr.replace_children(children)
                 }
-                Ok(s_expr.replace_children(children))
             }
         }
     }
@@ -719,8 +709,9 @@ pub struct MutationExpressionBindResult {
     pub mutation_type: MutationType,
     pub mutation_strategy: MutationStrategy,
     pub target_table_index: usize,
+    pub target_scan_id: usize,
     pub target_table_row_id_index: Symbol,
-    pub required_columns: ColumnSet,
+    pub target_columns: ColumnSet,
     pub all_source_columns: Option<HashMap<usize, ScalarExpr>>,
     pub source: Option<SExpr>,
     pub predicates: Vec<ScalarExpr>,

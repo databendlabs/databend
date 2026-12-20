@@ -45,21 +45,14 @@ use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
 use databend_common_sql::ColumnSet;
-use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
 use databend_common_sql::binder::MutationStrategy;
-use databend_common_sql::binder::MutationType;
 use databend_common_sql::binder::stored_computed_fields;
 use databend_common_sql::evaluator::BlockOperator;
-use databend_common_sql::executor::physical_plans::FragmentKind;
-use databend_common_sql::executor::physical_plans::MatchExpr;
-use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::DedupMode;
 use databend_common_sql::plans::InPlaceUpdate;
-use databend_common_sql::plans::MatchedEvaluator;
 use databend_common_sql::plans::Mutation;
 use databend_common_sql::plans::SourceLazyTable;
-use databend_common_sql::plans::UnmatchedEvaluator;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
 use databend_common_storages_fuse::operations::InPlaceUpdateSpec;
@@ -77,16 +70,12 @@ use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
 
-use super::CommitType;
-use super::mutation_guard::build_matched_pre_filter;
-use super::physical_mutation::PREDICATE_COLUMN_INDEX;
-use super::physical_mutation::build_block_id_shuffle_exchange;
-use super::physical_mutation::build_source_row_fetch_all;
-use super::physical_mutation::build_source_row_fetch_split;
-use super::physical_mutation::generate_update_list;
-use crate::physical_plans::CommitSink;
-use crate::physical_plans::Exchange;
-use crate::physical_plans::Filter;
+use super::row_id_pipeline::RowIdMutationPrefix;
+use super::row_id_pipeline::build_source_row_fetch_all;
+use super::row_id_pipeline::build_source_row_fetch_split;
+use super::row_id_pipeline::mutation_commit_kind;
+use super::row_id_pipeline::wrap_mutation_commit;
+use crate::physical_plans::CommitType;
 use crate::physical_plans::MutationBuildInfo;
 use crate::physical_plans::MutationSplit;
 use crate::physical_plans::PhysicalPlanBuilder;
@@ -492,44 +481,6 @@ impl<'a> InPlaceTarget<'a> {
     }
 }
 
-/// The columns the matched clauses read, without the conditions if `skip_conditions`.
-fn matched_used_columns(
-    matched_evaluators: &[MatchedEvaluator],
-    skip_conditions: bool,
-) -> ColumnSet {
-    let mut used_columns = ColumnSet::new();
-    for evaluator in matched_evaluators {
-        if !skip_conditions && let Some(condition) = &evaluator.condition {
-            condition.collect_used_columns(&mut used_columns);
-        }
-        for expr in evaluator.update.iter().flat_map(|update| update.values()) {
-            expr.collect_used_columns(&mut used_columns);
-        }
-    }
-    used_columns
-}
-
-/// `plan` without the rows `guard` rejects, and with only the `payload_columns`.
-fn filter_to_payload(
-    plan: PhysicalPlan,
-    guard: RemoteExpr,
-    payload_columns: &[Symbol],
-) -> Result<PhysicalPlan> {
-    let input_schema = plan.output_schema()?;
-    let projections = payload_columns
-        .iter()
-        .map(|column| input_schema.index_of(&column.to_string()))
-        .collect::<Result<_>>()?;
-    Ok(PhysicalPlan::new(Filter {
-        meta: PhysicalPlanMeta::new("Filter"),
-        projections,
-        input: plan,
-        predicates: vec![guard],
-        stat_info: None,
-        is_secure: false,
-    }))
-}
-
 /// The payload positions that take, per target row, the first non-NULL value among its matched
 /// rows.
 fn any_columns(dedup: &DedupMode, payload_columns: &[Symbol]) -> Result<Option<Vec<usize>>> {
@@ -553,13 +504,12 @@ fn any_columns(dedup: &DedupMode, payload_columns: &[Symbol]) -> Result<Option<V
 }
 
 impl PhysicalPlanBuilder {
-    /// Builds the `MutationInPlace` plan of a MERGE INTO or UPDATE ... FROM over its built
-    /// input, then the commit. With `all_matched_guarded`, the rows that no matched clause takes
-    /// are dropped before they are sorted, see [`build_matched_pre_filter`].
+    /// Builds the `MutationInPlace` plan of a MERGE INTO, UPDATE, or DELETE over its built
+    /// input, then wraps it in the shared mutation commit stage.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_mutation_in_place(
         &self,
-        mut plan: PhysicalPlan,
+        plan: PhysicalPlan,
         mutation: &Mutation,
         in_place: &InPlaceUpdate,
         table: &dyn Table,
@@ -567,107 +517,43 @@ impl PhysicalPlanBuilder {
         all_matched_guarded: bool,
         active_source_lazy_tables: &[SourceLazyTable],
     ) -> Result<PhysicalPlan> {
-        let Mutation {
-            bind_context,
-            matched_evaluators,
-            unmatched_evaluators,
-            target_table_index,
-            strategy,
-            distributed,
-            row_id_index,
-            row_id_shuffle,
-            ..
-        } = mutation;
         let target = InPlaceTarget::try_create(table, mutation)?;
-        let pre_input_schema = plan.output_schema()?;
-        let matched_guard = if all_matched_guarded {
-            build_matched_pre_filter(
-                &self.ctx.get_function_context()?,
-                matched_evaluators,
-                pre_input_schema.as_ref(),
-            )?
-        } else {
-            None
-        };
-        // A single matched clause takes every matched row the guard keeps, so its condition is
-        // dropped: a second evaluation would change the rows a volatile condition keeps.
-        let pre_filtered = matched_guard.is_some() && matched_evaluators.len() == 1;
-        // The payload holds `_row_id` and the other columns the clauses read; the clauses read
-        // the target columns from the stored block.
-        let used_columns = matched_used_columns(matched_evaluators, pre_filtered);
-        let mut payload_columns = vec![*row_id_index];
-        payload_columns.extend(
-            used_columns
-                .iter()
-                .filter(|column| **column != *row_id_index && !target.fields.contains_key(column)),
-        );
-        let mut unmatched_needed_cols = ColumnSet::new();
-        for evaluator in unmatched_evaluators {
-            if let Some(cond) = &evaluator.condition {
-                cond.collect_used_columns(&mut unmatched_needed_cols);
-            }
-            for val in &evaluator.values {
-                val.collect_used_columns(&mut unmatched_needed_cols);
-            }
-        }
-
-        let mut matched_guard = match strategy {
-            // Every row is matched: the rows no clause takes, and the columns only the guard
-            // reads, are dropped before the shuffle. When source RowFetch is active, preserve
-            // the source `_row_id` columns instead of lazy payload columns not yet fetched.
-            MutationStrategy::MatchedOnly => {
-                if let Some(guard) = matched_guard {
-                    let mut pre_fetch_columns: Vec<Symbol> = payload_columns
-                        .iter()
-                        .copied()
-                        .filter(|col| pre_input_schema.has_field(&col.to_string()))
-                        .collect();
-                    for src in active_source_lazy_tables {
-                        if src.lazy_columns.iter().any(|c| {
-                            used_columns.contains(c) && !pre_input_schema.has_field(&c.to_string())
-                        }) && !pre_fetch_columns.contains(&src.row_id_index)
-                        {
-                            pre_fetch_columns.push(src.row_id_index);
-                        }
-                    }
-                    plan = filter_to_payload(plan, guard, &pre_fetch_columns)?;
-                }
-                None
-            }
-            // A not matched row is inserted whatever the guard says: the guard runs on the
-            // matched rows, after the split.
-            _ => matched_guard,
-        };
-        let input_schema = plan.output_schema()?;
-        let row_id_offset = input_schema.index_of(&row_id_index.to_string())?;
-        if *distributed && *row_id_shuffle {
-            plan = build_block_id_shuffle_exchange(
-                plan,
-                bind_context,
-                input_schema.clone(),
-                *row_id_index,
-                row_id_offset,
-            )?;
-        }
+        let is_target_col = |col: Symbol| target.fields.contains_key(&col);
+        let RowIdMutationPrefix {
+            mut plan,
+            input_schema,
+            row_id_offset,
+            mut post_split_matched_guard,
+            single_matched_pre_filtered,
+            matched_needed_cols,
+            unmatched_needed_cols,
+            payload_columns,
+        } = self.prepare_row_id_mutation_prefix(
+            plan,
+            mutation,
+            all_matched_guarded,
+            active_source_lazy_tables,
+            Some(&is_target_col),
+        )?;
 
         let mut matched_schema = input_schema.clone();
         let mut unmatched_schema = input_schema;
         let mut pre_split = false;
-        match strategy {
+        match mutation.strategy {
             MutationStrategy::MatchedOnly => {
                 (plan, matched_schema) = build_source_row_fetch_all(
                     plan,
                     &self.metadata,
                     matched_schema,
                     active_source_lazy_tables,
-                    &used_columns,
+                    &matched_needed_cols,
                 )?;
                 unmatched_schema = matched_schema.clone();
             }
             MutationStrategy::MixedMatched => {
                 let needs_source_fetch = active_source_lazy_tables.iter().any(|src| {
                     src.lazy_columns.iter().any(|c| {
-                        (used_columns.contains(c) || unmatched_needed_cols.contains(c))
+                        (matched_needed_cols.contains(c) || unmatched_needed_cols.contains(c))
                             && !matched_schema.has_field(&c.to_string())
                     })
                 });
@@ -676,7 +562,7 @@ impl PhysicalPlanBuilder {
                         input: plan,
                         split_index: row_id_offset,
                         has_row_fetch: false,
-                        matched_guard: matched_guard.take(),
+                        matched_guard: post_split_matched_guard.take(),
                         meta: PhysicalPlanMeta::new("MutationSplit"),
                     });
                     (plan, matched_schema, unmatched_schema, _) = build_source_row_fetch_split(
@@ -686,7 +572,7 @@ impl PhysicalPlanBuilder {
                         unmatched_schema,
                         row_id_offset,
                         active_source_lazy_tables,
-                        &used_columns,
+                        &matched_needed_cols,
                         &unmatched_needed_cols,
                     )?;
                     pre_split = true;
@@ -707,12 +593,13 @@ impl PhysicalPlanBuilder {
             &target,
             mutation,
             in_place,
-            pre_filtered,
-            &used_columns,
+            single_matched_pre_filtered,
+            &matched_needed_cols,
             &payload_columns,
             payload_fields,
         )?;
-        let unmatched = self.in_place_unmatched_exprs(unmatched_evaluators, &unmatched_schema)?;
+        let unmatched =
+            self.compile_unmatched_exprs(&mutation.unmatched_evaluators, &unmatched_schema)?;
         let segments = mutation_build_info
             .table_snapshot
             .segments()
@@ -721,15 +608,15 @@ impl PhysicalPlanBuilder {
             .enumerate()
             .collect();
         let table_info = table.get_table_info().clone();
-        plan = PhysicalPlan::new(MutationInPlace {
+        let plan = PhysicalPlan::new(MutationInPlace {
             meta: PhysicalPlanMeta::new("MutationInPlace"),
             input: plan,
             table_info: table_info.clone(),
-            target_table_index: *target_table_index,
-            strategy: strategy.clone(),
+            target_table_index: mutation.target_table_index,
+            strategy: mutation.strategy.clone(),
             row_id_offset,
             payload,
-            matched_guard,
+            matched_guard: post_split_matched_guard,
             pre_split,
             matched_schema: Some(matched_schema),
             spec,
@@ -739,37 +626,18 @@ impl PhysicalPlanBuilder {
             table_meta_timestamps: mutation_build_info.table_meta_timestamps,
         });
 
-        if *distributed {
-            plan = PhysicalPlan::new(Exchange {
-                input: plan,
-                kind: FragmentKind::Merge,
-                keys: vec![],
-                allow_adjust_parallelism: true,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("Exchange"),
-            });
-        }
-
-        let kind = match mutation.mutation_type {
-            MutationType::Update | MutationType::Merge => MutationKind::Update,
-            MutationType::Delete => MutationKind::Delete,
-        };
-        let mut plan = PhysicalPlan::new(CommitSink {
-            input: plan,
-            snapshot: mutation_build_info.table_snapshot,
+        Ok(wrap_mutation_commit(
+            plan,
+            mutation.distributed,
             table_info,
-            commit_type: CommitType::Mutation {
-                kind,
+            mutation_build_info,
+            CommitType::Mutation {
+                kind: mutation_commit_kind(&mutation.mutation_type),
                 merge_meta: false,
             },
-            update_stream_meta: mutation_build_info.update_stream_meta,
-            recluster_info: None,
-            meta: PhysicalPlanMeta::new("CommitSink"),
-            table_meta_timestamps: mutation_build_info.table_meta_timestamps,
-            expected_ttl: mutation.expected_ttl.clone(),
-        });
-        plan.adjust_plan_id(&mut 0);
-        Ok(plan)
+            true,
+            mutation.expected_ttl.clone(),
+        ))
     }
 
     /// How the patch workers evaluate the matched clauses: over the payload, of `eval_fields`,
@@ -780,7 +648,7 @@ impl PhysicalPlanBuilder {
         target: &InPlaceTarget,
         mutation: &Mutation,
         in_place: &InPlaceUpdate,
-        pre_filtered: bool,
+        single_matched_pre_filtered: bool,
         used_columns: &ColumnSet,
         payload_columns: &[Symbol],
         mut eval_fields: Vec<DataField>,
@@ -810,12 +678,20 @@ impl PhysicalPlanBuilder {
             eval_fields.push(DataField::new(&column.to_string(), field.data_type.clone()));
         }
         let eval_schema = Arc::new(DataSchema::new(eval_fields));
+        let matched = self.compile_matched_exprs(
+            target.schema_with_stream.as_ref(),
+            &mutation.matched_evaluators,
+            &field_index_of_input_schema,
+            &eval_schema,
+            single_matched_pre_filtered,
+            single_matched_pre_filtered,
+        )?;
 
         Ok(InPlaceUpdateSpec {
             payload_num_columns: payload_columns.len(),
             wrap_row_id,
             target_columns,
-            matched: self.in_place_matched_exprs(target, mutation, pre_filtered, &eval_schema)?,
+            matched,
             field_index_of_input_schema,
             update_columns: in_place
                 .update_set
@@ -830,65 +706,6 @@ impl PhysicalPlanBuilder {
                 .map(|field_index| target.stored_position(*field_index))
                 .collect::<Result<_>>()?,
         })
-    }
-
-    /// The matched clauses over `eval_schema`. With `pre_filtered`, the guard has evaluated the
-    /// condition of the single clause.
-    fn in_place_matched_exprs(
-        &self,
-        target: &InPlaceTarget,
-        mutation: &Mutation,
-        pre_filtered: bool,
-        eval_schema: &DataSchemaRef,
-    ) -> Result<MatchExpr> {
-        let column_position = |name: &String| {
-            // The predicate column follows the evaluation input.
-            if *name == PREDICATE_COLUMN_INDEX.to_string() {
-                Ok(eval_schema.num_fields())
-            } else {
-                eval_schema.index_of(name)
-            }
-        };
-        // A single clause filters its matched rows before evaluating `update_lists` (see
-        // `UpdateByExprMutator::update_single_clause`), so it sets its assigned columns directly
-        // without `if(predicate, value, column)`.
-        let direct = mutation.matched_evaluators.len() == 1;
-        let mut matched = Vec::with_capacity(mutation.matched_evaluators.len());
-        for evaluator in &mutation.matched_evaluators {
-            let condition = evaluator
-                .condition
-                .as_ref()
-                .filter(|_| !pre_filtered)
-                .map(|condition| self.scalar_expr_to_remote_expr(condition, eval_schema.clone()))
-                .transpose()?;
-            let Some(update_list) = &evaluator.update else {
-                matched.push((condition, None));
-                continue;
-            };
-            let col_indices = if direct {
-                vec![]
-            } else {
-                vec![Symbol::DUMMY_COLUMN.as_usize()]
-            };
-            let update_list = generate_update_list(
-                self.ctx.clone(),
-                mutation,
-                update_list,
-                target.schema_with_stream.as_ref().into(),
-                col_indices,
-                PREDICATE_COLUMN_INDEX,
-            )?
-            .into_iter()
-            .map(|(field_index, expr)| {
-                let expr = expr
-                    .as_expr(&BUILTIN_FUNCTIONS)
-                    .project_column_ref(column_position)?;
-                Ok((field_index, expr.as_remote_expr()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-            matched.push((condition, Some(update_list)));
-        }
-        Ok(matched)
     }
 
     /// The stored computed columns of `target` recomputed on updated rows: (stored position,
@@ -916,27 +733,6 @@ impl PhysicalPlanBuilder {
             .map(|(field_index, expr)| {
                 let expr = expr.project_column_ref(stored_position)?;
                 Ok((stored_position(&field_index)?, expr.as_remote_expr()))
-            })
-            .collect()
-    }
-
-    fn in_place_unmatched_exprs(
-        &self,
-        unmatched_evaluators: &[UnmatchedEvaluator],
-        input_schema: &DataSchemaRef,
-    ) -> Result<UnMatchedExprs> {
-        let to_remote =
-            |expr: &ScalarExpr| self.scalar_expr_to_remote_expr(expr, input_schema.clone());
-        unmatched_evaluators
-            .iter()
-            .map(|evaluator| {
-                let condition = evaluator.condition.as_ref().map(to_remote).transpose()?;
-                let values = evaluator
-                    .values
-                    .iter()
-                    .map(to_remote)
-                    .collect::<Result<Vec<_>>>()?;
-                Ok((evaluator.source_schema.clone(), condition, values))
             })
             .collect()
     }

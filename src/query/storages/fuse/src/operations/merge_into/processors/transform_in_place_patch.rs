@@ -215,13 +215,15 @@ impl Processor for TransformInPlacePrefetch {
             Some(PayloadDeletePrecheck::LeadingPayloadDeletes {
                 wrap_row_id,
                 payload_num_columns,
-                mutators,
+                predicates,
+                func_ctx,
             }) => {
                 if is_runs_covering_full_block(row_count, &runs)
                     && PayloadDeletePrecheck::leading_consumes_all_runs(
                         *wrap_row_id,
                         *payload_num_columns,
-                        mutators,
+                        predicates,
+                        func_ctx,
                         &runs,
                     )?
                 {

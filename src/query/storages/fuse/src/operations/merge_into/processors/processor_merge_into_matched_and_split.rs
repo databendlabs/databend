@@ -74,13 +74,11 @@ pub struct MatchedSplitProcessor {
 }
 
 impl MatchedSplitProcessor {
-    #[allow(clippy::too_many_arguments)]
     pub fn create(
         ctx: Arc<dyn TableContext>,
         row_id_idx: usize,
         matched: MatchExpr,
         field_index_of_input_schema: HashMap<FieldIndex, usize>,
-        input_schema: DataSchemaRef,
         target_table_schema: DataSchemaRef,
         direct_update_without_predicate: bool,
     ) -> Result<Self> {
@@ -117,8 +115,7 @@ impl MatchedSplitProcessor {
                 row_id_idx,
                 &matched,
                 field_index_of_input_schema.clone(),
-                input_schema.num_fields(),
-            ));
+            )?);
             if matched.iter().any(|(_, update_list)| update_list.is_some()) {
                 for &idx in &out_indices {
                     update_projections.push(*field_index_of_input_schema.get(&idx).unwrap());

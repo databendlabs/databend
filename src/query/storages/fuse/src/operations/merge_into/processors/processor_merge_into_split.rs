@@ -27,10 +27,10 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 
 use crate::operations::merge_into::mutator::MutationSplitMutator;
-use crate::operations::merge_into::mutator::eval_predicate;
+use crate::operations::merge_into::mutator::eval_predicate_bitmap;
+use crate::operations::merge_into::mutator::prepare_filter_expr;
 
 /// Splits the output of a mutation join by the target `_row_id`: the rows that have one are
 /// matched, the others are not. With a matched guard, the matched rows it rejects are dropped.
@@ -65,7 +65,7 @@ impl MutationSplitProcessor {
     }
 
     pub fn with_matched_guard(mut self, guard: Expr, func_ctx: FunctionContext) -> Result<Self> {
-        self.matched_guard = Some((cast_expr_to_non_null_boolean(guard)?, func_ctx));
+        self.matched_guard = Some((prepare_filter_expr(guard)?, func_ctx));
         Ok(self)
     }
 
@@ -154,8 +154,8 @@ impl Processor for MutationSplitProcessor {
             if !matched_block.is_empty()
                 && let Some((guard, fctx)) = &self.matched_guard
             {
-                let pred = eval_predicate(&matched_block, guard, fctx)?;
-                matched_block = matched_block.filter_boolean_value(&pred)?;
+                let mask = eval_predicate_bitmap(&matched_block, guard, fctx)?;
+                matched_block = matched_block.filter_with_bitmap(&mask)?;
             }
             let elapsed_time = start.elapsed().as_millis() as u64;
             metrics_inc_merge_into_split_milliseconds(elapsed_time);

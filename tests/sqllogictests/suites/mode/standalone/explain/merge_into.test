@@ -37,8 +37,8 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.salaries2
     └── MutationManipulate
-        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
-        ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
+        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL)]
+        ├── matched update: [condition: None, update set salary = CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL)]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── HashJoin
             ├── output columns: [salaries2.employee_id (#3), salaries2.salary (#4), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2)]
@@ -84,8 +84,8 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.salaries2
     └── MutationManipulate
-        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
-        ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
+        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL)]
+        ├── matched update: [condition: None, update set salary = CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL)]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
             ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2), salaries2.salary (#4)]
@@ -167,8 +167,8 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.salaries2
     └── MutationManipulate
-        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
-        ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
+        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL)]
+        ├── matched update: [condition: None, update set salary = CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL)]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
             ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2), salaries2.salary (#4)]
@@ -217,8 +217,8 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.salaries2
     └── MutationManipulate
-        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
-        ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
+        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL)]
+        ├── matched update: [condition: None, update set salary = CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL)]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
             ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2), salaries2.salary (#4)]
@@ -264,8 +264,8 @@ CommitSink
 └── DataMutation
     ├── target table: default.default.salaries2
     └── MutationManipulate
-        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
-        ├── matched update: [condition: None, update set salary = if(CAST(_predicate (#18446744073709551615) AS Boolean NULL), CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL), salaries2.salary (#4))]
+        ├── matched update: [condition: employees2.department (#2) = 'HR', update set salary = CAST(salaries2.salary (#4) + 1000.00 AS Decimal(10, 2) NULL)]
+        ├── matched update: [condition: None, update set salary = CAST(salaries2.salary (#4) + 500.00 AS Decimal(10, 2) NULL)]
         ├── unmatched insert: [condition: None, insert into (employee_id,salary) values(employees2.employee_id (#0),55000.00)]
         └── RowFetch
             ├── output columns: [salaries2.employee_id (#3), salaries2._row_id (#5), employees2.employee_id (#0), employees2.department (#2), salaries2.salary (#4)]
@@ -518,7 +518,7 @@ CommitSink
             ├── TableScan(Build)
             │   ├── table: default.default.column_only_optimization_target
             │   ├── scan id: 1
-            │   ├── output columns: [a (#4), _row_id (#6)]
+            │   ├── output columns: [a (#4)]
             │   ├── read rows: 0
             │   ├── read size: 0
             │   ├── partitions total: 0
@@ -556,7 +556,7 @@ CommitSink
             ├── TableScan(Build)
             │   ├── table: default.default.column_only_optimization_target
             │   ├── scan id: 1
-            │   ├── output columns: [a (#4), _row_id (#6)]
+            │   ├── output columns: [a (#4)]
             │   ├── read rows: 0
             │   ├── read size: 0
             │   ├── partitions total: 0

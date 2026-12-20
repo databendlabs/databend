@@ -258,6 +258,20 @@ async fn test_mutation_preparation() -> Result<()> {
             if let Some(predicate) = mutation.predicate_column_index {
                 assert!(mutation.required_columns.contains(&predicate), "{name}");
             }
+            if mutation.strategy == MutationStrategy::NotMatchedOnly && !mutation.no_effect {
+                assert!(
+                    mutation.row_id_index.is_dummy_column(),
+                    "{name}: NotMatchedOnly must not bind target _row_id"
+                );
+                let meta_guard = metadata.read();
+                assert!(
+                    mutation
+                        .required_columns
+                        .iter()
+                        .all(|col| meta_guard.column(*col).name() != "_row_id"),
+                    "{name}: NotMatchedOnly must not require target _row_id"
+                );
+            }
             s_expr.child(0)?.validate_types(metadata)?;
             s_expr.child(0)?.validate_column_scope(metadata)?;
             if !distributed {
@@ -484,5 +498,111 @@ async fn test_in_place_mutation_planning() -> Result<()> {
             writeln!(file)?;
         }
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_not_matched_insert_values_skips_computed_columns() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.register_setup_sql(
+        "CREATE TABLE target_comp(a Int64, b Int64 AS (a + 1) VIRTUAL, c Int64 AS (a * 2) STORED, d String) ENGINE = FUSE",
+    )
+    .await?;
+    ctx.register_setup_sql("CREATE TABLE source_comp(a Int64, d String)")
+        .await?;
+
+    for sql in [
+        "MERGE INTO target_comp t USING source_comp s ON t.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.d)",
+        "MERGE INTO target_comp t USING source_comp s ON t.a = s.a WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.d)",
+    ] {
+        let raw = ctx.bind_sql(sql).await?;
+        let Plan::DataMutation { metadata, .. } = &raw else {
+            unreachable!()
+        };
+        let metadata = metadata.clone();
+        let opt_ctx =
+            OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+                .with_settings(&ctx.get_settings())?;
+        let optimized = optimize(opt_ctx, raw).await?;
+        let Plan::DataMutation { s_expr, .. } = &optimized else {
+            unreachable!()
+        };
+        let s_expr = s_expr.planned()?;
+        let mutation = s_expr.plan().as_mutation().unwrap();
+        assert_eq!(mutation.unmatched_evaluators.len(), 1);
+        let ev = &mutation.unmatched_evaluators[0];
+        let insert_cols: Vec<_> = ev
+            .source_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(insert_cols, vec!["a", "d"]);
+        assert_eq!(ev.values.len(), 2);
+        s_expr.child(0)?.validate_types(&metadata)?;
+        s_expr.child(0)?.validate_column_scope(&metadata)?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cow_correlated_update_marks_only_target_scan_lazy() -> Result<()> {
+    use databend_common_sql::optimizer::ir::PExpr;
+    use databend_common_sql::plans::PhysicalRelOperator;
+
+    fn collect_target_scans(node: &PExpr, table_index: usize, out: &mut Vec<(usize, bool)>) {
+        if let PhysicalRelOperator::Scan(scan) = node.plan()
+            && scan.table_index == table_index
+        {
+            out.push((scan.scan_id, scan.is_lazy_table));
+        }
+        for child in node.children() {
+            collect_target_scans(child, table_index, out);
+        }
+    }
+
+    let ctx = LiteTableContext::create().await?;
+    ctx.get_settings().set_setting(
+        "enable_mutation_in_place_update".to_string(),
+        "0".to_string(),
+    )?;
+    ctx.register_setup_sql(
+        "CREATE TABLE target_corr(id Int64, grp Int64, v Int64, pad String) ENGINE = FUSE",
+    )
+    .await?;
+    ctx.register_setup_sql("CREATE TABLE src_corr(id Int64)")
+        .await?;
+
+    let sql = "UPDATE target_corr SET v = v + 1 WHERE id IN (SELECT s.id FROM src_corr s WHERE s.id < target_corr.grp)";
+    let raw = ctx.bind_sql(sql).await?;
+    let Plan::DataMutation { metadata, .. } = &raw else {
+        unreachable!()
+    };
+    let metadata = metadata.clone();
+    let opt_ctx = OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+        .with_settings(&ctx.get_settings())?;
+    let optimized = optimize(opt_ctx, raw).await?;
+    let Plan::DataMutation { s_expr, .. } = &optimized else {
+        unreachable!()
+    };
+    let s_expr = s_expr.planned()?;
+    let mutation = s_expr.plan().as_mutation().unwrap();
+    assert!(mutation.in_place.is_none());
+
+    let mut scans = Vec::new();
+    collect_target_scans(s_expr, mutation.target_table_index, &mut scans);
+    assert_eq!(
+        scans.len(),
+        2,
+        "expected target scan + decorrelated outer scan copy, got {scans:?}"
+    );
+    assert_ne!(scans[0].0, scans[1].0, "scan_ids must be distinct");
+    assert_eq!(
+        scans.iter().filter(|(_, is_lazy)| *is_lazy).count(),
+        1,
+        "only the real mutation target scan may be marked is_lazy_table: {scans:?}"
+    );
+    s_expr.child(0)?.validate_types(&metadata)?;
+    s_expr.child(0)?.validate_column_scope(&metadata)?;
     Ok(())
 }

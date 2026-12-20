@@ -639,7 +639,7 @@ Limit
 cbo: false, distributed: false
 planned_source:
 Join(RightMark)
-├── build keys: [lookup.k (#2)]
+├── build keys: [lookup.k (#3)]
 ├── probe keys: [t.k (#0)]
 ├── other filters: []
 ├── Scan
@@ -657,11 +657,11 @@ Join(RightMark)
         ├── order by: [t.k (#0) ASC]
         └── limit: 2
 
-when_0: 4 (#4)
+when_0: 5 (#5)
 cbo: false, distributed: true
 planned_source:
 Join(RightMark)
-├── build keys: [lookup.k (#2)]
+├── build keys: [lookup.k (#3)]
 ├── probe keys: [t.k (#0)]
 ├── other filters: []
 ├── Scan
@@ -679,11 +679,11 @@ Join(RightMark)
         ├── order by: [t.k (#0) ASC]
         └── limit: 2
 
-when_0: 4 (#4)
+when_0: 5 (#5)
 cbo: true, distributed: false
 planned_source:
 Join(RightMark)
-├── build keys: [lookup.k (#2)]
+├── build keys: [lookup.k (#3)]
 ├── probe keys: [t.k (#0)]
 ├── other filters: []
 ├── Scan
@@ -701,11 +701,11 @@ Join(RightMark)
         ├── order by: [t.k (#0) ASC]
         └── limit: 2
 
-when_0: 4 (#4)
+when_0: 5 (#5)
 cbo: true, distributed: true
 planned_source:
 Join(RightMark)
-├── build keys: [lookup.k (#2)]
+├── build keys: [lookup.k (#3)]
 ├── probe keys: [t.k (#0)]
 ├── other filters: []
 ├── Scan
@@ -723,4 +723,4 @@ Join(RightMark)
         ├── order by: [t.k (#0) ASC]
         └── limit: 2
 
-when_0: 4 (#4)
+when_0: 5 (#5)

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 
 use databend_common_exception::Result;
 use databend_common_expression::types::DataType;
@@ -47,7 +47,7 @@ pub(super) fn build_matched_pre_filter(
             return Ok(None);
         }
         let expr = cond.type_check_in(schema)?;
-        conds.push(executor::cast_expr_to_non_null_boolean(expr)?);
+        conds.push(executor::prepare_short_circuit_filter_expr(expr)?);
     }
     let bf = &BUILTIN_FUNCTIONS;
     let expr = if conds.len() == 1 {
@@ -76,7 +76,7 @@ pub(super) fn computed_field_indices(schema: &TableSchema) -> BTreeSet<FieldInde
 pub(super) fn prune_lazy_columns(
     raw: Option<ColumnSet>,
     evs: &[MatchedEvaluator],
-    fmap: &HashMap<FieldIndex, String>,
+    fmap: &BTreeMap<FieldIndex, Symbol>,
     computed: &BTreeSet<FieldIndex>,
     in_schema: &DataSchema,
     pre_guard: bool,
@@ -94,10 +94,10 @@ pub(super) fn prune_lazy_columns(
     }
     if evs.iter().any(|e| e.update.is_some()) {
         let over = direct_update.then(|| evs[0].update.as_ref()).flatten();
-        for (idx, name) in fmap {
+        for (idx, &sym) in fmap {
             let skip = computed.contains(idx) || over.is_some_and(|u| u.contains_key(idx));
-            if !skip && let Ok(sym) = name.parse::<usize>() {
-                needed.insert(Symbol::new(sym));
+            if !skip {
+                needed.insert(sym);
             }
         }
     }
@@ -107,6 +107,8 @@ pub(super) fn prune_lazy_columns(
 }
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use databend_common_column::bitmap::Bitmap as Bmp;
     use databend_common_expression::types::*;
     use databend_common_sql::binder::MutationStrategy;
@@ -171,12 +173,35 @@ mod tests {
         }];
         assert!(!ok(&MatchedOnly, &rd_upd_ev) && pf(&rd_upd_ev, &sc).is_none());
 
-        let pre = pf(&[ev(Some(c1), &[]), ev(Some(c2), &[])], &sc).unwrap();
+        let pre = pf(&[ev(Some(c1), &[]), ev(Some(c2.clone()), &[])], &sc).unwrap();
         let blk = DataBlock::new_from_columns(vec![Int64Type::from_data(vec![0, 2, 10])]);
         let bf = &BUILTIN_FUNCTIONS;
         let eval = Evaluator::new(&blk, &fctx, bf);
         let exp = Value::Column(Column::Boolean(Bmp::from([true, true, false])));
         assert_eq!(eval.run(&pre.as_expr(bf)).unwrap(), exp);
+
+        // Intra-clause `and` inside a multi-clause `if(...)` pre-filter must also rewrite to
+        // `and_filters` so an unclaimed row with `denom = 0` guarded by `denom != 0 AND 10 / denom > 1`
+        // short-circuits instead of evaluating `10 / 0` under `Evaluator::eval_if`.
+        let sc2 = DataSchema::new(vec![
+            DataField::new("10", i64t.clone()),
+            DataField::new("11", i64t.clone()),
+        ]);
+        let flag_c1 = fc("eq", vec![col(11, i64t.clone()), lit(1)]);
+        let guarded_c2 = fc("and", vec![
+            fc("noteq", vec![col(10, i64t.clone()), lit(0)]),
+            c2,
+        ]);
+        let pre_and = pf(&[ev(Some(flag_c1), &[]), ev(Some(guarded_c2), &[])], &sc2).unwrap();
+        let blk_and = DataBlock::new_from_columns(vec![
+            Int64Type::from_data(vec![0, 0, 2]),
+            Int64Type::from_data(vec![1, 0, 0]),
+        ]);
+        let eval_and = Evaluator::new(&blk_and, &fctx, bf);
+        assert_eq!(
+            eval_and.run(&pre_and.as_expr(bf)).unwrap(),
+            Value::Column(Column::Boolean(Bmp::from([true, false, true])))
+        );
 
         // Multi-block short-circuit test via SelectExprBuilder: clause 2 parses invalid JSON on
         // rows matched by clause 1; even across multiple blocks (where `or_filters` would swap
@@ -214,7 +239,7 @@ mod tests {
         let tf = |i| TableField::new(&format!("c{i}"), TableDataType::String);
         let fs = vec![tf(0), tf(1), tf(2), tf(3).with_computed_expr(ce)];
         let comp = computed_field_indices(&TableSchema::new(fs));
-        let fmap: HashMap<_, _> = (0..4).map(|i| (i, (10 + i).to_string())).collect();
+        let fmap: BTreeMap<_, _> = (0..4).map(|i| (i, Symbol::new(10 + i))).collect();
         let raw = Some(BTreeSet::from_iter((11..14).map(Symbol::new)));
         let sy = |v: &[usize]| (!v.is_empty()).then(|| v.iter().map(|&i| Symbol::new(i)).collect());
         assert_eq!(comp, BTreeSet::from([3]));
