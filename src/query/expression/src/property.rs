@@ -404,6 +404,20 @@ impl Domain {
 
     pub fn merge(&self, other: &Domain) -> Domain {
         match (self, other) {
+            (
+                Domain::Number(NumberDomain::Float32(this)),
+                Domain::Number(NumberDomain::Float32(other)),
+            ) => Domain::Number(NumberDomain::Float32(SimpleDomain {
+                min: crate::types::number::float_domain_min(this.min, other.min),
+                max: crate::types::number::float_domain_max(this.max, other.max),
+            })),
+            (
+                Domain::Number(NumberDomain::Float64(this)),
+                Domain::Number(NumberDomain::Float64(other)),
+            ) => Domain::Number(NumberDomain::Float64(SimpleDomain {
+                min: crate::types::number::float_domain_min(this.min, other.min),
+                max: crate::types::number::float_domain_max(this.max, other.max),
+            })),
             (Domain::Number(this), Domain::Number(other)) => {
                 with_number_type!(|TYPE| match (this, other) {
                     (NumberDomain::TYPE(this), NumberDomain::TYPE(other)) =>
@@ -567,15 +581,16 @@ impl Domain {
             Domain::Number(NumberDomain::UInt64(SimpleDomain { min, max })) if min == max => {
                 Some(Scalar::Number(NumberScalar::UInt64(*min)))
             }
-            // Signed zeros (`-0.0` and `+0.0`) compare equal under `Ord`, so a `0.0` bound cannot
-            // guarantee a single IEEE-754 sign bit across the domain.
+            // Require identical IEEE-754 bit patterns so mixed `[-0.0, +0.0]` domains
+            // (`min = -0.0, max = +0.0`) never collapse to a single sign bit, while pure
+            // `[+0.0]` or `[-0.0]` singletons still fold cleanly.
             Domain::Number(NumberDomain::Float32(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() && *min != 0.0 =>
+                if min.to_bits() == max.to_bits() && !min.is_nan() =>
             {
                 Some(Scalar::Number(NumberScalar::Float32(*min)))
             }
             Domain::Number(NumberDomain::Float64(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() && *min != 0.0 =>
+                if min.to_bits() == max.to_bits() && !min.is_nan() =>
             {
                 Some(Scalar::Number(NumberScalar::Float64(*min)))
             }

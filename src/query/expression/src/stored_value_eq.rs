@@ -106,6 +106,86 @@ impl ScalarRef<'_> {
             _ => false,
         }
     }
+
+    /// Hashes `self` by its exact stored physical representation, agreeing with
+    /// [`ScalarRef::same_stored_value`]: `a.same_stored_value(&b) ==> hash(a) == hash(b)`.
+    pub fn hash_stored_value<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+
+        match self {
+            ScalarRef::Null => 0u8.hash(state),
+            ScalarRef::EmptyArray => 1u8.hash(state),
+            ScalarRef::EmptyMap => 2u8.hash(state),
+            ScalarRef::Number(num) => {
+                3u8.hash(state);
+                match num {
+                    NumberScalar::UInt8(v) => (0u8, v).hash(state),
+                    NumberScalar::UInt16(v) => (1u8, v).hash(state),
+                    NumberScalar::UInt32(v) => (2u8, v).hash(state),
+                    NumberScalar::UInt64(v) => (3u8, v).hash(state),
+                    NumberScalar::Int8(v) => (4u8, v).hash(state),
+                    NumberScalar::Int16(v) => (5u8, v).hash(state),
+                    NumberScalar::Int32(v) => (6u8, v).hash(state),
+                    NumberScalar::Int64(v) => (7u8, v).hash(state),
+                    NumberScalar::Float32(v) => (8u8, v.to_bits()).hash(state),
+                    NumberScalar::Float64(v) => (9u8, v.to_bits()).hash(state),
+                }
+            }
+            ScalarRef::Decimal(dec) => {
+                let (mantissa, size) = decimal_scalar_parts(dec);
+                (4u8, mantissa, size.precision(), size.scale()).hash(state);
+            }
+            ScalarRef::Boolean(v) => (5u8, v).hash(state),
+            ScalarRef::String(v) => (6u8, v).hash(state),
+            ScalarRef::Timestamp(v) => (7u8, v).hash(state),
+            ScalarRef::TimestampNtz(v) => (8u8, v).hash(state),
+            ScalarRef::Date(v) => (9u8, v).hash(state),
+            ScalarRef::TimestampTz(v) => (10u8, v.0).hash(state),
+            ScalarRef::Interval(v) => (11u8, v.0).hash(state),
+            ScalarRef::Binary(v) => (12u8, v).hash(state),
+            ScalarRef::Bitmap(v) => (13u8, v).hash(state),
+            ScalarRef::Variant(v) => (14u8, v).hash(state),
+            ScalarRef::Geometry(v) => (15u8, v).hash(state),
+            ScalarRef::Geography(GeographyRef(v)) => (16u8, v).hash(state),
+            ScalarRef::Vector(vec) => match vec {
+                VectorScalarRef::Int8(s) => (17u8, 0u8, s).hash(state),
+                VectorScalarRef::Float32(s) => {
+                    (17u8, 1u8, s.len()).hash(state);
+                    for v in *s {
+                        v.to_bits().hash(state);
+                    }
+                }
+            },
+            ScalarRef::Opaque(v) => (18u8, v).hash(state),
+            ScalarRef::Tuple(fields) => {
+                (19u8, fields.len()).hash(state);
+                for field in fields {
+                    field.hash_stored_value(state);
+                }
+            }
+            ScalarRef::Array(col) => {
+                (20u8, col.len()).hash(state);
+                hash_stored_column_elements(col, state);
+            }
+            ScalarRef::Map(col) => {
+                (21u8, col.len()).hash(state);
+                hash_stored_column_elements(col, state);
+            }
+        }
+    }
+}
+
+fn hash_stored_column_elements<H: std::hash::Hasher>(col: &Column, state: &mut H) {
+    let decoded;
+    let col = if let Column::Encoded(enc) = col {
+        decoded = enc.decode();
+        &decoded
+    } else {
+        col
+    };
+    for value in col.iter() {
+        value.hash_stored_value(state);
+    }
 }
 
 impl Column {

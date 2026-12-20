@@ -182,24 +182,185 @@ fn test_timestamp_tz_and_interval_domain_merge_and_non_singleton() {
     assert_eq!(d_month.merge(&d_days).as_singleton(), None);
     assert_eq!(d_month.as_singleton(), None);
 
-    // Float zero domains (`0.0` / `-0.0`) must not fold to a singleton sign bit, whereas non-zero
-    // finite singletons still fold.
-    let d_zero_mixed = Domain::Number(NumberDomain::Float64(SimpleDomain {
-        min: F64::from(-0.0),
-        max: F64::from(0.0),
-    }));
-    let d_neg_zero_bounds = Domain::Number(NumberDomain::Float64(SimpleDomain {
+    // Mixed `[-0.0, +0.0]` float domains (whether from `Domain::merge` or mixed columns) must NOT
+    // fold to a singleton sign bit, whereas pure `[-0.0]` or `[+0.0]` singletons still fold cleanly.
+    let d_neg_zero = Domain::Number(NumberDomain::Float64(SimpleDomain {
         min: F64::from(-0.0),
         max: F64::from(-0.0),
+    }));
+    let d_pos_zero = Domain::Number(NumberDomain::Float64(SimpleDomain {
+        min: F64::from(0.0),
+        max: F64::from(0.0),
     }));
     let d_nonzero = Domain::Number(NumberDomain::Float64(SimpleDomain {
         min: F64::from(1.5),
         max: F64::from(1.5),
     }));
-    assert_eq!(d_zero_mixed.as_singleton(), None);
-    assert_eq!(d_neg_zero_bounds.as_singleton(), None);
+    assert_eq!(d_neg_zero.merge(&d_pos_zero).as_singleton(), None);
+    assert_eq!(d_pos_zero.merge(&d_neg_zero).as_singleton(), None);
+    let col_mixed_zeros = Float64Type::from_data(vec![0.0_f64, -0.0_f64, 0.0_f64]);
+    assert_eq!(col_mixed_zeros.domain().as_singleton(), None);
+    assert!(
+        d_neg_zero
+            .as_singleton()
+            .unwrap()
+            .as_ref()
+            .same_stored_value(&ScalarRef::Number(NumberScalar::Float64(F64::from(-0.0))))
+    );
+    assert!(
+        d_pos_zero
+            .as_singleton()
+            .unwrap()
+            .as_ref()
+            .same_stored_value(&ScalarRef::Number(NumberScalar::Float64(F64::from(0.0))))
+    );
     assert_eq!(
         d_nonzero.as_singleton(),
         Some(Scalar::Number(NumberScalar::Float64(F64::from(1.5))))
     );
+}
+
+#[test]
+fn test_hash_stored_value_and_expr_constant_equality() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hash;
+    use std::hash::Hasher;
+
+    use crate::Expr;
+    use crate::types::DataType;
+    use crate::types::NumberDataType;
+
+    fn hash_of<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn stored_hash(scalar: &Scalar) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        scalar.as_ref().hash_stored_value(&mut hasher);
+        hasher.finish()
+    }
+
+    // Distinct stored representations that compare equal under logical SQL `=` must NOT collide
+    // as `Expr::Constant` / `RemoteExpr::Constant` keys (used by `ConditionCache` and `apply_cse`).
+    let distinct_pairs = [
+        (
+            Scalar::Number(NumberScalar::Float64((-0.0_f64).into())),
+            Scalar::Number(NumberScalar::Float64(0.0_f64.into())),
+            DataType::Number(NumberDataType::Float64),
+        ),
+        (
+            Scalar::Number(NumberScalar::Float64(
+                f64::from_bits(0x7ff8_0000_0000_0001).into(),
+            )),
+            Scalar::Number(NumberScalar::Float64(
+                f64::from_bits(0x7ff8_0000_0000_0002).into(),
+            )),
+            DataType::Number(NumberDataType::Float64),
+        ),
+        (
+            Scalar::Interval(months_days_micros::new(1, 0, 0)),
+            Scalar::Interval(months_days_micros::new(0, 30, 0)),
+            DataType::Interval,
+        ),
+        (
+            Scalar::TimestampTz(timestamp_tz::new(1_706_659_200_000_000, 0)),
+            Scalar::TimestampTz(timestamp_tz::new(1_706_659_200_000_000, 8 * 3600)),
+            DataType::TimestampTz,
+        ),
+        (
+            Scalar::Variant(jsonb::parse_value(b"25").unwrap().to_vec().unwrap()),
+            Scalar::Variant(jsonb::parse_value(b"25.00").unwrap().to_vec().unwrap()),
+            DataType::Variant,
+        ),
+    ];
+
+    for (left, right, ty) in distinct_pairs {
+        assert!(!left.as_ref().same_stored_value(&right.as_ref()));
+        assert_ne!(stored_hash(&left), stored_hash(&right));
+
+        let left_expr: Expr = Expr::constant(left.clone(), Some(ty.clone()));
+        let right_expr: Expr = Expr::constant(right.clone(), Some(ty.clone()));
+        assert_ne!(left_expr, right_expr);
+        assert_ne!(hash_of(&left_expr), hash_of(&right_expr));
+
+        let left_remote = left_expr.as_remote_expr();
+        let right_remote = right_expr.as_remote_expr();
+        assert_ne!(left_remote, right_remote);
+        assert_ne!(hash_of(&left_remote), hash_of(&right_remote));
+    }
+
+    // Equal stored values (including cross-width in-memory Decimals with matching DecimalSize)
+    // must produce identical hashes.
+    let size = DecimalSize::new_unchecked(10, 2);
+    let dec64 = Scalar::Decimal(DecimalScalar::Decimal64(1234, size));
+    let dec128 = Scalar::Decimal(DecimalScalar::Decimal128(1234, size));
+    assert!(dec64.as_ref().same_stored_value(&dec128.as_ref()));
+    assert_eq!(stored_hash(&dec64), stored_hash(&dec128));
+
+    let dec_ty = DataType::Decimal(size);
+    let e64: Expr = Expr::constant(dec64, Some(dec_ty.clone()));
+    let e128: Expr = Expr::constant(dec128, Some(dec_ty));
+    assert_eq!(e64, e128);
+    assert_eq!(hash_of(&e64), hash_of(&e128));
+}
+
+#[test]
+fn test_datablock_const_kernels_preserve_stored_values() {
+    use crate::BlockEntry;
+    use crate::DataBlock;
+    use crate::types::DataType;
+    use crate::types::NumberDataType;
+
+    let east8 = Scalar::TimestampTz(timestamp_tz::new(1_706_659_200_000_000, 8 * 3600));
+    let utc = Scalar::TimestampTz(timestamp_tz::new(1_706_659_200_000_000, 0));
+    let one_month = Scalar::Interval(months_days_micros::new(1, 0, 0));
+    let thirty_days = Scalar::Interval(months_days_micros::new(0, 30, 0));
+    let v_int = Scalar::Variant(jsonb::parse_value(b"25").unwrap().to_vec().unwrap());
+    let v_dec = Scalar::Variant(jsonb::parse_value(b"25.00").unwrap().to_vec().unwrap());
+    let neg_zero = Scalar::Number(NumberScalar::Float64((-0.0_f64).into()));
+    let pos_zero = Scalar::Number(NumberScalar::Float64(0.0_f64.into()));
+
+    let b0 = DataBlock::new(
+        vec![
+            BlockEntry::new_const_column(DataType::TimestampTz, east8.clone(), 1),
+            BlockEntry::new_const_column(DataType::Interval, one_month.clone(), 1),
+            BlockEntry::new_const_column(DataType::Variant, v_int.clone(), 1),
+            BlockEntry::new_const_column(
+                DataType::Number(NumberDataType::Float64),
+                neg_zero.clone(),
+                1,
+            ),
+        ],
+        1,
+    );
+    let b1 = DataBlock::new(
+        vec![
+            BlockEntry::new_const_column(DataType::TimestampTz, utc.clone(), 1),
+            BlockEntry::new_const_column(DataType::Interval, thirty_days.clone(), 1),
+            BlockEntry::new_const_column(DataType::Variant, v_dec.clone(), 1),
+            BlockEntry::new_const_column(
+                DataType::Number(NumberDataType::Float64),
+                pos_zero.clone(),
+                1,
+            ),
+        ],
+        1,
+    );
+
+    for merged in [
+        DataBlock::concat(&[b0.clone(), b1.clone()]).unwrap(),
+        DataBlock::take_blocks(&[b0, b1], &[(0, 0), (1, 0)]),
+    ] {
+        let expected_row0 = [&east8, &one_month, &v_int, &neg_zero];
+        let expected_row1 = [&utc, &thirty_days, &v_dec, &pos_zero];
+        for (col_idx, (exp0, exp1)) in expected_row0.into_iter().zip(expected_row1).enumerate() {
+            let entry = merged.get_by_offset(col_idx);
+            let actual0 = unsafe { entry.index_unchecked(0) };
+            let actual1 = unsafe { entry.index_unchecked(1) };
+            assert!(actual0.same_stored_value(&exp0.as_ref()), "col {col_idx}");
+            assert!(actual1.same_stored_value(&exp1.as_ref()), "col {col_idx}");
+        }
+    }
 }
