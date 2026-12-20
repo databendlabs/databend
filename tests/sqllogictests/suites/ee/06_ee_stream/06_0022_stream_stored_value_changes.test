@@ -158,12 +158,12 @@ ON t.id = s.id
 WHEN MATCHED THEN UPDATE SET flt = s.flt, arr = s.arr, mp = s.mp
 
 query ITTTTB
-SELECT id, to_string(flt), to_string(arr), to_string(mp), change$action, change$is_update
+SELECT id, to_string(flt), arr[1]::VARCHAR, mp['k']::VARCHAR, change$action, change$is_update
 FROM nested_s
 ORDER BY id, change$action
 ----
-1 -0.0 ['1 month'] {'k':25} DELETE 1
-1 0.0 ['30 days'] {'k':25.00} INSERT 1
+1 -0 1 month 25 DELETE 1
+1 0 30 days 25.00 INSERT 1
 
 statement ok
 UNSET enable_mutation_in_place_update
