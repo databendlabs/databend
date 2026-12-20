@@ -402,7 +402,7 @@ impl VirtualColumnBuilder {
         let mut current = root;
         for segment in &path.paths {
             let OwnedKeyPath::Name(name) = segment else {
-                unreachable!("ignore_array=true never produces Index paths");
+                unreachable!("arrays are leaves, so paths have no Index segments");
             };
             let segment_id = match string_table_index.get(name.as_str()) {
                 Some(&id) => id,

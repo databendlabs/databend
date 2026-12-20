@@ -204,9 +204,9 @@ impl<F: FnMut(u32, LeafPos)> LeafVisitor<'_> for LeafCollector<'_, F> {
 /// path id and the validated zero-copy [`LeafPos`] of every leaf under the root
 /// object. Offsets are relative to `row_bytes`.
 ///
-/// Arrays are leaves (`ignore_array = true`): a root array emits nothing, and a
-/// nested array is fully validated before it is emitted, since its bytes are
-/// copied into sidecars. Fails for corrupt JSONB and for readable but
+/// Arrays are leaves, the default of the `jsonb` visitors: a root array emits
+/// nothing, and a nested array is fully validated before it is emitted, since
+/// its bytes are copied into sidecars. Fails for corrupt JSONB and for readable but
 /// non-canonical JSONB (unsorted or duplicate object keys); leaves emitted
 /// before the failure must be discarded by the caller.
 pub(super) fn visit_raw_jsonb_object_leaves<F>(
@@ -273,8 +273,8 @@ impl LeafPathVisitor<'_> for PathCounter<'_> {
     }
 }
 
-/// Bounded path-frequency walker for [`super::JsonPathStatisticsBuilder`]
-/// (`ignore_array = true`), capping newly interned paths at `max_paths` and
+/// Bounded path-frequency walker for [`super::JsonPathStatisticsBuilder`],
+/// with arrays as leaves, capping newly interned paths at `max_paths` and
 /// adding `weight` to the count of every leaf path.
 ///
 /// Statistics never materialize bytes, so an array leaf is skipped in `O(1)`
