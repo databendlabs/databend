@@ -388,9 +388,6 @@ fn assemble_with_passthrough_core(
 
 #[cfg(test)]
 mod tests {
-    use databend_common_expression::FromData;
-    use databend_common_expression::types::Int32Type;
-
     use super::*;
     use crate::parquet_writer::test_util::props;
     use crate::parquet_writer::test_util::sample_block;
@@ -418,8 +415,6 @@ mod tests {
         enc.insert(0, block.columns()[0].clone());
         enc.insert(2, block.columns()[2].clone());
         enc.insert(3, block.columns()[3].clone());
-        enc.insert(4, BlockEntry::Column(Int32Type::from_data(vec![7, 8, 9])));
-        // Replace field 4 with matching String entry
         enc.insert(4, block.columns()[4].clone());
 
         let plan = ParquetAssemblePlan::try_new(&arrow_schema).unwrap();

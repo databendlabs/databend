@@ -23,6 +23,7 @@ use databend_common_expression::FieldIndex;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::Value;
+use databend_common_expression::types::AnyType;
 use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -38,10 +39,10 @@ use super::utils::get_or;
 pub struct UpdateByExprMutator {
     expr: Option<Expr>,
     func_ctx: FunctionContext,
-    field_index_of_input_schema: HashMap<FieldIndex, usize>,
     origin_input_columns: usize,
-
-    update_lists: Vec<(FieldIndex, RemoteExpr)>,
+    eval_op: BlockOperator,
+    /// For each `0..origin_input_columns`, `Some(mapped_offset)` if updated by `update_lists`.
+    replacement_offsets: Vec<Option<usize>>,
 }
 
 impl UpdateByExprMutator {
@@ -53,12 +54,25 @@ impl UpdateByExprMutator {
         update_lists: Vec<(FieldIndex, RemoteExpr)>,
         origin_input_columns: usize,
     ) -> Self {
+        let mut exprs = Vec::with_capacity(update_lists.len());
+        let mut replacement_offsets = vec![None; origin_input_columns];
+        for (idx, (field_index, remote_expr)) in update_lists.into_iter().enumerate() {
+            let input_pos = *field_index_of_input_schema.get(&field_index).unwrap();
+            replacement_offsets[input_pos] = Some(idx + 1);
+            exprs.push(remote_expr.as_expr(&BUILTIN_FUNCTIONS));
+        }
+        let eval_op = BlockOperator::Map {
+            projections: Some(
+                (origin_input_columns..origin_input_columns + 1 + exprs.len()).collect(),
+            ),
+            exprs,
+        };
         Self {
             expr,
             func_ctx,
-            field_index_of_input_schema,
             origin_input_columns,
-            update_lists,
+            eval_op,
+            replacement_offsets,
         }
     }
 
@@ -104,40 +118,32 @@ impl UpdateByExprMutator {
             Value::Scalar(databend_common_expression::Scalar::Boolean(true)),
             DataType::Boolean,
         );
-        let exprs: Vec<Expr> = self
-            .update_lists
-            .iter()
-            .map(|item| item.1.as_expr(&BUILTIN_FUNCTIONS))
-            .collect();
-        let op = BlockOperator::Map {
-            exprs,
-            projections: Some(
-                (self.origin_input_columns
-                    ..self.origin_input_columns + 1 + self.update_lists.len())
-                    .collect(),
-            ),
-        };
-        let mapped = op.execute(&self.func_ctx, data_block)?;
-        let mut updated_column_position = HashMap::with_capacity(self.update_lists.len());
-        let mut field_index2position = HashMap::with_capacity(self.update_lists.len());
-        for (idx, (field_index, _)) in self.update_lists.iter().enumerate() {
-            updated_column_position.insert(
-                *self.field_index_of_input_schema.get(field_index).unwrap(),
-                *field_index,
-            );
-            field_index2position.insert(*field_index, idx + 1);
-        }
-        let mut block_entries = Vec::with_capacity(self.origin_input_columns);
-        for (idx, block_entry) in origin_block.columns().iter().enumerate() {
-            if let Some(field_idx) = updated_column_position.get(&idx) {
-                block_entries.push(
-                    mapped
-                        .get_by_offset(field_index2position[field_idx])
-                        .clone(),
-                );
-            } else {
-                block_entries.push(block_entry.clone());
+        self.apply_update_map(&origin_block, data_block, None)
+    }
+
+    fn apply_update_map(
+        &self,
+        origin_block: &DataBlock,
+        data_block_with_filter: DataBlock,
+        trailing_filter: Option<Value<AnyType>>,
+    ) -> Result<DataBlock> {
+        let mapped = self
+            .eval_op
+            .execute(&self.func_ctx, data_block_with_filter)?;
+        let extra = usize::from(trailing_filter.is_some());
+        let mut block_entries = Vec::with_capacity(self.origin_input_columns + extra);
+        for (block_entry, mapped_pos) in
+            origin_block.columns().iter().zip(&self.replacement_offsets)
+        {
+            match mapped_pos {
+                Some(pos) => block_entries.push(mapped.get_by_offset(*pos).clone()),
+                None => block_entries.push(block_entry.clone()),
             }
+        }
+        if let Some(last_filter) = trailing_filter {
+            block_entries.push(BlockEntry::new(last_filter, || {
+                (DataType::Boolean, mapped.num_rows())
+            }));
         }
         Ok(DataBlock::new(block_entries, mapped.num_rows()))
     }
@@ -188,50 +194,6 @@ impl UpdateByExprMutator {
             (predicates, origin_block)
         };
 
-        let exprs: Vec<Expr> = self
-            .update_lists
-            .iter()
-            .map(|item| item.1.as_expr(&BUILTIN_FUNCTIONS))
-            .collect();
-
-        // get filter and updated columns
-        let op = BlockOperator::Map {
-            exprs,
-            projections: Some(
-                (self.origin_input_columns
-                    ..self.origin_input_columns + 1 + self.update_lists.len())
-                    .collect(),
-            ),
-        };
-        let data_block = op.execute(&self.func_ctx, data_block)?;
-        // input_schema column position -> field_index
-        let mut updated_column_position = HashMap::new();
-        // field_index -> position_in_block (this block is arrived by op.execute above)
-        let mut field_index2position = HashMap::new();
-        for (idx, (field_index, _)) in self.update_lists.iter().enumerate() {
-            updated_column_position.insert(
-                self.field_index_of_input_schema.get(field_index).unwrap(),
-                field_index,
-            );
-            // there is a filter column in data_block
-            field_index2position.insert(field_index, idx + 1);
-        }
-        let mut block_entries = Vec::with_capacity(self.origin_input_columns + 1);
-        for (idx, block_entry) in origin_block.columns().iter().enumerate() {
-            if updated_column_position.contains_key(&idx) {
-                let pos = field_index2position
-                    .get(updated_column_position.get(&idx).unwrap())
-                    .unwrap();
-                block_entries.push(data_block.get_by_offset(*pos).clone());
-            } else {
-                block_entries.push(block_entry.clone());
-            }
-        }
-        // add filter
-        block_entries.push(BlockEntry::new(last_filter, || {
-            (DataType::Boolean, data_block.num_rows())
-        }));
-
-        Ok(DataBlock::new(block_entries, data_block.num_rows()))
+        self.apply_update_map(&origin_block, data_block, Some(last_filter))
     }
 }

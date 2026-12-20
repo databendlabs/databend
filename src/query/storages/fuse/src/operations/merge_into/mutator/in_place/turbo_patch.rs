@@ -116,6 +116,17 @@ fn build_offset_to_sorted(matched: &[u32]) -> AHashMap<u32, u32> {
         .collect()
 }
 
+fn any_value_differs<'a>(
+    len: usize,
+    new_col: &Column,
+    mut old_at: impl FnMut(usize) -> Option<ScalarRef<'a>>,
+) -> bool {
+    (0..len).any(|i| match (old_at(i), new_col.index(i)) {
+        (Some(old), Some(new)) => !same_value(old, new),
+        _ => true,
+    })
+}
+
 fn collect_dirty_offsets<'a>(
     updated_offsets: &[u32],
     new_col: &Column,
@@ -124,24 +135,6 @@ fn collect_dirty_offsets<'a>(
     let mut dirty = Vec::new();
     for (i, &off) in updated_offsets.iter().enumerate() {
         let same = match (old_at(i), new_col.index(i)) {
-            (Some(old), Some(new)) => same_value(old, new),
-            _ => false,
-        };
-        if !same {
-            dirty.push(off);
-        }
-    }
-    dirty
-}
-
-fn collect_dirty_offsets_entry(
-    updated_offsets: &[u32],
-    old_entry: &BlockEntry,
-    new_col: &Column,
-) -> Vec<u32> {
-    let mut dirty = Vec::new();
-    for (i, &off) in updated_offsets.iter().enumerate() {
-        let same = match (old_entry.index(i), new_col.index(i)) {
             (Some(old), Some(new)) => same_value(old, new),
             _ => false,
         };
@@ -337,6 +330,14 @@ pub(super) fn try_patch_turbo(
             .collect()
     };
 
+    let can_splice_patched = |pos: usize| {
+        shared.field_leaf_info[pos].1
+            && shared.single_leaf_encoders[pos].is_some()
+            && shared.field_leaf_info[pos].0.iter().all(|(id, _)| {
+                block_meta.col_metas.contains_key(id) && raw_by_col_id.contains_key(id)
+            })
+    };
+
     let truncate_lens = &shared.block_builder.write_settings.col_stats_truncate_lens;
     let mut probe_candidates: Vec<(usize, Column)> = Vec::new();
     for (k, &(_, pos, ref dt)) in spec.update_columns.iter().enumerate() {
@@ -353,13 +354,19 @@ pub(super) fn try_patch_turbo(
         };
 
         if let Some(old_sliced) = slice_matched(pos)? {
-            let dirty = collect_dirty_offsets_entry(&updated_offsets, &old_sliced, &new_col);
-            before_on_updated.insert(pos, old_sliced);
-            if !dirty.is_empty() {
+            if can_splice_patched(pos) {
+                let dirty =
+                    collect_dirty_offsets(&updated_offsets, &new_col, |i| old_sliced.index(i));
+                if !dirty.is_empty() {
+                    changed_columns.insert(pos);
+                    updated_values.insert(pos, new_col);
+                    dirty_offsets_by_col.insert(pos, dirty);
+                }
+            } else if any_value_differs(updated_len, &new_col, |i| old_sliced.index(i)) {
                 changed_columns.insert(pos);
                 updated_values.insert(pos, new_col);
-                dirty_offsets_by_col.insert(pos, dirty);
             }
+            before_on_updated.insert(pos, old_sliced);
             continue;
         }
 
@@ -372,16 +379,14 @@ pub(super) fn try_patch_turbo(
             .count();
         if present == 0 {
             let default_val = shared.block_reader.default_value(pos).clone();
-            let dirty =
-                collect_dirty_offsets(&updated_offsets, &new_col, |_| Some(default_val.as_ref()));
+            let changed = any_value_differs(updated_len, &new_col, |_| Some(default_val.as_ref()));
             before_on_updated.insert(
                 pos,
                 BlockEntry::new_const_column(dt.clone(), default_val, updated_len),
             );
-            if !dirty.is_empty() {
+            if changed {
                 changed_columns.insert(pos);
                 updated_values.insert(pos, new_col);
-                dirty_offsets_by_col.insert(pos, dirty);
             }
             continue;
         } else if present < leaves.len() {
@@ -402,30 +407,23 @@ pub(super) fn try_patch_turbo(
                         BlockEntry::new_const_column(dt.clone(), Scalar::Null, updated_len),
                     );
                     if col_nulls(&new_col) < updated_len as i64 {
-                        let dirty = collect_dirty_offsets(&updated_offsets, &new_col, |_| {
-                            Some(ScalarRef::Null)
-                        });
-                        if !dirty.is_empty() {
-                            changed_columns.insert(pos);
-                            updated_values.insert(pos, new_col);
-                            dirty_offsets_by_col.insert(pos, dirty);
-                            known_old_const.insert(pos, Scalar::Null);
-                        }
+                        changed_columns.insert(pos);
+                        updated_values.insert(pos, new_col);
+                        known_old_const.insert(pos, Scalar::Null);
                     }
                     continue;
                 }
                 if is_exact_const_stat(dt, col_id, old_st, truncate_lens) {
                     let c_val = old_st.min.clone();
-                    let dirty =
-                        collect_dirty_offsets(&updated_offsets, &new_col, |_| Some(c_val.as_ref()));
+                    let changed =
+                        any_value_differs(updated_len, &new_col, |_| Some(c_val.as_ref()));
                     before_on_updated.insert(
                         pos,
                         BlockEntry::new_const_column(dt.clone(), c_val.clone(), updated_len),
                     );
-                    if !dirty.is_empty() {
+                    if changed {
                         changed_columns.insert(pos);
                         updated_values.insert(pos, new_col);
-                        dirty_offsets_by_col.insert(pos, dirty);
                         known_old_const.insert(pos, c_val);
                     }
                     continue;
@@ -490,13 +488,19 @@ pub(super) fn try_patch_turbo(
             let Some(old_entry) = probed.remove(&pos) else {
                 fallback_delta!(delta);
             };
-            let dirty = collect_dirty_offsets_entry(&updated_offsets, &old_entry, &new_col);
-            before_on_updated.insert(pos, old_entry);
-            if !dirty.is_empty() {
+            if can_splice_patched(pos) {
+                let dirty =
+                    collect_dirty_offsets(&updated_offsets, &new_col, |i| old_entry.index(i));
+                if !dirty.is_empty() {
+                    changed_columns.insert(pos);
+                    updated_values.insert(pos, new_col);
+                    dirty_offsets_by_col.insert(pos, dirty);
+                }
+            } else if any_value_differs(updated_len, &new_col, |i| old_entry.index(i)) {
                 changed_columns.insert(pos);
                 updated_values.insert(pos, new_col);
-                dirty_offsets_by_col.insert(pos, dirty);
             }
+            before_on_updated.insert(pos, old_entry);
         }
     }
 
@@ -574,13 +578,18 @@ pub(super) fn try_patch_turbo(
                     e
                 }
             };
-            let dirty = collect_dirty_offsets_entry(&updated_offsets, &old, &value);
             eval_entries[*pos] = BlockEntry::Column(value.clone());
             delta.computed_values.insert(*pos, value.clone());
-            if !dirty.is_empty() {
+            if can_splice_patched(*pos) && !known_old_const.contains_key(pos) {
+                let dirty = collect_dirty_offsets(&updated_offsets, &value, |i| old.index(i));
+                if !dirty.is_empty() {
+                    changed_columns.insert(*pos);
+                    updated_values.insert(*pos, value);
+                    dirty_offsets_by_col.insert(*pos, dirty);
+                }
+            } else if any_value_differs(updated_len, &value, |i| old.index(i)) {
                 changed_columns.insert(*pos);
                 updated_values.insert(*pos, value);
-                dirty_offsets_by_col.insert(*pos, dirty);
             }
         }
     }
@@ -874,16 +883,6 @@ pub(super) fn try_patch_turbo(
                 }
                 s
             });
-            let computed_dirty;
-            let dirty_offs: &[u32] = match dirty_offsets_by_col.get(&pos) {
-                Some(d) => d.as_slice(),
-                None => {
-                    computed_dirty = collect_dirty_offsets(&updated_offsets, new_vals, |i| {
-                        old_entry.index(updated_offsets[i] as usize)
-                    });
-                    computed_dirty.as_slice()
-                }
-            };
             let old_col = old_entry.to_column().decode_owned();
             let old_mem = if is_missing {
                 0
@@ -897,11 +896,22 @@ pub(super) fn try_patch_turbo(
                 src,
             );
             block_size_delta += patched.memory_size(false) as i64 - old_mem;
+            let pre_dirty = dirty_offsets_by_col.remove(&pos);
             let spliced = if !is_missing
                 && !used_const_old
                 && *is_single
                 && let Some(encoder) = &shared.single_leaf_encoders[pos]
             {
+                let computed_dirty;
+                let dirty_offs: &[u32] = match &pre_dirty {
+                    Some(d) => d.as_slice(),
+                    None => {
+                        computed_dirty = collect_dirty_offsets(&updated_offsets, new_vals, |i| {
+                            old_entry.index(updated_offsets[i] as usize)
+                        });
+                        computed_dirty.as_slice()
+                    }
+                };
                 splice_from_patched_column(
                     &raw_by_col_id[&leaves[0].0],
                     &patched,
@@ -926,6 +936,7 @@ pub(super) fn try_patch_turbo(
         };
         rebuilt_full.insert(pos, new_entry);
     }
+    drop(dirty_offsets_by_col);
 
     // 9. Incremental `.bf` Bloom, partial HLL, partial `col_stats`, and zero-copy Parquet assembly.
     let (block_location, block_id) = shared
