@@ -191,7 +191,7 @@ pub(crate) async fn construct_drop_table_txn_operations(
     let VersionedTable { id: tbid, meta } = existing;
     let table_id = tbid.table_id;
     let tb_meta_seq = meta.seq;
-    let tb_meta = meta.data;
+    let mut tb_meta = meta.data;
 
     // Get db name, tenant name and related info for tx.
     let table_id_to_name = TableIdToName { table_id };
@@ -244,13 +244,15 @@ pub(crate) async fn construct_drop_table_txn_operations(
         };
     }
 
-    construct_drop_table_meta_operations(
+    tb_meta.drop_on = Some(Utc::now());
+
+    construct_table_reference_cleanup_operations(
         kv_api,
         tenant,
         catalog_name,
         db_id,
         table_id,
-        tb_meta,
+        &tb_meta,
         txn,
         mv_changes,
     )
@@ -266,9 +268,11 @@ pub(crate) async fn construct_drop_table_txn_operations(
         txn_cond_seq(&tbid, Eq, tb_meta_seq),
     ]);
 
-    // update db_meta seq so that no other txn can delete this db
-    txn.if_then
-        .push(txn_put_pb(&DatabaseId { db_id }, &db_meta)); // (db_id) -> db_meta
+    txn.if_then.extend(vec![
+        // update db_meta seq so that no other txn can delete this db
+        txn_put_pb(&DatabaseId { db_id }, &db_meta), // (db_id) -> db_meta
+        txn_put_pb(&tbid, &tb_meta),                 // (tenant, db_id, tb_id) -> tb_meta
+    ]);
     if if_delete {
         // still this table id
         txn.condition
@@ -305,25 +309,22 @@ pub(crate) async fn construct_drop_table_txn_operations(
     Ok((tb_id_seq, table_id))
 }
 
-/// Appends the operations that drop table `table_id` itself: set `drop_on`, write its meta, and
-/// remove its policy references, materialized view relationships, ownership and tags.
+/// Appends the operations that remove what a table leaving its name keeps outside its meta:
+/// policy references, materialized view relationships, ownership and tags.
 ///
-/// The caller decides the rest of the drop: it must guard the table meta and the database with
-/// seq conditions, update the database meta, and keep or remove the table name. `tb_meta` must
-/// not be dropped yet.
-pub(crate) async fn construct_drop_table_meta_operations(
+/// The table meta itself is not written: a dropped table also needs `drop_on` and its meta
+/// written by the caller, while a table superseded by a staged replace keeps its meta untouched.
+/// The caller must guard `tb_meta` with a seq condition on its `TableId`.
+pub(crate) async fn construct_table_reference_cleanup_operations(
     kv_api: &(impl kvapi::KVApi<Error = MetaError> + ?Sized),
     tenant: &Tenant,
     catalog_name: Option<String>,
     db_id: u64,
     table_id: u64,
-    mut tb_meta: TableMeta,
+    tb_meta: &TableMeta,
     txn: &mut TxnRequest,
     mv_changes: &mut MVSourceChanges,
 ) -> Result<(), KVAppError> {
-    let tbid = TableId { table_id };
-    tb_meta.drop_on = Some(Utc::now());
-
     // Delete table-policy references when dropping table
     //
     // Concurrency safety:
@@ -375,9 +376,6 @@ pub(crate) async fn construct_drop_table_meta_operations(
         )));
         mv_changes.remove(source_table_id, table_id);
     }
-
-    // (tenant, db_id, tb_id) -> tb_meta
-    txn.if_then.push(txn_put_pb(&tbid, &tb_meta));
 
     // Clean up ownership if catalog_name is provided (CREATE OR REPLACE case)
     if let Some(catalog_name) = catalog_name {
