@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_schema::FieldRef;
 use bytes::Bytes;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -32,24 +31,30 @@ use databend_common_expression::types::DataType;
 use databend_common_hashtable::RowPtr;
 use databend_storages_common_blocks::PreEncodedColumnChunk;
 use databend_storages_common_blocks::SingleLeafEncoder;
+use databend_storages_common_io::BufferReader;
 use databend_storages_common_table_meta::meta::Compression;
 use opendal::Buffer;
 use parquet::arrow::FieldLevels;
+use parquet::arrow::arrow_reader::RowSelection;
 use parquet::basic::Compression as ParquetCompression;
 use parquet::basic::Encoding as ParquetEncoding;
+use parquet::column::page::PageReader;
+use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::file::properties::WriterPropertiesPtr;
 use parquet::file::properties::WriterVersion;
+use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::schema::types::ColumnPath;
 
 use super::block_patch::patch_column;
-use crate::io::BlockReader;
+use super::block_patch::same_value;
 use crate::io::WriteSettings;
 use crate::io::read::DATA_PAGE;
 use crate::io::read::DATA_PAGE_V2;
 use crate::io::read::DICTIONARY_PAGE;
 use crate::io::read::PageHeader;
+use crate::io::read::ParquetReadSchema;
 use crate::io::read::chunk_parts;
 use crate::io::read::pages;
 
@@ -171,18 +176,15 @@ struct PageSpan {
     header: PageHeader,
 }
 
-type TouchedPagesLayout = (Vec<PageSpan>, Vec<(usize, Range<usize>)>);
-
-/// Parses a non-dictionary, multi-page, non-repeated leaf chunk and returns
-/// `(data_pages, touched_page_indices_with_update_ranges)` iff untouched pages exist.
-fn parse_and_find_touched(
+/// Parses a non-dictionary, non-repeated leaf chunk (`1` or more data pages) into its raw parts
+/// and [`PageSpan`]s.
+fn parse_non_dict_data_pages(
     raw: &Buffer,
     origin_num_rows: usize,
-    updated_offsets: &[u32],
-) -> Option<TouchedPagesLayout> {
+) -> Option<(Vec<Bytes>, Vec<PageSpan>)> {
     let parts = chunk_parts(raw);
     let parsed = pages(&parts)?;
-    if parsed.len() <= 1 {
+    if parsed.is_empty() {
         return None;
     }
     let mut data_pages = Vec::with_capacity(parsed.len());
@@ -217,27 +219,56 @@ fn parse_and_find_touched(
         row_start = row_end;
         start = p.data.end;
     }
-    if start != raw.len() || row_start as usize != origin_num_rows || data_pages.len() <= 1 {
-        return None;
-    }
+    (start == raw.len() && row_start as usize == origin_num_rows).then_some((parts, data_pages))
+}
+
+fn find_touched_pages(
+    data_pages: &[PageSpan],
+    sorted_offsets: &[u32],
+) -> Vec<(usize, Range<usize>)> {
     let mut touched = Vec::new();
     let mut u = 0usize;
     for (idx, span) in data_pages.iter().enumerate() {
-        while u < updated_offsets.len() && updated_offsets[u] < span.row_start {
+        while u < sorted_offsets.len() && sorted_offsets[u] < span.row_start {
             u += 1;
         }
         let s = u;
-        while u < updated_offsets.len() && updated_offsets[u] < span.row_end {
+        while u < sorted_offsets.len() && sorted_offsets[u] < span.row_end {
             u += 1;
         }
         if s < u {
             touched.push((idx, s..u));
         }
-        if u >= updated_offsets.len() {
+        if u >= sorted_offsets.len() {
             break;
         }
     }
-    (!touched.is_empty() && touched.len() < data_pages.len()).then_some((data_pages, touched))
+    touched
+}
+
+fn passthrough_from_parsed_pages(
+    parts: Vec<Bytes>,
+    data_pages: &[PageSpan],
+    compression: ParquetCompression,
+) -> PreEncodedColumnChunk {
+    let mut encodings = Vec::with_capacity(4);
+    let (mut comp, mut uncomp, mut num_values) = (0i64, 0i64, 0i64);
+    for span in data_pages {
+        collect_encodings(&span.header, &mut encodings);
+        comp += span.byte_range.len() as i64;
+        uncomp += (span.header_len + span.header.uncompressed_size) as i64;
+        num_values += (span.row_end - span.row_start) as i64;
+    }
+    PreEncodedColumnChunk {
+        data: parts,
+        compression,
+        encodings,
+        compressed_size: comp,
+        uncompressed_size: uncomp,
+        num_values,
+        data_page_offset: 0,
+        dictionary_page_offset: None,
+    }
 }
 
 fn stitch_pages(
@@ -288,7 +319,13 @@ pub(super) struct SplicedLeafResult {
     pub(super) null_count_delta: i64,
 }
 
-fn col_nulls(col: &Column) -> i64 {
+pub(super) enum NonDictInspectOutcome {
+    Unsupported,
+    Unchanged(PreEncodedColumnChunk),
+    Changed(SplicedLeafResult),
+}
+
+pub(super) fn col_nulls(col: &Column) -> i64 {
     match col.validity() {
         (_, Some(b)) => b.null_count() as i64,
         (true, None) => col.len() as i64,
@@ -296,12 +333,21 @@ fn col_nulls(col: &Column) -> i64 {
     }
 }
 
-/// Decodes, patches, and re-encodes ONLY the touched pages of a changed non-dictionary column
-/// (e.g. `VARIANT`), stitching untouched compressed pages zero-copy.
+/// Single-pass touched-page inspection and dirty-page splicing for non-dictionary single-leaf
+/// columns (e.g. `VARIANT`, `BINARY`).
+///
+/// Each page containing at least one offset in `updated_offsets` is decompressed AT MOST ONCE:
+/// 1. Only the `updated_offsets` falling inside that page are probed from the decompressed page in
+///    memory and compared with `new_values` via [`same_value`].
+/// 2. Clean pages (all matched rows equal) are NOT decoded in full or re-compressed; their raw
+///    compressed bytes are stitched zero-copy.
+/// 3. Dirty pages are decoded from the already-decompressed in-memory page (zero second
+///    decompression), patched on only their dirty rows, and re-encoded via `encoder` — working
+///    even when `data_pages.len() == 1` or all pages contain a matched row.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn splice_from_touched_pages(
-    block_reader: &BlockReader,
-    field_idx: usize,
+pub(super) fn inspect_and_splice_non_dict_column(
+    read_schema: &ParquetReadSchema,
+    field_name: &str,
     field_levels: &FieldLevels,
     column_id: ColumnId,
     raw: &Buffer,
@@ -310,48 +356,124 @@ pub(super) fn splice_from_touched_pages(
     updated_offsets: &[u32],
     new_values: &Column,
     data_type: &DataType,
-    arrow_field: &FieldRef,
-    non_dict_props: &WriterPropertiesPtr,
-) -> Result<Option<SplicedLeafResult>> {
-    let Some((data_pages, touched)) = parse_and_find_touched(raw, origin_num_rows, updated_offsets)
-    else {
-        return Ok(None);
+    encoder: &SingleLeafEncoder,
+) -> Result<NonDictInspectOutcome> {
+    let pq_comp = ParquetCompression::from(block_compression);
+    let Some((parts, data_pages)) = parse_non_dict_data_pages(raw, origin_num_rows) else {
+        return Ok(NonDictInspectOutcome::Unsupported);
     };
-    let mut slices: Vec<Bytes> = Vec::with_capacity(touched.len());
-    let mut mini_rows = 0usize;
-    for &(idx, _) in &touched {
-        let sp = &data_pages[idx];
-        slices.extend(chunk_parts(&raw.slice(sp.byte_range.clone())));
-        mini_rows += (sp.row_end - sp.row_start) as usize;
+    let touched = find_touched_pages(&data_pages, updated_offsets);
+    if touched.is_empty() {
+        return Ok(NonDictInspectOutcome::Unchanged(
+            passthrough_from_parsed_pages(parts, &data_pages, pq_comp),
+        ));
     }
-    let mini_col = block_reader.decode_field_pages_with_levels(
-        field_idx,
-        field_levels,
-        mini_rows,
-        &[(column_id, Buffer::from(slices), block_compression)],
-    )?;
-    if mini_col.len() != mini_rows {
-        return Ok(None);
-    }
+    let Some(col_descr) = read_schema.leaf_column_descriptor(column_id) else {
+        return Ok(NonDictInspectOutcome::Unsupported);
+    };
 
-    let encoder = SingleLeafEncoder::try_new(arrow_field.clone(), non_dict_props.clone())?;
-    let mut reencoded = HashMap::with_capacity(touched.len());
-    let (mut mem_size_delta, mut null_count_delta, mut mini_start) = (0i64, 0i64, 0usize);
+    let mut reencoded = HashMap::new();
+    let (mut mem_size_delta, mut null_count_delta) = (0i64, 0i64);
     for (idx, upd_range) in touched {
         let sp = &data_pages[idx];
         let page_len = (sp.row_end - sp.row_start) as usize;
-        let old_page = mini_col.slice(mini_start..mini_start + page_len);
-        mini_start += page_len;
+        if page_len == 0 {
+            return Ok(NonDictInspectOutcome::Unsupported);
+        }
+        let page_buf = raw.slice(sp.byte_range.clone());
+        let chunk_meta = ColumnChunkMetaData::builder(col_descr.clone())
+            .set_compression(pq_comp)
+            .set_data_page_offset(0)
+            .set_total_compressed_size(page_buf.len() as i64)
+            .build()?;
+        let mut page_reader = SerializedPageReader::new(
+            Arc::new(BufferReader(page_buf)),
+            &chunk_meta,
+            page_len,
+            None,
+        )?;
+        let Some(decompressed_page) = page_reader.get_next_page()? else {
+            return Ok(NonDictInspectOutcome::Unsupported);
+        };
+        if page_reader.get_next_page()?.is_some() {
+            return Ok(NonDictInspectOutcome::Unsupported);
+        }
+
+        let probe_len = upd_range.len();
+        let probed = if probe_len == page_len {
+            read_schema.decode_in_memory_single_leaf_page(
+                field_name,
+                data_type,
+                field_levels,
+                column_id,
+                page_len,
+                decompressed_page.clone(),
+                None,
+            )?
+        } else {
+            let sel = RowSelection::from_consecutive_ranges(
+                upd_range.clone().map(|u| {
+                    let rel = (updated_offsets[u] - sp.row_start) as usize;
+                    rel..rel + 1
+                }),
+                page_len,
+            );
+            read_schema.decode_in_memory_single_leaf_page(
+                field_name,
+                data_type,
+                field_levels,
+                column_id,
+                page_len,
+                decompressed_page.clone(),
+                Some(sel),
+            )?
+        };
+        if probed.len() != probe_len {
+            return Ok(NonDictInspectOutcome::Unsupported);
+        }
+
+        let mut dirty_in_page: Vec<(u32, u32)> = Vec::new();
+        for (j, u) in upd_range.clone().enumerate() {
+            let same = match (probed.index(j), new_values.index(u)) {
+                (Some(old), Some(new)) => same_value(old, new),
+                _ => false,
+            };
+            if !same {
+                dirty_in_page.push((updated_offsets[u] - sp.row_start, u as u32));
+            }
+        }
+        if dirty_in_page.is_empty() {
+            continue;
+        }
+
+        let old_page = if probe_len == page_len {
+            probed
+        } else {
+            let full = read_schema.decode_in_memory_single_leaf_page(
+                field_name,
+                data_type,
+                field_levels,
+                column_id,
+                page_len,
+                decompressed_page,
+                None,
+            )?;
+            if full.len() != page_len {
+                return Ok(NonDictInspectOutcome::Unsupported);
+            }
+            full
+        };
+
         let mut src: Vec<RowPtr> = (0..page_len as u32)
             .map(|row_index| RowPtr {
                 chunk_index: 0,
                 row_index,
             })
             .collect();
-        for u in upd_range {
-            src[(updated_offsets[u] - sp.row_start) as usize] = RowPtr {
+        for (rel_row, new_idx) in dirty_in_page {
+            src[rel_row as usize] = RowPtr {
                 chunk_index: 1,
-                row_index: u as u32,
+                row_index: new_idx,
             };
         }
         let (old_mem, old_nulls) = (old_page.memory_size(false) as i64, col_nulls(&old_page));
@@ -365,38 +487,44 @@ pub(super) fn splice_from_touched_pages(
         null_count_delta += col_nulls(&patched) - old_nulls;
         let enc = encoder.encode(BlockEntry::Column(patched), page_len)?;
         if enc.dictionary_page_offset.is_some() || enc.num_values != page_len as i64 {
-            return Ok(None);
+            return Ok(NonDictInspectOutcome::Unsupported);
         }
         reencoded.insert(idx, enc);
     }
-    Ok(Some(SplicedLeafResult {
-        chunk: stitch_pages(
-            raw,
-            &data_pages,
-            reencoded,
-            ParquetCompression::from(block_compression),
-        ),
-        mem_size_delta,
-        null_count_delta,
-    }))
+
+    if reencoded.is_empty() {
+        Ok(NonDictInspectOutcome::Unchanged(
+            passthrough_from_parsed_pages(parts, &data_pages, pq_comp),
+        ))
+    } else {
+        Ok(NonDictInspectOutcome::Changed(SplicedLeafResult {
+            chunk: stitch_pages(raw, &data_pages, reencoded, pq_comp),
+            mem_size_delta,
+            null_count_delta,
+        }))
+    }
 }
 
-/// Re-encodes ONLY the touched pages from an already-patched full column (e.g., wide `VARCHAR`)
-/// and stitches untouched compressed pages zero-copy.
+/// Re-encodes ONLY the pages touched by `dirty_offsets` from an already-patched full column
+/// (e.g., high-cardinality non-dictionary `VARCHAR`) and stitches untouched compressed pages
+/// zero-copy.
 pub(super) fn splice_from_patched_column(
     raw: &Buffer,
     patched_col: &Column,
-    updated_offsets: &[u32],
-    arrow_field: &FieldRef,
+    dirty_offsets: &[u32],
     parquet_compression: ParquetCompression,
-    non_dict_props: &WriterPropertiesPtr,
+    encoder: &SingleLeafEncoder,
 ) -> Result<Option<PreEncodedColumnChunk>> {
-    let Some((data_pages, touched)) =
-        parse_and_find_touched(raw, patched_col.len(), updated_offsets)
-    else {
+    let Some((_, data_pages)) = parse_non_dict_data_pages(raw, patched_col.len()) else {
         return Ok(None);
     };
-    let encoder = SingleLeafEncoder::try_new(arrow_field.clone(), non_dict_props.clone())?;
+    if data_pages.len() <= 1 {
+        return Ok(None);
+    }
+    let touched = find_touched_pages(&data_pages, dirty_offsets);
+    if touched.is_empty() || touched.len() >= data_pages.len() {
+        return Ok(None);
+    }
     let mut reencoded = HashMap::with_capacity(touched.len());
     for (idx, _) in touched {
         let sp = &data_pages[idx];
@@ -507,15 +635,15 @@ mod tests {
             ..Default::default()
         };
         let props = build_non_dict_page_props(&ws, &schema.fields[1]);
+        let encoder = SingleLeafEncoder::try_new(arrow_schema.fields()[1].clone(), props).unwrap();
         pt.insert(
             1,
             splice_from_patched_column(
                 &col_raw(1),
                 &patched,
                 &[12, 3900],
-                &arrow_schema.fields()[1],
                 ParquetCompression::ZSTD(Default::default()),
-                &props,
+                &encoder,
             )
             .unwrap()
             .unwrap(),
@@ -553,5 +681,192 @@ mod tests {
             rt.get_by_offset(2).to_column(),
             block.get_by_offset(2).to_column()
         );
+    }
+
+    #[test]
+    fn test_inspect_and_splice_all_pages_touched_and_single_page() {
+        let f0 = TableField::new("id", TableDataType::Number(NumberDataType::Int64));
+        let f1 = TableField::new(
+            "attrs",
+            TableDataType::Nullable(Box::new(TableDataType::Variant)),
+        );
+        let schema = Arc::new(TableSchema::new(vec![f0, f1]));
+        let attrs_col_id = schema.fields[1].column_id();
+        let arrow_schema = Schema::from(schema.as_ref());
+        let read_schema = ParquetReadSchema::try_new(&schema, None, None).unwrap();
+        let levels = read_schema.single_field_levels(&schema.fields[1]).unwrap();
+
+        for (n, page_rows) in [(4096usize, Some(500usize)), (300usize, None)] {
+            let attrs: Vec<Option<Vec<u8>>> = (0..n)
+                .map(|i| {
+                    (i % 7 != 0).then(|| {
+                        format!(r#"{{"k":{i},"v":"item-{i}"}}"#)
+                            .parse::<jsonb::OwnedJsonb>()
+                            .unwrap()
+                            .to_vec()
+                    })
+                })
+                .collect();
+            let block = DataBlock::new_from_columns(vec![
+                Int64Type::from_data((0..n as i64).collect::<Vec<_>>()),
+                VariantType::from_opt_data(attrs.clone()),
+            ]);
+            let ser = blocks_to_parquet_with_stats(
+                &schema,
+                vec![block.clone()],
+                TableCompression::Zstd,
+                true,
+                None,
+                None,
+                page_rows,
+                None,
+                None,
+            )
+            .unwrap();
+            let raw = Bytes::from(ser.payload.concat());
+            let rg = ser.metadata.row_group(0);
+            let (o0, l0) = rg.column(0).byte_range();
+            let (o1, l1) = rg.column(1).byte_range();
+            let raw_id = Buffer::from(raw.slice(o0 as usize..(o0 + l0) as usize));
+            let raw_var = Buffer::from(raw.slice(o1 as usize..(o1 + l1) as usize));
+
+            let ws = WriteSettings {
+                table_compression: TableCompression::Zstd,
+                data_page_rows: page_rows,
+                ..Default::default()
+            };
+            let props = build_non_dict_page_props(&ws, &schema.fields[1]);
+            let encoder =
+                SingleLeafEncoder::try_new(arrow_schema.fields()[1].clone(), props).unwrap();
+            let dt = DataType::from(schema.fields[1].data_type());
+
+            // Touch EVERY page (`[10, 1200, 2200, 3500]` for 4 pages, or `[10, 200]` for 1 page).
+            let offsets: Vec<u32> = if n == 4096 {
+                vec![10, 1200, 2200, 3500]
+            } else {
+                vec![10, 200]
+            };
+            let (_, orig_pages) = parse_non_dict_data_pages(&raw_var, n).unwrap();
+            if n == 4096 {
+                assert!(orig_pages.len() >= 4);
+            } else {
+                assert_eq!(orig_pages.len(), 1);
+            }
+            assert_eq!(
+                find_touched_pages(&orig_pages, &offsets).len(),
+                orig_pages.len()
+            );
+
+            // 1. All matched values equal stored values -> Unchanged zero-copy passthrough.
+            let same_vals = VariantType::from_opt_data(
+                offsets
+                    .iter()
+                    .map(|&idx| attrs[idx as usize].clone())
+                    .collect::<Vec<_>>(),
+            );
+            match inspect_and_splice_non_dict_column(
+                &read_schema,
+                "attrs",
+                &levels,
+                attrs_col_id,
+                &raw_var,
+                Compression::Zstd,
+                n,
+                &offsets,
+                &same_vals,
+                &dt,
+                &encoder,
+            )
+            .unwrap()
+            {
+                NonDictInspectOutcome::Unchanged(pre) => {
+                    assert_eq!(Bytes::from(pre.data.concat()), raw_var.to_bytes());
+                }
+                _ => panic!("expected Unchanged for identical values (n={n})"),
+            }
+
+            // 2. Only ONE row changes while every page contains a matched row -> Changed, and for
+            //    the 4-page case clean pages remain byte-identical!
+            let mut changed_slice: Vec<Option<Vec<u8>>> = offsets
+                .iter()
+                .map(|&idx| attrs[idx as usize].clone())
+                .collect();
+            let dirty_slot = if n == 4096 { 2 } else { 1 };
+            let dirty_row = offsets[dirty_slot] as usize;
+            let new_blob =
+                r#"{"k":999999,"v":"patched"}"#.parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
+            changed_slice[dirty_slot] = Some(new_blob.clone());
+            let new_vals = VariantType::from_opt_data(changed_slice);
+
+            let sp = match inspect_and_splice_non_dict_column(
+                &read_schema,
+                "attrs",
+                &levels,
+                attrs_col_id,
+                &raw_var,
+                Compression::Zstd,
+                n,
+                &offsets,
+                &new_vals,
+                &dt,
+                &encoder,
+            )
+            .unwrap()
+            {
+                NonDictInspectOutcome::Changed(sp) => sp,
+                _ => panic!("expected Changed (n={n})"),
+            };
+
+            if n == 4096 {
+                // Page 0 (first page) was clean, so its exact compressed bytes remain at offset 0!
+                let p0_len = orig_pages[0].byte_range.len();
+                let spliced_bytes = Bytes::from(sp.chunk.data.clone().concat());
+                assert_eq!(&spliced_bytes[..p0_len], &raw_var.to_bytes()[..p0_len]);
+            }
+
+            let mut pt = HashMap::new();
+            pt.insert(
+                0,
+                passthrough_chunk_from_raw(
+                    &raw_id,
+                    ParquetCompression::ZSTD(Default::default()),
+                    n as i64,
+                )
+                .unwrap(),
+            );
+            pt.insert(1, sp.chunk);
+            let out_props = Arc::new(build_parquet_writer_properties(
+                TableCompression::Zstd,
+                true,
+                None::<&databend_storages_common_table_meta::meta::StatisticsOfColumns>,
+                None,
+                n,
+                &schema,
+                page_rows,
+                None,
+                None,
+            ));
+            let asm =
+                assemble_parquet_with_passthrough(&arrow_schema, out_props, n, pt, HashMap::new())
+                    .unwrap();
+            let batch = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(asm.payload.concat()))
+                .unwrap()
+                .with_batch_size(usize::MAX)
+                .build()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            let ts: TableSchema = batch.schema().as_ref().try_into().unwrap();
+            let rt = DataBlock::from_record_batch(&DataSchema::from(&ts), &batch).unwrap();
+            let mut expected = attrs;
+            let expected_null_delta = if expected[dirty_row].is_none() { -1 } else { 0 };
+            expected[dirty_row] = Some(new_blob);
+            assert_eq!(sp.null_count_delta, expected_null_delta);
+            assert_eq!(
+                rt.get_by_offset(1).to_column(),
+                VariantType::from_opt_data(expected)
+            );
+        }
     }
 }

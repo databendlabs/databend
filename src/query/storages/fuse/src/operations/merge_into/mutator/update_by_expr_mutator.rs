@@ -84,6 +84,64 @@ impl UpdateByExprMutator {
         }
     }
 
+    /// Fast path when this `UPDATE` is the sole matched clause: filter `data_block` to matching
+    /// rows BEFORE evaluating `update_lists`, avoiding `if(predicate, value, target_col)` wrappers
+    /// and avoiding evaluating RHS expressions on non-matching rows.
+    pub fn update_single_clause(&self, mut data_block: DataBlock) -> Result<DataBlock> {
+        if data_block.is_empty() {
+            return Ok(data_block);
+        }
+        if let Some(expr) = &self.expr {
+            let expr = cast_expr_to_non_null_boolean(expr.clone())?;
+            let predicates = eval_predicate(&data_block, &expr, &self.func_ctx)?;
+            data_block = data_block.filter_boolean_value(&predicates)?;
+            if data_block.is_empty() {
+                return Ok(data_block);
+            }
+        }
+        let origin_block = data_block.clone();
+        data_block.add_value(
+            Value::Scalar(databend_common_expression::Scalar::Boolean(true)),
+            DataType::Boolean,
+        );
+        let exprs: Vec<Expr> = self
+            .update_lists
+            .iter()
+            .map(|item| item.1.as_expr(&BUILTIN_FUNCTIONS))
+            .collect();
+        let op = BlockOperator::Map {
+            exprs,
+            projections: Some(
+                (self.origin_input_columns
+                    ..self.origin_input_columns + 1 + self.update_lists.len())
+                    .collect(),
+            ),
+        };
+        let mapped = op.execute(&self.func_ctx, data_block)?;
+        let mut updated_column_position = HashMap::with_capacity(self.update_lists.len());
+        let mut field_index2position = HashMap::with_capacity(self.update_lists.len());
+        for (idx, (field_index, _)) in self.update_lists.iter().enumerate() {
+            updated_column_position.insert(
+                *self.field_index_of_input_schema.get(field_index).unwrap(),
+                *field_index,
+            );
+            field_index2position.insert(*field_index, idx + 1);
+        }
+        let mut block_entries = Vec::with_capacity(self.origin_input_columns);
+        for (idx, block_entry) in origin_block.columns().iter().enumerate() {
+            if let Some(field_idx) = updated_column_position.get(&idx) {
+                block_entries.push(
+                    mapped
+                        .get_by_offset(field_index2position[field_idx])
+                        .clone(),
+                );
+            } else {
+                block_entries.push(block_entry.clone());
+            }
+        }
+        Ok(DataBlock::new(block_entries, mapped.num_rows()))
+    }
+
     fn update_block(
         &self,
         mut data_block: DataBlock,

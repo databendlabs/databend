@@ -67,7 +67,7 @@ impl FilterImpl {
     pub fn mem_bytes(&self) -> usize {
         match self {
             FilterImpl::Xor(filter) => {
-                std::mem::size_of::<Xor8Builder>() + filter.filter.finger_prints.len()
+                std::mem::size_of::<Xor8Filter>() + filter.filter.finger_prints.len()
             }
             FilterImpl::BinaryFuse32(filter) => filter.mem_bytes(),
             FilterImpl::Ngram(_) => std::mem::size_of::<BloomFilter>(),
@@ -150,8 +150,7 @@ impl FilterImplBuilder {
                         // Databend-specific fallback: xorf binary-fuse construction is allowed
                         // to fail, but bloom index generation should not fail the block write.
                         let mut fallback = Xor8Builder::create();
-                        fallback.add_digests(digests.iter());
-                        let filter = fallback.build()?;
+                        let filter = fallback.build_from_unique_digests(&digests)?;
                         log::warn!(
                             "failed to build binary fuse32 filter; final_filter=xor8 distinct_digests={} error={}",
                             digests.len(),
@@ -199,6 +198,14 @@ impl FilterBuilder for FilterImplBuilder {
             FilterImplBuilder::Xor(filter) => filter.add_digests(digests),
             FilterImplBuilder::BinaryFuse32(filter) => filter.add_digests(digests),
             FilterImplBuilder::Ngram(filter) => filter.add_digests(digests),
+        }
+    }
+
+    fn add_owned_digests(&mut self, digests: Vec<u64>) {
+        match self {
+            FilterImplBuilder::Xor(filter) => filter.add_owned_digests(digests),
+            FilterImplBuilder::BinaryFuse32(filter) => filter.add_owned_digests(digests),
+            FilterImplBuilder::Ngram(filter) => filter.add_owned_digests(digests),
         }
     }
 

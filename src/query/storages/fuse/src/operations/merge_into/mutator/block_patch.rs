@@ -189,6 +189,13 @@ pub(super) fn patch_column(
 pub(crate) struct PatchSpec {
     pub(super) wrap_row_id: bool,
     pub(super) target_columns: Vec<(usize, bool)>,
+    /// Mask over `target_columns`: `true` iff `MatchedOps::apply` actually reads that slot (either
+    /// referenced by a condition/assignment expression or preserved across a partial multi-clause
+    /// `UPDATE`). Slots with `false` are never read and are unconditionally overwritten on every
+    /// updated row, so `evaluate_runs` fills them with a zero-cost constant placeholder.
+    pub(super) eval_target_mask: Vec<bool>,
+    /// Stored positions of `target_columns` where `eval_target_mask` is `true`.
+    pub(super) eval_target_positions: Vec<usize>,
     pub(super) ops: MatchedOps,
     /// (field of `schema_with_stream()`, position in the stored block, stored type).
     pub(super) update_columns: Vec<(FieldIndex, usize, DataType)>,
@@ -204,6 +211,45 @@ impl PatchSpec {
         stored_types: &[DataType],
         func_ctx: FunctionContext,
     ) -> Result<Self> {
+        let mut needed_inputs = HashSet::new();
+        for (cond, update_list) in &spec.matched {
+            if let Some(c) = cond {
+                let expr = c.as_expr(&BUILTIN_FUNCTIONS);
+                needed_inputs.extend(
+                    expr.column_refs()
+                        .keys()
+                        .copied()
+                        .filter(|&id| id >= spec.payload_num_columns),
+                );
+            }
+            if let Some(ulist) = update_list {
+                for (_, remote_expr) in ulist {
+                    let expr = remote_expr.as_expr(&BUILTIN_FUNCTIONS);
+                    needed_inputs.extend(
+                        expr.column_refs()
+                            .keys()
+                            .copied()
+                            .filter(|&id| id >= spec.payload_num_columns),
+                    );
+                }
+                for &(field_idx, _) in &spec.update_columns {
+                    if !ulist.iter().any(|(uf, _)| *uf == field_idx)
+                        && let Some(&in_pos) = spec.field_index_of_input_schema.get(&field_idx)
+                    {
+                        needed_inputs.insert(in_pos);
+                    }
+                }
+            }
+        }
+        let mut eval_target_mask = Vec::with_capacity(spec.target_columns.len());
+        let mut eval_target_positions = Vec::new();
+        for (t_idx, &(stored_pos, _)) in spec.target_columns.iter().enumerate() {
+            let needed = needed_inputs.contains(&(spec.payload_num_columns + t_idx));
+            eval_target_mask.push(needed);
+            if needed {
+                eval_target_positions.push(stored_pos);
+            }
+        }
         let ops = MatchedOps::create(
             &func_ctx,
             0,
@@ -214,6 +260,8 @@ impl PatchSpec {
         Ok(Self {
             wrap_row_id: spec.wrap_row_id,
             target_columns: spec.target_columns.clone(),
+            eval_target_mask,
+            eval_target_positions,
             ops,
             update_columns: spec
                 .update_columns
@@ -403,13 +451,21 @@ impl EvaluatedPatchDelta {
             if spec.wrap_row_id {
                 entries[0] = entries[0].to_column().wrap_nullable(None).into();
             }
-            for &(position, wrap_nullable) in &spec.target_columns {
-                let column = load_target_column(position, offsets.as_slice())?;
-                entries.push(if wrap_nullable {
-                    column.to_column().wrap_nullable(None).into()
+            for (t_idx, &(position, wrap_nullable)) in spec.target_columns.iter().enumerate() {
+                if spec.eval_target_mask[t_idx] {
+                    let column = load_target_column(position, offsets.as_slice())?;
+                    entries.push(if wrap_nullable {
+                        column.to_column().wrap_nullable(None).into()
+                    } else {
+                        column
+                    });
                 } else {
-                    column
-                });
+                    entries.push(BlockEntry::new_const_column(
+                        DataType::Null,
+                        databend_common_expression::Scalar::Null,
+                        num_rows,
+                    ));
+                }
             }
 
             let MatchedOpsResult {
@@ -1126,5 +1182,200 @@ mod tests {
         let out_block = patched.block.unwrap();
         assert_eq!(int32_values(&out_block, 0), vec![15, 30, 45]);
         assert_eq!(int32_values(&out_block, 1), vec![150, 300, 450]);
+    }
+
+    #[test]
+    fn test_eval_target_mask_and_single_clause_prefilter_short_circuit() {
+        use databend_common_expression::types::NumberDataType;
+
+        let int_dt = DataType::Number(NumberDataType::Int32);
+        // Stored schema: [ver, ratio, keep_col].
+        // Payload: [_row_id, s_ver, s_denom].
+        // Single conditional clause: `WHEN MATCHED AND s_ver > t.ver AND s_denom != 0 THEN UPDATE SET ver = s_ver, ratio = 100 / s_denom`
+        // Notice `target_columns` includes both `ver` (pos 0, read by condition) and `ratio` (pos 1, unread by condition or RHS!).
+        let cond = check(
+            RawExpr::FunctionCall {
+                span: None,
+                name: "and".to_string(),
+                params: vec![],
+                args: vec![
+                    RawExpr::FunctionCall {
+                        span: None,
+                        name: "gt".to_string(),
+                        params: vec![],
+                        args: vec![
+                            RawExpr::ColumnRef {
+                                span: None,
+                                id: 1,
+                                data_type: int_dt.clone(),
+                                display_name: "s_ver".to_string(),
+                            },
+                            RawExpr::ColumnRef {
+                                span: None,
+                                id: 3, // target_columns[0] = ver
+                                data_type: int_dt.clone(),
+                                display_name: "t_ver".to_string(),
+                            },
+                        ],
+                    },
+                    RawExpr::FunctionCall {
+                        span: None,
+                        name: "noteq".to_string(),
+                        params: vec![],
+                        args: vec![
+                            RawExpr::ColumnRef {
+                                span: None,
+                                id: 2,
+                                data_type: int_dt.clone(),
+                                display_name: "s_denom".to_string(),
+                            },
+                            RawExpr::Constant {
+                                span: None,
+                                scalar: Scalar::Number(NumberScalar::Int32(0)),
+                                data_type: None,
+                            },
+                        ],
+                    },
+                ],
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+        .as_remote_expr();
+
+        let rhs_ver = Expr::ColumnRef(databend_common_expression::ColumnRef {
+            span: None,
+            id: 1,
+            data_type: int_dt.clone(),
+            display_name: "s_ver".to_string(),
+        })
+        .as_remote_expr();
+        let rhs_ratio = check(
+            RawExpr::Cast {
+                span: None,
+                is_try: false,
+                dest_type: int_dt.clone(),
+                expr: Box::new(RawExpr::FunctionCall {
+                    span: None,
+                    name: "div".to_string(),
+                    params: vec![],
+                    args: vec![
+                        RawExpr::Constant {
+                            span: None,
+                            scalar: Scalar::Number(NumberScalar::Int32(100)),
+                            data_type: None,
+                        },
+                        RawExpr::ColumnRef {
+                            span: None,
+                            id: 2,
+                            data_type: int_dt.clone(),
+                            display_name: "s_denom".to_string(),
+                        },
+                    ],
+                }),
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+        .as_remote_expr();
+
+        let single_spec = InPlaceUpdateSpec {
+            payload_num_columns: 3,
+            wrap_row_id: false,
+            target_columns: vec![(0, false), (1, false)],
+            matched: vec![(Some(cond), Some(vec![(0, rhs_ver.clone()), (1, rhs_ratio)]))],
+            field_index_of_input_schema: HashMap::from([(0, 3), (1, 4)]),
+            update_columns: vec![(0, 0), (1, 1)],
+            computed_columns: vec![],
+            any_columns: None,
+            cluster_key_positions: vec![],
+        };
+        let patch_spec = PatchSpec::try_create(
+            &single_spec,
+            &[int_dt.clone(), int_dt.clone(), int_dt.clone()],
+            FunctionContext::default(),
+        )
+        .unwrap();
+
+        // Only `ver` (pos 0) is needed for clause evaluation; `ratio` (pos 1) is NOT loaded!
+        assert_eq!(patch_spec.eval_target_mask, vec![true, false]);
+        assert_eq!(patch_spec.eval_target_positions, vec![0]);
+
+        // Row 0 has `s_denom = 0` (filtered out by condition before `100 / s_denom` runs!),
+        // Row 2 has `s_ver = 20 > 10` and `s_denom = 4` -> `ratio = 25`.
+        let run = DataBlock::new(
+            vec![
+                row_ids(&[(1, 0), (1, 2)]),
+                Int32Type::from_data(vec![20, 20]).into(),
+                Int32Type::from_data(vec![0, 4]).into(),
+            ],
+            2,
+        );
+        let stored_ver: BlockEntry = Int32Type::from_data(vec![10, 10, 10, 10]).into();
+        let delta =
+            EvaluatedPatchDelta::evaluate_runs(4, 2, &patch_spec, vec![run], |pos, offsets| {
+                assert_eq!(pos, 0, "unread target column must not be loaded");
+                stored_ver.take(offsets)
+            })
+            .unwrap();
+        assert_eq!(delta.updated_rows.len(), 1);
+        assert_eq!(delta.updated_rows[0].0, 2);
+        assert_eq!(int32_values(&delta.updates[0], 0), vec![20]);
+        assert_eq!(int32_values(&delta.updates[0], 1), vec![25]);
+
+        // Multi-clause partial assignment: Clause 1 sets only col 0, Clause 2 sets only col 1 ->
+        // BOTH target columns must be marked in `eval_target_mask` so unassigned columns preserve stored values.
+        let c1 = check(
+            RawExpr::FunctionCall {
+                span: None,
+                name: "eq".to_string(),
+                params: vec![],
+                args: vec![
+                    RawExpr::ColumnRef {
+                        span: None,
+                        id: 1,
+                        data_type: int_dt.clone(),
+                        display_name: "tag".to_string(),
+                    },
+                    RawExpr::Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int32(1)),
+                        data_type: None,
+                    },
+                ],
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+        .as_remote_expr();
+        let rhs_c1 = Expr::ColumnRef(databend_common_expression::ColumnRef {
+            span: None,
+            id: 2,
+            data_type: int_dt.clone(),
+            display_name: "v".to_string(),
+        })
+        .as_remote_expr();
+        let multi_spec = InPlaceUpdateSpec {
+            payload_num_columns: 3,
+            wrap_row_id: false,
+            target_columns: vec![(0, false), (1, false)],
+            matched: vec![
+                (Some(c1), Some(vec![(0, rhs_c1.clone())])),
+                (None, Some(vec![(1, rhs_c1)])),
+            ],
+            field_index_of_input_schema: HashMap::from([(0, 3), (1, 4)]),
+            update_columns: vec![(0, 0), (1, 1)],
+            computed_columns: vec![],
+            any_columns: None,
+            cluster_key_positions: vec![],
+        };
+        let multi_patch = PatchSpec::try_create(
+            &multi_spec,
+            &[int_dt.clone(), int_dt],
+            FunctionContext::default(),
+        )
+        .unwrap();
+        assert_eq!(multi_patch.eval_target_mask, vec![true, true]);
+        assert_eq!(multi_patch.eval_target_positions, vec![0, 1]);
     }
 }

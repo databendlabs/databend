@@ -366,7 +366,7 @@ fn push_closed_writer(
 }
 
 fn finish_single_row_group(
-    arrow_schema: &Schema,
+    encoded_arrow_schema: String,
     props: &WriterPropertiesPtr,
     schema_descr: SchemaDescPtr,
     column_chunks: Vec<ColumnChunkMetaData>,
@@ -389,7 +389,7 @@ fn finish_single_row_group(
         .collect();
     key_value_metadata.push(KeyValue {
         key: ARROW_SCHEMA_META_KEY.to_string(),
-        value: Some(encode_arrow_schema(arrow_schema)),
+        value: Some(encoded_arrow_schema),
     });
     let file_metadata = FileMetaData::new(
         props.writer_version().as_num(),
@@ -406,6 +406,129 @@ fn finish_single_row_group(
     ParquetMetaDataWriter::new(&mut footer, &metadata).finish()?;
     payload.push(Bytes::from(footer));
     Ok(SerializedParquet { payload, metadata })
+}
+
+/// Precomputed schema descriptors and encoded Arrow IPC metadata for assembling many
+/// single-row-group Parquet files of the same `arrow_schema` without per-block schema conversion.
+pub struct ParquetAssemblePlan {
+    schema_descr: SchemaDescPtr,
+    single_fields: Vec<(Arc<Schema>, SchemaDescriptor)>,
+    encoded_arrow_schema: String,
+}
+
+impl ParquetAssemblePlan {
+    pub fn try_new(arrow_schema: &Schema) -> Result<Self> {
+        let converter = ArrowSchemaConverter::new().with_coerce_types(false);
+        let schema_descr = Arc::new(converter.convert(arrow_schema)?);
+        let mut single_fields = Vec::with_capacity(arrow_schema.fields().len());
+        for field in arrow_schema.fields() {
+            let single_schema = Arc::new(Schema::new(vec![field.clone()]));
+            let single_pq_schema = ArrowSchemaConverter::new()
+                .with_coerce_types(false)
+                .convert(&single_schema)?;
+            single_fields.push((single_schema, single_pq_schema));
+        }
+        Ok(Self {
+            schema_descr,
+            single_fields,
+            encoded_arrow_schema: encode_arrow_schema(arrow_schema),
+        })
+    }
+}
+
+/// Like [`assemble_parquet_with_passthrough`], reusing a precomputed [`ParquetAssemblePlan`].
+pub fn assemble_parquet_with_passthrough_plan(
+    plan: &ParquetAssemblePlan,
+    arrow_schema: &Schema,
+    props: WriterPropertiesPtr,
+    num_rows: usize,
+    mut passthrough_leaves: HashMap<usize, PreEncodedColumnChunk>,
+    mut encoded_fields: HashMap<usize, BlockEntry>,
+) -> Result<SerializedParquet> {
+    if props.coerce_types() {
+        return assemble_parquet_with_passthrough(
+            arrow_schema,
+            props,
+            num_rows,
+            passthrough_leaves,
+            encoded_fields,
+        );
+    }
+    let schema_descr = plan.schema_descr.clone();
+    let num_leaves = schema_descr.num_columns();
+    let mut payload: Vec<Bytes> = Vec::with_capacity(num_leaves + 2);
+    payload.push(Bytes::from_static(PARQUET_MAGIC));
+    let mut file_offset = PARQUET_MAGIC.len() as i64;
+    let mut column_chunks = Vec::with_capacity(num_leaves);
+    let mut total_uncompressed: i64 = 0;
+
+    let mut leaf_idx = 0usize;
+    for (field_idx, (single_schema, single_pq_schema)) in plan.single_fields.iter().enumerate() {
+        let field_leaf_count = single_pq_schema.num_columns();
+        if (leaf_idx..leaf_idx + field_leaf_count).all(|i| passthrough_leaves.contains_key(&i)) {
+            for i in leaf_idx..leaf_idx + field_leaf_count {
+                let pre = passthrough_leaves.remove(&i).unwrap();
+                let write_offset = file_offset;
+                let mut written_bytes = 0i64;
+                for chunk in pre.data {
+                    written_bytes += chunk.len() as i64;
+                    file_offset += chunk.len() as i64;
+                    if !chunk.is_empty() {
+                        payload.push(chunk);
+                    }
+                }
+                let compressed_size = if pre.compressed_size > 0 {
+                    pre.compressed_size
+                } else {
+                    written_bytes
+                };
+                total_uncompressed += pre.uncompressed_size;
+                column_chunks.push(
+                    ColumnChunkMetaData::builder(schema_descr.column(i))
+                        .set_compression(pre.compression)
+                        .set_encodings(pre.encodings)
+                        .set_total_compressed_size(compressed_size)
+                        .set_total_uncompressed_size(pre.uncompressed_size)
+                        .set_num_values(pre.num_values)
+                        .set_data_page_offset(write_offset + pre.data_page_offset)
+                        .set_dictionary_page_offset(
+                            pre.dictionary_page_offset.map(|o| write_offset + o),
+                        )
+                        .build()?,
+                );
+            }
+        } else {
+            let entry = encoded_fields.remove(&field_idx).ok_or_else(|| {
+                ErrorCode::Internal(format!(
+                    "missing encoded column entry for field {} (index {field_idx})",
+                    single_schema.fields()[0].name()
+                ))
+            })?;
+            #[allow(deprecated)]
+            let mut writers = get_column_writers(single_pq_schema, &props, single_schema)?;
+            write_single_field_to_writers(single_schema, &mut writers, entry, num_rows)?;
+            for (local_i, writer) in writers.into_iter().enumerate() {
+                column_chunks.push(push_closed_writer(
+                    writer,
+                    schema_descr.column(leaf_idx + local_i),
+                    &mut payload,
+                    &mut file_offset,
+                    &mut total_uncompressed,
+                )?);
+            }
+        }
+        leaf_idx += field_leaf_count;
+    }
+
+    finish_single_row_group(
+        plan.encoded_arrow_schema.clone(),
+        &props,
+        schema_descr,
+        column_chunks,
+        total_uncompressed,
+        num_rows,
+        payload,
+    )
 }
 
 /// Assembles a single-row-group Parquet file where each top-level field in `arrow_schema` either
@@ -511,7 +634,7 @@ pub fn assemble_parquet_with_passthrough(
     }
 
     finish_single_row_group(
-        arrow_schema,
+        encode_arrow_schema(arrow_schema),
         &props,
         schema_descr,
         column_chunks,
@@ -548,7 +671,7 @@ fn assemble_parquet(
         )?);
     }
     finish_single_row_group(
-        arrow_schema,
+        encode_arrow_schema(arrow_schema),
         &props,
         schema_descr,
         column_chunks,

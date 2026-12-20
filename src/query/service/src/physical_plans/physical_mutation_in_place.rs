@@ -849,10 +849,10 @@ impl PhysicalPlanBuilder {
                 eval_schema.index_of(name)
             }
         };
-        // A single clause that takes every matched row sets its columns directly, without
-        // `if(predicate, value, column)`, as in `build_mutation`.
-        let direct = mutation.matched_evaluators.len() == 1
-            && (pre_filtered || mutation.matched_evaluators[0].condition.is_none());
+        // A single clause filters its matched rows before evaluating `update_lists` (see
+        // `UpdateByExprMutator::update_single_clause`), so it sets its assigned columns directly
+        // without `if(predicate, value, column)`.
+        let direct = mutation.matched_evaluators.len() == 1;
         let mut matched = Vec::with_capacity(mutation.matched_evaluators.len());
         for evaluator in &mutation.matched_evaluators {
             let condition = evaluator
