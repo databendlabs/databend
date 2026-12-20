@@ -8,7 +8,6 @@ edition = "2024"
 [workspace]
 resolver = "2"
 members = [
-    "src/bendpy",
     "src/bendsave",
     "src/binaries",
     "src/meta/api",
@@ -655,7 +654,7 @@ arrow-schema = { version = "=58.4.0" }
 arrow-select = { version = "=58.4.0" }
 
 [patch.crates-io]
-# Kept from main: crates.io 0.8.0 does not resolve here (pyo3 0.24 vs bendpy's 0.28).
+# Match the datafuse-extras/arrow-udf revision used by arrow-udf-python-worker.
 arrow-udf-runtime = { git = "https://github.com/datafuse-extras/arrow-udf.git", rev = "6a49de9d03e85722313f32b202edddb2456ca865" }
 async-backtrace = { git = "https://github.com/datafuse-extras/async-backtrace.git", rev = "dea4553" }
 async-recursion = { git = "https://github.com/datafuse-extras/async-recursion.git", rev = "a353334" }
