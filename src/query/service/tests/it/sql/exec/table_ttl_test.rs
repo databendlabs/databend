@@ -277,12 +277,11 @@ async fn test_table_keys_preserve_json_keys() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ttl_stored_name_resolution_preserves_case() -> Result<()> {
     let fixture = TestFixture::setup().await?;
-    // All combinations must produce canonical TTL text that binds independently
-    // of the current session's name-resolution settings.
+    // All supported combinations must produce canonical TTL text that binds
+    // independently of the current session's name-resolution settings.
     for (i, (unquoted, quoted, column, input, expected)) in [
         ("0", "0", "EventTime", "EventTime", "eventtime"),
         ("0", "1", "\"EventTime\"", "\"EventTime\"", "\"EventTime\""),
-        ("1", "0", "EventTime", "EventTime", "\"EventTime\""),
         ("1", "1", "EventTime", "EventTime", "\"EventTime\""),
     ]
     .iter()
@@ -325,14 +324,11 @@ async fn test_ttl_stored_name_resolution_preserves_case() -> Result<()> {
         }
 
         // Rename uses an already-resolved new name and must quote it even when
-        // quoted identifiers are case-insensitive in the renaming session.
+        // unquoted identifiers are case-sensitive in the renaming session.
         let rename_ctx = fixture.new_query_ctx().await?;
         rename_ctx
             .get_settings()
             .set_setting("unquoted_ident_case_sensitive".into(), "1".into())?;
-        rename_ctx
-            .get_settings()
-            .set_setting("quoted_ident_case_sensitive".into(), "0".into())?;
         let old_name = table.schema().fields()[0].name().clone();
         let (plan, _) = Planner::new(rename_ctx.clone())
             .plan_sql(&format!(

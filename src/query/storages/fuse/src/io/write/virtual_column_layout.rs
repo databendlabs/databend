@@ -62,6 +62,11 @@ impl VirtualColumnLayoutPlanner {
         }
     }
 
+    #[inline]
+    pub fn has_observed_paths(&self) -> bool {
+        !self.counts.is_empty()
+    }
+
     fn add_count(&mut self, source_column_id: ColumnId, path: &str, count: u64) {
         let source_counts = self.counts.entry(source_column_id).or_default();
         if let Some(value) = source_counts.get_mut(path) {

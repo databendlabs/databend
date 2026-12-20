@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::sync::Once;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -30,6 +31,7 @@ use databend_common_io::prelude::OutputFormatSettings;
 use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::tenant::Tenant;
 use itertools::Itertools;
+use log::warn;
 use serde::Deserializer;
 use serde::Serializer;
 
@@ -180,10 +182,7 @@ impl<'de> serde::Deserialize<'de> for Settings {
 
         let deserialize_settings =
             <DeserializeSettings as serde::Deserialize>::deserialize(deserializer)?;
-        let configs = match GlobalConfig::try_get_instance() {
-            None => HashMap::new(),
-            Some(config) => config.query.settings.clone(),
-        };
+        let configs = Settings::config_settings();
 
         // As few shards as in `Settings::create`.
         let mut changes = DashMap::with_shard_amount(4);
@@ -199,11 +198,61 @@ impl<'de> serde::Deserialize<'de> for Settings {
 }
 
 impl Settings {
-    pub fn create(tenant: Tenant) -> Arc<Settings> {
-        let configs = match GlobalConfig::try_get_instance() {
-            Some(conf) => conf.query.settings.clone(),
+    /// The `[query.settings]` of the node config, typed as the settings declare them.
+    fn config_settings() -> HashMap<String, UserSettingValue> {
+        match GlobalConfig::try_get_instance() {
+            Some(conf) => Self::normalize_config_settings(conf.query.settings.clone()),
             None => HashMap::new(),
-        };
+        }
+    }
+
+    /// Environment variables (`QUERY_SETTINGS_MAX_THREADS=8`) carry every value as a
+    /// string, so a numeric setting arrives as `String("8")` and `as_u64` rejects it.
+    /// Convert such values to the type the setting declares.
+    ///
+    /// A value that does not convert is dropped, so the setting keeps its default: kept
+    /// as a string, it would fail every read of the setting, `system.settings` included.
+    fn normalize_config_settings(
+        mut configs: HashMap<String, UserSettingValue>,
+    ) -> HashMap<String, UserSettingValue> {
+        // Sessions normalize the same node config again and again: report it once.
+        static REPORT_DROPPED: Once = Once::new();
+
+        let mut dropped = Vec::new();
+        configs.retain(|key, value| {
+            let UserSettingValue::String(v) = value else {
+                return true;
+            };
+            // Only numeric settings need a conversion; unknown keys are kept as they are.
+            if DefaultSettings::try_get_u64(key).is_err() {
+                return true;
+            }
+            match DefaultSettings::convert_value(key.clone(), v.clone()) {
+                Ok((_, converted)) => {
+                    *value = converted;
+                    true
+                }
+                Err(cause) => {
+                    dropped.push(format!("{key} = {v:?} ({})", cause.message()));
+                    false
+                }
+            }
+        });
+
+        if !dropped.is_empty() {
+            dropped.sort();
+            REPORT_DROPPED.call_once(|| {
+                warn!(
+                    "Ignored invalid values of query settings in the config, their defaults are used: {}",
+                    dropped.join(", ")
+                );
+            });
+        }
+        configs
+    }
+
+    pub fn create(tenant: Tenant) -> Arc<Settings> {
+        let configs = Settings::config_settings();
         Arc::new(Settings {
             tenant,
             // A handful of entries, read on every `get_settings`: few shards keep
@@ -611,6 +660,43 @@ mod tests {
         let settings = settings_with_configs(configs);
         settings.apply_change(key.to_string(), license(ScopeLevel::Global, "global"));
         assert_eq!(effective(&settings)?, "global");
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_config_settings() -> Result<()> {
+        let string = |v: &str| UserSettingValue::String(v.to_string());
+        let configs = Settings::normalize_config_settings(HashMap::from([
+            // A numeric setting given as a string, as an environment variable does.
+            ("max_threads".to_string(), string("8")),
+            // A numeric setting already typed, as a TOML integer is.
+            (
+                "max_storage_io_requests".to_string(),
+                UserSettingValue::UInt64(64),
+            ),
+            // A string setting stays a string, even when it looks numeric.
+            ("timezone".to_string(), string("Asia/Shanghai")),
+            ("enterprise_license".to_string(), string("123")),
+            // Not convertible, or out of the range of the setting: dropped.
+            ("max_memory_usage".to_string(), string("abc")),
+            ("max_block_size".to_string(), string("0")),
+            // Not a setting: left untouched.
+            ("max".to_string(), string("")),
+        ]));
+
+        assert_eq!(configs["max_threads"], UserSettingValue::UInt64(8));
+        assert_eq!(
+            configs["max_storage_io_requests"],
+            UserSettingValue::UInt64(64)
+        );
+        assert_eq!(configs["timezone"], string("Asia/Shanghai"));
+        assert_eq!(configs["enterprise_license"], string("123"));
+        assert!(!configs.contains_key("max_memory_usage"));
+        assert!(!configs.contains_key("max_block_size"));
+        assert_eq!(configs["max"], string(""));
+
+        let settings = settings_with_configs(configs);
+        assert_eq!(settings.get_max_threads()?, 8);
         Ok(())
     }
 }

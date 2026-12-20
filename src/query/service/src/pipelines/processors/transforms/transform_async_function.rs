@@ -22,7 +22,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::table_context::TableContext;
@@ -58,10 +57,10 @@ use databend_common_sql::binder::parse_stage_location;
 use databend_common_sql::binder::parse_stage_name;
 use databend_common_sql::binder::validate_stage_path_traversal_policy;
 use databend_common_storage::init_stage_operator;
+use databend_common_storage::is_history_log_stage;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
-use log::LevelFilter;
 use opendal::Operator;
 use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
@@ -241,9 +240,7 @@ impl ReadFileContext {
     }
 
     fn apply_credential_chain(stage_info: &mut StageInfo) {
-        if ThreadTracker::capture_log_settings()
-            .is_some_and(|settings| settings.level == LevelFilter::Off)
-        {
+        if is_history_log_stage(stage_info) {
             stage_info.allow_credential_chain = true;
         }
     }
@@ -337,9 +334,7 @@ impl ReadFileContext {
                 .await?
         };
 
-        if ThreadTracker::capture_log_settings()
-            .is_some_and(|settings| settings.level == LevelFilter::Off)
-        {
+        if is_history_log_stage(&stage_info) {
             stage_info.allow_credential_chain = true;
         }
 

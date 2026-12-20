@@ -23,17 +23,10 @@ use databend_common_io::prelude::InputFormatSettings;
 use databend_common_io::prelude::OutputFormatSettings;
 use databend_common_pipeline::core::PlanProfile;
 
-use crate::merge_into_join::MergeIntoJoin;
 use crate::query_kind::QueryKind;
 
 pub trait TableContextLicense: Send + Sync {
     fn get_license_key(&self) -> String;
-}
-
-pub trait TableContextMergeInto: Send + Sync {
-    fn set_merge_into_join(&self, join: MergeIntoJoin);
-
-    fn get_merge_into_join(&self) -> MergeIntoJoin;
 }
 
 pub trait TableContextQueryIdentity: Send + Sync {

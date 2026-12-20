@@ -40,6 +40,7 @@ use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::PhysicalPlanMeta;
 use crate::physical_plans::PhysicalPlanVisitor;
 use crate::physical_plans::Recluster;
+use crate::physical_plans::RefreshSource;
 use crate::physical_plans::ReplaceInto;
 use crate::physical_plans::Sequence;
 use crate::physical_plans::TableScan;
@@ -405,7 +406,7 @@ impl PhysicalPlanVisitor for FragmentTypeVisitor {
             self.fragment_type = FragmentType::Source;
         }
 
-        if CompactSource::check_physical_plan(v) {
+        if CompactSource::check_physical_plan(v) || RefreshSource::check_physical_plan(v) {
             self.fragment_type = FragmentType::Compact;
         }
 

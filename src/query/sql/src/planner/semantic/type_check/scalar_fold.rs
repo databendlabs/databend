@@ -985,16 +985,19 @@ where A: TypeCheckAdapter
                             is_generic,
                         }) =>
                     {
+                        // The cast the check inserted has no span of its own: the constant keeps
+                        // the span of the argument it converts.
+                        let span = checked_arg.span().or(arg.scalar.span());
                         let (folded, checked_type) = if arg.data_type.is_nullable_or_null() {
                             let data_type = checked_arg.data_type().clone();
                             let folded = Self::folded_constant_of_type(
-                                checked_arg.span(),
+                                span,
                                 value.clone(),
                                 data_type.clone(),
                             );
                             (folded, data_type)
                         } else {
-                            let folded = Self::folded_constant(checked_arg.span(), value.clone());
+                            let folded = Self::folded_constant(span, value.clone());
                             (folded, checked_arg.data_type().remove_nullable())
                         };
                         if folded.data_type == checked_type {

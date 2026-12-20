@@ -44,6 +44,7 @@ use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::PhysicalPlanMeta;
 use crate::physical_plans::PhysicalPlanVisitor;
 use crate::physical_plans::Recluster;
+use crate::physical_plans::RefreshSource;
 use crate::physical_plans::ReplaceDeduplicate;
 use crate::physical_plans::ReplaceInto;
 use crate::physical_plans::TableScan;
@@ -403,6 +404,9 @@ impl PlanFragment {
 
             fn visit(&mut self, plan: &PhysicalPlan) -> Result<()> {
                 if let Some(v) = CompactSource::from_physical_plan(plan) {
+                    assert!(self.partitions.is_none());
+                    self.partitions = Some(v.parts.clone());
+                } else if let Some(v) = RefreshSource::from_physical_plan(plan) {
                     assert!(self.partitions.is_none());
                     self.partitions = Some(v.parts.clone());
                 }
@@ -839,14 +843,19 @@ impl DeriveHandle for CompactSourceDeriveHandle {
         v: &PhysicalPlan,
         children: Vec<PhysicalPlan>,
     ) -> std::result::Result<PhysicalPlan, Vec<PhysicalPlan>> {
-        let Some(compact_source) = CompactSource::from_physical_plan(v) else {
-            return Err(children);
-        };
-
-        Ok(PhysicalPlan::new(CompactSource {
-            parts: self.partitions.clone(),
-            ..compact_source.clone()
-        }))
+        if let Some(compact_source) = CompactSource::from_physical_plan(v) {
+            return Ok(PhysicalPlan::new(CompactSource {
+                parts: self.partitions.clone(),
+                ..compact_source.clone()
+            }));
+        }
+        if let Some(refresh_source) = RefreshSource::from_physical_plan(v) {
+            return Ok(PhysicalPlan::new(RefreshSource {
+                parts: self.partitions.clone(),
+                ..refresh_source.clone()
+            }));
+        }
+        Err(children)
     }
 }
 

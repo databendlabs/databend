@@ -118,6 +118,14 @@ impl PhysicalPlanBuilder {
 
         let mut plan = build_result?;
         if is_root_build {
+            let folded_tables: Vec<_> = self
+                .metadata
+                .read()
+                .folded_source_table_indexes()
+                .iter()
+                .copied()
+                .collect();
+            self.register_folded_source_tables(&folded_tables)?;
             if !self.cte_required_columns.is_empty() {
                 rename_duplicate_materialized_ctes(&mut plan);
                 recount_materialized_cte_refs(&mut plan);

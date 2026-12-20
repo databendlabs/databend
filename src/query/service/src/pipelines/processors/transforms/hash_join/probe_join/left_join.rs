@@ -472,7 +472,6 @@ impl HashJoinProbeState {
                     };
                 }
             }
-            self.merge_into_check_and_set_matched(build_indexes, matched_idx, None)?;
             return Ok(());
         }
 
@@ -495,7 +494,6 @@ impl HashJoinProbeState {
                     };
                 }
             }
-            self.merge_into_check_and_set_matched(build_indexes, matched_idx, Some(selection))?;
         } else if all_false {
             for idx in 0..matched_idx {
                 unsafe {
@@ -522,7 +520,6 @@ impl HashJoinProbeState {
                     }
                 }
             } else {
-                self.merge_into_check_and_set_matched(build_indexes, matched_idx, Some(selection))?;
                 for idx in selection {
                     while count < *idx {
                         unsafe {

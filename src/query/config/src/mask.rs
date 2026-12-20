@@ -19,7 +19,9 @@ use crate::config::CosStorageConfig;
 use crate::config::FsStorageConfig;
 use crate::config::GcsStorageConfig;
 use crate::config::HdfsConfig;
+use crate::config::LogConfig;
 use crate::config::MetaConfig;
+use crate::config::OTLPEndpointConfig;
 use crate::config::ObsStorageConfig;
 use crate::config::OssStorageConfig;
 use crate::config::QueryConfig;
@@ -28,15 +30,13 @@ use crate::config::SpillConfig;
 use crate::config::WebhdfsStorageConfig;
 
 fn mask_sensitive_field(field: &str) -> String {
-    if field.is_empty() {
-        String::new()
-    } else {
-        let field_length = field.len();
-        let visible_length = (field_length as f64 * 0.2).ceil() as usize;
-        let mask_length = field_length - visible_length;
-        let mask = "*".repeat(mask_length);
-        format!("{}{}", mask, &field[field_length - visible_length..])
-    }
+    // Count chars, not bytes, so free-form values such as labels can't split
+    // a multi-byte char.
+    let field_length = field.chars().count();
+    let visible_length = (field_length as f64 * 0.2).ceil() as usize;
+    let mask_length = field_length - visible_length;
+    let visible: String = field.chars().skip(mask_length).collect();
+    format!("{}{}", "*".repeat(mask_length), visible)
 }
 
 // Mask the config value to ******
@@ -45,7 +45,7 @@ impl Config {
         Config {
             query: self.query.mask_display(),
             lineage: self.lineage,
-            log: self.log,
+            log: self.log.mask_display(),
             task: self.task,
             meta: self.meta.mask_display(),
             storage: self.storage.mask_display(),
@@ -68,6 +68,40 @@ impl QueryConfig {
             .as_ref()
             .map(|license| mask_sensitive_field(license));
 
+        masked_config
+    }
+}
+
+impl LogConfig {
+    fn mask_display(&self) -> Self {
+        let mut masked_config = self.clone();
+        masked_config.history.log_history_storage_params =
+            self.history.log_history_storage_params.mask_display();
+        // OTLP labels are sent as request metadata and may carry auth tokens.
+        masked_config.otlp.otlp_endpoint = self.otlp.otlp_endpoint.mask_display();
+        masked_config.query.log_query_otlp = self
+            .query
+            .log_query_otlp
+            .as_ref()
+            .map(OTLPEndpointConfig::mask_display);
+        masked_config.profile.log_profile_otlp = self
+            .profile
+            .log_profile_otlp
+            .as_ref()
+            .map(OTLPEndpointConfig::mask_display);
+        masked_config.tracing.tracing_otlp = self.tracing.tracing_otlp.mask_display();
+        masked_config
+    }
+}
+
+impl OTLPEndpointConfig {
+    fn mask_display(&self) -> Self {
+        let mut masked_config = self.clone();
+        masked_config.labels = self
+            .labels
+            .iter()
+            .map(|(key, value)| (key.clone(), mask_sensitive_field(value)))
+            .collect();
         masked_config
     }
 }
@@ -239,6 +273,8 @@ impl SpillConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -378,6 +414,55 @@ mod tests {
         let masked_config = config.mask_display();
         assert_eq!(masked_config.cos_secret_id, "**********_id");
         assert_eq!(masked_config.cos_secret_key, "***********key");
+    }
+
+    #[test]
+    fn test_log_history_storage_mask_display() {
+        let mut config = Config::default();
+        config.log.history.log_history_storage_params = StorageConfig {
+            typ: "s3".to_string(),
+            s3: S3StorageConfig {
+                access_key_id: "access_key_id".to_string(),
+                secret_access_key: "secret_access_key".to_string(),
+                ..S3StorageConfig::default()
+            },
+            ..StorageConfig::default()
+        };
+
+        let masked_config = config.with_mask();
+        let s3 = &masked_config.log.history.log_history_storage_params.s3;
+        assert_eq!(s3.access_key_id, "**********_id");
+        assert_eq!(s3.secret_access_key, "*************_key");
+    }
+
+    #[test]
+    fn test_log_otlp_labels_mask_display() {
+        let labels = BTreeMap::from([
+            ("authorization".to_string(), "Bearer token1234".to_string()),
+            ("tag".to_string(), "数据库".to_string()),
+        ]);
+        let endpoint = OTLPEndpointConfig {
+            endpoint: "http://127.0.0.1:4317".to_string(),
+            labels,
+            ..OTLPEndpointConfig::default()
+        };
+        let mut config = Config::default();
+        config.log.otlp.otlp_endpoint = endpoint.clone();
+        config.log.query.log_query_otlp = Some(endpoint.clone());
+        config.log.profile.log_profile_otlp = Some(endpoint.clone());
+        config.log.tracing.tracing_otlp = endpoint;
+
+        let log = config.with_mask().log;
+        for masked in [
+            &log.otlp.otlp_endpoint,
+            log.query.log_query_otlp.as_ref().unwrap(),
+            log.profile.log_profile_otlp.as_ref().unwrap(),
+            &log.tracing.tracing_otlp,
+        ] {
+            assert_eq!(masked.endpoint, "http://127.0.0.1:4317");
+            assert_eq!(masked.labels["authorization"], "************1234");
+            assert_eq!(masked.labels["tag"], "**库");
+        }
     }
 
     #[test]

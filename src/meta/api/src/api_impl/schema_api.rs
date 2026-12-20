@@ -90,6 +90,7 @@ use super::dictionary_api::DictionaryApi;
 use super::garbage_collection_api::GarbageCollectionApi;
 use super::index_api::IndexApi;
 use super::lock_api2::LockApi2;
+use super::materialized_view_api::MVSourceChanges;
 use super::materialized_view_api::MaterializedViewApi;
 use super::security_api::SecurityApi;
 use super::table_api::TableApi;
@@ -185,6 +186,7 @@ pub(crate) async fn construct_drop_table_txn_operations(
     if_exists: bool,
     if_delete: bool,
     txn: &mut TxnRequest,
+    mv_changes: &mut MVSourceChanges,
 ) -> Result<(u64, u64), KVAppError> {
     let VersionedTable { id: tbid, meta } = existing;
     let table_id = tbid.table_id;
@@ -293,6 +295,7 @@ pub(crate) async fn construct_drop_table_txn_operations(
             tenant,
             SourceTableMV::new(source_table_id, table_id),
         )));
+        mv_changes.remove(source_table_id, table_id);
     }
 
     // There must NOT be concurrent txn(b) that list-then-delete tables:

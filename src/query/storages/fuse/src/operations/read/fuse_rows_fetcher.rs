@@ -48,6 +48,8 @@ use futures::TryStreamExt;
 use tokio::sync::Semaphore;
 
 use super::parquet_rows_fetcher::ParquetRowsFetcher;
+use super::parquet_rows_fetcher::RowFetchSegmentCache;
+use super::parquet_rows_fetcher::segment_cache_bytes_for_memory_limit;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 
@@ -111,6 +113,10 @@ pub fn row_fetch_processor(
                 cur_rows: 0,
                 cur_bytes: 0,
             };
+            let segment_cache_bytes = segment_cache_bytes_for_memory_limit(
+                ctx.get_settings().get_max_memory_usage()? as usize,
+            );
+            let fetched_segments = Arc::new(RowFetchSegmentCache::new(segment_cache_bytes));
 
             Ok(Box::new(move |input, output| {
                 Ok(TransformRowsFetcher::create(
@@ -126,6 +132,7 @@ pub fn row_fetch_processor(
                         semaphores.in_flight.clone(),
                         semaphores.io.clone(),
                         semaphores.decode.clone(),
+                        fetched_segments.clone(),
                     ),
                     need_wrap_nullable,
                     fetched_data_types.clone(),

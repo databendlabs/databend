@@ -8937,7 +8937,7 @@ dependencies = [
 [[package]]
 name = "jsonb"
 version = "0.6.0"
-source = "git+https://github.com/b41sh/jsonb.git?rev=50f55b2879f59ed876b5e46a8e00e21a5b1992da#50f55b2879f59ed876b5e46a8e00e21a5b1992da"
+source = "git+https://github.com/b41sh/jsonb?rev=21e6e6c5b9ac89608d276648f15b50eb3475a0ce#21e6e6c5b9ac89608d276648f15b50eb3475a0ce"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -8945,6 +8945,7 @@ dependencies = [
  "itoa",
  "jaq-json",
  "jiff",
+ "memchr",
  "nom 8.0.0",
  "num-traits",
  "ordered-float 5.1.0",

@@ -56,6 +56,7 @@ pub static DEFAULT_REWRITE_RULES: LazyLock<Vec<RuleID>> = LazyLock::new(|| {
         RuleID::PushDownLimitScan,
         RuleID::SemiToInnerJoin,
         RuleID::FoldCountAggregate,
+        RuleID::EliminateConstantJoin,
         RuleID::TryApplyMaterializedView,
         // After TryApplyMaterializedView, which matches the aggregate as written.
         RuleID::SplitGroupedCountDistinct,
@@ -134,6 +135,7 @@ pub enum RuleID {
     GroupingSetsToUnion,
     HierarchicalGroupingSetsToUnion,
     FoldCountAggregate,
+    EliminateConstantJoin,
     SplitGroupedCountDistinct,
     PushDownPrewhere,
     TryApplyMaterializedView,
@@ -187,6 +189,7 @@ impl Display for RuleID {
             RuleID::GroupingSetsToUnion => write!(f, "GroupingSetsToUnion"),
             RuleID::HierarchicalGroupingSetsToUnion => write!(f, "HierarchicalGroupingSetsToUnion"),
             RuleID::FoldCountAggregate => write!(f, "FoldCountAggregate"),
+            RuleID::EliminateConstantJoin => write!(f, "EliminateConstantJoin"),
             RuleID::SplitGroupedCountDistinct => write!(f, "SplitGroupedCountDistinct"),
             RuleID::PushDownPrewhere => write!(f, "PushDownPrewhere"),
             RuleID::EliminateSelfJoin => write!(f, "EliminateSelfJoin"),

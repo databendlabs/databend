@@ -93,6 +93,7 @@ use databend_common_meta_app::schema::DBIdTableName;
 use databend_common_meta_app::schema::DatabaseId;
 use databend_common_meta_app::schema::DatabaseIdHistoryIdent;
 use databend_common_meta_app::schema::DatabaseIdToName;
+use databend_common_meta_app::schema::DatabaseInfo;
 use databend_common_meta_app::schema::DatabaseMeta;
 use databend_common_meta_app::schema::DbIdList;
 use databend_common_meta_app::schema::DeleteLockRevReq;
@@ -133,6 +134,7 @@ use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::MarkedDeletedIndexType;
 use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::OPT_KEY_CLONE_GROUP_ID;
+use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_COUNT;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
 use databend_common_meta_app::schema::RenameDatabaseReq;
 use databend_common_meta_app::schema::RenameDictionaryReq;
@@ -150,6 +152,7 @@ use databend_common_meta_app::schema::TableCloneByGroupIdent;
 use databend_common_meta_app::schema::TableCopiedFileInfo;
 use databend_common_meta_app::schema::TableCopiedFileNameIdent;
 use databend_common_meta_app::schema::TableId;
+use databend_common_meta_app::schema::TableIdHint;
 use databend_common_meta_app::schema::TableIdHistoryIdent;
 use databend_common_meta_app::schema::TableIdList;
 use databend_common_meta_app::schema::TableIdToName;
@@ -179,6 +182,7 @@ use databend_common_meta_app::schema::index_id_ident::IndexIdIdent;
 use databend_common_meta_app::schema::index_id_to_name_ident::IndexIdToNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::schema::sequence_storage::SequenceStorageIdent;
+use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::schema::vacuum_watermark_ident::VacuumWatermarkIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_app::tenant::ToTenant;
@@ -361,6 +365,7 @@ impl SchemaApiTestSuite {
         self.drop_table_without_table_id_list(&b.build().await)
             .await?;
         self.table_rename(&b.build().await).await?;
+        self.table_get_with_db_hint(&b.build().await).await?;
         self.table_swap(&b.build().await).await?;
         self.table_update_meta(&b.build().await).await?;
 
@@ -2462,9 +2467,12 @@ impl SchemaApiTestSuite {
                 source_table_id,
                 source_before_create.ident.seq,
             ));
+            // A new FUSE table records that no MV reads it.
+            assert_eq!(source_before_create.meta.materialized_view_count(), Some(0));
             let created = mt.create_table(req).await?;
             let source_after_create = util.get_table().await?;
             assert!(source_after_create.ident.seq > source_before_create.ident.seq);
+            assert_eq!(source_after_create.meta.materialized_view_count(), Some(1));
             assert_eq!(
                 source_after_create.meta.options.get("change_tracking"),
                 Some(&"true".to_string())
@@ -2629,6 +2637,7 @@ impl SchemaApiTestSuite {
                 .await?;
             assert!(updated_source.meta.schema.has_field("added"));
             assert_eq!(updated_source.meta.comment, "ordinary metadata update");
+            assert_eq!(updated_source.meta.materialized_view_count(), Some(1));
             assert_eq!(
                 updated_source
                     .meta
@@ -2639,6 +2648,11 @@ impl SchemaApiTestSuite {
             );
         }
 
+        let source_mv_count = |table_id| async move {
+            let table_meta = mt.get_pb(&TableId::new(table_id)).await?;
+            anyhow::Ok(table_meta.unwrap().data.materialized_view_count())
+        };
+
         let current_mv = mt
             .create_table(new_mv_req(
                 "mv_current_source_binding",
@@ -2647,6 +2661,56 @@ impl SchemaApiTestSuite {
                 &definition,
             ))
             .await?;
+        // A source that already tracks changes is still updated, with its MV count.
+        assert_eq!(source_mv_count(source_table_id).await?, Some(2));
+
+        // The meta API owns the count: a metadata commit keeps it whatever the caller writes, and
+        // a table without one, as created by an older version, gets the number of its bindings.
+        for (caller_count, stored_count) in [(Some("7"), Some("2")), (None, None)] {
+            let source_table = util.get_table().await?;
+            if stored_count.is_none() {
+                let reply = mt
+                    .upsert_table_option(UpsertTableOptionReq {
+                        table_id: source_table_id,
+                        seq: MatchSeq::Exact(source_table.ident.seq),
+                        options: HashMap::from([(
+                            OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+                            None,
+                        )]),
+                    })
+                    .await;
+                assert!(reply.is_ok());
+                assert_eq!(source_mv_count(source_table_id).await?, None);
+            }
+            let source_table = util.get_table().await?;
+            let mut new_source_meta = source_table.meta.clone();
+            match caller_count {
+                Some(count) => new_source_meta.options.insert(
+                    OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+                    count.to_string(),
+                ),
+                None => new_source_meta
+                    .options
+                    .remove(OPT_KEY_MATERIALIZED_VIEW_COUNT),
+            };
+            let result = mt
+                .update_multi_table_meta(&tenant, UpdateMultiTableMetaReq {
+                    update_table_metas: vec![(
+                        UpdateTableMetaReq {
+                            table_id: source_table_id,
+                            seq: MatchSeq::Exact(source_table.ident.seq),
+                            new_table_meta: new_source_meta,
+                            base_snapshot_location: None,
+                            lvt_check: None,
+                        },
+                        source_table.as_ref().clone(),
+                    )],
+                    ..Default::default()
+                })
+                .await?;
+            assert!(result.is_ok());
+            assert_eq!(source_mv_count(source_table_id).await?, Some(2));
+        }
 
         // Dropping an MV removes its definition and source relationship.
         let current_relationship_ident = source_mv_ident(source_table_id, current_mv.table_id);
@@ -2667,6 +2731,37 @@ impl SchemaApiTestSuite {
                 .is_none()
         );
         assert!(mt.get_pb(&current_relationship_ident).await?.is_none());
+        assert_eq!(source_mv_count(source_table_id).await?, Some(1));
+
+        // An existing MV kept by IF NOT EXISTS, or replaced by one of the same source, keeps the
+        // count.
+        let mv_id = {
+            let kept = mt
+                .create_table(new_mv_req(
+                    mv_name,
+                    CreateOption::CreateIfNotExists,
+                    source_table_id,
+                    &definition,
+                ))
+                .await?;
+            assert_eq!(kept.table_id, mv_id);
+            assert_eq!(source_mv_count(source_table_id).await?, Some(1));
+            let replaced = mt
+                .create_table(new_mv_req(
+                    mv_name,
+                    CreateOption::CreateOrReplace,
+                    source_table_id,
+                    &definition,
+                ))
+                .await?;
+            assert_ne!(replaced.table_id, mv_id);
+            assert_eq!(source_mv_count(source_table_id).await?, Some(1));
+            let mvs = mt
+                .list_mvs_by_source_table_id(&tenant, source_table_id)
+                .await?;
+            assert_eq!(mvs.len(), 1);
+            replaced.table_id
+        };
 
         // Replacing with another source removes the old definition and moves the source index.
         let replacement = {
@@ -2694,6 +2789,9 @@ impl SchemaApiTestSuite {
             };
             assert_eq!(mv.mv_id, replacement.table_id);
             assert_eq!(mv.definition.data, replacement_definition);
+            // REPLACE moves the MV, and its count, from one source to the other.
+            assert_eq!(source_mv_count(source_table_id).await?, Some(0));
+            assert_eq!(source_mv_count(replacement_source_table_id).await?, Some(1));
             replacement
         };
 
@@ -3527,6 +3625,74 @@ impl SchemaApiTestSuite {
         let id_list: TableIdList = deserialize_struct(&seqv.data)?;
         assert_eq!(id_list.id_list[0], tid);
 
+        Ok(())
+    }
+
+    /// `get_table_with_db` returns what resolving the names returns, whatever the hint.
+    async fn table_get_with_db_hint<
+        MT: kvapi::KVApi<Error = MetaError> + DatabaseApi + TableApi,
+    >(
+        &self,
+        mt: &MT,
+    ) -> anyhow::Result<()> {
+        let mut util = DbTableHarness::new(mt, "tenant_get_table_with_db", "db1", "tb1", "JSON");
+        util.create_db().await?;
+        util.create_table().await?;
+        let tenant = util.tenant();
+        let name = TableNameIdent::new(&tenant, "db1", "tb1");
+        let missing_name = TableNameIdent::new(&tenant, "db1", "tb_missing");
+
+        // The result without a hint, and with each hint, which must all agree.
+        let resolve = async |name: &TableNameIdent, hints: &[TableIdHint]| {
+            let expected = mt.get_table_with_db(name, None).await;
+            for hint in hints {
+                let got = mt.get_table_with_db(name, Some(*hint)).await;
+                assert_eq!(
+                    format!("{got:?}"),
+                    format!("{expected:?}"),
+                    "hint {hint:?} for {name}"
+                );
+            }
+            expected
+        };
+        let ids_of = |resolved: &(Arc<DatabaseInfo>, Option<TableNIV>)| TableIdHint {
+            db_id: resolved.0.database_id.db_id,
+            table_id: resolved.1.as_ref().unwrap().id().table_id,
+        };
+
+        let resolved = resolve(&name, &[]).await?;
+        let hint = ids_of(&resolved);
+        assert_eq!(hint.db_id, *util.db_id());
+        assert_eq!(resolved.1.as_ref().unwrap().name().table_name, "tb1");
+        let other_table = TableIdHint {
+            table_id: hint.table_id + 1000,
+            ..hint
+        };
+        let other_db = TableIdHint {
+            db_id: hint.db_id + 1000,
+            ..hint
+        };
+        let stale_hints = [hint, other_table, other_db];
+        resolve(&name, &stale_hints).await?;
+        assert!(resolve(&missing_name, &stale_hints).await?.1.is_none());
+
+        // The name now points to another table.
+        util.drop_table_by_id().await?;
+        assert!(resolve(&name, &stale_hints).await?.1.is_none());
+        util.create_table().await?;
+        let recreated = ids_of(&resolve(&name, &stale_hints).await?);
+        assert_eq!(recreated.db_id, hint.db_id);
+        assert_ne!(recreated.table_id, hint.table_id);
+
+        // The database name now points to another database.
+        util.drop_db().await?;
+        let err = resolve(&name, &[hint, recreated]).await.unwrap_err();
+        assert_eq!(ErrorCode::UNKNOWN_DATABASE, ErrorCode::from(err).code());
+        util.create_db().await?;
+        assert!(resolve(&name, &[hint, recreated]).await?.1.is_none());
+        util.create_table().await?;
+        let in_new_db = ids_of(&resolve(&name, &[hint, recreated]).await?);
+        assert_ne!(in_new_db.db_id, hint.db_id);
         Ok(())
     }
 

@@ -41,6 +41,7 @@ use crate::StorageSecurityRegistry;
 use crate::ensure_secure_storage_params;
 use crate::init_operator;
 use crate::init_operator_with_policy_scope;
+use crate::is_history_log_stage;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum StageFileStatus {
@@ -106,8 +107,11 @@ pub fn init_stage_operator(stage_info: &StageInfo) -> Result<Operator> {
                 _ => {}
             }
         }
-        // Stored stages may predate the check at CREATE/ALTER STAGE.
-        ensure_secure_storage_params(&storage, StorageSecurityRegistry::allow_insecure())?;
+        // Stored stages may predate the check at CREATE/ALTER STAGE. The
+        // history log stage is built from server config and is exempt.
+        let allow_insecure =
+            StorageSecurityRegistry::allow_insecure() || is_history_log_stage(stage_info);
+        ensure_secure_storage_params(&storage, allow_insecure)?;
 
         Ok(init_operator_with_policy_scope(
             &storage,
