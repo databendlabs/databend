@@ -58,6 +58,9 @@ mod kernels;
 mod projected_block;
 mod property;
 mod stat_evaluator;
+mod stored_value_eq;
+#[cfg(test)]
+mod stored_value_eq_test;
 mod symbol;
 
 pub mod row_encoding;

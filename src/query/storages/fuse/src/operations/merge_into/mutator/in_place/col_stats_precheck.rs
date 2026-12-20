@@ -28,7 +28,7 @@ use databend_storages_common_table_meta::meta::ColumnStatistics;
 use crate::statistics::STATS_STRING_PREFIX_LEN;
 
 /// Whether `scalar` has the exact non-float ordered representation of `inner_dt` (so `Ord`
-/// comparisons and `min == max` equality match stored `same_value` semantics bit-for-bit).
+/// comparisons and `min == max` equality match stored `same_stored_value` semantics bit-for-bit).
 fn scalar_matches_exact_ordered_type(scalar: &Scalar, inner_dt: &DataType) -> bool {
     match (scalar, inner_dt) {
         (Scalar::Boolean(_), DataType::Boolean)

@@ -64,7 +64,6 @@ use super::super::cow_pipeline::MatchedBlockUploadTask;
 use super::PatchSpec;
 use super::block_patch::EvaluatedPatchDelta;
 use super::block_patch::patch_column;
-use super::block_patch::same_value;
 use super::bloom_splice::splice_bloom_index;
 use super::cluster_order::evaluated_cluster_keys_changed;
 use super::cluster_order::partition_keys_preserved;
@@ -122,7 +121,7 @@ fn any_value_differs<'a>(
     mut old_at: impl FnMut(usize) -> Option<ScalarRef<'a>>,
 ) -> bool {
     (0..len).any(|i| match (old_at(i), new_col.index(i)) {
-        (Some(old), Some(new)) => !same_value(old, new),
+        (Some(old), Some(new)) => !old.same_stored_value(&new),
         _ => true,
     })
 }

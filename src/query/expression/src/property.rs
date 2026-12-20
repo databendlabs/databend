@@ -445,6 +445,12 @@ impl Domain {
                     max: this.max.max(other.max),
                 })
             }
+            (Domain::TimestampTz(this), Domain::TimestampTz(other)) => {
+                Domain::TimestampTz(SimpleDomain {
+                    min: this.min.min(other.min),
+                    max: this.max.max(other.max),
+                })
+            }
             (Domain::TimestampNtz(this), Domain::TimestampNtz(other)) => {
                 Domain::TimestampNtz(SimpleDomain {
                     min: this.min.min(other.min),
@@ -561,13 +567,15 @@ impl Domain {
             Domain::Number(NumberDomain::UInt64(SimpleDomain { min, max })) if min == max => {
                 Some(Scalar::Number(NumberScalar::UInt64(*min)))
             }
+            // Signed zeros (`-0.0` and `+0.0`) compare equal under `Ord`, so a `0.0` bound cannot
+            // guarantee a single IEEE-754 sign bit across the domain.
             Domain::Number(NumberDomain::Float32(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() =>
+                if min == max && !min.is_nan() && *min != 0.0 =>
             {
                 Some(Scalar::Number(NumberScalar::Float32(*min)))
             }
             Domain::Number(NumberDomain::Float64(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() =>
+                if min == max && !min.is_nan() && *min != 0.0 =>
             {
                 Some(Scalar::Number(NumberScalar::Float64(*min)))
             }
@@ -595,16 +603,13 @@ impl Domain {
             Domain::Timestamp(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::Timestamp(*min))
             }
-            Domain::TimestampTz(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::TimestampTz(*min))
-            }
             Domain::TimestampNtz(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::TimestampNtz(*min))
             }
             Domain::Date(SimpleDomain { min, max }) if min == max => Some(Scalar::Date(*min)),
-            Domain::Interval(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::Interval(*min))
-            }
+            // `TimestampTz` and `Interval` order by UTC instant / `total_micros()`, so `min == max`
+            // does not identify a unique stored timezone offset or `(months, days, micros)` triple.
+            Domain::TimestampTz(_) | Domain::Interval(_) => None,
             Domain::Nullable(NullableDomain {
                 has_null: true,
                 value: None,

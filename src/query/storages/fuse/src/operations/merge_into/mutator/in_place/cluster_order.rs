@@ -26,7 +26,6 @@ use databend_common_expression::types::DataType;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_storages_common_table_meta::meta::PartitionStatistics;
 
-use super::block_patch::same_value;
 use crate::statistics::ClusterStatsGenerator;
 
 fn collect_eval_cols(
@@ -160,7 +159,7 @@ pub(super) fn evaluated_cluster_keys_changed(
         );
         for row in 0..slice_len {
             let same = match (b_col.index(row), a_col.index(row)) {
-                (Some(l), Some(r)) => same_value(l, r),
+                (Some(l), Some(r)) => l.same_stored_value(&r),
                 _ => false,
             };
             if !same {
@@ -233,7 +232,7 @@ pub(super) fn partition_keys_preserved(
         for row in 0..slice_len {
             if !col
                 .index(row)
-                .is_some_and(|actual| same_value(actual, expected_val.as_ref()))
+                .is_some_and(|actual| actual.same_stored_value(&expected_val.as_ref()))
             {
                 return Ok(false);
             }

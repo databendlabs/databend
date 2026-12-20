@@ -37,14 +37,10 @@ use databend_common_expression::FieldIndex;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::RawExpr;
 use databend_common_expression::RemoteExpr;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::type_check::check;
 use databend_common_expression::types::Buffer;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
-use databend_common_expression::types::NumberScalar;
-use databend_common_expression::types::VectorScalarRef;
-use databend_common_expression::types::geography::GeographyRef;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_hashtable::RowPtr;
 use databend_common_sql::executor::physical_plans::MatchExpr;
@@ -653,7 +649,7 @@ impl BlockPatch {
                     entries[*position].index(row),
                     patch_entry.index(ptr.row_index as usize),
                 ) {
-                    (Some(old), Some(new)) => same_value(old, new),
+                    (Some(old), Some(new)) => old.same_stored_value(&new),
                     _ => false,
                 }
             });
@@ -710,7 +706,7 @@ impl BlockPatch {
                 };
                 let unchanged = updated.iter().enumerate().all(|(i, &row)| {
                     match (entries[*position].index(row as usize), value.index(i)) {
-                        (Some(old), Some(new)) => same_value(old, new),
+                        (Some(old), Some(new)) => old.same_stored_value(&new),
                         _ => false,
                     }
                 });
@@ -811,80 +807,9 @@ fn same_updated_values(stored: &BlockEntry, patched: &BlockEntry, state: &[u8]) 
         .enumerate()
         .filter(|(_, state)| **state == UPDATED)
         .all(|(row, _)| match (stored.index(row), patched.index(row)) {
-            (Some(stored), Some(patched)) => same_value(stored, patched),
+            (Some(stored), Some(patched)) => stored.same_stored_value(&patched),
             _ => false,
         })
-}
-
-/// Whether `left` and `right` are stored the same. `==` is not: it holds for `-0.0` and `0.0`,
-/// for a `TIMESTAMP_TZ` instant at two offsets, for `1 month` and `30 days`, and for two JSON
-/// encodings of one value.
-pub(super) fn same_value(left: ScalarRef, right: ScalarRef) -> bool {
-    match (left, right) {
-        (ScalarRef::Null, ScalarRef::Null)
-        | (ScalarRef::EmptyArray, ScalarRef::EmptyArray)
-        | (ScalarRef::EmptyMap, ScalarRef::EmptyMap) => true,
-        (
-            ScalarRef::Number(NumberScalar::Float32(left)),
-            ScalarRef::Number(NumberScalar::Float32(right)),
-        ) => left.to_bits() == right.to_bits(),
-        (
-            ScalarRef::Number(NumberScalar::Float64(left)),
-            ScalarRef::Number(NumberScalar::Float64(right)),
-        ) => left.to_bits() == right.to_bits(),
-        // The integers, the floats are above.
-        (ScalarRef::Number(left), ScalarRef::Number(right)) => left == right,
-        // The value and the size.
-        (ScalarRef::Decimal(left), ScalarRef::Decimal(right)) => left == right,
-        (ScalarRef::Boolean(left), ScalarRef::Boolean(right)) => left == right,
-        (ScalarRef::String(left), ScalarRef::String(right)) => left == right,
-        (ScalarRef::Timestamp(left), ScalarRef::Timestamp(right))
-        | (ScalarRef::TimestampNtz(left), ScalarRef::TimestampNtz(right)) => left == right,
-        (ScalarRef::Date(left), ScalarRef::Date(right)) => left == right,
-        // The instant and the offset.
-        (ScalarRef::TimestampTz(left), ScalarRef::TimestampTz(right)) => left.0 == right.0,
-        // The months, the days and the microseconds.
-        (ScalarRef::Interval(left), ScalarRef::Interval(right)) => left.0 == right.0,
-        (ScalarRef::Binary(left), ScalarRef::Binary(right))
-        | (ScalarRef::Bitmap(left), ScalarRef::Bitmap(right))
-        | (ScalarRef::Variant(left), ScalarRef::Variant(right))
-        | (ScalarRef::Geometry(left), ScalarRef::Geometry(right))
-        | (ScalarRef::Geography(GeographyRef(left)), ScalarRef::Geography(GeographyRef(right))) => {
-            left == right
-        }
-        (
-            ScalarRef::Vector(VectorScalarRef::Int8(left)),
-            ScalarRef::Vector(VectorScalarRef::Int8(right)),
-        ) => left == right,
-        (
-            ScalarRef::Vector(VectorScalarRef::Float32(left)),
-            ScalarRef::Vector(VectorScalarRef::Float32(right)),
-        ) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| left.to_bits() == right.to_bits())
-        }
-        (ScalarRef::Opaque(left), ScalarRef::Opaque(right)) => left == right,
-        (ScalarRef::Tuple(left), ScalarRef::Tuple(right)) => {
-            left.len() == right.len()
-                && left
-                    .into_iter()
-                    .zip(right)
-                    .all(|(left, right)| same_value(left, right))
-        }
-        (ScalarRef::Array(left), ScalarRef::Array(right))
-        | (ScalarRef::Map(left), ScalarRef::Map(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right.iter())
-                    .all(|(left, right)| same_value(left, right))
-        }
-        // Different kinds: a NULL and a value.
-        _ => false,
-    }
 }
 
 /// Records that the patch of `prefix` starts. A target block must be patched once only, as
@@ -926,6 +851,7 @@ mod tests {
     use databend_common_expression::types::F32;
     use databend_common_expression::types::Float32Type;
     use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::UInt64Type;
     use itertools::Itertools;
 
@@ -947,9 +873,10 @@ mod tests {
 
     #[test]
     fn test_same_value_compares_representations() {
+        use databend_common_expression::types::NumberScalar;
         let f32 = |value: f32| Scalar::Number(NumberScalar::Float32(value.into()));
         let f64 = |value: f64| Scalar::Number(NumberScalar::Float64(value.into()));
-        let same = |left: &Scalar, right: &Scalar| same_value(left.as_ref(), right.as_ref());
+        let same = |left: &Scalar, right: &Scalar| left.as_ref().same_stored_value(&right.as_ref());
         assert!(same(&f32(1.5), &f32(1.5)));
         assert!(!same(&f32(0.0), &f32(-0.0)));
         assert!(!same(&f64(-0.0), &f64(0.0)));
