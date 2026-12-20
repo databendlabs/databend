@@ -19,7 +19,6 @@ use databend_common_catalog::table_context::TableContextQueryState;
 use databend_common_exception::ErrorCode;
 use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
-use databend_common_meta_app::tenant::Tenant;
 use databend_common_sql::plans::KillPlan;
 use databend_common_version::BUILD_INFO;
 use databend_query::servers::flight::v1::actions::KILL_QUERY;
@@ -28,6 +27,7 @@ use databend_query::servers::flight::v1::actions::KillQueryRequest;
 use databend_query::servers::flight::v1::actions::LegacyKillQueryRequest;
 use databend_query::servers::flight::v1::actions::flight_actions;
 use databend_query::sessions::SessionManager;
+use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::set_meta_user;
 
@@ -93,8 +93,9 @@ fn test_kill_wire_compatibility() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_legacy_kill_respects_tenant() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-    let manager = SessionManager::instance();
+    let mut config = ConfigBuilder::create().config();
+    config.query.common.internal_enable_sandbox_tenant = true;
+    let fixture = TestFixture::setup_with_config(&config).await?;
     let actions = flight_actions();
     for (kill_connection, by_query_id, prefixed) in [
         (false, false, false),
@@ -117,9 +118,12 @@ async fn test_legacy_kill_respects_tenant() -> anyhow::Result<()> {
             (None, true, "test", Ok(true)),
             (None, true, "other_tenant", Ok(false)),
         ] {
-            let mut target = manager.create_session(SessionType::Local).await?;
-            target.set_current_tenant(Tenant::new_literal(target_tenant))?;
-            let target = manager.register_session(target)?;
+            let target = fixture
+                .new_session_with_type(SessionType::HTTPQuery)
+                .await?;
+            target
+                .get_settings()
+                .set_setting("sandbox_tenant".to_string(), target_tenant.to_string())?;
             target
                 .set_authed_user(UserInfo::new_no_auth("u1", "%"), None)
                 .await?;

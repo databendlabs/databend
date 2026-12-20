@@ -21,7 +21,6 @@ use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::plan::DataSourceInfo;
-use databend_common_catalog::session_type::SessionType;
 use databend_common_catalog::table::Table;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
@@ -924,10 +923,6 @@ impl PrivilegeAccess {
         pending: &[PendingSelectOwnership<'_>],
     ) -> Result<()> {
         let session = self.ctx.get_current_session();
-        // Local sessions bypass ownership checks without reading Meta.
-        if matches!(session.get_type(), SessionType::Local) {
-            return Ok(());
-        }
 
         let mut seen = HashSet::new();
         let mut objects = Vec::new();

@@ -22,7 +22,6 @@ jobs:
       pull-requests: read
     outputs:
       any_src_changed: ${{ steps.src.outputs.any_changed }}
-      bendpy_changed: ${{ steps.bendpy.outputs.any_changed }}
       hold_ci_reason: ${{ steps.hold.outputs.reason }}
     steps:
       - uses: actions/checkout@v6
@@ -52,12 +51,6 @@ jobs:
             scripts/setup/**
             scripts/distribution/**
             .devcontainer/**
-      - name: Check Bendpy File Changes
-        uses: tj-actions/changed-files@v47
-        id: bendpy
-        with:
-          files: |
-            src/bendpy/**
       - name: Output Source File Changes
         run: |
           if [[ "${{ steps.src.outputs.any_changed }}" == "true" ]]; then
@@ -80,24 +73,6 @@ jobs:
       runner_arch: ARM64
       license_type: trial
 
-  test_bendpy:
-    needs: changes
-    if: needs.changes.outputs.bendpy_changed == 'true' && needs.changes.outputs.hold_ci_reason == ''
-    runs-on:
-      - self-hosted
-      - ARM64
-      - Linux
-      - 4c
-      - aws
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: ./.github/actions/build_bindings_python
-        timeout-minutes: 30
-        with:
-          target: aarch64-unknown-linux-gnu
-
   ai_assistance_test:
     runs-on: ubuntu-latest
     steps:
@@ -117,7 +92,6 @@ jobs:
       - ai_assistance_test
       - changes
       - linux
-      - test_bendpy
     steps:
       - name: Check Ready to Merge
         uses: actions/github-script@v9
@@ -126,9 +100,7 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           HOLD_CI_REASON: ${{ needs.changes.outputs.hold_ci_reason }}
           SRC_CHANGED: ${{ needs.changes.outputs.any_src_changed }}
-          BENDPY_CHANGED: ${{ needs.changes.outputs.bendpy_changed }}
           LINUX_BUILD_RESULT: ${{ needs.linux.result }}
-          BENDPY_RESULT: ${{ needs.test_bendpy.result }}
         with:
           script: |
             if (process.env.CHANGES_RESULT !== 'success') {
@@ -146,16 +118,8 @@ jobs:
               core.setFailed(`AI assistance validator tests did not complete successfully (${process.env.AI_ASSISTANCE_TEST_RESULT}), not ready to merge`);
               return;
             }
-            if (process.env.SRC_CHANGED == 'false' && process.env.BENDPY_CHANGED == 'false') {
-              core.info('No source file changes detected, skipping');
-              return;
-            }
-            if (process.env.BENDPY_CHANGED == 'true' && process.env.BENDPY_RESULT != 'success') {
-              core.setFailed(`Bendpy tests did not complete successfully (${process.env.BENDPY_RESULT}), not ready to merge`);
-              return;
-            }
             if (process.env.SRC_CHANGED == 'false') {
-              core.info('Required bendpy checks succeeded, ready to merge');
+              core.info('No source file changes detected, skipping');
               return;
             }
             if (process.env.LINUX_BUILD_RESULT == 'success') {
