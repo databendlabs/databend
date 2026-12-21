@@ -14,9 +14,7 @@
 
 use std::any::Any;
 use std::future::Future;
-use std::future::poll_fn;
 use std::sync::Arc;
-use std::time::Instant;
 
 use databend_common_base::runtime::GlobalPruningRuntime;
 use databend_common_base::runtime::Runtime;
@@ -253,36 +251,16 @@ impl ReadDataTransform {
         }
     }
 
-    /// Checks the block against the runtime filters on the pruning runtime: evaluating them
-    /// against its statistics and bloom index is CPU work, and the scan runs on the IO runtime.
     async fn prune_by_runtime_filters(&self, part: &PartInfoPtr) -> Result<bool> {
         let pruner = self.expr_runtime_pruner.clone().unwrap();
         if pruner.is_empty() {
-            // Only records the (empty) pruning time of the profile.
             return pruner.prune(part).await;
         }
         let runtime = GlobalPruningRuntime::try_instance()
             .ok_or_else(|| ErrorCode::Internal("the global pruning runtime is not set up"))?;
         let part = part.clone();
-        let task = runtime.spawn(async move {
-            // The processor charges only its own polls to `CpuTime`: charge the polls of the
-            // pruning too, without its storage waits.
-            let mut prune = std::pin::pin!(pruner.prune(&part));
-            poll_fn(|cx| {
-                let start = Instant::now();
-                let res = prune.as_mut().poll(cx);
-                Profile::record_usize_profile(
-                    ProfileStatisticsName::CpuTime,
-                    start.elapsed().as_nanos() as usize,
-                );
-                res
-            })
-            .await
-        });
-        // A dropped `JoinHandle` detaches its task: abort it when the scan is dropped, e.g. when
-        // the query is killed.
-        let mut results = Runtime::try_join_all([task]).await?;
-        results.pop().unwrap()
+        let task = runtime.spawn(async move { pruner.prune(&part).await });
+        Runtime::try_join_all([task]).await?.pop().unwrap()
     }
 
     async fn read_next(&mut self) -> Result<()> {
