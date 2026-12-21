@@ -132,6 +132,9 @@ pub use stage::init_stage_operator;
 pub use stage::internal_stage_storage_params;
 pub use stage::is_stage_path_traversal;
 
+mod unsupported_fs;
+pub use unsupported_fs::init_unsupported_fs_operator;
+
 mod copy;
 mod merge;
 mod meta_hll;

@@ -71,6 +71,7 @@ use crate::metrics_layer::METRICS_LAYER;
 use crate::operator_cache::get_operator_cache;
 use crate::retry_stats::RetryStats;
 use crate::runtime_layer::RuntimeLayer;
+use crate::unsupported_fs::FS_UNSUPPORTED;
 
 static METRIC_OPENDAL_RETRIES_COUNT: LazyLock<FamilyCounter<Vec<(&'static str, String)>>> =
     LazyLock::new(|| register_counter_family("opendal_retries_count"));
@@ -121,12 +122,7 @@ fn init_operator_uncached_with(
             retry_stats,
         )?,
         StorageParams::Fs(_) => {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                anyhow!(
-                    "local filesystem storage (fs) is not supported, use object storage such as s3"
-                ),
-            ));
+            return Err(Error::new(ErrorKind::Unsupported, FS_UNSUPPORTED));
         }
         StorageParams::Gcs(cfg) => build_operator(
             init_gcs_operator(cfg, endpoint_policy_scope)?,
