@@ -94,6 +94,24 @@ impl HybridHashJoin {
         }
     }
 
+    /// Records the facts a mark join needs about its subquery side as a whole. The first level sees
+    /// every row of each side before any of them is spilled.
+    fn record_subquery_facts(&self, data: &DataBlock, subquery_is_build: bool) -> Result<()> {
+        if self.state.level != 0 || !self.desc.mark_nulls_from_key {
+            return Ok(());
+        }
+
+        let key = match (self.join_type, subquery_is_build) {
+            (JoinType::RightMark, true) => &self.desc.build_keys[0],
+            (JoinType::LeftMark, false) => &self.desc.probe_keys[0],
+            _ => return Ok(()),
+        };
+        self.state
+            .factory
+            .subquery_facts()
+            .record(key, data, &self.function_ctx)
+    }
+
     fn add_transition_work(&self) -> Result<()> {
         // Use basic_state.mutex to protect both basic_state and hybrid state fields
         let locked = self.basic_state.mutex.lock();
@@ -107,6 +125,7 @@ impl HybridHashJoin {
         *self.basic_state.projected_row_bytes.as_mut() = 0;
         self.basic_state.build_queue.as_mut().clear();
         self.basic_state.scan_map.as_mut().clear();
+        self.basic_state.mark_nulls.as_mut().clear();
         self.basic_state.scan_queue.as_mut().clear();
         self.basic_state.broadcast_row_ids.as_mut().clear();
 
@@ -184,6 +203,10 @@ impl Join for HybridHashJoin {
             self.switch_to_grace_mode(false)?;
         }
 
+        if let Some(data) = &data {
+            self.record_subquery_facts(data, true)?;
+        }
+
         let finished = data.is_none();
         // 2. Process data based on current mode
         match &mut self.mode {
@@ -236,10 +259,13 @@ impl Join for HybridHashJoin {
                 | JoinType::RightSingle
                 | JoinType::RightSemi
                 | JoinType::RightAnti
+                | JoinType::LeftMark
         )
     }
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
+        self.record_subquery_facts(&data, false)?;
+
         match &mut self.mode {
             HybridJoinMode::Memory(join) => join.probe_block(data),
             HybridJoinMode::Grace(join) => join.probe_block(data),

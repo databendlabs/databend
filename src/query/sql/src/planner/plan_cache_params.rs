@@ -600,6 +600,7 @@ impl<'a> ParamReplacer<'a> {
                 join_type: _,
                 marker_index: _,
                 from_correlated_subquery: _,
+                mark_nulls_from_key: _,
                 is_lateral: _,
                 single_to_inner: _,
                 build_side_cache_info: _,
