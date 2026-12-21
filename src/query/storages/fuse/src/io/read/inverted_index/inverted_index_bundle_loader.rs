@@ -1849,30 +1849,40 @@ mod tests {
         )?;
         let term_infos = term_info_cache();
         let mut rows = with_bundle_search_scope(storage.clone(), ReadSettings::default(), async {
-            warmup
-                .warm_searcher(&searcher, &term_infos, has_score)
-                .await?;
-            // Search is synchronous and must succeed using pinned data, without remote reads.
-            let searcher = searcher.searcher();
-            Ok::<_, ErrorCode>(if has_score {
-                searcher
-                    .search(
-                        query.as_ref(),
-                        &TopDocs::with_limit(searcher.num_docs() as usize).order_by_score(),
-                    )?
-                    .into_iter()
-                    .map(|(score, address)| {
-                        assert!(score.is_finite());
-                        address.doc_id
+            match warmup
+                .warm_searcher(&searcher, &term_infos, query.as_ref(), has_score)
+                .await?
+            {
+                crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome::Empty => {
+                    Ok::<_, ErrorCode>(Vec::new())
+                }
+                crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome::Ready(
+                    statistics,
+                ) => {
+                    // Search is synchronous and must succeed using pinned data, without remote reads.
+                    let searcher = searcher.searcher();
+                    Ok(if has_score {
+                        searcher
+                            .search_with_statistics_provider(
+                                query.as_ref(),
+                                &TopDocs::with_limit(searcher.num_docs() as usize).order_by_score(),
+                                &statistics,
+                            )?
+                            .into_iter()
+                            .map(|(score, address)| {
+                                assert!(score.is_finite());
+                                address.doc_id
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        searcher
+                            .search(query.as_ref(), &DocSetCollector)?
+                            .into_iter()
+                            .map(|address| address.doc_id)
+                            .collect::<Vec<_>>()
                     })
-                    .collect::<Vec<_>>()
-            } else {
-                searcher
-                    .search(query.as_ref(), &DocSetCollector)?
-                    .into_iter()
-                    .map(|address| address.doc_id)
-                    .collect::<Vec<_>>()
-            })
+                }
+            }
         })
         .await?;
         rows.sort_unstable();
@@ -2022,7 +2032,14 @@ mod tests {
         let collector = TopDocs::with_limit(100).order_by_score();
         let search = || {
             with_bundle_search_scope(storage.clone(), ReadSettings::default(), async {
-                let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
+                let crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome::Ready(
+                    statistics,
+                ) = warmup
+                    .warm_searcher(&searcher, &term_infos, query.as_ref(), true)
+                    .await?
+                else {
+                    unreachable!("matching OR query must not short-circuit as empty");
+                };
                 let warmed = searcher.searcher().search_with_statistics_provider(
                     query.as_ref(),
                     &collector,
@@ -2090,7 +2107,14 @@ mod tests {
                 None,
             )?;
             let count = with_bundle_search_scope(storage.clone(), ReadSettings::default(), async {
-                let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
+                let crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome::Ready(
+                    statistics,
+                ) = warmup
+                    .warm_searcher(&searcher, &term_infos, query.as_ref(), true)
+                    .await?
+                else {
+                    unreachable!("matching term query must not short-circuit as empty");
+                };
                 let searcher = searcher.searcher();
                 Ok::<_, ErrorCode>(searcher.search_with_statistics_provider(
                     query.as_ref(),
@@ -2153,7 +2177,14 @@ mod tests {
                 )?;
                 let count =
                     with_bundle_search_scope(storage.clone(), ReadSettings::default(), async {
-                        let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
+                        let crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome::Ready(
+                            statistics,
+                        ) = warmup
+                            .warm_searcher(&searcher, &term_infos, query.as_ref(), true)
+                            .await?
+                        else {
+                            unreachable!("matching term query must not short-circuit as empty");
+                        };
                         Ok::<_, ErrorCode>(searcher.searcher().search_with_statistics_provider(
                             query.as_ref(),
                             &Count,
@@ -2197,25 +2228,46 @@ mod tests {
         let term_infos = term_info_cache();
         let doc_freq = |policy| {
             let term_infos = term_infos.with_policy(policy);
-            let (warmup, searcher, alpha) = (&warmup, &searcher, &alpha);
+            let (warmup, searcher, query, alpha) = (&warmup, &searcher, query.as_ref(), &alpha);
             with_bundle_search_scope(storage.clone(), ReadSettings::default(), async move {
-                let statistics = warmup.warm_searcher(searcher, &term_infos, true).await?;
-                Ok::<_, ErrorCode>(statistics.doc_freq(alpha)?)
+                match warmup
+                    .warm_searcher(searcher, &term_infos, query, true)
+                    .await?
+                {
+                    crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome::Empty => {
+                        Ok::<_, ErrorCode>(None)
+                    }
+                    crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome::Ready(
+                        statistics,
+                    ) => Ok(Some(statistics.doc_freq(alpha)?)),
+                }
             })
         };
 
-        assert_eq!(doc_freq(CachePolicy::READ_ONLY).await?, 2000);
+        assert_eq!(doc_freq(CachePolicy::READ_ONLY).await?, Some(2000));
         assert_eq!(term_infos.stats().items, 0);
-        // A wrong info, as if cached: the policies that read it score with it.
+        // A wrong present info, as if cached: policies that read `term_infos` score with it.
         let key = searcher.term_key(&alpha);
         let key_len = key.len();
+        term_infos.put(&key, InvertedIndexTermInfo {
+            info: Some(tantivy::postings::TermInfo {
+                doc_freq: 7,
+                postings_range: 0..0,
+                positions_range: 0..0,
+            }),
+            key_len,
+        });
+        assert_eq!(doc_freq(CachePolicy::DEFAULT).await?, Some(7));
+        assert_eq!(doc_freq(CachePolicy::READ_ONLY).await?, Some(7));
+        assert_eq!(doc_freq(CachePolicy::BYPASS).await?, Some(2000));
+        // A wrong absent info, as if cached: policies that read `term_infos` short-circuit empty.
         term_infos.put(&key, InvertedIndexTermInfo {
             info: None,
             key_len,
         });
-        assert_eq!(doc_freq(CachePolicy::DEFAULT).await?, 0);
-        assert_eq!(doc_freq(CachePolicy::READ_ONLY).await?, 0);
-        assert_eq!(doc_freq(CachePolicy::BYPASS).await?, 2000);
+        assert_eq!(doc_freq(CachePolicy::DEFAULT).await?, None);
+        assert_eq!(doc_freq(CachePolicy::READ_ONLY).await?, None);
+        assert_eq!(doc_freq(CachePolicy::BYPASS).await?, Some(2000));
         Ok(())
     }
 
@@ -2291,7 +2343,13 @@ mod tests {
             None,
         )?;
         let count = with_bundle_search_scope(current, ReadSettings::default(), async {
-            warmup.warm_searcher(&hit, &caches.term_info, false).await?;
+            let crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome::Ready(_) =
+                warmup
+                    .warm_searcher(&hit, &caches.term_info, query.as_ref(), false)
+                    .await?
+            else {
+                unreachable!("matching term query must not short-circuit as empty");
+            };
             Ok::<_, ErrorCode>(hit.searcher().search(query.as_ref(), &Count)?)
         })
         .await?;
@@ -2934,12 +2992,7 @@ mod tests {
             async {
                 Ok::<_, ErrorCode>(matches!(
                     absent_warmup
-                        .warm_searcher_for_query(
-                            &searcher,
-                            &term_infos,
-                            absent_query.as_ref(),
-                            true
-                        )
+                        .warm_searcher(&searcher, &term_infos, absent_query.as_ref(), true)
                         .await?,
                     WarmupOutcome::Empty
                 ))
@@ -2977,7 +3030,7 @@ mod tests {
             cold_tail,
             async {
                 match phrase_warmup
-                    .warm_searcher_for_query(&searcher, &term_infos, phrase_query.as_ref(), true)
+                    .warm_searcher(&searcher, &term_infos, phrase_query.as_ref(), true)
                     .await?
                 {
                     WarmupOutcome::Empty => Ok::<_, ErrorCode>(0),
@@ -3000,8 +3053,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_multistage_warmup_short_circuits_disjoint_phrases_and_selective_regex()
-    -> Result<()> {
+    async fn test_multistage_warmup_short_circuits_absent_terms_and_disjoint_phrases() -> Result<()>
+    {
         use databend_storages_common_index::collect_index_open_slices;
         use tantivy::Index;
         use tantivy::IndexSettings;
@@ -3129,7 +3182,7 @@ mod tests {
                 ranges.lock().unwrap().clear();
                 let outcome = with_bundle_search_scope(storage, ReadSettings::default(), async {
                     match warmup
-                        .warm_searcher_for_query(&searcher, &term_infos, query.as_ref(), has_score)
+                        .warm_searcher(&searcher, &term_infos, query.as_ref(), has_score)
                         .await?
                     {
                         WarmupOutcome::Empty => Ok::<_, ErrorCode>(Vec::new()),
@@ -3175,7 +3228,7 @@ mod tests {
             "body:alpha AND body:absent",
             "body:\"alpha absent\"",
             "body:\"absent alpha\"*",
-            "body:/zzz_nonexistent_.*/",
+            "body:absent AND body:/alp.*/",
             "body:absent^2",
         ] {
             let (rows, reads, _, _) = run_query(empty_q, true).await?;
@@ -3185,7 +3238,7 @@ mod tests {
             assert!(!overlaps(&reads, &norm_range), "{empty_q}: {reads:?}");
         }
 
-        // Stage 2 disjoint phrase short-circuit (`"alpha beta"` — both exist in 1,200 rows each,
+        // Stage 2 disjoint phrase short-circuit (`"alpha beta"` — both exist in 1,500 rows each,
         // 0 rows contain both): warms `.idx`, skips `.pos` and `.fieldnorm` completely!
         let (rows, reads, _, _) = run_query("body:\"alpha beta\"", true).await?;
         assert!(rows.is_empty());
@@ -3199,9 +3252,8 @@ mod tests {
             "disjoint phrase read .fieldnorm: {reads:?}"
         );
 
-        // Stage 1B selective regex prefix (`body:/rareneedle.*/`): warms paged `.idx` slice,
-        // NOT the full >192 KiB `.idx` component.
-        let (rows, reads, page_cache, full_cache) = run_query("body:/rareneedle.*/", true).await?;
+        // Selective exact term (`body:rareneedlexyz`): warms paged `.idx` slice, NOT full `.idx`.
+        let (rows, reads, page_cache, full_cache) = run_query("body:rareneedlexyz", true).await?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, 7);
         assert_eq!(full_cache.stats().items, 0);

@@ -27,7 +27,6 @@ use tantivy::query::Occur;
 use tantivy::query::PhrasePrefixQuery;
 use tantivy::query::PhraseQuery;
 use tantivy::query::Query;
-use tantivy::query::RegexQuery;
 use tantivy::query::TermQuery;
 use tantivy::query::TermSetQuery;
 use tantivy::query_grammar::Occur as AstOccur;
@@ -67,8 +66,8 @@ pub(crate) fn is_pure_positive_exact_ast(ast: &UserInputAst, fuzziness: Option<u
 }
 
 /// Evaluates whether `query` is provably unsatisfiable (`0` matching documents) on the current
-/// single-segment bundle given the dictionary `term_infos` already looked up, any phrases proven
-/// disjoint by `.idx` DocID intersection, and whether all regex expansions produced zero terms.
+/// single-segment bundle given the dictionary `term_infos` already looked up and any phrases
+/// proven disjoint by `.idx` DocID intersection.
 ///
 /// Conservative by construction: any unknown or fast-field fallback query returns `false`
 /// (`may match`), preserving exact Tantivy semantics and schema-error reporting.
@@ -77,7 +76,6 @@ pub(crate) fn is_query_definitely_empty(
     schema: &Schema,
     term_infos: &HashMap<Term, Option<TermInfo>>,
     empty_phrases: &HashSet<Vec<Term>>,
-    all_regexes_empty: bool,
     pure_positive_exact: bool,
 ) -> bool {
     if query.downcast_ref::<EmptyQuery>().is_some() {
@@ -132,10 +130,6 @@ pub(crate) fn is_query_definitely_empty(
             .all(|term| matches!(term_infos.get(*term), Some(None)));
     }
 
-    if query.downcast_ref::<RegexQuery>().is_some() {
-        return all_regexes_empty;
-    }
-
     if let Some(boolean_query) = query.downcast_ref::<BooleanQuery>() {
         let mut must_count = 0usize;
         let mut possible_should_count = 0usize;
@@ -148,7 +142,6 @@ pub(crate) fn is_query_definitely_empty(
                         schema,
                         term_infos,
                         empty_phrases,
-                        all_regexes_empty,
                         pure_positive_exact,
                     ) {
                         return true;
@@ -160,7 +153,6 @@ pub(crate) fn is_query_definitely_empty(
                         schema,
                         term_infos,
                         empty_phrases,
-                        all_regexes_empty,
                         pure_positive_exact,
                     ) {
                         possible_should_count += 1;
@@ -210,9 +202,10 @@ pub(crate) fn collect_surviving_phrases(
             return;
         }
         let terms = phrase_query.phrase_terms();
-        if terms
-            .iter()
-            .all(|term| matches!(term_infos.get(term), Some(Some(_))))
+        if terms.windows(2).any(|w| w[0] != w[1])
+            && terms
+                .iter()
+                .all(|term| matches!(term_infos.get(term), Some(Some(_))))
         {
             out.push((field, terms));
         }

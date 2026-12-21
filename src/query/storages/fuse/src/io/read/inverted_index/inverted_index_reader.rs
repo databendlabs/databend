@@ -113,7 +113,7 @@ impl InvertedIndexReader {
             async {
                 match self
                     .warmup
-                    .warm_searcher_for_query(&searcher, &term_infos, query.as_ref(), self.has_score)
+                    .warm_searcher(&searcher, &term_infos, query.as_ref(), self.has_score)
                     .await?
                 {
                     WarmupOutcome::Empty => Ok(None),
