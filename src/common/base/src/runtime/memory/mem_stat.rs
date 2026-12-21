@@ -25,6 +25,7 @@ use bytesize::ByteSize;
 use databend_base::uniq_id::GlobalSeq;
 
 use crate::runtime::LimitMemGuard;
+use crate::runtime::MemStatBuffer;
 use crate::runtime::memory::memory_manager::GLOBAL_QUERIES_MANAGER;
 use crate::runtime::memory::memory_manager::QueriesMemoryManager;
 
@@ -398,18 +399,29 @@ impl MemStat {
     /// Child trackers (per-query or workload-group stats) and zero targets (force-spill mode)
     /// never evict shared caches.
     pub fn reclaim_to_target(&self, target_bytes: usize) -> usize {
-        let usage = self.get_memory_usage();
         if target_bytes == 0
-            || usage < target_bytes
             || !matches!(self.parent_memory_stat, ParentMemStat::Root)
             || std::thread::panicking()
             || LimitMemGuard::is_unlimited()
         {
+            return self.get_memory_usage();
+        }
+        let pending_positive = MemStatBuffer::pending_positive_current();
+        let usage = self.get_memory_usage().saturating_add(pending_positive);
+        if usage < target_bytes {
             return usage;
         }
         let _guard = LimitMemGuard::enter_unlimited();
-        self.queries_memory_manager
-            .reclaim_global_to_target(self, target_bytes)
+        let parked = MemStatBuffer::take_positive_current();
+        let parked_bytes = parked.as_ref().map_or(0, |_| pending_positive);
+        let effective_target = target_bytes.saturating_sub(parked_bytes);
+        let _ = self
+            .queries_memory_manager
+            .reclaim_global_to_target(self, effective_target);
+        if let Some(parked) = parked {
+            MemStatBuffer::restore_positive_current(parked);
+        }
+        self.get_memory_usage().saturating_add(parked_bytes)
     }
 
     #[inline]

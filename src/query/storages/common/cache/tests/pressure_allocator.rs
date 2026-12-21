@@ -282,6 +282,48 @@ fn exercise() {
         stats_before_empty.count
     );
 
+    // Reclaiming unrelated cache memory must not consume pending positive allocations of a
+    // hard-limited query under `LimitMemGuard::enter_unlimited()`: `tracking.flush()` must still
+    // observe and report the hard query limit violation.
+    assert!(
+        data_cache
+            .put("unrelated-cache", Blob(vec![0; 2 << 20]))
+            .is_charged()
+    );
+    flush();
+    let hard_query = MemStat::create("hard-limited-query".to_string());
+    hard_query.set_limit(256 << 20, false);
+    {
+        let _guard = LimitMemGuard::enter_unlimited();
+        hard_query.record_memory::<false>(255 << 20, 0).unwrap();
+    }
+    let mut payload = ThreadTracker::new_tracking_payload();
+    payload.mem_stat = Some(hard_query.clone());
+    {
+        let tracking = ThreadTracker::tracking(payload);
+        // +2 MiB (< 4 MiB TLS buffer threshold) stays buffered in `MemStatBuffer`.
+        let pending_alloc = vec![0u8; 2 << 20];
+        let spill_target = GLOBAL_MEM_STAT.get_memory_usage() + (1 << 20);
+        let after = GLOBAL_MEM_STAT.reclaim_to_target(spill_target);
+        assert!(after < spill_target, "after={after}, target={spill_target}");
+        assert_eq!(
+            store.kind_stats(CacheKind::of::<column::Data>()).resident,
+            0
+        );
+        assert!(
+            tracking.flush().is_err(),
+            "hard query limit violation was swallowed by cache reclaim flush"
+        );
+        std::hint::black_box(&pending_alloc);
+    }
+    {
+        let _guard = LimitMemGuard::enter_unlimited();
+        hard_query.set_limit(0, false);
+        hard_query.rollback(255 << 20);
+    }
+    drop(hard_query);
+    flush();
+
     GLOBAL_QUERIES_MANAGER.set_reclaim_handle(|_| 0);
 }
 
