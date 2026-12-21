@@ -1,6 +1,7 @@
 # A DELETE on a change tracking table that falls back to copy-on-write (an internal column in
-# the filter). Its scan does not fill in the stream columns: the blocks the DELETE rewrites are
-# read again, and the stream columns of the rows it keeps are computed then.
+# the filter, or a subquery and a stream column). Its scan does not fill in the stream columns:
+# the blocks the DELETE rewrites are read again, and the stream columns of the rows it keeps are
+# computed then.
 
 statement ok
 CREATE OR REPLACE DATABASE change_tracking_delete_scan
@@ -51,6 +52,14 @@ SELECT t.a, t.change$row_id = ids.rid, t._origin_block_row_num FROM t JOIN ids O
 statement ok
 DELETE FROM t WHERE _block_name != '' AND _origin_block_id IS NULL
 
+# A subquery DELETE that filters on a stream column also falls back to copy-on-write, and its
+# filter also sees the stored value. The rows of a new block have no origin yet.
+statement ok
+INSERT INTO t VALUES (7, 'g'), (8, 'h')
+
+statement ok
+DELETE FROM t WHERE a IN (SELECT a + 6 FROM ids WHERE a = 1) AND _origin_block_id IS NULL
+
 # change$row_id is computed from the stored stream columns.
 statement ok
 DELETE FROM t WHERE change$row_id = (SELECT rid FROM ids WHERE a = 2)
@@ -59,6 +68,7 @@ query I
 SELECT a FROM t ORDER BY a
 ----
 4
+8
 
 statement ok
 DROP DATABASE change_tracking_delete_scan
