@@ -103,6 +103,7 @@ impl Interpreter for CallProcedureInterpreter {
 
                 let client = ScriptClient {
                     ctx: self.ctx.clone(),
+                    log_statements: false,
                 };
                 let mut executor = Executor::load(span, client, compiled);
                 let script_max_steps = settings.get_script_max_steps()?;

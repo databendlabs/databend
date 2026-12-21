@@ -16,6 +16,7 @@
 databend_common_tracing::register_module_tag!("[HISTORY-TABLES]");
 
 mod alter_table;
+mod catch_up;
 pub mod error_handling;
 mod external;
 mod global_history_log;
