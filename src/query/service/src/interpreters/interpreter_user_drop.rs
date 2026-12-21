@@ -16,11 +16,14 @@ use std::sync::Arc;
 
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
+use databend_common_exception::ErrorCodeResultExt;
 use databend_common_exception::Result;
 use databend_common_exception::ResultExt;
 use databend_common_management::meta_service_error;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::schema::TaggableObject;
+use databend_common_meta_app::tenant::Tenant;
 use databend_common_sql::plans::DropUserPlan;
 use databend_common_storage::StageFilesInfo;
 use databend_common_users::UserApiProvider;
@@ -45,6 +48,66 @@ pub struct DropUserInterpreter {
 impl DropUserInterpreter {
     pub fn try_create(ctx: Arc<QueryContext>, plan: DropUserPlan) -> Result<Self> {
         Ok(DropUserInterpreter { ctx, plan })
+    }
+
+    async fn purge_stage_and_drop_user(&self, tenant: &Tenant) -> Result<()> {
+        const MAX_DROP_ATTEMPTS: usize = 3;
+
+        let user = &self.plan.user;
+        let user_mgr = UserApiProvider::instance();
+        let user_api = user_mgr.user_api(tenant);
+        let mut original_created_on = None;
+        let check_aborting = || -> Result<()> {
+            self.ctx
+                .check_aborting()
+                .with_context(|| "while purging the user stage")
+        };
+        let prefix = StageInfo::new_user_stage(&user.username).stage_prefix();
+        let files = StageFilesInfo {
+            path: prefix.trim_start_matches('/').to_string(),
+            ..Default::default()
+        };
+
+        // Re-read after the last CAS miss too, to preserve the missing-user semantics.
+        for attempt in 0..=MAX_DROP_ATTEMPTS {
+            let existing = match user_mgr.get_meta_user(tenant, user.clone()).await {
+                Ok(existing) => existing,
+                Err(err) if self.plan.if_exists && err.code() == ErrorCode::UNKNOWN_USER => {
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
+            // Do not purge again if the username now belongs to a different account.
+            let created_on = existing.data.created_on;
+            if *original_created_on.get_or_insert(created_on) != created_on
+                || attempt == MAX_DROP_ATTEMPTS
+            {
+                break;
+            }
+
+            // Purge before deleting metadata: JWT login can recreate the user as soon as its
+            // record is gone. Use the application operator to avoid creating an unused stage
+            // directory just to list it. On storage failure, leave the account retryable.
+            check_aborting()?;
+            let op = self.ctx.get_application_level_data_operator()?.operator();
+            RemoveUserStageInterpreter::remove_all(self.ctx.clone(), op, files.clone(), true)
+                .await?;
+            // The stage helper can return early on cancellation.
+            check_aborting()?;
+
+            if user_api
+                .drop_user_with_seq(user, MatchSeq::Exact(existing.seq))
+                .await
+                .map_err(meta_service_error)?
+            {
+                return Ok(());
+            }
+        }
+
+        Err(ErrorCode::UnresolvableConflict(format!(
+            "User {} changed while dropping it",
+            user.display()
+        )))
     }
 }
 
@@ -77,46 +140,17 @@ impl Interpreter for DropUserInterpreter {
                 && !config.common.internal_enable_sandbox_tenant
                 && StageInfo::is_valid_prefix_name(&user.username)
                 && user_mgr.get_configured_user(&user.username).is_none();
-            if purge_stage {
-                match user_mgr.get_meta_user(&tenant, user.clone()).await {
-                    Ok(existing) => {
-                        // Purge before deleting metadata: login can recreate a JWT user as
-                        // soon as its record is gone. On storage failure, leave it retryable.
-                        let check_aborting = || -> Result<()> {
-                            self.ctx
-                                .check_aborting()
-                                .with_context(|| "while purging the user stage")
-                        };
-                        check_aborting()?;
-                        let stage = StageInfo::new_user_stage(&user.username);
-                        let prefix = stage.stage_prefix();
-                        let files = StageFilesInfo {
-                            path: prefix.trim_start_matches('/').to_string(),
-                            ..Default::default()
-                        };
-                        // Use the application operator so an unused stage does not create a
-                        // directory just to list it on filesystem storage.
-                        let op = self.ctx.get_application_level_data_operator()?.operator();
-                        RemoveUserStageInterpreter::remove_all(self.ctx.clone(), op, files, true)
-                            .await?;
-                        // The stage helper can return early on cancellation.
-                        check_aborting()?;
 
-                        let dropped = user_mgr
-                            .user_api(&tenant)
-                            .drop_user_with_seq(user, MatchSeq::Exact(existing.seq))
-                            .await
-                            .map_err(meta_service_error)?;
-                        if !dropped {
-                            return Err(ErrorCode::UnresolvableConflict(format!(
-                                "User {} changed while dropping it",
-                                user.display()
-                            )));
-                        }
-                    }
-                    Err(err) if self.plan.if_exists && err.code() == ErrorCode::UNKNOWN_USER => {}
-                    Err(err) => return Err(err),
-                }
+            // A LegacyInternal stage named `user` owns /stage/user/, the parent of
+            // every user stage. Remove this guard when LegacyInternal support is removed.
+            let purge_stage = purge_stage
+                && !user_mgr
+                    .get_stage(&tenant, "user")
+                    .await
+                    .or_unknown_stage()?
+                    .is_some_and(|stage| stage.stage_type == StageType::LegacyInternal);
+            if purge_stage {
+                self.purge_stage_and_drop_user(&tenant).await?;
             } else {
                 user_mgr
                     .drop_user(&tenant, user.clone(), self.plan.if_exists)
