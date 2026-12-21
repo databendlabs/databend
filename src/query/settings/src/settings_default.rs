@@ -1619,6 +1619,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_user_stage_instance_id", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Allocate isolated user-stage roots for new users. Enable only after all warehouses sharing user metadata have upgraded; do not disable or downgrade afterwards.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Global,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("network_policy", DefaultSettingValue {
                     value: UserSettingValue::String("".to_owned()),
                     desc: "Network policy for all users in the tenant",

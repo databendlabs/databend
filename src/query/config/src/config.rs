@@ -1683,12 +1683,6 @@ pub struct QueryConfig {
     #[clap(skip)]
     quota: Option<TenantQuota>,
 
-    /// Allocate isolated user-stage roots for new accounts (off by default for rolling upgrades).
-    /// Upgrade every Query node sharing the metadata and storage first, then enable on all
-    /// of them before resuming user DDL and JWT auto-creation. Do not disable after activation.
-    #[clap(long, value_name = "VALUE")]
-    pub enable_user_stage_instance_id: bool,
-
     /// Only for testing. Enable `sandbox_tenant` injection for sessions.
     #[clap(long, value_name = "VALUE")]
     pub internal_enable_sandbox_tenant: bool,
