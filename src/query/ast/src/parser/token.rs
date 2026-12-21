@@ -217,9 +217,10 @@ pub enum TokenKind {
     #[regex(r#"\$[0-9]+"#)]
     ColumnPosition,
 
-    // `(a|b)*` written as `a*(ba*)*`: logos lexes the `[^']*` runs in a loop, while it lexes
-    // each repetition of `(a|b)*` with a call, which overflows the stack of a debug build on a
-    // literal of a few hundred KiB.
+    // `(a|b)*` written as `a*(ba*)*`: logos lexes each repetition of `(a|b)*` with a call, which
+    // overflows the stack of a debug build on a literal of a few hundred KiB. Only the plain
+    // `[^']*` runs are lexed in a loop: each escape or doubled quote still takes a call, and so
+    // does each character of `$$ ... $$` below. Release builds turn the calls into a loop.
     #[regex(r#"`[^`]*(``[^`]*)*`"#)]
     #[regex(r#""[^"\\]*((\\.|"")[^"\\]*)*""#)]
     #[regex(r#"'[^'\\]*((\\.|'')[^'\\]*)*'"#)]
