@@ -290,13 +290,13 @@ jobs:
       matrix:
         tests:
           - { dirs: "query", runner: "4c" }
-          - { dirs: "duckdb", runner: "4c" }
+          - { dirs: "duckdb", runner: "2c" }
           - { dirs: "crdb", runner: "2c", parallel: "2" }
-          - { dirs: "base", runner: "2c", parallel: "2" }
+          - { dirs: "base", runner: "4c" }
           - { dirs: "ydb", runner: "2c" }
           - { dirs: "tpcds", runner: "4c" }
           - { dirs: "tpch", runner: "2c" }
-          - { dirs: "cluster", runner: "2c" }
+          - { dirs: "cluster", runner: "4c" }
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/setup_license
@@ -324,25 +324,29 @@ jobs:
       - "${{ inputs.runner_provider }}"
     strategy:
       fail-fast: false
-      # dedup/size variants are GLOBAL settings applied by the stage hook, so
-      # they run sequentially inside one job per storage backend.
+      # size variants are GLOBAL settings applied by the stage hook, so they
+      # run sequentially inside one job per (storage, dedup) pair.
       matrix:
         storage:
           - "s3"
           - "fs"
+        dedup:
+          - "full_path"
+          - "sub_path"
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/test_sqllogic_stage
         timeout-minutes: 20
         with:
           storage: ${{ matrix.storage }}
+          dedup: ${{ matrix.dedup }}
           dirs: stage
           handlers: http,mysql
       - name: Upload failure
         if: failure()
         uses: ./.github/actions/artifact_failure
         with:
-          name: test-sqllogic-stage-${{ matrix.storage }}
+          name: test-sqllogic-stage-${{ matrix.storage }}-${{ matrix.dedup }}
 
   standalone_no_table_meta_cache:
     runs-on:

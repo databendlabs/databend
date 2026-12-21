@@ -270,7 +270,7 @@ jobs:
       - self-hosted
       - "${{ inputs.runner_arch }}"
       - Linux
-      - 8c
+      - 4c
       - "${{ inputs.runner_provider }}"
     steps:
       - uses: actions/checkout@v6

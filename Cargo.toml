@@ -644,6 +644,10 @@ debug-assertions = true
 overflow-checks = true
 rpath = true
 
+[profile.test.package]
+chrono = { opt-level = 2 }
+chrono-tz = { opt-level = 2 }
+
 [patch."https://github.com/datafuse-extras/arrow-rs.git"]
 arrow-array = { version = "=58.4.0" }
 arrow-buffer = { version = "=58.4.0" }
