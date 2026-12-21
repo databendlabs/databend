@@ -11,8 +11,12 @@ export PAIMON_S3_ENDPOINT="${STORAGE_S3_ENDPOINT_URL}"
 export PAIMON_S3_ACCESS_KEY=minioadmin
 export PAIMON_S3_SECRET_KEY=minioadmin
 # Start from an empty warehouse: the markers put below would turn table
-# directories into objects for the next run.
-aws_s3 rm --recursive "${WAREHOUSE}/"
+# directories into objects for the next run. MinIO does not list below such an
+# object, so each recursive delete removes one level of them.
+for _ in 1 2 3 4 5; do
+	[[ -z "$(aws_s3 ls --recursive "${WAREHOUSE}/")" ]] && break
+	aws_s3 rm --recursive "${WAREHOUSE}/"
+done
 
 # Spark 3.5 / Paimon need Java 17+. Prefer a known JDK when JAVA_HOME is unset.
 if [[ -z "${JAVA_HOME:-}" ]]; then
