@@ -19,12 +19,15 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::principal::StageType;
+use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_sql::binder::StagePathAccess;
 use databend_common_sql::binder::StageResolver;
 use databend_common_storage::HistoryLogStorage;
+use databend_common_storage::init_stage_operator;
 use databend_common_users::UserApiProvider;
 use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
@@ -204,6 +207,34 @@ async fn test_user_name_must_be_a_single_path_component() -> Result<()> {
         .execute_command("create user 'user@example.com' identified by 'password'")
         .await?;
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_drop_user_preserves_overlapping_legacy_stage() -> Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let tenant = fixture.default_tenant();
+    let users = UserApiProvider::instance();
+    // Current CREATE STAGE cannot produce a LegacyInternal stage.
+    let stage = StageInfo {
+        stage_type: StageType::LegacyInternal,
+        ..StageInfo::new_internal_stage("user")
+    };
+    let op = init_stage_operator(&stage)?;
+    users.add_stage(&tenant, stage, false, None).await?;
+    op.write("legacy_stage_owner/keep.csv", "1\n").await?;
+
+    fixture
+        .execute_command("CREATE USER legacy_stage_owner IDENTIFIED BY 'password'")
+        .await?;
+    fixture
+        .execute_command("DROP USER legacy_stage_owner")
+        .await?;
+
+    let user = UserIdentity::new("legacy_stage_owner", "%");
+    let err = users.get_meta_user(&tenant, user).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::UNKNOWN_USER);
+    assert!(op.exists("legacy_stage_owner/keep.csv").await?);
     Ok(())
 }
 
