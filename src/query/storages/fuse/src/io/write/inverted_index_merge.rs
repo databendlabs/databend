@@ -154,6 +154,8 @@ impl Drop for FailOpenOnDrop<'_> {
     }
 }
 
+/// Opens the sources of an index, which checks them against the current index definition;
+/// `prefetch_heads` also prefetches the stream heads that the merge reads first.
 fn open_sources_concurrent(
     index_name: &str,
     operator: &Operator,
@@ -161,6 +163,7 @@ fn open_sources_concurrent(
     schema: &Schema,
     threads: usize,
     check_interrupt: &BlockIndexMergeCheck,
+    prefetch_heads: bool,
 ) -> Result<Vec<MergeSourceReader>> {
     let t_open = Instant::now();
     let n = sources.len();
@@ -324,6 +327,9 @@ fn open_sources_concurrent(
         .into_iter()
         .map(|s| s.into_inner().unwrap().unwrap())
         .collect();
+    if !prefetch_heads {
+        return Ok(readers);
+    }
 
     // Concurrently prefetch unseeded sibling `.idx`/`.pos` stream heads up to MAX_PREFETCH_HEAD_BYTES.
     let mut head_jobs: Vec<(usize, StreamHead)> = Vec::new();
@@ -397,9 +403,28 @@ impl BlockIndexMerge for InvertedIndexMerge {
             &self.schema,
             threads,
             check_interrupt,
+            true,
         )?;
         *self.opened.lock().unwrap() = Some(readers);
         Ok(())
+    }
+
+    fn validate(
+        &self,
+        operator: &Operator,
+        threads: usize,
+        check_interrupt: &BlockIndexMergeCheck,
+    ) -> Result<()> {
+        open_sources_concurrent(
+            &self.name,
+            operator,
+            &self.sources,
+            &self.schema,
+            threads,
+            check_interrupt,
+            false,
+        )
+        .map(drop)
     }
 
     fn merge(&self, context: BlockIndexMergeContext) -> Result<Vec<WrittenBlockIndexOutput>> {
@@ -413,6 +438,7 @@ impl BlockIndexMerge for InvertedIndexMerge {
                 &self.schema,
                 context.threads,
                 &context.check_interrupt,
+                true,
             )?,
         };
 

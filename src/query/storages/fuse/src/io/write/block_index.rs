@@ -208,6 +208,17 @@ pub trait BlockIndexMerge: Send + Sync {
         Ok(())
     }
 
+    /// Checks that the sources can be merged, as opening them for the merge would, without
+    /// keeping anything open.
+    fn validate(
+        &self,
+        _operator: &Operator,
+        _threads: usize,
+        _check_interrupt: &BlockIndexMergeCheck,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn merge(&self, context: BlockIndexMergeContext) -> Result<Vec<WrittenBlockIndexOutput>>;
 
     fn apply_output(&self, block: &mut BlockMeta, output: WrittenBlockIndexOutput) -> Result<()>;

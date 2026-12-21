@@ -23,6 +23,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::BlockSize;
 use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -582,6 +583,15 @@ impl BlockMeta {
 
     pub fn compression(&self) -> Compression {
         self.compression
+    }
+
+    /// Rows, uncompressed bytes and file bytes of the block.
+    pub fn size(&self) -> BlockSize {
+        BlockSize::new(
+            self.row_count as usize,
+            self.block_size as usize,
+            self.file_size as usize,
+        )
     }
 
     /// The vector statistics of `column_id` for `distance_type`, packed or legacy.

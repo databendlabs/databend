@@ -74,6 +74,7 @@ use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
+use databend_common_storages_fuse::operations::index_merge_writer_budget;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
@@ -428,21 +429,10 @@ impl Recluster {
             _ => None,
         };
         let index_merge = index_merge.map(|inputs| {
-            let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
-            let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
-            let query_mem = settings.get_max_memory_usage().unwrap_or(0) as usize;
-            let avail_mem = match (max_mem > 0, query_mem > 0) {
-                (true, true) => max_mem.saturating_sub(used_mem).min(query_mem),
-                (true, false) => max_mem.saturating_sub(used_mem),
-                (false, true) => query_mem,
-                (false, false) => 0,
-            };
-            let task_budget = (avail_mem / 2) / self.tasks.len().max(1);
-            let max_live_writer_bytes = if task_budget > 0 {
-                (task_budget / 2).max(256 << 20)
-            } else {
-                usize::MAX
-            };
+            let max_live_writer_bytes = index_merge_writer_budget(
+                settings.get_max_memory_usage().unwrap_or(0) as usize,
+                self.tasks.len(),
+            );
             ReclusterIndexMergeState::create(
                 builder.ctx.clone(),
                 table,
