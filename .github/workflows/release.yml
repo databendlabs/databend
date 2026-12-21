@@ -611,14 +611,6 @@ jobs:
           version: ${{ needs.create_release.outputs.version }}
           arch: ${{ matrix.arch }}
 
-  # bindings_python:
-  #   # if: needs.create_release.outputs.type == 'stable'
-  #   needs: create_release
-  #   uses: ./.github/workflows/bindings.python.yml
-  #   secrets: inherit
-  #   with:
-  #     version: ${{ needs.create_release.outputs.version }}
-
   notify:
     runs-on: ubuntu-latest
     if: always()
@@ -689,7 +681,7 @@ jobs:
       - aws
     needs:
       - create_release
-      - notify
+      - build_default
     steps:
       - uses: actions/checkout@v6
         with:
@@ -725,8 +717,8 @@ jobs:
   benchmark:
     needs:
       - create_release
+      - build_docker
       - docker_service
-      - notify
     uses: ./.github/workflows/reuse.benchmark.yml
     secrets: inherit
     with:

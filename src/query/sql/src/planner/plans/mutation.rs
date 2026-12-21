@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
@@ -153,7 +154,8 @@ pub struct Mutation {
     pub matched_evaluators: Vec<MatchedEvaluator>,
     pub unmatched_evaluators: Vec<UnmatchedEvaluator>,
     pub target_table_index: usize,
-    pub field_index_map: HashMap<FieldIndex, String>,
+    pub target_scan_id: usize,
+    pub target_field_symbols: BTreeMap<FieldIndex, Symbol>,
     pub strategy: MutationStrategy,
     pub distributed: bool,
     pub row_id_shuffle: bool,

@@ -30,27 +30,25 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
+use databend_common_expression::EvaluateOptions;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::RawExpr;
 use databend_common_expression::RemoteExpr;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::type_check::check;
 use databend_common_expression::types::Buffer;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
-use databend_common_expression::types::NumberScalar;
-use databend_common_expression::types::VectorScalarRef;
-use databend_common_expression::types::geography::GeographyRef;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_hashtable::RowPtr;
 use databend_common_sql::executor::physical_plans::MatchExpr;
 
-use super::super::DeleteByExprMutator;
 use super::super::MatchedOps;
 use super::super::MatchedOpsResult;
+use super::super::clause_claim::claim_clause_rows;
+use super::super::clause_claim::prepare_filter_expr;
 use super::cluster_order::evaluated_cluster_keys_changed as check_eval_cluster_keys_changed;
 use crate::statistics::ClusterStatsGenerator;
 
@@ -255,8 +253,7 @@ impl PatchSpec {
             0,
             &spec.matched,
             spec.field_index_of_input_schema.clone(),
-            spec.payload_num_columns + spec.target_columns.len(),
-        );
+        )?;
         Ok(Self {
             wrap_row_id: spec.wrap_row_id,
             target_columns: spec.target_columns.clone(),
@@ -305,7 +302,8 @@ pub(crate) enum PayloadDeletePrecheck {
     LeadingPayloadDeletes {
         wrap_row_id: bool,
         payload_num_columns: usize,
-        mutators: Vec<DeleteByExprMutator>,
+        predicates: Vec<Expr>,
+        func_ctx: FunctionContext,
     },
 }
 
@@ -326,7 +324,7 @@ impl PayloadDeletePrecheck {
                 PatchSpec::try_create(spec, stored_types, func_ctx)?,
             ))));
         }
-        let mut mutators = Vec::new();
+        let mut predicates = Vec::new();
         for (cond, update) in &spec.matched {
             if update.is_some() {
                 break;
@@ -342,20 +340,16 @@ impl PayloadDeletePrecheck {
             if !payload_only || !expr.is_deterministic(&BUILTIN_FUNCTIONS) {
                 break;
             }
-            mutators.push(DeleteByExprMutator::create(
-                Some(expr),
-                func_ctx.clone(),
-                0,
-                spec.payload_num_columns,
-            ));
+            predicates.push(prepare_filter_expr(expr)?);
         }
-        if mutators.is_empty() {
+        if predicates.is_empty() {
             Ok(None)
         } else {
             Ok(Some(Self::LeadingPayloadDeletes {
                 wrap_row_id: spec.wrap_row_id,
                 payload_num_columns: spec.payload_num_columns,
-                mutators,
+                predicates,
+                func_ctx,
             }))
         }
     }
@@ -363,26 +357,38 @@ impl PayloadDeletePrecheck {
     pub(crate) fn leading_consumes_all_runs(
         wrap_row_id: bool,
         payload_num_columns: usize,
-        mutators: &[DeleteByExprMutator],
+        predicates: &[Expr],
+        func_ctx: &FunctionContext,
         runs: &[DataBlock],
     ) -> Result<bool> {
         for run in runs {
             if run.is_empty() {
                 continue;
             }
+            let num_rows = run.num_rows();
             let mut entries = run.columns()[..payload_num_columns].to_vec();
             if wrap_row_id {
                 entries[0] = entries[0].to_column().wrap_nullable(None).into();
             }
-            let mut cur = DataBlock::new(entries, run.num_rows());
-            for mutator in mutators {
-                let (rem, _) = mutator.delete_by_expr(cur)?;
-                cur = rem;
-                if cur.is_empty() {
+            let payload_block = DataBlock::new(entries, num_rows);
+            let evaluator = Evaluator::new(&payload_block, func_ctx, &BUILTIN_FUNCTIONS);
+            let mut options = EvaluateOptions::default();
+            let mut unclaimed = None;
+            let mut all_deleted = false;
+            for pred in predicates {
+                let (_, exhausted) = claim_clause_rows(
+                    &evaluator,
+                    Some(pred),
+                    &mut unclaimed,
+                    &mut options,
+                    num_rows,
+                )?;
+                if exhausted {
+                    all_deleted = true;
                     break;
                 }
             }
-            if !cur.is_empty() {
+            if !all_deleted {
                 return Ok(false);
             }
         }
@@ -643,7 +649,7 @@ impl BlockPatch {
                     entries[*position].index(row),
                     patch_entry.index(ptr.row_index as usize),
                 ) {
-                    (Some(old), Some(new)) => same_value(old, new),
+                    (Some(old), Some(new)) => old.same_stored_value(&new),
                     _ => false,
                 }
             });
@@ -700,7 +706,7 @@ impl BlockPatch {
                 };
                 let unchanged = updated.iter().enumerate().all(|(i, &row)| {
                     match (entries[*position].index(row as usize), value.index(i)) {
-                        (Some(old), Some(new)) => same_value(old, new),
+                        (Some(old), Some(new)) => old.same_stored_value(&new),
                         _ => false,
                     }
                 });
@@ -801,80 +807,9 @@ fn same_updated_values(stored: &BlockEntry, patched: &BlockEntry, state: &[u8]) 
         .enumerate()
         .filter(|(_, state)| **state == UPDATED)
         .all(|(row, _)| match (stored.index(row), patched.index(row)) {
-            (Some(stored), Some(patched)) => same_value(stored, patched),
+            (Some(stored), Some(patched)) => stored.same_stored_value(&patched),
             _ => false,
         })
-}
-
-/// Whether `left` and `right` are stored the same. `==` is not: it holds for `-0.0` and `0.0`,
-/// for a `TIMESTAMP_TZ` instant at two offsets, for `1 month` and `30 days`, and for two JSON
-/// encodings of one value.
-pub(super) fn same_value(left: ScalarRef, right: ScalarRef) -> bool {
-    match (left, right) {
-        (ScalarRef::Null, ScalarRef::Null)
-        | (ScalarRef::EmptyArray, ScalarRef::EmptyArray)
-        | (ScalarRef::EmptyMap, ScalarRef::EmptyMap) => true,
-        (
-            ScalarRef::Number(NumberScalar::Float32(left)),
-            ScalarRef::Number(NumberScalar::Float32(right)),
-        ) => left.to_bits() == right.to_bits(),
-        (
-            ScalarRef::Number(NumberScalar::Float64(left)),
-            ScalarRef::Number(NumberScalar::Float64(right)),
-        ) => left.to_bits() == right.to_bits(),
-        // The integers, the floats are above.
-        (ScalarRef::Number(left), ScalarRef::Number(right)) => left == right,
-        // The value and the size.
-        (ScalarRef::Decimal(left), ScalarRef::Decimal(right)) => left == right,
-        (ScalarRef::Boolean(left), ScalarRef::Boolean(right)) => left == right,
-        (ScalarRef::String(left), ScalarRef::String(right)) => left == right,
-        (ScalarRef::Timestamp(left), ScalarRef::Timestamp(right))
-        | (ScalarRef::TimestampNtz(left), ScalarRef::TimestampNtz(right)) => left == right,
-        (ScalarRef::Date(left), ScalarRef::Date(right)) => left == right,
-        // The instant and the offset.
-        (ScalarRef::TimestampTz(left), ScalarRef::TimestampTz(right)) => left.0 == right.0,
-        // The months, the days and the microseconds.
-        (ScalarRef::Interval(left), ScalarRef::Interval(right)) => left.0 == right.0,
-        (ScalarRef::Binary(left), ScalarRef::Binary(right))
-        | (ScalarRef::Bitmap(left), ScalarRef::Bitmap(right))
-        | (ScalarRef::Variant(left), ScalarRef::Variant(right))
-        | (ScalarRef::Geometry(left), ScalarRef::Geometry(right))
-        | (ScalarRef::Geography(GeographyRef(left)), ScalarRef::Geography(GeographyRef(right))) => {
-            left == right
-        }
-        (
-            ScalarRef::Vector(VectorScalarRef::Int8(left)),
-            ScalarRef::Vector(VectorScalarRef::Int8(right)),
-        ) => left == right,
-        (
-            ScalarRef::Vector(VectorScalarRef::Float32(left)),
-            ScalarRef::Vector(VectorScalarRef::Float32(right)),
-        ) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| left.to_bits() == right.to_bits())
-        }
-        (ScalarRef::Opaque(left), ScalarRef::Opaque(right)) => left == right,
-        (ScalarRef::Tuple(left), ScalarRef::Tuple(right)) => {
-            left.len() == right.len()
-                && left
-                    .into_iter()
-                    .zip(right)
-                    .all(|(left, right)| same_value(left, right))
-        }
-        (ScalarRef::Array(left), ScalarRef::Array(right))
-        | (ScalarRef::Map(left), ScalarRef::Map(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right.iter())
-                    .all(|(left, right)| same_value(left, right))
-        }
-        // Different kinds: a NULL and a value.
-        _ => false,
-    }
 }
 
 /// Records that the patch of `prefix` starts. A target block must be patched once only, as
@@ -916,6 +851,7 @@ mod tests {
     use databend_common_expression::types::F32;
     use databend_common_expression::types::Float32Type;
     use databend_common_expression::types::Int32Type;
+    use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::UInt64Type;
     use itertools::Itertools;
 
@@ -937,9 +873,10 @@ mod tests {
 
     #[test]
     fn test_same_value_compares_representations() {
+        use databend_common_expression::types::NumberScalar;
         let f32 = |value: f32| Scalar::Number(NumberScalar::Float32(value.into()));
         let f64 = |value: f64| Scalar::Number(NumberScalar::Float64(value.into()));
-        let same = |left: &Scalar, right: &Scalar| same_value(left.as_ref(), right.as_ref());
+        let same = |left: &Scalar, right: &Scalar| left.as_ref().same_stored_value(&right.as_ref());
         assert!(same(&f32(1.5), &f32(1.5)));
         assert!(!same(&f32(0.0), &f32(-0.0)));
         assert!(!same(&f64(-0.0), &f64(0.0)));
@@ -1283,7 +1220,10 @@ mod tests {
             payload_num_columns: 3,
             wrap_row_id: false,
             target_columns: vec![(0, false), (1, false)],
-            matched: vec![(Some(cond), Some(vec![(0, rhs_ver.clone()), (1, rhs_ratio)]))],
+            matched: vec![(
+                Some(cond.clone()),
+                Some(vec![(0, rhs_ver.clone()), (1, rhs_ratio.clone())]),
+            )],
             field_index_of_input_schema: HashMap::from([(0, 3), (1, 4)]),
             update_columns: vec![(0, 0), (1, 1)],
             computed_columns: vec![],
@@ -1301,6 +1241,47 @@ mod tests {
         assert_eq!(patch_spec.eval_target_mask, vec![true, false]);
         assert_eq!(patch_spec.eval_target_positions, vec![0]);
 
+        // Multi-clause CDC (`WHEN MATCHED AND s_denom = -1 THEN DELETE WHEN MATCHED AND ... THEN UPDATE`)
+        // also avoids loading unread overwritten target column `ratio` (pos 1)!
+        let del_cond = check(
+            RawExpr::FunctionCall {
+                span: None,
+                name: "eq".to_string(),
+                params: vec![],
+                args: vec![
+                    RawExpr::ColumnRef {
+                        span: None,
+                        id: 2,
+                        data_type: int_dt.clone(),
+                        display_name: "s_denom".to_string(),
+                    },
+                    RawExpr::Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int32(-1)),
+                        data_type: None,
+                    },
+                ],
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+        .as_remote_expr();
+        let cdc_multi_spec = InPlaceUpdateSpec {
+            matched: vec![
+                (Some(del_cond), None),
+                (Some(cond), Some(vec![(0, rhs_ver), (1, rhs_ratio)])),
+            ],
+            ..single_spec.clone()
+        };
+        let cdc_patch_spec = PatchSpec::try_create(
+            &cdc_multi_spec,
+            &[int_dt.clone(), int_dt.clone(), int_dt.clone()],
+            FunctionContext::default(),
+        )
+        .unwrap();
+        assert_eq!(cdc_patch_spec.eval_target_mask, vec![true, false]);
+        assert_eq!(cdc_patch_spec.eval_target_positions, vec![0]);
+
         // Row 0 has `s_denom = 0` (filtered out by condition before `100 / s_denom` runs!),
         // Row 2 has `s_ver = 20 > 10` and `s_denom = 4` -> `ratio = 25`.
         let run = DataBlock::new(
@@ -1313,7 +1294,7 @@ mod tests {
         );
         let stored_ver: BlockEntry = Int32Type::from_data(vec![10, 10, 10, 10]).into();
         let delta =
-            EvaluatedPatchDelta::evaluate_runs(4, 2, &patch_spec, vec![run], |pos, offsets| {
+            EvaluatedPatchDelta::evaluate_runs(4, 2, &cdc_patch_spec, vec![run], |pos, offsets| {
                 assert_eq!(pos, 0, "unread target column must not be loaded");
                 stored_ver.take(offsets)
             })
@@ -1377,5 +1358,153 @@ mod tests {
         .unwrap();
         assert_eq!(multi_patch.eval_target_mask, vec![true, true]);
         assert_eq!(multi_patch.eval_target_positions, vec![0, 1]);
+    }
+
+    #[test]
+    fn test_leading_payload_deletes_short_circuits_and_checks_full_consumption() {
+        use databend_common_expression::types::NumberDataType;
+
+        let int_dt = DataType::Number(NumberDataType::Int32);
+        // Payload: col 0 = _row_id, col 1 = denom (Int32).
+        // Clause 1: `WHEN MATCHED AND denom = 0 THEN DELETE`
+        // Clause 2: `WHEN MATCHED AND 100 DIV denom > 5 THEN DELETE`
+        // Clause 3: `WHEN MATCHED THEN UPDATE SET v = 1`
+        let c1 = check(
+            RawExpr::FunctionCall {
+                span: None,
+                name: "eq".to_string(),
+                params: vec![],
+                args: vec![
+                    RawExpr::ColumnRef {
+                        span: None,
+                        id: 1,
+                        data_type: int_dt.clone(),
+                        display_name: "denom".to_string(),
+                    },
+                    RawExpr::Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int32(0)),
+                        data_type: None,
+                    },
+                ],
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+        .as_remote_expr();
+        let c2 = check(
+            RawExpr::FunctionCall {
+                span: None,
+                name: "gt".to_string(),
+                params: vec![],
+                args: vec![
+                    RawExpr::FunctionCall {
+                        span: None,
+                        name: "div".to_string(),
+                        params: vec![],
+                        args: vec![
+                            RawExpr::Constant {
+                                span: None,
+                                scalar: Scalar::Number(NumberScalar::Int32(100)),
+                                data_type: None,
+                            },
+                            RawExpr::ColumnRef {
+                                span: None,
+                                id: 1,
+                                data_type: int_dt.clone(),
+                                display_name: "denom".to_string(),
+                            },
+                        ],
+                    },
+                    RawExpr::Constant {
+                        span: None,
+                        scalar: Scalar::Number(NumberScalar::Int32(5)),
+                        data_type: None,
+                    },
+                ],
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+        .as_remote_expr();
+        let rhs = check(
+            RawExpr::Constant {
+                span: None,
+                scalar: Scalar::Number(NumberScalar::Int32(1)),
+                data_type: None,
+            },
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
+        .as_remote_expr();
+
+        let spec = InPlaceUpdateSpec {
+            payload_num_columns: 2,
+            wrap_row_id: false,
+            target_columns: vec![(0, false)],
+            matched: vec![
+                (Some(c1), None),
+                (Some(c2), None),
+                (None, Some(vec![(0, rhs)])),
+            ],
+            field_index_of_input_schema: HashMap::from([(0, 2)]),
+            update_columns: vec![(0, 0)],
+            computed_columns: vec![],
+            any_columns: None,
+            cluster_key_positions: vec![],
+        };
+        let Some(PayloadDeletePrecheck::LeadingPayloadDeletes {
+            wrap_row_id,
+            payload_num_columns,
+            predicates,
+            func_ctx,
+        }) = PayloadDeletePrecheck::try_create(
+            &spec,
+            std::slice::from_ref(&int_dt),
+            FunctionContext::default(),
+        )
+        .unwrap()
+        else {
+            panic!("expected LeadingPayloadDeletes");
+        };
+        assert_eq!(predicates.len(), 2);
+
+        // Run 1: denom = [0, 10] -> row 0 deleted by c1 (short-circuiting c2's 100 DIV 0!), row 1 deleted by c2 -> true!
+        let all_deleted_run = DataBlock::new(
+            vec![
+                row_ids(&[(1, 0), (1, 1)]),
+                Int32Type::from_data(vec![0, 10]).into(),
+            ],
+            2,
+        );
+        assert!(
+            PayloadDeletePrecheck::leading_consumes_all_runs(
+                wrap_row_id,
+                payload_num_columns,
+                &predicates,
+                &func_ctx,
+                &[all_deleted_run],
+            )
+            .unwrap()
+        );
+
+        // Run 2: denom = [0, 50] -> row 0 deleted by c1, row 1 (`100 DIV 50 = 2 <= 5`) survives -> false!
+        let partial_run = DataBlock::new(
+            vec![
+                row_ids(&[(1, 0), (1, 1)]),
+                Int32Type::from_data(vec![0, 50]).into(),
+            ],
+            2,
+        );
+        assert!(
+            !PayloadDeletePrecheck::leading_consumes_all_runs(
+                wrap_row_id,
+                payload_num_columns,
+                &predicates,
+                &func_ctx,
+                &[partial_run],
+            )
+            .unwrap()
+        );
     }
 }

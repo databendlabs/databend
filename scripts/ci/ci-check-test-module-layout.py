@@ -36,7 +36,6 @@ LEGACY_ALLOWLIST: frozenset[str] = frozenset(
         "src/query/formats/src/output_format/tsv.rs",
         "src/query/functions/src/scalars/string_multi_args.rs",
         "src/query/pipeline/transforms/src/processors/transforms/sorts/core/loser_tree.rs",
-        "src/query/service/src/physical_plans/physical_mutation.rs",
         "src/query/sql/src/planner/binder/bind_query/bind_select.rs",
         "src/query/sql/src/planner/optimizer/optimizers/operator/filter/normalize_disjunctive_filter.rs",
         "src/query/sql/src/planner/semantic/type_check.rs",

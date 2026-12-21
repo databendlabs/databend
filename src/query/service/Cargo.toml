@@ -23,7 +23,6 @@ task-support = [
 storage-stage = [
     "databend-query-storage-stage-support/storage-stage",
 ]
-disable_initial_exec_tls = ["databend-common-base/disable_initial_exec_tls"]
 jemalloc = ["databend-common-storages-system/jemalloc"]
 memory-profiling = ["databend-common-base/memory-profiling", "databend-common-http/memory-profiling"]
 storage-hdfs = [

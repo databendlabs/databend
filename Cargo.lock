@@ -334,7 +334,6 @@ dependencies = [
  "arrow-ipc",
  "arrow-json",
  "arrow-ord",
- "arrow-pyarrow",
  "arrow-row",
  "arrow-schema",
  "arrow-select",
@@ -516,18 +515,6 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "arrow-select",
-]
-
-[[package]]
-name = "arrow-pyarrow"
-version = "58.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ffb9be5a873590f825aef50df20e0f8dff5fd42a77058e28bbe7bd44bb53dec"
-dependencies = [
- "arrow-array",
- "arrow-data",
- "arrow-schema",
- "pyo3",
 ]
 
 [[package]]
@@ -1353,34 +1340,6 @@ name = "beef"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a8241f3ebb85c056b509d4327ad0358fbbba6ffb340bf388f26350aeda225b1"
-
-[[package]]
-name = "bendpy"
-version = "0.1.0"
-dependencies = [
- "arrow",
- "arrow-schema",
- "ctor",
- "databend-common-base",
- "databend-common-catalog",
- "databend-common-config",
- "databend-common-exception",
- "databend-common-expression",
- "databend-common-license",
- "databend-common-meta-app",
- "databend-common-meta-store",
- "databend-common-telemetry",
- "databend-common-tracing",
- "databend-common-version",
- "databend-meta-runtime",
- "databend-query",
- "pyo3",
- "pyo3-build-config",
- "serde_json",
- "sysinfo",
- "tokio",
- "tokio-stream",
-]
 
 [[package]]
 name = "bigdecimal"
@@ -11957,7 +11916,6 @@ version = "0.28.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bf94ee265674bf76c09fa430b0e99c26e319c945d96ca0d5a8215f31bf81cf7"
 dependencies = [
- "python3-dll-a",
  "target-lexicon 0.13.5",
 ]
 
@@ -11994,15 +11952,6 @@ dependencies = [
  "pyo3-build-config",
  "quote",
  "syn 2.0.106",
-]
-
-[[package]]
-name = "python3-dll-a"
-version = "0.2.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49fe4227a288cf9493942ad0220ea3f185f4d1f2a14f197f7344d6d02f4ed4ed"
-dependencies = [
- "cc",
 ]
 
 [[package]]

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
@@ -22,6 +23,7 @@ use databend_common_ast::ast::MatchOperation;
 use databend_common_ast::ast::MatchedClause;
 use databend_common_ast::ast::UnmatchedClause;
 use databend_common_catalog::lock::LockTableOption;
+use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FieldIndex;
@@ -30,13 +32,14 @@ use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
+use crate::ColumnEntry;
+use crate::ColumnSet;
 use crate::IndexType;
 use crate::Metadata;
 use crate::ScalarBinder;
 use crate::ScalarExpr;
 use crate::Symbol;
 use crate::binder::Binder;
-use crate::binder::bind_mutation::in_place_update::reset_target_scan;
 use crate::binder::bind_mutation::mutation_expression::MutationExpression;
 use crate::binder::bind_mutation::mutation_expression::MutationExpressionBindResult;
 use crate::binder::util::TableIdentifier;
@@ -194,31 +197,8 @@ impl Binder {
 
         let mut matched_evaluators = Vec::with_capacity(matched_clauses.len());
         let mut unmatched_evaluators = Vec::with_capacity(unmatched_clauses.len());
-        let mut field_index_map = HashMap::<usize, String>::new();
-        {
-            let metadata = self.metadata.read();
-            if self.has_update(&matched_clauses) {
-                // If exists update clause, we need to read all columns of target table.
-                for (idx, field) in table.schema_with_stream().fields().iter().enumerate() {
-                    let column_index =
-                        Self::find_column_index(&metadata, target_table_index, field.name())?;
-                    field_index_map.insert(idx, column_index.to_string());
-                }
-            }
-
-            if table.change_tracking_enabled()
-                && bind_result.mutation_strategy != MutationStrategy::NotMatchedOnly
-            {
-                for stream_column in table.stream_columns() {
-                    let column_index = Self::find_column_index(
-                        &metadata,
-                        target_table_index,
-                        stream_column.column_name(),
-                    )?;
-                    bind_result.required_columns.insert(column_index);
-                }
-            }
-        }
+        let target_field_symbols =
+            Self::build_target_field_symbols(&self.metadata.read(), target_table_index, &table)?;
 
         let name_resolution_ctx = self.name_resolution_ctx.clone();
         let mut scalar_binder = ScalarBinder::new(
@@ -274,15 +254,14 @@ impl Binder {
             mutation_type,
             mutation_strategy,
             target_table_index,
+            target_scan_id,
             target_table_row_id_index,
-            mut required_columns,
+            target_columns,
             ..
         } = bind_result;
 
-        // Add every internal column discovered during binding to its scan and keep it through
-        // physical column pruning.
+        // Add every internal column discovered during binding to its scan.
         input = self.add_bound_columns_into_expr(&mut bind_context, input)?;
-        required_columns.extend(bind_context.bound_internal_columns.values().copied());
 
         let in_place = self.decide_in_place_update(
             &table,
@@ -292,23 +271,22 @@ impl Binder {
             &mutation_strategy,
             target_table_index,
             target_table_row_id_index,
+            &target_field_symbols,
             &mut matched_evaluators,
         )?;
-        if in_place.is_some() {
-            // The matched clauses read target columns from the target blocks, not the input.
-            input = reset_target_scan(&input, target_table_index);
-            required_columns.retain(|column| *column == target_table_row_id_index);
-            // A few small target columns the matched conditions read are scanned, so that the
-            // rows no clause takes are filtered out before they are shuffled and sorted.
-            if all_matched_clauses_guarded(&mutation_strategy, &matched_evaluators) {
-                extend_required_eager_guard_columns(
-                    &self.metadata,
-                    target_table_index,
-                    &matched_evaluators,
-                    &mut required_columns,
-                );
-            }
-        }
+        let required_columns = self.configure_target_execution_mode(
+            &table,
+            &bind_context,
+            &mut input,
+            &mutation_type,
+            &mutation_strategy,
+            target_table_index,
+            target_scan_id,
+            target_table_row_id_index,
+            &target_columns,
+            &matched_evaluators,
+            in_place.is_some(),
+        )?;
 
         let mutation = crate::plans::Mutation {
             catalog_name,
@@ -321,7 +299,8 @@ impl Binder {
             matched_evaluators,
             unmatched_evaluators,
             target_table_index,
-            field_index_map,
+            target_scan_id,
+            target_field_symbols,
             strategy: mutation_strategy.clone(),
             distributed: false,
             row_id_shuffle: true,
@@ -529,12 +508,14 @@ impl Binder {
             }
 
             let mut values = Vec::with_capacity(clause.insert_operation.values.len());
-            // we need to get source schema, and use it for filling columns.
-            let source_schema = if let Some(fields) = clause.insert_operation.columns.clone() {
-                self.schema_project(&table_schema, &fields, &dest_entity_name)?
-            } else {
-                table_schema
-            };
+            // Project target schema consistently with `INSERT INTO`, automatically excluding
+            // computed columns when no explicit column list is provided.
+            let columns = clause
+                .insert_operation
+                .columns
+                .as_deref()
+                .unwrap_or_default();
+            let source_schema = self.schema_project(&table_schema, columns, &dest_entity_name)?;
             if clause.insert_operation.values.len() != source_schema.num_fields() {
                 return Err(ErrorCode::SemanticError(
                     "insert columns and values are not matched".to_string(),
@@ -572,6 +553,15 @@ impl Binder {
         col_name: &str,
     ) -> Result<Symbol> {
         for column_entry in metadata.columns_by_table_index(table_index) {
+            if matches!(
+                column_entry,
+                ColumnEntry::BaseTableColumn(col)
+                    if col.path_indices.is_none() && col.column_name == col_name
+            ) {
+                return Ok(column_entry.index());
+            }
+        }
+        for column_entry in metadata.columns_by_table_index(table_index) {
             if col_name == column_entry.name() {
                 return Ok(column_entry.index());
             }
@@ -582,13 +572,93 @@ impl Binder {
         )))
     }
 
-    fn has_update(&self, matched_clauses: &Vec<MatchedClause>) -> bool {
-        for clause in matched_clauses {
-            if let MatchOperation::Update { .. } = clause.operation {
-                return true;
+    fn build_target_field_symbols(
+        metadata: &Metadata,
+        target_table_index: IndexType,
+        table: &Arc<dyn Table>,
+    ) -> Result<BTreeMap<FieldIndex, Symbol>> {
+        let schema = table.schema_with_stream();
+        let mut symbols = BTreeMap::new();
+        for (idx, field) in schema.fields().iter().enumerate() {
+            let symbol = Self::find_column_index(metadata, target_table_index, field.name())?;
+            symbols.insert(idx, symbol);
+        }
+        Ok(symbols)
+    }
+
+    /// Configures the target `Scan` and target-side `required_columns` in a single pass once the
+    /// execution strategy (`Direct`, `NotMatchedOnly`, `InPlace`, or `CoW`) is finalized.
+    #[allow(clippy::too_many_arguments)]
+    fn configure_target_execution_mode(
+        &self,
+        table: &Arc<dyn Table>,
+        bind_context: &BindContext,
+        input: &mut SExpr,
+        mutation_type: &MutationType,
+        mutation_strategy: &MutationStrategy,
+        target_table_index: IndexType,
+        target_scan_id: usize,
+        target_table_row_id_index: Symbol,
+        target_columns: &ColumnSet,
+        matched_evaluators: &[MatchedEvaluator],
+        is_in_place: bool,
+    ) -> Result<ColumnSet> {
+        let mut required_columns = ColumnSet::new();
+        match mutation_strategy {
+            MutationStrategy::Direct => {
+                required_columns.extend(target_columns.iter().copied());
+                required_columns.extend(bind_context.bound_internal_columns.values().copied());
+            }
+            MutationStrategy::NotMatchedOnly => {}
+            MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched if is_in_place => {
+                required_columns.insert(target_table_row_id_index);
+                if all_matched_clauses_guarded(mutation_strategy, matched_evaluators) {
+                    extend_required_eager_guard_columns(
+                        &self.metadata,
+                        target_table_index,
+                        matched_evaluators,
+                        &mut required_columns,
+                    );
+                }
+            }
+            MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched => {
+                let update_stream_columns = table.change_tracking_enabled();
+                let is_lazy_table = match mutation_type {
+                    MutationType::Merge => {
+                        self.ctx.get_settings().get_enable_merge_into_row_fetch()?
+                            && table.supported_lazy_materialize()
+                    }
+                    MutationType::Update => table.supported_lazy_materialize(),
+                    MutationType::Delete => false,
+                };
+                *input = MutationExpression::configure_cow_target_scan(
+                    input,
+                    target_scan_id,
+                    is_lazy_table,
+                    update_stream_columns,
+                );
+                required_columns.insert(target_table_row_id_index);
+                for (&(tbl_idx, _), &col_sym) in &bind_context.bound_internal_columns {
+                    if tbl_idx == target_table_index {
+                        required_columns.insert(col_sym);
+                    }
+                }
+                if update_stream_columns {
+                    let metadata = self.metadata.read();
+                    for stream_column in table.stream_columns() {
+                        required_columns.insert(Self::find_column_index(
+                            &metadata,
+                            target_table_index,
+                            stream_column.column_name(),
+                        )?);
+                    }
+                }
+                if !is_lazy_table && *mutation_type != MutationType::Delete {
+                    required_columns.extend(target_columns.iter().copied());
+                }
             }
         }
-        false
+        Ok(required_columns)
     }
 }
 

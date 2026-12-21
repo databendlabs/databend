@@ -31,10 +31,13 @@ use crate::pipelines::processors::transforms::InnerHashJoin;
 use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::memory::AntiLeftHashJoin;
 use crate::pipelines::processors::transforms::memory::AntiRightHashJoin;
+use crate::pipelines::processors::transforms::memory::LeftMarkHashJoin;
 use crate::pipelines::processors::transforms::memory::OuterFullHashJoin;
 use crate::pipelines::processors::transforms::memory::OuterRightHashJoin;
+use crate::pipelines::processors::transforms::memory::RightMarkHashJoin;
 use crate::pipelines::processors::transforms::memory::SemiLeftHashJoin;
 use crate::pipelines::processors::transforms::memory::SemiRightHashJoin;
+use crate::pipelines::processors::transforms::memory::SubqueryFacts;
 use crate::pipelines::processors::transforms::memory::left_join::OuterLeftHashJoin;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
@@ -44,6 +47,8 @@ pub struct HashJoinFactory {
     desc: Arc<HashJoinDesc>,
     hash_method: HashMethodKind,
     function_ctx: FunctionContext,
+    /// Shared by all spill levels and partitions of a mark join.
+    subquery_facts: Arc<SubqueryFacts>,
 }
 
 impl HashJoinFactory {
@@ -58,7 +63,12 @@ impl HashJoinFactory {
             desc,
             function_ctx,
             hash_method: method,
+            subquery_facts: Arc::new(SubqueryFacts::default()),
         })
+    }
+
+    pub fn subquery_facts(&self) -> &SubqueryFacts {
+        &self.subquery_facts
     }
 
     /// Create the states shared by all processors of one hybrid hash join level.
@@ -140,6 +150,22 @@ impl HashJoinFactory {
                 self.hash_method.clone(),
                 self.desc.clone(),
                 basic_state,
+            )?)),
+            JoinType::LeftMark => Ok(Box::new(LeftMarkHashJoin::create(
+                &settings,
+                self.function_ctx.clone(),
+                self.hash_method.clone(),
+                self.desc.clone(),
+                basic_state,
+                self.subquery_facts.clone(),
+            )?)),
+            JoinType::RightMark => Ok(Box::new(RightMarkHashJoin::create(
+                &settings,
+                self.function_ctx.clone(),
+                self.hash_method.clone(),
+                self.desc.clone(),
+                basic_state,
+                self.subquery_facts.clone(),
             )?)),
             _ => unreachable!(),
         }

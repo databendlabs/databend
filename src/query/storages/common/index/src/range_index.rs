@@ -33,6 +33,8 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
 use databend_common_expression::types::Decimal64Type;
 use databend_common_expression::types::DecimalScalar;
+use databend_common_expression::types::Float32Type;
+use databend_common_expression::types::Float64Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberType;
 use databend_common_expression::types::TimestampNtzType;
@@ -463,6 +465,33 @@ pub fn statistics_to_domain(
             // Only a string domain can leave one side open.
             if !matches!(data_type, DataType::String) && (min.is_null() || max.is_null()) {
                 return Domain::full(data_type);
+            }
+
+            // Persisted block min/max statistics compare floats under `Ord` (`-0.0 == +0.0`), so a
+            // zero bound may represent either `-0.0` or `+0.0`. Span `[-0.0, +0.0]` at `0.0` bounds
+            // so `Domain::as_singleton()` will not fold the block to one sign bit while range
+            // comparisons (`<`, `<=`, `>`, `>=`, `=`) remain unaffected.
+            if matches!(data_type, DataType::Number(NumberDataType::Float32)) {
+                let mut lo = Float32Type::try_downcast_scalar(&min.as_ref()).unwrap();
+                let mut hi = Float32Type::try_downcast_scalar(&max.as_ref()).unwrap();
+                if lo == 0.0 {
+                    lo = (-0.0_f32).into();
+                }
+                if hi == 0.0 {
+                    hi = 0.0_f32.into();
+                }
+                return Float32Type::upcast_domain(SimpleDomain { min: lo, max: hi });
+            }
+            if matches!(data_type, DataType::Number(NumberDataType::Float64)) {
+                let mut lo = Float64Type::try_downcast_scalar(&min.as_ref()).unwrap();
+                let mut hi = Float64Type::try_downcast_scalar(&max.as_ref()).unwrap();
+                if lo == 0.0 {
+                    lo = (-0.0_f64).into();
+                }
+                if hi == 0.0 {
+                    hi = 0.0_f64.into();
+                }
+                return Float64Type::upcast_domain(SimpleDomain { min: lo, max: hi });
             }
 
             with_number_mapped_type!(|NUM_TYPE| match data_type {

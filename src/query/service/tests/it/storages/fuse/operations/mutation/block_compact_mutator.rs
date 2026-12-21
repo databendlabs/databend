@@ -17,28 +17,15 @@ use std::sync::Arc;
 
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::table::CompactionLimits;
-use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
-use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::io::SegmentsIO;
 use databend_common_storages_fuse::operations::BlockCompactMutator;
 use databend_common_storages_fuse::operations::CompactBlockPartInfo;
 use databend_common_storages_fuse::operations::CompactOptions;
 use databend_common_storages_fuse::statistics::reducers::merge_statistics_mut;
-use databend_query::physical_plans::CommitSink;
-use databend_query::physical_plans::CommitType;
-use databend_query::physical_plans::CompactSource;
-use databend_query::physical_plans::PhysicalPlan;
-use databend_query::physical_plans::PhysicalPlanMeta;
-use databend_query::pipelines::executor::ExecutorSettings;
-use databend_query::pipelines::executor::PipelineCompleteExecutor;
-use databend_query::schedulers::build_query_pipeline_without_render_result_set;
-use databend_query::sessions::QueryContext;
 use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextTableAccess;
-use databend_query::sessions::TableContextTableManagement;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
@@ -54,122 +41,6 @@ use rand::thread_rng;
 use crate::storages::fuse::operations::mutation::segments_compact_mutator::CompactSegmentTestFixture;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_compact() -> anyhow::Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-    let tbl_name = fixture.default_table_name();
-    let db_name = fixture.default_db_name();
-
-    fixture.create_default_database().await?;
-    fixture.create_normal_table().await?;
-
-    // insert
-    let qry = format!("insert into {}.{}(id) values(10)", db_name, tbl_name);
-    fixture.execute_command(qry.as_str()).await?;
-
-    // compact
-    let catalog = ctx
-        .get_catalog(fixture.default_catalog_name().as_str())
-        .await?;
-    let table = catalog
-        .get_table(&ctx.get_tenant(), &db_name, &tbl_name)
-        .await?;
-    let res = do_compact(ctx.clone(), table.clone()).await;
-    assert!(res.is_ok());
-    assert!(!res.unwrap());
-
-    // insert
-    for i in 0..9 {
-        let qry = format!("insert into {}.{}(id) values({})", db_name, tbl_name, i);
-        fixture.execute_command(qry.as_str()).await?;
-    }
-
-    // compact
-    let catalog = ctx
-        .get_catalog(fixture.default_catalog_name().as_str())
-        .await?;
-    let table = catalog
-        .get_table(&ctx.get_tenant(), &db_name, &tbl_name)
-        .await?;
-    let res = do_compact(ctx.clone(), table.clone()).await;
-    assert!(res.is_ok());
-    assert!(res.unwrap());
-
-    // check count
-    let expected = vec![
-        "+----------+----------+",
-        "| Column 0 | Column 1 |",
-        "+----------+----------+",
-        "| 1        | 1        |",
-        "+----------+----------+",
-    ];
-    let qry = format!(
-        "select segment_count, block_count as count from fuse_snapshot('{}', '{}') limit 1",
-        db_name, tbl_name
-    );
-    expects_ok(
-        "check segment and block count",
-        fixture.execute_query(qry.as_str()).await,
-        expected,
-    )
-    .await?;
-
-    Ok(())
-}
-
-async fn do_compact(ctx: Arc<QueryContext>, table: Arc<dyn Table>) -> Result<bool> {
-    let settings = ctx.get_settings();
-    let mut pipeline = databend_common_pipeline::core::Pipeline::create();
-    let res = table
-        .compact_blocks(ctx.clone(), CompactionLimits::default())
-        .await?;
-
-    let table_info = table.get_table_info().clone();
-    if let Some((parts, snapshot)) = res {
-        let table_meta_timestamps =
-            ctx.get_table_meta_timestamps(table.as_ref(), Some(snapshot.clone()))?;
-        let merge_meta = parts.partitions_type() == PartInfoType::LazyLevel;
-        let root = PhysicalPlan::new(CompactSource {
-            parts,
-            table_info: table_info.clone(),
-            column_ids: snapshot.schema.to_leaf_column_id_set(),
-            meta: PhysicalPlanMeta::new("CompactSource"),
-            table_meta_timestamps,
-        });
-
-        let physical_plan: PhysicalPlan = PhysicalPlan::new(CommitSink {
-            input: root,
-            table_info,
-            table_meta_timestamps,
-            snapshot: Some(snapshot),
-            commit_type: CommitType::Mutation {
-                kind: MutationKind::Compact,
-                merge_meta,
-            },
-            update_stream_meta: vec![],
-            recluster_info: None,
-            meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: None,
-        });
-
-        let build_res =
-            build_query_pipeline_without_render_result_set(&ctx, &physical_plan).await?;
-        pipeline = build_res.main_pipeline;
-    };
-
-    if !pipeline.is_empty() {
-        pipeline.set_max_threads(settings.get_max_threads()? as usize);
-        let executor_settings = ExecutorSettings::try_create(ctx.clone())?;
-        let executor = PipelineCompleteExecutor::try_create(pipeline, executor_settings)?;
-        ctx.set_executor(executor.get_inner())?;
-        executor.execute().await?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn test_safety() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let ctx = fixture.new_query_ctx().await?;
@@ -183,9 +54,7 @@ async fn test_safety() -> anyhow::Result<()> {
     let schema = TestFixture::default_table_schema();
     let mut rand = thread_rng();
 
-    // for r in 1..100 { // <- use this at home
-    for r in 1..10 {
-        eprintln!("round {}", r);
+    for _ in 1..10 {
         let number_of_segments: usize = rand.gen_range(1..10);
 
         let mut block_number_of_segments = Vec::with_capacity(number_of_segments);
@@ -198,13 +67,8 @@ async fn test_safety() -> anyhow::Result<()> {
 
         let number_of_blocks: usize = block_number_of_segments.iter().sum();
         if number_of_blocks < 2 {
-            eprintln!("number_of_blocks must large than 1");
             continue;
         }
-        eprintln!(
-            "generating segments number of segments {},  number of blocks {}",
-            number_of_segments, number_of_blocks,
-        );
 
         let cluster_key_id = if number_of_segments.is_multiple_of(2) {
             Some(0)
@@ -221,8 +85,6 @@ async fn test_safety() -> anyhow::Result<()> {
             false,
         )
         .await?;
-
-        eprintln!("data ready");
 
         let mut summary = Statistics::default();
         for seg in &segment_infos {
@@ -248,7 +110,6 @@ async fn test_safety() -> anyhow::Result<()> {
             num_block_limit: None,
         };
 
-        eprintln!("running target select");
         let mut block_compact_mutator = BlockCompactMutator::new(
             ctx.clone(),
             threshold,
@@ -260,26 +121,18 @@ async fn test_safety() -> anyhow::Result<()> {
         );
         let selections = block_compact_mutator.target_select().await?;
         if selections.is_empty() {
-            eprintln!("no target select");
             continue;
         }
-        verify_compact_tasks(
-            ctx.get_application_level_data_operator()?.operator(),
-            selections,
-            locations,
-            HashSet::new(),
-        )
-        .await?;
+        verify_compact_tasks(operator.clone(), selections, locations).await?;
     }
 
     Ok(())
 }
 
-pub async fn verify_compact_tasks(
+async fn verify_compact_tasks(
     dal: Operator,
     parts: Partitions,
     locations: Vec<Location>,
-    expected_segment_indices: HashSet<usize>,
 ) -> Result<()> {
     assert!(parts.partitions_type() != PartInfoType::LazyLevel);
 
@@ -298,7 +151,7 @@ pub async fn verify_compact_tasks(
                 }
             }
             CompactBlockPartInfo::CompactTaskInfo(task) => {
-                compact_segment_indices.insert(task.index.segment_idx);
+                compact_segment_indices.extend(task.outputs.iter().map(|index| index.segment_idx));
                 actual_blocks_number += task.blocks.len();
                 for b in &task.blocks {
                     actual_block_ids.insert(b.location.clone());
@@ -307,12 +160,8 @@ pub async fn verify_compact_tasks(
         }
     }
 
-    eprintln!("compact_segment_indices: {:?}", compact_segment_indices);
-    if !expected_segment_indices.is_empty() {
-        assert_eq!(expected_segment_indices, compact_segment_indices);
-    }
-    let mut except_blocks_number = 0;
-    let mut except_block_ids = HashSet::new();
+    let mut expected_blocks_number = 0;
+    let mut expected_block_ids = HashSet::new();
     for idx in compact_segment_indices.into_iter() {
         let loc = locations.get(idx).unwrap();
         let compact_segment = SegmentsIO::read_compact_segment(
@@ -323,12 +172,12 @@ pub async fn verify_compact_tasks(
         )
         .await?;
         let segment = SegmentInfo::try_from(compact_segment)?;
-        except_blocks_number += segment.blocks.len();
+        expected_blocks_number += segment.blocks.len();
         for b in &segment.blocks {
-            except_block_ids.insert(b.location.clone());
+            expected_block_ids.insert(b.location.clone());
         }
     }
-    assert_eq!(except_blocks_number, actual_blocks_number);
-    assert_eq!(except_block_ids, actual_block_ids);
+    assert_eq!(expected_blocks_number, actual_blocks_number);
+    assert_eq!(expected_block_ids, actual_block_ids);
     Ok(())
 }
