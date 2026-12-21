@@ -130,10 +130,12 @@ function jobQueue(j) {
 async function devMetrics(github, context, core, run, jobs, withBreakdown) {
     const by = (name) => jobs.find((j) => j.name === name);
     const build = by('linux / build');
+    const isTestUnit = (name) => name === 'linux / test_unit' || name.startsWith('linux / test_unit (');
+    const unitDurs = jobs.filter((j) => isTestUnit(j.name)).map(jobDur).filter(Number.isFinite);
     const m = {
         total: runWall(jobs),
         build: jobDur(build),
-        test_unit: jobDur(by('linux / test_unit')),
+        test_unit: unitDurs.length ? Math.max(...unitDurs) : NaN,
         mac_check: jobDur(by('mac_check')),
         breakdown: null,
         groups: {},
@@ -144,7 +146,12 @@ async function devMetrics(github, context, core, run, jobs, withBreakdown) {
     };
     if (build && build.completed_at) {
         const ds = jobs.filter(
-            (j) => j.name.startsWith('linux / ') && !['linux / build', 'linux / test_unit', 'linux / check', 'linux / info'].includes(j.name) && j.conclusion !== 'skipped' && j.started_at
+            (j) =>
+                j.name.startsWith('linux / ') &&
+                !['linux / build', 'linux / check', 'linux / info'].includes(j.name) &&
+                !isTestUnit(j.name) &&
+                j.conclusion !== 'skipped' &&
+                j.started_at
         );
         m.jobs = ds.length;
         if (ds.length) {

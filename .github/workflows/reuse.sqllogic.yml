@@ -162,7 +162,7 @@ jobs:
       - self-hosted
       - ${{ inputs.runner_arch }}
       - Linux
-      - 2c
+      - 4c
       - "${{ inputs.runner_provider }}"
     strategy:
       fail-fast: false
@@ -289,7 +289,7 @@ jobs:
       fail-fast: false
       matrix:
         tests:
-          - { dirs: "query", runner: "4c" }
+          - { dirs: "query", runner: "8c" }
           - { dirs: "duckdb", runner: "2c" }
           - { dirs: "crdb", runner: "2c", parallel: "2" }
           - { dirs: "base", runner: "4c" }
