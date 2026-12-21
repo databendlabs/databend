@@ -29,7 +29,6 @@ use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::ConstantExpr;
 use crate::plans::EvalScalar;
 use crate::plans::Filter;
-use crate::plans::FunctionCall;
 use crate::plans::JoinType;
 use crate::plans::RelOp;
 use crate::plans::RelOperator;
@@ -85,7 +84,12 @@ impl Rule for RuleEliminateConstantJoin {
             JoinType::Right | JoinType::RightSingle if !has_conds => (true, false, false, true),
             _ => return Ok(()),
         };
-        if apply_conds && join.has_null_equi_condition() {
+        if apply_conds
+            && !join
+                .equi_conditions
+                .iter()
+                .all(|condition| condition.has_predicate_form())
+        {
             return Ok(());
         }
 
@@ -118,13 +122,7 @@ impl Rule for RuleEliminateConstantJoin {
                 let mut predicates =
                     Vec::with_capacity(join.equi_conditions.len() + join.non_equi_conditions.len());
                 for cond in &join.equi_conditions {
-                    predicates.push(
-                        FunctionCall::new(None, "eq", vec![], vec![
-                            cond.left.clone(),
-                            cond.right.clone(),
-                        ])?
-                        .into(),
-                    );
+                    predicates.extend(cond.to_predicate()?);
                 }
                 predicates.extend(join.non_equi_conditions.iter().cloned());
                 plan = Arc::new(SExpr::create_unary(
@@ -221,8 +219,10 @@ mod tests {
     use crate::ColumnBindingBuilder;
     use crate::Metadata;
     use crate::Visibility;
+    use crate::binder::NullSafeEquality;
     use crate::plans::BoundColumnRef;
     use crate::plans::DummyTableScan;
+    use crate::plans::FunctionCall;
     use crate::plans::Join;
     use crate::plans::JoinEquiCondition;
     use crate::plans::JoinRuntimeFilter;
@@ -369,6 +369,28 @@ mod tests {
             BTreeSet::from([2, 5])
         );
 
+        // A NULL-safe key keeps matching NULLs in the Filter.
+        let n_i64 = i64_ty().wrap_nullable();
+        let null_safe_key = JoinEquiCondition::new(col(0, n_i64.clone()), col(1, n_i64), true);
+        let null_safe = Join {
+            join_type: JoinType::Inner,
+            equi_conditions: vec![null_safe_key.clone()],
+            ..Default::default()
+        };
+        let md = Metadata::default_ref();
+        let out = apply(null_safe, non_const.clone(), const_side(vec![]), &md)?.unwrap();
+        let RelOperator::Filter(filter) = out.plan() else {
+            panic!("expected a Filter, got {:?}", out.plan());
+        };
+        assert_eq!(filter.predicates, vec![
+            null_safe_key.to_predicate()?.unwrap()
+        ]);
+        assert!(
+            NullSafeEquality::match_scalar(&filter.predicates[0])
+                .unwrap()
+                .matches_nulls
+        );
+
         // Cross join eliminates constant left.
         let md = Metadata::default_ref();
         let out = apply(
@@ -416,13 +438,13 @@ mod tests {
             matches!(out.plan(), RelOperator::EvalScalar(e) if e.items[0].scalar.data_type().is_nullable())
         );
 
-        // Untouched cases: null-safe equi, conditional outer without single_to_inner, lateral, runtime_filters, semi.
+        // Untouched cases: null-safe key without a predicate form, conditional outer without single_to_inner, lateral, runtime_filters, semi.
         for skip in [
             Join {
                 join_type: JoinType::Inner,
                 equi_conditions: vec![JoinEquiCondition::new(
-                    col(0, i64_ty()),
-                    col(1, i64_ty()),
+                    col(0, DataType::Variant),
+                    col(1, DataType::Variant),
                     true,
                 )],
                 ..Default::default()

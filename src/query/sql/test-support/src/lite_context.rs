@@ -1528,7 +1528,7 @@ impl LiteTableContext {
 
     pub async fn optimize_plan(self: &Arc<Self>, plan: Plan) -> Result<Plan> {
         let metadata = match &plan {
-            Plan::Query { metadata, .. } => metadata.clone(),
+            Plan::Query { metadata, .. } | Plan::DataMutation { metadata, .. } => metadata.clone(),
             _ => Metadata::default_ref(),
         };
         let settings = self.get_settings();

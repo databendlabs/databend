@@ -19,6 +19,7 @@ use databend_common_expression::FunctionContext;
 
 use crate::ColumnSet;
 use crate::MetadataRef;
+use crate::binder::JoinComparison;
 use crate::binder::JoinPredicate;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::RelExpr;
@@ -36,10 +37,8 @@ use crate::optimizer::optimizers::rule::convert_mark_to_semi_join;
 use crate::optimizer::optimizers::rule::outer_join_to_anti_join;
 use crate::optimizer::optimizers::rule::outer_join_to_inner_join;
 use crate::optimizer::optimizers::rule::rewrite_predicates;
-use crate::plans::ComparisonOp;
 use crate::plans::Filter;
 use crate::plans::FunctionCall;
-use crate::plans::JoinEquiCondition;
 use crate::plans::JoinType;
 use crate::plans::Operator;
 use crate::plans::RelOp;
@@ -195,7 +194,8 @@ fn try_push_down_filter_join(
 
     for predicate in predicates.iter_mut() {
         if let JoinPredicate::Both {
-            is_equal_op: true, ..
+            comparison: JoinComparison::Equal,
+            ..
         } = JoinPredicate::new(predicate, &left_prop, &right_prop)
         {
             // skip join eq conditions
@@ -219,6 +219,7 @@ fn try_push_down_filter_join(
     let mut right_push_down = vec![];
     let mut push_down_predicates = vec![];
     let mut non_equi_predicates = vec![];
+    let mut null_safe_conditions = vec![];
     for predicate in predicates.into_iter() {
         if is_falsy(&predicate) {
             push_down_predicates = vec![false_constant()];
@@ -293,14 +294,16 @@ fn try_push_down_filter_join(
                 }
             }
             JoinPredicate::Other(_) => original_predicates.push(predicate),
-            JoinPredicate::Both { is_equal_op, .. } => {
+            JoinPredicate::Both { comparison, .. } => {
                 if matches!(join_type, JoinType::Inner | JoinType::Cross)
                     || join.single_to_inner.is_some()
                 {
-                    if is_equal_op {
-                        push_down_predicates.push(predicate);
-                    } else {
-                        non_equi_predicates.push(predicate);
+                    match comparison {
+                        JoinComparison::Equal => push_down_predicates.push(predicate),
+                        JoinComparison::NullSafeEqual { .. } => {
+                            null_safe_conditions.extend(pred.equi_condition())
+                        }
+                        JoinComparison::Other => non_equi_predicates.push(predicate),
                     }
                     if join_type == JoinType::Cross {
                         join_type = JoinType::Inner;
@@ -318,21 +321,19 @@ fn try_push_down_filter_join(
     let mut join = join.clone();
     join.join_type = join_type;
 
+    // The marker of a mark join depends on the rows that its NULL-equal key sees.
     if !matches!(join.join_type, JoinType::Full | JoinType::FullAsof)
-        && !join.has_null_equi_condition()
+        && !(join.join_type.is_mark_join() && join.has_null_equi_condition())
     {
-        // Infer new predicate and push down filter.
-        for equi_condition in join.equi_conditions.iter() {
-            let left = equi_condition.left.clone();
-            let right = equi_condition.right.clone();
-            push_down_predicates.push(ScalarExpr::FunctionCall(FunctionCall::new(
-                None,
-                String::from(ComparisonOp::Equal.to_func_name()),
-                vec![],
-                vec![left, right],
-            )?));
+        // Infer new predicate and push down filter. Nothing is inferred from NULL-safe
+        // conditions, so they stay in the join.
+        for equi_condition in std::mem::take(&mut join.equi_conditions) {
+            if equi_condition.is_null_equal {
+                null_safe_conditions.push(equi_condition);
+            } else {
+                push_down_predicates.extend(equi_condition.to_predicate()?);
+            }
         }
-        join.equi_conditions.clear();
         match join.join_type {
             JoinType::Left | JoinType::LeftSingle => {
                 push_down_predicates.extend(left_push_down);
@@ -372,24 +373,15 @@ fn try_push_down_filter_join(
             JoinPredicate::Right(_) => {
                 right_push_down.push(predicate);
             }
-            JoinPredicate::Both {
-                left,
-                right,
-                is_equal_op: true,
-            } => {
-                join.equi_conditions.push(JoinEquiCondition::new(
-                    left.into_owned(),
-                    right.into_owned(),
-                    false,
-                ));
-            }
-            // A comparison other than `=` is not a hash key; keep it as a join condition.
-            JoinPredicate::Both {
-                is_equal_op: false, ..
-            } => non_equi_predicates.push(predicate),
+            JoinPredicate::Both { .. } => match pred.equi_condition() {
+                Some(condition) => join.equi_conditions.push(condition),
+                // Not a hash key; keep it as a join condition.
+                None => non_equi_predicates.push(predicate),
+            },
             _ => original_predicates.push(predicate),
         }
     }
+    join.equi_conditions.extend(null_safe_conditions);
     join.non_equi_conditions.extend(non_equi_predicates);
     if !all_push_down.is_empty() {
         left_push_down.extend(all_push_down.clone());

@@ -141,7 +141,7 @@ WHERE IF(r.k IS NULL, 0, r.payload) IS NULL",
         },
         SqlTestCase {
             name: "null_safe_condition_keeps_left_outer",
-            description: "A null-safe condition is not a regular equi-key in the raw plan and must remain a left outer join.",
+            description: "A null-safe key also matches NULLs, so the join must remain a left outer join.",
             setup_sqls: &[LEFT_TABLE, RIGHT_TABLE],
             sql: "SELECT l.k, r.k
 FROM outer_to_anti_left AS l

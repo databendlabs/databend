@@ -169,21 +169,10 @@ impl Rule for RuleLeftExchangeJoin {
                     // TODO(leiysky): push down the predicate
                     join_3.non_equi_conditions.push(pred.clone());
                 }
-                JoinPredicate::Both {
-                    left,
-                    right,
-                    is_equal_op,
-                } => {
-                    if is_equal_op {
-                        join_3.equi_conditions.push(JoinEquiCondition::new(
-                            left.into_owned(),
-                            right.into_owned(),
-                            false,
-                        ));
-                    } else {
-                        join_3.non_equi_conditions.push(predicate.clone());
-                    }
-                }
+                JoinPredicate::Both { .. } => match join_pred.equi_condition() {
+                    Some(condition) => join_3.equi_conditions.push(condition),
+                    None => join_3.non_equi_conditions.push(predicate.clone()),
+                },
                 JoinPredicate::Other(pred) => {
                     join_3.non_equi_conditions.push(pred.clone());
                 }
@@ -201,21 +190,10 @@ impl Rule for RuleLeftExchangeJoin {
                     // TODO(leiysky): push down the predicate
                     join_4.non_equi_conditions.push(predicate.clone());
                 }
-                JoinPredicate::Both {
-                    left,
-                    right,
-                    is_equal_op,
-                } => {
-                    if is_equal_op {
-                        join_4.equi_conditions.push(JoinEquiCondition::new(
-                            left.into_owned(),
-                            right.into_owned(),
-                            false,
-                        ));
-                    } else {
-                        join_4.non_equi_conditions.push(predicate.clone());
-                    }
-                }
+                JoinPredicate::Both { .. } => match join_pred.equi_condition() {
+                    Some(condition) => join_4.equi_conditions.push(condition),
+                    None => join_4.non_equi_conditions.push(predicate.clone()),
+                },
             }
         }
 
