@@ -135,47 +135,6 @@ impl<'a> BloomIndexFile<'a> {
     }
 }
 
-/// What a runtime inlist filter looks up in the bloom indexes: the filtered columns that have
-/// a bloom index, and the digests of the inlist values. They depend on the filter only, so they
-/// are computed once for every block the filter is checked against.
-pub(crate) struct RuntimeInlistBloomProbe {
-    bloom_fields: Vec<TableField>,
-    eq_scalar_map: HashMap<Scalar, u64>,
-}
-
-impl RuntimeInlistBloomProbe {
-    /// `None` if no column of the filter has a bloom index.
-    pub(crate) fn try_create(
-        func_ctx: &FunctionContext,
-        data_schema: &TableSchemaRef,
-        expr: &Expr<String>,
-    ) -> Result<Option<Self>> {
-        let bloom_fields = data_schema
-            .fields()
-            .iter()
-            .filter(|field| BloomIndex::supported_type(field.data_type()))
-            .cloned()
-            .collect::<Vec<_>>();
-        let result = BloomIndex::filter_index_field(expr, bloom_fields, vec![])?;
-        if result.bloom_fields.is_empty() {
-            return Ok(None);
-        }
-
-        let mut eq_scalar_map = HashMap::<Scalar, u64>::new();
-        for (_, scalar, ty) in result.bloom_scalars {
-            if let Entry::Vacant(entry) = eq_scalar_map.entry(scalar) {
-                let digest = BloomIndex::calculate_scalar_digest(func_ctx, entry.key(), &ty)?;
-                entry.insert(digest);
-            }
-        }
-        Ok(Some(Self {
-            bloom_fields: result.bloom_fields,
-            eq_scalar_map,
-        }))
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn should_prune_runtime_inlist_by_bloom_index(
     func_ctx: &FunctionContext,
     dal: &Operator,
@@ -183,7 +142,6 @@ pub(crate) async fn should_prune_runtime_inlist_by_bloom_index(
     cache_policy: CachePolicy,
     data_schema: &TableSchemaRef,
     expr: &Expr<String>,
-    probe: &RuntimeInlistBloomProbe,
     part: &FuseBlockPartInfo,
 ) -> Result<bool> {
     let mut index_files = BloomIndexFile::of_part(part);
@@ -192,9 +150,28 @@ pub(crate) async fn should_prune_runtime_inlist_by_bloom_index(
         return Ok(false);
     }
 
+    let bloom_fields = data_schema
+        .fields()
+        .iter()
+        .filter(|field| BloomIndex::supported_type(field.data_type()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let result = BloomIndex::filter_index_field(expr, bloom_fields, vec![])?;
+    if result.bloom_fields.is_empty() {
+        return Ok(false);
+    }
+
+    let mut eq_scalar_map = HashMap::<Scalar, u64>::new();
+    for (_, scalar, ty) in result.bloom_scalars {
+        if let Entry::Vacant(entry) = eq_scalar_map.entry(scalar) {
+            let digest = BloomIndex::calculate_scalar_digest(func_ctx, entry.key(), &ty)?;
+            entry.insert(digest);
+        }
+    }
+
     let indexes = try_join_all(index_files.iter().map(|file| async {
         let version = file.location.1;
-        let index_columns = probe
+        let index_columns = result
             .bloom_fields
             .iter()
             .filter(|field| file.serves(field))
@@ -232,7 +209,7 @@ pub(crate) async fn should_prune_runtime_inlist_by_bloom_index(
     Ok(BloomIndex::apply_all(
         &indexes,
         expr.clone(),
-        &probe.eq_scalar_map,
+        &eq_scalar_map,
         &like_scalar_map,
         &[],
         column_stats,

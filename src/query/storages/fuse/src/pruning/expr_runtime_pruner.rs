@@ -15,16 +15,13 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Instant;
 
-use databend_common_base::runtime::GlobalPruningRuntime;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Constant;
 use databend_common_expression::ConstantFolder;
@@ -43,7 +40,6 @@ use opendal::Operator;
 
 use super::profile_guard::ProfileGuard;
 use crate::FuseBlockPartInfo;
-use crate::pruning::bloom_pruner::RuntimeInlistBloomProbe;
 use crate::pruning::bloom_pruner::should_prune_runtime_inlist_by_bloom_index;
 
 /// Runtime pruner that uses expressions to prune partitions.
@@ -55,8 +51,6 @@ pub struct ExprRuntimePruner {
     cache_policy: CachePolicy,
     inlist_bloom_prune_threshold: usize,
     exprs: Vec<RuntimeFilterExpr>,
-    /// The bloom index lookups of each expression of `exprs`, computed on first use.
-    bloom_probes: Vec<OnceLock<Option<RuntimeInlistBloomProbe>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -229,35 +223,26 @@ impl ExprRuntimePruner {
             settings,
             cache_policy,
             inlist_bloom_prune_threshold,
-            bloom_probes: exprs.iter().map(|_| OnceLock::new()).collect(),
             exprs,
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.exprs.is_empty()
+    }
+
     /// Prune a partition based on expressions.
     /// Returns true if the partition should be pruned.
-    ///
-    /// Runs on the pruning runtime: evaluating the filters against the statistics and the bloom
-    /// index of a block is CPU work, and the scan calls this from the IO runtime.
-    pub async fn prune(self: &Arc<Self>, part: &PartInfoPtr) -> Result<bool> {
+    pub async fn prune(&self, part: &PartInfoPtr) -> Result<bool> {
         let _profile_guard =
             ProfileGuard::new(ProfileStatisticsName::RuntimeFilterInlistMinMaxTime);
         if self.exprs.is_empty() {
             return Ok(false);
         }
-        let runtime = GlobalPruningRuntime::try_instance()
-            .ok_or_else(|| ErrorCode::Internal("the global pruning runtime is not set up"))?;
-        let pruner = self.clone();
-        let part = part.clone();
-        runtime
-            .spawn(async move { pruner.prune_part(&part).await })
-            .await?
-    }
 
-    async fn prune_part(&self, part: &PartInfoPtr) -> Result<bool> {
         let part = FuseBlockPartInfo::from_part(part)?;
         let mut partition_pruned = false;
-        for (entry, probe) in self.exprs.iter().zip(&self.bloom_probes) {
+        for entry in self.exprs.iter() {
             let start = Instant::now();
             let filter = &entry.expr;
             let mut should_prune = prune_by_statistics(
@@ -273,7 +258,7 @@ impl ExprRuntimePruner {
                 && entry.inlist_value_count > 0
                 && entry.inlist_value_count <= self.inlist_bloom_prune_threshold
             {
-                should_prune = match self.prune_inlist_by_bloom_index(filter, probe, part).await {
+                should_prune = match self.prune_inlist_by_bloom_index(filter, part).await {
                     Ok(pruned) => pruned,
                     Err(err) => {
                         warn!(
@@ -312,23 +297,8 @@ impl ExprRuntimePruner {
     async fn prune_inlist_by_bloom_index(
         &self,
         filter: &Expr<String>,
-        probe: &OnceLock<Option<RuntimeInlistBloomProbe>>,
         part: &FuseBlockPartInfo,
     ) -> Result<bool> {
-        let probe = match probe.get() {
-            Some(probe) => probe,
-            None => {
-                let created = RuntimeInlistBloomProbe::try_create(
-                    &self.func_ctx,
-                    &self.table_schema,
-                    filter,
-                )?;
-                probe.get_or_init(|| created)
-            }
-        };
-        let Some(probe) = probe else {
-            return Ok(false);
-        };
         should_prune_runtime_inlist_by_bloom_index(
             &self.func_ctx,
             &self.dal,
@@ -336,7 +306,6 @@ impl ExprRuntimePruner {
             self.cache_policy,
             &self.table_schema,
             filter,
-            probe,
             part,
         )
         .await
@@ -460,7 +429,7 @@ mod tests {
         let part = make_part(&schema, index_location, index_size, 10, 40);
         let expr = inlist_expr("y", &[11, 21, 31])?;
         let stats = Arc::new(RuntimeFilterStats::default());
-        let pruner = Arc::new(ExprRuntimePruner::new(
+        let pruner = ExprRuntimePruner::new(
             FunctionContext::default(),
             schema,
             operator,
@@ -474,7 +443,7 @@ mod tests {
                 expr,
                 stats: stats.clone(),
             }],
-        ));
+        );
 
         assert!(pruner.prune(&part).await?);
 
@@ -514,7 +483,7 @@ mod tests {
         );
 
         for (values, pruned) in [(&[11, 21, 31], true), (&[10, 11, 12], false)] {
-            let pruner = Arc::new(ExprRuntimePruner::new(
+            let pruner = ExprRuntimePruner::new(
                 FunctionContext::default(),
                 schema.clone(),
                 operator.clone(),
@@ -528,7 +497,7 @@ mod tests {
                     expr: inlist_expr("y", values)?,
                     stats: Arc::new(RuntimeFilterStats::default()),
                 }],
-            ));
+            );
             assert_eq!(pruner.prune(&part).await?, pruned, "{values:?}");
         }
         Ok(())
@@ -542,7 +511,7 @@ mod tests {
         let operator = opendal::Operator::via_iter(opendal::Scheme::Memory, [])?;
         let (index_location, index_size) = write_bloom_index(&operator, &schema, &block).await?;
         let part = make_part(&schema, index_location, index_size, 10, 40);
-        let pruner = Arc::new(ExprRuntimePruner::new(
+        let pruner = ExprRuntimePruner::new(
             FunctionContext::default(),
             schema,
             operator,
@@ -556,7 +525,7 @@ mod tests {
                 expr: inlist_expr("y", &[11, 20, 31])?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],
-        ));
+        );
 
         assert!(!pruner.prune(&part).await?);
         Ok(())
@@ -568,7 +537,7 @@ mod tests {
         let schema = test_schema();
         let operator = opendal::Operator::via_iter(opendal::Scheme::Memory, [])?;
         let part = make_part(&schema, None, 0, 10, 40);
-        let pruner = Arc::new(ExprRuntimePruner::new(
+        let pruner = ExprRuntimePruner::new(
             FunctionContext::default(),
             schema,
             operator,
@@ -582,7 +551,7 @@ mod tests {
                 expr: inlist_expr("y", &[11, 21, 31])?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],
-        ));
+        );
 
         assert!(!pruner.prune(&part).await?);
         Ok(())
@@ -666,7 +635,7 @@ mod tests {
         let operator = opendal::Operator::via_iter(opendal::Scheme::Memory, [])?;
         let (index_location, index_size) = write_bloom_index(&operator, &schema, &block).await?;
         let part = make_part(&schema, index_location, index_size, 10, 40);
-        let pruner = Arc::new(ExprRuntimePruner::new(
+        let pruner = ExprRuntimePruner::new(
             FunctionContext::default(),
             schema,
             operator,
@@ -680,7 +649,7 @@ mod tests {
                 expr: inlist_expr_plus("y", 10, 25)?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],
-        ));
+        );
 
         // The static Bloom index stores y, not y+10. It cannot safely answer
         // this expression and must conservatively keep the block.
@@ -944,7 +913,7 @@ mod tests {
         let operator = opendal::Operator::via_iter(opendal::Scheme::Memory, [])?;
         let (index_location, index_size) = write_bloom_index(&operator, &schema, &block).await?;
         let part = make_part(&schema, index_location, index_size, 10, 40);
-        let pruner = Arc::new(ExprRuntimePruner::new(
+        let pruner = ExprRuntimePruner::new(
             FunctionContext::default(),
             schema,
             operator,
@@ -958,7 +927,7 @@ mod tests {
                 expr: inlist_expr("y", &[11, 21, 31])?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],
-        ));
+        );
 
         assert!(!pruner.prune(&part).await?);
         Ok(())
@@ -975,7 +944,7 @@ mod tests {
         let operator = opendal::Operator::via_iter(opendal::Scheme::Memory, [])?;
         let (index_location, index_size) = write_bloom_index(&operator, &schema, &block).await?;
         let part = make_part_u64(&schema, index_location, index_size, 42, 99942);
-        let pruner = Arc::new(ExprRuntimePruner::new(
+        let pruner = ExprRuntimePruner::new(
             FunctionContext::default(),
             schema,
             operator,
@@ -989,7 +958,7 @@ mod tests {
                 expr: inlist_expr_u64("y", &(50000u64..50010).collect::<Vec<_>>())?,
                 stats: Arc::new(RuntimeFilterStats::default()),
             }],
-        ));
+        );
 
         assert!(pruner.prune(&part).await?);
         Ok(())
