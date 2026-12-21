@@ -10,6 +10,9 @@ export PAIMON_WAREHOUSE="${WAREHOUSE}"
 export PAIMON_S3_ENDPOINT="${STORAGE_S3_ENDPOINT_URL}"
 export PAIMON_S3_ACCESS_KEY=minioadmin
 export PAIMON_S3_SECRET_KEY=minioadmin
+# Start from an empty warehouse: the markers put below would turn table
+# directories into objects for the next run.
+aws_s3 rm --recursive "${WAREHOUSE}/"
 
 # Spark 3.5 / Paimon need Java 17+. Prefer a known JDK when JAVA_HOME is unset.
 if [[ -z "${JAVA_HOME:-}" ]]; then
@@ -52,7 +55,8 @@ while true; do
 done
 
 # paimon-rust checks a directory for existence as an object at its exact key,
-# which object storage does not create for a directory.
+# which object storage does not create for a directory. MinIO stops listing
+# below such an object, so the tables are listed before any marker is put.
 bucket_and_root="${WAREHOUSE#s3://}"
 WAREHOUSE_BUCKET="${bucket_and_root%%/*}"
 WAREHOUSE_ROOT="${bucket_and_root#*/}"
@@ -60,7 +64,12 @@ put_marker() {
 	aws --endpoint-url "${STORAGE_S3_ENDPOINT_URL}" s3api put-object \
 		--bucket "${WAREHOUSE_BUCKET}" --key "${WAREHOUSE_ROOT}/$1" >/dev/null
 }
-put_marker regression.db
-for table in $(aws_s3 ls "${WAREHOUSE}/regression.db/" | awk '$1 == "PRE" {print $2}' | tr -d /); do
+tables=$(aws_s3 ls "${WAREHOUSE}/regression.db/" | awk '$1 == "PRE" {print $2}' | tr -d /)
+if [[ -z "${tables}" ]]; then
+	echo "FAIL: no paimon table found under ${WAREHOUSE}/regression.db/" >&2
+	exit 1
+fi
+for table in ${tables}; do
 	put_marker "regression.db/${table}"
 done
+put_marker regression.db
