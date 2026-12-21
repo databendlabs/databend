@@ -4164,7 +4164,6 @@ dependencies = [
  "tantivy-jieba",
  "tempfile",
  "tokio",
- "tokio-util",
  "typetag",
  "uuid",
  "zstd",
@@ -14898,7 +14897,6 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
- "futures-util",
  "pin-project-lite",
  "tokio",
 ]
