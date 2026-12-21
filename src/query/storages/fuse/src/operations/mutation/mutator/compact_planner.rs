@@ -21,8 +21,13 @@
 //! an adjacent full compactable block (absorb), unless it is the newest data of its
 //! partition and was written recently: that run waits for the next writes instead of
 //! rewriting a full block each time. A later compaction may absorb it once the wait
-//! expires. A full block is never rewritten on its own, however large: only a merge
-//! is cut, evenly, by [`BlockThresholds::compact_split`].
+//! expires. A run takes an oversized block, one that does not fit one block, only when
+//! no other full block is at hand, not even through the task of the run before it.
+//!
+//! A full block is never rewritten on its own, however large. A merge is cut evenly by
+//! [`BlockThresholds::compact_split`], into two blocks at most, each in the place of one
+//! of its inputs: an oversized block is halved rather than cut to size, and no segment
+//! gains blocks.
 //!
 //! The rules apply within each stretch of consecutive blocks of one partition: a task
 //! never takes the rows of two. The blocks of a unit are usually of one partition; a
@@ -32,7 +37,9 @@
 //! Segments follow the same rules by block count: a segment is full with
 //! `block_per_segment` blocks and fits below twice that. The segments a rewrite touches,
 //! and runs of small segments, are laid out again in place, cut evenly by
-//! [`even_pieces`] into segments below twice `block_per_segment` blocks.
+//! [`even_pieces`] into segments below twice `block_per_segment` blocks. A group only
+//! takes the places of its own segments, so a segment already above that, after
+//! `block_per_segment` was lowered, is not split; it does not grow either.
 
 use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
@@ -53,7 +60,12 @@ pub struct PlanBlock {
     pub recent: bool,
 }
 
-/// A rewrite of consecutive compactable blocks into `outputs` blocks.
+/// The most blocks a task writes. A task has two inputs at least, so each output takes
+/// the place of one input.
+const MAX_TASK_OUTPUTS: usize = 2;
+
+/// A rewrite of consecutive compactable blocks into `outputs` blocks, one or two. Output
+/// `i` takes the place of input `i`.
 #[derive(Clone, Debug)]
 pub struct PlanTask {
     /// Positions of the input blocks in the unit, in layout order.
@@ -122,7 +134,24 @@ fn total_size(blocks: &[PlanBlock], positions: &[usize]) -> BlockSize {
 
 fn task_of(blocks: &[PlanBlock], inputs: Vec<usize>, thresholds: &BlockThresholds) -> PlanTask {
     let (outputs, _) = thresholds.compact_split(total_size(blocks, &inputs));
-    PlanTask { inputs, outputs }
+    PlanTask {
+        inputs,
+        outputs: outputs.min(MAX_TASK_OUTPUTS),
+    }
+}
+
+/// The smaller of `walls`, full blocks and whether each comes after the run; the one
+/// before on a tie.
+fn smallest_wall(
+    blocks: &[PlanBlock],
+    thresholds: &BlockThresholds,
+    walls: impl Iterator<Item = (usize, bool)>,
+) -> Option<(usize, bool)> {
+    walls.min_by(|&(a, a_next), &(b, b_next)| {
+        fullness(thresholds, blocks[a].size)
+            .total_cmp(&fullness(thresholds, blocks[b].size))
+            .then(a_next.cmp(&b_next))
+    })
 }
 
 /// `run` with the full item `wall` it takes, after it or before it.
@@ -146,21 +175,17 @@ fn for_each_run(
 ) {
     let mut prev_wall = None;
     let mut run = Vec::new();
-    let mut items = items.into_iter().peekable();
-    while let Some(item) = items.next() {
-        let full = is_full(item);
-        if !full {
+    for item in items {
+        if !is_full(item) {
             run.push(item);
-            if items.peek().is_some() {
-                continue;
-            }
+            continue;
         }
-        let next_wall = full.then_some(item);
-        let taken = !run.is_empty() && plan(&run, prev_wall, next_wall);
+        let taken = !run.is_empty() && plan(&run, prev_wall, Some(item));
         run.clear();
-        if let Some(wall) = next_wall {
-            prev_wall = Some((wall, taken));
-        }
+        prev_wall = Some((item, taken));
+    }
+    if !run.is_empty() {
+        plan(&run, prev_wall, None);
     }
 }
 
@@ -174,22 +199,17 @@ fn plan_tasks(blocks: &[PlanBlock], newest: bool, thresholds: &BlockThresholds) 
     let is_full = |pos: usize| thresholds.is_full(blocks[pos].size);
 
     let mut tasks = Vec::new();
-    let mut stretches = compactable
-        .chunk_by(|&a, &b| blocks[a].partition == blocks[b].partition)
-        .peekable();
-    while let Some(stretch) = stretches.next() {
-        let last = stretches.peek().is_none();
+    for stretch in compactable.chunk_by(|&a, &b| blocks[a].partition == blocks[b].partition) {
         for_each_run(
             stretch.iter().copied(),
             is_full,
             |run, prev_wall, next_wall| {
-                let tail = newest
-                    && last
-                    && next_wall.is_none()
+                let wait = newest
+                    && run.last() == compactable.last()
                     && run.iter().any(|&pos| blocks[pos].recent);
-                plan_run(
-                    blocks, run, prev_wall, next_wall, tail, thresholds, &mut tasks,
-                )
+                // A waiting tail can fill, but cannot take or join the preceding full block.
+                let prev_wall = if wait { None } else { prev_wall };
+                plan_run(blocks, run, prev_wall, next_wall, thresholds, &mut tasks)
             },
         );
     }
@@ -203,7 +223,6 @@ fn plan_run(
     run: &[usize],
     prev_wall: Option<(usize, bool)>,
     next_wall: Option<usize>,
-    tail: bool,
     thresholds: &BlockThresholds,
     tasks: &mut Vec<PlanTask>,
 ) -> bool {
@@ -233,28 +252,34 @@ fn plan_run(
         return false;
     }
 
-    // Prefer the smaller eligible neighbor, breaking ties in layout order.
-    // A waiting tail only merges its own blocks.
-    let candidates = prev_wall
+    // The full neighbors the run may take: the one before, unless the run before took it,
+    // and the one after.
+    let walls = prev_wall
         .filter(|(_, taken)| !taken)
         .map(|(pos, _)| (pos, false))
         .into_iter()
-        .chain(next_wall.map(|pos| (pos, true)))
-        .filter(|&(pos, _)| !tail && thresholds.fits(blocks[pos].size));
-    let chosen = candidates.min_by(|&(a, a_next), &(b, b_next)| {
-        fullness(thresholds, blocks[a].size)
-            .total_cmp(&fullness(thresholds, blocks[b].size))
-            .then(a_next.cmp(&b_next))
-    });
+        .chain(next_wall.map(|pos| (pos, true)));
+    let joins = prev_wall.is_some_and(|(_, taken)| taken);
+    // The smaller neighbor that fits one block. Else the task of the run before, which
+    // took the full block before: joining it rewrites less than an oversized neighbor.
+    // Else the smaller oversized neighbor, which the merge halves.
+    let fitting = walls
+        .clone()
+        .filter(|&(pos, _)| thresholds.fits(blocks[pos].size));
+    let chosen = match smallest_wall(blocks, thresholds, fitting) {
+        Some(wall) => Some(wall),
+        None if joins => None,
+        None => smallest_wall(blocks, thresholds, walls),
+    };
     match chosen {
         Some((wall, is_next)) => {
             tasks.push(task_of(blocks, with_wall(run, wall, is_next), thresholds));
             is_next
         }
         None => {
-            // The full block before the run went to the task of the run before it: join
-            // that task, rather than leave a small block for the next compaction.
-            if !tail && prev_wall.is_some_and(|(_, taken)| taken) {
+            // Join the task of the run before, rather than leave a small block for the
+            // next compaction.
+            if joins {
                 let task = tasks.pop().unwrap();
                 let inputs = task.inputs.into_iter().chain(run.iter().copied()).collect();
                 tasks.push(task_of(blocks, inputs, thresholds));
@@ -274,25 +299,25 @@ fn plan_groups(
     block_per_segment: usize,
 ) -> Vec<PlanGroup> {
     let block_per_segment = block_per_segment.max(1);
-    let mut task_of_block = vec![None; blocks.len()];
+    // The task of each input block, and its place among the inputs of the task.
+    let mut input_of = vec![None; blocks.len()];
     for (task, plan) in tasks.iter().enumerate() {
-        for &pos in &plan.inputs {
-            task_of_block[pos] = Some(task);
+        for (input, &pos) in plan.inputs.iter().enumerate() {
+            input_of[pos] = Some((task, input));
         }
     }
-    // The slots of each segment in layout order, with their layout positions. The outputs
-    // of a task take the place of its first input.
+    // The slots of each segment in layout order, with their layout positions. Output `i`
+    // of a task takes the place of its input `i`; its other inputs leave theirs, so no
+    // segment gains slots.
     let mut touched = vec![false; segment_count];
     let mut slots: Vec<Vec<(usize, PlanSlot)>> = vec![Vec::new(); segment_count];
     for (pos, block) in blocks.iter().enumerate() {
-        match task_of_block[pos] {
+        match input_of[pos] {
             None => slots[block.segment].push((pos, PlanSlot::Kept(pos))),
-            Some(task) => {
+            Some((task, piece)) => {
                 touched[block.segment] = true;
-                if tasks[task].inputs[0] == pos {
-                    for piece in 0..tasks[task].outputs {
-                        slots[block.segment].push((pos, PlanSlot::Output { task, piece }));
-                    }
+                if piece < tasks[task].outputs {
+                    slots[block.segment].push((pos, PlanSlot::Output { task, piece }));
                 }
             }
         }
@@ -324,22 +349,19 @@ fn plan_groups(
                 false
             }
             None => {
-                if run.len() >= 2 || touched[run[0]] {
+                if run.len() >= 2 {
                     segment_groups.push(run.to_vec());
                 }
                 false
             }
         }
     });
-    // A touched full segment no group took is laid out again on its own.
-    let mut grouped = vec![false; segment_count];
-    for group in &segment_groups {
-        for &seg in group {
-            grouped[seg] = true;
-        }
+    // A touched segment no group took is laid out again on its own.
+    for &seg in segment_groups.iter().flatten() {
+        touched[seg] = false;
     }
-    for seg in 0..segment_count {
-        if touched[seg] && !grouped[seg] {
+    for (seg, needs_layout) in touched.into_iter().enumerate() {
+        if needs_layout {
             segment_groups.push(vec![seg]);
         }
     }
@@ -352,7 +374,7 @@ fn plan_groups(
                 .iter()
                 .flat_map(|&seg| slots[seg].iter().copied())
                 .collect();
-            // Stable: the pieces of a task keep their order.
+            // In layout order across the segments of the group.
             group_slots.sort_by_key(|(pos, _)| *pos);
             let total = group_slots.len();
             // Below twice `block_per_segment` each, as long as the group has the places:
@@ -385,17 +407,20 @@ fn check_plan(
 ) {
     use std::collections::HashSet;
 
-    let block_per_segment = thresholds.block_per_segment;
+    let block_per_segment = thresholds.block_per_segment.max(1);
     let compactable: Vec<usize> = (0..blocks.len())
         .filter(|&pos| blocks[pos].compactable)
         .collect();
+    let mut segment_blocks = vec![0usize; segment_count];
+    for block in blocks {
+        segment_blocks[block.segment] += 1;
+    }
 
     // Tasks: compactable inputs of one partition, consecutive among the compactable
-    // blocks, sized right.
+    // blocks, sized right, with an input for each output.
     let mut input_of = vec![None; blocks.len()];
     for (task, plan_task) in plan.tasks.iter().enumerate() {
         assert!(plan_task.inputs.len() >= 2, "{plan_task:?}");
-        assert!(plan_task.outputs >= 1);
         let start = compactable
             .iter()
             .position(|&pos| pos == plan_task.inputs[0])
@@ -419,12 +444,13 @@ fn check_plan(
         let size = total_size(blocks, &plan_task.inputs);
         assert_eq!(
             plan_task.outputs,
-            thresholds.compact_split(size).0,
+            thresholds.compact_split(size).0.min(MAX_TASK_OUTPUTS),
             "{plan_task:?}"
         );
     }
 
-    // Groups: disjoint consecutive segments, every block once, slots in layout order.
+    // Groups: disjoint consecutive segments, every block once, slots in layout order,
+    // no segment above twice `block_per_segment` blocks unless one of the group was.
     let mut grouped = vec![false; segment_count];
     let mut kept = HashSet::new();
     let mut pieces = HashSet::new();
@@ -441,10 +467,10 @@ fn check_plan(
         let slots: Vec<PlanSlot> = group.outputs.iter().flatten().copied().collect();
         let position = |slot: &PlanSlot| match slot {
             PlanSlot::Kept(pos) => *pos,
-            PlanSlot::Output { task, .. } => plan.tasks[*task].inputs[0],
+            PlanSlot::Output { task, piece } => plan.tasks[*task].inputs[*piece],
         };
         for pair in slots.windows(2) {
-            assert!(position(&pair[0]) <= position(&pair[1]));
+            assert!(position(&pair[0]) < position(&pair[1]));
         }
         for slot in &slots {
             match *slot {
@@ -466,6 +492,13 @@ fn check_plan(
                 assert!(output.len() < 2 * block_per_segment, "{group:?}");
             }
         }
+        let sizes = group.segments.iter().map(|&seg| segment_blocks[seg]);
+        assert!(total <= sizes.clone().sum(), "{group:?}");
+        let limit = sizes.max().unwrap().max(2 * block_per_segment - 1);
+        assert!(
+            group.outputs.iter().all(|output| output.len() <= limit),
+            "{group:?}"
+        );
         assert!(group.outputs.iter().all(|output| !output.is_empty()));
     }
     for (pos, block) in blocks.iter().enumerate() {
@@ -649,11 +682,24 @@ mod tests {
                     }
                 }
             }
+            // Half of the units interleave the blocks of their segments, as a cluster key
+            // order does. Each segment keeps a block.
+            let interleaved = rng.next(2) == 0;
+            if interleaved {
+                for (pos, block) in blocks.iter_mut().enumerate() {
+                    block.segment = if pos < segment_count {
+                        pos
+                    } else {
+                        rng.next(segment_count)
+                    };
+                }
+            }
             let newest = rng.next(2) == 0;
             let plan = plan_unit(&blocks, segment_count, newest, &thresholds());
             // Data that does not wait is compacted at once: the next compaction has
-            // nothing to do.
-            if !newest {
+            // nothing to do. `apply` lays the blocks out in segment order, which only
+            // keeps the layout of units that do not interleave.
+            if !newest && !interleaved {
                 let (after, count) = apply(&blocks, segment_count, &plan);
                 let again = plan_unit(&after, count, false, &thresholds());
                 assert!(again.is_empty(), "{blocks:?}\n{plan:?}\n{again:?}");

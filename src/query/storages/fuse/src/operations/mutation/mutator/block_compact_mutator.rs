@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use chrono::DateTime;
 use chrono::Utc;
 use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_base::runtime::Runtime;
@@ -68,12 +69,7 @@ use crate::statistics::partition_values;
 use crate::statistics::reducers::merge_statistics_mut;
 use crate::statistics::sort_by_cluster_stats;
 
-/// Selects and plans block compaction.
-///
-/// The segments of the latest snapshot are taken from the newest, within the segment
-/// and imperfect block limits, into units by [`UnitCollector`]: consecutive segments of
-/// one partition that are not stable (all blocks perfect and at least
-/// `block_per_segment` blocks). Each unit is planned on its own by [`plan_unit`].
+/// Collects segments from the latest snapshot and plans each unit independently.
 pub struct BlockCompactMutator {
     pub ctx: Arc<dyn TableContext>,
     pub operator: Operator,
@@ -141,25 +137,14 @@ impl BlockCompactMutator {
         let segments_io =
             SegmentsIO::create(self.ctx.clone(), self.operator.clone(), schema.clone());
         let chunk_size = max_threads.max(1) * 4;
-        let wait = settings.get_compact_newest_data_wait_secs()?;
-        let quiet = wait == 0
-            || snapshot.timestamp.is_none_or(|committed| {
-                let age = Utc::now().signed_duration_since(committed).num_seconds();
-                age >= i64::try_from(wait).unwrap_or(i64::MAX)
-            });
-        let mut collector = UnitCollector::new(
-            self.thresholds,
-            self.partition_key_count,
-            self.partition_key_id,
-            num_segment_limit,
-            num_block_limit as u64,
-            quiet,
-        );
+        let wait_secs = settings.get_compact_newest_data_wait_secs()?;
+        let mut collector =
+            UnitCollector::new(self, num_segment_limit, num_block_limit as u64, wait_secs);
 
         let mut segment_idx = 0;
         for chunk in segment_locations.chunks(chunk_size) {
             // Read the segments information in parallel.
-            let mut segment_infos = segments_io
+            let segment_infos = segments_io
                 .read_segments::<Arc<CompactSegmentInfo>>(chunk, CachePolicy::READ_ONLY)
                 .await?
                 .into_iter()
@@ -172,25 +157,7 @@ impl BlockCompactMutator {
                         })
                 })
                 .collect::<Result<Vec<_>>>()?;
-
-            if let Some(cluster_key_info) = self.cluster_key_info.as_ref() {
-                let default_cluster_key = cluster_key_info.cluster_key_id();
-                // sort descending.
-                segment_infos.sort_by(|a, b| {
-                    sort_by_cluster_stats(
-                        b.1.summary.cluster_stats.as_ref(),
-                        a.1.summary.cluster_stats.as_ref(),
-                        default_cluster_key,
-                    )
-                });
-            }
-
-            for (segment_idx, compact_segment) in segment_infos.into_iter() {
-                collector.add(segment_idx, compact_segment);
-                if collector.done {
-                    break;
-                }
-            }
+            collector.add_chunk(segment_infos).await?;
 
             {
                 let status = format!(
@@ -205,7 +172,9 @@ impl BlockCompactMutator {
                 break;
             }
         }
-        let units = collector.finish();
+        let taken_segments = collector.taken_segments;
+        let stopped_at_limit = collector.done;
+        let units = collector.finish().await?;
 
         let elapsed_time = start.elapsed();
         self.ctx.set_status_info(&format!(
@@ -214,6 +183,16 @@ impl BlockCompactMutator {
             elapsed_time
         ));
         metrics_inc_compact_block_build_lazy_part_milliseconds(elapsed_time.as_millis() as u64);
+
+        if units.is_empty() {
+            // The segments not stable were all units of a single block. A scan stopped at a
+            // limit leaves the rest of the segments read unprocessed.
+            info!(
+                "[BLOCK-COMPACT] Nothing to compact: {} of {} segments read, {} not stable, each a single block alone in its unit; stopped at the limit: {}",
+                segment_idx, number_segments, taken_segments, stopped_at_limit
+            );
+            return Ok(Partitions::create(PartitionsShuffleKind::Mod, Vec::new()));
+        }
 
         let cluster = self.ctx.get_cluster();
         // Distribute planning only when there is at least one unit per worker thread.
@@ -266,6 +245,9 @@ impl BlockCompactMutator {
         let max_concurrency = std::cmp::max(max_threads * 2, 10);
         let semaphore = Arc::new(Semaphore::new(max_concurrency));
         let total_segments: usize = units.iter().map(|u| u.compact_segments.len()).sum();
+        let unit_count = units.len();
+        let newest_units = units.iter().filter(|unit| unit.newest).count();
+        let newest_data_wait_secs = ctx.get_settings().get_compact_newest_data_wait_secs()?;
         let decode_runtime = Arc::new(Runtime::with_worker_threads(
             max_threads.max(1).min(total_segments.max(1)),
             Some("compact-block-meta".to_owned()),
@@ -279,7 +261,7 @@ impl BlockCompactMutator {
             thresholds,
             virtual_column_layout_policy,
             column_defaults,
-            newest_data_wait_secs: ctx.get_settings().get_compact_newest_data_wait_secs()?,
+            newest_data_wait_secs,
         };
 
         let handles = units
@@ -296,6 +278,12 @@ impl BlockCompactMutator {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
+        if parts.is_empty() {
+            info!(
+                "[BLOCK-COMPACT] Planned no task: {} units over {} segments, {} with the newest data of their partition (compact_newest_data_wait_secs = {})",
+                unit_count, total_segments, newest_units, newest_data_wait_secs
+            );
+        }
 
         let elapsed_time = start.elapsed();
         ctx.set_status_info(&format!(
@@ -321,24 +309,27 @@ fn partition_of(
     partition_values(stats, partition_key_count, partition_key_id)
 }
 
-/// Collects units in snapshot scan order, with clustered batches sorted by key.
-///
-/// A unit is consecutive segments of one partition that are not stable, up to about
-/// `block_per_segment` output blocks; a stable segment ends it. A unit that does not
-/// make a segment of its own borrows one stable segment next to it, the older if any, so
-/// that its blocks can merge into a full block or its segment into a full one; the unit
-/// that starts at the first segment of its partition does so only once the table is
-/// `quiet`. A stable segment is lent to one unit.
+/// Missing timestamps predate the wait policy. Future timestamps count as recent.
+fn is_recent(written: Option<DateTime<Utc>>, now: DateTime<Utc>, wait_secs: u64) -> bool {
+    let wait = i64::try_from(wait_secs).unwrap_or(i64::MAX);
+    wait > 0 && written.is_some_and(|t| now.signed_duration_since(t).num_seconds() < wait)
+}
+
+/// Groups each partition up to a stable segment or about `block_per_segment` outputs.
+/// A short unit may borrow one stable neighbor, preferring the older one. No neighbor is shared.
 struct UnitCollector {
     thresholds: BlockThresholds,
     partition_key_count: usize,
     partition_key_id: Option<u32>,
+    /// Sorts the segments after the newest unit of each partition, see [`Self::add_chunk`].
+    cluster_key_id: Option<u32>,
     segment_limit: usize,
     block_limit: u64,
-    /// No write started within `compact_newest_data_wait_secs`. Known and accepted: the
-    /// snapshot time only approximates block ages, so the last blocks of a long write may
-    /// still wait in the planner while their segment is laid out with the stable one once.
+    /// The latest snapshot predates the wait. It is timed at the start of its write, so a
+    /// long write may still leave recent blocks.
     quiet: bool,
+    wait_secs: u64,
+    age_runtime: Option<Runtime>,
     /// Keep an entry even after lending a stable segment: the partition has been seen.
     partitions: HashMap<Vec<Scalar>, PartitionState>,
     units: Vec<CompactLazyPartInfo>,
@@ -347,7 +338,7 @@ struct UnitCollector {
     /// The imperfect block limit is reached: one more segment is taken, so that the
     /// segments near the limit are not left apart.
     one_more: bool,
-    /// A limit is reached: the segments older than the last one are not read.
+    /// A limit is reached: the segments after the last one taken are left out.
     done: bool,
 }
 
@@ -366,8 +357,8 @@ struct PartitionState {
 struct OpenUnit {
     /// In scan order.
     segments: Vec<IndexedSegment>,
+    /// Starts at the first segment scanned for its partition.
     newest: bool,
-    newer_stable: Option<IndexedSegment>,
     /// Size of its segments, and their blocks.
     size: BlockSize,
     block_count: usize,
@@ -375,20 +366,25 @@ struct OpenUnit {
 
 impl UnitCollector {
     fn new(
-        thresholds: BlockThresholds,
-        partition_key_count: usize,
-        partition_key_id: Option<u32>,
+        mutator: &BlockCompactMutator,
         segment_limit: usize,
         block_limit: u64,
-        quiet: bool,
+        wait_secs: u64,
     ) -> Self {
+        let snapshot = &mutator.compact_params.base_snapshot;
         Self {
-            thresholds,
-            partition_key_count,
-            partition_key_id,
+            thresholds: mutator.thresholds,
+            partition_key_count: mutator.partition_key_count,
+            partition_key_id: mutator.partition_key_id,
+            cluster_key_id: mutator
+                .cluster_key_info
+                .as_ref()
+                .map(ClusterKeyInfo::cluster_key_id),
             segment_limit,
             block_limit,
-            quiet,
+            quiet: !is_recent(snapshot.timestamp, Utc::now(), wait_secs),
+            wait_secs,
+            age_runtime: None,
             partitions: HashMap::new(),
             units: Vec::new(),
             taken_segments: 0,
@@ -413,13 +409,12 @@ impl UnitCollector {
             ))
     }
 
-    /// Blocks `unit` would hold once compacted, about: as many full blocks as its data
-    /// makes, at most its blocks. It may count more than the plan, which keeps full blocks
-    /// whole and fills small ones block by block, so a unit may end with fewer than
-    /// `block_per_segment` blocks.
-    fn blocks_after(&self, unit: &OpenUnit) -> usize {
-        let (blocks, _) = self.thresholds.compact_split(unit.size);
-        blocks.min(unit.block_count)
+    /// Whether `unit` compacts into `block_per_segment` blocks or more. The estimate splits
+    /// its total size, so it may exceed the plan, which keeps full blocks whole and writes
+    /// two blocks a task at most.
+    fn fills_segment(&self, unit: &OpenUnit) -> bool {
+        let target = self.thresholds.block_per_segment;
+        unit.block_count >= target && self.thresholds.compact_split(unit.size).0 >= target
     }
 
     /// The partition of `segment`; `None` when its statistics do not tell, which makes it
@@ -431,6 +426,17 @@ impl UnitCollector {
             self.partition_key_id,
         )
         .map(<[Scalar]>::to_vec)
+    }
+
+    /// Whether a segment of partition `key` goes to the newest unit of its partition,
+    /// collected in snapshot order: the partition was not seen, or its newest unit is still
+    /// open. The stable segment that ends the unit counts too, so that the unit decides
+    /// whether to borrow it.
+    fn collects_newest(&self, key: Option<&[Scalar]>) -> bool {
+        key.is_some_and(|key| match self.partitions.get(key) {
+            None => true,
+            Some(state) => state.open.as_ref().is_some_and(|unit| unit.newest),
+        })
     }
 
     fn take(&mut self, segment: &CompactSegmentInfo) {
@@ -455,113 +461,171 @@ impl UnitCollector {
         });
     }
 
-    /// Close a unit at a size limit, stable neighbor or end of scan.
-    /// Returns whether the unit borrowed `older`.
-    fn close(
+    /// Whether `unit` may borrow a stable neighbor: any unit but the newest, and the newest
+    /// once the table is quiet or no block of its first segment is recent. The planner
+    /// still checks the whole trailing run.
+    async fn can_borrow(&mut self, unit: &OpenUnit) -> Result<bool> {
+        if !unit.newest || self.quiet {
+            return Ok(true);
+        }
+
+        let runtime = match &mut self.age_runtime {
+            Some(runtime) => runtime,
+            slot @ None => slot.insert(Runtime::with_worker_threads(
+                1,
+                Some("compact-segment-age".to_owned()),
+            )?),
+        };
+        let segment = unit.segments[0].1.clone();
+        let wait_secs = self.wait_secs;
+        runtime
+            .spawn(async move {
+                let blocks = segment.block_metas()?;
+                let now = Utc::now();
+                Ok::<_, ErrorCode>(
+                    !blocks
+                        .iter()
+                        .any(|b| is_recent(b.create_on, now, wait_secs)),
+                )
+            })
+            .await
+            .map_err(|e| {
+                ErrorCode::StorageOther(format!("[BLOCK-COMPACT] Failed to check block age: {e}"))
+            })?
+    }
+
+    /// Close at a stable segment or end of scan. Return the unused stable segment.
+    async fn close(
         &mut self,
-        cut: Option<usize>,
-        mut unit: OpenUnit,
+        state: PartitionState,
         older: Option<IndexedSegment>,
-    ) -> bool {
-        let small = self.blocks_after(&unit) < self.thresholds.block_per_segment;
-        if let Some(position) = cut
-            && small
-        {
+    ) -> Result<Option<IndexedSegment>> {
+        let Some(mut unit) = state.open else {
+            return Ok(older);
+        };
+        if let Some(position) = state.cut {
             let newer = &mut self.units[position];
             for (index, segment) in unit.segments {
                 newer.segment_indices.push(index);
                 newer.compact_segments.push(segment);
             }
-            return false;
+            return Ok(older);
         }
-        let borrows = small && (!unit.newest || self.quiet);
-        let mut lent = false;
-        if borrows {
-            match (older, unit.newer_stable.take()) {
-                (Some(older), _) => {
-                    unit.segments.push(older);
-                    lent = true;
-                }
-                // The oldest data of the partition: borrow the newer one instead.
-                (None, Some(newer)) if !self.done => unit.segments.insert(0, newer),
-                _ => {}
+        let unused = match (older, state.newer_stable) {
+            (Some(older), _) if self.can_borrow(&unit).await? => {
+                unit.segments.push(older);
+                None
+            }
+            (None, Some(newer)) if !self.done => {
+                unit.segments.insert(0, newer);
+                None
+            }
+            (older, _) => older,
+        };
+        self.emit(unit.segments, unit.newest);
+        Ok(unused)
+    }
+
+    /// Adds the segments of a chunk, read in snapshot order. The newest unit of each
+    /// partition is collected in that order, newest first, as on any table. On a cluster
+    /// table the other segments follow, sorted by cluster key.
+    async fn add_chunk(&mut self, segments: Vec<IndexedSegment>) -> Result<()> {
+        let mut by_key = Vec::new();
+        for (index, segment) in segments {
+            let key = self.partition_key(&segment);
+            if self.cluster_key_id.is_some() && !self.collects_newest(key.as_deref()) {
+                by_key.push((index, segment, key));
+                continue;
+            }
+            self.add(index, segment, key).await?;
+            if self.done {
+                return Ok(());
             }
         }
-        self.emit(unit.segments, unit.newest);
-        lent
-    }
-
-    fn add(&mut self, index: SegmentIndex, segment: Arc<CompactSegmentInfo>) {
-        debug_assert!(!self.done);
-        let last = self.one_more;
-        self.add_segment(index, segment);
-        if last {
-            self.done = true;
+        if let Some(cluster_key_id) = self.cluster_key_id {
+            // sort descending.
+            by_key.sort_by(|a, b| {
+                sort_by_cluster_stats(
+                    b.1.summary.cluster_stats.as_ref(),
+                    a.1.summary.cluster_stats.as_ref(),
+                    cluster_key_id,
+                )
+            });
         }
+        for (index, segment, key) in by_key {
+            if self.done {
+                break;
+            }
+            self.add(index, segment, key).await?;
+        }
+        Ok(())
     }
 
-    fn add_segment(&mut self, index: SegmentIndex, segment: Arc<CompactSegmentInfo>) {
+    /// `key`: the partition of `segment`, see [`Self::partition_key`].
+    async fn add(
+        &mut self,
+        index: SegmentIndex,
+        segment: Arc<CompactSegmentInfo>,
+        key: Option<Vec<Scalar>>,
+    ) -> Result<()> {
+        debug_assert!(!self.done);
+        self.done = self.one_more;
         let stable = self.is_stable(&segment);
-        let Some(key) = self.partition_key(&segment) else {
+        let Some(key) = key else {
             if !stable {
                 self.take(&segment);
                 self.emit(vec![(index, segment)], false);
             }
-            return;
+            return Ok(());
         };
         let previous = self.partitions.remove(&key);
         let first = previous.is_none();
         let mut state = previous.unwrap_or_default();
 
         if stable {
-            let lent = state.open.take().is_some_and(|unit| {
-                self.close(state.cut.take(), unit, Some((index, segment.clone())))
+            let newer_stable = self.close(state, Some((index, segment))).await?;
+            self.partitions.insert(key, PartitionState {
+                newer_stable,
+                ..Default::default()
             });
-            state.newer_stable = (!lent).then_some((index, segment));
-            self.partitions.insert(key, state);
-            return;
+            return Ok(());
         }
 
-        // A unit of `block_per_segment` blocks ends before the next segment.
-        if state
-            .open
-            .as_ref()
-            .is_some_and(|unit| self.blocks_after(unit) >= self.thresholds.block_per_segment)
-        {
-            let unit = state.open.take().unwrap();
-            self.close(state.cut.take(), unit, None);
-            state.cut = Some(self.units.len() - 1);
-        }
+        self.take(&segment);
+        let unit = state.open.get_or_insert_with(|| OpenUnit {
+            segments: Vec::new(),
+            newest: first,
+            size: BlockSize::default(),
+            block_count: 0,
+        });
         let summary = &segment.summary;
-        let size = BlockSize::new(
+        unit.size += BlockSize::new(
             summary.row_count as usize,
             summary.uncompressed_byte_size as usize,
             summary.compressed_byte_size as usize,
         );
-        let block_count = summary.block_count as usize;
-        let unit = state.open.get_or_insert_with(|| OpenUnit {
-            segments: Vec::new(),
-            newest: first,
-            newer_stable: state.newer_stable.take(),
-            size: BlockSize::default(),
-            block_count: 0,
-        });
-        self.take(&segment);
+        unit.block_count += summary.block_count as usize;
         unit.segments.push((index, segment));
-        unit.size += size;
-        unit.block_count += block_count;
+        if let Some(unit) = state.open.take_if(|unit| self.fills_segment(unit)) {
+            state.cut = Some(self.units.len());
+            self.emit(unit.segments, unit.newest);
+        }
         self.partitions.insert(key, state);
+        Ok(())
     }
 
-    fn finish(mut self) -> Vec<CompactLazyPartInfo> {
+    async fn finish(mut self) -> Result<Vec<CompactLazyPartInfo>> {
         for state in std::mem::take(&mut self.partitions).into_values() {
-            if let Some(unit) = state.open {
-                self.close(state.cut, unit, None);
-            }
+            self.close(state, None).await?;
         }
+        // A unit of one block has nothing to compact. Filter after all closes: a cut unit
+        // may still take a remainder.
+        self.units.retain(|unit| {
+            unit.compact_segments.len() != 1 || unit.compact_segments[0].summary.block_count != 1
+        });
         self.units
             .sort_by_key(|unit| unit.segment_indices.first().copied());
-        self.units
+        Ok(self.units)
     }
 }
 
@@ -693,17 +757,7 @@ impl UnitPlanner {
                 )
             });
         }
-        // A block is recent when written within the wait, by the time the writer recorded.
-        // A block without one was written by an old version, long ago; one written after
-        // now, by a node whose clock runs ahead, counts as recent.
         let now = Utc::now();
-        let wait = i64::try_from(self.newest_data_wait_secs).unwrap_or(i64::MAX);
-        let recent = |meta: &BlockMeta| {
-            wait > 0
-                && meta
-                    .create_on
-                    .is_some_and(|written| now.signed_duration_since(written).num_seconds() < wait)
-        };
         // A block is of a partition by its own statistics: a segment whose statistics do not
         // tell, as one written before PARTITION BY, may hold rows of several. Consecutive
         // blocks of one partition are planned together; a block of unknown partition is
@@ -728,7 +782,7 @@ impl UnitPlanner {
                 compactable: values.is_some()
                     && effective_cluster_level(meta.cluster_stats.as_ref(), cluster_key_id) == 0,
                 partition,
-                recent: recent(meta),
+                recent: is_recent(meta.create_on, now, self.newest_data_wait_secs),
             });
         }
         (layout, blocks)
@@ -857,13 +911,13 @@ impl UnitPlanner {
                         }
                     }
                 }
-                extras.push(CompactExtraInfo::create(
+                extras.push(CompactExtraInfo {
                     segment_index,
                     unchanged_blocks,
-                    local_schemas,
-                    Vec::new(),
-                    Statistics::default(),
-                ));
+                    virtual_schemas: local_schemas,
+                    removed_segment_indexes: Vec::new(),
+                    removed_segment_summary: Statistics::default(),
+                });
             }
             removed_segment_indexes.extend_from_slice(&indexes[group.outputs.len()..]);
             for &seg in &group.segments {
@@ -877,23 +931,13 @@ impl UnitPlanner {
                 );
             }
         }
-        // The first segment written carries what the unit removes; with none, a removal.
-        match extras.first_mut() {
-            Some(first) => {
-                first.removed_segment_indexes = removed_segment_indexes;
-                first.removed_segment_summary = removed_segment_summary;
-            }
-            None => {
-                let segment_index = removed_segment_indexes.remove(0);
-                extras.push(CompactExtraInfo::create(
-                    segment_index,
-                    Vec::new(),
-                    Vec::new(),
-                    removed_segment_indexes,
-                    removed_segment_summary,
-                ));
-            }
-        }
+        // The first segment written carries what the unit removes. A plan writes one at
+        // least: each task has an output, and without a task every segment keeps a block.
+        let first = extras
+            .first_mut()
+            .ok_or_else(|| ErrorCode::Internal("compact plan writes no segment"))?;
+        first.removed_segment_indexes = removed_segment_indexes;
+        first.removed_segment_summary = removed_segment_summary;
 
         let mut parts: Vec<PartInfoPtr> = Vec::with_capacity(plan.tasks.len() + extras.len());
         for (task, outputs) in plan.tasks.iter().zip(task_outputs) {

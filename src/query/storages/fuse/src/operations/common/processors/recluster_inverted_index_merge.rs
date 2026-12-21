@@ -148,16 +148,16 @@ impl ReclusterIndexMergeInputs {
     }
 
     /// The merges of the indexes of sources of `source_rows` rows each, whose index metas
-    /// are `inverted_index_sources`; `None` when no index can be merged.
+    /// are `inverted_index_sources`, one entry a source; `None` when no index can be
+    /// merged.
     pub(crate) fn try_create_from_sources<'a>(
         table: &FuseTable,
         source_rows: Vec<u32>,
         inverted_index_sources: impl ExactSizeIterator<Item = &'a [BlockIndexMeta]>,
         vector_build_threshold: usize,
     ) -> Result<Option<Self>> {
-        if inverted_index_sources.len() != source_rows.len()
-            || source_rows.iter().all(|&rows| rows == 0)
-        {
+        debug_assert_eq!(inverted_index_sources.len(), source_rows.len());
+        if source_rows.iter().all(|&rows| rows == 0) {
             return Ok(None);
         }
         let sources: Vec<_> = source_rows

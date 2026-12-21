@@ -52,7 +52,4 @@ select block_count from fuse_snapshot('default','products') limit 1;
 1
 
 statement ok
-set enable_distributed_copy_into = 0;
-
-statement ok
-set auto_compaction_imperfect_blocks_threshold = 50;
+unset (enable_distributed_copy_into, max_threads, auto_compaction_imperfect_blocks_threshold);

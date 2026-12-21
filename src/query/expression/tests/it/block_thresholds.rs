@@ -21,16 +21,16 @@ fn default_thresholds() -> BlockThresholds {
 }
 
 #[test]
-fn test_check_perfect_block() {
+fn test_is_full() {
     let t = default_thresholds();
 
     // All below threshold
-    assert!(!t.check_perfect_block(100, 1000, 1000));
+    assert!(!t.is_full(BlockSize::new(100, 1000, 1000)));
 
     // Any one above threshold
-    assert!(t.check_perfect_block(800, 1000, 1000));
-    assert!(t.check_perfect_block(100, 800_000, 1000));
-    assert!(t.check_perfect_block(100, 1000, 80_000));
+    assert!(t.is_full(BlockSize::new(800, 1000, 1000)));
+    assert!(t.is_full(BlockSize::new(100, 800_000, 1000)));
+    assert!(t.is_full(BlockSize::new(100, 1000, 80_000)));
 }
 
 #[test]

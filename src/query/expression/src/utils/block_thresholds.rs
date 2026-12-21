@@ -147,22 +147,12 @@ impl BlockThresholds {
         value - value / 5
     }
 
-    #[inline]
-    pub fn check_perfect_block(
-        &self,
-        row_count: usize,
-        block_size: usize,
-        file_size: usize,
-    ) -> bool {
-        row_count >= self.min_rows_per_block
-            || block_size >= self.min_bytes_per_block
-            || file_size >= self.min_compressed_per_block
-    }
-
     /// Whether `size` is a full block: it reaches the lower threshold in any dimension.
     #[inline]
     pub fn is_full(&self, size: BlockSize) -> bool {
-        self.check_perfect_block(size.rows, size.bytes, size.compressed)
+        size.rows >= self.min_rows_per_block
+            || size.bytes >= self.min_bytes_per_block
+            || size.compressed >= self.min_compressed_per_block
     }
 
     /// Whether `size` fits one block: below twice the lower threshold in rows and in
@@ -203,7 +193,8 @@ impl BlockThresholds {
         block_size: usize,
         file_size: usize,
     ) -> bool {
-        row_count >= build_threshold || self.check_perfect_block(row_count, block_size, file_size)
+        row_count >= build_threshold
+            || self.is_full(BlockSize::new(row_count, block_size, file_size))
     }
 
     #[inline]

@@ -119,22 +119,6 @@ pub struct CompactExtraInfo {
 }
 
 impl CompactExtraInfo {
-    pub fn create(
-        segment_index: SegmentIndex,
-        unchanged_blocks: Vec<(BlockIndex, RetainedBlockMeta)>,
-        virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
-        removed_segment_indexes: Vec<SegmentIndex>,
-        removed_segment_summary: Statistics,
-    ) -> Self {
-        CompactExtraInfo {
-            segment_index,
-            unchanged_blocks,
-            virtual_schemas,
-            removed_segment_indexes,
-            removed_segment_summary,
-        }
-    }
-
     fn hash(&self) -> u64 {
         let mut s = DefaultHasher::new();
         self.segment_index.hash(&mut s);

@@ -93,3 +93,6 @@ drop table if exists t_compact_0
 
 statement ok
 drop table if exists t_compact_1
+
+statement ok
+unset max_threads
