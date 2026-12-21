@@ -78,8 +78,8 @@ impl FieldVal<'_> {
 fn fallback_row(
     args: &[Value<AnyType>],
     ctx: &mut EvalContext,
-    kn: bool,
-    sc: bool,
+    keep_null: bool,
+    scalar_output: bool,
     i: usize,
     out: &mut Vec<u8>,
 ) {
@@ -99,9 +99,9 @@ fn fallback_row(
         strict_eval: ctx.strict_eval,
         suppress_error: ctx.suppress_error,
     };
-    let res = super::variant::object_construct_impl_legacy(&rargs, &mut rctx, kn);
+    let res = super::variant::object_construct_impl_legacy(&rargs, &mut rctx, keep_null);
     if let Some(err) = rctx.errors {
-        ctx.set_output_error(sc, i, err.into_message());
+        ctx.set_output_error(scalar_output, i, err.into_message());
     } else if let ScalarRef::Variant(b) = unsafe { res.index_unchecked(0) } {
         out.extend_from_slice(b);
     }
@@ -114,7 +114,7 @@ fn fallback_row(
 pub(super) fn try_object_construct_fast(
     args: &[Value<AnyType>],
     ctx: &mut EvalContext,
-    kn: bool,
+    keep_null: bool,
 ) -> Option<Value<AnyType>> {
     if !args.len().is_multiple_of(2) {
         return None;
@@ -138,7 +138,7 @@ pub(super) fn try_object_construct_fast(
     let mut fields = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
         let fv = match v {
-            Value::Scalar(Scalar::Null) if !kn => continue,
+            Value::Scalar(Scalar::Null) if !keep_null => continue,
             Value::Scalar(Scalar::Null) => FieldVal::Null,
             Value::Scalar(s) => {
                 let mut bytes = Vec::new();
@@ -155,7 +155,7 @@ pub(super) fn try_object_construct_fast(
                 let all_null = matches!(inner, Column::Null { .. })
                     || bm.is_some_and(|b| b.null_count() == col.len());
                 if all_null {
-                    if !kn {
+                    if !keep_null {
                         continue;
                     }
                     FieldVal::Null
@@ -177,8 +177,8 @@ pub(super) fn try_object_construct_fast(
     let est = cap.saturating_mul(hdr + 32).min(MAX_PREALLOC_BYTES);
     let mut builder = BinaryColumnBuilder::with_capacity(cap, est);
     let mut values = ColumnValueWriter::new(&tz);
-    let sc = len_opt.is_none();
-    let all_present = kn
+    let scalar_output = len_opt.is_none();
+    let all_present = keep_null
         || fields
             .iter()
             .all(|(_, f)| matches!(f, FieldVal::Const(_) | FieldVal::Col(_, None, false)));
@@ -206,7 +206,7 @@ pub(super) fn try_object_construct_fast(
             })
         };
         if written.is_err() {
-            fallback_row(args, ctx, kn, sc, i, &mut builder.data);
+            fallback_row(args, ctx, keep_null, scalar_output, i, &mut builder.data);
         }
         builder.commit_row();
     }

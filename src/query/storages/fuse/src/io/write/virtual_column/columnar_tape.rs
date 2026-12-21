@@ -15,7 +15,7 @@
 //! Columnar tape buffer, incremental type inference, direct column materialization,
 //! and CSR counting-sort shared-map builders for virtual column sidecars.
 //!
-//! Each observed leaf is recorded as a [`TapeCell`] holding the [`LeafPos`] of a
+//! Each observed leaf is recorded as a [`TapeCell`] holding the [`LeafSpan`] of a
 //! validated leaf inside pinned `Buffer<u8>` slices of source `Variant` columns.
 //! `jsonb` decodes the leaves; this module only maps them to Databend types.
 
@@ -49,7 +49,7 @@ use databend_storages_common_index::VirtualColumnSharedDataType;
 use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
 use jsonb::ExtensionValue;
 use jsonb::LeafKind;
-use jsonb::LeafPos;
+use jsonb::LeafSpan;
 use jsonb::LeafValue;
 use jsonb::Number;
 
@@ -59,14 +59,14 @@ pub(super) struct TapeCell {
     pub(super) row: u32,
     pub(super) buf_idx: u32,
     /// Where the leaf is in the buffer `buf_idx`.
-    pub(super) pos: LeafPos,
+    pub(super) span: LeafSpan,
 }
 
 impl TapeCell {
     /// Decodes the leaf, which was validated when it was recorded.
     #[inline]
     fn value(self, bufs: &[Buffer<u8>]) -> LeafValue<'_> {
-        self.pos
+        self.span
             .value(bufs[self.buf_idx as usize].as_slice())
             .expect("validated JSONB leaf")
     }
@@ -91,8 +91,13 @@ impl TapeCell {
     /// `source_buffers` without intermediate DOM parsing or re-encoding.
     #[inline]
     fn write_jsonb(self, builder: &mut BinaryColumnBuilder, bufs: &[Buffer<u8>]) {
-        self.pos
-            .write_jsonb_to(bufs[self.buf_idx as usize].as_slice(), &mut builder.data)
+        self.write_jsonb_to(bufs, &mut builder.data);
+    }
+
+    #[inline]
+    fn write_jsonb_to(self, bufs: &[Buffer<u8>], out: &mut Vec<u8>) {
+        self.span
+            .write_jsonb_to(bufs[self.buf_idx as usize].as_slice(), out)
             .expect("validated JSONB leaf");
     }
 }
@@ -174,13 +179,13 @@ impl PathTape {
         row: u32,
         buf_idx: u32,
         row_base: usize,
-        leaf: LeafPos,
+        leaf: LeafSpan,
         row_bytes: &[u8],
     ) {
         self.cells.push(TapeCell {
             row,
             buf_idx,
-            pos: leaf.rebase(row_base),
+            span: leaf.rebase(row_base),
         });
         self.observe(leaf, row_bytes);
     }
@@ -192,7 +197,7 @@ impl PathTape {
         base_row: u32,
         num_rows: usize,
         buf_idx: u32,
-        leaf: LeafPos,
+        leaf: LeafSpan,
         bytes: &[u8],
     ) {
         if num_rows == 0 {
@@ -203,14 +208,14 @@ impl PathTape {
             self.cells.push(TapeCell {
                 row: base_row + r as u32,
                 buf_idx,
-                pos: leaf,
+                span: leaf,
             });
         }
         self.observe(leaf, bytes);
     }
 
     #[inline]
-    fn observe(&mut self, leaf: LeafPos, bytes: &[u8]) {
+    fn observe(&mut self, leaf: LeafSpan, bytes: &[u8]) {
         match infer_leaf_type(leaf, bytes) {
             Some(dt) => self.type_state.observe(dt),
             None => self.has_json_null = true,
@@ -221,7 +226,7 @@ impl PathTape {
 /// The Databend type of a leaf, or `None` for JSON null. Kinds without a
 /// native virtual column type, such as containers, stay `Variant`.
 #[inline]
-fn infer_leaf_type(leaf: LeafPos, bytes: &[u8]) -> Option<DataType> {
+fn infer_leaf_type(leaf: LeafSpan, bytes: &[u8]) -> Option<DataType> {
     Some(match leaf.kind() {
         LeafKind::Null => return None,
         LeafKind::False | LeafKind::True => DataType::Boolean,
@@ -294,7 +299,9 @@ fn decode_cell_to_scalar(cell: TapeCell, bufs: &[Buffer<u8>]) -> Scalar {
         LeafValue::Null => Scalar::Null,
         LeafValue::Bool(v) => Scalar::Boolean(v),
         LeafValue::String(v) => Scalar::String(v.to_owned()),
-        LeafValue::Container(v) => Scalar::Variant(AsRef::<[u8]>::as_ref(&v).to_vec()),
+        LeafValue::Array(v) | LeafValue::Object(v) => {
+            Scalar::Variant(AsRef::<[u8]>::as_ref(&v).to_vec())
+        }
         LeafValue::Number(v) => number_scalar(v),
         LeafValue::Extension(v) => match v {
             ExtensionValue::Binary(v) => Scalar::Binary(v.to_vec()),
@@ -309,6 +316,13 @@ fn decode_cell_to_scalar(cell: TapeCell, bufs: &[Buffer<u8>]) -> Scalar {
             // Inferred as `Variant`, so its column copies the JSONB bytes.
             ExtensionValue::TimestampNtz(_) => unreachable!("TimestampNtz leaf stays JSONB"),
         },
+        // A kind that `jsonb` added later stays JSONB, as `infer_leaf_type`
+        // keeps it `Variant`.
+        _ => {
+            let mut out = Vec::new();
+            cell.write_jsonb_to(bufs, &mut out);
+            Scalar::Variant(out)
+        }
     }
 }
 
@@ -341,7 +355,7 @@ pub(super) fn build_direct_column(
     let column = match physical_type {
         VirtualColumnPhysicalType::Jsonb => {
             let mut validity = MutableBitmap::from_len_zeroed(total_rows);
-            let est: usize = tape.cells.iter().map(|c| c.pos.jsonb_len()).sum();
+            let est: usize = tape.cells.iter().map(|c| c.span.jsonb_len()).sum();
             let mut builder = BinaryColumnBuilder::with_capacity(total_rows, est);
             let mut next_row = 0usize;
             for &cell in &tape.cells {
@@ -364,7 +378,7 @@ pub(super) fn build_direct_column(
             let mut validity = MutableBitmap::from_len_zeroed(total_rows);
             for &cell in &tape.cells {
                 let row = cell.row as usize;
-                if cell.pos.kind() == LeafKind::True {
+                if cell.span.kind() == LeafKind::True {
                     values.set(row, true);
                 }
                 validity.set(row, true);
@@ -410,7 +424,7 @@ pub(super) fn build_direct_column(
                 if row > next_row {
                     builder.push_repeat(&ScalarRef::Null, row - next_row);
                 }
-                if cell.pos.kind() == LeafKind::Null {
+                if cell.span.kind() == LeafKind::Null {
                     builder.push(ScalarRef::Null);
                 } else {
                     let scalar = decode_cell_to_scalar(cell, bufs);
@@ -481,7 +495,7 @@ pub(super) fn build_shared_map_column(
         VirtualColumnSharedDataType::Boolean => {
             let mut bits = MutableBitmap::from_len_zeroed(total_entries);
             for (i, cell) in gathered.iter().enumerate() {
-                if cell.pos.kind() == LeafKind::True {
+                if cell.span.kind() == LeafKind::True {
                     bits.set(i, true);
                 }
             }
@@ -516,7 +530,7 @@ pub(super) fn build_shared_map_column(
             Column::String(builder.build())
         }
         VirtualColumnSharedDataType::Jsonb => {
-            let est: usize = gathered.iter().map(|c| c.pos.jsonb_len()).sum();
+            let est: usize = gathered.iter().map(|c| c.span.jsonb_len()).sum();
             let mut builder = BinaryColumnBuilder::with_capacity(total_entries, est);
             for &cell in &gathered {
                 cell.write_jsonb(&mut builder, bufs);

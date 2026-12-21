@@ -57,7 +57,7 @@ use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
-use jsonb::LeafPos;
+use jsonb::LeafSpan;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use log::debug;
@@ -185,7 +185,7 @@ impl VirtualColumnBuilder {
             return Ok(());
         }
 
-        let mut row_leaves: Vec<(u32, LeafPos)> = Vec::with_capacity(64);
+        let mut row_leaves: Vec<(u32, LeafSpan)> = Vec::with_capacity(64);
 
         for source_idx in 0..self.variant_offsets.len() {
             let entry = block.get_by_offset(self.variant_offsets[source_idx]);
@@ -257,7 +257,7 @@ impl VirtualColumnBuilder {
         buf_idx: u32,
         row_base_offset: usize,
         row_bytes: &[u8],
-        row_leaves: &mut Vec<(u32, LeafPos)>,
+        row_leaves: &mut Vec<(u32, LeafSpan)>,
     ) {
         row_leaves.clear();
         let trie = &mut self.source_tries[source_idx];
@@ -310,7 +310,7 @@ impl VirtualColumnBuilder {
         source_idx: usize,
         num_rows: usize,
         row_bytes: &[u8],
-        row_leaves: &mut Vec<(u32, LeafPos)>,
+        row_leaves: &mut Vec<(u32, LeafSpan)>,
     ) {
         row_leaves.clear();
         let trie = &mut self.source_tries[source_idx];

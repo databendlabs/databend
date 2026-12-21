@@ -20,7 +20,7 @@
 use ahash::AHashMap;
 use jsonb::Leaf;
 use jsonb::LeafPathVisitor;
-use jsonb::LeafPos;
+use jsonb::LeafSpan;
 use jsonb::LeafVisitor;
 use jsonb::RawJsonb;
 use jsonb::keypath::KeyPath;
@@ -182,7 +182,7 @@ struct LeafCollector<'a, F> {
     on_leaf: F,
 }
 
-impl<F: FnMut(u32, LeafPos)> LeafVisitor<'_> for LeafCollector<'_, F> {
+impl<F: FnMut(u32, LeafSpan)> LeafVisitor<'_> for LeafCollector<'_, F> {
     type Node = u32;
 
     #[inline]
@@ -196,12 +196,12 @@ impl<F: FnMut(u32, LeafPos)> LeafVisitor<'_> for LeafCollector<'_, F> {
         if node == ROOT_NODE_ID {
             return;
         }
-        (self.on_leaf)(self.trie.ensure_path_id(node), leaf.pos());
+        (self.on_leaf)(self.trie.ensure_path_id(node), leaf.span());
     }
 }
 
 /// Walks a raw JSONB document, updating `trie` incrementally and emitting the
-/// path id and the validated zero-copy [`LeafPos`] of every leaf under the root
+/// path id and the validated zero-copy [`LeafSpan`] of every leaf under the root
 /// object. Offsets are relative to `row_bytes`.
 ///
 /// Arrays are leaves, the default of the `jsonb` visitors: a root array emits
@@ -215,7 +215,7 @@ pub(super) fn visit_raw_jsonb_object_leaves<F>(
     on_leaf: F,
 ) -> Result<(), jsonb::Error>
 where
-    F: FnMut(u32, LeafPos),
+    F: FnMut(u32, LeafSpan),
 {
     let raw = RawJsonb::new(row_bytes);
     // A root array has no path to be a leaf at, so it is not walked, which
@@ -371,7 +371,7 @@ mod tests {
             raw_observed.push((pid, leaf));
         })
         .unwrap();
-        let observed: Vec<(String, LeafPos)> = raw_observed
+        let observed: Vec<(String, LeafSpan)> = raw_observed
             .into_iter()
             .map(|(pid, leaf)| (trie.canonical_path(pid), leaf))
             .collect();
@@ -399,7 +399,8 @@ mod tests {
                     jsonb::LeafKind::Array
                 };
                 assert_eq!(leaf.kind(), kind);
-                let slice = &bytes[leaf.offset()..leaf.offset() + leaf.len()];
+                let start = leaf.payload_offset();
+                let slice = &bytes[start..start + leaf.payload_len()];
                 assert!(jsonb::RawJsonb::new(slice).to_value().is_ok());
             }
         }
