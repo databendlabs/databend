@@ -392,6 +392,26 @@ impl MemStat {
         self.check_limit(self.used.load(Ordering::Relaxed))
     }
 
+    /// Reclaims evictable cache memory on a root (global) memory tracker until its usage drops
+    /// strictly below `target_bytes` or nothing more can be freed, returning the updated usage.
+    ///
+    /// Child trackers (per-query or workload-group stats) and zero targets (force-spill mode)
+    /// never evict shared caches.
+    pub fn reclaim_to_target(&self, target_bytes: usize) -> usize {
+        let usage = self.get_memory_usage();
+        if target_bytes == 0
+            || usage < target_bytes
+            || !matches!(self.parent_memory_stat, ParentMemStat::Root)
+            || std::thread::panicking()
+            || LimitMemGuard::is_unlimited()
+        {
+            return usage;
+        }
+        let _guard = LimitMemGuard::enter_unlimited();
+        self.queries_memory_manager
+            .reclaim_global_to_target(self, target_bytes)
+    }
+
     #[inline]
     pub fn get_memory_usage(&self) -> usize {
         std::cmp::max(self.used.load(Ordering::Relaxed), 0) as usize

@@ -38,6 +38,7 @@ use databend_storages_common_cache::CachedItem;
 use databend_storages_common_cache::MemCache;
 use databend_storages_common_cache::PoolCaps;
 use databend_storages_common_cache::backend::KindStore;
+use databend_storages_common_cache::kinds::column;
 use databend_storages_common_cache::kinds::table;
 use databend_storages_common_cache::shared::SharedStore;
 
@@ -147,12 +148,13 @@ fn exercise() {
         PoolCaps {
             meta: 8 << 20,
             index: 0,
-            data: 0,
+            data: 8 << 20,
         },
         [],
         1,
     ));
     let cache = MemCache::new(store.clone(), CacheKind::of::<table::Snapshot>());
+    let data_cache = MemCache::new(store.clone(), CacheKind::of::<column::Data>());
     let calls = Arc::new(AtomicUsize::new(0));
     let kills = Arc::new(AtomicUsize::new(0));
     GLOBAL_QUERIES_MANAGER.set_gc_handle({
@@ -235,6 +237,51 @@ fn exercise() {
     }
     assert_eq!(kills.load(Ordering::Relaxed), 0);
     assert_eq!(store.reclaim_stats().unwrap().freed_bytes, 2 << 20);
+
+    // Soft target reclaim (used by operator spill checks) must free only enough tracked cache
+    // memory to drop below `target` (evicting `Pool::Data` first, stopping before `Pool::Meta`),
+    // flush buffered deallocations, and keep remaining entries.
+    assert!(
+        data_cache
+            .put("spill-data", Blob(vec![0; 1 << 20]))
+            .is_charged()
+    );
+    assert!(cache.put("spill-meta", Blob(vec![0; 1 << 20])).is_charged());
+    flush();
+    let target = GLOBAL_MEM_STAT.get_memory_usage() - (512 << 10);
+    CHECK_GUARD.with(|c| c.set((true, 0, 0)));
+    let after = GLOBAL_MEM_STAT.reclaim_to_target(target);
+    let (_, _, unguarded) = CHECK_GUARD.with(|c| c.replace((false, 0, 0)));
+    assert_eq!(unguarded, 0, "target reclaim ran unguarded allocation");
+    assert!(after < target, "after={after}, target={target}");
+    assert_eq!(
+        store.kind_stats(CacheKind::of::<column::Data>()).resident,
+        0
+    );
+    assert_eq!(
+        store
+            .kind_stats(CacheKind::of::<table::Snapshot>())
+            .resident,
+        1 << 20
+    );
+
+    // Drain remaining cache entry, then verify repeated target checks on an empty store do not
+    // inflate `reclaim_stats().count`.
+    GLOBAL_MEM_STAT.reclaim_to_target(1);
+    assert_eq!(
+        store
+            .kind_stats(CacheKind::of::<table::Snapshot>())
+            .resident,
+        0
+    );
+    let stats_before_empty = store.reclaim_stats().unwrap();
+    assert_eq!(stats_before_empty.freed_bytes, 4 << 20);
+    GLOBAL_MEM_STAT.reclaim_to_target(1);
+    assert_eq!(
+        store.reclaim_stats().unwrap().count,
+        stats_before_empty.count
+    );
+
     GLOBAL_QUERIES_MANAGER.set_reclaim_handle(|_| 0);
 }
 
