@@ -15,6 +15,7 @@
 // Must fit in memory without relying on retries: a busy deployment writes about 5 MB per
 // batch, and batches get several times larger when `log_history` is loaded slowly.
 const MAX_BATCHES: u64 = 512;
+const MIN_BATCHES: u64 = 64;
 // Retrying a size that has failed can hit the memory limit of the whole process.
 const SUCCESSES_TO_GROW: u32 = 32;
 
@@ -52,6 +53,6 @@ impl CatchUpWindow {
     pub fn on_failure(&mut self, batches: u64) {
         self.successes = 0;
         // Fewer batches than the window may have been available.
-        self.batches = (batches / 2).max(1);
+        self.batches = (batches / 2).max(MIN_BATCHES);
     }
 }
