@@ -14,9 +14,12 @@
 
 use std::any::Any;
 use std::future::Future;
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::time::Instant;
 
 use databend_common_base::runtime::GlobalPruningRuntime;
+use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::InternalColumnType;
@@ -261,9 +264,25 @@ impl ReadDataTransform {
         let runtime = GlobalPruningRuntime::try_instance()
             .ok_or_else(|| ErrorCode::Internal("the global pruning runtime is not set up"))?;
         let part = part.clone();
-        runtime
-            .spawn(async move { pruner.prune(&part).await })
-            .await?
+        let task = runtime.spawn(async move {
+            // The processor charges only its own polls to `CpuTime`: charge the polls of the
+            // pruning too, without its storage waits.
+            let mut prune = std::pin::pin!(pruner.prune(&part));
+            poll_fn(|cx| {
+                let start = Instant::now();
+                let res = prune.as_mut().poll(cx);
+                Profile::record_usize_profile(
+                    ProfileStatisticsName::CpuTime,
+                    start.elapsed().as_nanos() as usize,
+                );
+                res
+            })
+            .await
+        });
+        // A dropped `JoinHandle` detaches its task: abort it when the scan is dropped, e.g. when
+        // the query is killed.
+        let mut results = Runtime::try_join_all([task]).await?;
+        results.pop().unwrap()
     }
 
     async fn read_next(&mut self) -> Result<()> {
