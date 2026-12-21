@@ -21,7 +21,8 @@ Support Platform: `linux/amd64`, `linux/arm64`
 ## How to use
 
 
-### Run default config with fs backend
+### Run default config with in-memory storage
+The data, and the tables, are gone when the container stops. Use S3 or MinIO below to keep them.
 ```
 docker run -p 8000:8000 datafuselabs/databend
 ```
@@ -63,12 +64,17 @@ docker run \
     datafuselabs/databend
 ```
 
-### Run with persistent local storage & logs
+### Run with persistent meta & logs
+Local filesystem storage is not supported: keep the data on S3 as above.
 ```
 docker run \
     -p 8000:8000 \
+    -e QUERY_STORAGE_TYPE=s3 \
+    -e AWS_S3_ENDPOINT="http://some_s3_endpoint" \
+    -e AWS_S3_BUCKET=some_bucket \
+    -e AWS_ACCESS_KEY_ID=some_key \
+    -e AWS_SECRET_ACCESS_KEY=some_secret \
     -v meta_storage_dir:/var/lib/databend/meta \
-    -v query_storage_dir:/var/lib/databend/query \
     -v log_dir:/var/log/databend \
     datafuselabs/databend
 ```

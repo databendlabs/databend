@@ -23,6 +23,7 @@ task-support = [
 storage-stage = [
     "databend-query-storage-stage-support/storage-stage",
 ]
+mock-s3 = ["dep:s3s", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/http1"]
 jemalloc = ["databend-common-storages-system/jemalloc"]
 memory-profiling = ["databend-common-base/memory-profiling", "databend-common-http/memory-profiling"]
 storage-hdfs = [
@@ -138,6 +139,7 @@ hex = { workspace = true }
 hmac = { workspace = true }
 http = { workspace = true }
 humantime = { workspace = true }
+hyper-util = { workspace = true, optional = true }
 itertools = { workspace = true }
 jsonb = { workspace = true }
 jwt-simple = { workspace = true }
@@ -164,6 +166,7 @@ reqwest = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
+s3s = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_stacker = { workspace = true }
@@ -188,6 +191,7 @@ zstd = { workspace = true }
 anyhow = { workspace = true }
 databend-common-sql-test-support = { workspace = true }
 databend-enterprise-query = { workspace = true }
+databend-query = { workspace = true, features = ["mock-s3"] }
 databend-storages-common-pruner = { workspace = true }
 goldenfile = { workspace = true }
 maplit = { workspace = true }

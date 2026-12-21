@@ -16209,9 +16209,9 @@ AlterStage(
 
 
 ---------- Input ----------
-ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 'fs:///tmp/'
+ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 's3://bucket/tmp/'
 ---------- Output ---------
-ALTER STAGE IF EXISTS my_stage SET URL = 'fs:///tmp/', COMMENT = 'updated'
+ALTER STAGE IF EXISTS my_stage SET URL = 's3://bucket/tmp/', COMMENT = 'updated'
 ---------- AST ------------
 AlterStage(
     AlterStageStmt {
@@ -16221,8 +16221,8 @@ AlterStage(
             AlterStageSetOptions {
                 location: Some(
                     UriLocation {
-                        protocol: "fs",
-                        name: "",
+                        protocol: "s3",
+                        name: "bucket",
                         path: "/tmp/",
                         connection: Connection {
                             visited_keys: {},
@@ -24745,7 +24745,7 @@ CopyIntoTable(
 
 ---------- Input ----------
 COPY INTO mytable
-    FROM 'fs:///path/to/data.csv'
+    FROM 's3://bucket/path/to/data.csv'
     FILE_FORMAT = (
         type = CSV
         field_delimiter = ','
@@ -24755,7 +24755,7 @@ COPY INTO mytable
     size_limit=10
     disable_variant_check=true;
 ---------- Output ---------
-COPY INTO mytable FROM 'fs:///path/to/data.csv' FILE_FORMAT = (field_delimiter = ',', record_delimiter = '\n', skip_header = 1, type = CSV)  SIZE_LIMIT = 10 PURGE = false FORCE = false DISABLE_VARIANT_CHECK = true ON_ERROR = abort RETURN_FAILED_ONLY = false
+COPY INTO mytable FROM 's3://bucket/path/to/data.csv' FILE_FORMAT = (field_delimiter = ',', record_delimiter = '\n', skip_header = 1, type = CSV)  SIZE_LIMIT = 10 PURGE = false FORCE = false DISABLE_VARIANT_CHECK = true ON_ERROR = abort RETURN_FAILED_ONLY = false
 ---------- AST ------------
 CopyIntoTable(
     CopyIntoTableStmt {
@@ -24763,8 +24763,8 @@ CopyIntoTable(
         src: Location(
             Uri(
                 UriLocation {
-                    protocol: "fs",
-                    name: "",
+                    protocol: "s3",
+                    name: "bucket",
                     path: "/path/to/data.csv",
                     connection: Connection {
                         visited_keys: {},

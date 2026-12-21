@@ -208,7 +208,9 @@ pub enum Commands {
 
 impl Default for Config {
     fn default() -> Self {
-        InnerConfig::default().into_config()
+        let mut config = InnerConfig::default().into_config();
+        config.storage = StorageConfig::default();
+        config
     }
 }
 
@@ -393,7 +395,7 @@ impl TryInto<StorageNetworkParams> for StorageNetworkConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
 #[serde(default)]
 pub struct StorageConfig {
-    #[clap(long = "storage-type", value_name = "VALUE", default_value = "fs")]
+    #[clap(long = "storage-type", value_name = "VALUE", default_value = "")]
     #[serde(rename = "type")]
     pub typ: String,
 
@@ -525,7 +527,9 @@ pub struct StorageConfig {
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        InnerStorageConfig::default().into()
+        let mut cfg: Self = InnerStorageConfig::default().into();
+        cfg.typ = String::new();
+        cfg
     }
 }
 
@@ -754,7 +758,6 @@ impl TryInto<InnerStorageConfig> for StorageConfig {
                         azblob_config.network_config = Some(storage_network_params);
                         StorageParams::Azblob(azblob_config)
                     }
-                    "fs" => StorageParams::Fs(self.fs.try_into()?),
                     "gcs" => {
                         let mut gcs_config: InnerStorageGcsConfig = self.gcs.try_into()?;
                         gcs_config.network_config = Some(storage_network_params);
@@ -792,6 +795,16 @@ impl TryInto<InnerStorageConfig> for StorageConfig {
                         let mut cos_config: InnerStorageCosConfig = self.cos.try_into()?;
                         cos_config.network_config = Some(storage_network_params);
                         StorageParams::Cos(cos_config)
+                    }
+                    "" => {
+                        return Err(ErrorCode::InvalidConfig(
+                            "storage type is not configured, set `storage.type` to an object storage such as s3",
+                        ));
+                    }
+                    "fs" => {
+                        return Err(ErrorCode::InvalidConfig(
+                            "storage type `fs` is not supported, use an object storage such as s3; only `[spill.storage]` may use `fs`",
+                        ));
                     }
                     _ => return Err(ErrorCode::StorageOther("not supported storage type")),
                 }
@@ -4086,6 +4099,15 @@ mod config_converters {
                 });
             }
 
+            let storage = if storage.typ.is_empty() {
+                StorageConfig {
+                    typ: "memory".to_string(),
+                    ..storage
+                }
+            } else {
+                storage
+            };
+
             Ok(InnerConfig {
                 query: query.try_into()?,
                 lineage,
@@ -4102,9 +4124,14 @@ mod config_converters {
     }
 
     fn convert_local_spill_config(spill: SpillConfig) -> Result<inner::SpillConfig> {
+        // Spill is the only storage that may be a local directory: `[storage]` and the other
+        // storage sections reject `fs` in `TryInto<InnerStorageConfig>`.
         let storage_params = spill
             .storage
             .map(|storage| {
+                if storage.typ == "fs" {
+                    return Ok(StorageParams::Fs(storage.fs.try_into()?));
+                }
                 let storage: InnerStorageConfig = storage.try_into()?;
                 Ok::<_, ErrorCode>(storage.params)
             })

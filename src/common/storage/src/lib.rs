@@ -122,7 +122,6 @@ pub use parquet::read_metadata_async;
 pub use parquet::read_parquet_schema_async_rs;
 
 mod stage;
-pub use stage::STDIN_FD;
 pub use stage::StageFileInfo;
 pub use stage::StageFileInfoStream;
 pub use stage::StageFileStatus;

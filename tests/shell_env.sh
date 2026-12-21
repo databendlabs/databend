@@ -6,6 +6,27 @@ export AWS_ACCESS_KEY_ID=minioadmin
 export AWS_SECRET_ACCESS_KEY=minioadmin
 export AWS_EC2_METADATA_DISABLED=true
 
+# The S3 server of the test deployments, see scripts/ci/ci-setup-minio.sh.
+# The query server has no local filesystem storage: tests that prepare files
+# locally upload them with `aws_s3` and read them through `S3_CONNECTION`.
+export STORAGE_S3_ENDPOINT_URL=${STORAGE_S3_ENDPOINT_URL:="http://127.0.0.1:9900"}
+export S3_CONNECTION_OPTIONS="(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='${STORAGE_S3_ENDPOINT_URL}')"
+# For `CREATE STAGE`, `COPY INTO` and tables; a table function takes `connection => ${S3_CONNECTION_OPTIONS}`.
+export S3_CONNECTION="connection=${S3_CONNECTION_OPTIONS}"
+
+aws_s3() {
+	if [ "$1" = "ls" ]; then
+		aws --endpoint-url "${STORAGE_S3_ENDPOINT_URL}" s3 "$@"
+	else
+		aws --endpoint-url "${STORAGE_S3_ENDPOINT_URL}" s3 "$@" --only-show-errors
+	fi
+}
+
+# The Paimon warehouse of the stateful tests, see
+# tests/sqllogictests/scripts/prepare_paimon_fs_data.sh.
+export PAIMON_WAREHOUSE_PATH=${PAIMON_WAREHOUSE_PATH:="s3://testbucket/paimon_warehouse"}
+export PAIMON_CATALOG_CONNECTION="METASTORE = 'filesystem', WAREHOUSE = '${PAIMON_WAREHOUSE_PATH}', \"s3.endpoint\" = '${STORAGE_S3_ENDPOINT_URL}', \"s3.access-key\" = 'minioadmin', \"s3.secret-key\" = 'minioadmin', \"s3.region\" = 'us-east-1', \"s3.path-style-access\" = 'true'"
+
 export QUERY_DATABASE=${QUERY_DATABASE:="default"}
 export QUERY_MYSQL_HANDLER_HOST=${QUERY_MYSQL_HANDLER_HOST:="127.0.0.1"}
 export QUERY_MYSQL_HANDLER_PORT=${QUERY_MYSQL_HANDLER_PORT:="3307"}

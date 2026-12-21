@@ -19,7 +19,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_meta_app::principal::StageInfo;
-use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_sql::binder::StagePathAccess;
@@ -27,6 +26,7 @@ use databend_common_sql::binder::StageResolver;
 use databend_common_storage::HistoryLogStorage;
 use databend_common_users::UserApiProvider;
 use databend_query::test_kits::ConfigBuilder;
+use databend_query::test_kits::MockS3;
 use databend_query::test_kits::TestFixture;
 use futures_util::TryStreamExt;
 
@@ -48,16 +48,13 @@ async fn test_stored_locations_respect_allow_insecure() -> Result<()> {
         .execute_command(&format!("create database {db}"))
         .await?;
 
-    let dir = tempfile::tempdir()?;
-    let url = format!("fs://{}/", dir.path().display());
+    // The S3 server of the tests serves plain HTTP.
+    let location = MockS3::instance().location_sql(&MockS3::unique_root());
 
     for sql in [
-        format!("create stage insecure_fs_stage url = '{url}'"),
-        format!(
-            "create stage insecure_http_stage url = 's3://bucket/dir/' connection = (endpoint_url = 'http://127.0.0.1:9000' access_key_id = 'a' secret_access_key = 'b')"
-        ),
-        format!("create table {db}.insecure_fs_table(a int) '{url}'"),
-        format!("create temporary table {db}.insecure_fs_tmp(a int) '{url}'"),
+        format!("create stage insecure_http_stage url = {location}"),
+        format!("create table {db}.insecure_http_table(a int) {location}"),
+        format!("create temporary table {db}.insecure_http_tmp(a int) {location}"),
     ] {
         let err = fixture.execute_command(&sql).await.expect_err(sql.as_str());
         assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{sql}: {err}");
@@ -68,19 +65,14 @@ async fn test_stored_locations_respect_allow_insecure() -> Result<()> {
     assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{sql}: {err}");
 
     // A stage stored before the DDL check must not be usable either.
-    let stored = StageInfo::new_external_stage(
-        StorageParams::Fs(StorageFsConfig {
-            root: format!("{}/", dir.path().display()),
-        }),
-        false,
-    )
-    .with_stage_name("stored_fs_stage");
+    let stored = StageInfo::new_external_stage(MockS3::instance().storage_params(), false)
+        .with_stage_name("stored_http_stage");
     UserApiProvider::instance()
         .add_stage(&fixture.default_tenant(), stored, false, None)
         .await?;
     for sql in [
-        "select read_file('@stored_fs_stage/a')",
-        "list @stored_fs_stage",
+        "select read_file('@stored_http_stage/a')",
+        "list @stored_http_stage",
     ] {
         let err = query_error(&fixture, sql).await;
         assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{sql}: {err}");
@@ -89,7 +81,7 @@ async fn test_stored_locations_respect_allow_insecure() -> Result<()> {
     fixture
         .execute_command("create stage internal_stage")
         .await?;
-    let sql = format!("alter stage internal_stage set url = '{url}'");
+    let sql = format!("alter stage internal_stage set url = {location}");
     let err = fixture.execute_command(&sql).await.expect_err(sql.as_str());
     assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{sql}: {err}");
 
@@ -126,14 +118,9 @@ async fn test_history_log_queries_only_exempt_history_stage() -> Result<()> {
     config.storage.allow_insecure = false;
     let fixture = TestFixture::setup_with_config(&config).await?;
 
-    let dir = tempfile::tempdir()?;
-    let storage = StorageParams::Fs(StorageFsConfig {
-        root: format!("{}/", dir.path().display()),
-    });
-    let other_dir = tempfile::tempdir()?;
-    let other_storage = StorageParams::Fs(StorageFsConfig {
-        root: format!("{}/", other_dir.path().display()),
-    });
+    // The S3 server of the tests serves plain HTTP.
+    let storage = MockS3::instance().storage_params();
+    let other_storage = MockS3::instance().storage_params();
     add_external_stage(&fixture, "history_stage", storage.clone()).await?;
     add_external_stage(&fixture, "other_stage", storage.clone()).await?;
     add_external_stage(&fixture, "renamed_history_stage", other_storage).await?;

@@ -4,9 +4,12 @@ set -euo pipefail
 CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CURDIR"/../../shell_env.sh
 
-WAREHOUSE="${PAIMON_WAREHOUSE_PATH:-${TESTS_DATA_DIR}/paimon_warehouse}"
+# The warehouse is on the test S3 server, see tests/shell_env.sh.
+WAREHOUSE="${PAIMON_WAREHOUSE_PATH}"
 export PAIMON_WAREHOUSE="${WAREHOUSE}"
-mkdir -p "${WAREHOUSE}"
+export PAIMON_S3_ENDPOINT="${STORAGE_S3_ENDPOINT_URL}"
+export PAIMON_S3_ACCESS_KEY=minioadmin
+export PAIMON_S3_SECRET_KEY=minioadmin
 
 # Spark 3.5 / Paimon need Java 17+. Prefer a known JDK when JAVA_HOME is unset.
 if [[ -z "${JAVA_HOME:-}" ]]; then
@@ -46,4 +49,18 @@ while true; do
 	echo "WARN: prepare_paimon_fs_data.py failed (attempt ${attempt}/${max_attempts}), retrying..." >&2
 	attempt=$((attempt + 1))
 	sleep $((attempt * 2))
+done
+
+# paimon-rust checks a directory for existence as an object at its exact key,
+# which object storage does not create for a directory.
+bucket_and_root="${WAREHOUSE#s3://}"
+WAREHOUSE_BUCKET="${bucket_and_root%%/*}"
+WAREHOUSE_ROOT="${bucket_and_root#*/}"
+put_marker() {
+	aws --endpoint-url "${STORAGE_S3_ENDPOINT_URL}" s3api put-object \
+		--bucket "${WAREHOUSE_BUCKET}" --key "${WAREHOUSE_ROOT}/$1" >/dev/null
+}
+put_marker regression.db
+for table in $(aws_s3 ls "${WAREHOUSE}/regression.db/" | awk '$1 == "PRE" {print $2}' | tr -d /); do
+	put_marker "regression.db/${table}"
 done

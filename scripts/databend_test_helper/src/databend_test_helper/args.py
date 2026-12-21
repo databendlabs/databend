@@ -164,7 +164,6 @@ class QueryArgs:
 
     # Storage configuration
     storage_type: Optional[str] = None
-    storage_fs_data_path: Optional[str] = None
 
     # Log configuration
     log_level: Optional[str] = None
@@ -220,10 +219,6 @@ class QueryArgs:
         storage_config = {}
         if self.storage_type is not None:
             storage_config["type"] = self.storage_type
-
-        if self.storage_fs_data_path is not None:
-            fs_config = {"data_path": self.storage_fs_data_path}
-            storage_config["fs"] = fs_config
 
         if storage_config:
             overrides["storage"] = storage_config
@@ -282,8 +277,6 @@ class QueryArgs:
 
         if self.storage_type is not None:
             cli_args.extend(["--storage-type", self.storage_type])
-        if self.storage_fs_data_path is not None:
-            cli_args.extend(["--storage-fs-data-path", self.storage_fs_data_path])
 
         if self.log_level is not None:
             cli_args.extend(["--log-level", self.log_level])

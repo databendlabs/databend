@@ -62,13 +62,13 @@ tempfile = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 databend-common-settings = { workspace = true }
+databend-query = { workspace = true, features = ["mock-s3"] }
 http = { workspace = true }
 parking_lot = { workspace = true }
 reqsign = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-walkdir = { workspace = true }
 
 [lints]
 workspace = true

@@ -619,12 +619,10 @@ pub struct UriLocation {
 
 impl UriLocation {
     fn invalid_uri_hint(uri: &str) -> Option<&'static str> {
-        if uri.starts_with('/') {
-            Some("local filesystem paths must use fs:///path/ instead of /path/")
-        } else if uri.starts_with("file://") {
-            Some("local filesystem paths must use fs:///path/ instead of file:///path/")
-        } else if uri.starts_with("fs://") && !uri.starts_with("fs:///") {
-            Some("fs locations must start with fs:///")
+        if uri.starts_with('/') || uri.starts_with("file://") || uri.starts_with("fs://") {
+            Some(
+                "local filesystem locations are not supported, use an object storage location such as s3://bucket/path/",
+            )
         } else {
             None
         }
@@ -647,16 +645,6 @@ impl UriLocation {
     pub fn from_uri(uri: String, conns: BTreeMap<String, String>) -> Result<Self> {
         if let Some(message) = Self::invalid_uri_hint(&uri) {
             return Err(ParseError(None, message.to_string()));
-        }
-
-        // fs location is not a valid url, let's check it in advance.
-        if let Some(path) = uri.strip_prefix("fs://") {
-            return Ok(UriLocation::new(
-                "fs".to_string(),
-                "".to_string(),
-                path.to_string(),
-                BTreeMap::default(),
-            ));
         }
 
         let parsed =

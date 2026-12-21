@@ -72,12 +72,7 @@ class DatabendQuery:
         # Storage config
         storage_config = config.get("storage", {})
         storage_type = storage_config.get("type", "unknown")
-        if storage_type == "fs":
-            fs_config = storage_config.get("fs", {})
-            data_path = fs_config.get("data_path", "unknown")
-            ProgressReporter.print_message(f"   Storage: {storage_type} ({data_path})")
-        else:
-            ProgressReporter.print_message(f"   Storage: {storage_type}")
+        ProgressReporter.print_message(f"   Storage: {storage_type}")
 
         LogConfigHelper.print_log_config(config)
         ProgressReporter.print_message("")  # Empty line for separation

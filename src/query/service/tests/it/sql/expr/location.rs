@@ -28,7 +28,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_meta_app::storage::STORAGE_GCS_DEFAULT_ENDPOINT;
 use databend_common_meta_app::storage::STORAGE_IPFS_DEFAULT_ENDPOINT;
 use databend_common_meta_app::storage::STORAGE_S3_DEFAULT_ENDPOINT;
-use databend_common_meta_app::storage::StorageFsConfig;
 // use databend_common_storage::StorageFtpConfig;
 use databend_common_meta_app::storage::StorageGcsConfig;
 use databend_common_meta_app::storage::StorageHttpConfig;
@@ -306,21 +305,6 @@ async fn test_parse_uri_location_without_connection() -> anyhow::Result<()> {
             ),
         ),
         (
-            "fs",
-            UriLocation::new(
-                "fs".to_string(),
-                "".to_string(),
-                "/tmp/".to_string(),
-                BTreeMap::default(),
-            ),
-            (
-                StorageParams::Fs(StorageFsConfig {
-                    root: "/tmp/".to_string(),
-                }),
-                "/".to_string(),
-            ),
-        ),
-        (
             "gcs_with_credential",
             UriLocation::new(
                 "gcs".to_string(),
@@ -475,7 +459,13 @@ async fn test_parse_uri_location_in_history_scope() -> anyhow::Result<()> {
             )]),
         ]
     };
-    let fs_location = |root: &str| location("fs", "", root, vec![]);
+    // Plain HTTP makes the location insecure.
+    let http_location = |root: &str| {
+        location("s3", "history", root, vec![
+            ("endpoint_url", "http://127.0.0.1:9000"),
+            ("region", "us-east-1"),
+        ])
+    };
 
     fn credential_chain(sp: &StorageParams) -> Option<bool> {
         match sp {
@@ -505,8 +495,8 @@ async fn test_parse_uri_location_in_history_scope() -> anyhow::Result<()> {
         assert_eq!(credential_chain(&sp), Some(true), "{sp:?}");
         expected.insert(format!("table_{i}"), sp);
     }
-    let (sp, _) = parse_history_log_uri_location(&mut fs_location("/history/")).await?;
-    expected.insert("fs_table".to_string(), sp);
+    let (sp, _) = parse_history_log_uri_location(&mut http_location("/history/")).await?;
+    expected.insert("http_table".to_string(), sp);
     HistoryLogStorage::init().set_tables(expected);
 
     // History log queries trust the configured locations.
@@ -514,14 +504,14 @@ async fn test_parse_uri_location_in_history_scope() -> anyhow::Result<()> {
         let sp = in_history_scope(location).await?;
         assert_eq!(credential_chain(&sp), Some(true), "{sp:?}");
     }
-    in_history_scope(fs_location("/history/")).await?;
+    in_history_scope(http_location("/history/")).await?;
 
     // Locations with other params get the normal handling.
     for location in locations("other") {
         let sp = in_history_scope(location).await?;
         assert_eq!(credential_chain(&sp), None, "{sp:?}");
     }
-    let err = in_history_scope(fs_location("/other/"))
+    let err = in_history_scope(http_location("/other/"))
         .await
         .expect_err("insecure location");
     assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
@@ -531,7 +521,7 @@ async fn test_parse_uri_location_in_history_scope() -> anyhow::Result<()> {
         let (sp, _) = parse_uri_location(&mut location, true).await?;
         assert_eq!(credential_chain(&sp), None, "{sp:?}");
     }
-    let err = parse_uri_location(&mut fs_location("/history/"), false)
+    let err = parse_uri_location(&mut http_location("/history/"), false)
         .await
         .expect_err("insecure location");
     assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");

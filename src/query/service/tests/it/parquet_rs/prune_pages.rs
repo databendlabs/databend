@@ -28,13 +28,14 @@ use crate::parquet_rs::data::Scenario;
 use crate::parquet_rs::data::make_test_file_page;
 use crate::parquet_rs::utils::create_parquet_test_fixture;
 use crate::parquet_rs::utils::get_data_source_plan;
+use crate::parquet_rs::utils::stage_file;
 
 async fn test_batch(batches: &[(Scenario, &str, RowSelection)]) {
     let fixture = create_parquet_test_fixture().await;
     for (scenario, predicate, expected_selection) in batches {
         let (file, arrow_schema) = make_test_file_page(*scenario).await;
-        let file_path = file.path().to_string_lossy();
-        let sql = format!("select * from 'fs://{file_path}' where {predicate}");
+        let location = stage_file(&fixture, &file).await;
+        let sql = format!("select * from {location} where {predicate}");
 
         let plan = get_data_source_plan(fixture.new_query_ctx().await.unwrap(), &sql)
             .await

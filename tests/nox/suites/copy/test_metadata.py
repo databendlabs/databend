@@ -15,21 +15,6 @@ def _col_ref(fmt):
     return "$1"
 
 
-def _storage_type(conn):
-    """Return the configured storage backend type (e.g. 'fs', 's3')."""
-    row = conn.query_row("select value from system.configs where name = 'type'")
-    return row.values()[0]
-
-
-def _content_key_present(conn):
-    """content_key is backed by ETag/md5, present only on object stores.
-
-    Object stores (s3/minio/azblob/...) expose an ETag or md5; the local fs
-    backend has no such value, so content_key is NULL there.
-    """
-    return _storage_type(conn) != "fs"
-
-
 def _unload(
     conn,
     name,
@@ -117,16 +102,14 @@ def test_metadata_file_content_key(copy_env, fmt):
     col = _col_ref(fmt)
     _unload(conn, name, f"ck/f1.{fmt}", fmt)
 
-    # On fs: content_key is NULL. On object stores: it must be non-null.
-    content_present_expected = _content_key_present(conn)
-
+    # Object stores expose an ETag or md5, which backs content_key.
     run_all(conn, [
         (
             f"select typeof(metadata$file_content_key), "
             f"metadata$file_content_key is not null "
             f"from (select {col}, metadata$file_content_key "
             f"from @{name}/ck/f1.{fmt} (file_format => '{fmt}')) limit 1;",
-            [("VARCHAR NULL", content_present_expected)],
+            [("VARCHAR NULL", True)],
         ),
     ])
 
@@ -159,8 +142,6 @@ def test_metadata_all_columns_together(copy_env, fmt):
     col = _col_ref(fmt)
     _unload(conn, name, f"all/f1.{fmt}", fmt)
 
-    content_present_expected = _content_key_present(conn)
-
     run_all(conn, [
         (
             f"select "
@@ -175,8 +156,8 @@ def test_metadata_all_columns_together(copy_env, fmt):
             f"from @{name}/all/f1.{fmt} (file_format => '{fmt}')) "
             f"order by metadata$file_row_number;",
             [
-                (True, True, 0, content_present_expected, True),
-                (True, True, 1, content_present_expected, True),
+                (True, True, 0, True, True),
+                (True, True, 1, True, True),
             ],
         ),
     ])

@@ -120,12 +120,14 @@ fn init_operator_uncached_with(
             endpoint_policy_scope,
             retry_stats,
         )?,
-        StorageParams::Fs(cfg) => build_operator(
-            init_fs_operator(cfg)?,
-            None,
-            endpoint_policy_scope,
-            retry_stats,
-        )?,
+        StorageParams::Fs(_) => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                anyhow!(
+                    "local filesystem storage (fs) is not supported, use object storage such as s3"
+                ),
+            ));
+        }
         StorageParams::Gcs(cfg) => build_operator(
             init_gcs_operator(cfg, endpoint_policy_scope)?,
             cfg.network_config.as_ref(),
@@ -821,9 +823,13 @@ impl DataOperator {
     /// not per request.
     ///
     /// An in-memory spill store is process state owned by `spill_operator` and cannot be opened
-    /// twice; it is returned as is, and `stats` stays at zero since memory never throttles.
+    /// twice; it is returned as is, and `stats` stays at zero since memory never throttles. A
+    /// local spill directory never throttles either and is returned as is.
     pub fn observed_spill_operator(&self, stats: Arc<RetryStats>) -> Result<Operator> {
-        if matches!(self.spill_storage_params, StorageParams::Memory) {
+        if matches!(
+            self.spill_storage_params,
+            StorageParams::Memory | StorageParams::Fs(_)
+        ) {
             return Ok(self.spill_operator.clone());
         }
         init_operator_observed(&self.spill_storage_params, stats)
@@ -860,7 +866,16 @@ impl DataOperator {
         let mut params = spill_params.as_ref().unwrap_or(&conf.params).clone();
         // Always use Standard storage class if spill to s3 object storage
         set_s3_storage_class(&mut params, S3StorageClass::Standard);
-        let spill_operator = init_operator(&params)?;
+        // `init_operator` rejects fs; a local directory is allowed only as spill storage.
+        let spill_operator = match &params {
+            StorageParams::Fs(cfg) => build_operator(
+                init_fs_operator(cfg)?,
+                None,
+                EndpointPolicyScope::Trusted,
+                None,
+            )?,
+            _ => init_operator(&params)?,
+        };
         check_operator(&spill_operator, &params).await?;
 
         Ok(DataOperator {
@@ -1111,7 +1126,6 @@ impl IcebergFileIO {
             "gs" | "gcs" => opendal::Scheme::Gcs,
             "oss" => opendal::Scheme::Oss,
             "abfs" | "abfss" | "wasb" | "wasbs" => opendal::Scheme::Azdls,
-            "file" | "" => opendal::Scheme::Fs,
             "memory" => opendal::Scheme::Memory,
             _ => {
                 return Err(Error::new(

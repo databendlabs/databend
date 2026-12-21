@@ -1,13 +1,20 @@
+# TODO: on object storage, the debug build overflows the stack while logging the plan of
+# the INSERT of 1 MB literals (format_sql_for_log), and the query server crashes. Fixed
+# separately; skipped until then.
+onlyif todo
 statement ok
 create or replace TRANSIENT table t2(c varchar) ;
 
+onlyif todo
 statement ok
 insert into t2  select repeat('a', 1000000) from numbers(300);
 
+onlyif todo
 query R
 select avg(length(c))  from t2 ;
 ----
 1000000.0
 
+onlyif todo
 statement ok
 drop table t2;

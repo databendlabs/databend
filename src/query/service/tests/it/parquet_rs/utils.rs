@@ -18,10 +18,12 @@ use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::Result;
 use databend_common_sql::Planner;
 use databend_common_sql::plans::Plan;
+use databend_common_storage::DataOperator;
 use databend_query::physical_plans::PhysicalPlanBuilder;
 use databend_query::sessions::TableContext;
 use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
+use tempfile::NamedTempFile;
 
 pub async fn create_parquet_test_fixture() -> TestFixture {
     let mut conf = ConfigBuilder::create().config();
@@ -48,4 +50,19 @@ pub async fn get_data_source_plan(ctx: Arc<dyn TableContext>, sql: &str) -> Resu
         unreachable!()
     };
     Ok(plan)
+}
+
+pub async fn stage_file(fixture: &TestFixture, file: &NamedTempFile) -> String {
+    fixture
+        .execute_command("create stage if not exists parquet_rs file_format = (type = parquet)")
+        .await
+        .unwrap();
+    let name = file.path().file_name().unwrap().to_str().unwrap();
+    let data = std::fs::read(file.path()).unwrap();
+    DataOperator::instance()
+        .operator()
+        .write(&format!("stage/internal/parquet_rs/{name}"), data)
+        .await
+        .unwrap();
+    format!("@parquet_rs/{name}")
 }

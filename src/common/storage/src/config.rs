@@ -291,7 +291,7 @@ pub fn history_log_storage_matches(actual: &StorageParams, expected: &StoragePar
     normalize(actual) == normalize(expected)
 }
 
-/// Rejects insecure storage (e.g. `fs://`, plain `http://`) unless allowed.
+/// Rejects insecure storage (e.g. plain `http://`) unless allowed.
 pub fn ensure_secure_storage_params(
     params: &StorageParams,
     allow_insecure: bool,

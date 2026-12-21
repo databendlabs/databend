@@ -38,7 +38,6 @@ use databend_common_meta_app::schema::CreateOption::CreateOrReplace;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::TableNameIdent;
-use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
@@ -201,7 +200,7 @@ async fn test_clusters_table() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_configs_table_basic() -> anyhow::Result<()> {
     let mut config = ConfigBuilder::create().build();
-    config.storage.params = StorageParams::Fs(StorageFsConfig::default());
+    config.storage.params = StorageParams::Memory;
     let fixture = TestFixture::setup_with_config(&config).await?;
 
     let ctx = fixture.new_query_ctx().await?;
@@ -314,7 +313,7 @@ async fn test_catalogs_table() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_databases_table() -> anyhow::Result<()> {
     let mut config = ConfigBuilder::create().build();
-    config.storage.params = StorageParams::Fs(StorageFsConfig::default());
+    config.storage.params = StorageParams::Memory;
     let fixture = TestFixture::setup_with_config(&config).await?;
     let ctx = fixture.new_query_ctx().await?;
 
@@ -330,7 +329,7 @@ async fn test_databases_table() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_databases_history_table() -> anyhow::Result<()> {
     let mut config = ConfigBuilder::create().build();
-    config.storage.params = StorageParams::Fs(StorageFsConfig::default());
+    config.storage.params = StorageParams::Memory;
     let fixture = TestFixture::setup_with_config(&config).await?;
     let ctx = fixture.new_query_ctx().await?;
 
@@ -609,7 +608,7 @@ async fn test_caches_table() -> anyhow::Result<()> {
     let file = &mut mint.new_goldenfile("caches_table.txt").unwrap();
 
     let mut config = ConfigBuilder::create().build();
-    config.storage.params = StorageParams::Fs(StorageFsConfig::default());
+    config.storage.params = StorageParams::Memory;
     // The pools of the shared cache backend are a share of the memory limit: fix it, as the
     // default is derived from the memory of the machine.
     config.query.common.max_server_memory_usage = 1 << 30;

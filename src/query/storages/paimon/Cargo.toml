@@ -35,6 +35,8 @@ typetag = { workspace = true }
 storage-hdfs = ["paimon/storage-hdfs"]
 
 [dev-dependencies]
+# The tests keep their warehouses in local temp dirs.
+paimon = { workspace = true, features = ["storage-fs", "storage-memory"] }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

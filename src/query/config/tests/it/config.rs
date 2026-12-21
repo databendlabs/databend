@@ -53,10 +53,10 @@ unknown_log_field = 123
 
 # Storage configuration section
 [storage]
-type = "fs"
+type = "s3"
 
-[storage.fs]
-data_path = "/tmp/databend/data"
+[storage.s3]
+bucket = "databend"
 
 # Meta configuration section
 [meta]
@@ -111,8 +111,8 @@ password = "databend123"
 
     // Test storage configuration values
     assert_eq!(
-        config.storage.fs.data_path, "/tmp/databend/data",
-        "storage.fs.data_path should be /tmp/databend/data"
+        config.storage.s3.bucket, "databend",
+        "storage.s3.bucket should be databend"
     );
 
     // Test meta configuration values

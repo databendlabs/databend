@@ -93,6 +93,11 @@ impl InnerConfig {
     ///
     /// In the future, we could have `ConfigV1` and `ConfigV2`.
     pub async fn init(cfg: Config, check_meta: bool) -> Result<Self> {
+        if cfg.storage.typ.is_empty() {
+            return Err(ErrorCode::InvalidConfig(
+                "storage type is not configured, set `storage.type` to an object storage such as s3",
+            ));
+        }
         let mut cfg: Self = cfg.try_into()?;
 
         // Handle the node_id and node_secret for query node.

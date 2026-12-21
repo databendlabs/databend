@@ -2,14 +2,23 @@
 
 PROCESSES=()
 
+QUERY_STORAGE_TYPE=${QUERY_STORAGE_TYPE:-"memory"}
+if [[ -n $MINIO_ENABLED ]]; then
+    QUERY_STORAGE_TYPE="s3"
+fi
+
+META_DIR=/var/lib/databend/meta
+if [ -z "$QUERY_CONFIG_FILE" ] && [ "$QUERY_STORAGE_TYPE" = "memory" ]; then
+    META_DIR=$(mktemp -d /tmp/databend-meta.XXXXXX)
+fi
+
 mkdir -p /var/log/databend
-mkdir -p /var/lib/databend/meta
-mkdir -p /var/lib/databend/query
+mkdir -p "$META_DIR"
 
 databend-meta \
     --log-file-dir /var/log/databend \
     --log-stderr-level WARN \
-    --raft-dir /var/lib/databend/meta \
+    --raft-dir "$META_DIR" \
     --single &>/tmp/std-meta.log &
 PROCESSES+=($!)
 # wait for meta to be ready
@@ -61,24 +70,18 @@ function setup_minio {
 }
 
 function setup_query_storage {
-    QUERY_STORAGE_TYPE=${QUERY_STORAGE_TYPE:-"fs"}
     AWS_S3_BUCKET=${AWS_S3_BUCKET:-"databend"}
     if [[ -n $MINIO_ENABLED ]]; then
-        # force to use s3 storage when minio is enabled
-        QUERY_STORAGE_TYPE="s3"
         AWS_S3_ENDPOINT=${AWS_S3_ENDPOINT:-"http://0.0.0.0:9000"}
         AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:-"minioadmin"}
         AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:-"minioadmin"}
         setup_minio
     fi
     case $QUERY_STORAGE_TYPE in
-    "fs")
-        mkdir -p /var/lib/databend/query
+    "memory")
         cat <<EOF >>"$QUERY_CONFIG_FILE"
 [storage]
-type = "fs"
-[storage.fs]
-data_path = "/var/lib/databend/query"
+type = "memory"
 EOF
         ;;
     "s3")
