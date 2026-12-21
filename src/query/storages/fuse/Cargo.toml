@@ -82,6 +82,7 @@ tantivy = { workspace = true }
 tantivy-jieba = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 typetag = { workspace = true }
 uuid = { workspace = true }
 zstd = { workspace = true }

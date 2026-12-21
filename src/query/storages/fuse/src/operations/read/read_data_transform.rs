@@ -17,7 +17,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalPruningRuntime;
-use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::InternalColumnType;
@@ -38,6 +37,7 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::IndexType;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::condition_cache;
 use super::condition_cache::ConditionKeys;
@@ -251,26 +251,28 @@ impl ReadDataTransform {
         }
     }
 
-    async fn prune_by_runtime_filters(&self, part: &PartInfoPtr) -> Result<bool> {
-        let pruner = self.expr_runtime_pruner.clone().unwrap();
+    async fn prune_by_runtime_filters(
+        pruner: &Arc<ExprRuntimePruner>,
+        part: &PartInfoPtr,
+    ) -> Result<bool> {
         if pruner.is_empty() {
             return pruner.prune(part).await;
         }
         let runtime = GlobalPruningRuntime::try_instance()
             .ok_or_else(|| ErrorCode::Internal("the global pruning runtime is not set up"))?;
-        let part = part.clone();
-        let task = runtime.spawn(async move { pruner.prune(&part).await });
-        Runtime::try_join_all([task]).await?.pop().unwrap()
+        let (pruner, part) = (pruner.clone(), part.clone());
+        AbortOnDropHandle::new(runtime.spawn(async move { pruner.prune(&part).await })).await?
     }
 
     async fn read_next(&mut self) -> Result<()> {
         // Batch only the metadata. Return each block before reading the next one so downstream
         // backpressure bounds both the read concurrency and the buffered block data.
         while let Some(part) = self.parts.next() {
+            let expr_runtime_pruner = self.expr_runtime_pruner.as_ref().unwrap();
             let part_info = FuseBlockPartInfo::from_part(&part)?;
             let stats = Self::runtime_scan_stats(part_info);
             if self.runtime_scan_filters.should_prune(stats)
-                || self.prune_by_runtime_filters(&part).await?
+                || Self::prune_by_runtime_filters(expr_runtime_pruner, &part).await?
             {
                 continue;
             }
