@@ -126,7 +126,9 @@ impl SubqueryDecorrelatorOptimizer {
         let filter_tree = subquery
             .subquery // EvalScalar
             .unary_child(); // Filter
-        let filter: Filter = filter_tree.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = filter_tree.plan() else {
+            return Ok(None);
+        };
         let filter_expr = RelExpr::with_s_expr(filter_tree);
 
         let filter_prop = filter_expr.derive_relational_prop()?;
@@ -226,7 +228,7 @@ impl SubqueryDecorrelatorOptimizer {
         // Remove `Filter` from subquery.
         let mut right_child = subquery
             .subquery
-            .replace_children(vec![Arc::new(filter_tree.child(0)?.clone())]);
+            .replace_children([filter_tree.unary_child_arc()]);
         if !right_filters.is_empty() {
             right_child = SExpr::create_unary(
                 Arc::new(
@@ -771,7 +773,7 @@ impl SubqueryDecorrelatorOptimizer {
                 {
                     return Ok(None);
                 }
-                let Ok(srf) = FunctionCall::try_from(project_set.srfs[0].scalar.clone()) else {
+                let ScalarExpr::FunctionCall(srf) = &project_set.srfs[0].scalar else {
                     return Ok(None);
                 };
                 if srf.arguments.len() != 1 {

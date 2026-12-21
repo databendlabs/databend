@@ -143,6 +143,11 @@ impl VisitorMut<'_> for EquivalentConstantsVisitorInner {
 
     fn visit_function_call(&mut self, func: &'_ mut FunctionCall) -> Result<()> {
         match func.func_name.as_str() {
+            "same_stored_value" => {
+                // `same_stored_value` compares physical stored representations rather than SQL `=`,
+                // so logical equality constants (`col = const`) must not be substituted inside it.
+                return func.refresh_return_type();
+            }
             "or" | "or_filters" => {
                 for expr in &mut func.arguments {
                     let mut visitor = EquivalentConstantsVisitorInner::default()
@@ -301,5 +306,76 @@ mod tests {
             elements.data_type(),
             DataType::Number(NumberDataType::Int64)
         );
+    }
+
+    #[test]
+    fn test_same_stored_value_resists_logical_equality_substitution() {
+        use super::EquivalentConstantsVisitor;
+        use crate::plans::FunctionCall;
+        use crate::plans::VisitorMut;
+
+        let col = BoundColumnRef {
+            span: None,
+            column: ColumnBindingBuilder::new(
+                "p".to_string(),
+                Symbol::new(0),
+                Box::new(DataType::Interval),
+                Visibility::Visible,
+            )
+            .build(),
+        };
+        let interval_const = ScalarExpr::TypedConstantExpr(
+            ConstantExpr {
+                span: None,
+                value: Scalar::default_value(&DataType::Interval),
+            },
+            DataType::Interval,
+        );
+
+        let eq_pred = ScalarExpr::FunctionCall(FunctionCall {
+            span: None,
+            func_name: "eq".to_string(),
+            params: vec![],
+            arguments: vec![
+                ScalarExpr::BoundColumnRef(col.clone()),
+                interval_const.clone(),
+            ],
+            return_type: Box::new(DataType::Boolean),
+        });
+        let not_same_pred = ScalarExpr::FunctionCall(FunctionCall {
+            span: None,
+            func_name: "not".to_string(),
+            params: vec![],
+            arguments: vec![ScalarExpr::FunctionCall(FunctionCall {
+                span: None,
+                func_name: "same_stored_value".to_string(),
+                params: vec![],
+                arguments: vec![ScalarExpr::BoundColumnRef(col.clone()), interval_const],
+                return_type: Box::new(DataType::Boolean),
+            })],
+            return_type: Box::new(DataType::Boolean),
+        });
+        let mut conj = ScalarExpr::FunctionCall(FunctionCall {
+            span: None,
+            func_name: "and".to_string(),
+            params: vec![],
+            arguments: vec![eq_pred, not_same_pred],
+            return_type: Box::new(DataType::Boolean),
+        });
+
+        EquivalentConstantsVisitor::default()
+            .visit(&mut conj)
+            .unwrap();
+
+        let ScalarExpr::FunctionCall(and_call) = &conj else {
+            panic!("expected conjunction");
+        };
+        let ScalarExpr::FunctionCall(not_call) = &and_call.arguments[1] else {
+            panic!("expected not(...)");
+        };
+        let ScalarExpr::FunctionCall(same_call) = &not_call.arguments[0] else {
+            panic!("expected same_stored_value(...)");
+        };
+        assert_eq!(same_call.arguments[0], ScalarExpr::BoundColumnRef(col));
     }
 }

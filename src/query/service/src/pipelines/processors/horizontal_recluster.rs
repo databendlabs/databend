@@ -147,13 +147,15 @@ impl Transform for TransformPrepareReclusterIndex {
         }
         block.pop_columns(1);
         let (block, origins) = extract_recluster_lineage(block)?;
-        let rows = origins
-            .into_iter()
-            .map(|origin| ReclusterIndexRowRange {
-                source: origin.source_ordinal,
-                rows: origin.rows,
-            })
-            .collect();
+        let rows = Arc::new(
+            origins
+                .into_iter()
+                .map(|origin| ReclusterIndexRowRange {
+                    source: origin.source_ordinal,
+                    rows: origin.rows,
+                })
+                .collect(),
+        );
         block.add_meta(Some(Box::new(ReclusterIndexInput {
             rows,
             output_row,
@@ -548,9 +550,15 @@ impl ReclusterMergeFactory {
             CachePolicy::READ_ONLY,
         )?;
         let defaults = block_reader.default_values().to_vec();
+        // FuseLowLevelBlockReader opens a streaming MergeRangeReader per leaf column across
+        // up to 64 input runs, so cap its merge window to 512 KiB instead of inheriting the
+        // larger whole-column MergeIO read cap.
+        const MAX_STREAMING_MERGE_RANGE_BYTES: u64 = 512 * 1024;
         let read_settings = ReadSettings {
             max_gap_size: settings.get_storage_io_min_bytes_for_seek()?,
-            max_range_size: settings.get_storage_io_max_page_bytes_for_read()?,
+            max_range_size: settings
+                .get_storage_io_max_page_bytes_for_read()?
+                .min(MAX_STREAMING_MERGE_RANGE_BYTES),
             parquet_fast_read_bytes: settings.get_parquet_fast_read_bytes()?,
         };
         let requested_rows = (settings.get_max_block_size()? as usize).clamp(1, 8192);
@@ -1319,22 +1327,22 @@ mod tests {
                 .collect(),
         };
         use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
-        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task)?.is_some());
-        // Interleaved source rows, with output serialization completing in reverse order; the
-        // real stages run with two threads so partitions reach the scatter out of order.
+        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.is_some());
+        // Interleaved source rows, with output serialization completing in reverse order; test
+        // both early lineage publication (range lineage) and on_finish publication (multiway).
         use databend_common_pipeline::sources::BlocksSource;
-        use databend_common_storages_fuse::io::block_index::BlockIndexMergeContext;
+        use databend_common_pipeline_transforms::TransformPipelineHelper;
         use databend_common_storages_fuse::operations::MutationLogs;
         use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
         use databend_common_storages_fuse::operations::ReclusterIndexOutput;
         use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
-        use databend_common_storages_fuse::operations::build_recluster_index_merge_pipeline;
+        use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 
         use crate::pipelines::PipelineBuildResult;
         use crate::pipelines::executor::ExecutorSettings;
         use crate::pipelines::executor::PipelinePullingExecutor;
-        let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task)?.unwrap();
-        // Block metadata does not clone; build the written outputs for every run.
+
+        let inputs = ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.unwrap();
         let written = || {
             let mut written = VecDeque::new();
             for source_row in (0..2).rev() {
@@ -1348,12 +1356,14 @@ mod tests {
                     column_hlls: None,
                     column_top_n: None,
                 };
-                let rows = (0..2)
-                    .map(|source| ReclusterIndexRowRange {
-                        source,
-                        rows: source_row..source_row + 1,
-                    })
-                    .collect();
+                let rows = Arc::new(
+                    (0..2)
+                        .map(|source| ReclusterIndexRowRange {
+                            source,
+                            rows: source_row..source_row + 1,
+                        })
+                        .collect(),
+                );
                 written.push_back(DataBlock::empty_with_meta(Box::new(ReclusterIndexOutput {
                     meta: output,
                     rows,
@@ -1362,42 +1372,44 @@ mod tests {
             }
             written
         };
-        // `early` publishes the lineage before the blocks are written, as a data branch that
-        // knows it ahead does; otherwise the join publishes it once every block arrived.
         let run_merge = async |ctx: Arc<QueryContext>,
                                written: VecDeque<DataBlock>,
                                early: bool|
-               -> Result<(Vec<DataBlock>, Arc<ReclusterIndexMergeState>)> {
+               -> Result<Vec<DataBlock>> {
             let mut pipeline = Pipeline::create();
-            let written = Arc::new(std::sync::Mutex::new(written));
+            let written = Arc::new(Mutex::new(written));
             pipeline.add_source(
                 |output| BlocksSource::create(ctx.get_scan_progress(), output, written.clone()),
                 1,
             )?;
-            // One-byte partitions: every term travels alone, so partitions far outnumber the
-            // readers and the scatter has to reorder them.
-            let context = BlockIndexMergeContext {
-                operator: fuse.get_operator(),
-                locations: fuse.meta_location_generator().clone(),
-                table_meta_timestamps: TestFixture::default_table_meta_timestamps(),
-                abort_checker: ctx.clone().get_abort_checker(),
-                partition_bytes: 1,
-            };
-            let state = Arc::new(ReclusterIndexMergeState::new(inputs.clone(), context, 2));
+            let state = ReclusterIndexMergeState::create(
+                ctx.clone(),
+                fuse,
+                inputs.clone(),
+                2,
+                usize::MAX,
+                TestFixture::default_table_meta_timestamps(),
+            );
             if early {
-                let lineage = (0..2)
-                    .map(|source_row| {
-                        (0..2)
-                            .map(|source| ReclusterIndexRowRange {
-                                source,
-                                rows: source_row..source_row + 1,
-                            })
-                            .collect()
-                    })
-                    .collect();
-                state.set_lineage(lineage)?;
+                let lineage = Arc::new(
+                    (0..2)
+                        .map(|source_row| {
+                            Arc::new(
+                                (0..2)
+                                    .map(|source| ReclusterIndexRowRange {
+                                        source,
+                                        rows: source_row..source_row + 1,
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                );
+                state.set_lineage(lineage);
             }
-            build_recluster_index_merge_pipeline(&mut pipeline, state.clone())?;
+            pipeline.add_accumulating_transformer(move || {
+                TransformReclusterIndexMerge::new(state.clone())
+            });
             pipeline.set_max_threads(2);
             let mut result = PipelineBuildResult::create();
             result.main_pipeline = pipeline;
@@ -1409,14 +1421,12 @@ mod tests {
             while let Some(block) = executor.pull_data().await? {
                 outputs.push(block);
             }
-            Ok((outputs, state))
+            Ok(outputs)
         };
         let mut outputs = Vec::new();
         for early in [false, true] {
-            let (merged, state) = run_merge(admission_ctx.clone(), written(), early).await?;
+            let merged = run_merge(admission_ctx.clone(), written(), early).await?;
             assert_eq!(merged.len(), 2);
-            // Many more partitions than readers, replayed in order by every output.
-            assert!(state.partitions_total().unwrap() > 2 * state.threads as u32);
             outputs.extend(merged);
         }
         for mut output in outputs {
@@ -1438,15 +1448,25 @@ mod tests {
             assert_eq!(searcher.num_docs(), 2);
             assert!(block_meta.block_meta.inverted_index_size.unwrap() >= meta.size);
         }
+        let empty_state = ReclusterIndexMergeState::create(
+            admission_ctx.clone(),
+            fuse,
+            inputs.clone(),
+            2,
+            usize::MAX,
+            TestFixture::default_table_meta_timestamps(),
+        );
+        let mut cancelled = TransformReclusterIndexMerge::new(empty_state);
+        assert!(cancelled.on_finish(false)?.is_empty());
         let cancelled_ctx = fixture.new_query_ctx().await?;
         cancelled_ctx.kill(ErrorCode::aborting());
         assert!(run_merge(cancelled_ctx, written(), false).await.is_err());
         let source_metas = task.inverted_index_sources.clone();
         task.inverted_index_sources[0].clear();
-        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task)?.is_none());
+        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.is_none());
         task.inverted_index_sources = source_metas;
         task.inverted_index_sources[0][0].index_version = "old-definition".into();
-        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task)?.is_none());
+        assert!(ReclusterIndexMergeInputs::try_create(fuse, &task, 0)?.is_none());
 
         let query = "select k,content from default.index_merge where match(content,'alpha OR beta') order by k,content";
         let before = execute_query(fixture.new_query_ctx().await?, query)

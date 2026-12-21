@@ -27,6 +27,7 @@ use crate::plans::EvalScalar;
 use crate::plans::FunctionCall;
 use crate::plans::LambdaFunc;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::VisitorMut;
@@ -88,6 +89,7 @@ fn try_merge_eval_scalars(
         let mut composer = TrivialComposer {
             down_items: &down_eval_scalar.items,
             supported: true,
+            type_changed: false,
         };
         let mut scalar = item.scalar.clone();
         composer.visit(&mut scalar)?;
@@ -128,10 +130,17 @@ fn try_merge_eval_scalars(
 struct TrivialComposer<'a> {
     down_items: &'a [ScalarItem],
     supported: bool,
+    /// Whether the type of an expression visited since the enclosing call started changed.
+    /// A call's return type depends only on its argument types, so it is resolved again
+    /// only when one of them changed.
+    type_changed: bool,
 }
 
 impl VisitorMut<'_> for TrivialComposer<'_> {
     fn visit(&mut self, expr: &mut ScalarExpr) -> Result<()> {
+        if !self.supported {
+            return Ok(());
+        }
         if let ScalarExpr::BoundColumnRef(column) = expr
             && let Some(item) = self
                 .down_items
@@ -142,6 +151,7 @@ impl VisitorMut<'_> for TrivialComposer<'_> {
                 ScalarExpr::BoundColumnRef(_)
                 | ScalarExpr::ConstantExpr(_)
                 | ScalarExpr::TypedConstantExpr(_, _) => {
+                    self.type_changed |= expr.data_type() != item.scalar.data_type();
                     *expr = item.scalar.clone();
                 }
                 _ => self.supported = false,
@@ -152,17 +162,31 @@ impl VisitorMut<'_> for TrivialComposer<'_> {
     }
 
     fn visit_function_call(&mut self, function: &mut FunctionCall) -> Result<()> {
+        let outer_type_changed = std::mem::take(&mut self.type_changed);
         for argument in &mut function.arguments {
             self.visit(argument)?;
         }
-        function.refresh_return_type()
+        if self.type_changed {
+            let return_type = function.return_type.clone();
+            function.refresh_return_type()?;
+            self.type_changed = function.return_type != return_type;
+        }
+        self.type_changed |= outer_type_changed;
+        Ok(())
     }
 
     fn visit_lambda_function(&mut self, lambda: &mut LambdaFunc) -> Result<()> {
+        let outer_type_changed = std::mem::take(&mut self.type_changed);
         for argument in &mut lambda.args {
             self.visit(argument)?;
         }
-        lambda.refresh_return_type()
+        if self.type_changed {
+            let return_type = lambda.return_type.clone();
+            lambda.refresh_return_type()?;
+            self.type_changed = lambda.return_type != return_type;
+        }
+        self.type_changed |= outer_type_changed;
+        Ok(())
     }
 }
 
@@ -172,19 +196,20 @@ impl Rule for RuleMergeEvalScalar {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let up_eval_scalar: EvalScalar = s_expr.plan().clone().try_into()?;
-        let down_eval_scalar: EvalScalar = s_expr.child(0)?.plan().clone().try_into()?;
-        let rel_expr = RelExpr::with_s_expr(s_expr.child(0)?);
+        let RelOperator::EvalScalar(up_eval_scalar) = s_expr.plan() else {
+            return Ok(());
+        };
+        let down_expr = s_expr.child(0)?;
+        let RelOperator::EvalScalar(down_eval_scalar) = down_expr.plan() else {
+            return Ok(());
+        };
+        let rel_expr = RelExpr::with_s_expr(down_expr);
         let input_prop = rel_expr.derive_relational_prop_child(0)?;
-        if let Some(merged) = try_merge_eval_scalars(
-            &up_eval_scalar,
-            &down_eval_scalar,
-            &input_prop.output_columns,
-        )? {
-            let new_expr = SExpr::create_unary(
-                Arc::new(merged.into()),
-                Arc::new(s_expr.child(0)?.child(0)?.clone()),
-            );
+        if let Some(merged) =
+            try_merge_eval_scalars(up_eval_scalar, down_eval_scalar, &input_prop.output_columns)?
+        {
+            let new_expr =
+                SExpr::create_unary(Arc::new(merged.into()), down_expr.unary_child_arc());
             state.add_result(new_expr);
         }
 

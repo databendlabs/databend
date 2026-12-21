@@ -14,7 +14,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,7 +35,6 @@ use databend_storages_common_index::BundleSizes;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_index::InvertedIndexBundleBuilder;
 use databend_storages_common_index::InvertedIndexOutputDirectory;
-use databend_storages_common_index::merge_source_tail_range;
 use databend_storages_common_io::BLOCKING_WRITE_MAX_CHUNKS;
 use databend_storages_common_io::BlockingWrite;
 use databend_storages_common_io::create_blocking_write;
@@ -57,7 +55,6 @@ use lindera_analysis::token_filter::japanese_base_form::JapaneseBaseFormTokenFil
 use lindera_analysis::token_filter::japanese_stop_tags::JapaneseStopTagsTokenFilter;
 use lindera_tantivy::tokenizer::LinderaTokenizer;
 use log::debug;
-use opendal::Buffer;
 use opendal::Operator;
 use tantivy::IndexBuilder;
 use tantivy::IndexSettings;
@@ -84,18 +81,14 @@ use crate::FuseTable;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::inverted_index_user_dictionary::JAPANESE_DICTIONARY;
 use crate::io::resolve_inverted_index_user_dictionary_blocking;
-use crate::io::write::block_index::BlockIndexMergeContext;
+use crate::io::write::block_index::BlockIndexMerge;
 use crate::io::write::block_index::BlockIndexMergeSource;
-use crate::io::write::block_index::BlockIndexMerger;
-use crate::io::write::block_index::BlockIndexOpenedSource;
 use crate::io::write::block_index::BlockIndexSpec;
 use crate::io::write::block_index::BlockIndexWriteContext;
 use crate::io::write::block_index::BlockIndexWriter;
 use crate::io::write::block_index::PendingBlockIndexOutput;
 use crate::io::write::block_index::WrittenInvertedIndex;
-use crate::io::write::inverted_index_merge::InvertedIndexMerger;
-use crate::io::write::inverted_index_merge::merge_source;
-use crate::io::write::inverted_index_merge::merge_sources;
+use crate::io::write::inverted_index_merge::InvertedIndexMerge;
 
 #[derive(Clone)]
 pub struct InvertedIndexBuilder {
@@ -129,49 +122,11 @@ impl BlockIndexSpec for InvertedIndexWriteSpec {
         Some(&self.builder.name)
     }
 
-    fn can_merge(&self, sources: &[BlockIndexMergeSource<'_>]) -> Result<bool> {
-        Ok(merge_sources(&self.builder, sources).is_some())
-    }
-
-    fn merge_source_prefetch(
+    fn prepare_merge(
         &self,
-        source: &BlockIndexMergeSource<'_>,
-    ) -> Option<(String, Range<u64>)> {
-        let source = merge_source(&self.builder, source)?;
-        Some((source.location, merge_source_tail_range(source.bundle_size)))
-    }
-
-    fn open_merge_source(
-        &self,
-        source: &BlockIndexMergeSource<'_>,
-        prefetched: Option<Buffer>,
-        context: &BlockIndexMergeContext,
-    ) -> Result<BlockIndexOpenedSource> {
-        InvertedIndexMerger::open_source(&self.builder, source, prefetched, context)
-    }
-
-    fn merge_source_warmup(
-        &self,
-        opening: &BlockIndexOpenedSource,
-    ) -> Result<Vec<(String, Range<u64>)>> {
-        InvertedIndexMerger::source_warmup(opening)
-    }
-
-    fn finish_merge_source(
-        &self,
-        opening: BlockIndexOpenedSource,
-        warmup: Vec<Buffer>,
-        context: &BlockIndexMergeContext,
-    ) -> Result<BlockIndexOpenedSource> {
-        InvertedIndexMerger::finish_source(&self.builder, opening, warmup, context)
-    }
-
-    fn new_merger(
-        &self,
-        sources: Vec<BlockIndexOpenedSource>,
-        context: &BlockIndexMergeContext,
-    ) -> Result<Arc<dyn BlockIndexMerger>> {
-        InvertedIndexMerger::try_create(&self.builder, sources, context)
+        sources: &[BlockIndexMergeSource<'_>],
+    ) -> Result<Option<Arc<dyn BlockIndexMerge>>> {
+        InvertedIndexMerge::try_create(&self.builder, sources)
     }
 
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>> {
@@ -212,7 +167,11 @@ impl BlockIndexWriter for InvertedIndexBlockWriter {
         self.writer.add_block(&self.source_schema, block)
     }
 
-    fn finish(self: Box<Self>) -> Result<PendingBlockIndexOutput> {
+    fn finish(
+        self: Box<Self>,
+        _block_size: usize,
+        _file_size: usize,
+    ) -> Result<PendingBlockIndexOutput> {
         let start = Instant::now();
         let sizes = self.writer.finalize()?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -1059,7 +1018,7 @@ mod merge_tests {
         let outputs = vec![
             MergeOutput {
                 location: "o/0.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 0..700,
@@ -1072,11 +1031,11 @@ mod merge_tests {
                         source: 2,
                         rows: 0..100,
                     },
-                ],
+                ]),
             },
             MergeOutput {
                 location: "o/1.index".to_string(),
-                rows: vec![
+                rows: Arc::new(vec![
                     SourceRows {
                         source: 0,
                         rows: 700..1500,
@@ -1089,7 +1048,7 @@ mod merge_tests {
                         source: 2,
                         rows: 100..400,
                     },
-                ],
+                ]),
             },
         ];
         let (schema, _) = schemas();
@@ -1106,6 +1065,7 @@ mod merge_tests {
             MergeOptions {
                 window_bytes: 4096,
                 stream_threshold: 4096,
+                ..Default::default()
             },
             Arc::new(|| Ok(())),
         )

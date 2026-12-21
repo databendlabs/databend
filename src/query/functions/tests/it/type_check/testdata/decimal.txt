@@ -3149,9 +3149,9 @@ error:
   |      ^ no function matches signature `eq(Decimal(38, 0), Boolean)`, you might need to add explicit type casts.
 
 candidate functions:
-  eq(Variant, Variant) :: Boolean                               : unable to unify `Decimal(38, 0)` with `Variant`
-  eq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Decimal(38, 0)` with `Variant`
-  eq(String, String) :: Boolean                                 : unable to unify `Decimal(38, 0)` with `String`
+  eq(Variant, Variant) :: Boolean
+  eq(Variant NULL, Variant NULL) :: Boolean NULL
+  eq(String, String) :: Boolean
 ... and 79 more
 
 
@@ -3499,9 +3499,9 @@ error:
   |        ^ no function matches signature `eq(Decimal(38, 0) NULL, Boolean)`, you might need to add explicit type casts.
 
 candidate functions:
-  eq(Variant, Variant) :: Boolean                               : unable to unify `Decimal(38, 0) NULL` with `Variant`
-  eq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Decimal(38, 0)` with `Variant`
-  eq(String, String) :: Boolean                                 : unable to unify `Decimal(38, 0) NULL` with `String`
+  eq(Variant, Variant) :: Boolean
+  eq(Variant NULL, Variant NULL) :: Boolean NULL
+  eq(String, String) :: Boolean
 ... and 79 more
 
 
@@ -3849,9 +3849,9 @@ error:
   |      ^ no function matches signature `eq(Decimal(76, 0), Boolean)`, you might need to add explicit type casts.
 
 candidate functions:
-  eq(Variant, Variant) :: Boolean                               : unable to unify `Decimal(76, 0)` with `Variant`
-  eq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Decimal(76, 0)` with `Variant`
-  eq(String, String) :: Boolean                                 : unable to unify `Decimal(76, 0)` with `String`
+  eq(Variant, Variant) :: Boolean
+  eq(Variant NULL, Variant NULL) :: Boolean NULL
+  eq(String, String) :: Boolean
 ... and 79 more
 
 
@@ -4199,9 +4199,9 @@ error:
   |        ^ no function matches signature `eq(Decimal(76, 0) NULL, Boolean)`, you might need to add explicit type casts.
 
 candidate functions:
-  eq(Variant, Variant) :: Boolean                               : unable to unify `Decimal(76, 0) NULL` with `Variant`
-  eq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Decimal(76, 0)` with `Variant`
-  eq(String, String) :: Boolean                                 : unable to unify `Decimal(76, 0) NULL` with `String`
+  eq(Variant, Variant) :: Boolean
+  eq(Variant NULL, Variant NULL) :: Boolean NULL
+  eq(String, String) :: Boolean
 ... and 79 more
 
 

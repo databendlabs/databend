@@ -75,12 +75,40 @@ pub(crate) const PARQUET_PAGE_SIZE_HARD_LIMIT: usize = i32::MAX as usize - (1 <<
 /// margin for estimation inaccuracy when row sizes are not uniform.
 pub(crate) const MAX_BATCH_MEMORY_SIZE: usize = 1 << 26; // 64MB
 
+/// Serialize data blocks to parquet format, returning the serialized bytes and metadata.
 pub fn blocks_to_parquet(
     table_schema: &TableSchema,
     blocks: Vec<DataBlock>,
     compression: TableCompression,
     enable_dictionary: bool,
     metadata: Option<Vec<KeyValue>>,
+) -> Result<SerializedParquet> {
+    blocks_to_parquet_with_stats(
+        table_schema,
+        blocks,
+        compression,
+        enable_dictionary,
+        metadata,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Serialize blocks while optionally tuning dictionary behavior via the NDV statistics of the
+/// first block and the page limits, see [`build_parquet_writer_properties`].
+#[allow(clippy::too_many_arguments)]
+pub fn blocks_to_parquet_with_stats(
+    table_schema: &TableSchema,
+    blocks: Vec<DataBlock>,
+    compression: TableCompression,
+    enable_dictionary: bool,
+    metadata: Option<Vec<KeyValue>>,
+    column_stats: Option<&StatisticsOfColumns>,
+    data_page_rows: Option<usize>,
+    data_page_bytes: Option<usize>,
+    string_dictionary_page_size: Option<usize>,
 ) -> Result<SerializedParquet> {
     assert!(!blocks.is_empty());
 
@@ -92,13 +120,13 @@ pub fn blocks_to_parquet(
     let props = Arc::new(build_parquet_writer_properties(
         compression,
         enable_dictionary,
-        None::<&StatisticsOfColumns>,
+        column_stats,
         metadata,
         num_rows,
         table_schema,
-        None,
-        None,
-        None,
+        data_page_rows,
+        data_page_bytes,
+        string_dictionary_page_size,
     ));
 
     // `ParquetFileWriter` encodes each block immediately and splits oversized batches into

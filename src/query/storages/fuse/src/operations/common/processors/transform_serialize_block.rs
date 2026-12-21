@@ -45,9 +45,9 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Operator;
 
-use super::recluster_index_merge::ReclusterIndexInput;
-use super::recluster_index_merge::ReclusterIndexOutput;
-use super::recluster_index_merge::ReclusterIndexRowRange;
+use super::recluster_inverted_index_merge::ReclusterIndexInput;
+use super::recluster_inverted_index_merge::ReclusterIndexOutput;
+use super::recluster_inverted_index_merge::ReclusterIndexRowRange;
 use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::BlockSerialization;
@@ -101,10 +101,7 @@ pub struct TransformSerializeBlock {
     output: Arc<OutputPort>,
     output_data: Option<DataBlock>,
 
-    block_builder: BlockBuilder,
-    recluster_index_rows: Option<Vec<ReclusterIndexRowRange>>,
-    recluster_merged_names: Vec<String>,
-    recluster_output_row: u64,
+    pub(crate) block_builder: BlockBuilder,
     dal: Operator,
     table_id: Option<u64>, // Only used in multi table insert
     kind: MutationKind,
@@ -112,6 +109,9 @@ pub struct TransformSerializeBlock {
     partial_update: Option<PartialUpdateOutput>,
     pending_merge_hll: bool,
     pending_logical_change: (u64, u64),
+    recluster_index_rows: Option<Arc<Vec<ReclusterIndexRowRange>>>,
+    recluster_output_row: u64,
+    recluster_merged_names: Vec<String>,
 }
 
 impl TransformSerializeBlock {
@@ -286,7 +286,10 @@ impl TransformSerializeBlock {
         } else {
             None
         };
-        let block_index_specs = create_block_index_specs(table, source_schema.clone())?;
+        let vector_build_threshold =
+            ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let block_index_specs =
+            create_block_index_specs(table, source_schema.clone(), vector_build_threshold)?;
         let granule_index_specs = build_granule_index_specs(
             &table.table_info.meta.indexes,
             &table.table_info.meta.schema,
@@ -391,7 +394,8 @@ impl TransformSerializeBlock {
         extended_block_meta: ExtendedBlockMeta,
         index: Option<BlockMetaIndex>,
     ) -> Result<()> {
-        let merge_hll = std::mem::take(&mut self.pending_merge_hll);
+        let merge_hll = std::mem::take(&mut self.pending_merge_hll)
+            || matches!(self.kind, MutationKind::MergeInto);
         let (logical_updated_rows, logical_deleted_rows) =
             std::mem::take(&mut self.pending_logical_change);
         let bytes =
@@ -765,7 +769,7 @@ async fn write_down(dal: &Operator, serialized: BlockSerialization) -> Result<Ex
 }
 
 /// The column group file that `written` describes, as a block of only the written columns.
-fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
+pub(crate) fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
     let block = written.block_meta;
     RewrittenColumnGroup {
         group: ColumnGroupFileMeta {

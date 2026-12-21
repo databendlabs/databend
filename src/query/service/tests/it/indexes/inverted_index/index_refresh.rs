@@ -46,9 +46,7 @@ use databend_common_storages_fuse::io::read::bloom::block_filter_reader::load_in
 use databend_common_storages_fuse::io::read::load_spatial_index_files;
 use databend_common_storages_fuse::io::read::load_spatial_index_meta;
 use databend_common_storages_fuse::io::read::read_segment_stats;
-use databend_common_storages_fuse::operations::commit_refresh_virtual_column;
 use databend_common_storages_fuse::operations::do_refresh_table_index;
-use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
 use databend_common_storages_fuse::pruning::create_inverted_index_query;
 use databend_query::interpreters::Interpreter;
 use databend_query::interpreters::RefreshTableIndexInterpreter;
@@ -68,6 +66,7 @@ use databend_storages_common_index::InvertedIndexBundleFooter;
 use databend_storages_common_index::filters::Filter;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::BlockVirtualState;
 use databend_storages_common_table_meta::meta::MetaEncoding;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -420,7 +419,7 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
             assert_eq!(block.vector_index_metas.as_ref().unwrap().len(), 2);
             // Changing the distance adds statistics without dropping the old distance.
             assert_eq!(
-                block.vector_stats.as_ref().unwrap().len(),
+                block.all_vector_column_statistics().len(),
                 if mode == RefreshBatchMode::VirtualMetadata {
                     2
                 } else {
@@ -471,8 +470,9 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
                 );
             }
             if mode != RefreshBatchMode::VirtualMetadata {
-                for (key, value) in old.vector_stats.as_ref().unwrap() {
-                    assert_eq!(block.vector_stats.as_ref().unwrap().get(key), Some(value));
+                let stats = block.all_vector_column_statistics();
+                for (key, value) in old.all_vector_column_statistics() {
+                    assert_eq!(stats.get(&key), Some(&value));
                 }
                 assert_eq!(
                     block.inverted_index_meta("inv0"),
@@ -591,6 +591,8 @@ async fn refresh_batch_fixture(mode: RefreshBatchMode) -> anyhow::Result<TestFix
     let fixture = TestFixture::setup().await?;
     let settings = fixture.default_session().get_settings();
     settings.set_max_threads(2)?;
+    // The blocks of the test have 2 rows.
+    settings.set_vector_index_build_threshold(0)?;
     settings.set_enable_experimental_virtual_column(1)?;
     settings.set_setting("enable_compact_after_write".into(), "0".into())?;
     fixture.create_default_database().await?;
@@ -619,18 +621,11 @@ async fn refresh_batch_fixture(mode: RefreshBatchMode) -> anyhow::Result<TestFix
             ))
             .await?;
     }
-    let ctx = fixture.new_query_ctx().await?;
-    let table = fixture.latest_default_table().await?;
     if mode == RefreshBatchMode::VirtualMetadata {
         // Exercise segment-local virtual schemas separately from Top-N: the
         // existing virtual-column refresh does not retain block Top-N yet.
-        let fuse = FuseTable::try_from_table(table.as_ref())?;
-        let virtuals = prepare_refresh_virtual_column(ctx.clone(), fuse, None, true, None).await?;
-        assert_eq!(virtuals.len(), 3);
-        let mut pipeline = Pipeline::create();
-        commit_refresh_virtual_column(ctx.clone(), fuse, &mut pipeline, virtuals).await?;
-        PipelineCompleteExecutor::try_create(pipeline, ExecutorSettings::try_create(ctx.clone())?)?
-            .execute()
+        fixture
+            .execute_command(&format!("REFRESH VIRTUAL COLUMN ON {name} OVERWRITE"))
             .await?;
     }
     for (kind, prefix, columns) in [
@@ -699,7 +694,10 @@ async fn refresh_batch_non_index_metadata(
         let blocks = segment.block_metas()?;
         assert_eq!(blocks.len(), 1);
         assert_eq!(
-            blocks[0].virtual_block_meta.is_some(),
+            matches!(
+                blocks[0].virtual_state(),
+                BlockVirtualState::PathStatsOnly(_) | BlockVirtualState::Sidecar { .. }
+            ),
             segment.summary.virtual_segment_schema.is_some()
         );
         let stats = read_segment_stats(
@@ -833,7 +831,7 @@ async fn test_refresh_batch_legacy_spatial_statistics_and_indexes() -> anyhow::R
             )?;
             let location = fuse
                 .meta_location_generator()
-                .block_spatial_index_location();
+                .block_spatial_index_location(TestFixture::default_table_meta_timestamps());
             block.spatial_index_size = Some(serialized.len() as u64);
             fuse.get_operator()
                 .write(&location.0, serialized.payload)

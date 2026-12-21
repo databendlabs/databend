@@ -15,7 +15,6 @@
 use databend_common_catalog::session_type::SessionType;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_version::BUILD_INFO;
-use databend_query::sessions::SessionManager;
 use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_command;
@@ -71,21 +70,6 @@ async fn test_session_in_management_mode() -> anyhow::Result<()> {
         let actual = session.get_current_tenant();
         assert_eq!(actual.tenant_name(), "tenant2");
     }
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_local_session_can_override_tenant() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
-
-    let mut session = SessionManager::instance()
-        .create_session(SessionType::Local)
-        .await?;
-
-    session.set_current_tenant(Tenant::new_literal("tenant2"))?;
-    let actual = session.get_current_tenant();
-    assert_eq!(actual.tenant_name(), "tenant2");
 
     Ok(())
 }

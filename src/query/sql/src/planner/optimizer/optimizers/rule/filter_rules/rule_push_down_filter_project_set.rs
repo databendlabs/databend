@@ -23,8 +23,8 @@ use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::Filter;
-use crate::plans::ProjectSet;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 
 /// Input:   Filter
 ///           \
@@ -73,9 +73,13 @@ impl Rule for RulePushDownFilterProjectSet {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(());
+        };
         let project_set_expr = s_expr.child(0)?;
-        let project_set: ProjectSet = project_set_expr.plan().clone().try_into()?;
+        let RelOperator::ProjectSet(project_set) = project_set_expr.plan() else {
+            return Ok(());
+        };
         // A set-returning function evaluates its arguments, such as `running_difference(v)`,
         // on the input block. A filter moved below it would also remove the rows they read.
         if project_set
@@ -89,7 +93,7 @@ impl Rule for RulePushDownFilterProjectSet {
             RelExpr::with_s_expr(project_set_expr).derive_relational_prop_child(0)?;
         let mut pushed_down_predicates = vec![];
         let mut remaining_predicates = vec![];
-        for pred in filter.predicates.into_iter() {
+        for pred in filter.predicates.iter().cloned() {
             let pred_used_columns = pred.used_columns();
             if pred_used_columns.is_subset(&project_set_child_prop.output_columns)
                 && !pred.has_set_returning_function()
@@ -105,10 +109,10 @@ impl Rule for RulePushDownFilterProjectSet {
             };
             let mut result = if remaining_predicates.is_empty() {
                 SExpr::create_unary(
-                    Arc::new(project_set.into()),
+                    project_set_expr.plan.clone(),
                     Arc::new(SExpr::create_unary(
                         Arc::new(pushed_down_filter.into()),
-                        Arc::new(project_set_expr.child(0)?.clone()),
+                        project_set_expr.unary_child_arc(),
                     )),
                 )
             } else {
@@ -118,10 +122,10 @@ impl Rule for RulePushDownFilterProjectSet {
                 SExpr::create_unary(
                     Arc::new(remaining_filter.into()),
                     Arc::new(SExpr::create_unary(
-                        Arc::new(project_set.into()),
+                        project_set_expr.plan.clone(),
                         Arc::new(SExpr::create_unary(
                             Arc::new(pushed_down_filter.into()),
-                            Arc::new(project_set_expr.child(0)?.clone()),
+                            project_set_expr.unary_child_arc(),
                         )),
                     )),
                 )

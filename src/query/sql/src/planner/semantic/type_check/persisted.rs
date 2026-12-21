@@ -51,6 +51,11 @@ impl PersistedTypeCheckAdapter {
             enable_decimal_sum_widening: settings.get_enable_decimal_sum_widening()?,
         })
     }
+
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
 }
 
 /// No definition loader, code loader, server folding, or cloud script capability.

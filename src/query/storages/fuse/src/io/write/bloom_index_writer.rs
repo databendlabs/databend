@@ -186,7 +186,11 @@ impl BlockIndexWriter for BloomIndexWriter {
         self.builder.add_block(block)
     }
 
-    fn finish(self: Box<Self>) -> Result<PendingBlockIndexOutput> {
+    fn finish(
+        self: Box<Self>,
+        _block_size: usize,
+        _file_size: usize,
+    ) -> Result<PendingBlockIndexOutput> {
         let Some(index) = self.builder.finalize()? else {
             return Ok(PendingBlockIndexOutput::default());
         };

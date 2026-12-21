@@ -95,6 +95,9 @@ impl DummyTableScan {
             RelOperator::Scan(scan) => {
                 table_indexes.push(scan.table_index);
             }
+            RelOperator::DummyTableScan(dummy) => {
+                table_indexes.extend_from_slice(&dummy.source_table_indexes);
+            }
             // MaterializedCTERef stores its definition in the `def` field, not as a child.
             // We must traverse it to capture tables referenced within the CTE.
             // Example: WITH cte AS (SELECT * FROM t) SELECT * FROM t2 WHERE x > (SELECT COUNT(*) FROM cte)

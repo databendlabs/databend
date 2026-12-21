@@ -350,6 +350,7 @@ fn build_test_segment_info(
         spatial_stats: None,
         granule_index: None,
         vector_stats: None,
+        packed_vector_stats: None,
         virtual_path_statistics: None,
         column_groups: Vec::new(),
         virtual_block_meta: None,

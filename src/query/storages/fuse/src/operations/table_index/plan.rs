@@ -164,6 +164,8 @@ pub async fn plan_refresh_table_index(
     let cache = FuseCaches::instance().segments.with_policy(policy);
     let check_policy = ctx.cache_policy();
     let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
+    let vector_build_threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
+    let thresholds = table.get_block_thresholds();
     let io_concurrency = (max_threads * 4).clamp(32, 128);
     let user_limit = limit.map(|v| v as usize);
     let expected_checks = user_limit
@@ -234,9 +236,18 @@ pub async fn plan_refresh_table_index(
                                 && m.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
                         })
                     }
-                    TableIndexType::Vector => meta
-                        .vector_index_meta(&spec.index.name)
-                        .filter(|m| m.index_version == spec.index.version),
+                    TableIndexType::Vector => {
+                        if !thresholds.should_build_vector_index(
+                            vector_build_threshold,
+                            meta.row_count as usize,
+                            meta.block_size as usize,
+                            meta.file_size as usize,
+                        ) {
+                            continue;
+                        }
+                        meta.vector_index_meta(&spec.index.name)
+                            .filter(|m| m.index_version == spec.index.version)
+                    }
                     _ => continue,
                 };
                 match check {
@@ -315,6 +326,7 @@ pub async fn plan_refresh_table_index(
             }
         }
 
+        let table_schema = table.schema();
         // 4. Emit selected blocks in deterministic snapshot order, honoring `LIMIT`.
         for ((index, meta), mut missing) in blocks.into_iter().zip(per_block_missing) {
             if missing.is_empty() {
@@ -322,6 +334,25 @@ pub async fn plan_refresh_table_index(
             }
             missing.sort_unstable();
             missing.dedup();
+            for &spec_idx in &missing {
+                let spec = &specs[spec_idx as usize];
+                for &col_id in &spec.index.column_ids {
+                    if let Some(f) = table_schema
+                        .fields()
+                        .iter()
+                        .find(|f| f.column_id() == col_id)
+                        && crate::operations::has_unmaterialized_stored_column_in_block(&meta, f)
+                    {
+                        return Err(ErrorCode::BadArguments(format!(
+                            "Cannot refresh index '{}' on unmaterialized STORED column '{}'; run `REFRESH STORED COLUMN {} ON {}` first",
+                            spec.index.name,
+                            f.name(),
+                            f.name(),
+                            table.name()
+                        )));
+                    }
+                }
+            }
             part_infos.push(IndexRefreshPartInfo::create(index, meta, missing));
             if user_limit.is_some_and(|lim| part_infos.len() >= lim) {
                 break;

@@ -189,11 +189,7 @@ impl FuseTable {
                     d_alias_vec.push(format!("{quoted} as {d_alias}"));
                     d_cols_vec.push(d_alias.clone());
 
-                    if field.data_type().is_nullable_or_null() {
-                        exprs_vec.push(format!("not(equal_null({quoted}, {d_alias}))"));
-                    } else {
-                        exprs_vec.push(format!("{quoted} <> {d_alias}"));
-                    }
+                    exprs_vec.push(format!("not(same_stored_value({quoted}, {d_alias}))"));
                 }
                 let a_cols = a_cols_vec.join(", ");
                 let d_cols_alias = d_alias_vec.join(", ");
@@ -977,6 +973,7 @@ mod tests {
             null_count,
             in_memory_size: 0,
             distinct_of_values: None,
+            sum: None,
         }
     }
 
@@ -987,6 +984,7 @@ mod tests {
             null_count,
             in_memory_size: 0,
             distinct_of_values: None,
+            sum: None,
         }
     }
 
@@ -1018,6 +1016,7 @@ mod tests {
             spatial_stats: None,
             granule_index: None,
             vector_stats: None,
+            packed_vector_stats: None,
             virtual_block_meta: None,
             virtual_path_statistics: None,
             column_groups: Vec::new(),

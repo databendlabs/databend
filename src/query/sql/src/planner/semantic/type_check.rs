@@ -50,7 +50,6 @@ use crate::BindContext;
 use crate::ColumnBinding;
 use crate::MetadataRef;
 use crate::binder::AliasLookup;
-use crate::binder::ScalarFoldingPolicy;
 use crate::binder::SelectItems;
 use crate::optimizer::ir::SExpr;
 use crate::planner::expression::UDFValidator;
@@ -80,6 +79,7 @@ mod lambda;
 mod literal;
 mod persisted;
 mod pre_aggregate;
+pub use grouping_key::GroupingKeyIdentities;
 pub use persisted::PersistedTypeCheckAdapter;
 mod resolve;
 mod rewrite_function;
@@ -91,6 +91,7 @@ mod search;
 mod set_returning;
 mod special_function;
 pub(crate) use special_function::is_context_function;
+pub(crate) use special_function::is_value_function;
 mod string;
 mod subquery;
 mod udf;
@@ -99,7 +100,7 @@ mod vector;
 pub(crate) use vector::is_vector_distance_function;
 mod window;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CoreExprId {
     index: usize,
 }
@@ -510,6 +511,10 @@ pub trait TypeCheckAdapter: Clone + Sized {
         false
     }
 
+    fn allow_stored_column_rewrite(&self) -> bool {
+        false
+    }
+
     fn validate_sequence(&self, _sequence_name: &str) -> Result<()> {
         Err(missing_type_check_adapter_dependency("sequence resolver"))
     }
@@ -603,10 +608,6 @@ pub struct TypeChecker<'a, A> {
     resolving_masking_where_aliases: Vec<String>,
     forbid_virtual_computed_column: bool,
 
-    // The folding policy of the expression that the body of a SQL UDF bound
-    // by this type checker is expanded in. The bind context of the body has
-    // no parent to derive it from, see `scalar_folding_policy`.
-    inherited_folding_policy: Option<ScalarFoldingPolicy>,
     // Grouping-key matching state, see `grouping_key.rs`.
     grouping_key: grouping_key::GroupingKeyState,
     // Grouping-key matching work memoized for the arena being bound, see
@@ -616,10 +617,15 @@ pub struct TypeChecker<'a, A> {
     // innermost last, see `lambda.rs`.
     lambda_params: Vec<Vec<ColumnBinding>>,
     require_context_independent: bool,
+    pre_fold_expr_validator: Option<
+        fn(&databend_common_expression::Expr, &databend_common_expression::FunctionContext) -> bool,
+    >,
     // Whether a persisted table key is being bound, see `set_binding_table_key`.
     binding_table_key: bool,
     // Whether the body of a SQL UDF is being bound, see `resolve_udf_definition`.
     binding_udf_body: bool,
+    allow_stored_column_rewrite: bool,
+    stored_rewrite_depth: usize,
 }
 
 #[cfg(test)]

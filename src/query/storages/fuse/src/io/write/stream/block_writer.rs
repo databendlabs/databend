@@ -49,6 +49,7 @@ use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::PartitionStatistics;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::encode_column_hll;
+use databend_storages_common_table_meta::meta::pack_vector_statistics;
 use opendal::Buffer;
 use opendal::Operator;
 
@@ -397,22 +398,25 @@ impl FuseBlockWriter {
         let mut meters = std::mem::take(&mut self.meters);
         let mut block_indexes = PendingBlockIndexOutput::default();
         let index_writers = std::mem::take(&mut self.block_index_writers);
-        let mut index_kinds = Vec::with_capacity(index_writers.len());
+        let mut index_kinds = vec![String::new(); index_writers.len()];
+        let (row_count, block_size) = (self.row_count, self.block_size);
+        // Writers that need the encoded file size finish after the block is encoded.
+        let mut deferred = Vec::new();
         for (i, writer) in index_writers.into_iter().enumerate() {
-            let start = Instant::now();
-            let output = meters.track(&format!("index_finish#{i}"), || writer.finish())?;
-            // Indexes without a name are told apart by what they wrote.
-            let kind = match &self.index_names[i] {
-                Some(name) => format!("inverted:{name}"),
-                None if output.bloom.is_some() => "bloom".to_string(),
-                None if output.vector.is_some() => "vector".to_string(),
-                None if output.spatial.is_some() => "spatial".to_string(),
-                None => format!("index#{i}"),
-            };
-            timings.add(&format!("index_write[{kind}]"), self.index_write_times[i]);
-            timings.add(&format!("index_finish[{kind}]"), start.elapsed());
-            index_kinds.push(kind);
-            block_indexes.merge(output)?;
+            if writer.needs_file_size(row_count, block_size) {
+                deferred.push((i, writer));
+                continue;
+            }
+            index_kinds[i] = finish_block_index(
+                i,
+                writer,
+                (block_size, 0),
+                &self.index_names[i],
+                self.index_write_times[i],
+                &mut meters,
+                &mut timings,
+                &mut block_indexes,
+            )?;
         }
         let mut column_distinct_count = block_indexes
             .bloom
@@ -452,6 +456,8 @@ impl FuseBlockWriter {
                         virtual_column_builder.finalize_with_granules(
                             &self.properties.write_settings,
                             &block_location,
+                            Some(&self.properties.meta_locations),
+                            Some(self.properties.table_meta_timestamps),
                             self.properties.write_settings.index_granularity,
                         )
                     })
@@ -469,15 +475,6 @@ impl FuseBlockWriter {
                     .as_ref()
                     .and_then(|state| state.draft_virtual_block_meta.path_statistics.clone())
             });
-        let (vector_index_size, vector_index_metas, vector_stats) = match &block_indexes.vector {
-            Some(index) => (
-                (!index.files.is_empty())
-                    .then(|| index.files.iter().map(|(_, file)| file.size()).sum()),
-                collect_block_index_metas(index.files.iter().map(|(meta, _)| meta.clone())),
-                index.statistics.clone(),
-            ),
-            None => (None, Vec::new(), None),
-        };
         let (spatial_index_size, spatial_index_location, spatial_stats) =
             match &block_indexes.spatial {
                 Some(index) => (
@@ -512,6 +509,28 @@ impl FuseBlockWriter {
             },
         };
         let file_size = block_raw_data.len();
+        for (i, writer) in deferred {
+            index_kinds[i] = finish_block_index(
+                i,
+                writer,
+                (block_size, file_size),
+                &self.index_names[i],
+                self.index_write_times[i],
+                &mut meters,
+                &mut timings,
+                &mut block_indexes,
+            )?;
+        }
+        let (vector_index_size, vector_index_metas, vector_stats) = match &block_indexes.vector {
+            Some(index) => (
+                (!index.files.is_empty())
+                    .then(|| index.files.iter().map(|(_, file)| file.size()).sum()),
+                collect_block_index_metas(index.files.iter().map(|(meta, _)| meta.clone())),
+                index.statistics.clone(),
+            ),
+            None => (None, Vec::new(), None),
+        };
+        let (packed_vector_stats, vector_stats) = pack_vector_statistics(vector_stats);
         let mut inverted_index_size = 0;
         let mut inverted_index_metas = Vec::with_capacity(block_indexes.inverted.len());
         for index in &block_indexes.inverted {
@@ -561,6 +580,7 @@ impl FuseBlockWriter {
             spatial_stats,
             granule_index: granule_index_layout,
             vector_stats,
+            packed_vector_stats,
             create_on: Some(Utc::now()),
             ngram_filter_index_size,
             virtual_block_meta: None,
@@ -602,6 +622,36 @@ impl FuseBlockWriter {
         });
         Ok(serialized)
     }
+}
+
+/// Finishes one block index writer and records its output, returning the index kind.
+#[allow(clippy::too_many_arguments)]
+fn finish_block_index(
+    i: usize,
+    writer: Box<dyn BlockIndexWriter>,
+    (block_size, file_size): (usize, usize),
+    name: &Option<String>,
+    write_time: Duration,
+    meters: &mut BlockWriteMeters,
+    timings: &mut BlockWriteTimings,
+    block_indexes: &mut PendingBlockIndexOutput,
+) -> Result<String> {
+    let start = Instant::now();
+    let output = meters.track(&format!("index_finish#{i}"), || {
+        writer.finish(block_size, file_size)
+    })?;
+    // Indexes without a name are told apart by what they wrote.
+    let kind = match name {
+        Some(name) => format!("inverted:{name}"),
+        None if output.bloom.is_some() => "bloom".to_string(),
+        None if output.vector.is_some() => "vector".to_string(),
+        None if output.spatial.is_some() => "spatial".to_string(),
+        None => format!("index#{i}"),
+    };
+    timings.add(&format!("index_write[{kind}]"), write_time);
+    timings.add(&format!("index_finish[{kind}]"), start.elapsed());
+    block_indexes.merge(output)?;
+    Ok(kind)
 }
 
 fn sample_granule_cluster_keys(columns: Vec<Column>, granule_rows: usize) -> Result<Vec<Column>> {
@@ -715,7 +765,10 @@ impl FuseBlockWriteOptions {
             .map(|v| v.column_id())
             .collect::<HashSet<_>>();
 
-        let block_index_specs = create_block_index_specs(table, source_schema.clone())?;
+        let vector_build_threshold =
+            ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let block_index_specs =
+            create_block_index_specs(table, source_schema.clone(), vector_build_threshold)?;
         let granule_index_specs = build_granule_index_specs(
             &table.table_info.meta.indexes,
             &table.table_info.meta.schema,

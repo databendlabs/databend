@@ -207,6 +207,7 @@ use crate::plans::RenameTableColumnPlan;
 use crate::plans::RenameTablePlan;
 use crate::plans::RevertTablePlan;
 use crate::plans::RewriteKind;
+use crate::plans::ScalarExpr;
 use crate::plans::SetOptionsPlan;
 use crate::plans::ShowCreateTablePlan;
 use crate::plans::SwapTablePlan;
@@ -1678,7 +1679,7 @@ impl Binder {
                     .get_table(&catalog, &database, &table)
                     .await?
                     .schema();
-                let (field, comment, is_deterministic, is_nextval, is_autoincrement) =
+                let (field, comment, bound_default, is_nextval, is_autoincrement) =
                     self.analyze_add_column(column, schema.clone()).await?;
                 let option = match ast_option {
                     AstAddColumnOption::First => AddColumnOption::First,
@@ -1696,7 +1697,7 @@ impl Binder {
                     field,
                     comment,
                     option,
-                    is_deterministic,
+                    bound_default,
                     is_nextval,
                     is_autoincrement,
                 })))
@@ -2531,7 +2532,7 @@ impl Binder {
         &self,
         column: &ColumnDefinition,
         table_schema: TableSchemaRef,
-    ) -> Result<(TableField, String, bool, bool, bool)> {
+    ) -> Result<(TableField, String, Option<ScalarExpr>, bool, bool)> {
         let name = normalize_identifier(&column.name, &self.name_resolution_ctx).name;
         let not_null = self.is_column_not_null();
         check_timestamp_ntz_enabled(
@@ -2539,7 +2540,7 @@ impl Binder {
             self.ctx.get_settings().get_enable_timestamp_ntz()?,
         )?;
         let data_type = resolve_type_name(&column.data_type, not_null)?;
-        let mut is_deterministic = true;
+        let mut bound_default = None;
         let mut is_nextval = false;
         let mut is_autoincrement = false;
         let mut field = TableField::new(&name, data_type);
@@ -2548,10 +2549,10 @@ impl Binder {
             match expr {
                 ColumnExpr::Default(default_expr) => {
                     let mut default_expr_binder = DefaultExprBinder::try_new(self.ctx.clone())?;
-                    let (expr, expr_is_deterministic, expr_is_nextval) =
+                    let (expr, bound, expr_is_nextval) =
                         default_expr_binder.parse_default_expr_to_string(&field, default_expr)?;
                     field = field.with_default_expr(Some(expr));
-                    is_deterministic = expr_is_deterministic;
+                    bound_default = bound;
                     is_nextval = expr_is_nextval;
                 }
                 ColumnExpr::Virtual(virtual_expr) => {
@@ -2571,7 +2572,6 @@ impl Binder {
                         stored_expr,
                     )?;
                     field = field.with_computed_expr(Some(ComputedExpr::Stored(expr)));
-                    is_deterministic = false;
                 }
                 ColumnExpr::AutoIncrement {
                     start,
@@ -2590,13 +2590,7 @@ impl Binder {
             }
         }
         let comment = column.comment.clone().unwrap_or_default();
-        Ok((
-            field,
-            comment,
-            is_deterministic,
-            is_nextval,
-            is_autoincrement,
-        ))
+        Ok((field, comment, bound_default, is_nextval, is_autoincrement))
     }
 
     fn check_autoincrement_expr(field: &TableField, step: &i64, is_ordered: &bool) -> Result<()> {
@@ -2977,7 +2971,13 @@ impl Binder {
                     }
                 } else {
                     Ok(AnalyzeCreateTableResult {
-                        schema: table.schema(),
+                        // LIKE copies the definition, not the blocks the initial defaults
+                        // describe.
+                        schema: {
+                            let mut schema = table.schema();
+                            Arc::make_mut(&mut schema).clear_initial_defaults();
+                            schema
+                        },
                         field_comments: table.field_comments().clone(),
                         field_stats_truncate_len: vec![],
                         table_indexes: None,

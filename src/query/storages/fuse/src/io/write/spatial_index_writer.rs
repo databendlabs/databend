@@ -386,7 +386,9 @@ impl BlockIndexSpec for SpatialIndexWriteSpec {
     fn new_writer(&self, context: BlockIndexWriteContext) -> Result<Box<dyn BlockIndexWriter>> {
         Ok(Box::new(SpatialIndexWriter {
             builder: self.builder.clone(),
-            location: context.meta_locations.block_spatial_index_location(),
+            location: context
+                .meta_locations
+                .block_spatial_index_location(context.table_meta_timestamps),
         }))
     }
 }
@@ -401,7 +403,11 @@ impl BlockIndexWriter for SpatialIndexWriter {
         self.builder.add_block(block)
     }
 
-    fn finish(mut self: Box<Self>) -> Result<PendingBlockIndexOutput> {
+    fn finish(
+        mut self: Box<Self>,
+        _block_size: usize,
+        _file_size: usize,
+    ) -> Result<PendingBlockIndexOutput> {
         let result = self.builder.finalize(&self.location)?;
         Ok(PendingBlockIndexOutput {
             spatial: Some(PendingSpatialIndex {

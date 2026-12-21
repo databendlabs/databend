@@ -22,15 +22,10 @@ use databend_common_storages_fuse::io::MetaWriter;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::operations::VirtualColumnVacuumResult;
-use databend_common_storages_fuse::operations::commit_refresh_virtual_column;
 use databend_common_storages_fuse::operations::do_vacuum_virtual_column;
-use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
 use databend_common_storages_fuse::statistics::merge_statistics;
 use databend_query::pipelines::PipelineBuildResult;
-use databend_query::pipelines::executor::ExecutorSettings;
-use databend_query::pipelines::executor::PipelineCompleteExecutor;
 use databend_query::sessions::QueryContext;
-use databend_query::sessions::TableContextSettings;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
@@ -46,31 +41,13 @@ async fn setup_table_with_virtual_columns(num_blocks: usize) -> anyhow::Result<T
     fixture.create_variant_table().await?;
     append_variant_sample_data(num_blocks, &fixture).await?;
 
-    let ctx = fixture.new_query_ctx().await?;
-    let table = fixture.latest_default_table().await?;
-    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-
-    let results = prepare_refresh_virtual_column(ctx.clone(), fuse_table, None, true, None).await?;
-    if !results.is_empty() {
-        let mut build_res = PipelineBuildResult::create();
-        commit_refresh_virtual_column(
-            ctx.clone(),
-            fuse_table,
-            &mut build_res.main_pipeline,
-            results,
-        )
+    fixture
+        .execute_command(&format!(
+            "REFRESH VIRTUAL COLUMN ON {}.{} OVERWRITE",
+            fixture.default_db_name(),
+            fixture.default_table_name()
+        ))
         .await?;
-        let settings = ctx.get_settings();
-        build_res.set_max_threads(settings.get_max_threads()? as usize);
-        let settings = ExecutorSettings::try_create(ctx.clone())?;
-        if build_res.main_pipeline.is_complete_pipeline()? {
-            let mut pipelines = build_res.sources_pipelines;
-            pipelines.push(build_res.main_pipeline);
-            let executor = PipelineCompleteExecutor::from_pipelines(pipelines, settings)?;
-            ctx.set_executor(executor.get_inner())?;
-            executor.execute().await?;
-        }
-    }
     Ok(fixture)
 }
 
@@ -118,37 +95,13 @@ async fn test_fuse_do_refresh_virtual_column() -> anyhow::Result<()> {
         ))
         .await?;
 
-    let table_ctx = fixture.new_query_ctx().await?;
-
-    let table = fixture.latest_default_table().await?;
-    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-
-    let results =
-        prepare_refresh_virtual_column(table_ctx.clone(), fuse_table, None, true, None).await?;
-
-    assert!(!results.is_empty());
-
-    let mut build_res = PipelineBuildResult::create();
-    let _ = commit_refresh_virtual_column(
-        table_ctx.clone(),
-        fuse_table,
-        &mut build_res.main_pipeline,
-        results,
-    )
-    .await?;
-
-    let settings = table_ctx.get_settings();
-    build_res.set_max_threads(settings.get_max_threads()? as usize);
-    let settings = ExecutorSettings::try_create(table_ctx.clone())?;
-
-    if build_res.main_pipeline.is_complete_pipeline()? {
-        let mut pipelines = build_res.sources_pipelines;
-        pipelines.push(build_res.main_pipeline);
-
-        let complete_executor = PipelineCompleteExecutor::from_pipelines(pipelines, settings)?;
-        table_ctx.set_executor(complete_executor.get_inner())?;
-        complete_executor.execute().await?;
-    }
+    fixture
+        .execute_command(&format!(
+            "REFRESH VIRTUAL COLUMN ON {}.{} OVERWRITE",
+            fixture.default_db_name(),
+            fixture.default_table_name()
+        ))
+        .await?;
 
     let table = fixture.latest_default_table().await?;
     let table_schema = table.schema();

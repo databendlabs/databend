@@ -47,6 +47,7 @@ use parquet::file::metadata::ParquetMetaDataBuilder;
 use parquet::file::metadata::ParquetMetaDataWriter;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::properties::WriterPropertiesPtr;
+use parquet::schema::types::ColumnDescPtr;
 use parquet::schema::types::SchemaDescPtr;
 
 use super::DataPageOffset;
@@ -56,7 +57,7 @@ use crate::MAX_BATCH_MEMORY_SIZE;
 use crate::PARQUET_PAGE_SIZE_HARD_LIMIT;
 
 /// Parquet file magic bytes (`PAR1`), written at the start of the file and before the footer.
-const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+pub(super) const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
 /// High-level row-oriented writer: encodes+compresses each incoming `DataBlock` immediately
 /// into per-leaf [`ArrowColumnWriter`]s, then at [`Self::finish`] assembles the single-row-group
@@ -299,9 +300,133 @@ impl ParquetFileWriter {
     }
 }
 
+/// Closes `writer` and appends its compressed chunk `Bytes` to `payload` with no copy,
+/// remapping its page offsets to absolute file offsets. With `page_layout`, also records the
+/// leaf's page layout at those absolute offsets.
+pub(super) fn push_closed_writer(
+    writer: ArrowColumnWriter,
+    col_descr: ColumnDescPtr,
+    payload: &mut Vec<Bytes>,
+    file_offset: &mut i64,
+    total_uncompressed: &mut i64,
+    page_layout: Option<&mut Vec<LeafPageLayout>>,
+) -> Result<ColumnChunkMetaData> {
+    let (data, close) = writer.close()?.into_parts();
+    // The offset index carries per-page locations with chunk-relative offsets; capture it
+    // before `close` is partially moved below.
+    let offset_index = close.offset_index.clone();
+    let metadata = close.metadata;
+    let write_offset = *file_offset;
+    let map_offset = |x: i64| x + write_offset;
+    for chunk in data {
+        *file_offset += chunk.len() as i64;
+        if !chunk.is_empty() {
+            payload.push(chunk);
+        }
+    }
+    // `chunk_end` is the post-chunk write position; the dict page (when present) starts at
+    // the chunk's absolute start and runs until the first data page.
+    if let Some(layout) = page_layout {
+        let chunk_end = *file_offset as u64;
+        let abs_data_offset = map_offset(metadata.data_page_offset()) as u64;
+        let dict_page = metadata.dictionary_page_offset().map(|d| {
+            let abs = map_offset(d) as u64;
+            (abs, abs_data_offset - abs)
+        });
+        let data_pages = offset_index
+            .as_ref()
+            .map(|oi| {
+                oi.page_locations()
+                    .iter()
+                    .map(|p| DataPageOffset {
+                        first_row_index: p.first_row_index as u64,
+                        offset: map_offset(p.offset) as u64,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        layout.push(LeafPageLayout {
+            dict_page,
+            chunk_end,
+            data_pages,
+        });
+    }
+    *total_uncompressed += metadata.uncompressed_size();
+    let mut builder = ColumnChunkMetaData::builder(col_descr)
+        .set_compression(metadata.compression())
+        .set_encodings_mask(*metadata.encodings_mask())
+        .set_total_compressed_size(metadata.compressed_size())
+        .set_total_uncompressed_size(metadata.uncompressed_size())
+        .set_num_values(metadata.num_values())
+        .set_data_page_offset(map_offset(metadata.data_page_offset()))
+        .set_dictionary_page_offset(metadata.dictionary_page_offset().map(map_offset))
+        .set_unencoded_byte_array_data_bytes(metadata.unencoded_byte_array_data_bytes());
+    if let Some(rep_hist) = metadata.repetition_level_histogram() {
+        builder = builder.set_repetition_level_histogram(Some(rep_hist.clone()));
+    }
+    if let Some(def_hist) = metadata.definition_level_histogram() {
+        builder = builder.set_definition_level_histogram(Some(def_hist.clone()));
+    }
+    if let Some(statistics) = metadata.statistics() {
+        builder = builder.set_statistics(statistics.clone());
+    }
+    if let Some(page_encoding_stats) = metadata.page_encoding_stats() {
+        builder = builder.set_page_encoding_stats(page_encoding_stats.clone());
+    }
+    Ok(builder.build()?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_single_row_group(
+    encoded_arrow_schema: String,
+    props: &WriterPropertiesPtr,
+    schema_descr: SchemaDescPtr,
+    column_chunks: Vec<ColumnChunkMetaData>,
+    total_uncompressed: i64,
+    num_rows: usize,
+    mut payload: Vec<Bytes>,
+    page_layout: Option<Vec<LeafPageLayout>>,
+) -> Result<SerializedParquet> {
+    let row_group = RowGroupMetaData::builder(schema_descr.clone())
+        .set_column_metadata(column_chunks)
+        .set_total_byte_size(total_uncompressed)
+        .set_num_rows(num_rows as i64)
+        .set_ordinal(0)
+        .build()?;
+    let mut key_value_metadata: Vec<KeyValue> = props
+        .key_value_metadata()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|kv| kv.key != ARROW_SCHEMA_META_KEY)
+        .collect();
+    key_value_metadata.push(KeyValue {
+        key: ARROW_SCHEMA_META_KEY.to_string(),
+        value: Some(encoded_arrow_schema),
+    });
+    let file_metadata = FileMetaData::new(
+        props.writer_version().as_num(),
+        num_rows as i64,
+        Some(props.created_by().to_string()),
+        Some(key_value_metadata),
+        schema_descr,
+        None,
+    );
+    let metadata = ParquetMetaDataBuilder::new(file_metadata)
+        .set_row_groups(vec![row_group])
+        .build();
+    let mut footer = Vec::new();
+    ParquetMetaDataWriter::new(&mut footer, &metadata).finish()?;
+    payload.push(Bytes::from(footer));
+    Ok(SerializedParquet {
+        payload,
+        metadata,
+        page_layout,
+    })
+}
+
 /// Assemble a single-row-group parquet file from closed column chunks, pushing their compressed
-/// bytes into the output with no copy and remapping page offsets — mirroring the fork's
-/// `SerializedRowGroupWriter::append_column` offset logic, but writing owned `Bytes` directly.
+/// bytes into the output with no copy and remapping page offsets.
 fn assemble_parquet(
     arrow_schema: &Schema,
     props: WriterPropertiesPtr,
@@ -311,150 +436,35 @@ fn assemble_parquet(
 ) -> Result<SerializedParquet> {
     let ColumnWriterState {
         column_writers,
-        parquet_schema,
+        parquet_schema: schema_descr,
     } = state;
-    let schema_descr = parquet_schema;
-
-    // The payload is assembled directly as a list of `Bytes`: the magic, then each column
-    // chunk's already-encoded compressed `Bytes` (pushed with no copy — an `Arc` move), then
-    // the footer. `file_offset` tracks the absolute write position for page-offset remapping.
     let mut payload: Vec<Bytes> = Vec::with_capacity(column_writers.len() + 2);
     payload.push(Bytes::from_static(PARQUET_MAGIC));
     let mut file_offset = PARQUET_MAGIC.len() as i64;
-
     let mut column_chunks = Vec::with_capacity(column_writers.len());
     let mut total_uncompressed: i64 = 0;
     let mut page_layout: Option<Vec<LeafPageLayout>> =
         capture_page_layout.then(|| Vec::with_capacity(column_writers.len()));
-    for writer in column_writers {
-        let (data, close) = writer.close()?.into_parts();
-        // The offset index (enabled by default in the fork) carries per-page locations with
-        // chunk-relative offsets; capture it before `close` is partially moved below.
-        let offset_index = close.offset_index.clone();
-        let metadata = close.metadata;
-
-        // A freshly closed chunk's offsets are relative to its own start (offset 0), so the
-        // absolute file offset is simply the current write position.
-        let write_offset = file_offset;
-        let src_data_offset = metadata.data_page_offset();
-        let src_dictionary_offset = metadata.dictionary_page_offset();
-        let map_offset = |x: i64| x + write_offset;
-
-        for chunk in data {
-            file_offset += chunk.len() as i64;
-            if !chunk.is_empty() {
-                payload.push(chunk);
-            }
-        }
-
-        // Capture the per-leaf page layout with offsets remapped to absolute file positions.
-        // `chunk_end` is the post-chunk write position; the dict page (when present) starts at
-        // the chunk's absolute start (`write_offset`) and runs until the first data page.
-        if let Some(layout) = page_layout.as_mut() {
-            let chunk_end = file_offset as u64;
-            let abs_data_offset = map_offset(src_data_offset) as u64;
-            let dict_page = src_dictionary_offset.map(|d| {
-                let abs = map_offset(d) as u64;
-                (abs, abs_data_offset - abs)
-            });
-            let data_pages = offset_index
-                .as_ref()
-                .map(|oi| {
-                    oi.page_locations()
-                        .iter()
-                        .map(|p| DataPageOffset {
-                            first_row_index: p.first_row_index as u64,
-                            offset: map_offset(p.offset) as u64,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            layout.push(LeafPageLayout {
-                dict_page,
-                chunk_end,
-                data_pages,
-            });
-        }
-
-        total_uncompressed += metadata.uncompressed_size();
-        let mut builder = ColumnChunkMetaData::builder(metadata.column_descr_ptr())
-            .set_compression(metadata.compression())
-            .set_encodings_mask(*metadata.encodings_mask())
-            .set_total_compressed_size(metadata.compressed_size())
-            .set_total_uncompressed_size(metadata.uncompressed_size())
-            .set_num_values(metadata.num_values())
-            .set_data_page_offset(map_offset(src_data_offset))
-            .set_dictionary_page_offset(src_dictionary_offset.map(map_offset))
-            .set_unencoded_byte_array_data_bytes(metadata.unencoded_byte_array_data_bytes());
-
-        if let Some(rep_hist) = metadata.repetition_level_histogram() {
-            builder = builder.set_repetition_level_histogram(Some(rep_hist.clone()));
-        }
-
-        if let Some(def_hist) = metadata.definition_level_histogram() {
-            builder = builder.set_definition_level_histogram(Some(def_hist.clone()));
-        }
-
-        if let Some(statistics) = metadata.statistics() {
-            builder = builder.set_statistics(statistics.clone());
-        }
-
-        if let Some(page_encoding_stats) = metadata.page_encoding_stats() {
-            builder = builder.set_page_encoding_stats(page_encoding_stats.clone());
-        }
-
-        column_chunks.push(builder.build()?);
+    for (i, writer) in column_writers.into_iter().enumerate() {
+        column_chunks.push(push_closed_writer(
+            writer,
+            schema_descr.column(i),
+            &mut payload,
+            &mut file_offset,
+            &mut total_uncompressed,
+            page_layout.as_mut(),
+        )?);
     }
-
-    let row_group = RowGroupMetaData::builder(schema_descr.clone())
-        .set_column_metadata(column_chunks)
-        .set_total_byte_size(total_uncompressed)
-        .set_num_rows(num_rows as i64)
-        .set_ordinal(0)
-        .build()?;
-
-    // Replicate `ArrowWriter`: embed the IPC-encoded Arrow schema under `ARROW:schema` so
-    // readers can reconstruct Databend extension-backed types (Variant, Bitmap, Geometry,
-    // TimestampTz, ...) instead of inferring them as plain LargeBinary/Decimal. We assemble the
-    // footer by hand, so this metadata must be added explicitly here. Any existing
-    // `ARROW:schema` entry from the writer props is replaced to keep a single authoritative copy.
-    let mut key_value_metadata: Vec<KeyValue> = props
-        .key_value_metadata()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|kv| kv.key != ARROW_SCHEMA_META_KEY)
-        .collect();
-
-    key_value_metadata.push(KeyValue {
-        key: ARROW_SCHEMA_META_KEY.to_string(),
-        value: Some(encode_arrow_schema(arrow_schema)),
-    });
-
-    let file_metadata = FileMetaData::new(
-        props.writer_version().as_num(),
-        num_rows as i64,
-        Some(props.created_by().to_string()),
-        Some(key_value_metadata),
+    finish_single_row_group(
+        encode_arrow_schema(arrow_schema),
+        &props,
         schema_descr,
-        None,
-    );
-
-    let metadata = ParquetMetaDataBuilder::new(file_metadata)
-        .set_row_groups(vec![row_group])
-        .build();
-
-    // Footer (thrift FileMetaData + 4-byte length + trailing PAR1) is a few KB; serialize it
-    // into a small buffer and push as the final chunk. The column data above was zero-copy.
-    let mut footer = Vec::new();
-    ParquetMetaDataWriter::new(&mut footer, &metadata).finish()?;
-    payload.push(Bytes::from(footer));
-
-    Ok(SerializedParquet {
+        column_chunks,
+        total_uncompressed,
+        num_rows,
         payload,
-        metadata,
         page_layout,
-    })
+    )
 }
 
 #[cfg(test)]

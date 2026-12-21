@@ -14,6 +14,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::Arc;
 
 use databend_common_base::runtime::profile::Profile;
@@ -43,12 +44,29 @@ use super::condition_cache::ConditionKeys;
 use super::parquet_data_source::BlockSource;
 use super::parquet_data_source::ParquetDataSource;
 use super::read_block_context::ReadBlockContext;
+use super::two_phase_rf::TwoPhaseRfGate;
+use super::two_phase_rf::TwoPhaseRfPlan;
 use crate::FuseBlockPartInfo;
+use crate::io::BlockReadResult;
 use crate::io::BlockReader;
 use crate::operations::read::block_partition_meta::BlockPartitionMeta;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
 use crate::pruning::ExprRuntimePruner;
 use crate::pruning::RuntimeFilterExpr;
+
+enum TwoPhaseStage {
+    Idle,
+    /// Phase 1 IO completed; decode + runtime-filter probe runs on `QueryWorkerPool` (`Event::Sync`).
+    EvalPhase1 {
+        part: PartInfoPtr,
+        rf_data: BlockReadResult,
+    },
+    /// Phase 1 matched at least one row; Phase 2 IO runs on `GlobalIORuntime` (`Event::Async`).
+    ReadPhase2 {
+        part: PartInfoPtr,
+        rf_data: BlockReadResult,
+    },
+}
 
 /// Turns pruned partitions into block read sources.
 ///
@@ -63,7 +81,11 @@ pub struct ReadDataTransform {
     pending_output: VecDeque<DataBlock>,
     remaining_parts: VecDeque<PartInfoPtr>,
     async_output: Option<DataBlock>,
+    phase: TwoPhaseStage,
     expr_runtime_pruner: Option<ExprRuntimePruner>,
+    two_phase_rf_gate: Arc<TwoPhaseRfGate>,
+    two_phase_rf: Option<TwoPhaseRfPlan>,
+    two_phase_rf_initialized: bool,
 
     func_ctx: FunctionContext,
     block_reader: Arc<BlockReader>,
@@ -94,6 +116,7 @@ impl ReadDataTransform {
         block_reader: Arc<BlockReader>,
         read_block_context: Arc<ReadBlockContext>,
         all_true_read_block_context: Option<Arc<ReadBlockContext>>,
+        two_phase_rf_gate: Arc<TwoPhaseRfGate>,
         record_partitions: bool,
         prewhere_info: Option<&PrewhereInfo>,
         condition_cache: bool,
@@ -117,7 +140,11 @@ impl ReadDataTransform {
             pending_output: VecDeque::new(),
             remaining_parts: VecDeque::new(),
             async_output: None,
+            phase: TwoPhaseStage::Idle,
             expr_runtime_pruner: None,
+            two_phase_rf_gate,
+            two_phase_rf: None,
+            two_phase_rf_initialized: false,
             func_ctx,
             block_reader,
             read_block_context,
@@ -131,6 +158,19 @@ impl ReadDataTransform {
             all_true_read_block_context,
             outputs_columns,
         })))
+    }
+
+    fn ensure_two_phase_rf(&mut self) -> Result<()> {
+        if !self.two_phase_rf_initialized && self.context.has_bloom_runtime_filters(self.scan_id) {
+            self.two_phase_rf = TwoPhaseRfPlan::try_create(
+                &self.context,
+                self.scan_id,
+                &self.block_reader,
+                &self.read_block_context,
+            )?;
+            self.two_phase_rf_initialized = true;
+        }
+        Ok(())
     }
 
     fn create_runtime_pruners(&self) -> Result<ExprRuntimePruner> {
@@ -163,6 +203,36 @@ impl ReadDataTransform {
             .map(|meta| &meta.virtual_column_stats);
         RuntimeScanStatistics::new(part_info.columns_stat.as_ref(), virtual_stats)
             .with_row_count(Some(part_info.nums_rows as u64))
+    }
+
+    /// Awaits `fut`, or `None` once runtime filters prune the partition meanwhile.
+    async fn read_with_recheck<F, T>(
+        &self,
+        part_info: &FuseBlockPartInfo,
+        fut: F,
+    ) -> Result<Option<T>>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        if self.runtime_scan_filters.is_empty() {
+            return Ok(Some(fut.await?));
+        }
+        let stats = Self::scan_statistics(part_info);
+        tokio::pin!(fut);
+        loop {
+            // Subscribe before checking so a boundary update cannot be missed.
+            let rechecks = self.runtime_scan_filters.recheck_notified();
+            // `select_all` panics on empty input.
+            debug_assert!(!rechecks.is_empty());
+            if self.runtime_scan_filters.should_prune(stats) {
+                return Ok(None);
+            }
+
+            tokio::select! {
+                result = &mut fut => return Ok(Some(result?)),
+                _ = futures::future::select_all(rechecks) => {}
+            }
+        }
     }
 
     fn classify_parts(&mut self, parts: Vec<PartInfoPtr>) -> Result<()> {
@@ -275,7 +345,7 @@ impl ReadDataTransform {
             self.expr_runtime_pruner = Some(self.create_runtime_pruners()?);
         }
 
-        'parts: while let Some(part) = self.remaining_parts.pop_front() {
+        while let Some(part) = self.remaining_parts.pop_front() {
             let part_info = FuseBlockPartInfo::from_part(&part)?;
             let stats = Self::scan_statistics(part_info);
             if self.runtime_scan_filters.should_prune(stats)
@@ -288,48 +358,54 @@ impl ReadDataTransform {
             {
                 continue;
             }
+            // Runtime filters may arrive after the first partitions.
+            self.ensure_two_phase_rf()?;
             let condition = match self.block_shortcut(&part, part_info, true) {
                 BlockShortcut::Skip => continue,
                 BlockShortcut::Output(block) => return Ok(Some(block)),
                 BlockShortcut::Read(condition) => condition,
             };
 
+            // The groups bound the rows decoded at a time. A granule read neither uses nor
+            // records the condition entry of the block, and evaluates the filter as on any
+            // other block.
+            if let Some(groups) = self.read_block_context.granule_groups(&part, None)? {
+                return Ok(Some(DataBlock::empty_with_meta(
+                    DataSourceWithMeta::create(vec![part], vec![BlockSource::Granule(groups)]),
+                )));
+            }
+
             // A block read whole, where the statistics show the prewhere filter true for every
-            // row, is read without the columns only the filter reads. A granule read evaluates
-            // the filter as on any other block.
-            let read_block_context = self
-                .all_true_read_block_context(part_info)
+            // row, is read without the columns only the filter reads.
+            let all_true_read_block_context = self.all_true_read_block_context(part_info);
+
+            // Phase 1 IO only on `GlobalIORuntime`; CPU decode + RF probe runs in `process()`
+            // via `Event::Sync` on `QueryWorkerPool`.
+            if all_true_read_block_context.is_none()
+                && condition.is_none()
+                && let Some(two_phase) = self.two_phase_rf.as_ref()
+                && two_phase.is_eligible(part_info)
+                && self.two_phase_rf_gate.should_probe()
+            {
+                let rf_ctx = two_phase.rf_read_ctx().clone();
+                if let Some(rf_data) = self
+                    .read_with_recheck(part_info, rf_ctx.read_base_only(part_info))
+                    .await?
+                {
+                    self.phase = TwoPhaseStage::EvalPhase1 { part, rf_data };
+                    return Ok(None);
+                }
+                continue;
+            }
+
+            let read_block_context = all_true_read_block_context
                 .unwrap_or(&self.read_block_context)
                 .clone();
-            let mut source = match self.read_block_context.granule_groups(&part, None)? {
-                // The groups bound the rows decoded at a time. A granule read neither uses
-                // nor records the condition entry of the block.
-                Some(groups) => {
-                    return Ok(Some(DataBlock::empty_with_meta(
-                        DataSourceWithMeta::create(vec![part], vec![BlockSource::Granule(groups)]),
-                    )));
-                }
-                None if self.runtime_scan_filters.is_empty() => {
-                    read_block_context.read_full_data(part.clone()).await?
-                }
-                None => {
-                    let read = read_block_context.read_full_data(part.clone());
-                    tokio::pin!(read);
-                    loop {
-                        // Subscribe before checking so a boundary update cannot be missed.
-                        let rechecks = self.runtime_scan_filters.recheck_notified();
-                        // `select_all` panics on empty input.
-                        debug_assert!(!rechecks.is_empty());
-                        if self.runtime_scan_filters.should_prune(stats) {
-                            continue 'parts;
-                        }
-
-                        tokio::select! {
-                            result = &mut read => break result?,
-                            _ = futures::future::select_all(rechecks) => {}
-                        }
-                    }
-                }
+            let Some(mut source) = self
+                .read_with_recheck(part_info, read_block_context.read_full_data(part.clone()))
+                .await?
+            else {
+                continue;
             };
 
             source.condition = condition;
@@ -364,6 +440,7 @@ impl Processor for ReadDataTransform {
                 self.remaining_parts.clear();
                 self.pending_output.clear();
                 self.async_output = None;
+                self.phase = TwoPhaseStage::Idle;
                 self.input.finish();
                 self.output.finish();
                 return Ok(Event::Finished);
@@ -382,6 +459,12 @@ impl Processor for ReadDataTransform {
             if let Some(block) = self.async_output.take() {
                 self.output.push_data(Ok(block));
                 return Ok(Event::NeedConsume);
+            }
+
+            match &self.phase {
+                TwoPhaseStage::EvalPhase1 { .. } => return Ok(Event::Sync),
+                TwoPhaseStage::ReadPhase2 { .. } => return Ok(Event::Async),
+                TwoPhaseStage::Idle => {}
             }
 
             if !self.remaining_parts.is_empty() {
@@ -409,7 +492,57 @@ impl Processor for ReadDataTransform {
         }
     }
 
+    fn process(&mut self) -> Result<()> {
+        match std::mem::replace(&mut self.phase, TwoPhaseStage::Idle) {
+            TwoPhaseStage::EvalPhase1 { part, rf_data } => {
+                let part_info = FuseBlockPartInfo::from_part(&part)?;
+                let two_phase = self.two_phase_rf.as_mut().ok_or_else(|| {
+                    ErrorCode::Internal("AsyncReadDataTransform missing two_phase_rf plan")
+                })?;
+                if two_phase.eval_phase1(
+                    part_info,
+                    &rf_data,
+                    &self.func_ctx,
+                    &self.two_phase_rf_gate,
+                )? {
+                    self.phase = TwoPhaseStage::ReadPhase2 { part, rf_data };
+                }
+                Ok(())
+            }
+            other => {
+                self.phase = other;
+                Err(ErrorCode::Internal(
+                    "AsyncReadDataTransform invalid sync state",
+                ))
+            }
+        }
+    }
+
     async fn async_process(&mut self) -> Result<()> {
+        if let TwoPhaseStage::ReadPhase2 { part, rf_data } =
+            std::mem::replace(&mut self.phase, TwoPhaseStage::Idle)
+        {
+            let part_info = FuseBlockPartInfo::from_part(&part)?;
+            let remain_ctx = self
+                .two_phase_rf
+                .as_ref()
+                .ok_or_else(|| {
+                    ErrorCode::Internal("AsyncReadDataTransform missing two_phase_rf plan")
+                })?
+                .remain_read_ctx()
+                .clone();
+            if let Some(mut source) = self
+                .read_with_recheck(part_info, remain_ctx.read_full_data(part.clone()))
+                .await?
+            {
+                source.data = BlockReadResult::merge(vec![rf_data, source.data]);
+                self.async_output = Some(DataBlock::empty_with_meta(DataSourceWithMeta::create(
+                    vec![part],
+                    vec![BlockSource::Parquet(source)],
+                )));
+            }
+            return Ok(());
+        }
         self.async_output = self.read_next_remaining_part().await?;
         Ok(())
     }

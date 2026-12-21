@@ -22,7 +22,6 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use ahash::AHashMap;
-use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::gen_mutation_stream_meta;
 use databend_common_catalog::table::Table;
@@ -39,6 +38,7 @@ use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::local_block_meta_serde;
+use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::UInt64Type;
 use databend_common_metrics::storage::*;
@@ -62,6 +62,7 @@ use opendal::Operator;
 
 use crate::FuseTable;
 use crate::io::BlockBuilder;
+use crate::io::BlockReadResult;
 use crate::io::BlockReader;
 use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
@@ -73,8 +74,8 @@ use crate::io::WriteSettings;
 use crate::io::read::bloom::block_filter_reader::BloomBlockFilterReader;
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
+use crate::operations::common::MutationLogs;
 use crate::operations::mutation::SegmentIndex;
-use crate::operations::read_block;
 use crate::operations::replace_into::meta::DeletionByColumn;
 use crate::operations::replace_into::meta::ReplaceIntoOperation;
 use crate::operations::replace_into::meta::UniqueKeyDigest;
@@ -127,13 +128,52 @@ impl ReplaceMutationBatch {
     }
 }
 
+enum ReplaceStep {
+    FetchKeys {
+        deleted_key_hashes: ahash::HashSet<UniqueKeyDigest>,
+        bloom_hashes: Vec<Vec<u64>>,
+    },
+    FilterKeys {
+        deleted_key_hashes: ahash::HashSet<UniqueKeyDigest>,
+        key_read_result: BlockReadResult,
+    },
+    FetchRemain {
+        bitmap: Bitmap,
+        key_data: DataBlock,
+        num_rows: usize,
+        delete_nums: usize,
+    },
+    BuildBlock {
+        bitmap: Bitmap,
+        key_data: DataBlock,
+        remain_read_result: BlockReadResult,
+        num_rows: usize,
+        delete_nums: usize,
+    },
+    Upload {
+        serialized: BlockSerialization,
+        original_rows: usize,
+        logical_deleted_rows: u64,
+    },
+    Done,
+}
+
 pub(crate) struct ReplaceBlockMutationTask {
     context: Arc<AggregationContext>,
     index: BlockMetaIndex,
     block_meta: Arc<BlockMeta>,
-    deleted_key_hashes: ahash::HashSet<UniqueKeyDigest>,
-    bloom_hashes: Vec<Vec<u64>>,
-    batch: Arc<ReplaceMutationBatch>,
+    batch: Option<Arc<ReplaceMutationBatch>>,
+    step: ReplaceStep,
+}
+
+impl Drop for ReplaceBlockMutationTask {
+    fn drop(&mut self) {
+        if matches!(self.step, ReplaceStep::Done)
+            && let Some(batch) = self.batch.take()
+        {
+            batch.complete();
+        }
+    }
 }
 
 impl Debug for ReplaceBlockMutationTask {
@@ -147,31 +187,6 @@ local_block_meta_serde!(ReplaceBlockMutationTask);
 #[typetag::serde(name = "replace_block_mutation_task")]
 impl BlockMetaInfo for ReplaceBlockMutationTask {}
 
-pub(crate) enum PreparedReplaceMutation {
-    Log {
-        entry: MutationLogEntry,
-        logical_deleted_rows: u64,
-    },
-    Rewrite {
-        context: Arc<AggregationContext>,
-        index: BlockMetaIndex,
-        block: DataBlock,
-        origin_stats: Option<databend_storages_common_table_meta::meta::ClusterStatistics>,
-        original_rows: usize,
-        logical_deleted_rows: u64,
-    },
-}
-
-pub(crate) struct ReplaceBatchCompletion(Option<Arc<ReplaceMutationBatch>>);
-
-impl ReplaceBatchCompletion {
-    pub(crate) fn complete(mut self) {
-        if let Some(batch) = self.0.take() {
-            batch.complete();
-        }
-    }
-}
-
 impl ReplaceBlockMutationTask {
     pub(crate) fn try_from(data: DataBlock) -> Result<Self> {
         let meta = data
@@ -182,59 +197,237 @@ impl ReplaceBlockMutationTask {
         })
     }
 
-    pub(crate) async fn prepare(
-        self,
-    ) -> Result<(Option<PreparedReplaceMutation>, ReplaceBatchCompletion)> {
-        let completion = ReplaceBatchCompletion(Some(self.batch));
-        let keys = (self.deleted_key_hashes, self.bloom_hashes);
-        let mutation = self
-            .context
-            .apply_deletion_to_data_block(self.index, &self.block_meta, &keys)
-            .await?;
-        Ok((mutation, completion))
+    pub(crate) fn is_done(&self) -> bool {
+        matches!(self.step, ReplaceStep::Done)
     }
-}
 
-impl PreparedReplaceMutation {
-    pub(crate) async fn finish(self) -> Result<(MutationLogEntry, u64)> {
-        match self {
-            Self::Log {
-                entry,
-                logical_deleted_rows,
-            } => Ok((entry, logical_deleted_rows)),
-            Self::Rewrite {
-                context,
-                index,
-                block,
-                origin_stats,
+    pub(crate) fn is_sync(&self) -> bool {
+        matches!(
+            self.step,
+            ReplaceStep::FilterKeys { .. } | ReplaceStep::BuildBlock { .. }
+        )
+    }
+
+    /// Runs the current async I/O stage on `GlobalIORuntime`.
+    #[async_backtrace::framed]
+    pub(crate) async fn step_async(&mut self) -> Result<Option<MutationLogs>> {
+        match std::mem::replace(&mut self.step, ReplaceStep::Done) {
+            ReplaceStep::FetchKeys {
+                deleted_key_hashes,
+                bloom_hashes,
+            } => {
+                info!(
+                    "apply delete to segment idx {}, block idx {}, num of deletion key hashes: {}",
+                    self.index.segment_idx,
+                    self.index.block_idx,
+                    deleted_key_hashes.len()
+                );
+                if self.block_meta.row_count == 0 {
+                    return Ok(None);
+                }
+                if self
+                    .context
+                    .apply_bloom_pruning(
+                        &self.block_meta,
+                        &bloom_hashes,
+                        &self.context.bloom_filter_column_indexes,
+                    )
+                    .await
+                {
+                    metrics_inc_replace_block_number_bloom_pruned(1);
+                    return Ok(None);
+                }
+                let key_read_result = self
+                    .context
+                    .key_column_reader
+                    .read_files_by_merge_io(
+                        &self.context.read_settings,
+                        &self.block_meta.data_files(),
+                        &None,
+                    )
+                    .await?;
+                self.step = ReplaceStep::FilterKeys {
+                    deleted_key_hashes,
+                    key_read_result,
+                };
+                Ok(None)
+            }
+            ReplaceStep::FetchRemain {
+                bitmap,
+                key_data,
+                num_rows,
+                delete_nums,
+            } => {
+                let reader = self.context.remain_column_reader.as_ref().ok_or_else(|| {
+                    ErrorCode::Internal("replace into task missing remain_column_reader")
+                })?;
+                metrics_inc_replace_block_number_totally_loaded(1);
+                metrics_inc_replace_row_number_totally_loaded(self.block_meta.row_count);
+                let remain_read_result = reader
+                    .read_files_by_merge_io(
+                        &self.context.read_settings,
+                        &self.block_meta.data_files(),
+                        &None,
+                    )
+                    .await?;
+                self.step = ReplaceStep::BuildBlock {
+                    bitmap,
+                    key_data,
+                    remain_read_result,
+                    num_rows,
+                    delete_nums,
+                };
+                Ok(None)
+            }
+            ReplaceStep::Upload {
+                serialized,
                 original_rows,
                 logical_deleted_rows,
             } => {
-                let serialized = context.block_builder.build(block, |block, generator| {
-                    generator.gen_with_origin_stats(block, origin_stats.clone())
-                })?;
                 let extended_block_meta = match serialized {
                     BlockSerialization::Pending(pending) => {
-                        BlockWriter::write_down(&context.block_builder.operator, pending).await?
+                        BlockWriter::write_down(&self.context.data_accessor, pending).await?
                     }
                     BlockSerialization::Written(meta) => meta,
                 };
                 metrics_inc_replace_block_number_write(1);
                 metrics_inc_replace_row_number_write(extended_block_meta.block_meta.row_count);
                 metrics_inc_replace_replaced_blocks_rows(original_rows as u64);
-                Ok((
-                    MutationLogEntry::ReplacedBlock {
-                        index,
+                Ok(Some(MutationLogs {
+                    entries: vec![MutationLogEntry::ReplacedBlock {
+                        index: self.index.clone(),
                         block_meta: Arc::new(extended_block_meta),
-                    },
+                    }],
+                    logical_updated_rows: 0,
                     logical_deleted_rows,
-                ))
+                }))
+            }
+            other => {
+                self.step = other;
+                Err(ErrorCode::Internal("replace block task has no async step"))
             }
         }
     }
 
-    pub(crate) fn needs_build(&self) -> bool {
-        matches!(self, Self::Rewrite { .. })
+    /// Runs the current synchronous CPU stage on the calling pipeline worker.
+    pub(crate) fn step_sync(&mut self) -> Result<Option<MutationLogs>> {
+        match std::mem::replace(&mut self.step, ReplaceStep::Done) {
+            ReplaceStep::FilterKeys {
+                deleted_key_hashes,
+                key_read_result,
+            } => {
+                let key_columns_data = self.context.key_column_reader.deserialize_files(
+                    self.block_meta.row_count as usize,
+                    &self.block_meta.data_files(),
+                    key_read_result.columns_chunks()?,
+                    &self.context.write_settings.storage_format,
+                )?;
+                let num_rows = key_columns_data.num_rows();
+                let mut columns = Vec::with_capacity(self.context.on_conflict_fields.len());
+                for field in 0..self.context.on_conflict_fields.len() {
+                    let entry_value = key_columns_data
+                        .columns()
+                        .get(field)
+                        .ok_or_else(|| {
+                            ErrorCode::Internal(format!(
+                                "unexpected, block entry (index {}) not found. segment index {}, block index {}",
+                                field, self.index.segment_idx, self.index.block_idx
+                            ))
+                        })?
+                        .value();
+                    columns.push(entry_value);
+                }
+                let columns: Vec<_> = columns.iter().collect();
+                let mut bitmap = MutableBitmap::new();
+                for row in 0..num_rows {
+                    if let Some(hash) = row_hash_of_columns(&columns, row)? {
+                        bitmap.push(!deleted_key_hashes.contains(&hash));
+                    } else {
+                        bitmap.push(true);
+                    }
+                }
+                let delete_nums = bitmap.null_count();
+                info!("number of row deleted: {}", delete_nums);
+                if delete_nums == 0 {
+                    info!("nothing deleted");
+                    metrics_inc_replace_block_of_zero_row_deleted(1);
+                    return Ok(None);
+                }
+                if delete_nums == self.block_meta.row_count as usize {
+                    info!("whole block deletion");
+                    metrics_inc_replace_whole_block_deletion(1);
+                    metrics_inc_replace_deleted_blocks_rows(num_rows as u64);
+                    return Ok(Some(MutationLogs {
+                        entries: vec![MutationLogEntry::DeletedBlock {
+                            index: self.index.clone(),
+                        }],
+                        logical_updated_rows: 0,
+                        logical_deleted_rows: delete_nums as u64,
+                    }));
+                }
+                let bitmap: Bitmap = bitmap.into();
+                let key_data = key_columns_data.filter_with_bitmap(&bitmap)?;
+                if self.context.remain_column_reader.is_some() {
+                    self.step = ReplaceStep::FetchRemain {
+                        bitmap,
+                        key_data,
+                        num_rows,
+                        delete_nums,
+                    };
+                } else {
+                    self.step = self.context.build_upload_step(
+                        &self.block_meta,
+                        key_data,
+                        &bitmap,
+                        num_rows,
+                        delete_nums,
+                    )?;
+                }
+                Ok(None)
+            }
+            ReplaceStep::BuildBlock {
+                bitmap,
+                mut key_data,
+                remain_read_result,
+                num_rows,
+                delete_nums,
+            } => {
+                let reader = self.context.remain_column_reader.as_ref().ok_or_else(|| {
+                    ErrorCode::Internal("replace into task missing remain_column_reader")
+                })?;
+                let remain_data = reader.deserialize_files(
+                    self.block_meta.row_count as usize,
+                    &self.block_meta.data_files(),
+                    remain_read_result.columns_chunks()?,
+                    &self.context.write_settings.storage_format,
+                )?;
+                key_data.merge_block(remain_data.filter_with_bitmap(&bitmap)?);
+                let col_indexes: Vec<_> = self
+                    .context
+                    .on_conflict_fields
+                    .iter()
+                    .map(|f| f.field_index)
+                    .chain(self.context.remain_column_field_ids.iter().copied())
+                    .collect();
+                let mut projection: Vec<_> = (0..col_indexes.len()).collect();
+                projection.sort_by_key(|&i| col_indexes[i]);
+                let func_ctx = self.context.block_builder.ctx.get_function_context()?;
+                let new_block =
+                    BlockOperator::Project { projection }.execute(&func_ctx, key_data)?;
+                self.step = self.context.build_upload_step(
+                    &self.block_meta,
+                    new_block,
+                    &bitmap,
+                    num_rows,
+                    delete_nums,
+                )?;
+                Ok(None)
+            }
+            other => {
+                self.step = other;
+                Err(ErrorCode::Internal("replace block task has no sync step"))
+            }
+        }
     }
 }
 
@@ -531,9 +724,11 @@ impl ReplaceIntoOperationAggregator {
                     context: self.aggregation_ctx.clone(),
                     index,
                     block_meta,
-                    deleted_key_hashes,
-                    bloom_hashes,
-                    batch: batch.clone(),
+                    batch: Some(batch.clone()),
+                    step: ReplaceStep::FetchKeys {
+                        deleted_key_hashes,
+                        bloom_hashes,
+                    },
                 }))
             })
             .collect())
@@ -541,157 +736,34 @@ impl ReplaceIntoOperationAggregator {
 }
 
 impl AggregationContext {
-    #[async_backtrace::framed]
-    async fn apply_deletion_to_data_block(
-        self: &Arc<Self>,
-        index: BlockMetaIndex,
+    fn build_upload_step(
+        &self,
         block_meta: &BlockMeta,
-        deleted_key_hashes: &(ahash::HashSet<UniqueKeyDigest>, Vec<Vec<u64>>),
-    ) -> Result<Option<PreparedReplaceMutation>> {
-        let (deleted_key_hashes, bloom_hashes) = deleted_key_hashes;
-        info!(
-            "apply delete to segment idx {}, block idx {}, num of deletion key hashes: {}",
-            index.segment_idx,
-            index.block_idx,
-            deleted_key_hashes.len()
-        );
-
-        if block_meta.row_count == 0 {
-            return Ok(None);
-        }
-
-        // apply bloom filter pruning if possible
-        let pruned = self
-            .apply_bloom_pruning(block_meta, bloom_hashes, &self.bloom_filter_column_indexes)
-            .await;
-
-        if pruned {
-            // skip this block
-            metrics_inc_replace_block_number_bloom_pruned(1);
-            return Ok(None);
-        }
-
-        let key_columns_data = read_block(
-            self.write_settings.storage_format,
-            &self.key_column_reader,
-            block_meta,
-            &self.read_settings,
-        )
-        .await?;
-
-        let num_rows = key_columns_data.num_rows();
-
-        let on_conflict_fields = &self.on_conflict_fields;
-        let mut columns = Vec::with_capacity(on_conflict_fields.len());
-        for (field, _) in on_conflict_fields.iter().enumerate() {
-            let on_conflict_field_index = field;
-            let entry_value = key_columns_data
-                .columns()
-                .get(on_conflict_field_index)
-                .ok_or_else(|| {
-                    ErrorCode::Internal(format!(
-                        "unexpected, block entry (index {}) not found. segment index {}, block index {}",
-                        on_conflict_field_index, index.segment_idx, index.block_idx
-                    ))
-                })?
-                .value();
-            columns.push(entry_value);
-        }
-        let columns: Vec<_> = columns.iter().collect();
-
-        let mut bitmap = MutableBitmap::new();
-        for row in 0..num_rows {
-            if let Some(hash) = row_hash_of_columns(&columns, row)? {
-                // some row hash means on-conflict columns of this row contains non-null values
-                // let's check it out
-                bitmap.push(!deleted_key_hashes.contains(&hash));
-            } else {
-                // otherwise, keep this row
-                bitmap.push(true);
-            }
-        }
-
-        let delete_nums = bitmap.null_count();
-        info!("number of row deleted: {}", delete_nums);
-
-        // shortcut: nothing to be deleted
-        if delete_nums == 0 {
-            info!("nothing deleted");
-            metrics_inc_replace_block_of_zero_row_deleted(1);
-            // nothing to be deleted
-            return Ok(None);
-        }
-
-        // shortcut: whole block deletion
-        if delete_nums == block_meta.row_count as usize {
-            info!("whole block deletion");
-            metrics_inc_replace_whole_block_deletion(1);
-            metrics_inc_replace_deleted_blocks_rows(num_rows as u64);
-            // whole block deletion
-            // NOTE that if deletion marker is enabled, check the real meaning of `row_count`
-            return Ok(Some(PreparedReplaceMutation::Log {
-                entry: MutationLogEntry::DeletedBlock { index },
-                logical_deleted_rows: delete_nums as u64,
-            }));
-        }
-
-        let bitmap = bitmap.into();
-        let mut key_columns_data_after_deletion = key_columns_data.filter_with_bitmap(&bitmap)?;
-
-        let mut new_block = match &self.remain_column_reader {
-            None => key_columns_data_after_deletion,
-            Some(remain_columns_reader) => {
-                metrics_inc_replace_block_number_totally_loaded(1);
-                metrics_inc_replace_row_number_totally_loaded(block_meta.row_count);
-
-                // read the remaining columns
-                let remain_columns_data =
-                    self.read_block(remain_columns_reader, block_meta).await?;
-
-                // remove the deleted rows
-                let remain_columns_data_after_deletion =
-                    remain_columns_data.filter_with_bitmap(&bitmap)?;
-
-                // merge the remaining columns
-                key_columns_data_after_deletion.merge_block(remain_columns_data_after_deletion);
-
-                // resort the block
-                let col_indexes = self
-                    .on_conflict_fields
-                    .iter()
-                    .map(|f| f.field_index)
-                    .chain(self.remain_column_field_ids.iter().copied())
-                    .collect::<Vec<_>>();
-                let mut projection = (0..col_indexes.len()).collect::<Vec<_>>();
-                projection.sort_by_key(|&i| col_indexes[i]);
-                let func_ctx = self.block_builder.ctx.get_function_context()?;
-                BlockOperator::Project { projection }
-                    .execute(&func_ctx, key_columns_data_after_deletion)?
-            }
-        };
-
+        mut new_block: DataBlock,
+        bitmap: &Bitmap,
+        num_rows: usize,
+        delete_nums: usize,
+    ) -> Result<ReplaceStep> {
         if let Some(stream_ctx) = &self.stream_ctx {
-            // generate row id column
-            let mut row_ids = Vec::with_capacity(num_rows);
-            for i in 0..num_rows {
-                row_ids.push(i as u64);
-            }
+            let row_ids: Vec<u64> = (0..num_rows as u64).collect();
             let row_num =
-                Column::filter(&UInt64Type::from_data(row_ids), &bitmap).wrap_nullable(None);
+                Column::filter(&UInt64Type::from_data(row_ids), bitmap).wrap_nullable(None);
             new_block.add_column(row_num);
 
             let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0, 0)?;
             new_block = stream_ctx.apply(new_block, &stream_meta)?;
         }
 
-        Ok(Some(PreparedReplaceMutation::Rewrite {
-            context: self.clone(),
-            index,
-            block: new_block,
-            origin_stats: block_meta.cluster_stats.clone(),
+        let origin_stats = block_meta.cluster_stats.clone();
+        let serialized = self.block_builder.build(new_block, |block, generator| {
+            generator.gen_with_origin_stats(block, origin_stats.clone())
+        })?;
+
+        Ok(ReplaceStep::Upload {
+            serialized,
             original_rows: num_rows,
             logical_deleted_rows: delete_nums as u64,
-        }))
+        })
     }
 
     /// Whether a segment may hold the keys, by its summary.
@@ -751,35 +823,6 @@ impl AggregationContext {
             // if column range index does not exist, assume overlapped
             None => true,
         }
-    }
-
-    async fn read_block(&self, reader: &BlockReader, block_meta: &BlockMeta) -> Result<DataBlock> {
-        let merged_io_read_result = reader
-            .read_files_by_merge_io(&self.read_settings, &block_meta.data_files(), &None)
-            .await?;
-
-        // deserialize block data
-        // cpu intensive task, send them to dedicated thread pool
-        let storage_format = self.write_settings.storage_format;
-        let block_meta_ptr = block_meta.clone();
-        let reader = reader.clone();
-        GlobalIORuntime::instance()
-            .spawn(async move {
-                let column_chunks = merged_io_read_result.columns_chunks()?;
-                reader.deserialize_files(
-                    block_meta_ptr.row_count as usize,
-                    &block_meta_ptr.data_files(),
-                    column_chunks,
-                    &storage_format,
-                )
-            })
-            .await
-            .map_err(|e| {
-                ErrorCode::Internal(
-                    "unexpected, failed to join aggregation context read block tasks for replace into.",
-                )
-                    .add_message_back(e.to_string())
-            })?
     }
 
     // return true if the block is pruned, otherwise false

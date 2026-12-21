@@ -31,6 +31,7 @@ use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
 use crate::plans::BoundColumnRef;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 
@@ -146,7 +147,9 @@ impl Rule for RuleSplitGroupedCountDistinct {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let agg: Aggregate = s_expr.plan().clone().try_into()?;
+        let RelOperator::Aggregate(agg) = s_expr.plan() else {
+            return Ok(());
+        };
         if agg.grouping_sets.is_some() || agg.rank_limit.is_some() {
             return Ok(());
         }
@@ -265,13 +268,16 @@ impl Rule for RuleSplitGroupedCountDistinct {
         let count = Aggregate {
             group_items: agg.group_items.clone(),
             aggregate_functions: outer_aggs,
-            ..agg
+            from_distinct: agg.from_distinct,
+            rank_limit: agg.rank_limit.clone(),
+            grouping_sets: agg.grouping_sets.clone(),
+            adaptive_topk_count: agg.adaptive_topk_count,
         };
         state.add_result(SExpr::create_unary(
             Arc::new(count.into()),
             Arc::new(SExpr::create_unary(
                 Arc::new(pairs.into()),
-                Arc::new(s_expr.child(0)?.clone()),
+                s_expr.unary_child_arc(),
             )),
         ));
         Ok(())

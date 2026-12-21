@@ -36,6 +36,7 @@ use databend_common_expression::FunctionCall;
 use databend_common_expression::Scalar;
 use databend_common_expression::Symbol;
 use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::infer_table_schema;
 use databend_common_expression::types::DataType;
@@ -354,11 +355,29 @@ pub fn parse_computed_expr(
     schema: DataSchemaRef,
     sql: &str,
 ) -> Result<Expr<ColumnBinding>> {
+    let table_schema = infer_table_schema(&schema)?;
+    let settings = ctx.get_settings();
+    let name_resolution_ctx = NameResolutionContext::try_from(settings.as_ref())?;
+    let sql_dialect = settings.get_sql_dialect()?;
+    parse_computed_expr_with_table_schema(
+        ctx,
+        &table_schema,
+        sql,
+        &name_resolution_ctx,
+        sql_dialect,
+    )
+}
+
+fn parse_computed_expr_with_table_schema(
+    ctx: Arc<dyn TableContext>,
+    table_schema: &TableSchema,
+    sql: &str,
+    name_resolution_ctx: &NameResolutionContext,
+    sql_dialect: Dialect,
+) -> Result<Expr<ColumnBinding>> {
     let mut bind_context = BindContext::new();
     let mut metadata = Metadata::default();
-    let table_schema = infer_table_schema(&schema)?;
-    for (index, field) in schema.fields().iter().enumerate() {
-        let table_field = table_schema.field(index);
+    for (index, table_field) in table_schema.fields().iter().enumerate() {
         let column_index = metadata.add_base_table_column(
             table_field.name().clone(),
             table_field.data_type().clone(),
@@ -369,28 +388,25 @@ pub fn parse_computed_expr(
             None,
         );
         let column = ColumnBindingBuilder::new(
-            field.name().clone(),
+            table_field.name().clone(),
             column_index,
-            Box::new(field.data_type().clone()),
+            Box::new(DataType::from(table_field.data_type())),
             Visibility::Visible,
         )
         .build();
         bind_context.add_column_binding(column);
     }
 
-    let settings = ctx.get_settings();
-    let name_resolution_ctx = NameResolutionContext::try_from(settings.as_ref())?;
     let mut type_checker = TypeChecker::try_create(
         &mut bind_context,
         ctx,
-        &name_resolution_ctx,
+        name_resolution_ctx,
         Arc::new(RwLock::new(metadata)),
         &[],
         false,
     )?;
 
     let tokens = tokenize_sql(sql)?;
-    let sql_dialect = settings.get_sql_dialect()?;
     let mut asts = parse_comma_separated_exprs(&tokens, sql_dialect)?;
     if asts.len() != 1 {
         return Err(ErrorCode::BadDataValueType(format!(
@@ -413,6 +429,23 @@ pub fn parse_computed_field_index_expr(
         .project_column_ref(|binding| Ok(binding.index.as_field_index()))
 }
 
+/// Parses a persisted computed-column expression directly against `table_schema`, preserving
+/// named tuple fields and using the canonical persisted dialect regardless of reader session.
+pub fn parse_computed_table_field_index_expr(
+    ctx: Arc<dyn TableContext>,
+    table_schema: &TableSchema,
+    sql: &str,
+) -> Result<Expr<FieldIndex>> {
+    parse_computed_expr_with_table_schema(
+        ctx,
+        table_schema,
+        sql,
+        &NameResolutionContext::preserve_identifier_case(),
+        Dialect::default(),
+    )?
+    .project_column_ref(|binding| Ok(binding.index.as_field_index()))
+}
+
 pub fn parse_computed_expr_to_string(
     ctx: Arc<dyn TableContext>,
     table_schema: TableSchemaRef,
@@ -422,6 +455,10 @@ pub fn parse_computed_expr_to_string(
     let mut bind_context = BindContext::new();
     let mut metadata = Metadata::default();
     for field in table_schema.fields().iter() {
+        // ALTER TABLE supplies the full schema. Only expose base columns, as in CREATE TABLE.
+        if field.computed_expr().is_some() {
+            continue;
+        }
         let column_index = metadata.add_base_table_column(
             field.name().clone(),
             field.data_type().clone(),
@@ -642,6 +679,52 @@ pub fn analyze_cluster_keys(
 
     let cluster_by_str = format!("({})", cluster_keys.join(", "));
     Ok((cluster_by_str, exprs))
+}
+
+/// `expr`, over the fields of `table_schema`, with each virtual computed field replaced by its
+/// expression, cast to the field type.
+pub fn inline_virtual_computed_fields(
+    ctx: Arc<dyn TableContext>,
+    table_schema: &TableSchema,
+    expr: Expr<FieldIndex>,
+) -> Result<Expr<FieldIndex>> {
+    struct Inliner<'a> {
+        ctx: Arc<dyn TableContext>,
+        table_schema: &'a TableSchema,
+    }
+
+    impl databend_common_expression::ExprVisitor<FieldIndex> for Inliner<'_> {
+        type Error = ErrorCode;
+
+        fn enter_column_ref(
+            &mut self,
+            column: &databend_common_expression::ColumnRef<FieldIndex>,
+        ) -> Result<Option<Expr<FieldIndex>>> {
+            let field = self.table_schema.field(column.id);
+            let Some(ComputedExpr::Virtual(sql)) = field.computed_expr() else {
+                return Ok(None);
+            };
+            let data_schema = Arc::new(databend_common_expression::DataSchema::from(
+                self.table_schema,
+            ));
+            let expr = parse_computed_field_index_expr(self.ctx.clone(), data_schema, sql)?;
+            let expr = databend_common_expression::type_check::check_cast(
+                column.span,
+                false,
+                expr,
+                &column.data_type,
+                &BUILTIN_FUNCTIONS,
+            )?;
+            Ok(Some(
+                databend_common_expression::visit_expr(&expr, self)?.unwrap_or(expr),
+            ))
+        }
+    }
+
+    Ok(
+        databend_common_expression::visit_expr(&expr, &mut Inliner { ctx, table_schema })?
+            .unwrap_or(expr),
+    )
 }
 
 /// Re-validate a persisted TTL expression against `table_meta`'s current schema.

@@ -20,7 +20,6 @@ use std::fmt::Display;
 use std::hash::DefaultHasher;
 use std::hash::Hasher;
 use std::ops::ControlFlow;
-use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -1174,8 +1173,8 @@ impl BloomIndexBuilder {
                 }
             };
 
-            let column = BloomIndex::calculate_digest_by_type(&data_type, &column)?;
-            index_column.builder.add_digests(column.deref());
+            let digests = BloomIndex::calculate_digest_by_type(&data_type, &column)?;
+            index_column.builder.add_owned_digests(digests);
         }
         for index_column in self.ngram_columns.iter_mut() {
             let field_type = &block.data_type(index_column.index);
@@ -1253,7 +1252,7 @@ impl BloomIndexBuilder {
             };
             index_column.threshold.update(&column);
             let digests = BloomIndex::calculate_digest_by_type(&data_type, &column)?;
-            index_column.builder.add_digests(digests.deref());
+            index_column.builder.add_owned_digests(digests);
         }
         bloom_keys_to_remove.sort_unstable_by(|a, b| b.cmp(a));
         for index in bloom_keys_to_remove {

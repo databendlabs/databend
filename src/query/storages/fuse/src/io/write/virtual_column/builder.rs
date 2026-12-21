@@ -54,10 +54,12 @@ use databend_storages_common_table_meta::meta::DraftVirtualColumnMeta;
 use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
+use log::debug;
 use log::info;
 use parquet::file::metadata::KeyValue;
 use parquet::file::metadata::ParquetMetaData;
@@ -567,15 +569,35 @@ impl VirtualColumnBuilder {
         location: &Location,
     ) -> Result<VirtualColumnState> {
         // Standalone refresh cannot change the immutable parent offsets file.
-        self.finalize_with_granules(write_settings, location, None)
+        self.finalize_with_granules(write_settings, location, None, None, None)
+    }
+
+    #[async_backtrace::framed]
+    pub fn finalize_for_table(
+        &mut self,
+        write_settings: &WriteSettings,
+        location: &Location,
+        location_generator: &TableMetaLocationGenerator,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
+    ) -> Result<VirtualColumnState> {
+        self.finalize_with_granules(
+            write_settings,
+            location,
+            Some(location_generator),
+            table_meta_timestamps,
+            None,
+        )
     }
 
     /// Writes the virtual columns with data pages aligned to granules of `granule_rows` rows,
     /// and returns their offsets as granule marks; `None` writes them without granules.
+    /// With `location_generator`, the virtual block is named under the table prefix.
     pub(crate) fn finalize_with_granules(
         &mut self,
         write_settings: &WriteSettings,
         location: &Location,
+        location_generator: Option<&TableMetaLocationGenerator>,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
         granule_rows: Option<usize>,
     ) -> Result<VirtualColumnState> {
         let source_count = self.variant_fields.len();
@@ -596,7 +618,7 @@ impl VirtualColumnBuilder {
             .sum();
 
         if total_rows == 0 || extracted_value_count == 0 {
-            info!(
+            debug!(
                 "No virtual column data generated for block {}: rows={}, variant_fields={}, extracted_paths={}",
                 location.0,
                 total_rows,
@@ -616,7 +638,7 @@ impl VirtualColumnBuilder {
                 granule_marks: vec![],
                 draft_virtual_block_meta: DraftVirtualBlockMeta {
                     virtual_columns: None,
-                    path_statistics: (!path_statistics.is_empty()).then_some(path_statistics),
+                    path_statistics: Some(path_statistics),
                 },
             });
         }
@@ -838,8 +860,10 @@ impl VirtualColumnBuilder {
             metadata: file_meta,
             page_layout,
         } = writer.finish_plain()?;
-        let virtual_column_location =
-            TableMetaLocationGenerator::gen_virtual_block_location(&location.0);
+        let virtual_column_location = match location_generator {
+            Some(generator) => generator.gen_table_virtual_block_location(table_meta_timestamps),
+            None => TableMetaLocationGenerator::gen_virtual_block_location(&location.0),
+        };
         let granule_marks = match granule_rows {
             Some(rows) => virtual_offset_marks(
                 rows,
@@ -1543,7 +1567,7 @@ mod tests {
         };
         let location = ("table/_b/block.parquet".to_string(), 0);
         let state = builder
-            .finalize_with_granules(&settings, &location, Some(2))
+            .finalize_with_granules(&settings, &location, None, None, Some(2))
             .unwrap();
         let virtual_location = &state
             .draft_virtual_block_meta

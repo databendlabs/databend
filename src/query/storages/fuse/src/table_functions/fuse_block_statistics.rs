@@ -115,10 +115,9 @@ impl TableMetaFunc for FuseBlockStatistics {
                         .spatial_stats
                         .as_ref()
                         .map(|stats| stats.iter().collect::<BTreeMap<_, _>>());
-                    let vector_stats = block
-                        .vector_stats
-                        .as_ref()
-                        .map(|stats| stats.iter().collect::<BTreeMap<_, _>>());
+                    let vector_stats = block.all_vector_column_statistics();
+                    let vector_stats = (!vector_stats.is_empty())
+                        .then(|| vector_stats.into_iter().collect::<BTreeMap<_, _>>());
 
                     for (column_id, column_stat) in col_stats {
                         let Ok(field) = schema.field_of_column_id(*column_id) else {

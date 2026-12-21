@@ -40,6 +40,7 @@ use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::Versioned;
 use futures::future::try_join_all;
 use log::debug;
@@ -73,6 +74,7 @@ pub struct WriteTableIndexTransform {
     ctx: Arc<dyn TableContext>,
     operator: Operator,
     locations: TableMetaLocationGenerator,
+    table_meta_timestamps: TableMetaTimestamps,
     active_vector_versions: BTreeMap<String, String>,
     processed: Arc<AtomicUsize>,
     total_blocks: usize,
@@ -197,6 +199,7 @@ impl WriteTableIndexTransform {
         ctx: Arc<dyn TableContext>,
         operator: Operator,
         locations: TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
         active_vector_versions: BTreeMap<String, String>,
         processed: Arc<AtomicUsize>,
         total_blocks: usize,
@@ -205,6 +208,7 @@ impl WriteTableIndexTransform {
             ctx,
             operator,
             locations,
+            table_meta_timestamps,
             active_vector_versions,
             processed,
             total_blocks,
@@ -230,7 +234,7 @@ impl WriteTableIndexTransform {
         metas.retain(|meta| {
             self.active_vector_versions.get(&meta.index_name) == Some(&meta.index_version)
         });
-        let mut stats = block.vector_stats.take().unwrap_or_default();
+        let mut stats = block.all_vector_column_statistics();
         for result in results {
             for meta in result.metas {
                 metas.retain(|old| old.index_name != meta.index_name);
@@ -261,7 +265,7 @@ impl WriteTableIndexTransform {
             + if keep_legacy { legacy_size } else { 0 };
         block.vector_index_size = (total != 0).then_some(total);
         block.vector_index_metas = Some(metas);
-        block.vector_stats = (!stats.is_empty()).then_some(stats);
+        block.set_vector_column_statistics((!stats.is_empty()).then_some(stats));
         Ok(())
     }
 
@@ -441,7 +445,9 @@ impl WriteTableIndexTransform {
         } else {
             Some(SpatialIndexBuilder::serialize_spatial_index(
                 result,
-                &self.locations.block_spatial_index_location(),
+                &self
+                    .locations
+                    .block_spatial_index_location(self.table_meta_timestamps),
             )?)
         };
         block.spatial_index_size = state.as_ref().map(|state| state.size);

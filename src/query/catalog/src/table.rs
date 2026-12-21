@@ -482,6 +482,24 @@ pub trait Table: Sync + Send {
         Ok(0)
     }
 
+    async fn remove_vector_index_files(
+        &self,
+        _ctx: Arc<dyn TableContext>,
+        _index_version: String,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Returns `(removed_files, complete)` where `complete` is `false` if any
+    /// unexpired spatial index objects were skipped due to `before_timestamp`.
+    async fn remove_spatial_index_files(
+        &self,
+        _ctx: Arc<dyn TableContext>,
+        _before_timestamp: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        Ok((0, true))
+    }
+
     fn is_column_oriented(&self) -> bool {
         false
     }
@@ -607,6 +625,13 @@ pub trait ColumnStatisticsProvider: Send {
     fn stats_num_rows(&self) -> Option<u64>;
 
     fn average_size(&self, _column_id: ColumnId) -> Option<u64>;
+
+    /// Returns the exact sum of the non-NULL values of a top-level integer or
+    /// Decimal column over all the rows of the table, typed as `sum` returns it
+    /// without the Nullable wrapper, if known.
+    fn column_sum(&self, _column_id: ColumnId) -> Option<Scalar> {
+        None
+    }
 
     // return histogram if any
     fn histogram(&self, _column_id: ColumnId) -> Option<Histogram> {

@@ -21,10 +21,8 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::stat_distribution::NdvEstimate;
 use databend_common_expression::stat_distribution::StatCardinality;
 use databend_common_expression::stat_distribution::StatCount;
-use databend_common_expression::type_check::common_super_type;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_statistics::BorrowedHistogram;
 use databend_common_statistics::Histogram;
 use databend_common_statistics::NumericHistogramType;
@@ -38,6 +36,7 @@ use super::SelectivityVisitor;
 use crate::Symbol;
 use crate::optimizer::ir::Statistics;
 use crate::plans::EvalScalar;
+use crate::plans::JoinKeyType;
 use crate::plans::ScalarExpr;
 
 /// A histogram that retains fewer than this fraction of its distinct values
@@ -475,10 +474,9 @@ fn numeric_join_return_type(
     left_type: &DataType,
     right_type: &DataType,
 ) -> Option<NumericHistogramType> {
-    let cast_rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
-    let return_type = common_super_type(left_type.clone(), right_type.clone(), cast_rules)?;
+    let key_type = JoinKeyType::equality(left_type, right_type)?;
 
-    match return_type.remove_nullable() {
+    match key_type.compare_type().remove_nullable() {
         DataType::Number(number) if number.is_float() => Some(NumericHistogramType::Float),
         DataType::Number(number) if number.is_signed() => Some(NumericHistogramType::Int),
         DataType::Number(

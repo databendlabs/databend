@@ -24,7 +24,7 @@ use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::Limit;
 use crate::plans::RelOp;
-use crate::plans::UnionAll;
+use crate::plans::RelOperator;
 
 pub struct RulePushDownLimitUnion {
     id: RuleID,
@@ -57,9 +57,10 @@ impl Rule for RulePushDownLimitUnion {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let limit: Limit = s_expr.plan().clone().try_into()?;
+        let RelOperator::Limit(limit) = s_expr.plan() else {
+            return Ok(());
+        };
         let union_s_expr = s_expr.child(0)?;
-        let union: UnionAll = union_s_expr.plan().clone().try_into()?;
 
         if limit.limit.is_none() {
             return Ok(());
@@ -76,26 +77,22 @@ impl Rule for RulePushDownLimitUnion {
             lazy_columns: Default::default(),
         };
 
-        // Push down new_limit to union children
-        let mut union_left_child = union_s_expr.child(0)?.clone();
-        let mut union_right_child = union_s_expr.child(1)?.clone();
-
         // Add limit to union children
-        union_left_child = SExpr::create_unary(
+        let union_left_child = SExpr::create_unary(
             Arc::new(new_limit.clone().into()),
-            Arc::new(union_left_child),
+            union_s_expr.left_child_arc(),
         );
-        union_right_child =
-            SExpr::create_unary(Arc::new(new_limit.into()), Arc::new(union_right_child));
+        let union_right_child =
+            SExpr::create_unary(Arc::new(new_limit.into()), union_s_expr.right_child_arc());
 
-        let mut result = SExpr::create_binary(
-            Arc::new(union.into()),
-            Arc::new(union_left_child),
-            Arc::new(union_right_child),
+        let result = SExpr::create_binary(
+            union_s_expr.plan.clone(),
+            union_left_child,
+            union_right_child,
         );
 
         // Add original limit to top
-        result = s_expr.replace_children(vec![Arc::new(result)]);
+        let mut result = s_expr.replace_children([Arc::new(result)]);
         result.set_applied_rule(&self.id);
         state.add_result(result);
 

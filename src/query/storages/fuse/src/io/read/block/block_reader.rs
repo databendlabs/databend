@@ -36,7 +36,9 @@ use databend_common_storage::ColumnNodes;
 use databend_storages_common_cache::CachePolicy;
 use opendal::Operator;
 
+use super::stored_column_fallback::StoredColumnFallback;
 use crate::BlockReadResult;
+use crate::fuse_part::FuseBlockPartInfo;
 use crate::io::FuseCaches;
 use crate::io::TableFileOwner;
 use crate::io::read::block::parquet::ColumnEncoding;
@@ -81,6 +83,8 @@ pub struct BlockReader {
     pub(crate) length_only_columns: Arc<HashSet<ColumnId>>,
 
     pub original_schema: TableSchemaRef,
+    /// Pre-compiled per-block fallback for projected `STORED` computed columns absent from legacy blocks.
+    pub(crate) stored_fallback: Option<Arc<StoredColumnFallback>>,
     /// The table whose blocks this reader reads, named in the error of a missing block file.
     file_owner: Arc<TableFileOwner>,
 }
@@ -97,6 +101,7 @@ pub struct BlockReadContext {
     projection: BlockReadProjection,
     policy: CachePolicy,
     column_encodings: Arc<HashMap<ColumnId, ColumnEncoding>>,
+    stored_fallback: Option<Arc<StoredColumnFallback>>,
     pub(crate) file_owner: Arc<TableFileOwner>,
 }
 
@@ -165,6 +170,8 @@ impl BlockReader {
         projection: Projection,
         policy: CachePolicy,
         length_only_columns: Arc<HashSet<ColumnId>>,
+        parent_stored: Option<Option<&StoredColumnFallback>>,
+        enable_stored_fallback: bool,
     ) -> Result<Arc<BlockReader>> {
         let arrow_schema = Arc::new(original_schema.as_ref().into());
         let (projected_schema, default_vals) = Self::project_schema_and_default_vals(
@@ -233,6 +240,16 @@ impl BlockReader {
             None,
         )?);
         let parquet_name_paths = Arc::new(column_name_paths(&projection, &original_schema));
+        let stored_fallback = match parent_stored {
+            Some(parent) => parent.and_then(|fb| fb.reproject(&projection, &projected_schema)),
+            None if enable_stored_fallback => StoredColumnFallback::try_new(
+                &ctx,
+                &original_schema,
+                &projection,
+                &projected_schema,
+            )?,
+            None => None,
+        };
 
         Ok(Arc::new(BlockReader {
             ctx,
@@ -251,6 +268,7 @@ impl BlockReader {
             parquet_name_paths,
             length_only_columns,
             original_schema,
+            stored_fallback,
             file_owner,
         }))
     }
@@ -279,10 +297,26 @@ impl BlockReader {
         projection: Projection,
         policy: CachePolicy,
     ) -> Result<Arc<BlockReader>> {
+        Self::create_with_stored_fallback(
+            ctx, file_owner, operator, schema, projection, policy, true,
+        )
+    }
+
+    pub fn create_with_stored_fallback(
+        ctx: Arc<dyn TableContext>,
+        file_owner: Arc<TableFileOwner>,
+        operator: Operator,
+        schema: TableSchemaRef,
+        projection: Projection,
+        policy: CachePolicy,
+        enable_stored_fallback: bool,
+    ) -> Result<Arc<BlockReader>> {
         let mut all_field_default_vals = Vec::with_capacity(schema.fields().len());
         let mut default_exprs_binder = DefaultExprBinder::try_new(ctx.clone())?;
         for field in schema.fields() {
-            all_field_default_vals.push(default_exprs_binder.get_scalar(field)?);
+            // A block that lacks a column reads the value the rows written before the column
+            // was added, or before its default changed, read.
+            all_field_default_vals.push(default_exprs_binder.get_missing_scalar(&schema, field)?);
         }
 
         Self::build_reader(
@@ -294,6 +328,8 @@ impl BlockReader {
             projection,
             policy,
             Default::default(),
+            None,
+            enable_stored_fallback,
         )
     }
 
@@ -308,6 +344,8 @@ impl BlockReader {
             projection,
             self.policy,
             self.length_only_columns.clone(),
+            Some(self.stored_fallback.as_deref()),
+            self.stored_fallback.is_some(),
         )
     }
 
@@ -361,8 +399,22 @@ impl BlockReader {
             },
             policy: self.policy,
             column_encodings: self.column_encodings.clone(),
+            stored_fallback: self.stored_fallback.clone(),
             file_owner: self.file_owner.clone(),
         }
+    }
+
+    pub(crate) fn missing_stored_dep_column_ids(
+        &self,
+        part: &FuseBlockPartInfo,
+    ) -> HashSet<ColumnId> {
+        self.stored_fallback
+            .as_deref()
+            .map_or_else(HashSet::new, |fb| {
+                let files = part.data_files();
+                fb.missing_with_deps(|id| files.iter().any(|f| f.col_metas.contains_key(id)))
+                    .1
+            })
     }
 }
 
@@ -391,6 +443,10 @@ impl BlockReadContext {
         self.ctx
             .get_settings()
             .get_storage_io_merge_equivalent_bytes()
+    }
+
+    pub(crate) fn stored_fallback(&self) -> Option<&StoredColumnFallback> {
+        self.stored_fallback.as_deref()
     }
 
     pub(crate) fn report_cache_metrics<'a>(

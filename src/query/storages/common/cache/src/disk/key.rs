@@ -23,8 +23,7 @@ use crate::CacheKind;
 
 /// One unit of an object in the disk cache: the whole object, or one range of it. Ranges come
 /// from the object's own metadata (a column chunk, an index column, a footer, a page) so the
-/// same unit gets the same key across queries. Parquet files read from a stage are the
-/// exception: their units are the ranges merged for the read, see `cached_range_read`.
+/// same unit gets the same key across queries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DiskKey {
     path: String,

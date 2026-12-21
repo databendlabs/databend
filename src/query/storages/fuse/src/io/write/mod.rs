@@ -44,7 +44,6 @@ pub use block_writer::serialize_block;
 pub use block_writer::write_data;
 pub use bloom_index_writer::BloomIndexRebuilder;
 pub use bloom_index_writer::BloomIndexState;
-pub(crate) use bloom_index_writer::BloomIndexWriteSpec;
 pub(crate) use granule_index_writer::GranuleIndexFileWriter;
 pub(crate) use granule_index_writer::GranuleIndexState;
 pub(crate) use granule_index_writer::GranuleMins;

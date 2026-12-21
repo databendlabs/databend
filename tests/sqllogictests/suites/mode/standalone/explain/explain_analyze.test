@@ -184,7 +184,7 @@ HashJoin
 │   ├── wait time: <slt:ignore>
 │   ├── output rows: 1
 │   ├── output bytes: 32.00 B
-│   ├── bytes scanned: 32.00 B
+│   ├── bytes scanned: 22.00 B
 │   ├── read from remote: 62.00 B
 │   ├── runtime filter bloom time: <slt:ignore>
 │   ├── runtime filter inlist/min-max time: <slt:ignore>

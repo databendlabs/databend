@@ -18,6 +18,7 @@ use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::plan::VirtualColumnPath;
 use databend_common_expression::ColumnId;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::BlockVirtualState;
 use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use log::debug;
@@ -98,6 +99,14 @@ impl VirtualColumnLayoutPlanner {
         virtual_schema: Option<&VirtualSegmentSchema>,
         block: &BlockMeta,
     ) -> bool {
+        match block.virtual_state() {
+            BlockVirtualState::EmptyPaths => {
+                self.total_rows += block.row_count;
+                return true;
+            }
+            BlockVirtualState::Uninspected => return false,
+            BlockVirtualState::PathStatsOnly(_) | BlockVirtualState::Sidecar { .. } => {}
+        }
         let Some(virtual_schema) = virtual_schema else {
             return false;
         };
@@ -149,8 +158,12 @@ impl VirtualColumnLayoutPlanner {
     ) {
         let blocks = blocks.into_iter();
         let Some(virtual_schema) = virtual_schema else {
-            self.statistics_complete = false;
-            self.total_rows += blocks.map(|block| block.row_count).sum::<u64>();
+            for block in blocks {
+                self.total_rows += block.row_count;
+                if !matches!(block.virtual_state(), BlockVirtualState::EmptyPaths) {
+                    self.statistics_complete = false;
+                }
+            }
             return;
         };
         // Build the direct-id lookup once for all blocks sharing this schema.
@@ -384,6 +397,19 @@ mod tests {
                 .add_block_if_complete(Some(&schema), &block(None, Some(path_statistics(true))),)
         );
         assert!(stats_only_planner.build().unwrap().contains(1, "b"));
+
+        // Authoritative 0-path (`S1`) blocks are complete with or without a segment schema.
+        let s1 = block(None, Some(HashMap::new()));
+        let mut empty_planner = VirtualColumnLayoutPlanner::create(Default::default());
+        assert!(empty_planner.add_block_if_complete(None, &s1));
+        assert!(empty_planner.add_block_if_complete(Some(&schema), &s1));
+        assert_eq!(empty_planner.total_rows, 20);
+        assert!(empty_planner.statistics_complete);
+        assert!(empty_planner.build().is_none());
+
+        let mut mixed_planner = VirtualColumnLayoutPlanner::create(Default::default());
+        mixed_planner.add_blocks(None, std::iter::once(&s1));
+        assert!(mixed_planner.statistics_complete);
     }
 
     #[test]
@@ -404,6 +430,7 @@ mod tests {
         })]);
         for block in [
             block(Some(direct_meta(false)), None),
+            block(Some(direct_meta(false)), Some(HashMap::new())),
             block(Some(direct_meta(false)), Some(path_statistics(false))),
             block(None, Some(path_statistics(false))),
             block(Some(wrong_direct_id), None),

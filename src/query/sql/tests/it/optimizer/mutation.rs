@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use databend_common_catalog::table_context::TableContextSettings;
@@ -243,7 +244,6 @@ async fn test_mutation_preparation() -> Result<()> {
                         .iter()
                         .all(|action| action.update.is_none())
                 );
-                assert!(!mutation.can_try_update_column_only);
             }
             if expected.local_retry && distributed {
                 assert!(
@@ -257,6 +257,20 @@ async fn test_mutation_preparation() -> Result<()> {
             }
             if let Some(predicate) = mutation.predicate_column_index {
                 assert!(mutation.required_columns.contains(&predicate), "{name}");
+            }
+            if mutation.strategy == MutationStrategy::NotMatchedOnly && !mutation.no_effect {
+                assert!(
+                    mutation.row_id_index.is_dummy_column(),
+                    "{name}: NotMatchedOnly must not bind target _row_id"
+                );
+                let meta_guard = metadata.read();
+                assert!(
+                    mutation
+                        .required_columns
+                        .iter()
+                        .all(|col| meta_guard.column(*col).name() != "_row_id"),
+                    "{name}: NotMatchedOnly must not require target _row_id"
+                );
             }
             s_expr.child(0)?.validate_types(metadata)?;
             s_expr.child(0)?.validate_column_scope(metadata)?;
@@ -276,8 +290,9 @@ async fn test_mutation_preparation() -> Result<()> {
             )?;
             writeln!(
                 file,
-                "mutation_state: strategy={:?}, distributed={}, row_id_shuffle={}, no_effect={}, truncate={}, predicate_column={:?}, direct_filter_count={}, matched_update_count={}",
+                "mutation_state: strategy={:?}, in_place={}, distributed={}, row_id_shuffle={}, no_effect={}, truncate={}, predicate_column={:?}, direct_filter_count={}, matched_update_count={}",
                 mutation.strategy,
+                mutation.in_place.is_some(),
                 mutation.distributed,
                 mutation.row_id_shuffle,
                 mutation.no_effect,
@@ -292,6 +307,547 @@ async fn test_mutation_preparation() -> Result<()> {
             )?;
             writeln!(file)?;
         }
+    }
+    Ok(())
+}
+
+struct InPlaceCase {
+    name: &'static str,
+    sql: &'static str,
+    /// The source and the target columns the input of the mutation carries.
+    source_columns: &'static [&'static str],
+    target_columns: &'static [&'static str],
+    /// The row id shuffle of the distributed plan.
+    row_id_shuffle: bool,
+}
+
+/// The in-place path of MERGE INTO and UPDATE ... FROM: the input carries `_row_id`, the source
+/// columns the clauses read, and the target columns of an early matched guard: at most 8
+/// fixed-size scalars that every matched condition reads. A broadcast join that keeps each
+/// target row on the node that scanned it needs no row id shuffle; `matched_merge` of
+/// `mutation.txt` shows a hashed target that keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_in_place_mutation_planning() -> Result<()> {
+    let mut file = open_golden_file("optimizer", "mutation_in_place.txt")?;
+    let cases = [
+        InPlaceCase {
+            name: "update_two_of_six_source_columns",
+            sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v, w = s.x1",
+            source_columns: &["v", "x1"],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "delete_condition_and_insert",
+            sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED AND s.x2 > 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (k, v, w) VALUES (s.k, s.v, s.x3)",
+            source_columns: &["k", "v", "x2", "x3"],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "update_from",
+            sql: "UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k",
+            source_columns: &["v"],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "guard_on_a_small_target_column",
+            sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED AND t.v < s.v THEN UPDATE SET v = s.v",
+            source_columns: &["v"],
+            target_columns: &["v"],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "guard_on_a_small_target_column_and_insert",
+            sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED AND t.v < s.v THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (k, v, w) VALUES (s.k, s.v, s.x1)",
+            source_columns: &["k", "v", "x1"],
+            target_columns: &["v"],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "subquery_delete",
+            sql: "DELETE FROM target WHERE k IN (SELECT k FROM source)",
+            source_columns: &[],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "subquery_not_in_delete",
+            sql: "DELETE FROM target WHERE k NOT IN (SELECT k FROM source)",
+            source_columns: &[],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "subquery_update",
+            sql: "UPDATE target SET v = v + 1 WHERE k IN (SELECT k FROM source)",
+            source_columns: &[],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "folded_constant_update_from",
+            sql: "UPDATE target SET v = s.v FROM (SELECT 42 AS v) s WHERE target.k > 10",
+            source_columns: &["v"],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+        InPlaceCase {
+            name: "column_alias_merge",
+            sql: "MERGE INTO target AS d(w, k, v) USING source s ON d.w = s.k WHEN MATCHED THEN UPDATE SET w = d.v + s.v",
+            source_columns: &["v"],
+            target_columns: &[],
+            row_id_shuffle: false,
+        },
+    ];
+    const TARGET: &str =
+        "CREATE TABLE target(k Int64 NOT NULL, v Int64 NOT NULL, w Int64 NOT NULL) ENGINE = FUSE";
+    const SOURCE: &str = "CREATE TABLE source(k Int64 NOT NULL, v Int64 NOT NULL, w Int64 NOT NULL, x1 Int64 NOT NULL, x2 Int64 NOT NULL, x3 Int64 NOT NULL)";
+    for InPlaceCase {
+        name,
+        sql,
+        source_columns,
+        target_columns,
+        row_id_shuffle,
+    } in cases
+    {
+        let case = SqlTestCase {
+            name,
+            description: "In-place mutation: pruned source columns, scanned target guard columns; a broadcast source keeps the target rows of an inner join on their node.",
+            setup_sqls: &[TARGET, SOURCE],
+            sql,
+        };
+        write_case_header(&mut file, &case)?;
+        for distributed in [false, true] {
+            let ctx = LiteTableContext::create().await?;
+            ctx.set_cluster_node_num(if distributed { 2 } else { 1 });
+            ctx.set_table_warehouse_distribution(distributed);
+            ctx.get_settings().set_setting(
+                "enable_mutation_in_place_update".to_string(),
+                "1".to_string(),
+            )?;
+            // A large target and a small source: the source is broadcast.
+            for (setup, rows) in [(TARGET, 1_000_000), (SOURCE, 100)] {
+                ctx.register_table_sql_with_stats(
+                    setup,
+                    Some(super::table_statistics(rows)),
+                    HashMap::new(),
+                    HashMap::new(),
+                )
+                .await?;
+            }
+            let raw = ctx.bind_sql(sql).await?;
+            let Plan::DataMutation { metadata, .. } = &raw else {
+                unreachable!()
+            };
+            let opt_ctx =
+                OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+                    .with_settings(&ctx.get_settings())?;
+            opt_ctx.set_enable_distributed_optimization(distributed);
+            let optimized = optimize(opt_ctx, raw.clone()).await?;
+            let Plan::DataMutation { s_expr, .. } = &optimized else {
+                unreachable!()
+            };
+            let s_expr = s_expr.planned()?;
+            let mutation = s_expr.plan().as_mutation().unwrap();
+            assert!(mutation.in_place.is_some(), "{name}: not in place");
+            let (mut required, mut required_target) = (vec![], vec![]);
+            {
+                let metadata = metadata.read();
+                for column in mutation.required_columns.iter() {
+                    let entry = metadata.column(*column);
+                    if *column == mutation.row_id_index {
+                        continue;
+                    } else if entry.table_index() == Some(mutation.target_table_index) {
+                        required_target.push(entry.name());
+                    } else {
+                        required.push(entry.name());
+                    }
+                }
+            }
+            required.sort();
+            required_target.sort();
+            assert_eq!(required, source_columns, "{name}");
+            assert_eq!(required_target, target_columns, "{name}");
+            assert!(mutation.required_columns.contains(&mutation.row_id_index));
+            assert_eq!(mutation.distributed, distributed, "{name}");
+            assert_eq!(
+                mutation.row_id_shuffle,
+                !distributed || row_id_shuffle,
+                "{name} distributed={distributed}"
+            );
+            writeln!(file, "requested_distributed: {distributed}")?;
+            // explain/merge_into_in_place_update.test shows the local plans.
+            if distributed {
+                writeln!(
+                    file,
+                    "optimized_plan:\n{}",
+                    optimized.format_indent(Default::default(), &ctx.stat_context()?)?
+                )?;
+            }
+            writeln!(
+                file,
+                "mutation_state: strategy={:?}, distributed={}, row_id_shuffle={}, source_columns={:?}, target_columns={:?}",
+                mutation.strategy,
+                mutation.distributed,
+                mutation.row_id_shuffle,
+                required,
+                required_target
+            )?;
+            writeln!(file)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_not_matched_insert_values_skips_computed_columns() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.register_setup_sql(
+        "CREATE TABLE target_comp(a Int64, b Int64 AS (a + 1) VIRTUAL, c Int64 AS (a * 2) STORED, d String) ENGINE = FUSE",
+    )
+    .await?;
+    ctx.register_setup_sql("CREATE TABLE source_comp(a Int64, d String)")
+        .await?;
+
+    for sql in [
+        "MERGE INTO target_comp t USING source_comp s ON t.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.d)",
+        "MERGE INTO target_comp t USING source_comp s ON t.a = s.a WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.d)",
+    ] {
+        let raw = ctx.bind_sql(sql).await?;
+        let Plan::DataMutation { metadata, .. } = &raw else {
+            unreachable!()
+        };
+        let metadata = metadata.clone();
+        let opt_ctx =
+            OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+                .with_settings(&ctx.get_settings())?;
+        let optimized = optimize(opt_ctx, raw).await?;
+        let Plan::DataMutation { s_expr, .. } = &optimized else {
+            unreachable!()
+        };
+        let s_expr = s_expr.planned()?;
+        let mutation = s_expr.plan().as_mutation().unwrap();
+        assert_eq!(mutation.unmatched_evaluators.len(), 1);
+        let ev = &mutation.unmatched_evaluators[0];
+        let insert_cols: Vec<_> = ev
+            .source_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(insert_cols, vec!["a", "d"]);
+        assert_eq!(ev.values.len(), 2);
+        s_expr.child(0)?.validate_types(&metadata)?;
+        s_expr.child(0)?.validate_column_scope(&metadata)?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cow_correlated_update_marks_only_target_scan_lazy() -> Result<()> {
+    use databend_common_sql::optimizer::ir::PExpr;
+    use databend_common_sql::plans::PhysicalRelOperator;
+
+    fn collect_target_scans(node: &PExpr, table_index: usize, out: &mut Vec<(usize, bool)>) {
+        if let PhysicalRelOperator::Scan(scan) = node.plan()
+            && scan.table_index == table_index
+        {
+            out.push((scan.scan_id, scan.is_lazy_table));
+        }
+        for child in node.children() {
+            collect_target_scans(child, table_index, out);
+        }
+    }
+
+    let ctx = LiteTableContext::create().await?;
+    ctx.get_settings().set_setting(
+        "enable_mutation_in_place_update".to_string(),
+        "0".to_string(),
+    )?;
+    ctx.register_setup_sql(
+        "CREATE TABLE target_corr(id Int64, grp Int64, v Int64, pad String) ENGINE = FUSE",
+    )
+    .await?;
+    ctx.register_setup_sql("CREATE TABLE src_corr(id Int64)")
+        .await?;
+
+    let sql = "UPDATE target_corr SET v = v + 1 WHERE id IN (SELECT s.id FROM src_corr s WHERE s.id < target_corr.grp)";
+    let raw = ctx.bind_sql(sql).await?;
+    let Plan::DataMutation { metadata, .. } = &raw else {
+        unreachable!()
+    };
+    let metadata = metadata.clone();
+    let opt_ctx = OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+        .with_settings(&ctx.get_settings())?;
+    let optimized = optimize(opt_ctx, raw).await?;
+    let Plan::DataMutation { s_expr, .. } = &optimized else {
+        unreachable!()
+    };
+    let s_expr = s_expr.planned()?;
+    let mutation = s_expr.plan().as_mutation().unwrap();
+    assert!(mutation.in_place.is_none());
+
+    let mut scans = Vec::new();
+    collect_target_scans(s_expr, mutation.target_table_index, &mut scans);
+    assert_eq!(
+        scans.len(),
+        2,
+        "expected target scan + decorrelated outer scan copy, got {scans:?}"
+    );
+    assert_ne!(scans[0].0, scans[1].0, "scan_ids must be distinct");
+    assert_eq!(
+        scans.iter().filter(|(_, is_lazy)| *is_lazy).count(),
+        1,
+        "only the real mutation target scan may be marked is_lazy_table: {scans:?}"
+    );
+    s_expr.child(0)?.validate_types(&metadata)?;
+    s_expr.child(0)?.validate_column_scope(&metadata)?;
+    Ok(())
+}
+
+struct LocalityCase {
+    name: &'static str,
+    sql: &'static str,
+    in_place: bool,
+    enforce_shuffle_join: bool,
+    target_rows: u64,
+    source_rows: u64,
+    expected_row_id_shuffle: bool,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_distributed_mutation_row_id_shuffle_locality() -> Result<()> {
+    let mut file = open_golden_file("optimizer", "mutation_locality.txt")?;
+    const TARGET: &str =
+        "CREATE TABLE target(k Int64 NOT NULL, v Int64 NOT NULL, w Int64 NULL) ENGINE = FUSE";
+    const SOURCE: &str =
+        "CREATE TABLE source(k Int64 NOT NULL, v Int64 NOT NULL, nk Int64 NULL) ENGINE = FUSE";
+
+    let cases = [
+        LocalityCase {
+            name: "cow_no_join_filter_delete",
+            sql: "DELETE FROM target WHERE k > 10",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: true, /* Direct strategy uses MutationSource, row_id_shuffle unused */
+        },
+        LocalityCase {
+            name: "cow_internal_col_no_join_delete",
+            sql: "DELETE FROM target WHERE _row_id IS NOT NULL AND k > 10",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "cow_subquery_in_update_left_semi",
+            sql: "UPDATE target SET v = v + 1 WHERE k IN (SELECT k FROM source)",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "cow_subquery_not_in_delete_right_mark",
+            sql: "DELETE FROM target WHERE k NOT IN (SELECT k FROM source)",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "cow_not_exists_delete_left_anti",
+            sql: "DELETE FROM target WHERE NOT EXISTS (SELECT 1 FROM source s WHERE s.k = target.k)",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "cow_nullable_not_in_delete_right_mark",
+            sql: "DELETE FROM target WHERE w NOT IN (SELECT nk FROM source)",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "cow_correlated_scalar_subquery_left_single",
+            sql: "UPDATE target SET v = v + 1 WHERE k = 1 OR v = (SELECT s.v FROM source s WHERE s.k = target.k)",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "cow_correlated_exists_non_equi_skips_shuffle",
+            sql: "UPDATE target SET v = v + 1 WHERE EXISTS (SELECT 1 FROM source s WHERE s.k = target.k AND s.v < target.v)",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "cow_decorrelated_scan_copy_commuted_keeps_shuffle",
+            sql: "UPDATE target SET v = v + 1 WHERE k IN (SELECT s.k FROM source s WHERE s.v < target.v)",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 500,
+            source_rows: 10,
+            expected_row_id_shuffle: true,
+        },
+        LocalityCase {
+            name: "cow_update_from_broadcast_inner",
+            sql: "UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "cow_folded_constant_update_from",
+            sql: "UPDATE target SET v = s.v FROM (SELECT 42 AS v) s WHERE target.k > 10",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "in_place_folded_constant_update_from",
+            sql: "UPDATE target SET v = s.v FROM (SELECT 42 AS v) s WHERE target.k > 10",
+            in_place: true,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "cow_folded_constant_merge",
+            sql: "MERGE INTO target t USING (SELECT 1 AS k, 42 AS v) s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "mixed_merge_outer_right_join",
+            sql: "MERGE INTO target t USING source s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)",
+            in_place: true,
+            enforce_shuffle_join: false,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: false,
+        },
+        LocalityCase {
+            name: "shuffle_hash_join_keeps_row_id_shuffle",
+            sql: "UPDATE target SET v = v + 1 WHERE k IN (SELECT k FROM source)",
+            in_place: true,
+            enforce_shuffle_join: true,
+            target_rows: 1_000_000,
+            source_rows: 100,
+            expected_row_id_shuffle: true,
+        },
+        LocalityCase {
+            name: "small_target_on_build_side_keeps_row_id_shuffle",
+            sql: "UPDATE target t SET v = s.v FROM source s WHERE t.k = s.k",
+            in_place: false,
+            enforce_shuffle_join: false,
+            target_rows: 10,
+            source_rows: 1_000_000,
+            expected_row_id_shuffle: true,
+        },
+    ];
+
+    for case in cases {
+        let test_case = SqlTestCase {
+            name: case.name,
+            description: "Distributed mutation target-block locality and row_id_shuffle decision.",
+            setup_sqls: &[TARGET, SOURCE],
+            sql: case.sql,
+        };
+        write_case_header(&mut file, &test_case)?;
+
+        let ctx = LiteTableContext::create().await?;
+        ctx.set_cluster_node_num(2);
+        ctx.set_table_warehouse_distribution(true);
+        ctx.get_settings().set_setting(
+            "enable_mutation_in_place_update".to_string(),
+            if case.in_place { "1" } else { "0" }.to_string(),
+        )?;
+        if case.enforce_shuffle_join {
+            ctx.get_settings()
+                .set_setting("enforce_shuffle_join".to_string(), "1".to_string())?;
+        }
+        if case.name == "mixed_merge_outer_right_join" {
+            ctx.get_settings()
+                .set_setting("enable_experimental_new_join".to_string(), "1".to_string())?;
+        }
+        for (setup, rows) in [(TARGET, case.target_rows), (SOURCE, case.source_rows)] {
+            ctx.register_table_sql_with_stats(
+                setup,
+                Some(super::table_statistics(rows)),
+                HashMap::new(),
+                HashMap::new(),
+            )
+            .await?;
+        }
+
+        let raw = ctx.bind_sql(case.sql).await?;
+        let opt_metadata = match &raw {
+            Plan::DataMutation { metadata, .. } => metadata.clone(),
+            _ => unreachable!(),
+        };
+        let opt_ctx = OptimizerContext::new(ctx.clone(), opt_metadata, ctx.get_function_context()?)
+            .with_settings(&ctx.get_settings())?;
+        opt_ctx.set_enable_distributed_optimization(true);
+        let optimized = optimize(opt_ctx, raw).await?;
+        let Plan::DataMutation {
+            s_expr, metadata, ..
+        } = &optimized
+        else {
+            unreachable!()
+        };
+        let s_expr = s_expr.planned()?;
+        let mutation = s_expr.plan().as_mutation().unwrap();
+        let formatted_plan = optimized.format_indent(Default::default(), &ctx.stat_context()?)?;
+        writeln!(file, "optimized_plan:\n{formatted_plan}")?;
+        writeln!(
+            file,
+            "mutation_state: strategy={:?}, in_place={}, distributed={}, row_id_shuffle={}",
+            mutation.strategy,
+            mutation.in_place.is_some(),
+            mutation.distributed,
+            mutation.row_id_shuffle,
+        )?;
+        writeln!(file)?;
+
+        assert_eq!(
+            mutation.in_place.is_some(),
+            case.in_place,
+            "{}:\n{formatted_plan}",
+            case.name
+        );
+        assert_eq!(
+            mutation.row_id_shuffle, case.expected_row_id_shuffle,
+            "{}:\n{formatted_plan}",
+            case.name
+        );
+        s_expr.child(0)?.validate_types(metadata)?;
+        s_expr.child(0)?.validate_column_scope(metadata)?;
     }
     Ok(())
 }

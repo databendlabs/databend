@@ -13,51 +13,33 @@
 // limitations under the License.
 
 mod engine;
+mod fast_fields;
+mod fast_postings;
 mod output;
 mod plan;
 mod source;
+mod sstable;
 mod streaming_file;
 mod window;
-mod window_pins;
 
 pub use engine::MergeOptions;
 pub use engine::MergeOutput;
-pub use engine::checkpoint_bytes_for;
-pub use engine::indexed_fields;
+pub use engine::estimate_index_merge_writer_bytes;
 pub use engine::merge_in_process;
-pub use engine::plan_index_windows;
-pub use engine::scan_source_costs;
+pub use engine::merge_sources_parallel;
 pub use output::MergeInterruptCheck;
-pub use output::OutputFastFields;
-pub use output::OutputWriteContext;
-pub use output::OutputWriter;
-pub use plan::FieldCostTable;
-pub use plan::TERM_COST_CHECKPOINT_BYTES;
 pub use plan::TERM_WINDOW_BYTES;
-pub use plan::TermCostCheckpoint;
-pub use plan::TermWindow;
-pub use plan::plan_field_windows;
-pub use plan::scan_field_costs;
+pub use source::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 pub use source::MergeSource;
 pub use source::MergeSourceDirectory;
 pub use source::MergeSourceReader;
 pub use source::SOURCE_OPEN_TAIL_READ_SIZE;
 pub use source::StreamHead;
-pub use source::StreamingTotals;
 pub use source::check_schema;
-pub use source::json_term_record_option;
 pub use source::merge_source_tail_range;
 pub use source::open_merge_source;
 pub use source::open_merge_source_with_tail;
-pub use streaming_file::STREAMING_CHUNK_SIZE;
-pub use streaming_file::StreamingFileHandle;
-pub use streaming_file::StreamingReadStats;
-pub use window::OutputSlice;
-pub use window::SliceDoc;
-pub use window::SliceTerm;
-pub use window::WindowMergeStats;
-pub use window::merge_window;
-pub use window::merge_window_with_stats;
+pub use source::streaming_chunk_size;
 
 pub(super) use crate::index_common::invalid_input as invalid;
 
@@ -72,11 +54,8 @@ pub(crate) mod test_util {
 
     use super::source::json_term_record_option;
 
-    /// `(doc id, term frequency, positions)` of one posting.
     pub type Posting = (u32, u32, Vec<u32>);
 
-    /// Everything a merge reads, in the order it reads it: for each field, each term in order
-    /// with its postings.
     pub fn walk(index: &Index) -> Vec<(Vec<u8>, Vec<Posting>)> {
         let searcher = index.reader().unwrap().searcher();
         let segment = searcher.segment_reader(0);

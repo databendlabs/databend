@@ -23,12 +23,11 @@ use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline::sources::PrefetchAsyncSource;
-use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use parking_lot::Mutex;
 
-use crate::FuseTable;
 use crate::io::BlockReader;
 use crate::operations::ensure_legacy_block;
 use crate::operations::table_index::meta::IndexRefreshPartInfo;
@@ -61,8 +60,7 @@ impl IndexRefreshPartSource {
 }
 
 pub struct TableIndexRefreshSource {
-    table: FuseTable,
-    ctx: Arc<dyn TableContext>,
+    base_reader: Arc<BlockReader>,
     part_source: IndexRefreshPartSource,
     specs: Arc<Vec<Arc<IndexSpec>>>,
     readers: HashMap<Vec<usize>, Arc<BlockReader>>,
@@ -72,16 +70,14 @@ pub struct TableIndexRefreshSource {
 
 impl TableIndexRefreshSource {
     pub fn create(
-        table: FuseTable,
-        ctx: Arc<dyn TableContext>,
+        base_reader: Arc<BlockReader>,
         part_source: IndexRefreshPartSource,
         specs: Arc<Vec<Arc<IndexSpec>>>,
         settings: ReadSettings,
         prefetch_num: usize,
     ) -> Self {
         Self {
-            table,
-            ctx,
+            base_reader,
             part_source,
             specs,
             readers: HashMap::new(),
@@ -94,11 +90,9 @@ impl TableIndexRefreshSource {
         if let Some(reader) = self.readers.get(projection) {
             return Ok(Arc::clone(reader));
         }
-        let reader = self.table.create_block_reader(
-            self.ctx.clone(),
-            Projection::Columns(projection.to_vec()),
-            CachePolicy::READ_ONLY,
-        )?;
+        let reader = self
+            .base_reader
+            .change_projection(Projection::Columns(projection.to_vec()))?;
         self.readers.insert(projection.to_vec(), reader.clone());
         Ok(reader)
     }
@@ -117,7 +111,13 @@ impl PrefetchAsyncSource for TableIndexRefreshSource {
         let Some(part) = self.part_source.next_part()? else {
             return Ok(None);
         };
-        ensure_legacy_block(&part.block_meta, "table index refresh")?;
+        if part.missing.iter().any(|&i| {
+            self.specs
+                .get(i as usize)
+                .is_some_and(|s| s.index.index_type == TableIndexType::Ngram)
+        }) {
+            ensure_legacy_block(&part.block_meta, "ngram index refresh")?;
+        }
         let projection: Vec<usize> = part
             .missing
             .iter()

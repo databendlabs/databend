@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_catalog::sbbf::Sbbf;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
@@ -30,6 +31,7 @@ impl<'a> ExprBloomFilter<'a> {
     }
 
     pub fn apply(&self, column: Column) -> Result<MutableBitmap> {
+        GlobalIORuntime::debug_assert_not_on_io_runtime("runtime bloom filter apply");
         let hashes = bloom_hashes(column.remove_nullable())?;
         Ok(self.filter.check_hash_batch(&hashes))
     }

@@ -1670,6 +1670,42 @@ impl serde::de::Visitor<'_> for SettingVisitor {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
+#[serde(deny_unknown_fields)]
+pub struct PresignUploadConfig {
+    /// Allow SQL PRESIGN UPLOAD on all stages subject to stage privileges.
+    #[clap(long = "presign-upload-enabled", id = "presign_upload_enabled", default_value_t = true, action = ArgAction::Set)]
+    #[serde(default = "bool_true")]
+    pub enabled: bool,
+
+    /// Default and maximum EXPIRE in seconds. Zero keeps the uncapped 3600s default.
+    #[clap(
+        long = "presign-upload-max-expire-secs",
+        id = "presign_upload_max_expire_secs",
+        default_value_t
+    )]
+    #[serde(default)]
+    pub max_expire_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
+#[serde(deny_unknown_fields)]
+pub struct PresignDownloadConfig {
+    /// Allow SQL PRESIGN DOWNLOAD, including PRESIGN without an action.
+    #[clap(long = "presign-download-enabled", id = "presign_download_enabled", default_value_t = true, action = ArgAction::Set)]
+    #[serde(default = "bool_true")]
+    pub enabled: bool,
+
+    /// Default and maximum EXPIRE in seconds. Zero keeps the uncapped 3600s default.
+    #[clap(
+        long = "presign-download-max-expire-secs",
+        id = "presign_download_max_expire_secs",
+        default_value_t
+    )]
+    #[serde(default)]
+    pub max_expire_secs: u64,
+}
+
 /// Query config group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
 #[serde(default)]
@@ -1821,9 +1857,6 @@ pub struct QueryConfig {
     #[clap(long)]
     pub management_mode: bool,
 
-    #[clap(long)]
-    pub embedded_mode: bool,
-
     /// Deprecated: jwt_key_file is deprecated, use jwt_key_files to add a list of available jwks url
     #[clap(long, value_name = "VALUE", default_value_t)]
     pub jwt_key_file: String,
@@ -1943,6 +1976,12 @@ pub struct QueryConfig {
     /// Disable some system load(For example system.configs) for cloud security.
     #[clap(long, value_name = "VALUE")]
     pub disable_system_table_load: bool,
+
+    #[clap(flatten)]
+    pub presign_upload: PresignUploadConfig,
+
+    #[clap(flatten)]
+    pub presign_download: PresignDownloadConfig,
 
     #[clap(long, value_name = "VALUE", default_value = "true")]
     pub enable_udf_python_script: bool,
@@ -4153,6 +4192,47 @@ mod test {
             setting_default, config_default,
             "default setting is different from default config, please check again"
         )
+    }
+
+    #[test]
+    fn test_presign_config() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "[query.presign_upload]\nmax_expire_secs = 60\n[query.presign_download]\nenabled = false",
+        )
+        .unwrap();
+        with_vars(
+            [
+                ("QUERY_PRESIGN_UPLOAD_ENABLED", None::<&str>),
+                ("QUERY_PRESIGN_UPLOAD_MAX_EXPIRE_SECS", None),
+                ("QUERY_PRESIGN_DOWNLOAD_ENABLED", None),
+                ("QUERY_PRESIGN_DOWNLOAD_MAX_EXPIRE_SECS", None),
+            ],
+            || {
+                let config = Config::default()
+                    .merge(file.path().to_str().unwrap())
+                    .unwrap();
+                let inner: InnerConfig = config.try_into().unwrap();
+                let query = inner.query.common;
+                assert!(query.presign_upload.enabled);
+                assert_eq!(query.presign_upload.max_expire_secs, 60);
+                assert!(!query.presign_download.enabled);
+                assert_eq!(query.presign_download.max_expire_secs, 0);
+            },
+        );
+        let query = Cmd::parse_from([
+            "databend-query",
+            "--presign-upload-enabled=false",
+            "--presign-download-max-expire-secs=7200",
+        ])
+        .config
+        .query;
+        assert!(!query.presign_upload.enabled);
+        assert_eq!(query.presign_upload.max_expire_secs, 0);
+        assert!(query.presign_download.enabled);
+        assert_eq!(query.presign_download.max_expire_secs, 7200);
+        assert!(toml::from_str::<Config>("[query.presign_upload]\nmax_expire_secs = -1").is_err());
     }
 
     #[test]

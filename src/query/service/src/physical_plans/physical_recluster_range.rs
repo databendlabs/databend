@@ -15,6 +15,7 @@
 databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -27,7 +28,6 @@ use databend_common_base::base::Progress;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::GlobalIORuntime;
-use databend_common_base::runtime::spawn_blocking;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
@@ -47,6 +47,7 @@ use databend_common_expression::DataBlockVec;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
+use databend_common_expression::TableDataType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_metrics::storage::metrics_inc_recluster_block_bytes_to_read;
 use databend_common_metrics::storage::metrics_inc_recluster_block_nums_to_read;
@@ -59,6 +60,7 @@ use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline::sinks::EmptySink;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::AccumulatingTransformer;
@@ -71,11 +73,15 @@ use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_pipeline_transforms::sorts::core::VariableRowConverter;
 use databend_common_sql::StreamContext;
 use databend_common_sql::executor::physical_plans::MutationKind;
+use databend_common_storages_fuse::BlockReadResult;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::BlockReader;
 use databend_common_storages_fuse::operations::NodeTightBlocks;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
+use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
+use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::route_key_to_bucket;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
@@ -94,6 +100,8 @@ use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
+use crate::pipelines::processors::recluster_lineage::build_recluster_lineage_pipeline;
+use crate::pipelines::processors::recluster_lineage::lineage_key_fields;
 use crate::servers::flight::v1::exchange::DataExchange;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
 use crate::servers::flight::v1::exchange::ExchangeSorting;
@@ -201,13 +209,21 @@ impl FlightScatter for ReclusterRangeScatter {
         "ReclusterRangeScatter"
     }
     fn execute(&self, block: DataBlock) -> Result<Vec<DataBlock>> {
-        let idx: Vec<u32> = self
+        let idx: Vec<usize> = self
             .scatter_indices(&block)?
             .unwrap_or_default()
             .into_iter()
-            .map(|i| i as u32)
+            .map(|i| i as usize)
             .collect();
-        block.scatter(&idx, self.num_partitions)
+        if let Some(runs) = contiguous_bucket_runs(&idx, 0, self.num_partitions.saturating_sub(1)) {
+            let mut out = vec![block.slice(0..0); self.num_partitions];
+            for (p, s, e) in runs {
+                out[p] = block.slice(s..e);
+            }
+            return Ok(out);
+        }
+        let u32_idx: Vec<u32> = idx.into_iter().map(|i| i as u32).collect();
+        block.scatter(&u32_idx, self.num_partitions)
     }
     fn scatter_indices(&self, block: &DataBlock) -> Result<Option<Vec<u64>>> {
         let n = block.num_rows();
@@ -446,6 +462,8 @@ pub struct ReclusterRangeSink {
     pub node_ids: Vec<String>,
     #[serde(default)]
     pub tight_blocks_by_node: Vec<NodeTightBlocks>,
+    #[serde(default)]
+    pub use_lineage_gather: bool,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
     #[serde(default)]
     pub is_local: bool,
@@ -480,7 +498,6 @@ impl IPhysicalPlan for ReclusterRangeSink {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
-        self.input.build_pipeline(builder)?;
         let (table_arc, stats_gen, sort_schema, key_desc) =
             prepare_recluster_context(&builder.ctx, &self.table_info, self.level, None)?;
         let table = FuseTable::try_from_table(table_arc.as_ref())?;
@@ -492,6 +509,9 @@ impl IPhysicalPlan for ReclusterRangeSink {
         );
         let out_t = thresholds.recluster_output_thresholds(rpb, bpb);
         let bytes_per_block = bpb.max(thresholds.min_bytes_per_block);
+        let settings = builder.ctx.get_settings();
+        let max_threads = (settings.get_max_threads()? as usize).max(1);
+
         let node_idx = if self.is_local {
             0
         } else if !self.node_ids.is_empty() {
@@ -510,44 +530,133 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .position(|n| n.id == local_id)
                 .unwrap_or(0)
         };
-        let max_threads = (builder.ctx.get_settings().get_max_threads()? as usize).max(1);
-        if self.is_local && builder.main_pipeline.output_len() != max_threads {
-            let src_len = builder.main_pipeline.output_len();
+
+        let mut index_merge: Option<Arc<ReclusterIndexMergeState>> = None;
+        if self.use_lineage_gather
+            && stats_gen.vector_operator().is_none()
+            && let Some(key_fields) = lineage_key_fields(&stats_gen, table.schema().fields().len())
+            && let Some(local_tight) = self.tight_blocks_by_node.get(node_idx)
+            && !super::physical_recluster::has_unmaterialized_stored_column(
+                table.schema().as_ref(),
+                &local_tight.parts,
+            )
+        {
+            if !self.is_local {
+                self.input.build_pipeline(builder)?;
+                builder
+                    .main_pipeline
+                    .add_sink(|inp| Ok(ProcessorPtr::create(EmptySink::create(inp))))?;
+            }
+            let local_bytes: u64 = local_tight.spans.iter().map(|(_, _, sz)| *sz).sum();
+            let local_rows: u64 = local_tight
+                .parts
+                .partitions
+                .iter()
+                .filter_map(|p| FuseBlockPartInfo::from_part(p).ok())
+                .map(|b| b.nums_rows as u64)
+                .sum();
+            metrics_inc_recluster_block_nums_to_read(local_tight.parts.len() as u64);
+            metrics_inc_recluster_block_bytes_to_read(local_bytes);
+            metrics_inc_recluster_row_nums_to_read(local_rows);
+            let max_io = max_threads.max(settings.get_max_storage_io_requests()? as usize);
+            let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
+            let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
+            let query_mem = settings.get_max_memory_usage()? as usize;
+            let lineage_budget = compute_spill_limit(max_mem, used_mem, query_mem, 50);
+            if settings.get_enable_recluster_inverted_index_merge()?
+                && !table
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|f| matches!(f.data_type(), TableDataType::AggregateState { .. }))
+                && let Some(inputs) = ReclusterIndexMergeInputs::try_create_from_parts(
+                    table,
+                    &local_tight.parts,
+                    &local_tight.inverted_index_sources,
+                    None,
+                    settings.get_vector_index_build_threshold()? as usize,
+                )?
+            {
+                let max_live_writer_bytes = (lineage_budget / 2).max(256 << 20);
+                index_merge = Some(ReclusterIndexMergeState::create(
+                    builder.ctx.clone(),
+                    table,
+                    inputs,
+                    max_threads,
+                    max_live_writer_bytes,
+                    self.table_meta_timestamps,
+                ));
+            }
+            let rebuilds_inverted = index_merge.is_none()
+                && table.get_table_info().meta.indexes.values().any(|idx| {
+                    matches!(
+                        idx.index_type,
+                        databend_common_meta_app::schema::TableIndexType::Inverted
+                    ) && idx.sync_creation
+                });
+            let num_serializers = recommended_lineage_serializers(
+                lineage_budget,
+                bytes_per_block,
+                max_threads,
+                self.virtual_column_layout.is_some(),
+                rebuilds_inverted,
+            );
+            build_recluster_lineage_pipeline(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                table,
+                &local_tight.parts,
+                self.total_bytes,
+                self.total_compressed,
+                &stats_gen,
+                key_fields,
+                out_t,
+                settings.get_enable_fixed_rows_sort()?,
+                max_threads,
+                max_io,
+                num_serializers,
+                index_merge.clone(),
+            )?;
+        } else {
+            self.input.build_pipeline(builder)?;
+            if self.is_local && builder.main_pipeline.output_len() != max_threads {
+                let src_len = builder.main_pipeline.output_len();
+                builder
+                    .main_pipeline
+                    .add_pipe(Pipe::create(src_len, max_threads, vec![
+                        create_resize_item(src_len, max_threads),
+                    ]));
+            }
+            let num_workers = builder.main_pipeline.output_len().max(1);
+            let shared = NodeReclusterState::try_new(
+                builder.ctx.clone(),
+                table,
+                stats_gen.clone(),
+                sort_schema,
+                key_desc,
+                self,
+                node_idx,
+                self.buckets_per_node.max(1),
+                out_t.max_rows_per_block,
+                out_t.min_rows_per_block,
+                bytes_per_block,
+                num_workers,
+            )?;
+            let items: Vec<_> = (0..num_workers)
+                .map(|w| ReclusterStreamingBucketProcessor::create_item(w, shared.clone()))
+                .collect::<Result<_>>()?;
             builder
                 .main_pipeline
-                .add_pipe(Pipe::create(src_len, max_threads, vec![
-                    create_resize_item(src_len, max_threads),
+                .add_pipe(Pipe::create(num_workers, num_workers, items));
+
+            let num_ser =
+                recommended_serializers(shared.spill_limit, shared.bytes_per_block, num_workers);
+            builder
+                .main_pipeline
+                .add_pipe(Pipe::create(num_workers, num_ser, vec![
+                    create_resize_item(num_workers, num_ser),
                 ]));
         }
-        let num_workers = builder.main_pipeline.output_len().max(1);
-        let shared = NodeReclusterState::try_new(
-            builder.ctx.clone(),
-            table,
-            stats_gen.clone(),
-            sort_schema,
-            key_desc,
-            self,
-            node_idx,
-            self.buckets_per_node.max(1),
-            out_t.max_rows_per_block,
-            out_t.min_rows_per_block,
-            bytes_per_block,
-            num_workers,
-        )?;
-        let items: Vec<_> = (0..num_workers)
-            .map(|w| ReclusterStreamingBucketProcessor::create_item(w, shared.clone()))
-            .collect::<Result<_>>()?;
-        builder
-            .main_pipeline
-            .add_pipe(Pipe::create(num_workers, num_workers, items));
-
-        let num_ser =
-            recommended_serializers(shared.spill_limit, shared.bytes_per_block, num_workers);
-        builder
-            .main_pipeline
-            .add_pipe(Pipe::create(num_workers, num_ser, vec![
-                create_resize_item(num_workers, num_ser),
-            ]));
 
         let (vc_layout, qctx, ts) = (
             self.virtual_column_layout.clone(),
@@ -577,7 +686,14 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 )?,
             }
             .into_processor()
-        })
+        })?;
+        if let Some(index_merge) = index_merge {
+            builder.main_pipeline.try_resize(1)?;
+            builder.main_pipeline.add_accumulating_transformer(move || {
+                TransformReclusterIndexMerge::new(index_merge.clone())
+            });
+        }
+        Ok(())
     }
 }
 
@@ -603,6 +719,30 @@ fn recommended_serializers(
     (ser_mem / bytes_per_block.max(32 << 20))
         .max(4)
         .min(num_workers.saturating_sub(1).max(1))
+        .max(1)
+}
+
+/// Bounds concurrent `TransformSerializeBlock` instances on the lineage gather path so wide
+/// blocks with hundreds of extracted virtual columns (each peaking ~2x block size during
+/// `virtual_columns_finish` + Parquet encode) do not OOM shared background nodes.
+fn recommended_lineage_serializers(
+    budget: usize,
+    bytes_per_block: usize,
+    max_threads: usize,
+    has_virtual_columns: bool,
+    rebuilds_inverted_index: bool,
+) -> usize {
+    let blk = bytes_per_block.max(32 << 20);
+    let mut per_ser = blk.saturating_add(blk / 4);
+    if has_virtual_columns {
+        per_ser = per_ser.saturating_add(blk);
+    }
+    if rebuilds_inverted_index {
+        per_ser = per_ser.saturating_add(blk / 2);
+    }
+    (budget / per_ser.max(64 << 20))
+        .max(4)
+        .min(max_threads.max(1))
         .max(1)
 }
 
@@ -676,6 +816,15 @@ struct TightPrefetchCtx {
     tight_blocks: NodeTightBlocks,
 }
 
+struct TightDecodeWork {
+    pctx: Arc<TightPrefetchCtx>,
+    part_ptr: PartInfoPtr,
+    data: BlockReadResult,
+    lo: usize,
+    hi: usize,
+    reservation: TightGuard,
+}
+
 struct NodeReclusterState {
     cluster_stats_gen: ClusterStatsGenerator,
     sort_schema: DataSchemaRef,
@@ -705,6 +854,9 @@ struct NodeReclusterState {
     tight_live_bytes: Arc<AtomicUsize>,
     tight_notify: Arc<Notify>,
     unpack_notify: Notify,
+    tight_decode_queue: Mutex<VecDeque<TightDecodeWork>>,
+    tight_decode_queued: AtomicUsize,
+    tight_decode_permits: Arc<Semaphore>,
     bucket_blockers: Vec<AtomicUsize>,
     tight_blockers: Vec<AtomicUsize>,
     buckets_dispatched: AtomicUsize,
@@ -824,6 +976,9 @@ impl NodeReclusterState {
             tight_live_bytes: Arc::new(AtomicUsize::new(0)),
             tight_notify: Arc::new(Notify::new()),
             unpack_notify: Notify::new(),
+            tight_decode_queue: Mutex::new(VecDeque::new()),
+            tight_decode_queued: AtomicUsize::new(0),
+            tight_decode_permits: Arc::new(Semaphore::new(conc)),
             bucket_blockers,
             tight_blockers,
             buckets_dispatched: AtomicUsize::new(0),
@@ -847,6 +1002,8 @@ impl NodeReclusterState {
         if let Some(h) = self.prefetch_handle.lock().unwrap().take() {
             h.abort();
         }
+        self.tight_decode_queue.lock().unwrap().clear();
+        self.tight_decode_queued.store(0, Ordering::Release);
         for ch in &self.channels {
             ch.lock().unwrap().clear();
         }
@@ -1059,7 +1216,6 @@ impl NodeReclusterState {
         } else {
             tight_base
         };
-        let decode_permits = Arc::new(Semaphore::new((self.num_workers / 2).clamp(2, 8)));
         let mut in_flight = AbortTasks(FuturesUnordered::new());
         let mut next = 0usize;
 
@@ -1073,7 +1229,9 @@ impl NodeReclusterState {
             if let Err(err) = pctx.abort_checker.try_check_aborting() {
                 return self.fail_prefetch(err);
             }
-            while next < total && in_flight.0.len() < io_conc {
+            while next < total
+                && in_flight.0.len() + self.tight_decode_queued.load(Ordering::Acquire) < io_conc
+            {
                 let (lo_u16, hi_u16, est_u64) = pctx.tight_blocks.spans[next];
                 let (lo, hi) = (
                     (lo_u16 as usize).min(self.buckets_per_node - 1),
@@ -1089,7 +1247,8 @@ impl NodeReclusterState {
                     && self.tight_blockers[first_unready].load(Ordering::Acquire) > 0
                     && lo <= first_unready
                     && self.ready_rx.is_empty()
-                    && in_flight.0.is_empty();
+                    && in_flight.0.is_empty()
+                    && self.tight_decode_queued.load(Ordering::Acquire) == 0;
                 if (self
                     .tight_live_bytes
                     .load(Ordering::Relaxed)
@@ -1108,11 +1267,11 @@ impl NodeReclusterState {
                     self.tight_notify.clone(),
                     est,
                 );
-                let (shared, pc, dp) = (self.clone(), pctx.clone(), decode_permits.clone());
+                let (shared, pc) = (self.clone(), pctx.clone());
                 in_flight
                     .0
                     .push(GlobalIORuntime::instance().spawn(async move {
-                        shared.read_tight_block(pc, dp, part_ptr, lo, hi, res).await
+                        shared.read_tight_block(pc, part_ptr, lo, hi, res).await
                     }));
             }
             if in_flight.0.is_empty() && next >= total {
@@ -1132,7 +1291,6 @@ impl NodeReclusterState {
     async fn read_tight_block(
         self: Arc<Self>,
         pctx: Arc<TightPrefetchCtx>,
-        decode_permits: Arc<Semaphore>,
         part_ptr: PartInfoPtr,
         lo: usize,
         hi: usize,
@@ -1143,30 +1301,67 @@ impl NodeReclusterState {
             .block_reader
             .read_files_by_merge_io(&pctx.read_settings, &part.data_files(), &None)
             .await?;
-        let _permit = decode_permits
-            .acquire_owned()
-            .await
-            .map_err(|e| ErrorCode::Internal(format!("decode semaphore closed: {e}")))?;
-        let shared = self.clone();
-        spawn_blocking(move || -> Result<()> {
-            let part = FuseBlockPartInfo::from_part(&part_ptr)?;
-            let mut block = pctx.block_reader.deserialize_files(
-                part.nums_rows,
-                &part.data_files(),
-                data.columns_chunks()?,
-                &pctx.storage_format,
-            )?;
-            if block.is_empty() {
-                reservation.commit(0);
-                return Ok(());
-            }
+        if self.ready_tx.is_closed() || self.live_workers.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        self.push_tight_decode_work(TightDecodeWork {
+            pctx,
+            part_ptr,
+            data,
+            lo,
+            hi,
+            reservation,
+        });
+        Ok(())
+    }
+
+    fn push_tight_decode_work(&self, work: TightDecodeWork) {
+        self.tight_decode_queue.lock().unwrap().push_back(work);
+        self.tight_decode_queued.fetch_add(1, Ordering::Release);
+        self.unpack_notify.notify_waiters();
+    }
+
+    fn has_tight_decode_work(&self) -> bool {
+        self.tight_decode_queued.load(Ordering::Acquire) > 0
+    }
+
+    fn poll_tight_decode_work(&self) -> Option<TightDecodeWork> {
+        let work = self.tight_decode_queue.lock().unwrap().pop_front()?;
+        self.tight_decode_queued.fetch_sub(1, Ordering::AcqRel);
+        self.tight_notify.notify_waiters();
+        Some(work)
+    }
+
+    fn process_tight_decode_work(
+        &self,
+        work: TightDecodeWork,
+        converter: &VariableRowConverter,
+    ) -> Result<()> {
+        let TightDecodeWork {
+            pctx,
+            part_ptr,
+            data,
+            lo,
+            hi,
+            reservation,
+        } = work;
+        let part = FuseBlockPartInfo::from_part(&part_ptr)?;
+        let mut block = pctx.block_reader.deserialize_files(
+            part.nums_rows,
+            &part.data_files(),
+            data.columns_chunks()?,
+            &pctx.storage_format,
+        )?;
+        if block.is_empty() {
+            reservation.commit(0);
+        } else {
             pctx.scan_progress.incr(&ProgressValues {
                 rows: block.num_rows(),
                 bytes: block.memory_size(),
             });
-            for op in &shared.cluster_stats_gen.eval_operators {
+            for op in &self.cluster_stats_gen.eval_operators {
                 block = op
-                    .execute(&shared.cluster_stats_gen.func_ctx, block)
+                    .execute(&self.cluster_stats_gen.func_ctx, block)
                     .map_err(|e| {
                         if e.code() == ErrorCode::MEMORY_EXCEEDS_LIMIT {
                             ErrorCode::Internal(format!("{RECLUSTER_RANGE_BUCKET_OVERFLOW}: {e}"))
@@ -1175,35 +1370,32 @@ impl NodeReclusterState {
                         }
                     })?;
             }
-            let converter = VariableRowConverter::new(shared.key_desc.clone())?;
             let mut actual = 0usize;
             for (local_b, sub) in route_and_scatter_rows(
                 block,
                 lo,
                 hi,
-                shared.node_bucket_start,
-                &shared.split_keys,
-                &converter,
-                &shared.salt,
+                self.node_bucket_start,
+                &self.split_keys,
+                converter,
+                &self.salt,
             )? {
                 let (sz, nr) = (sub.memory_size(), sub.num_rows());
                 actual = actual.saturating_add(sz);
-                let mut b = shared.buckets[local_b].lock().unwrap();
+                let mut b = self.buckets[local_b].lock().unwrap();
                 b.tight_bytes = b.tight_bytes.saturating_add(sz);
                 b.rows = b.rows.saturating_add(nr);
                 check_bucket_cap(
                     local_b,
                     bucket_sort_footprint(b.phase_a_bytes + b.tight_bytes, b.rows),
-                    shared.max_bucket_bytes,
+                    self.max_bucket_bytes,
                 )?;
                 b.blocks.push(sub);
             }
             reservation.commit(actual);
-            shared.check_node_headroom(0)?;
-            check_bucket_cap(lo, shared.total_live_bytes(), shared.max_live_bytes)
-        })
-        .await
-        .map_err(|e| ErrorCode::Internal(format!("tight decode cancelled: {e}")))??;
+            self.check_node_headroom(0)?;
+            check_bucket_cap(lo, self.total_live_bytes(), self.max_live_bytes)?;
+        }
         for b in lo..=hi {
             self.tight_blockers[b].fetch_sub(1, Ordering::AcqRel);
             self.release_bucket_blocker(b);
@@ -1256,14 +1448,59 @@ fn compress_blocks_to_flight(
     )?))
 }
 
+/// Returns `(bucket, start, end)` slices when `ids` groups every bucket into a single
+/// contiguous run (always true for already-sorted blocks), enabling zero-copy slicing.
+fn contiguous_bucket_runs(
+    ids: &[usize],
+    lo: usize,
+    hi: usize,
+) -> Option<Vec<(usize, usize, usize)>> {
+    if ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let span = hi.checked_sub(lo)?.saturating_add(1);
+    let mut seen = vec![false; span];
+    let mut runs = Vec::new();
+    let mut cur = ids[0];
+    let mut start = 0usize;
+    let cur_off = cur.checked_sub(lo)?;
+    if cur_off >= span {
+        return None;
+    }
+    seen[cur_off] = true;
+    for (i, &b) in ids.iter().enumerate().skip(1) {
+        if b != cur {
+            let off = b.checked_sub(lo)?;
+            if off >= span || seen[off] {
+                return None;
+            }
+            runs.push((cur, start, i));
+            seen[off] = true;
+            cur = b;
+            start = i;
+        }
+    }
+    runs.push((cur, start, ids.len()));
+    Some(runs)
+}
+
 fn scatter_by_ids(
     block: DataBlock,
     ids: &[usize],
     lo: usize,
     hi: usize,
 ) -> Result<Vec<(usize, DataBlock)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     if ids.iter().all(|&b| b == ids[0]) {
         return Ok(vec![(ids[0], block)]);
+    }
+    if let Some(runs) = contiguous_bucket_runs(ids, lo, hi) {
+        return Ok(runs
+            .into_iter()
+            .map(|(b, s, e)| (b, block.slice(s..e)))
+            .collect());
     }
     let (mut slot_of, mut present) = (vec![u32::MAX; hi - lo + 1], Vec::new());
     let indices: Vec<u32> = ids
@@ -1404,6 +1641,7 @@ enum WorkerState {
     PhaseAFlush(Vec<DataBlock>),
     PhaseAFlushAll,
     PhaseBWait,
+    PhaseBTightDecode(TightDecodeWork, OwnedSemaphorePermit),
     PhaseBUnpack(usize, FlightData, OwnedSemaphorePermit),
     PhaseBSort(BucketInputs, OwnedSemaphorePermit),
     PhaseBGather(ActiveSortedBucket),
@@ -1562,6 +1800,7 @@ impl Processor for ReclusterStreamingBucketProcessor {
             WorkerState::PhaseALocalRoute(..)
             | WorkerState::PhaseAFlush(..)
             | WorkerState::PhaseAFlushAll
+            | WorkerState::PhaseBTightDecode(..)
             | WorkerState::PhaseBUnpack(..)
             | WorkerState::PhaseBSort(..) => Ok(Event::Sync),
             WorkerState::PhaseBWait => Ok(Event::Async),
@@ -1637,6 +1876,13 @@ impl Processor for ReclusterStreamingBucketProcessor {
                         self.flush_local_buf(slot)?;
                     }
                     self.shared.on_phase_a_worker_done();
+                }
+                WorkerState::PhaseBTightDecode(work, permit) => {
+                    let r = self.shared.process_tight_decode_work(work, &self.converter);
+                    drop(permit);
+                    self.shared.unpack_notify.notify_waiters();
+                    self.shared.tight_notify.notify_waiters();
+                    r?;
                 }
                 WorkerState::PhaseBUnpack(ch, fd, permit) => {
                     let r = self.shared.process_unpack_work(ch, fd, &self.converter);
@@ -1734,6 +1980,15 @@ impl Processor for ReclusterStreamingBucketProcessor {
                     }
                 }
             }
+            if self.shared.has_tight_decode_work()
+                && let Ok(permit) = self.shared.tight_decode_permits.clone().try_acquire_owned()
+            {
+                if let Some(work) = self.shared.poll_tight_decode_work() {
+                    self.state = WorkerState::PhaseBTightDecode(work, permit);
+                    return Ok(());
+                }
+                drop(permit);
+            }
             if self.shared.has_unpack_work()
                 && let Ok(permit) = self.shared.unpack_permits.clone().try_acquire_owned()
             {
@@ -1750,7 +2005,10 @@ impl Processor for ReclusterStreamingBucketProcessor {
             let fut = self.shared.unpack_notify.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            if (self.shared.has_unpack_work() && self.shared.unpack_permits.available_permits() > 0)
+            if (self.shared.has_tight_decode_work()
+                && self.shared.tight_decode_permits.available_permits() > 0)
+                || (self.shared.has_unpack_work()
+                    && self.shared.unpack_permits.available_permits() > 0)
                 || (!self.shared.ready_rx.is_empty()
                     && self.shared.sort_permits.available_permits() > 0)
                 || (self.shared.ready_rx.is_closed() && self.shared.ready_rx.is_empty())
@@ -1876,5 +2134,51 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), fut)
             .await
             .expect("enabled notification must observe drop before await");
+    }
+
+    #[test]
+    fn test_contiguous_bucket_runs_zero_copy_slice() {
+        assert_eq!(
+            contiguous_bucket_runs(&[0, 0, 2, 2, 2, 3], 0, 3),
+            Some(vec![(0, 0, 2), (2, 2, 5), (3, 5, 6)])
+        );
+        assert_eq!(contiguous_bucket_runs(&[0, 1, 0], 0, 3), None);
+        assert_eq!(
+            contiguous_bucket_runs(&[1, 1, 1], 1, 3),
+            Some(vec![(1, 0, 3)])
+        );
+        assert_eq!(contiguous_bucket_runs(&[], 0, 3), Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn test_tight_guard_commit_and_shutdown_release_wakeups() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let tight_notify = Arc::new(Notify::new());
+        let mut queue = VecDeque::from([
+            TightGuard::new(live.clone(), tight_notify.clone(), 128),
+            TightGuard::new(live.clone(), tight_notify.clone(), 256),
+            TightGuard::new(live.clone(), tight_notify.clone(), 512),
+        ]);
+        assert_eq!(live.load(Ordering::Relaxed), 128 + 256 + 512);
+
+        // Committing fewer bytes than reserved wakes backpressured prefetcher immediately.
+        let commit_fut = tight_notify.notified();
+        tokio::pin!(commit_fut);
+        commit_fut.as_mut().enable();
+        queue.pop_front().unwrap().commit(64);
+        assert_eq!(live.load(Ordering::Relaxed), 64 + 256 + 512);
+        tokio::time::timeout(std::time::Duration::from_millis(200), commit_fut)
+            .await
+            .expect("commit reducing reservation must wake tight_notify");
+
+        // Clearing remaining queued guards on shutdown drops reservations and wakes prefetcher.
+        let shutdown_fut = tight_notify.notified();
+        tokio::pin!(shutdown_fut);
+        shutdown_fut.as_mut().enable();
+        queue.clear();
+        assert_eq!(live.load(Ordering::Relaxed), 64);
+        tokio::time::timeout(std::time::Duration::from_millis(200), shutdown_fut)
+            .await
+            .expect("dropping queued TightGuards must wake tight_notify");
     }
 }

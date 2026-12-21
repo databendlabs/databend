@@ -15,17 +15,21 @@
 mod mutator;
 mod processors;
 
+pub use mutator::InPlacePatchShared;
+pub use mutator::InPlaceUpdateSpec;
 pub use mutator::MatchedAggregator;
 pub use mutator::MatchedAggregatorConfig;
+pub use mutator::compute_in_place_prefetch_width;
+pub use mutator::compute_in_place_upload_width;
 pub use mutator::compute_matched_prefetch_width;
 pub use mutator::compute_matched_upload_width;
 pub use processors::BlockIdPartitionExchange;
 pub use processors::MatchedSplitProcessor;
 pub use processors::MergeIntoNotMatchedProcessor;
-pub use processors::MixRowIdKindAndLog;
 pub use processors::MutationSplitProcessor;
-pub use processors::RowNumberAndLogSplitProcessor;
-pub use processors::SourceFullMatched;
+pub use processors::TransformBlockTaskPacker;
+pub use processors::TransformInPlacePatch;
+pub use processors::TransformInPlacePrefetch;
 pub use processors::TransformMatchedBlockMutation;
 pub use processors::TransformMatchedBlockPrefetch;
 pub use processors::TransformMatchedBlockUpload;

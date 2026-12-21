@@ -56,7 +56,9 @@ impl Rule for RuleSemiToInnerJoin {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let mut join: Join = s_expr.plan().clone().try_into()?;
+        let RelOperator::Join(join) = s_expr.plan() else {
+            return Ok(());
+        };
         if !matches!(join.join_type, JoinType::LeftSemi | JoinType::RightSemi) {
             return Ok(());
         }
@@ -100,11 +102,14 @@ impl Rule for RuleSemiToInnerJoin {
         })?;
 
         if has_group_by_keys && can_rewrite {
-            join.join_type = JoinType::Inner;
+            let join = Join {
+                join_type: JoinType::Inner,
+                ..join.clone()
+            };
             let mut join_expr = SExpr::create_binary(
                 Arc::new(join.into()),
-                Arc::new(s_expr.child(0)?.clone()),
-                Arc::new(s_expr.child(1)?.clone()),
+                s_expr.left_child_arc(),
+                s_expr.right_child_arc(),
             );
             join_expr.set_applied_rule(&self.id);
             state.add_result(join_expr);

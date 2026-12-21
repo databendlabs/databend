@@ -42,6 +42,9 @@ pub(crate) fn contains_subquery(expr: &Expr) -> bool {
     struct SubqueryFinder;
 
     impl Visitor for SubqueryFinder {
+        type Error = std::convert::Infallible;
+        type Break = ();
+
         fn visit_query(&mut self, _query: &Query) -> VisitResult {
             Ok(VisitControl::Break(()))
         }

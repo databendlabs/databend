@@ -211,7 +211,10 @@ impl TenantDump {
             }
 
             let kind = match entry {
-                RaftStoreEntry::GenericKV { key, value } => StateKind::GenericKV { key, value },
+                RaftStoreEntry::GenericKV { key, value } => StateKind::GenericKV {
+                    key,
+                    value: value.into(),
+                },
                 RaftStoreEntry::Expire { value, .. } => StateKind::Expire { key: value.key },
                 RaftStoreEntry::DataHeader { .. } => StateKind::System {
                     label: "state-machine-data-header".to_string(),
@@ -1254,7 +1257,7 @@ mod tests {
     fn generic_kv_line(key: &str, data: Vec<u8>) -> String {
         let entry = RaftStoreEntry::GenericKV {
             key: key.to_string(),
-            value: SeqV::new(1, data),
+            value: SeqV::new(1, data).into(),
         };
         serde_json::to_string(&("state_machine/0", entry)).unwrap()
     }

@@ -1,0 +1,339 @@
+## MERGE INTO source-side lazy materialization (RowFetch): wide Fuse source payload columns
+## bypass HashJoin build/exchange and are fetched only for surviving matched/unmatched rows.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0075_src_rf
+
+statement ok
+CREATE DATABASE db_09_0075_src_rf
+
+statement ok
+USE db_09_0075_src_rf
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE target_wide (
+    id BIGINT NOT NULL,
+    ver INT NOT NULL,
+    c1 VARCHAR,
+    c2 VARCHAR,
+    c3 VARCHAR,
+    c4 VARCHAR,
+    payload VARIANT
+)
+
+statement ok
+CREATE TABLE src_wide (
+    id BIGINT NOT NULL,
+    ver INT NOT NULL,
+    c1 VARCHAR,
+    c2 VARCHAR,
+    c3 VARCHAR,
+    c4 VARCHAR,
+    payload VARIANT
+)
+
+statement ok
+INSERT INTO target_wide
+SELECT
+    number,
+    10,
+    concat('t1_', number::VARCHAR),
+    concat('t2_', number::VARCHAR),
+    concat('t3_', number::VARCHAR),
+    concat('t4_', number::VARCHAR),
+    parse_json(concat('{"src":"target","id":', number::VARCHAR, '}'))
+FROM numbers(100)
+
+# Rows 0..49 have ver=5 (stale -> dropped by matched guard),
+# rows 50..99 have ver=20 (updated),
+# rows 100..119 are new inserts.
+statement ok
+INSERT INTO src_wide
+SELECT
+    number,
+    CASE WHEN number < 50 THEN 5 ELSE 20 END,
+    concat('s1_', number::VARCHAR),
+    concat('s2_', number::VARCHAR),
+    concat('s3_', number::VARCHAR),
+    concat('s4_', number::VARCHAR),
+    parse_json(concat('{"src":"source","id":', number::VARCHAR, '}'))
+FROM numbers(120)
+
+# 1. MixedMatched guarded MERGE INTO: EXPLAIN shows RowFetch for src_wide payload columns
+# while TableScan of src_wide only carries join/guard columns and _row_id.
+query T
+EXPLAIN
+MERGE INTO target_wide t
+USING src_wide s
+ON t.id = s.id
+WHEN MATCHED AND s.ver > t.ver THEN
+    UPDATE SET ver = s.ver, c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, c1, c2, c3, c4, payload)
+    VALUES (s.id, s.ver, s.c1, s.c2, s.c3, s.c4, s.payload)
+----
+<slt:ignore>MutationInPlace<slt:ignore>RowFetch<slt:ignore>columns to fetch: [c1, c2, c3, c4, payload]<slt:ignore>HashJoin<slt:ignore>
+
+statement ok
+MERGE INTO target_wide t
+USING src_wide s
+ON t.id = s.id
+WHEN MATCHED AND s.ver > t.ver THEN
+    UPDATE SET ver = s.ver, c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, c1, c2, c3, c4, payload)
+    VALUES (s.id, s.ver, s.c1, s.c2, s.c3, s.c4, s.payload)
+
+query IIII
+SELECT
+    count(*),
+    count_if(ver = 10 AND c1 LIKE 't1_%' AND payload:src::VARCHAR = 'target'),
+    count_if(ver = 20 AND c1 LIKE 's1_%' AND payload:src::VARCHAR = 'source' AND id < 100),
+    count_if(ver = 20 AND c1 LIKE 's1_%' AND payload:src::VARCHAR = 'source' AND id >= 100)
+FROM target_wide
+----
+120 50 50 20
+
+# 2. MatchedOnly guarded MERGE INTO with filtered source subquery.
+statement ok
+CREATE TABLE src_patch AS
+SELECT
+    number AS id,
+    CASE WHEN number < 25 THEN 30 ELSE 1 END AS ver,
+    concat('p1_', number::VARCHAR) AS c1,
+    concat('p2_', number::VARCHAR) AS c2,
+    concat('p3_', number::VARCHAR) AS c3,
+    concat('p4_', number::VARCHAR) AS c4,
+    parse_json(concat('{"src":"patch","id":', number::VARCHAR, '}')) AS payload
+FROM numbers(60)
+
+query T
+EXPLAIN
+MERGE INTO target_wide t
+USING (SELECT * FROM src_patch WHERE id < 50) s
+ON t.id = s.id
+WHEN MATCHED AND s.ver > t.ver THEN
+    UPDATE SET ver = s.ver, c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+----
+<slt:ignore>MutationInPlace<slt:ignore>RowFetch<slt:ignore>columns to fetch: [c1, c2, c3, c4, payload]<slt:ignore>Filter<slt:ignore>HashJoin<slt:ignore>
+
+statement ok
+MERGE INTO target_wide t
+USING (SELECT * FROM src_patch WHERE id < 50) s
+ON t.id = s.id
+WHEN MATCHED AND s.ver > t.ver THEN
+    UPDATE SET ver = s.ver, c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+
+query III
+SELECT
+    count(*),
+    count_if(ver = 30 AND c4 LIKE 'p4_%' AND payload:src::VARCHAR = 'patch'),
+    count_if(ver = 10 AND c4 LIKE 't4_%')
+FROM target_wide
+----
+120 25 25
+
+# 3. NotMatchedOnly MERGE INTO with source-side RowFetch.
+statement ok
+CREATE TABLE src_new AS
+SELECT
+    (number + 110)::BIGINT AS id,
+    40::INT AS ver,
+    concat('n1_', (number + 110)::VARCHAR) AS c1,
+    concat('n2_', (number + 110)::VARCHAR) AS c2,
+    concat('n3_', (number + 110)::VARCHAR) AS c3,
+    concat('n4_', (number + 110)::VARCHAR) AS c4,
+    parse_json(concat('{"src":"new","id":', (number + 110)::VARCHAR, '}')) AS payload
+FROM numbers(20)
+
+query T
+EXPLAIN
+MERGE INTO target_wide t
+USING src_new s
+ON t.id = s.id
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, c1, c2, c3, c4, payload)
+    VALUES (s.id, s.ver, s.c1, s.c2, s.c3, s.c4, s.payload)
+----
+<slt:ignore>MutationManipulate<slt:ignore>RowFetch<slt:ignore>columns to fetch: [ver, c1, c2, c3, c4, payload]<slt:ignore>HashJoin<slt:ignore>
+
+statement ok
+MERGE INTO target_wide t
+USING src_new s
+ON t.id = s.id
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, c1, c2, c3, c4, payload)
+    VALUES (s.id, s.ver, s.c1, s.c2, s.c3, s.c4, s.payload)
+
+query II
+SELECT count(*), count_if(ver = 40 AND payload:src::VARCHAR = 'new')
+FROM target_wide
+----
+130 10
+
+# 4. Multi-clause MERGE with DELETE, UPDATE, and NULLs in guard/payload columns.
+statement ok
+CREATE TABLE src_multi AS
+SELECT
+    number AS id,
+    CASE WHEN number % 3 = 0 THEN NULL ELSE 50 END AS ver,
+    CASE WHEN number < 10 THEN 'DEL' ELSE 'UPD' END AS op,
+    concat('m1_', number::VARCHAR) AS c1,
+    concat('m2_', number::VARCHAR) AS c2,
+    concat('m3_', number::VARCHAR) AS c3,
+    concat('m4_', number::VARCHAR) AS c4,
+    CASE WHEN number % 2 = 0 THEN NULL ELSE parse_json('{"src":"multi"}') END AS payload
+FROM numbers(30)
+
+statement ok
+MERGE INTO target_wide t
+USING src_multi s
+ON t.id = s.id
+WHEN MATCHED AND s.op = 'DEL' THEN DELETE
+WHEN MATCHED AND s.ver IS NOT NULL AND s.ver > t.ver THEN
+    UPDATE SET ver = s.ver, c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+
+query IIII
+SELECT
+    count(*),
+    count_if(id < 10),
+    count_if(id >= 10 AND id < 30 AND ver = 50 AND c1 LIKE 'm1_%'),
+    count_if(id >= 10 AND id < 30 AND ver = 50 AND payload IS NULL)
+FROM target_wide
+----
+120 0 14 7
+
+# 5. Narrow source profitability gate: 2-column narrow source skips extra source RowFetch.
+statement ok
+CREATE TABLE narrow_t (id INT, v INT)
+
+statement ok
+CREATE TABLE narrow_s (id INT, v INT)
+
+statement ok
+INSERT INTO narrow_t VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO narrow_s VALUES (2, 200), (3, 300)
+
+query T
+EXPLAIN
+MERGE INTO narrow_t t
+USING narrow_s s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET v = s.v
+WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+----
+<slt:ignore>MutationInPlace<slt:ignore>HashJoin<slt:ignore>table: default.db_09_0075_src_rf.narrow_s<slt:ignore>output columns: [id (#0), v (#1)]<slt:ignore>
+
+statement ok
+MERGE INTO narrow_t t
+USING narrow_s s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET v = s.v
+WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+
+query II
+SELECT id, v FROM narrow_t ORDER BY id
+----
+1 10
+2 200
+3 300
+
+# 6. Unified Source RowFetch + enable_mutation_in_place_update = 1 (MixedMatched + MatchedOnly):
+#    wide source columns are lazily fetched on MutationInPlace too and produce identical results.
+statement ok
+CREATE TABLE target_ip AS SELECT * FROM target_wide
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query T
+EXPLAIN
+MERGE INTO target_ip t
+USING src_wide s
+ON t.id = s.id
+WHEN MATCHED AND s.ver >= 20 THEN
+    UPDATE SET ver = s.ver + 1, c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, c1, c2, c3, c4, payload)
+    VALUES (s.id, s.ver + 1, s.c1, s.c2, s.c3, s.c4, s.payload)
+----
+<slt:ignore>MutationInPlace<slt:ignore>RowFetch<slt:ignore>columns to fetch: [c1, c2, c3, c4, payload]<slt:ignore>HashJoin<slt:ignore>
+
+statement ok
+MERGE INTO target_ip t
+USING src_wide s
+ON t.id = s.id
+WHEN MATCHED AND s.ver >= 20 THEN
+    UPDATE SET ver = s.ver + 1, c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, c1, c2, c3, c4, payload)
+    VALUES (s.id, s.ver + 1, s.c1, s.c2, s.c3, s.c4, s.payload)
+
+query T
+EXPLAIN
+MERGE INTO target_ip t
+USING src_wide s
+ON t.id = s.id
+WHEN MATCHED AND s.ver >= 50 THEN
+    UPDATE SET c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+----
+<slt:ignore>MutationInPlace<slt:ignore>RowFetch<slt:ignore>columns to fetch: [c1, c2, c3, c4, payload]<slt:ignore>HashJoin<slt:ignore>
+
+statement ok
+MERGE INTO target_ip t
+USING src_wide s
+ON t.id = s.id
+WHEN MATCHED AND s.ver >= 50 THEN
+    UPDATE SET c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+MERGE INTO target_wide t
+USING src_wide s
+ON t.id = s.id
+WHEN MATCHED AND s.ver >= 20 THEN
+    UPDATE SET ver = s.ver + 1, c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, c1, c2, c3, c4, payload)
+    VALUES (s.id, s.ver + 1, s.c1, s.c2, s.c3, s.c4, s.payload)
+
+statement ok
+MERGE INTO target_wide t
+USING src_wide s
+ON t.id = s.id
+WHEN MATCHED AND s.ver >= 50 THEN
+    UPDATE SET c1 = s.c1, c2 = s.c2, c3 = s.c3, c4 = s.c4, payload = s.payload
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM target_wide
+    EXCEPT
+    SELECT * FROM target_ip
+)
+----
+0
+
+query I
+SELECT count(*) FROM (
+    SELECT * FROM target_ip
+    EXCEPT
+    SELECT * FROM target_wide
+)
+----
+0
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE db_09_0075_src_rf

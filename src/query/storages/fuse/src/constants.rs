@@ -19,6 +19,10 @@ pub const FUSE_OPT_KEY_BLOCK_PER_SEGMENT: &str = "block_per_segment";
 pub const FUSE_OPT_KEY_ROW_PER_BLOCK: &str = "row_per_block";
 pub const FUSE_OPT_KEY_ROW_PER_PAGE: &str = "row_per_page";
 pub const FUSE_OPT_KEY_RECLUSTER_DEPTH: &str = "recluster_depth";
+/// Bytes, all columns together, that the blocks recluster writes for a vector cluster
+/// key target, cut from 80% of it (see `BlockThresholds::vector_block_targets`).
+/// Unset, 1 GiB and up to 500,000 rows; 0, the block thresholds apply.
+pub const FUSE_OPT_KEY_VECTOR_BLOCK_SIZE: &str = "vector_block_size";
 pub const FUSE_OPT_KEY_FILE_SIZE: &str = "file_size";
 pub const FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS: &str = "data_retention_period_in_hours";
 pub const FUSE_OPT_KEY_DATA_RETENTION_NUM_SNAPSHOTS_TO_KEEP: &str =

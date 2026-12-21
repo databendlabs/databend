@@ -19,6 +19,7 @@ use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::types::DataType;
 use databend_common_metrics::cache::metrics_inc_cache_miss_bytes;
 use databend_common_metrics::storage::*;
 use databend_storages_common_cache::CacheKind;
@@ -72,23 +73,18 @@ impl BlockReadContext {
         files: &[BlockDataFile<'_>],
         ignore_column_ids: &Option<HashSet<ColumnId>>,
     ) -> Result<BlockReadResult> {
+        let (extra, adjusted) = self
+            .stored_fallback()
+            .map(|fb| fb.extra_io_for_files(files, self.project_indices(), ignore_column_ids))
+            .unwrap_or_default();
+        let ignore = adjusted.as_ref().map_or(ignore_column_ids, |_| &adjusted);
         if let [file] = files {
             return self
-                .read_columns_data_by_merge_io(
-                    settings,
-                    file.location,
-                    file.col_metas,
-                    ignore_column_ids,
-                )
+                .read_file_extra(settings, file.location, file.col_metas, ignore, &extra)
                 .await;
         }
         let reads = files.iter().map(|file| {
-            self.read_columns_data_by_merge_io(
-                settings,
-                file.location,
-                file.col_metas,
-                ignore_column_ids,
-            )
+            self.read_file_extra(settings, file.location, file.col_metas, ignore, &extra)
         });
         let results = futures::future::try_join_all(reads).await?;
         Ok(BlockReadResult::merge(results))
@@ -101,6 +97,24 @@ impl BlockReadContext {
         location: &str,
         columns_meta: &HashMap<ColumnId, ColumnMeta>,
         ignore_column_ids: &Option<HashSet<ColumnId>>,
+    ) -> Result<BlockReadResult> {
+        let file = BlockDataFile {
+            location,
+            col_metas: columns_meta,
+            compression: databend_storages_common_table_meta::meta::Compression::None,
+        };
+        self.read_files_by_merge_io(settings, &[file], ignore_column_ids)
+            .await
+    }
+
+    #[async_backtrace::framed]
+    async fn read_file_extra(
+        &self,
+        settings: &ReadSettings,
+        location: &str,
+        columns_meta: &HashMap<ColumnId, ColumnMeta>,
+        ignore_column_ids: &Option<HashSet<ColumnId>>,
+        extra_columns: &[(ColumnId, DataType)],
     ) -> Result<BlockReadResult> {
         // Perf
         {
@@ -116,7 +130,12 @@ impl BlockReadContext {
 
         let column_cache_key_builder = ColumnCacheKeyBuilder::new(location);
 
-        for (column_id, _, data_type) in self.project_indices().values() {
+        for (column_id, data_type) in self
+            .project_indices()
+            .values()
+            .map(|(id, _, dt)| (id, dt))
+            .chain(extra_columns.iter().map(|(id, dt)| (id, dt)))
+        {
             if let Some(ignore_column_ids) = ignore_column_ids {
                 if ignore_column_ids.contains(column_id) {
                     continue;
@@ -125,6 +144,12 @@ impl BlockReadContext {
 
             if let Some(column_meta) = columns_meta.get(column_id) {
                 let (offset, len) = column_meta.offset_length();
+                if matches!(data_type.remove_nullable(), DataType::Variant) {
+                    Profile::record_usize_profile(
+                        ProfileStatisticsName::VariantScanBytes,
+                        len as usize,
+                    );
+                }
 
                 let column_array_cache_key = column_cache_key_builder.array_cache_key(
                     column_id,

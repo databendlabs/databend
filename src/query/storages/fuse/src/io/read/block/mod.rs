@@ -20,6 +20,7 @@ mod block_reader_parquet_deserialize;
 mod granule_data_reader;
 mod low_level_block_reader;
 pub mod parquet;
+mod stored_column_fallback;
 
 pub use block_reader::BlockReadContext;
 pub use block_reader::BlockReader;

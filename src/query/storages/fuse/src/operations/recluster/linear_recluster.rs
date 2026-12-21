@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -26,7 +27,6 @@ use databend_common_expression::compare_scalars;
 use databend_common_expression::types::DataType;
 use databend_storages_common_table_meta::meta::ClusterStatistics;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
-use indexmap::IndexSet;
 use log::debug;
 
 use crate::SegmentLocation;
@@ -37,6 +37,7 @@ use crate::operations::recluster::ReclusterMutator;
 use crate::operations::recluster::ReclusterProperties;
 use crate::operations::recluster::ReclusterStrategy;
 use crate::operations::recluster::ReclusterTaskCandidate;
+use crate::operations::recluster::ScalarSlice;
 use crate::operations::recluster::SelectedReclusterSegment;
 use crate::operations::recluster::passes_depth_gate;
 use crate::statistics::RangeMaxTree;
@@ -60,7 +61,10 @@ struct ReclusterOutputRun {
 }
 
 impl<'a> ReclusterDepthStats<'a> {
-    pub(super) fn create(blocks: &'a [&'a ReclusterBlock], key_types: &[DataType]) -> Result<Self> {
+    pub(super) fn index_blocks(
+        blocks: &[&ReclusterBlock],
+        key_types: &[DataType],
+    ) -> Result<(Vec<(usize, usize)>, usize)> {
         let mut locations = HashSet::with_capacity(blocks.len());
         let mut ranges = Vec::with_capacity(blocks.len());
         for block in blocks {
@@ -75,7 +79,14 @@ impl<'a> ReclusterDepthStats<'a> {
             }
             ranges.push((stats.min().as_slice(), stats.max().as_slice()));
         }
-        let (ranges, points) = index_depth_ranges(&ranges, key_types)?;
+        index_depth_ranges(&ranges, key_types)
+    }
+
+    pub(super) fn create(
+        blocks: &'a [&'a ReclusterBlock],
+        ranges: Vec<(usize, usize)>,
+        points: usize,
+    ) -> Self {
         let mut range_counts = HashMap::new();
         for &range in &ranges {
             *range_counts.entry(range).or_insert(0usize) += 1;
@@ -102,13 +113,43 @@ impl<'a> ReclusterDepthStats<'a> {
                 .map(|(&(start, end), &count)| count as i128 * tree.range_max(start, end) as i128)
                 .sum()
         };
-        Ok(Self {
+        Self {
             blocks,
             ranges,
             range_counts,
             point_changes,
             depth_sum,
-        })
+        }
+    }
+
+    /// Discount shared cuts only when the packed inputs merely touch and the
+    /// merge won't reduce the block count. A spanning input makes the peak real.
+    pub(super) fn only_moves_boundaries(
+        &self,
+        task: &[usize],
+        bytes: usize,
+        thresholds: &BlockThresholds,
+    ) -> bool {
+        let mut ranges = task.iter().map(|&i| self.ranges[i]).collect::<Vec<_>>();
+        ranges.sort_unstable();
+        let mut touches = false;
+        for &[(start, end), (next, _)] in ranges.array_windows() {
+            // Equal starts overlap even when the first block is a single key.
+            if end > next || start == next {
+                return false;
+            }
+            touches |= end == next;
+        }
+        if !touches {
+            return false;
+        }
+        let (mut rows, mut compressed) = (0, 0);
+        for &i in task {
+            rows += self.blocks[i].meta.row_count as usize;
+            compressed += self.blocks[i].meta.file_size as usize;
+        }
+        estimate_output_block_count(rows, bytes, compressed, thresholds)
+            .is_some_and(|count| count >= task.len())
     }
 
     pub(super) fn gain<'b>(
@@ -223,8 +264,8 @@ fn index_depth_ranges<T: AsRef<[Scalar]>>(
 /// Sweep geometry for bounded multi-peak planning.
 pub(super) struct HotspotScan {
     point_depths: Vec<usize>,
-    open_pos: Vec<usize>,
-    close_pos: Vec<usize>,
+    // Only intervals reaching a hotspot remain; an empty interval has open > close.
+    ranges: Vec<(usize, usize)>,
     pub(super) average_depth: f64,
     pub(super) peaks: Vec<(usize, usize, usize)>,
 }
@@ -236,41 +277,35 @@ impl LinearReclusterStrategy {
         indices: &[usize],
         blocks: &[&ReclusterBlock],
     ) -> Option<HotspotScan> {
-        let mut points_map = BTreeMap::new();
-        for (local_idx, &idx) in indices.iter().enumerate() {
+        let arity = properties.scalar_cluster_key_types.len();
+        let bounds = indices.iter().map(|&idx| {
             let stats = blocks[idx].stats();
-            let (min, max) = (stats.min().as_slice(), stats.max().as_slice());
-            if min.len() != properties.scalar_cluster_key_types.len()
-                || max.len() != properties.scalar_cluster_key_types.len()
-            {
-                continue;
-            }
-            let point: &mut (Vec<usize>, Vec<usize>) =
-                points_map.entry(ScalarSlice(min)).or_default();
-            point.0.push(local_idx);
-            points_map
-                .entry(ScalarSlice(max))
-                .or_default()
-                .1
-                .push(local_idx);
-        }
-        if points_map.is_empty() {
-            return None;
-        }
+            (stats.min().len() == arity && stats.max().len() == arity)
+                .then(|| (ScalarSlice(stats.min()), ScalarSlice(stats.max())))
+        });
+        Self::scan_ranges(properties, group, bounds)
+    }
 
-        let values = points_map.into_values().collect::<Vec<_>>();
-        let mut point_depths = vec![0usize; values.len()];
-        let mut open_pos = vec![usize::MAX; indices.len()];
-        let mut close_pos = vec![usize::MAX; indices.len()];
-        let mut live = vec![false; indices.len()];
+    pub(super) fn scan_ranges<K: Ord>(
+        properties: &ReclusterProperties,
+        group: ReclusterGroup,
+        bounds: impl ExactSizeIterator<Item = Option<(K, K)>>,
+    ) -> Option<HotspotScan> {
+        let mut ranges = vec![(usize::MAX, 0); bounds.len()];
+        let mut points_map = BTreeMap::<_, (Vec<usize>, Vec<usize>)>::new();
+        for (idx, range) in bounds.enumerate() {
+            if let Some((min, max)) = range {
+                points_map.entry(min).or_default().0.push(idx);
+                points_map.entry(max).or_default().1.push(idx);
+            }
+        }
+        let mut point_depths = Vec::with_capacity(points_map.len());
         let mut live_count = 0usize;
-        let mut max_depth = 0usize;
         let mut peaks = Vec::new();
         let mut current_peak: Option<(usize, usize, usize)> = None;
-        for (pos, (starts, ends)) in values.iter().enumerate() {
-            let depth = calc_point_depth(live_count, starts, ends);
-            point_depths[pos] = depth;
-            max_depth = max_depth.max(depth);
+        for (pos, (starts, ends)) in points_map.into_values().enumerate() {
+            let depth = calc_point_depth(live_count, &starts, &ends);
+            point_depths.push(depth);
             if depth as f64 > properties.depth_threshold {
                 match &mut current_peak {
                     Some((peak_pos, peak_depth, width)) => {
@@ -285,71 +320,52 @@ impl LinearReclusterStrategy {
             } else if let Some(peak) = current_peak.take() {
                 peaks.push(peak);
             }
-            for &idx in starts {
-                if !live[idx] {
-                    live[idx] = true;
-                    live_count += 1;
-                }
-                open_pos[idx] = pos;
+            for &idx in &starts {
+                ranges[idx].0 = pos;
             }
-            for &idx in ends {
-                if live[idx] {
-                    live[idx] = false;
-                    live_count -= 1;
-                    close_pos[idx] = pos;
+            for &idx in &ends {
+                if ranges[idx].0 == usize::MAX {
+                    debug!("recluster: group={} skip_reason=invalid_depth_range", group);
+                    return None;
                 }
+                ranges[idx].1 = pos;
             }
+            live_count += starts.len();
+            live_count -= ends.len();
         }
         if let Some(peak) = current_peak {
             peaks.push(peak);
         }
 
+        let max_depth = peaks.iter().map(|peak| peak.1).max()?;
         let tree = RangeMaxTree::build(&point_depths);
         let mut sum_depth = 0usize;
         let mut closed = 0usize;
-        for (&open, &close) in open_pos.iter().zip(&close_pos) {
-            if open == usize::MAX {
+        for (open, close) in &mut ranges {
+            if *open == usize::MAX {
                 continue;
             }
-            if close == usize::MAX || close < open {
-                debug!(
-                    "recluster: candidate selection detail group={} block_count={} average_depth={} max_depth={} selected_count=0 skip_reason=invalid_depth_range",
-                    group,
-                    indices.len(),
-                    f64::NAN,
-                    max_depth,
-                );
-                return None;
-            }
-            sum_depth += tree.range_max(open, close);
+            let depth = tree.range_max(*open, *close);
+            sum_depth += depth;
             closed += 1;
-        }
-        if closed == 0 {
-            return None;
+            if depth as f64 <= properties.depth_threshold {
+                *open = usize::MAX;
+            }
         }
         let average_depth = (10000.0 * sum_depth as f64 / closed as f64).round() / 10000.0;
         if !passes_depth_gate(properties.depth_threshold, average_depth, max_depth) {
             debug!(
                 "recluster: candidate selection detail group={} block_count={} average_depth={} max_depth={} selected_count=0 skip_reason=below_hotspot_depth_gate",
                 group,
-                indices.len(),
+                ranges.len(),
                 average_depth,
                 max_depth,
             );
             return None;
         }
-        peaks.sort_by(
-            |(left_pos, left_depth, left_width), (right_pos, right_depth, right_width)| {
-                right_depth
-                    .cmp(left_depth)
-                    .then_with(|| right_width.cmp(left_width))
-                    .then_with(|| left_pos.cmp(right_pos))
-            },
-        );
         Some(HotspotScan {
             point_depths,
-            open_pos,
-            close_pos,
+            ranges,
             average_depth,
             peaks,
         })
@@ -379,16 +395,12 @@ impl HotspotScan {
             right += 1;
         }
         let mut order = (0..indices.len())
-            .filter(|&idx| self.open_pos[idx] <= right && self.close_pos[idx] >= left)
+            .filter(|&idx| self.ranges[idx].0 <= right && self.ranges[idx].1 >= left)
             .collect::<Vec<_>>();
         if centered {
             order.sort_by_key(|&idx| {
-                (
-                    self.open_pos[idx]
-                        .abs_diff(peak)
-                        .max(self.close_pos[idx].abs_diff(peak)),
-                    idx,
-                )
+                let (open, close) = self.ranges[idx];
+                (open.abs_diff(peak).max(close.abs_diff(peak)), idx)
             });
         }
         let order = order
@@ -410,7 +422,11 @@ impl HotspotScan {
         indices: &[usize],
         depth_threshold: f64,
     ) -> Option<(usize, Vec<(usize, bool)>)> {
-        let &(peak_pos, peak_depth, _) = self.peaks.first()?;
+        // Linear ranks all groups together; Range needs just the best peak here.
+        let &(peak_pos, peak_depth, _) = self
+            .peaks
+            .iter()
+            .max_by_key(|&&(pos, depth, width)| (depth, width, Reverse(pos)))?;
         let left_sweep = peak_depth <= Self::PASS2_LEFT_SWEEP_MAX_DEPTH;
         let mut anchor = peak_pos;
         if left_sweep {
@@ -418,15 +434,10 @@ impl HotspotScan {
                 anchor -= 1;
             }
         }
-        let tree = RangeMaxTree::build(&self.point_depths);
         let mut ranked = Vec::new();
         for (li, &idx) in indices.iter().enumerate() {
-            let (open, close) = (self.open_pos[li], self.close_pos[li]);
-            if open == usize::MAX
-                || close == usize::MAX
-                || close < open
-                || (tree.range_max(open, close) as f64) <= depth_threshold
-            {
+            let (open, close) = self.ranges[li];
+            if open > close {
                 continue;
             }
             let covers = open <= anchor && anchor <= close;
@@ -537,9 +548,7 @@ impl ReclusterStrategy for LinearReclusterStrategy {
         blocks: &[&ReclusterBlock],
         task_budget: usize,
     ) -> Result<Vec<ReclusterTaskCandidate>> {
-        // Compact/sort preparation may leave only an ordered subset of the
-        // window. Score that subset with the same joint-gain selector, never
-        // with a second overlap algorithm. Block indices remain source-local.
+        // After preparation, score only the ordered subset using group-local indices.
         let group_blocks = indices.iter().map(|&idx| blocks[idx]).collect::<Vec<_>>();
         ReclusterMutator::plan_linear_tasks(
             properties,
@@ -587,16 +596,13 @@ pub(crate) fn select_scalar_segments(
     compact_segments: &[(SegmentLocation, Arc<CompactSegmentInfo>)],
     window_len: usize,
 ) -> Result<Vec<Vec<SelectedReclusterSegment>>> {
-    let window_len = window_len.max(1);
     let block_per_seg = properties.block_thresholds.block_per_segment;
 
     let mut total_blocks = 0;
-    let mut segments = vec![None; compact_segments.len()];
     let mut segment_stats = Vec::with_capacity(compact_segments.len());
 
-    // Phase 1: collect segment ranges for the sweep-line selection. Large
-    // unclustered segments are skipped because rewriting them is not useful.
-    for (i, (loc, compact_segment)) in compact_segments.iter().enumerate() {
+    // Full segments of single-key blocks cannot be narrowed by rewriting.
+    for (i, (_, compact_segment)) in compact_segments.iter().enumerate() {
         let stats = strategy.build_cluster_stats(
             properties,
             compact_segment.summary.cluster_stats.as_ref(),
@@ -617,25 +623,51 @@ pub(crate) fn select_scalar_segments(
             continue;
         }
         segment_stats.push((i, stats.min, stats.max));
-        segments[i] = Some(SelectedReclusterSegment {
-            loc: loc.clone(),
-            info: compact_segment.clone(),
-        });
     }
 
-    let mut windows: Vec<(IndexSet<usize>, usize)> = Vec::new();
+    let mut windows = segment_windows(
+        &segment_stats,
+        window_len.max(1),
+        properties.max_window_segments,
+        properties.depth_threshold,
+    );
+    if properties.mode == ReclusterMode::Conservative {
+        windows.truncate(1);
+    }
+    debug!(
+        "recluster: segment selection windows segments={} blocks={} window_count={}",
+        compact_segments.len(),
+        total_blocks,
+        windows.len(),
+    );
+    Ok(windows
+        .into_iter()
+        .map(|(indices, _)| {
+            indices
+                .into_iter()
+                .map(|i| SelectedReclusterSegment {
+                    loc: compact_segments[i].0.clone(),
+                    info: compact_segments[i].1.clone(),
+                })
+                .collect()
+        })
+        .collect())
+}
 
-    // Phase 2: sweep the cluster-key points and cut the candidate segments
-    // into consecutive, segment-disjoint windows. Each segment joins exactly
-    // one window (at its start point), so windows never share a segment and
-    // tasks never read the same block twice. A window closes at `window_len`;
-    // `prev_window` holds the last closed one so a small tail can fold into it.
-    let mut unfinished_intervals = BTreeMap::new();
-    let mut prev_window: Option<(IndexSet<usize>, usize)> = None;
-    let mut current_window: IndexSet<usize> = IndexSet::new();
+fn segment_windows(
+    segment_stats: &[(usize, Vec<Scalar>, Vec<Scalar>)],
+    window_len: usize,
+    cap: Option<usize>,
+    depth_threshold: f64,
+) -> Vec<(Vec<usize>, usize)> {
+    // Each segment enters exactly once, at its start point. Equal starts stay together.
+    let mut windows = Vec::new();
+    let mut unfinished_intervals = BTreeSet::new();
+    let mut current_window = Vec::new();
     let mut current_window_max_depth = 0usize;
+    let cut_slack = ((depth_threshold / 2.0) as usize).max(1);
     let mut segment_points = BTreeMap::new();
-    for (i, min, max) in &segment_stats {
+    for (i, min, max) in segment_stats {
         let point: &mut (Vec<usize>, Vec<usize>) =
             segment_points.entry(ScalarSlice(min)).or_default();
         point.0.push(*i);
@@ -646,104 +678,44 @@ pub(crate) fn select_scalar_segments(
     for (_, (start, end)) in segment_points {
         let point_depth = calc_point_depth(unfinished_intervals.len(), &start, &end);
 
-        // A window is just a contiguous run of segments, so partitioning the
-        // run keeps windows segment-disjoint without any extra bookkeeping.
-        // Depth only contributes to the window score.
         current_window_max_depth = current_window_max_depth.max(point_depth);
-        current_window.extend(start.iter().copied());
-
-        if current_window.len() >= window_len {
-            // Emit the previously closed window and rotate the current
-            // window into `prev_window`.
-            if let Some((segs, depth)) = prev_window.take() {
-                windows.push((segs, depth));
-            }
-            prev_window = Some((
+        unfinished_intervals.extend(start.iter().copied());
+        current_window.extend(start);
+        for idx in end {
+            unfinished_intervals.remove(&idx);
+        }
+        // A fixed cut can hide interleaved hotspots below the depth gate. Wait
+        // for a shallow cut, but never grow beyond the scan/claim budget.
+        if current_window.len() >= window_len
+            && cap.is_none_or(|cap| {
+                unfinished_intervals.len() <= cut_slack || current_window.len() >= cap
+            })
+        {
+            windows.push((
                 std::mem::take(&mut current_window),
                 current_window_max_depth,
             ));
             current_window_max_depth = 0;
         }
-
-        start.iter().for_each(|&idx| {
-            unfinished_intervals.insert(idx, point_depth);
-        });
-        end.iter().for_each(|idx| {
-            unfinished_intervals.remove(idx);
-        });
     }
 
-    // Fold the trailing window into the last closed one to avoid a tiny
-    // fragment; this may push it past `window_len` (an acceptable soft
-    // overshoot under `LIMIT`).
-    if let Some((mut prev_segs, prev_depth)) = prev_window.take() {
-        prev_segs.extend(current_window);
-        windows.push((prev_segs, prev_depth.max(current_window_max_depth)));
+    // Keep the fixed-window tail fold, but never grow an adaptive window past its cap.
+    if let Some((last, depth)) = windows.last_mut()
+        && cap.is_none_or(|cap| last.len() + current_window.len() <= cap)
+    {
+        last.extend(current_window);
+        *depth = (*depth).max(current_window_max_depth);
     } else if !current_window.is_empty() {
         windows.push((current_window, current_window_max_depth));
     }
 
-    // Try the deepest windows first; for equal depth, prefer the larger
-    // window because it gives candidate probing more room to build tasks.
-    windows.sort_by(|(left_indices, left_depth), (right_indices, right_depth)| {
-        right_depth
-            .cmp(left_depth)
-            .then_with(|| right_indices.len().cmp(&left_indices.len()))
+    // A deep overlap spanning a cut cannot give a short tail more usable segments.
+    windows.sort_by_key(|(indices, depth)| {
+        Reverse(((*depth).min(indices.len()), indices.len(), *depth))
     });
 
-    if properties.mode == ReclusterMode::Conservative {
-        // Conservative mode is kept for legacy tables without
-        // `aggressive_recluster`. Probe only the deepest window per round to
-        // avoid over-reclustering old tables and creating a sharp behavior
-        // gap from the pre-option strategy.
-        windows.truncate(1);
-    }
-
-    debug!(
-        "recluster: segment selection windows segments={} blocks={} window_count={}",
-        compact_segments.len(),
-        total_blocks,
-        windows.len(),
-    );
-
-    // Convert index windows back to segment objects.
-    Ok(windows
-        .into_iter()
-        .map(|(selected_indices, _)| {
-            selected_indices
-                .into_iter()
-                .filter_map(|i| segments[i].clone())
-                .collect::<Vec<_>>()
-        })
-        .filter(|window| !window.is_empty())
-        .collect())
+    windows
 }
-
-#[derive(Clone, Copy)]
-struct ScalarSlice<'a>(&'a [Scalar]);
-
-impl Ord for ScalarSlice<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0
-            .iter()
-            .map(Scalar::as_ref)
-            .cmp(other.0.iter().map(Scalar::as_ref))
-    }
-}
-
-impl PartialOrd for ScalarSlice<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for ScalarSlice<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for ScalarSlice<'_> {}
 
 fn calc_point_depth(open_interval_count: usize, start: &[usize], end: &[usize]) -> usize {
     // block1: [1, 2], block2: [2, 3]. The depth of point '2' is 1.
@@ -763,7 +735,74 @@ fn calc_point_depth(open_interval_count: usize, start: &[usize], end: &[usize]) 
 
 #[cfg(test)]
 mod tests {
-    use super::pack_peak_order;
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::Expr;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchema;
+    use databend_storages_common_table_meta::meta::ClusterKeyInfo;
+    use databend_storages_common_table_meta::table::ClusterType;
+
+    use super::*;
+
+    #[test]
+    fn test_string_key_without_upper_bound() -> Result<()> {
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "s",
+            TableDataType::String,
+        )]));
+        let key = Expr::ColumnRef(ColumnRef {
+            span: None,
+            data_type: DataType::String,
+            id: 0,
+            display_name: "s".to_string(),
+        });
+        let (props, _) = ReclusterProperties::for_test(
+            &schema,
+            vec![key],
+            ReclusterMode::Aggressive,
+            1.0,
+            BlockThresholds::default(),
+            ClusterKeyInfo::new((0, "(s)".to_string()), ClusterType::Linear),
+            0,
+            1000,
+            None,
+        );
+        // The NULL sentinel belongs to the statistics, never to the Range row key.
+        let bounds = [(vec![Scalar::String("a".into())], vec![Scalar::Null])];
+        let (ranges, _) = index_depth_ranges(&bounds, &props.scalar_cluster_key_types)?;
+        assert_eq!(ranges, [(0, 1)]);
+        assert_eq!(
+            props.prepared_cluster_key_exprs[0].data_type,
+            DataType::String
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_adaptive_segment_cuts_and_ranking() {
+        let windows = |n, width, cap| {
+            let stats = (0..n)
+                .map(|i: usize| {
+                    (i, vec![Scalar::from(i as i32)], vec![Scalar::from(
+                        i as i32 + width,
+                    )])
+                })
+                .collect::<Vec<_>>();
+            segment_windows(&stats, 32, cap, 10.0)
+                .into_iter()
+                .map(|(indices, _)| (indices[0], indices.len()))
+                .collect::<Vec<_>>()
+        };
+        // Fixed windows still cut the same overlap. An adaptive cut honors the
+        // cap and the extra live depth at the last key cannot promote a singleton.
+        assert_eq!(windows(64, 200, None), [(32, 32), (0, 32)]);
+        assert_eq!(windows(64, 200, Some(128)), [(0, 64)]);
+        assert_eq!(windows(129, 200, Some(128)), [(0, 128), (128, 1)]);
+        assert_eq!(windows(96, 200, Some(48)), [(48, 48), (0, 48)]);
+        // Shallow, tied windows keep their sweep order.
+        assert_eq!(windows(64, 1, Some(128)), [(0, 32), (32, 32)]);
+    }
 
     #[test]
     fn test_peak_packing_switches_from_skip_fill_to_contiguous() {
@@ -778,15 +817,10 @@ mod tests {
 
     #[test]
     fn test_range_wave_candidates_sweeps_by_open_without_leaving_stragglers() {
-        // Plateau spans positions 0..=10 (depth >= 3 everywhere):
-        //   block 0: [0, 2]  (covers anchor 0)
-        //   block 1: [0, 5]  (covers anchor 0)
-        //   block 2: [1, 10] (starts inside [0, 8], extends to 10 - MUST come before [4, 5])
-        //   block 3: [4, 5]  (starts at 4, ends at 5)
-        let scan = super::HotspotScan {
+        // After the anchor, [1, 10] must precede [4, 5] despite closing later.
+        let scan = HotspotScan {
             point_depths: vec![3; 11],
-            open_pos: vec![0, 0, 1, 4],
-            close_pos: vec![2, 5, 10, 5],
+            ranges: vec![(0, 2), (0, 5), (1, 10), (4, 5)],
             average_depth: 3.0,
             peaks: vec![(5, 3, 11)],
         };
@@ -803,17 +837,26 @@ mod tests {
     }
 
     #[test]
+    fn test_range_wave_prefers_wider_then_earlier_peak() {
+        let scan = HotspotScan {
+            point_depths: vec![4, 1, 3, 4, 1, 4, 3],
+            ranges: vec![(0, 0), (2, 3), (5, 6), (usize::MAX, 4)],
+            average_depth: 3.25,
+            peaks: vec![(0, 4, 1), (3, 4, 2), (5, 4, 2)],
+        };
+        // The shallow sweep anchors on the left edge of the winning plateau.
+        let (_, ordered) = scan.range_wave_candidates(&[0, 1, 2, 3], 2.0).unwrap();
+        assert_eq!(ordered, [(1, true), (2, false), (0, false)]);
+    }
+
+    #[test]
     fn test_range_wave_candidates_deep_hotspot_targets_peak_directly() {
-        // Deep hotspot with peak depth 100 at pos 5 inside a plateau 0..=10:
-        //   block 0: [0, 2]  (left edge, does not cover peak 5)
-        //   block 1: [4, 6]  (covers peak 5, tightest span = 1)
-        //   block 2: [0, 10] (covers peak 5, wide span = 5)
+        // At a deep peak, prefer the tightest covering interval over the left edge.
         let mut point_depths = vec![10; 11];
         point_depths[5] = 100;
-        let scan = super::HotspotScan {
+        let scan = HotspotScan {
             point_depths,
-            open_pos: vec![0, 4, 0],
-            close_pos: vec![2, 6, 10],
+            ranges: vec![(0, 2), (4, 6), (0, 10)],
             average_depth: 50.0,
             peaks: vec![(5, 100, 11)],
         };

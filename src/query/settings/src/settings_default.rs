@@ -65,18 +65,53 @@ pub enum SettingScope {
 pub enum SettingRange {
     Numeric(RangeInclusive<u64>),
     String(Vec<String>),
+    /// A decimal number within `range`, or `off`, which turns the setting off.
+    Float {
+        range: RangeInclusive<f64>,
+        off: Option<f64>,
+    },
 }
+
+/// 0 disables refinement.
+const VECTOR_REFINE_FACTOR_RANGE: SettingRange = SettingRange::Float {
+    range: 1.0..=16.0,
+    off: Some(0.0),
+};
 
 impl Display for SettingRange {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             SettingRange::Numeric(range) => write!(f, "[{}, {}]", range.start(), range.end()),
             SettingRange::String(values) => write!(f, "{:?}", values),
+            SettingRange::Float { range, off: None } => {
+                write!(f, "[{}, {}]", range.start(), range.end())
+            }
+            SettingRange::Float {
+                range,
+                off: Some(off),
+            } => write!(f, "{} or [{}, {}]", off, range.start(), range.end()),
         }
     }
 }
 
 impl SettingRange {
+    /// Parses a value of a float range.
+    pub fn parse_within_float_range(&self, value: &str) -> Result<f64> {
+        match self {
+            SettingRange::Float { range, off } => match value.trim().parse::<f64>() {
+                Ok(number) if range.contains(&number) || *off == Some(number) => Ok(number),
+                Ok(_) => Err(ErrorCode::WrongValueForVariable(format!(
+                    "Value {} is not within the range {}",
+                    value, self
+                ))),
+                Err(_) => Err(ErrorCode::WrongValueForVariable(format!(
+                    "{} is not a valid number",
+                    value
+                ))),
+            },
+            _ => Err(ErrorCode::BadArguments("Expected float range".to_string())),
+        }
+    }
     /// Checks if an integer value is within the numeric range.
     pub fn is_within_numeric_range(&self, value: u64) -> Result<()> {
         match self {
@@ -268,9 +303,8 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(1..=1024)),
                 }),
                 ("storage_io_min_bytes_for_seek", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(48),
-                    desc: "Sets the minimum byte size of data that must be read from storage in a single I/O operation \
-                when seeking a new location in the data file.",
+                    value: UserSettingValue::UInt64(256 * 1024),
+                    desc: "Sets the maximum byte gap between two storage ranges that can be coalesced into a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -285,8 +319,8 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("storage_io_max_page_bytes_for_read", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(512 * 1024),
-                    desc: "Sets the maximum byte size of data pages that can be read from storage in a single I/O operation.",
+                    value: UserSettingValue::UInt64(8 * 1024 * 1024),
+                    desc: "Sets the maximum byte size of coalesced column ranges that can be read from storage in a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -326,6 +360,9 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
+                // 0 is only supported by servers v1.2.979 and later. An older server kills such a
+                // query right after its first response and reports `result_timeout_secs = 0`,
+                // which makes clients that pace heartbeats by it send them without pause.
                 ("http_handler_result_timeout_secs", DefaultSettingValue {
                     value: {
                         let result_timeout_secs = global_conf
@@ -334,7 +371,7 @@ impl DefaultSettings {
                             .unwrap_or(60);
                         UserSettingValue::UInt64(result_timeout_secs)
                     },
-                    desc: "Set the timeout in seconds that a http query session expires without any polls.",
+                    desc: "Sets the seconds an HTTP query is kept without polls or heartbeats; it is killed if still running. 0 (server v1.2.979 and later only; not allowed globally) means a running query is not killed for missing polls while it can go on without the client; once it stops, or its result buffer is full and waits to be read, it is kept for the global or server timeout.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -529,6 +566,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=2)),
                 }),
+                ("enable_partitioned_count_distinct", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Counts the distinct values of one integer, Date, Timestamp or string column on a single node, in total or per group of integer, Date or Timestamp columns that pack into 64 bits, strings by their 128-bit hash, by routing the values and groups by their hash to buckets whose hash sets fit in the CPU cache, so that only the counts of the buckets are summed. Spills the routed values under the memory limits of the aggregation.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("join_spilling_memory_ratio", DefaultSettingValue {
                     value: UserSettingValue::UInt64(60),
                     desc: "Sets the maximum memory ratio in bytes that hash join can use before spilling data to storage during query execution, 0 is unlimited",
@@ -592,6 +636,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_mutation_in_place_update", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Rewrite each target block of MERGE INTO and UPDATE ... FROM once, keeping the matched rows in their block.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("max_cte_recursive_depth", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1000),
                     desc: "Max recursive depth for recursive cte",
@@ -630,6 +681,13 @@ impl DefaultSettings {
                 ("enable_join_runtime_filter", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables runtime filter optimization for JOIN.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_runtime_filter_two_phase_read", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enables adaptive two-phase IO for Parquet scans with runtime filters, reading only runtime-filter key columns first and skipping remaining columns on 0-match blocks.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1084,7 +1142,7 @@ impl DefaultSettings {
                 }),
                 ("enable_recluster_inverted_index_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Reuse compatible inverted indexes during horizontal multiway recluster.",
+                    desc: "Reuse compatible inverted indexes during recluster.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1235,7 +1293,7 @@ impl DefaultSettings {
                 }),
                 ("prewhere_selectivity_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(100),
-                    desc: "Maximum selectivity percentage for pushing row selection into remain-column reads during prewhere. When selected_rows / total_rows * 100 is greater than or equal to this threshold, remain columns are fully deserialized and filtered afterward. Set 100 to keep pushdown enabled unless all rows are selected, or 0 to read all projected columns with a single reader and filter afterward.",
+                    desc: "Maximum selectivity percentage for pushing row selection into remain-column reads during prewhere. When selected_rows / total_rows * 100 is greater than or equal to this threshold, remain columns are fully deserialized and filtered afterward, as they are for a selection in runs averaging fewer than 32 rows over at least 90% of the rows. Set 100 to keep pushdown enabled unless all rows are selected, or 0 to read all projected columns with a single reader and filter afterward.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
@@ -1264,6 +1322,13 @@ impl DefaultSettings {
                 ("enable_table_schema_refresh", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Refresh table schemas from storage when listing system.tables, system.columns, or system.statistics, and refresh system.tables statistics. This reflects changes invisible to the meta server (currently only read-only ATTACH tables). Disabled by default; refreshing an ATTACH table may require multiple storage requests.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_experimental_column_initial_default", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Experimental: let ALTER record initial defaults instead of rewriting rows. Older versions misread such tables; enable only after all nodes, including rollback targets, are upgraded.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1743,14 +1808,21 @@ impl DefaultSettings {
                 }),
                 ("vector_refine_factor", DefaultSettingValue {
                     value: UserSettingValue::UInt64(2),
-                    desc: "Refines limit * factor vector index candidates with the FP16 data of indexes created with refine = true. 0 disables refinement; 1 only reorders the results.",
+                    desc: "Refines limit * factor vector index candidates, rounded up, with the FP16 data of indexes created with refine = true. 0 disables refinement; otherwise within [1, 16], such as 1.5. A fractional factor can be set for a session or a query only.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=16)),
+                    range: Some(VECTOR_REFINE_FACTOR_RANGE),
                 }),
                 ("vector_search_ef", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
-                    desc: "HNSW search candidate list size of vector index queries; never smaller than the candidate count. 0 uses 4 * candidate count.",
+                    desc: "HNSW search candidate list size of vector index queries; never smaller than the candidate count. 0 uses twice the candidate count, at least 800.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
+                ("vector_index_build_threshold", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(10000),
+                    desc: "Build vector indexes at this row count or when the block is full for compaction, whichever comes first. Set to 0 to index all blocks.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -1850,6 +1922,13 @@ impl DefaultSettings {
                 ("enable_auto_materialize_cte", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables auto materialize CTE, 0 for disable, 1 for enable",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_stored_column_rewrite", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enables transparent rewriting of expressions to matching STORED computed columns, 0 for disable, 1 for enable",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -2028,6 +2107,17 @@ impl DefaultSettings {
                         let value = range.is_within_string_range(&v)?;
                         Ok((k, UserSettingValue::String(value)))
                     }
+                    // A whole number is stored as UInt64, as before the range took
+                    // fractions, so that older nodes read it; a fraction as the string.
+                    SettingRange::Float { .. } => {
+                        let number = range.parse_within_float_range(&v)?;
+                        let value = if number.fract() == 0.0 && number >= 0.0 {
+                            UserSettingValue::UInt64(number as u64)
+                        } else {
+                            UserSettingValue::String(v.trim().to_string())
+                        };
+                        Ok((k, value))
+                    }
                 }
             }
         }
@@ -2053,6 +2143,19 @@ impl DefaultSettings {
                 }
             }
         }
+    }
+
+    /// Whether `key` takes decimal numbers, see [`SettingRange::Float`].
+    pub fn has_float_range(key: &str) -> bool {
+        DefaultSettings::instance().is_ok_and(|defaults| {
+            matches!(
+                defaults
+                    .settings
+                    .get(key)
+                    .and_then(|value| value.range.as_ref()),
+                Some(SettingRange::Float { .. })
+            )
+        })
     }
 
     pub fn try_get_u64(key: &str) -> Result<u64> {

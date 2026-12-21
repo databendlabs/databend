@@ -1102,6 +1102,7 @@ impl BlockPruner {
                     .prune_virtual_columns(
                         &block_meta.virtual_block_meta,
                         projected_virtual_schema.as_deref(),
+                        Some(block_meta),
                     )
                     .await?;
             }

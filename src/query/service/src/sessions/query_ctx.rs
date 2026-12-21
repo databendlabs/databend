@@ -619,6 +619,16 @@ impl QueryContext {
         self.shared.kill(cause)
     }
 
+    /// Kills this query when called, if it is still running, without keeping it alive.
+    pub(crate) fn weak_killer(&self) -> impl FnOnce(ErrorCode) + Send + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move |cause| {
+            if let Some(shared) = shared.upgrade() {
+                shared.kill(cause);
+            }
+        }
+    }
+
     pub fn attach_stage(&self, attachment: StageAttachment) {
         self.shared.attach_stage(attachment);
     }
@@ -671,6 +681,17 @@ impl QueryContext {
 
     pub fn is_lineage_suppressed(&self) -> bool {
         self.shared.is_lineage_suppressed()
+    }
+
+    /// Refuse to run SQL during planning, as the binder does for table function
+    /// arguments, PIVOT values and materialized CTEs. Set for a replayed
+    /// submission, whose statement must have no side effects.
+    pub(crate) fn forbid_nested_execution(&self) {
+        self.shared.forbid_nested_execution();
+    }
+
+    pub(crate) fn is_nested_execution_forbidden(&self) -> bool {
+        self.shared.is_nested_execution_forbidden()
     }
 
     pub(crate) fn attach_pending_lineage_logs(&self, logs: Vec<String>) {
@@ -1272,18 +1293,15 @@ mod tests {
         let sem_b = child_ctx.get_row_fetch_semaphores(8, 16);
 
         assert!(Arc::ptr_eq(&sem_a.io, &sem_b.io));
-        assert!(Arc::ptr_eq(&sem_a.decode, &sem_b.decode));
         assert!(Arc::ptr_eq(&sem_a.in_flight, &sem_b.in_flight));
         assert_eq!(sem_a.io.available_permits(), 2);
-        assert_eq!(sem_a.decode.available_permits(), 3);
         assert_eq!(sem_a.in_flight.available_permits(), 5);
 
-        // Two independent RowFetch operators in one query must obey one aggregate decode/in-flight cap.
-        let p1 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p2 = sem_a.decode.clone().try_acquire_owned().unwrap();
-        let p3 = sem_b.decode.clone().try_acquire_owned().unwrap();
-        assert!(sem_b.decode.try_acquire().is_err());
-        drop((p1, p2, p3));
+        // Two independent RowFetch operators in one query must obey one aggregate io/in-flight cap.
+        let p1 = sem_a.io.clone().try_acquire_owned().unwrap();
+        let p2 = sem_b.io.clone().try_acquire_owned().unwrap();
+        assert!(sem_b.io.try_acquire().is_err());
+        drop((p1, p2));
 
         Ok(())
     }

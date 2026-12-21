@@ -23,7 +23,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::Utc;
+use databend_common_ast::ast::ColumnExpr;
 use databend_common_ast::ast::CreateTableSource;
+use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::Statement;
 use databend_common_base::base::BuildInfo;
 use databend_common_base::base::BuildInfoRef;
@@ -66,6 +68,7 @@ use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::QuerySpecificValues;
@@ -256,6 +259,18 @@ impl DummyCatalog {
             .insert((database.to_string(), table.name().to_string()), table);
     }
 
+    fn set_table_engine(&self, database: &str, table_name: &str, engine: &str) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            fake.table_info.meta.engine = engine.to_string();
+            tables.insert(key, Arc::new(fake));
+        }
+    }
+
     fn clear_tables(&self) {
         self.tables.write().unwrap().clear();
     }
@@ -347,6 +362,10 @@ impl Table for FakeTable {
 
     fn support_column_projection(&self) -> bool {
         true
+    }
+
+    fn supported_lazy_materialize(&self) -> bool {
+        self.table_info.engine().eq_ignore_ascii_case("FUSE")
     }
 
     fn has_exact_total_row_count(&self) -> bool {
@@ -1382,7 +1401,24 @@ impl LiteTableContext {
                             let name =
                                 normalize_identifier(&column.name, &name_resolution_ctx).name;
                             let data_type = resolve_type_name(&column.data_type, not_null)?;
-                            Ok(TableField::new(&name, data_type))
+                            let mut field = TableField::new(&name, data_type);
+                            match column.expr {
+                                Some(ColumnExpr::Default(expr)) => {
+                                    field = field.with_default_expr(Some(expr.to_string()));
+                                }
+                                Some(ColumnExpr::Virtual(expr)) => {
+                                    field = field.with_computed_expr(Some(ComputedExpr::Virtual(
+                                        expr.to_string(),
+                                    )));
+                                }
+                                Some(ColumnExpr::Stored(expr)) => {
+                                    field = field.with_computed_expr(Some(ComputedExpr::Stored(
+                                        expr.to_string(),
+                                    )));
+                                }
+                                _ => {}
+                            }
+                            Ok(field)
                         })
                         .collect::<Result<Vec<_>>>()?,
                     Some(CreateTableSource::Like { .. }) => {
@@ -1462,7 +1498,14 @@ impl LiteTableContext {
                     column_stats,
                     histograms,
                     stmt.table_options,
-                )
+                )?;
+                // `ENGINE = FUSE` marks the fake table as a fuse table, for the planning that
+                // depends on the engine.
+                if matches!(stmt.engine, Some(Engine::Fuse)) {
+                    self.default_catalog
+                        .set_table_engine(&database, &table_name, "FUSE");
+                }
+                Ok(())
             }
             _ => unsupported("lite sql harness table registration from non-DDL SQL"),
         }

@@ -503,6 +503,13 @@ impl<'a> InferFilterOptimizer<'a> {
             }
 
             fn visit_function_call(&mut self, function: &mut FunctionCall) -> Result<()> {
+                // Logical SQL equality `a = b` does not preserve physical representation
+                // (`Interval` `'1 month'` vs `'30 days'`, `Variant` `25` vs `25.00`, `-0.0` vs `+0.0`),
+                // so never derive `same_stored_value(b, ...)` from `same_stored_value(a, ...)`.
+                if function.func_name == "same_stored_value" {
+                    self.can_replace = false;
+                    return Ok(());
+                }
                 for argument in &mut function.arguments {
                     self.visit(argument)?;
                 }
@@ -538,7 +545,13 @@ impl<'a> InferFilterOptimizer<'a> {
                     }
                 }
                 // We only derive new predicates when the predicate contains columns only from one side of the join.
-                if has_left && !has_right || !has_left && has_right {
+                // The derived predicate must stay on one side too: replacing `l.a` by `r.a` and
+                // `l.b` by `l.c` turns `l.a >= l.b` into `r.a >= l.c`, which spans both sides.
+                let new_columns = new_predicate.used_columns();
+                if (has_left && !has_right || !has_left && has_right)
+                    && (new_columns.is_subset(join_prop.left_columns)
+                        || new_columns.is_subset(join_prop.right_columns))
+                {
                     can_replace = true;
                 }
             } else if replace.column_set.len() == 1 {
@@ -1831,5 +1844,39 @@ mod tests {
             ]),
             vec![None]
         );
+    }
+
+    #[test]
+    fn test_does_not_infer_same_stored_value_across_logical_equality() {
+        let a = column(0, DataType::Interval);
+        let b = column(1, DataType::Interval);
+        let one_month = ScalarExpr::TypedConstantExpr(
+            ConstantExpr {
+                span: None,
+                value: Scalar::default_value(&DataType::Interval),
+            },
+            DataType::Interval,
+        );
+        let same_stored = ScalarExpr::FunctionCall(
+            FunctionCall::new(None, "same_stored_value".to_string(), vec![], vec![
+                a.clone(),
+                one_month,
+            ])
+            .unwrap(),
+        );
+        let predicates = vec![comparison(a, ComparisonOp::Equal, b), same_stored.clone()];
+        let optimized = InferFilterOptimizer::new(None)
+            .optimize(predicates)
+            .unwrap();
+        let stored_calls = optimized
+            .iter()
+            .filter(|pred| {
+                matches!(
+                    pred,
+                    ScalarExpr::FunctionCall(func) if func.func_name == "same_stored_value"
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stored_calls, vec![&same_stored]);
     }
 }
