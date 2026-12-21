@@ -44,6 +44,7 @@ mod dict_chunk;
 mod encode;
 mod length_chunk;
 mod page_header;
+mod page_locations;
 mod row_selection;
 
 pub use adapter::RowGroupImplBuilder;

@@ -21,6 +21,7 @@ use databend_meta::Secret;
 use databend_meta_admin::v1::features::FeatureResponse;
 use reqwest::Certificate;
 use reqwest::Client;
+use reqwest::Method;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde::Serialize;
@@ -97,17 +98,43 @@ impl MetaAdminClient {
         Ok((client, endpoint))
     }
 
-    /// Send a GET request and return the response on success,
-    /// or an error containing the status code and response body on failure.
-    ///
-    /// The status code stays in the error, so that a caller can tell a refused
-    /// token, `401`, from a node that is not the leader, `404`.
-    async fn checked_get(&self, path: &str) -> anyhow::Result<reqwest::Response> {
-        let mut req = self.client.get(format!("{}{path}", self.endpoint));
+    /// Send a request and return its response, whatever its status.
+    async fn send(&self, method: Method, path: &str) -> anyhow::Result<reqwest::Response> {
+        let mut req = self
+            .client
+            .request(method, format!("{}{path}", self.endpoint));
         if let Some(token) = &self.token {
             req = req.bearer_auth(token.expose());
         }
-        let resp = req.send().await?;
+        Ok(req.send().await?)
+    }
+
+    /// Send a GET request and return the response on success,
+    /// or an error containing the status code and response body on failure.
+    async fn checked_get(&self, path: &str) -> anyhow::Result<reqwest::Response> {
+        let resp = self.send(Method::GET, path).await?;
+        self.checked(resp).await
+    }
+
+    /// Send a POST request to an endpoint that changes the cluster, and return
+    /// the response as [`Self::checked_get`] does.
+    ///
+    /// A server older than POST for these endpoints serves them for GET only
+    /// and answers POST with `405 Method Not Allowed`; the request is then sent
+    /// again as GET, so that this client still works with such a server.
+    async fn checked_post(&self, path: &str) -> anyhow::Result<reqwest::Response> {
+        let mut resp = self.send(Method::POST, path).await?;
+        if resp.status() == StatusCode::METHOD_NOT_ALLOWED {
+            resp = self.send(Method::GET, path).await?;
+        }
+        self.checked(resp).await
+    }
+
+    /// `resp` if it succeeded, or an error with its status code and body.
+    ///
+    /// The status code stays in the error, so that a caller can tell a refused
+    /// token, `401`, from a node that is not the leader, `404`.
+    async fn checked(&self, resp: reqwest::Response) -> anyhow::Result<reqwest::Response> {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
@@ -125,13 +152,25 @@ impl MetaAdminClient {
         Err(anyhow::anyhow!("status code: {status}, msg: {msg}"))
     }
 
+    /// Send a POST request to an endpoint that changes the cluster, and
+    /// deserialize the JSON response.
+    async fn post_json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
+        let resp = self.checked_post(path).await?;
+        Ok(resp.json().await?)
+    }
+
     /// Send a GET request and deserialize the JSON response.
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         let resp = self.checked_get(path).await?;
         Ok(resp.json().await?)
     }
 
-    pub async fn status(&self) -> anyhow::Result<AdminStatusResponse> {
+    /// The status of this node, as the JSON object the server sends.
+    ///
+    /// The server's status type is serialize-only, and its fields differ
+    /// across server versions, so the client keeps the JSON as it is: a Lua
+    /// script gets every field the node reports, from a node of any version.
+    pub async fn status(&self) -> anyhow::Result<serde_json::Value> {
         self.get_json("/v1/cluster/status").await
     }
 
@@ -144,12 +183,12 @@ impl MetaAdminClient {
         if let Some(to) = target {
             path = format!("{path}?to={to}");
         }
-        self.get_json(&path).await
+        self.post_json(&path).await
     }
 
     /// Trigger a raft snapshot on this node.
     pub async fn trigger_snapshot(&self) -> anyhow::Result<()> {
-        self.checked_get("/v1/ctrl/trigger_snapshot").await?;
+        self.checked_post("/v1/ctrl/trigger_snapshot").await?;
         Ok(())
     }
 
@@ -159,7 +198,7 @@ impl MetaAdminClient {
         feature: &str,
         enable: bool,
     ) -> anyhow::Result<FeatureResponse> {
-        self.get_json(&format!(
+        self.post_json(&format!(
             "/v1/features/set?feature={feature}&enable={enable}"
         ))
         .await
@@ -175,11 +214,6 @@ impl MetaAdminClient {
         let resp = self.checked_get("/v1/metrics").await?;
         Ok(resp.text().await?)
     }
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct AdminStatusResponse {
-    pub name: String,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

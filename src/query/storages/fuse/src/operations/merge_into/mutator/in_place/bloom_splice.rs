@@ -30,8 +30,10 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_storages_common_blocks::ParquetAssemblePlan;
 use databend_storages_common_blocks::PreEncodedColumnChunk;
 use databend_storages_common_blocks::assemble_parquet_with_passthrough;
+use databend_storages_common_blocks::assemble_parquet_with_passthrough_plan;
 use databend_storages_common_blocks::build_parquet_writer_properties;
 use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::BloomIndexBuilder;
@@ -43,6 +45,7 @@ use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::TableCompression;
 use opendal::Buffer;
 use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::properties::WriterPropertiesPtr;
 
 use crate::io::block_index::PendingBloomIndex;
 use crate::io::block_index::PendingIndexFile;
@@ -52,13 +55,62 @@ pub(super) struct SplicedBloom {
     pub(super) column_distinct_count: HashMap<ColumnId, usize>,
 }
 
+/// Precomputed `.bf` column names and full-schema Parquet assembly plan shared across all blocks
+/// of an in-place mutation.
+pub(super) struct BloomSplicePlan {
+    entries: Vec<(FieldIndex, TableField, String)>,
+    current_names: HashSet<String>,
+    props: WriterPropertiesPtr,
+    full_layout: Option<(Schema, ParquetAssemblePlan)>,
+}
+
+impl BloomSplicePlan {
+    pub(super) fn try_new(bloom_columns_map: &BTreeMap<FieldIndex, TableField>) -> Result<Self> {
+        let mut entries = Vec::with_capacity(bloom_columns_map.len());
+        let mut current_names = HashSet::with_capacity(bloom_columns_map.len());
+        let mut full_fields = Vec::with_capacity(bloom_columns_map.len());
+        for (&idx, field) in bloom_columns_map {
+            let name = BloomIndex::build_filter_bloom_name(BlockFilter::VERSION, field)?;
+            current_names.insert(name.clone());
+            full_fields.push(TableField::new(&name, TableDataType::Binary));
+            entries.push((idx, field.clone(), name));
+        }
+        let empty_schema = TableSchema::new(Vec::new());
+        let props = Arc::new(build_parquet_writer_properties(
+            TableCompression::None,
+            false,
+            None::<&StatisticsOfColumns>,
+            None,
+            1,
+            &empty_schema,
+            None,
+            None,
+            None,
+        ));
+        let full_layout = if full_fields.is_empty() {
+            None
+        } else {
+            let full_schema = TableSchema::new(full_fields);
+            let arrow_schema = Schema::from(&full_schema);
+            let plan = ParquetAssemblePlan::try_new(&arrow_schema)?;
+            Some((arrow_schema, plan))
+        };
+        Ok(Self {
+            entries,
+            current_names,
+            props,
+            full_layout,
+        })
+    }
+}
+
 /// Produces the replacement `.bf` file: reuses old bytes verbatim if no Bloom column changed,
 /// otherwise copies unchanged filter chunks zero-copy and rebuilds only changed columns.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn splice_bloom_index(
     old_bloom_bytes: Option<Buffer>,
     old_bloom_existed: bool,
-    bloom_columns_map: &BTreeMap<FieldIndex, TableField>,
+    plan: &BloomSplicePlan,
     rebuild_columns: &BTreeSet<usize>,
     rebuilt_entries: &HashMap<FieldIndex, BlockEntry>,
     num_rows: usize,
@@ -66,16 +118,17 @@ pub(super) fn splice_bloom_index(
     bloom_index_type: BloomIndexType,
     new_location: Location,
 ) -> Result<Option<SplicedBloom>> {
-    if bloom_columns_map.is_empty() {
+    if plan.entries.is_empty() {
         return Ok(Some(SplicedBloom {
             pending: None,
             column_distinct_count: HashMap::new(),
         }));
     }
-    let changed: Vec<(FieldIndex, TableField)> = bloom_columns_map
+    let changed: Vec<(FieldIndex, TableField)> = plan
+        .entries
         .iter()
-        .filter(|(idx, _)| rebuild_columns.contains(idx))
-        .map(|(idx, f)| (*idx, f.clone()))
+        .filter(|(idx, _, _)| rebuild_columns.contains(idx))
+        .map(|(idx, f, _)| (*idx, f.clone()))
         .collect();
 
     if changed.is_empty() && !old_bloom_existed {
@@ -102,29 +155,24 @@ pub(super) fn splice_bloom_index(
         // every column in the old `.bf` is still in `bloom_columns_map`. Otherwise an old
         // filter for a column removed from `bloom_index_columns` (and updated by this patch)
         // would linger stale if that column is later re-added to `bloom_index_columns`.
-        if changed.is_empty() {
-            let current_names: HashSet<String> = bloom_columns_map
-                .values()
-                .map(|field| BloomIndex::build_filter_bloom_name(BlockFilter::VERSION, field))
-                .collect::<Result<_>>()?;
-            if meta
+        if changed.is_empty()
+            && meta
                 .row_group(0)
                 .columns()
                 .iter()
-                .all(|col| current_names.contains(col.column_descr().name()))
-            {
-                return Ok(Some(SplicedBloom {
-                    pending: Some(PendingBloomIndex {
-                        file: PendingIndexFile {
-                            location: new_location,
-                            data: old_buf,
-                        },
-                        ngram_size: None,
-                        column_distinct_count: HashMap::new(),
-                    }),
+                .all(|col| plan.current_names.contains(col.column_descr().name()))
+        {
+            return Ok(Some(SplicedBloom {
+                pending: Some(PendingBloomIndex {
+                    file: PendingIndexFile {
+                        location: new_location,
+                        data: old_buf,
+                    },
+                    ngram_size: None,
                     column_distinct_count: HashMap::new(),
-                }));
-            }
+                }),
+                column_distinct_count: HashMap::new(),
+            }));
         }
 
         for col in meta.row_group(0).columns() {
@@ -177,17 +225,20 @@ pub(super) fn splice_bloom_index(
         }
     }
 
-    let (mut out_fields, mut pt, mut enc) = (Vec::new(), HashMap::new(), HashMap::new());
-    for (&field_idx, field) in bloom_columns_map {
-        let name = BloomIndex::build_filter_bloom_name(BlockFilter::VERSION, field)?;
-        if rebuild_columns.contains(&field_idx) {
-            if let Some(entry) = new_filters.remove(&name) {
+    let (mut out_fields, mut pt, mut enc) = (
+        Vec::with_capacity(plan.entries.len()),
+        HashMap::with_capacity(plan.entries.len()),
+        HashMap::with_capacity(changed.len()),
+    );
+    for (field_idx, _, name) in &plan.entries {
+        if rebuild_columns.contains(field_idx) {
+            if let Some(entry) = new_filters.remove(name) {
                 enc.insert(out_fields.len(), entry);
-                out_fields.push(TableField::new(&name, TableDataType::Binary));
+                out_fields.push(TableField::new(name, TableDataType::Binary));
             }
-        } else if let Some(pre) = old_chunks.remove(&name) {
+        } else if let Some(pre) = old_chunks.remove(name) {
             pt.insert(out_fields.len(), pre);
-            out_fields.push(TableField::new(&name, TableDataType::Binary));
+            out_fields.push(TableField::new(name, TableDataType::Binary));
         }
     }
     if out_fields.is_empty() {
@@ -197,20 +248,22 @@ pub(super) fn splice_bloom_index(
         }));
     }
 
-    let out_schema = TableSchema::new(out_fields);
-    let arrow_schema = Schema::from(&out_schema);
-    let props = Arc::new(build_parquet_writer_properties(
-        TableCompression::None,
-        false,
-        None::<&StatisticsOfColumns>,
-        None,
-        1,
-        &out_schema,
-        None,
-        None,
-        None,
-    ));
-    let ser = assemble_parquet_with_passthrough(&arrow_schema, props, 1, pt, enc)?;
+    let ser = if out_fields.len() == plan.entries.len()
+        && let Some((arrow_schema, asm_plan)) = &plan.full_layout
+    {
+        assemble_parquet_with_passthrough_plan(
+            asm_plan,
+            arrow_schema,
+            plan.props.clone(),
+            1,
+            pt,
+            enc,
+        )?
+    } else {
+        let out_schema = TableSchema::new(out_fields);
+        let arrow_schema = Schema::from(&out_schema);
+        assemble_parquet_with_passthrough(&arrow_schema, plan.props.clone(), 1, pt, enc)?
+    };
     Ok(Some(SplicedBloom {
         pending: Some(PendingBloomIndex {
             file: PendingIndexFile {
@@ -271,10 +324,11 @@ mod tests {
                 BlockEntry::Column(Int64Type::from_data(vec![7i64, 7, 7, 7])),
             ),
         ]);
+        let plan = BloomSplicePlan::try_new(&map).unwrap();
         let res = splice_bloom_index(
             Some(orig.data()),
             true,
-            &map,
+            &plan,
             &BTreeSet::from([1, 2]),
             &rebuilt,
             4,
@@ -328,10 +382,11 @@ mod tests {
 
         // Narrow `bloom_columns_map` to column `a` only while updating column `b`.
         let narrowed_map = BTreeMap::from([(0usize, f0.clone())]);
+        let narrowed_plan = BloomSplicePlan::try_new(&narrowed_map).unwrap();
         let res = splice_bloom_index(
             Some(orig.data()),
             true,
-            &narrowed_map,
+            &narrowed_plan,
             &BTreeSet::from([1]),
             &HashMap::new(),
             4,

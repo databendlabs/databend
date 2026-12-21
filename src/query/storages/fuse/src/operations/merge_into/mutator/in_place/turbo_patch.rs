@@ -37,13 +37,15 @@ use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Scalar;
+use databend_common_expression::ScalarRef;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_hashtable::RowPtr;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_storage::MutationStatus;
+use databend_storages_common_blocks::PreEncodedColumnChunk;
 use databend_storages_common_blocks::SerializedParquet;
-use databend_storages_common_blocks::assemble_parquet_with_passthrough;
+use databend_storages_common_blocks::assemble_parquet_with_passthrough_plan;
 use databend_storages_common_blocks::build_parquet_writer_properties;
 use databend_storages_common_index::Index;
 use databend_storages_common_index::RangeIndex;
@@ -56,6 +58,9 @@ use opendal::Buffer;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::basic::Compression as ParquetCompression;
 
+use super::super::cow_pipeline::BatchCompletion;
+use super::super::cow_pipeline::ByteBudgetPermit;
+use super::super::cow_pipeline::MatchedBlockUploadTask;
 use super::PatchSpec;
 use super::block_patch::EvaluatedPatchDelta;
 use super::block_patch::patch_column;
@@ -63,13 +68,15 @@ use super::block_patch::same_value;
 use super::bloom_splice::splice_bloom_index;
 use super::cluster_order::evaluated_cluster_keys_changed;
 use super::cluster_order::partition_keys_preserved;
-use super::cow_pipeline::BatchCompletion;
-use super::cow_pipeline::ByteBudgetPermit;
-use super::cow_pipeline::MatchedBlockUploadTask;
-use super::in_place_pipeline::InPlacePatchShared;
+use super::col_stats_precheck::is_definitely_out_of_range;
+use super::col_stats_precheck::is_exact_const_stat;
+use super::col_stats_precheck::is_top_level_nullable_scalar;
+use super::parquet_splice::NonDictInspectOutcome;
+use super::parquet_splice::col_nulls;
+use super::parquet_splice::inspect_and_splice_non_dict_column;
 use super::parquet_splice::passthrough_chunk_from_raw;
 use super::parquet_splice::splice_from_patched_column;
-use super::parquet_splice::splice_from_touched_pages;
+use super::pipeline::InPlacePatchShared;
 use super::row_offsets;
 use crate::io::BlockReadResult;
 use crate::io::BlockSerialization;
@@ -99,6 +106,25 @@ fn row_selection(sorted_offsets: &[u32], origin_num_rows: usize) -> RowSelection
         sorted_offsets.iter().map(|&r| r as usize..(r as usize) + 1),
         origin_num_rows,
     )
+}
+
+fn build_offset_to_sorted(matched: &[u32]) -> AHashMap<u32, u32> {
+    matched
+        .iter()
+        .enumerate()
+        .map(|(i, &off)| (off, i as u32))
+        .collect()
+}
+
+fn any_value_differs<'a>(
+    len: usize,
+    new_col: &Column,
+    mut old_at: impl FnMut(usize) -> Option<ScalarRef<'a>>,
+) -> bool {
+    (0..len).any(|i| match (old_at(i), new_col.index(i)) {
+        (Some(old), Some(new)) => !same_value(old, new),
+        _ => true,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -155,11 +181,7 @@ pub(super) fn try_patch_turbo(
     if *matched_offsets.last().unwrap() as usize >= origin_num_rows {
         fallback_runs!();
     }
-    let offset_to_sorted: AHashMap<u32, u32> = matched_offsets
-        .iter()
-        .enumerate()
-        .map(|(i, &off)| (off, i as u32))
-        .collect();
+    let mut offset_to_sorted_opt: Option<AHashMap<u32, u32>> = None;
 
     let mut raw_by_col_id = HashMap::new();
     for (col_id, item) in read.columns_chunks()? {
@@ -171,18 +193,24 @@ pub(super) fn try_patch_turbo(
         }
     }
 
-    // 2. Decode ONLY matched rows of `spec.target_columns` in one batched RowSelection pass.
-    let target_positions: Vec<usize> = spec.target_columns.iter().map(|&(pos, _)| pos).collect();
-    let Some(matched_target) = shared.block_reader.deserialize_selected_fields(
-        &target_positions,
-        origin_num_rows,
-        &raw_by_col_id,
-        block_meta.compression,
-        Some(row_selection(&matched_offsets, origin_num_rows)),
-        field_levels,
-    )?
-    else {
-        fallback_runs!();
+    // 2. Decode ONLY target columns genuinely read by `spec.matched` (`eval_target_positions`).
+    //    When `WHEN MATCHED` expressions only read source/payload columns, this decodes 0 columns.
+    let matched_target = if spec.eval_target_positions.is_empty() {
+        HashMap::new()
+    } else {
+        offset_to_sorted_opt = Some(build_offset_to_sorted(&matched_offsets));
+        let Some(loaded) = shared.block_reader.deserialize_selected_fields(
+            &spec.eval_target_positions,
+            origin_num_rows,
+            &raw_by_col_id,
+            block_meta.compression,
+            Some(row_selection(&matched_offsets, origin_num_rows)),
+            field_levels,
+        )?
+        else {
+            fallback_runs!();
+        };
+        loaded
     };
 
     // 3. Evaluate matched clauses once on ONLY the matched rows. Any fallback below reuses `delta`
@@ -193,7 +221,10 @@ pub(super) fn try_patch_turbo(
         spec,
         runs,
         |pos, offsets| {
-            let run_sorted: Vec<u32> = offsets.iter().map(|o| offset_to_sorted[o]).collect();
+            let map = offset_to_sorted_opt
+                .as_ref()
+                .expect("eval_target_positions populated offset_to_sorted");
+            let run_sorted: Vec<u32> = offsets.iter().map(|o| map[o]).collect();
             matched_target[&pos].take(run_sorted.as_slice())
         },
     )?;
@@ -220,56 +251,17 @@ pub(super) fn try_patch_turbo(
     }
 
     let updated_offsets: Vec<u32> = delta.updated_rows.iter().map(|&(off, _)| off).collect();
-    let updated_sorted: Vec<u32> = updated_offsets
-        .iter()
-        .map(|o| offset_to_sorted[o])
-        .collect();
     let updated_len = updated_offsets.len();
     let all_matched_updated = updated_len == matched_offsets.len();
     let updated_rows_count = updated_len as u64;
+    let updated_sorted: Vec<u32> = if matched_target.is_empty() || all_matched_updated {
+        Vec::new()
+    } else {
+        let map =
+            offset_to_sorted_opt.get_or_insert_with(|| build_offset_to_sorted(&matched_offsets));
+        updated_offsets.iter().map(|o| map[o]).collect()
+    };
 
-    // 4. Identify changed assigned columns and compact their updated values (`updated_values`).
-    let mut changed_columns = BTreeSet::new();
-    let mut updated_values: HashMap<usize, Column> = HashMap::new();
-    let patch_src: Vec<RowPtr> = delta
-        .updated_rows
-        .iter()
-        .map(|&(_, ptr)| RowPtr {
-            chunk_index: ptr.chunk_idx,
-            row_index: ptr.row_idx,
-        })
-        .collect();
-    for (k, (_, pos, dt)) in spec.update_columns.iter().enumerate() {
-        let Some(old_entry) = matched_target.get(pos) else {
-            fallback_delta!(delta);
-        };
-        let unchanged = delta.updated_rows.iter().enumerate().all(|(i, &(_, ptr))| {
-            match (
-                old_entry.index(updated_sorted[i] as usize),
-                delta.updates[ptr.chunk_idx as usize]
-                    .get_by_offset(k)
-                    .index(ptr.row_idx as usize),
-            ) {
-                (Some(old), Some(new)) => same_value(old, new),
-                _ => false,
-            }
-        });
-        if !unchanged {
-            let patch_cols: Vec<Column> = delta
-                .updates
-                .iter()
-                .map(|u| u.get_by_offset(k).to_column())
-                .collect();
-            let downcast = Column::take_downcast_column_vec(&patch_cols);
-            changed_columns.insert(*pos);
-            updated_values.insert(
-                *pos,
-                Column::take_column_vec_indices(&downcast, dt.clone(), &patch_src),
-            );
-        }
-    }
-
-    let mut before_on_updated: HashMap<usize, BlockEntry> = HashMap::new();
     let slice_matched = |pos: usize| -> Result<Option<BlockEntry>> {
         let Some(e) = matched_target.get(&pos) else {
             return Ok(None);
@@ -281,10 +273,200 @@ pub(super) fn try_patch_turbo(
         }))
     };
 
+    let mut leaf_offsets = Vec::with_capacity(num_fields);
+    let mut cur_leaf = 0usize;
+    for (leaves, _) in &shared.field_leaf_info {
+        leaf_offsets.push(cur_leaf);
+        cur_leaf += leaves.len();
+    }
+
+    // 4. Identify changed assigned columns using:
+    //    - already-loaded `matched_target` slices,
+    //    - `col_stats` zero-decode prechecks (all-null, exact-constant, and out-of-range bounds),
+    //    - single-decompress dirty-page inspection & splicing for `!needs_full` columns (`VARIANT`),
+    //    - one batched `RowSelection(updated_offsets)` pass over remaining uncertain columns.
+    let mut changed_columns = BTreeSet::new();
+    let mut updated_values: HashMap<usize, Column> = HashMap::new();
+    let mut known_old_const: HashMap<usize, Scalar> = HashMap::new();
+    let mut ready_passthrough_leaves: HashMap<usize, PreEncodedColumnChunk> = HashMap::new();
+    let mut spliced_stats_deltas: HashMap<usize, (i64, i64)> = HashMap::new();
+    let mut before_on_updated: HashMap<usize, BlockEntry> = HashMap::new();
+
+    let identity_updates = delta.updates.len() == 1
+        && delta
+            .updated_rows
+            .iter()
+            .enumerate()
+            .all(|(i, &(_, ptr))| ptr.chunk_idx == 0 && ptr.row_idx as usize == i);
+    let patch_src: Vec<RowPtr> = if identity_updates {
+        Vec::new()
+    } else {
+        delta
+            .updated_rows
+            .iter()
+            .map(|&(_, ptr)| RowPtr {
+                chunk_index: ptr.chunk_idx,
+                row_index: ptr.row_idx,
+            })
+            .collect()
+    };
+
+    let truncate_lens = &shared.block_builder.write_settings.col_stats_truncate_lens;
+    let mut probe_candidates: Vec<(usize, Column)> = Vec::new();
+    for (k, &(_, pos, ref dt)) in spec.update_columns.iter().enumerate() {
+        let new_col = if identity_updates {
+            delta.updates[0].get_by_offset(k).to_column()
+        } else {
+            let patch_cols: Vec<Column> = delta
+                .updates
+                .iter()
+                .map(|u| u.get_by_offset(k).to_column())
+                .collect();
+            let downcast = Column::take_downcast_column_vec(&patch_cols);
+            Column::take_column_vec_indices(&downcast, dt.clone(), &patch_src)
+        };
+
+        if let Some(old_sliced) = slice_matched(pos)? {
+            if any_value_differs(updated_len, &new_col, |i| old_sliced.index(i)) {
+                changed_columns.insert(pos);
+                updated_values.insert(pos, new_col);
+            }
+            before_on_updated.insert(pos, old_sliced);
+            continue;
+        }
+
+        let (leaves, is_single) = &shared.field_leaf_info[pos];
+        let present = leaves
+            .iter()
+            .filter(|(id, _)| {
+                block_meta.col_metas.contains_key(id) && raw_by_col_id.contains_key(id)
+            })
+            .count();
+        if present == 0 {
+            let default_val = shared.block_reader.default_value(pos).clone();
+            let changed = any_value_differs(updated_len, &new_col, |_| Some(default_val.as_ref()));
+            before_on_updated.insert(
+                pos,
+                BlockEntry::new_const_column(dt.clone(), default_val, updated_len),
+            );
+            if changed {
+                changed_columns.insert(pos);
+                updated_values.insert(pos, new_col);
+            }
+            continue;
+        } else if present < leaves.len() {
+            fallback_delta!(delta);
+        }
+
+        let needs_full = !*is_single
+            || shared.block_builder.bloom_columns_map.contains_key(&pos)
+            || shared.block_builder.ndv_columns_map.contains_key(&pos)
+            || RangeIndex::supported_type(dt);
+
+        if *is_single {
+            let col_id = leaves[0].0;
+            if let Some(old_st) = block_meta.col_stats.get(&col_id) {
+                if is_top_level_nullable_scalar(dt) && old_st.null_count == origin_num_rows as u64 {
+                    before_on_updated.insert(
+                        pos,
+                        BlockEntry::new_const_column(dt.clone(), Scalar::Null, updated_len),
+                    );
+                    if col_nulls(&new_col) < updated_len as i64 {
+                        changed_columns.insert(pos);
+                        updated_values.insert(pos, new_col);
+                        known_old_const.insert(pos, Scalar::Null);
+                    }
+                    continue;
+                }
+                if is_exact_const_stat(dt, col_id, old_st, truncate_lens) {
+                    let c_val = old_st.min.clone();
+                    let changed =
+                        any_value_differs(updated_len, &new_col, |_| Some(c_val.as_ref()));
+                    before_on_updated.insert(
+                        pos,
+                        BlockEntry::new_const_column(dt.clone(), c_val.clone(), updated_len),
+                    );
+                    if changed {
+                        changed_columns.insert(pos);
+                        updated_values.insert(pos, new_col);
+                        known_old_const.insert(pos, c_val);
+                    }
+                    continue;
+                }
+                if needs_full
+                    && ((old_st.null_count == 0 && col_nulls(&new_col) > 0)
+                        || is_definitely_out_of_range(dt, old_st, &new_col))
+                {
+                    changed_columns.insert(pos);
+                    updated_values.insert(pos, new_col);
+                    continue;
+                }
+            }
+
+            if !needs_full && let Some(encoder) = &shared.single_leaf_encoders[pos] {
+                match inspect_and_splice_non_dict_column(
+                    shared.block_reader.parquet_read_schema(),
+                    shared.stored_schema.fields[pos].name(),
+                    &shared.single_field_levels[pos],
+                    col_id,
+                    &raw_by_col_id[&col_id],
+                    block_meta.compression,
+                    origin_num_rows,
+                    &updated_offsets,
+                    &new_col,
+                    dt,
+                    encoder,
+                )? {
+                    NonDictInspectOutcome::Unchanged(pre) => {
+                        ready_passthrough_leaves.insert(leaf_offsets[pos], pre);
+                        continue;
+                    }
+                    NonDictInspectOutcome::Changed(sp) => {
+                        changed_columns.insert(pos);
+                        updated_values.insert(pos, new_col);
+                        ready_passthrough_leaves.insert(leaf_offsets[pos], sp.chunk);
+                        spliced_stats_deltas.insert(pos, (sp.mem_size_delta, sp.null_count_delta));
+                        continue;
+                    }
+                    NonDictInspectOutcome::Unsupported => {}
+                }
+            }
+        }
+
+        probe_candidates.push((pos, new_col));
+    }
+
+    if !probe_candidates.is_empty() {
+        let probe_positions: Vec<usize> = probe_candidates.iter().map(|&(pos, _)| pos).collect();
+        let Some(mut probed) = shared.block_reader.deserialize_selected_fields(
+            &probe_positions,
+            origin_num_rows,
+            &raw_by_col_id,
+            block_meta.compression,
+            Some(row_selection(&updated_offsets, origin_num_rows)),
+            field_levels,
+        )?
+        else {
+            fallback_delta!(delta);
+        };
+        for (pos, new_col) in probe_candidates {
+            let Some(old_entry) = probed.remove(&pos) else {
+                fallback_delta!(delta);
+            };
+            if any_value_differs(updated_len, &new_col, |i| old_entry.index(i)) {
+                changed_columns.insert(pos);
+                updated_values.insert(pos, new_col);
+            }
+            before_on_updated.insert(pos, old_entry);
+        }
+    }
+
     // 5. Evaluate STORED computed columns on ONLY `updated_offsets`.
     if !spec.computed_columns.is_empty() {
         let mut needed = BTreeSet::new();
+        let mut computed_positions = BTreeSet::new();
         for (pos, expr, _) in &spec.computed_columns {
+            computed_positions.insert(*pos);
             needed.insert(*pos);
             needed.extend(
                 expr.column_refs()
@@ -296,7 +478,11 @@ pub(super) fn try_patch_turbo(
         let extra: Vec<usize> = needed
             .iter()
             .copied()
-            .filter(|c| !matched_target.contains_key(c))
+            .filter(|c| {
+                !before_on_updated.contains_key(c)
+                    && !matched_target.contains_key(c)
+                    && (computed_positions.contains(c) || !updated_values.contains_key(c))
+            })
             .collect();
         if !extra.is_empty() {
             let Some(loaded) = shared.block_reader.deserialize_selected_fields(
@@ -339,16 +525,19 @@ pub(super) fn try_patch_turbo(
                 .run(expr)?
                 .convert_to_full_column(dt, updated_len)
                 .decode_owned();
-            let old = before_on_updated
-                .get(pos)
-                .ok_or_else(|| ErrorCode::Internal("missing computed column slice"))?;
-            let unchanged = (0..updated_len).all(|i| match (old.index(i), value.index(i)) {
-                (Some(o), Some(n)) => same_value(o, n),
-                _ => false,
-            });
+            let old = match before_on_updated.get(pos) {
+                Some(e) => e.clone(),
+                None => {
+                    let Some(e) = slice_matched(*pos)? else {
+                        return Err(ErrorCode::Internal("missing computed column slice"));
+                    };
+                    before_on_updated.insert(*pos, e.clone());
+                    e
+                }
+            };
             eval_entries[*pos] = BlockEntry::Column(value.clone());
             delta.computed_values.insert(*pos, value.clone());
-            if !unchanged {
+            if any_value_differs(updated_len, &value, |i| old.index(i)) {
                 changed_columns.insert(*pos);
                 updated_values.insert(*pos, value);
             }
@@ -497,28 +686,26 @@ pub(super) fn try_patch_turbo(
     let mut col_stats = StatisticsOfColumns::with_capacity(block_meta.col_stats.len());
     let mut block_size_delta: i64 = 0;
 
-    let mut leaf_offsets = Vec::with_capacity(num_fields);
-    let mut cur_leaf = 0usize;
-    for (leaves, _) in &shared.field_leaf_info {
-        leaf_offsets.push(cur_leaf);
-        cur_leaf += leaves.len();
-    }
-
     let mut full_decode_pos = Vec::new();
     for pos in 0..num_fields {
         let (leaves, is_single) = &shared.field_leaf_info[pos];
         let lo = leaf_offsets[pos];
         if !rebuild_columns.contains(&pos) {
             for (j, &(col_id, _)) in leaves.iter().enumerate() {
-                let Some(ColumnMeta::Parquet(sm)) = block_meta.col_metas.get(&col_id) else {
-                    fallback_delta!(delta);
-                };
-                let Some(pre) = passthrough_chunk_from_raw(
-                    &raw_by_col_id[&col_id],
-                    pq_comp,
-                    sm.num_values as i64,
-                ) else {
-                    fallback_delta!(delta);
+                let pre = if let Some(ready) = ready_passthrough_leaves.remove(&(lo + j)) {
+                    ready
+                } else {
+                    let Some(ColumnMeta::Parquet(sm)) = block_meta.col_metas.get(&col_id) else {
+                        fallback_delta!(delta);
+                    };
+                    let Some(p) = passthrough_chunk_from_raw(
+                        &raw_by_col_id[&col_id],
+                        pq_comp,
+                        sm.num_values as i64,
+                    ) else {
+                        fallback_delta!(delta);
+                    };
+                    p
                 };
                 passthrough_leaves.insert(lo + j, pre);
                 if let Some(st) = block_meta.col_stats.get(&col_id) {
@@ -527,17 +714,39 @@ pub(super) fn try_patch_turbo(
             }
             continue;
         }
+
+        if let Some((mem_delta, null_delta)) = spliced_stats_deltas.remove(&pos)
+            && let Some(pre) = ready_passthrough_leaves.remove(&lo)
+        {
+            let col_id = leaves[0].0;
+            passthrough_leaves.insert(lo, pre);
+            block_size_delta += mem_delta;
+            if let Some(old_st) = block_meta.col_stats.get(&col_id)
+                && old_st.min == Scalar::Null
+                && old_st.max == Scalar::Null
+            {
+                let mut st = old_st.clone();
+                st.null_count = (old_st.null_count as i64 + null_delta).max(0) as u64;
+                st.in_memory_size = (old_st.in_memory_size as i64 + mem_delta).max(0) as u64;
+                col_stats.insert(col_id, st);
+            }
+            continue;
+        }
+
         let is_missing = missing_columns.contains(&pos);
         let needs_full = is_missing
             || !*is_single
             || shared.block_builder.bloom_columns_map.contains_key(&pos)
             || shared.block_builder.ndv_columns_map.contains_key(&pos)
             || RangeIndex::supported_type(&shared.stored_types[pos]);
-        if !needs_full && let Some(new_vals) = updated_values.get(&pos) {
+        if !needs_full
+            && let Some(new_vals) = updated_values.get(&pos)
+            && let Some(encoder) = &shared.single_leaf_encoders[pos]
+        {
             let col_id = leaves[0].0;
-            if let Some(sp) = splice_from_touched_pages(
-                &shared.block_reader,
-                pos,
+            if let NonDictInspectOutcome::Changed(sp) = inspect_and_splice_non_dict_column(
+                shared.block_reader.parquet_read_schema(),
+                shared.stored_schema.fields[pos].name(),
                 &shared.single_field_levels[pos],
                 col_id,
                 &raw_by_col_id[&col_id],
@@ -546,8 +755,7 @@ pub(super) fn try_patch_turbo(
                 &updated_offsets,
                 new_vals,
                 &shared.stored_types[pos],
-                &shared.arrow_schema.fields()[pos],
-                &shared.non_dict_page_props[pos],
+                encoder,
             )? {
                 passthrough_leaves.insert(lo, sp.chunk);
                 block_size_delta += sp.mem_size_delta;
@@ -564,7 +772,7 @@ pub(super) fn try_patch_turbo(
                 continue;
             }
         }
-        if !is_missing {
+        if !is_missing && !known_old_const.contains_key(&pos) {
             full_decode_pos.push(pos);
         }
     }
@@ -594,12 +802,15 @@ pub(super) fn try_patch_turbo(
             continue;
         }
         let is_missing = missing_columns.contains(&pos);
+        let used_const_old = !is_missing && known_old_const.contains_key(&pos);
         let old_entry = if is_missing {
             BlockEntry::new_const_column(
                 shared.stored_types[pos].clone(),
                 shared.block_reader.default_value(pos).clone(),
                 origin_num_rows,
             )
+        } else if let Some(c_val) = known_old_const.remove(&pos) {
+            BlockEntry::new_const_column(shared.stored_types[pos].clone(), c_val, origin_num_rows)
         } else {
             let Some(e) = full_decoded.remove(&pos) else {
                 fallback_delta!(delta);
@@ -622,26 +833,32 @@ pub(super) fn try_patch_turbo(
                 }
                 s
             });
+            let old_col = old_entry.to_column().decode_owned();
             let old_mem = if is_missing {
                 0
             } else {
-                old_entry.value().memory_size(false) as i64
+                old_col.memory_size(false) as i64
             };
             let patched = patch_column(
-                old_entry.to_column().decode_owned(),
+                old_col,
                 std::iter::once(new_vals.clone()),
                 &shared.stored_types[pos],
                 src,
             );
             block_size_delta += patched.memory_size(false) as i64 - old_mem;
-            let spliced = if !is_missing && *is_single {
+            let spliced = if !is_missing
+                && !used_const_old
+                && *is_single
+                && let Some(encoder) = &shared.single_leaf_encoders[pos]
+            {
                 splice_from_patched_column(
                     &raw_by_col_id[&leaves[0].0],
+                    &old_entry,
                     &patched,
                     &updated_offsets,
-                    &shared.arrow_schema.fields()[pos],
+                    new_vals,
                     pq_comp,
-                    &shared.non_dict_page_props[pos],
+                    encoder,
                 )?
             } else {
                 None
@@ -673,7 +890,7 @@ pub(super) fn try_patch_turbo(
     let Some(spliced_bloom) = splice_bloom_index(
         old_bloom,
         block_meta.bloom_filter_index_location.is_some(),
-        &shared.block_builder.bloom_columns_map,
+        &shared.bloom_splice_plan,
         &rebuild_columns,
         &rebuilt_full,
         origin_num_rows,
@@ -684,6 +901,12 @@ pub(super) fn try_patch_turbo(
     else {
         fallback_delta!(delta);
     };
+
+    // No further fallback paths exist below; release the prefetch permit early (`upload_permit`
+    // already accounts for the output block budget) so the next remote block GET can start while
+    // HLL, column statistics, and Parquet encoding finish.
+    drop((permit, read, raw_by_col_id, updated_values, delta));
+
     let mut column_distinct_count = spliced_bloom.column_distinct_count;
 
     let mut sub_ndv_map = BTreeMap::new();
@@ -738,34 +961,45 @@ pub(super) fn try_patch_turbo(
             HashMap::new(),
         )?);
     }
+    drop(rebuilt_full);
 
     let ws = &shared.block_builder.write_settings;
-    let out_props = Arc::new(build_parquet_writer_properties(
-        ws.table_compression,
-        ws.enable_parquet_dictionary,
-        Some(&col_stats),
-        None,
-        origin_num_rows,
-        &shared.stored_schema,
-        ws.data_page_rows,
-        ws.data_page_bytes,
-        ws.string_dictionary_page_size,
-    ));
-    let SerializedParquet { payload, metadata } = assemble_parquet_with_passthrough(
+    let needs_custom_ndv_props = ws.enable_parquet_dictionary
+        && origin_num_rows > 0
+        && encoded_fields.keys().any(|&pos| {
+            shared.field_leaf_info[pos].0.iter().any(|&(col_id, _)| {
+                col_stats
+                    .get(&col_id)
+                    .and_then(|st| st.distinct_of_values)
+                    .is_some_and(|ndv| (ndv as f64 / origin_num_rows as f64) > 0.5)
+            })
+        });
+    let out_props = if needs_custom_ndv_props {
+        let mut encoded_pos: Vec<usize> = encoded_fields.keys().copied().collect();
+        encoded_pos.sort_unstable();
+        let sub_schema = shared.stored_schema.project(&encoded_pos);
+        Arc::new(build_parquet_writer_properties(
+            ws.table_compression,
+            ws.enable_parquet_dictionary,
+            Some(&col_stats),
+            None,
+            origin_num_rows,
+            &sub_schema,
+            ws.data_page_rows,
+            ws.data_page_bytes,
+            ws.string_dictionary_page_size,
+        ))
+    } else {
+        shared.base_writer_props.clone()
+    };
+    let SerializedParquet { payload, metadata } = assemble_parquet_with_passthrough_plan(
+        &shared.assemble_plan,
         &shared.arrow_schema,
         out_props,
         origin_num_rows,
         passthrough_leaves,
         encoded_fields,
     )?;
-    drop((
-        permit,
-        read,
-        raw_by_col_id,
-        rebuilt_full,
-        updated_values,
-        delta,
-    ));
 
     let col_metas = column_parquet_metas(&metadata, &shared.stored_schema)?;
     let buffer = Buffer::from(payload);

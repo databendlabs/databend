@@ -26,6 +26,7 @@ use databend_meta_admin::HttpServiceConfig;
 use databend_meta_runtime::DatabendRuntime;
 use databend_meta_test_harness::MetaSrvTestContext;
 use databend_meta_test_harness::meta_service_test_harness;
+use http::Method;
 use http::StatusCode;
 use http::header;
 use poem::Endpoint;
@@ -64,7 +65,7 @@ fn policy(strict: bool) -> AdminAuthConfig {
 /// Starts a meta node and builds its admin router with the policy `auth`.
 ///
 /// The returned context owns the node's data dir: keep it until the test ends.
-async fn admin_router(
+pub(crate) async fn admin_router(
     auth: Option<AdminAuthConfig>,
 ) -> anyhow::Result<(
     MetaSrvTestContext<DatabendRuntime>,
@@ -86,16 +87,27 @@ async fn admin_router(
     Ok((tc, router))
 }
 
+/// Sends `method path` to `router`, with the header `Authorization:
+/// authorization` when it is set.
+pub(crate) async fn send(
+    router: &impl Endpoint<Output = Response>,
+    method: Method,
+    path: &str,
+    authorization: Option<&str>,
+) -> Response {
+    let mut req = Request::builder().method(method).uri(path.parse().unwrap());
+    if let Some(value) = authorization {
+        req = req.header(header::AUTHORIZATION, value);
+    }
+    router.get_response(req.finish()).await
+}
+
 async fn get(
     router: &impl Endpoint<Output = Response>,
     path: &str,
     authorization: Option<&str>,
 ) -> Response {
-    let mut req = Request::builder().uri(path.parse().unwrap());
-    if let Some(value) = authorization {
-        req = req.header(header::AUTHORIZATION, value);
-    }
-    router.get_response(req.finish()).await
+    send(router, Method::GET, path, authorization).await
 }
 
 /// The count of admin requests served without a token, from `/v1/metrics`.
@@ -111,8 +123,8 @@ async fn passed_without_token(router: &impl Endpoint<Output = Response>) -> anyh
 }
 
 /// In strict mode, every path but `/v1/health` refuses a request without an
-/// accepted token, a path that does not exist included: a route is protected
-/// without being listed anywhere.
+/// accepted token, a path that does not exist included, whether it is sent as
+/// GET or as POST: a route is protected without being listed anywhere.
 #[test(harness = meta_service_test_harness::<DatabendRuntime, _, _>)]
 #[fastrace::trace]
 async fn test_strict_protects_every_path_but_health() -> anyhow::Result<()> {
@@ -124,13 +136,19 @@ async fn test_strict_protects_every_path_but_health() -> anyhow::Result<()> {
         Some(format!("Basic {TOKEN}")),
     ];
     for path in PROTECTED_PATHS {
-        for authorization in &unaccepted {
-            let resp = get(&router, path, authorization.as_deref()).await;
-            let status = resp.status();
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {authorization:?}");
+        for method in [Method::GET, Method::POST] {
+            for authorization in &unaccepted {
+                let resp = send(&router, method.clone(), path, authorization.as_deref()).await;
+                let status = resp.status();
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {path} {authorization:?}"
+                );
 
-            let challenge = resp.headers().get(header::WWW_AUTHENTICATE);
-            assert!(challenge.is_some(), "{path}: a refusal carries a challenge");
+                let challenge = resp.headers().get(header::WWW_AUTHENTICATE);
+                assert!(challenge.is_some(), "{path}: a refusal carries a challenge");
+            }
         }
     }
 

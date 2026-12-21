@@ -3689,6 +3689,7 @@ dependencies = [
  "futures",
  "log",
  "mlua",
+ "poem",
  "prost 0.14.3",
  "raft-log",
  "reqwest",
