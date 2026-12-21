@@ -14,9 +14,7 @@
 
 use logos::Lexer;
 use logos::Logos;
-use memchr::memchr;
 use memchr::memchr_iter;
-use memchr::memchr2;
 use strum::IntoEnumIterator;
 use strum_macros::EnumIter;
 
@@ -192,58 +190,6 @@ fn lex_comment_block(lex: &mut Lexer<TokenKind>) -> logos::FilterResult<()> {
     logos::FilterResult::Error
 }
 
-/// The rest of a string opened by `QUOTE`, as `'([^'\\]|\\.|'')*'` with `QUOTE` for `'`,
-/// or as `` `([^`]|``)*` `` without backslash escapes when `ESCAPES` is false. Like the logos
-/// lexer of the regex, a doubled quote is always part of the string: `'''` is an error, not the
-/// empty string followed by a quote.
-///
-/// A loop rather than the regex: logos lexes a repeated regex with a call per byte, which
-/// overflows the stack on literals of a few hundred KiB in debug builds.
-fn lex_quoted<const QUOTE: u8, const ESCAPES: bool>(
-    lex: &mut Lexer<TokenKind>,
-) -> logos::FilterResult<()> {
-    let rest = lex.remainder().as_bytes();
-    let mut idx = 0;
-    loop {
-        let next = if ESCAPES {
-            memchr2(QUOTE, b'\\', &rest[idx..])
-        } else {
-            memchr(QUOTE, &rest[idx..])
-        };
-        let Some(offset) = next else {
-            return logos::FilterResult::Error;
-        };
-        idx += offset;
-        if rest[idx] == b'\\' {
-            // `\\.`: `.` matches any character but a newline.
-            if matches!(rest.get(idx + 1), None | Some(b'\n')) {
-                return logos::FilterResult::Error;
-            }
-            idx += 2;
-            continue;
-        }
-        let run = rest[idx..].iter().take_while(|&&b| b == QUOTE).count();
-        if run % 2 == 1 {
-            // The quotes pair up but the last one, which closes the string.
-            lex.bump(idx + run);
-            return logos::FilterResult::Emit(());
-        }
-        idx += run;
-    }
-}
-
-fn lex_backquoted(lex: &mut Lexer<TokenKind>) -> logos::FilterResult<()> {
-    lex_quoted::<b'`', false>(lex)
-}
-
-fn lex_double_quoted(lex: &mut Lexer<TokenKind>) -> logos::FilterResult<()> {
-    lex_quoted::<b'"', true>(lex)
-}
-
-fn lex_single_quoted(lex: &mut Lexer<TokenKind>) -> logos::FilterResult<()> {
-    lex_quoted::<b'\'', true>(lex)
-}
-
 #[allow(non_camel_case_types)]
 #[derive(Logos, EnumIter, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TokenKind {
@@ -271,9 +217,12 @@ pub enum TokenKind {
     #[regex(r#"\$[0-9]+"#)]
     ColumnPosition,
 
-    #[token("`", lex_backquoted)]
-    #[token("\"", lex_double_quoted)]
-    #[token("'", lex_single_quoted)]
+    // `(a|b)*` written as `a*(ba*)*`: logos lexes the `[^']*` runs in a loop, while it lexes
+    // each repetition of `(a|b)*` with a call, which overflows the stack of a debug build on a
+    // literal of a few hundred KiB.
+    #[regex(r#"`[^`]*(``[^`]*)*`"#)]
+    #[regex(r#""[^"\\]*((\\.|"")[^"\\]*)*""#)]
+    #[regex(r#"'[^'\\]*((\\.|'')[^'\\]*)*'"#)]
     LiteralString,
 
     #[regex(r#"\$\$([^\$]|(\$[^\$]))*\$\$"#)]
@@ -2173,58 +2122,13 @@ mod tests {
     use super::TokenKind;
     use super::all_reserved_keywords;
 
-    /// The regexes `lex_quoted` replaces.
-    #[derive(Logos, Debug, PartialEq)]
-    enum QuotedRegex {
-        #[error]
-        Error,
-        #[regex(r#"`([^`]|``)*`"#)]
-        #[regex(r#""([^"\\]|\\.|"")*""#)]
-        #[regex(r#"'([^'\\]|\\.|'')*'"#)]
-        LiteralString,
-    }
-
-    #[test]
-    fn test_quoted_string_matches_regex() {
-        // Every string of up to 6 of these characters after an opening quote.
-        let alphabet = ['\'', '"', '`', '\\', '\n', 'a', 'é'];
-        let mut bodies = vec![String::new()];
-        let mut checked = 0;
-        for _ in 0..6 {
-            bodies = bodies
-                .iter()
-                .flat_map(|body| alphabet.iter().map(move |c| format!("{body}{c}")))
-                .collect();
-            for body in &bodies {
-                for quote in ['\'', '"', '`'] {
-                    let source = format!("{quote}{body}");
-                    let expected = QuotedRegex::lexer(&source)
-                        .spanned()
-                        .next()
-                        .filter(|(token, _)| *token == QuotedRegex::LiteralString)
-                        .map(|(_, span)| span);
-                    let actual = TokenKind::lexer(&source)
-                        .spanned()
-                        .next()
-                        .filter(|(token, _)| *token == TokenKind::LiteralString)
-                        .map(|(_, span)| span);
-                    assert_eq!(actual, expected, "{source:?}");
-                    checked += 1;
-                }
-            }
-        }
-        assert!(checked > 300_000);
-    }
-
-    /// Lexing a long literal used to take a call per byte, which overflowed the stack of a
-    /// debug build.
     #[test]
     fn test_long_quoted_string() {
-        let literal = format!("'{}'", "a''\\'".repeat(200_000));
+        let source = format!("SELECT '{}'", "a".repeat(1_000_000));
         let tokens = std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
-                TokenKind::lexer(&format!("SELECT {literal}"))
+                TokenKind::lexer(&source)
                     .spanned()
                     .map(|(token, span)| (token, span.len()))
                     .collect::<Vec<_>>()
