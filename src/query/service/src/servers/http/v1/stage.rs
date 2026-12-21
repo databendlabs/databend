@@ -112,13 +112,8 @@ pub async fn upload_to_stage(
     let args = UploadToStageArgs::parse(req)?;
 
     let stage = if args.stage_name == "~" {
-        StageInfo::new_user_stage(
-            context
-                .get_current_user()
-                .map_err(InternalServerError)?
-                .name
-                .as_str(),
-        )
+        let user = context.get_current_user().map_err(InternalServerError)?;
+        StageInfo::new_user_stage(&user.name, user.stage_id)
     } else {
         UserApiProvider::instance()
             .get_stage(&context.get_tenant(), &args.stage_name)

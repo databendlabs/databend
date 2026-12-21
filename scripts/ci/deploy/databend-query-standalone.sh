@@ -32,6 +32,9 @@ query_args=(-c scripts/ci/deploy/config/databend-query-node-1.toml)
 if [[ ${ENABLE_SANDBOX_TENANT:-1} == 1 ]]; then
 	query_args+=(--internal-enable-sandbox-tenant)
 fi
+if [[ ${ENABLE_USER_STAGE_INSTANCE_ID:-0} == 1 ]]; then
+	query_args+=(--enable-user-stage-instance-id)
+fi
 nohup target/"${BUILD_PROFILE}"/databend-query "${query_args[@]}" &
 
 echo "Waiting on databend-query 10 seconds..."

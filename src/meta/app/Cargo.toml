@@ -34,6 +34,7 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 structkey = { workspace = true }
 thiserror = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }

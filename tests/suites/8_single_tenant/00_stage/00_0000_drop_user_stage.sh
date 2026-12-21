@@ -26,9 +26,21 @@ count_stage_files() {
 		--query="SELECT count(*) FROM list_stage(location => '@~')"
 }
 
+stage_prefix() {
+	# PRESIGN resolves the account's physical path without creating an object.
+	bendsql_connect_user "$1" "$2" --output tsv --quote-style=never \
+		--query="PRESIGN UPLOAD @~/prefix-probe.csv" | cut -f3 | python3 -c '
+import re, sys
+from urllib.parse import urlsplit
+path = urlsplit(sys.stdin.read().strip()).path
+match = re.search(r"/user_stage/[0-9a-f-]{36}/", path)
+assert match, path
+print(match.group(0).lstrip("/"))'
+}
+
 count_s3_objects() {
 	aws --endpoint-url "$STORAGE_S3_ENDPOINT_URL" s3api list-objects-v2 \
-		--bucket "$STORAGE_S3_BUCKET" --prefix "${STORAGE_S3_ROOT%/}/stage/user/$user/" \
+		--bucket "$STORAGE_S3_BUCKET" --prefix "${STORAGE_S3_ROOT%/}/$1" \
 		--query 'length(Contents || `[]`)' --output json
 }
 
@@ -40,16 +52,19 @@ CREATE USER $neighbor IDENTIFIED BY '$password';
 "
 write_stage_file "$user" "$password"
 write_stage_file "$neighbor" "$password"
+old_prefix=$(stage_prefix "$user" "$password")
+neighbor_prefix=$(stage_prefix "$neighbor" "$password")
+[[ $old_prefix != "$neighbor_prefix" ]]
 
 printf 'Stage files before drop: '
 count_stage_files "$user" "$password"
 printf 'S3 objects before drop: '
-count_s3_objects
+count_s3_objects "$old_prefix"
 
 bendsql_connect_root_null --query="DROP USER $user; DROP USER IF EXISTS $user;"
 
 printf 'S3 objects after drop: '
-count_s3_objects
+count_s3_objects "$old_prefix"
 
 bendsql_connect_root_null --query="CREATE USER $user IDENTIFIED BY '$new_password';"
 
@@ -57,12 +72,34 @@ printf 'After recreating the user: '
 count_stage_files "$user" "$new_password"
 printf 'Neighbor stage: '
 count_stage_files "$neighbor" "$password"
+new_prefix=$(stage_prefix "$user" "$new_password")
+[[ $new_prefix != "$old_prefix" ]]
+[[ $new_prefix != "$neighbor_prefix" ]]
+
+# ALTER preserves the stage ID, while replacement creates a fresh instance.
+write_stage_file "$user" "$new_password"
+bendsql_connect_root_null --query="ALTER USER $user IDENTIFIED BY '$password';"
+[[ $(stage_prefix "$user" "$password") == "$new_prefix" ]]
+printf 'After altering the user: '
+count_stage_files "$user" "$password"
+bendsql_connect_root_null --query="CREATE OR REPLACE USER $user IDENTIFIED BY '$new_password';"
+replacement_prefix=$(stage_prefix "$user" "$new_password")
+[[ $replacement_prefix != "$new_prefix" ]]
+printf 'After replacing the user: '
+count_stage_files "$user" "$new_password"
+write_stage_file "$user" "$new_password"
+# The retired root can be cleaned independently without affecting the new instance.
+aws --endpoint-url "$STORAGE_S3_ENDPOINT_URL" s3 rm \
+	"s3://$STORAGE_S3_BUCKET/${STORAGE_S3_ROOT%/}/$new_prefix" --recursive --only-show-errors
+printf 'Replacement stage after retired-root cleanup: '
+count_stage_files "$user" "$new_password"
 
 for attempt in 1 2 3; do
 	bendsql_connect_root_null --query="CREATE USER IF NOT EXISTS $user IDENTIFIED BY '$new_password';"
 	write_stage_file "$user" "$new_password"
+	prefix=$(stage_prefix "$user" "$new_password")
 	printf 'S3 objects before concurrent drop %s: ' "$attempt"
-	count_s3_objects
+	count_s3_objects "$prefix"
 
 	bendsql_connect_root_null --query="DROP USER IF EXISTS $user;" &
 	first_drop=$!
@@ -77,5 +114,5 @@ for attempt in 1 2 3; do
 	fi
 
 	printf 'S3 objects after concurrent drop %s: ' "$attempt"
-	count_s3_objects
+	count_s3_objects "$prefix"
 done

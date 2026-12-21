@@ -3,6 +3,9 @@ S3 objects before drop: 1
 S3 objects after drop: 0
 After recreating the user: 0
 Neighbor stage: 1
+After altering the user: 1
+After replacing the user: 0
+Replacement stage after retired-root cleanup: 1
 S3 objects before concurrent drop 1: 1
 S3 objects after concurrent drop 1: 0
 S3 objects before concurrent drop 2: 1
