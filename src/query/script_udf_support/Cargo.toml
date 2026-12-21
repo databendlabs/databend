@@ -49,7 +49,11 @@ databend-common-users = { workspace = true, optional = true }
 futures = { workspace = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-hyper = { workspace = true, optional = true, features = ["http1", "client", "server"] }
+hyper = { workspace = true, optional = true, features = [
+    "http1",
+    "client",
+    "server",
+] }
 hyper-util = { workspace = true, optional = true }
 log = { workspace = true }
 parking_lot = { workspace = true }

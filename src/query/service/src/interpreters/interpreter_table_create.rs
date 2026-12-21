@@ -67,7 +67,6 @@ use databend_common_storages_fuse::io::InvertedIndexUserDictionary;
 use databend_common_storages_fuse::io::MAX_INVERTED_INDEX_USER_DICTIONARY_SIZE;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_attach_table::get_attach_table_handler;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_session::TempTblMgrRef;
 use databend_storages_common_session::abort_staged_temp_table;
@@ -90,6 +89,7 @@ use databend_storages_common_table_meta::table::cluster_type_from_options;
 use log::error;
 use log::info;
 
+use crate::ee_features::get_attach_table_handler;
 use crate::interpreters::InsertInterpreter;
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::lineage_enabled;

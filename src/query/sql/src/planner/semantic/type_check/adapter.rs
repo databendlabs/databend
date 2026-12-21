@@ -42,7 +42,7 @@ use databend_common_users::security_policy_cache::CachedSecurityPolicy;
 use databend_common_users::security_policy_cache::PolicyType;
 use databend_common_users::security_policy_cache::RawPolicyDef;
 use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
-use databend_enterprise_data_mask_feature::get_datamask_handler;
+use databend_enterprise_features::data_mask::get_datamask_handler;
 use itertools::Itertools;
 use serde_json::json;
 use serde_json::to_string;

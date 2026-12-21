@@ -8,28 +8,23 @@ publish = { workspace = true }
 edition = { workspace = true }
 
 [features]
-default = [
-    "simd",
-    "script-udf",
-    "task-support",
-    "storage-stage",
-]
+default = ["simd", "script-udf", "task-support", "storage-stage"]
 simd = ["databend-common-column/simd"]
 script-udf = ["databend-query-script-udf-support/script-udf"]
 python-udf = ["script-udf", "databend-query-script-udf-support/python-udf"]
-task-support = [
-    "dep:databend-query-task-support",
-]
-storage-stage = [
-    "databend-query-storage-stage-support/storage-stage",
-]
+task-support = ["dep:databend-query-task-support"]
+storage-stage = ["databend-query-storage-stage-support/storage-stage"]
 jemalloc = ["databend-common-storages-system/jemalloc"]
-memory-profiling = ["databend-common-base/memory-profiling", "databend-common-http/memory-profiling"]
+memory-profiling = [
+    "databend-common-base/memory-profiling",
+    "databend-common-http/memory-profiling",
+]
 storage-hdfs = [
     "opendal/services-hdfs",
     "databend-common-storage/storage-hdfs",
     "databend-common-storages-paimon/storage-hdfs",
 ]
+test-util = []
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -45,7 +40,6 @@ async-compat = { workspace = true }
 async-recursion = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
-backoff = { workspace = true }
 backon = { workspace = true }
 base64 = { workspace = true }
 buf-list = { workspace = true }
@@ -99,19 +93,10 @@ databend-common-storages-paimon = { workspace = true }
 databend-common-storages-parquet = { workspace = true }
 databend-common-storages-stream = { workspace = true }
 databend-common-storages-system = { workspace = true }
-databend-common-telemetry = { workspace = true }
 databend-common-tracing = { workspace = true }
 databend-common-users = { workspace = true }
 databend-common-version = { workspace = true }
-databend-enterprise-attach-table = { workspace = true }
-databend-enterprise-data-mask-feature = { workspace = true }
-databend-enterprise-data-sharing = { workspace = true }
-databend-enterprise-materialized-view = { workspace = true }
-databend-enterprise-resources-management = { workspace = true }
-databend-enterprise-row-access-policy-feature = { workspace = true }
-databend-enterprise-stream-handler = { workspace = true }
-databend-enterprise-table-ref-handler = { workspace = true }
-databend-enterprise-vacuum-handler = { workspace = true }
+databend-enterprise-features = { workspace = true }
 databend-meta-client = { workspace = true }
 databend-meta-plugin-semaphore = { workspace = true }
 databend-meta-runtime = { workspace = true }
@@ -174,7 +159,7 @@ tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
-twox-hash-v2 = { workspace = true }
+twox-hash = { workspace = true }
 typetag = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
@@ -184,7 +169,7 @@ zstd = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 databend-common-sql-test-support = { workspace = true }
-databend-enterprise-query = { workspace = true }
+databend-enterprise-query = { workspace = true, features = ["test-util"] }
 databend-storages-common-pruner = { workspace = true }
 goldenfile = { workspace = true }
 jwt-simple = { workspace = true }

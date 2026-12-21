@@ -27,7 +27,7 @@ use databend_common_sql::plans::AddTableRowAccessPolicyPlan;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
+use databend_enterprise_features::row_access_policy::get_row_access_policy_handler;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::check_policy_column;

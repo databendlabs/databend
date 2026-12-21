@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -32,9 +31,9 @@ use databend_common_sql::plans::DropStreamPlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::TableContext;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
-use databend_enterprise_stream_handler::StreamHandler;
-use databend_enterprise_stream_handler::StreamHandlerWrapper;
 use databend_meta_client::types::MatchSeq;
+use databend_query::ee_features::StreamHandler;
+use databend_query::ee_features::set_stream_handler;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING_BEGIN_VER;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
@@ -251,9 +250,7 @@ impl StreamHandler for RealStreamHandler {
 
 impl RealStreamHandler {
     pub fn init() -> Result<()> {
-        let rm = RealStreamHandler {};
-        let wrapper = StreamHandlerWrapper::new(Box::new(rm));
-        GlobalInstance::set(Arc::new(wrapper));
+        set_stream_handler(Arc::new(RealStreamHandler {}));
         Ok(())
     }
 }

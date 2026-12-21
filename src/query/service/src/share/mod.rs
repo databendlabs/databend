@@ -14,7 +14,7 @@
 
 use databend_common_exception::Result;
 use databend_common_users::UserApiProvider;
-pub use databend_enterprise_data_sharing::*;
+pub use databend_enterprise_features::data_sharing::*;
 
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextLicense;

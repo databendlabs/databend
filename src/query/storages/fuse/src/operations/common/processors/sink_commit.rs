@@ -21,9 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use backoff::ExponentialBackoff;
-use backoff::backoff::Backoff;
-use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
@@ -46,7 +43,8 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::TruncateMode;
-use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
+use databend_enterprise_features::vacuum::VacuumHandler;
+use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_table_meta::meta::BlockHLL;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
@@ -68,6 +66,7 @@ use crate::io::TableMetaLocationGenerator;
 use crate::operations::AppendGenerator;
 use crate::operations::CommitMeta;
 use crate::operations::ConflictResolveContext;
+use crate::operations::ExponentialBackoff;
 use crate::operations::MutationGenerator;
 use crate::operations::SnapshotGenerator;
 use crate::operations::StoredSnapshotReconciler;
@@ -137,7 +136,7 @@ pub struct CommitSink<F: SnapshotGenerator> {
     change_tracking: bool,
     update_stream_meta: Vec<UpdateStreamMetaReq>,
     table_meta_timestamps: TableMetaTimestamps,
-    vacuum_handler: Option<Arc<VacuumHandlerWrapper>>,
+    vacuum_handler: Option<Arc<dyn VacuumHandler>>,
     // Tracks whether the ongoing mutation produced no physical changes.
     // We still need to read the previous snapshot before deciding to skip the commit,
     // because new tables must record their first snapshot even for empty writes.
@@ -177,8 +176,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
             .check_enterprise_enabled(ctx.get_license_key(), Vacuum)
             .is_ok()
         {
-            let handler: Arc<VacuumHandlerWrapper> = GlobalInstance::get();
-            Some(handler)
+            Some(get_vacuum_handler())
         } else {
             None
         };
@@ -434,8 +432,12 @@ where F: SnapshotGenerator + Send + Sync + 'static
 
         if let Some(vacuum_handler) = &self.vacuum_handler {
             let respect_flash_back = true;
-            tbl.vacuum_table(self.ctx.clone(), vacuum_handler, respect_flash_back)
-                .await;
+            tbl.vacuum_table(
+                self.ctx.clone(),
+                vacuum_handler.as_ref(),
+                respect_flash_back,
+            )
+            .await;
         } else {
             info!("No vacuum handler available for auto vacuuming, please verify your license");
         }

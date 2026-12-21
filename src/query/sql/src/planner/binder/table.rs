@@ -59,7 +59,7 @@ use databend_common_users::UserApiProvider;
 use databend_common_users::security_policy_cache::PolicyType;
 use databend_common_users::security_policy_cache::RawPolicyDef;
 use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
-use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
+use databend_enterprise_features::row_access_policy::get_row_access_policy_handler;
 use databend_storages_common_table_meta::table::ChangeType;
 use derive_visitor::DriveMut;
 use derive_visitor::VisitorMut;

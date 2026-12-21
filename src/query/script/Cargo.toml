@@ -13,7 +13,12 @@ fastrace = { workspace = true }
 
 [dev-dependencies]
 goldenfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = [
+    "macros",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+] }
 unindent = { workspace = true }
 
 [lints]

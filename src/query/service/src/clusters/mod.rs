@@ -14,6 +14,7 @@
 
 mod cluster;
 mod control_channel;
+mod telemetry;
 
 pub use cluster::Cluster;
 pub use cluster::ClusterDiscovery;
