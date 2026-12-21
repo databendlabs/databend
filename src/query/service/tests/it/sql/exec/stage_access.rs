@@ -205,9 +205,10 @@ async fn test_user_name_must_be_a_single_path_component() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_drop_user_preserves_overlapping_legacy_stage() -> Result<()> {
-    let mut config = ConfigBuilder::create().config();
-    config.query.common.enable_user_stage_instance_id = true;
-    let fixture = TestFixture::setup_with_config(&config).await?;
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("SET GLOBAL enable_user_stage_instance_id = 1")
+        .await?;
     let tenant = fixture.default_tenant();
     let users = UserApiProvider::instance();
     // Current CREATE STAGE cannot produce a LegacyInternal stage.
@@ -240,9 +241,10 @@ async fn test_drop_user_preserves_overlapping_legacy_stage() -> Result<()> {
 // Simulate a listed object vanishing before stat; SQL alone cannot inject this error.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_drop_user_does_not_stat_listed_files() -> Result<()> {
-    let mut config = ConfigBuilder::create().config();
-    config.query.common.enable_user_stage_instance_id = true;
-    let fixture = TestFixture::setup_with_config(&config).await?;
+    let fixture = TestFixture::setup().await?;
+    fixture
+        .execute_command("SET GLOBAL enable_user_stage_instance_id = 1")
+        .await?;
     let tenant = fixture.default_tenant();
     fixture
         .execute_command("CREATE USER purge_no_stat IDENTIFIED BY 'password'")

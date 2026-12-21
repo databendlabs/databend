@@ -7,11 +7,17 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 user=drop_user_stage_0000
 neighbor=${user}_neighbor
+legacy=${user}_legacy
 password=stage_test_password
 new_password=new_stage_test_password
 
 cleanup() {
-	bendsql_connect_root_null --query="DROP USER IF EXISTS $user; DROP USER IF EXISTS $neighbor;"
+	bendsql_connect_root_null --query="
+DROP USER IF EXISTS $user;
+DROP USER IF EXISTS $neighbor;
+DROP USER IF EXISTS $legacy;
+UNSET GLOBAL enable_user_stage_instance_id;
+"
 }
 
 write_stage_file() {
@@ -46,6 +52,18 @@ count_s3_objects() {
 
 cleanup
 trap cleanup EXIT
+bendsql_connect_root_null --query="CREATE USER $legacy IDENTIFIED BY '$password';"
+write_stage_file "$legacy" "$password"
+printf 'Legacy S3 objects before activation: '
+count_s3_objects "stage/user/$legacy/"
+
+bendsql_connect_root_null --query="SET GLOBAL enable_user_stage_instance_id = 1;"
+printf 'Legacy stage after activation: '
+count_stage_files "$legacy" "$password"
+bendsql_connect_root_null --query="DROP USER $legacy;"
+printf 'Legacy S3 objects after drop: '
+count_s3_objects "stage/user/$legacy/"
+
 bendsql_connect_root_null --query="
 CREATE USER $user IDENTIFIED BY '$password';
 CREATE USER $neighbor IDENTIFIED BY '$password';
