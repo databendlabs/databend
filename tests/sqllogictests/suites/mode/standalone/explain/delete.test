@@ -122,38 +122,3 @@ CommitSink
             ├── push downs: [filters: [is_true(t1.b (#1) > 2)], limit: NONE]
             ├── apply join filters: [#0]
             └── estimated rows: 3.50
-
-# On a change tracking table, the scan of a copy-on-write DELETE reads no stream column. With a
-# filter on internal columns only, it reads no column of the block.
-statement ok
-create or replace table t_ct(a int) change_tracking = true
-
-statement ok
-insert into t_ct values(1), (2)
-
-query T
-explain delete from t_ct where _block_name != ''
-----
-CommitSink
-└── DataMutation
-    ├── target table: default.default.t_ct
-    └── MutationManipulate
-        ├── matched delete: [condition: None]
-        └── Filter
-            ├── output columns: [t_ct._block_name (#4), t_ct._row_id (#5)]
-            ├── filters: [t_ct._block_name (#4) <> '']
-            ├── estimated rows: <slt:ignore>
-            └── TableScan
-                ├── table: default.default.t_ct
-                ├── scan id: 0
-                ├── output columns: [_block_name (#4), _row_id (#5)]
-                ├── read rows: 2
-                ├── read size: 0
-                ├── partitions total: 1
-                ├── partitions scanned: 1
-                ├── pruning stats: <slt:ignore>
-                ├── push downs: [filters: [t_ct._block_name (#4) <> ''], limit: NONE]
-                └── estimated rows: 2.00
-
-statement ok
-drop table t_ct

@@ -72,3 +72,9 @@ SELECT a FROM t ORDER BY a
 
 statement ok
 DROP DATABASE change_tracking_delete_scan
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+UNSET VARIABLE start
