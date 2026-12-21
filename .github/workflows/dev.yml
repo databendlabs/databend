@@ -83,7 +83,9 @@ jobs:
           python3 .github/scripts/test_check_pr_quality.py
           node --test .github/scripts/test_check_pr_title.js
       - name: Test PR CI lifecycle
-        run: node --test .github/scripts/test_pr_ci_lifecycle.js
+        run: |
+          node --test .github/scripts/test_pr_ci_lifecycle.js
+          node --test .github/scripts/test_ci_timing_comment.js
 
   ready:
     if: always()
