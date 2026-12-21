@@ -15,11 +15,14 @@ export S3_CONNECTION_OPTIONS="(access_key_id='minioadmin' secret_access_key='min
 export S3_CONNECTION="connection=${S3_CONNECTION_OPTIONS}"
 
 aws_s3() {
-	if [ "$1" = "ls" ]; then
-		aws --endpoint-url "${STORAGE_S3_ENDPOINT_URL}" s3 "$@"
-	else
+	case "$1" in
+	cp | mv | rm | sync)
 		aws --endpoint-url "${STORAGE_S3_ENDPOINT_URL}" s3 "$@" --only-show-errors
-	fi
+		;;
+	*)
+		aws --endpoint-url "${STORAGE_S3_ENDPOINT_URL}" s3 "$@"
+		;;
+	esac
 }
 
 # The Paimon warehouse of the stateful tests, see
