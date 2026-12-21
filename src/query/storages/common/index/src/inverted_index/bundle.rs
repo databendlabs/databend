@@ -48,9 +48,10 @@ pub const INVERTED_INDEX_BUNDLE_TRAILER_LEN: usize = size_of::<u64>() + size_of:
 /// tail, readers issue one additional read for the exact persisted footer range reported by the
 /// trailer.
 ///
-/// For objects ≤ 1 MiB this first IO is the whole bundle, including `.idx` / `.pos`. Those payload
-/// pages are not stored from the tail; a later term warmup may read them again. Repeat queries
-/// still only cache the needed 64 KiB payload pages.
+/// For objects ≤ 1 MiB this first IO is the whole bundle, including `.idx` / `.pos`. On a cold
+/// open, trailing pages of large `.term` dictionaries are prefilled into `lookup_cache`, and inline
+/// body bytes in the tail are transiently kept in the opening search's scope so only the 64 KiB
+/// payload pages actually requested by warmup are copied into `payload_cache` without a second GET.
 pub const INVERTED_INDEX_BUNDLE_INITIAL_FOOTER_READ_SIZE: usize = 1024 * 1024;
 
 /// Maximum persisted footer size accepted by readers and writers.

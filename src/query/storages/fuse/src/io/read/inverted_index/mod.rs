@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod cold_tail;
 mod inverted_index_bundle_loader;
 mod inverted_index_reader;
 mod inverted_index_warmup;
+mod query_filter;
 
 pub use inverted_index_reader::InvertedIndexFilterResult;
 pub use inverted_index_reader::InvertedIndexReader;

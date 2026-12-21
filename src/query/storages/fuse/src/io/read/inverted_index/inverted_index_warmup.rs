@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::Range;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -25,21 +26,48 @@ use tantivy::Directory;
 use tantivy::Searcher;
 use tantivy::Term;
 use tantivy::index::SegmentComponent;
+use tantivy::postings::TermInfo;
+#[cfg(test)]
+use tantivy::query::AllQuery;
 use tantivy::query::Bm25StatisticsProvider;
 use tantivy::query::Query;
 use tantivy::query_grammar::UserInputAst;
 use tantivy::query_grammar::UserInputLeaf;
 use tantivy::schema::Field;
+use tantivy::schema::FieldType;
 use tantivy::schema::Schema;
 
+use crate::io::read::inverted_index::query_filter::collect_surviving_phrases;
+use crate::io::read::inverted_index::query_filter::is_pure_positive_exact_ast;
+use crate::io::read::inverted_index::query_filter::is_query_definitely_empty;
+use crate::io::read::inverted_index::query_filter::phrase_has_cooccurring_doc;
+
+const WARMUP_PAGE_SIZE: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RegexPrefixExpansion {
+    field: Field,
+    prefix: Vec<u8>,
+}
+
+/// Outcome of multi-stage async bundle warmup for a query on one block.
+pub(crate) enum WarmupOutcome<'a> {
+    /// Dictionary lookup or `.idx` DocID intersection proved 0 matching rows on this block.
+    Empty,
+    /// All slices required by synchronous Tantivy execution are pinned.
+    Ready(SearchStatistics<'a>),
+}
+
 /// The ranges to pin before Tantivy's synchronous search. The executable query supplies exact
-/// terms; the input AST only identifies operations whose terms `query_terms()` cannot enumerate.
+/// terms; the input AST supplements operations whose terms `query_terms()` cannot enumerate.
 #[derive(Clone, Default)]
 pub struct InvertedIndexWarmupInfo {
     exact_postings: HashMap<Term, bool>,
     full_posting_fields: HashMap<Field, bool>,
+    regex_expansions: Vec<RegexPrefixExpansion>,
     dictionary_fields: HashSet<Field>,
     fast_fields: HashSet<Field>,
+    pure_positive_exact: bool,
 }
 
 impl InvertedIndexWarmupInfo {
@@ -50,7 +78,10 @@ impl InvertedIndexWarmupInfo {
         fallback_fields: &[Field],
         fuzziness: Option<u8>,
     ) -> Result<Self> {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            pure_positive_exact: is_pure_positive_exact_ast(ast, fuzziness),
+            ..Self::default()
+        };
         plan.collect_exact_terms(query);
         plan.collect_ast_requirements(ast, schema, fallback_fields, fuzziness);
         plan.normalize();
@@ -93,7 +124,29 @@ impl InvertedIndexWarmupInfo {
                         },
                     );
                 }
-                UserInputLeaf::Regex { field, .. } => {
+                UserInputLeaf::Regex { field, pattern } => {
+                    if fuzziness.is_none()
+                        && let Some(field_name) = field.as_deref()
+                        && let Some((resolved, json_path)) = schema.find_field(field_name)
+                        && json_path.is_empty()
+                        && matches!(
+                            schema.get_field_entry(resolved).field_type(),
+                            FieldType::Str(_)
+                        )
+                    {
+                        let prefix = extract_regex_literal_prefix(pattern);
+                        if !prefix.is_empty() {
+                            self.dictionary_fields.insert(resolved);
+                            let expansion = RegexPrefixExpansion {
+                                field: resolved,
+                                prefix,
+                            };
+                            if !self.regex_expansions.contains(&expansion) {
+                                self.regex_expansions.push(expansion);
+                            }
+                            return;
+                        }
+                    }
                     self.for_fields(schema, field.as_deref(), fallback_fields, |plan, field| {
                         if schema.get_field_entry(field).is_indexed() {
                             plan.add_full(field, false);
@@ -166,38 +219,271 @@ impl InvertedIndexWarmupInfo {
     }
 
     fn normalize(&mut self) {
+        // Propagate position requirements onto full-component fields while retaining exact terms
+        // in `exact_postings`: Stage 1 looks up exact terms in `.term` first so absent required
+        // terms short-circuit the block before any full `.idx` / `.pos` component is downloaded.
         for (term, with_positions) in &self.exact_postings {
             if let Some(full_positions) = self.full_posting_fields.get_mut(&term.field()) {
                 *full_positions |= *with_positions;
             }
         }
-        self.exact_postings
-            .retain(|term, _| !self.full_posting_fields.contains_key(&term.field()));
+        self.regex_expansions
+            .retain(|exp| !self.full_posting_fields.contains_key(&exp.field));
         self.dictionary_fields
             .retain(|field| !self.full_posting_fields.contains_key(field));
     }
 
-    /// Pins what the synchronous search needs, and returns the statistics to score it with.
-    /// Run it in the `with_search_scope` of the search: the postings and positions it warms are
-    /// pinned for that search only. Term infos are cached in `term_infos` as its policy allows.
+    /// Unconditional warmup helper (used by direct searcher tests without query short-circuiting).
+    #[cfg(test)]
     pub(crate) async fn warm_searcher<'a>(
         &'a self,
         searcher: &'a InvertedIndexSearcher,
         term_infos: &MemCache<InvertedIndexTermInfo>,
         has_score: bool,
     ) -> Result<SearchStatistics<'a>> {
-        let (_, doc_freqs) = tokio::try_join!(
-            self.warm_metadata(searcher, has_score),
-            self.warm_payload(searcher, term_infos),
-        )?;
-        Ok(SearchStatistics {
-            searcher: searcher.searcher(),
-            doc_freqs,
-        })
+        match self
+            .warm_searcher_for_query(searcher, term_infos, &AllQuery, has_score)
+            .await?
+        {
+            WarmupOutcome::Ready(statistics) => Ok(statistics),
+            WarmupOutcome::Empty => unreachable!("AllQuery never short-circuits as empty"),
+        }
     }
 
-    /// Dictionary, fieldnorm, and fast-field reads do not depend on payload downloads.
-    async fn warm_metadata(&self, searcher: &InvertedIndexSearcher, has_score: bool) -> Result<()> {
+    /// Multi-stage warmup:
+    /// 1. Look up exact `TermInfo`s in `.term` (and expand literal-prefixed regexes in `.term`).
+    ///    If the compiled `query` is provably unsatisfiable on this block, stop before reading
+    ///    `.idx`, `.pos`, `.fieldnorm`, or `.fast`.
+    /// 2. Warm `.idx` postings (adaptive slice vs full component for regex expansions) and check
+    ///    `IndexRecordOption::Basic` DocID co-occurrence for surviving `PhraseQuery`s. If no
+    ///    document contains all phrase terms and the query becomes unsatisfiable, stop before
+    ///    reading `.pos` or `.fieldnorm`.
+    /// 3. Warm `.pos` positions, `.fieldnorm` (when `has_score`), `.fast`, and remaining
+    ///    dictionaries concurrently.
+    pub(crate) async fn warm_searcher_for_query<'a>(
+        &'a self,
+        searcher: &'a InvertedIndexSearcher,
+        term_infos: &MemCache<InvertedIndexTermInfo>,
+        query: &dyn Query,
+        has_score: bool,
+    ) -> Result<WarmupOutcome<'a>> {
+        let reader = searcher.segment_reader();
+        let schema = searcher.searcher().schema();
+
+        // Stage 1: dictionary lookups and regex prefix expansions in `.term`.
+        let regex_dict_fields: HashSet<Field> =
+            self.regex_expansions.iter().map(|exp| exp.field).collect();
+        let warm_regex_dicts =
+            future::try_join_all(regex_dict_fields.iter().copied().map(|field| async move {
+                reader
+                    .inverted_index(field)?
+                    .terms()
+                    .warm_up_dictionary()
+                    .await?;
+                Ok::<(), ErrorCode>(())
+            }));
+        let lookup_exact =
+            future::try_join_all(self.exact_postings.keys().map(|term| async move {
+                let info = lookup_term_info(searcher, term_infos, term).await?;
+                Ok::<_, ErrorCode>((term, info))
+            }));
+        let (_, looked_up) = tokio::try_join!(warm_regex_dicts, lookup_exact)?;
+
+        let mut term_info_map: HashMap<Term, Option<TermInfo>> =
+            HashMap::with_capacity(looked_up.len());
+        let mut doc_freqs: HashMap<&Term, u64> = HashMap::with_capacity(looked_up.len());
+        for (term, info) in looked_up {
+            let freq = info.as_ref().map_or(0, |i| u64::from(i.doc_freq));
+            doc_freqs.insert(term, freq);
+            term_info_map.insert(term.clone(), info);
+        }
+
+        let regex_ranges = self.expand_regex_postings_ranges(searcher)?;
+        let all_regexes_empty = !self.regex_expansions.is_empty()
+            && self.full_posting_fields.is_empty()
+            && regex_ranges.is_empty();
+
+        if is_query_definitely_empty(
+            query,
+            schema,
+            &term_info_map,
+            &HashSet::new(),
+            all_regexes_empty,
+            self.pure_positive_exact,
+        ) {
+            return Ok(WarmupOutcome::Empty);
+        }
+
+        // Stage 2a: warm `.idx` postings and check multi-term phrase DocID co-occurrence.
+        let need_full_pos = self.full_posting_fields.values().any(|&pos| pos);
+        let need_full_idx = !self.full_posting_fields.is_empty()
+            || should_promote_ranges_to_full_idx(searcher, &regex_ranges);
+
+        if need_full_idx {
+            let components = [SegmentComponent::Postings, SegmentComponent::Positions];
+            let count = if need_full_pos { 2 } else { 1 };
+            future::try_join_all(components[..count].iter().map(|&component| async move {
+                searcher
+                    .directory()
+                    .open_read(&searcher.segment().relative_path(component))?
+                    .read_bytes_async()
+                    .await?;
+                Ok::<(), ErrorCode>(())
+            }))
+            .await?;
+        } else {
+            let regex_reads = regex_ranges.iter().map(|(field, range)| {
+                let range = range.clone();
+                let field = *field;
+                async move {
+                    searcher
+                        .field_postings(field)?
+                        .postings
+                        .read_bytes_slice_async(range)
+                        .await?;
+                    Ok::<(), ErrorCode>(())
+                }
+            });
+            let exact_idx_reads = self.exact_postings.keys().filter_map(|term| {
+                let info = term_info_map.get(term)?.as_ref()?;
+                let range = info.postings_range.clone();
+                let field = term.field();
+                Some(async move {
+                    searcher
+                        .field_postings(field)?
+                        .postings
+                        .read_bytes_slice_async(range)
+                        .await?;
+                    Ok::<(), ErrorCode>(())
+                })
+            });
+            tokio::try_join!(
+                future::try_join_all(regex_reads),
+                future::try_join_all(exact_idx_reads),
+            )?;
+        }
+
+        let mut surviving_phrases = Vec::new();
+        collect_surviving_phrases(query, schema, &term_info_map, &mut surviving_phrases);
+        if !surviving_phrases.is_empty() {
+            let mut empty_phrases = HashSet::new();
+            for (field, phrase_terms) in surviving_phrases {
+                if !phrase_has_cooccurring_doc(reader, field, &phrase_terms, &term_info_map)? {
+                    empty_phrases.insert(phrase_terms);
+                }
+            }
+            if !empty_phrases.is_empty()
+                && is_query_definitely_empty(
+                    query,
+                    schema,
+                    &term_info_map,
+                    &empty_phrases,
+                    all_regexes_empty,
+                    self.pure_positive_exact,
+                )
+            {
+                return Ok(WarmupOutcome::Empty);
+            }
+        }
+
+        // Stage 2b: warm `.pos` slices for position-requiring terms + remaining metadata.
+        let warm_positions = async {
+            if !need_full_pos {
+                let pos_reads = self
+                    .exact_postings
+                    .iter()
+                    .filter(|(_, with_pos)| **with_pos)
+                    .filter_map(|(term, _)| {
+                        let info = term_info_map.get(term)?.as_ref()?.clone();
+                        Some(async move {
+                            let slices = searcher.field_postings(term.field())?;
+                            match &slices.positions {
+                                Some(positions) => {
+                                    positions
+                                        .read_bytes_slice_async(info.positions_range)
+                                        .await?;
+                                }
+                                None => {
+                                    reader
+                                        .inverted_index(term.field())?
+                                        .warm_postings(term, true)
+                                        .await?;
+                                }
+                            }
+                            Ok::<(), ErrorCode>(())
+                        })
+                    });
+                future::try_join_all(pos_reads).await?;
+            }
+            Ok::<(), ErrorCode>(())
+        };
+
+        let warm_remaining_meta =
+            self.warm_remaining_metadata(searcher, &regex_dict_fields, has_score);
+
+        tokio::try_join!(warm_positions, warm_remaining_meta)?;
+        Ok(WarmupOutcome::Ready(SearchStatistics {
+            searcher: searcher.searcher(),
+            doc_freqs,
+        }))
+    }
+
+    fn expand_regex_postings_ranges(
+        &self,
+        searcher: &InvertedIndexSearcher,
+    ) -> Result<Vec<(Field, Range<usize>)>> {
+        if self.regex_expansions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = searcher.segment_reader();
+        let mut ranges_by_field: HashMap<Field, Vec<Range<usize>>> = HashMap::new();
+        for expansion in &self.regex_expansions {
+            let inverted = reader.inverted_index(expansion.field)?;
+            let terms = inverted.terms();
+            let mut range_builder = terms.range().ge(&expansion.prefix);
+            let upper = prefix_upper_bound(&expansion.prefix);
+            if let Some(upper) = upper.as_deref() {
+                range_builder = range_builder.lt(upper);
+            }
+            let mut stream = range_builder.into_stream()?;
+            while let Some((_, info)) = stream.next() {
+                if !info.postings_range.is_empty() {
+                    ranges_by_field
+                        .entry(expansion.field)
+                        .or_default()
+                        .push(info.postings_range.clone());
+                }
+            }
+        }
+        let mut merged = Vec::new();
+        for (field, mut ranges) in ranges_by_field {
+            ranges.sort_unstable_by_key(|r| r.start);
+            let mut acc: Option<Range<usize>> = None;
+            for range in ranges {
+                match &mut acc {
+                    Some(cur) if range.start <= cur.end => {
+                        cur.end = cur.end.max(range.end);
+                    }
+                    Some(cur) => {
+                        merged.push((field, cur.clone()));
+                        *cur = range;
+                    }
+                    None => acc = Some(range),
+                }
+            }
+            if let Some(cur) = acc {
+                merged.push((field, cur));
+            }
+        }
+        Ok(merged)
+    }
+
+    async fn warm_remaining_metadata(
+        &self,
+        searcher: &InvertedIndexSearcher,
+        already_warmed_dicts: &HashSet<Field>,
+        has_score: bool,
+    ) -> Result<()> {
         let reader = searcher.segment_reader();
         let warm_dictionaries = async {
             let fields = self
@@ -205,9 +491,9 @@ impl InvertedIndexWarmupInfo {
                 .iter()
                 .chain(self.full_posting_fields.keys())
                 .copied()
+                .filter(|field| !already_warmed_dicts.contains(field))
                 .collect::<HashSet<_>>();
             let warmups = fields.into_iter().map(|field| async move {
-                // Footer open-slices already cover synchronous inverted-index setup.
                 reader
                     .inverted_index(field)?
                     .terms()
@@ -225,6 +511,7 @@ impl InvertedIndexWarmupInfo {
                     .full_posting_fields
                     .keys()
                     .copied()
+                    .chain(self.regex_expansions.iter().map(|exp| exp.field))
                     .chain(self.exact_postings.keys().map(Term::field))
                     .collect::<HashSet<_>>();
                 let fieldnorms = reader.fieldnorms_readers().get_inner_file();
@@ -247,7 +534,6 @@ impl InvertedIndexWarmupInfo {
                 .iter()
                 .any(|field| schema.get_field_entry(*field).is_fast())
             {
-                // Pin the complete managed .fast component, irrespective of the JSON path.
                 searcher
                     .segment()
                     .open_read(SegmentComponent::FastFields)?
@@ -260,102 +546,98 @@ impl InvertedIndexWarmupInfo {
         tokio::try_join!(warm_dictionaries, warm_fieldnorms, warm_fast_fields)?;
         Ok(())
     }
-
-    /// Pins full components before warming exact terms on other fields, and returns the
-    /// document frequencies of the exact terms.
-    async fn warm_payload(
-        &self,
-        searcher: &InvertedIndexSearcher,
-        term_infos: &MemCache<InvertedIndexTermInfo>,
-    ) -> Result<HashMap<&Term, u64>> {
-        if !self.full_posting_fields.is_empty() {
-            let with_positions = self
-                .full_posting_fields
-                .values()
-                .any(|positions| *positions);
-            // Field slices exclude managed/composite footers and the .idx token-count header.
-            // Read physical components through the raw directory to populate the full pool.
-            let components = [SegmentComponent::Postings, SegmentComponent::Positions];
-            let count = if with_positions { 2 } else { 1 };
-            let full_reads = components[..count].iter().map(|&component| async move {
-                searcher
-                    .directory()
-                    .open_read(&searcher.segment().relative_path(component))?
-                    .read_bytes_async()
-                    .await?;
-                Ok::<(), ErrorCode>(())
-            });
-            future::try_join_all(full_reads).await?;
-        }
-
-        // Do not overlap exact page reads with a full read of the same component.
-        let term_reads = self
-            .exact_postings
-            .iter()
-            .map(|(term, &positions)| async move {
-                let doc_freq = warm_term(searcher, term_infos, term, positions).await?;
-                Ok::<_, ErrorCode>((term, doc_freq))
-            });
-        Ok(future::try_join_all(term_reads)
-            .await?
-            .into_iter()
-            .collect())
-    }
 }
 
-/// Pins the postings of `term`, and its positions if asked, as `warm_postings` does, and returns
-/// its document frequency. Its term info is looked up once per searcher: `term_infos` keeps it
-/// for the later searches of the searcher, which read neither its dictionary block nor, to
-/// score it, the dictionary again. Only this lookup puts term infos: through the shared pin of
-/// the searcher, it pins the dictionary block that the synchronous search reads.
-async fn warm_term(
+/// Looks up `term` in `.term` (or `term_infos` cache), pinning its dictionary block on miss.
+async fn lookup_term_info(
     searcher: &InvertedIndexSearcher,
     term_infos: &MemCache<InvertedIndexTermInfo>,
     term: &Term,
-    with_positions: bool,
-) -> Result<u64> {
+) -> Result<Option<TermInfo>> {
     let key = searcher.term_key(term);
-    let info = match term_infos.lookup(&key) {
-        Some(cached) => cached.info.clone(),
-        None => {
-            let info = searcher
-                .segment_reader()
-                .inverted_index(term.field())?
-                .terms()
-                .get_async(term.serialized_value_bytes())
-                .await?;
-            let key_len = key.len();
-            term_infos.fill(&key, InvertedIndexTermInfo {
-                info: info.clone(),
-                key_len,
-            });
-            info
-        }
-    };
-    let Some(info) = info else {
-        return Ok(0);
-    };
-    let slices = searcher.field_postings(term.field())?;
-    let postings = slices
-        .postings
-        .read_bytes_slice_async(info.postings_range.clone());
-    match (with_positions, &slices.positions) {
-        (false, _) => {
-            postings.await?;
-        }
-        (true, Some(positions)) => {
-            let positions = positions.read_bytes_slice_async(info.positions_range.clone());
-            future::try_join(postings, positions).await?;
-        }
-        (true, None) => {
-            searcher
-                .segment_reader()
-                .inverted_index(term.field())?
-                .warm_postings(term, true)
-                .await?;
+    if let Some(cached) = term_infos.lookup(&key) {
+        return Ok(cached.info.clone());
+    }
+    let info = searcher
+        .segment_reader()
+        .inverted_index(term.field())?
+        .terms()
+        .get_async(term.serialized_value_bytes())
+        .await?;
+    let key_len = key.len();
+    term_infos.fill(&key, InvertedIndexTermInfo {
+        info: info.clone(),
+        key_len,
+    });
+    Ok(info)
+}
+
+/// Promotes expanded regex slice ranges to a single full `.idx` component read when the physical
+/// `.idx` is small (`<= 128 KiB`) or the matched ranges span at least half of its 64 KiB pages.
+fn should_promote_ranges_to_full_idx(
+    searcher: &InvertedIndexSearcher,
+    ranges: &[(Field, Range<usize>)],
+) -> bool {
+    if ranges.is_empty() {
+        return false;
+    }
+    let idx_path = searcher.segment().relative_path(SegmentComponent::Postings);
+    let idx_len = searcher
+        .directory()
+        .footer()
+        .file_len(&idx_path)
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0);
+    if idx_len <= 2 * WARMUP_PAGE_SIZE {
+        return true;
+    }
+    let total_pages = idx_len.div_ceil(WARMUP_PAGE_SIZE);
+    let touched_pages: usize = ranges
+        .iter()
+        .filter(|(_, r)| !r.is_empty())
+        .map(|(_, r)| (r.end - 1) / WARMUP_PAGE_SIZE - r.start / WARMUP_PAGE_SIZE + 1)
+        .sum();
+    touched_pages * 2 >= total_pages
+}
+
+fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.last_mut() {
+        if *last == u8::MAX {
+            upper.pop();
+        } else {
+            *last += 1;
+            return Some(upper);
         }
     }
-    Ok(u64::from(info.doc_freq))
+    None
+}
+
+/// Extracts a sound, conservative literal UTF-8 prefix from a full-term anchored Tantivy regex.
+///
+/// Any alternation (`|`) or inline flag/group (`(?`) disables prefix extraction so the caller
+/// falls back to warming full postings. If the first metacharacter is a zero-allowing quantifier
+/// (`*`, `?`, `{`), the immediately preceding character is popped so optional characters are
+/// never treated as required prefix bytes.
+fn extract_regex_literal_prefix(pattern: &str) -> Vec<u8> {
+    if pattern.contains('|') || pattern.contains("(?") {
+        return Vec::new();
+    }
+    let body = pattern.strip_prefix('^').unwrap_or(pattern);
+    let mut prefix_chars = Vec::new();
+    for ch in body.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$'
+        ) {
+            if matches!(ch, '*' | '?' | '{') {
+                prefix_chars.pop();
+            }
+            break;
+        }
+        prefix_chars.push(ch);
+    }
+    prefix_chars.into_iter().collect::<String>().into_bytes()
 }
 
 /// The BM25 statistics of a search. Its warmup looked its exact terms up: their document
@@ -424,6 +706,7 @@ mod tests {
         ] {
             let (plan, field) = plan(text, None);
             assert!(plan.full_posting_fields.is_empty());
+            assert!(plan.regex_expansions.is_empty());
             assert_eq!(
                 plan.exact_postings.len(),
                 if text.contains("beta") { 2 } else { 1 }
@@ -438,17 +721,26 @@ mod tests {
                 text.contains(" IN ")
             );
             assert!(plan.fast_fields.is_empty());
+            assert!(plan.pure_positive_exact);
         }
     }
 
     #[test]
-    fn expansion_queries_warm_full_postings() {
-        for (text, fuzziness, with_positions) in [
-            ("body:alpha", Some(1), false),
-            ("body:/alp.*/", None, false),
-            ("body:[alpha TO delta]", None, false),
-            ("body:\"alpha bet\"*", None, true),
-            ("body:\"alpha beta\" OR body:/alp.*/", None, true),
+    fn expansion_queries_plan_regex_prefix_or_full_postings() {
+        let (regex_plan, field) = plan("body:/alp.*/", None);
+        assert!(regex_plan.full_posting_fields.is_empty());
+        assert_eq!(regex_plan.regex_expansions, vec![RegexPrefixExpansion {
+            field,
+            prefix: b"alp".to_vec(),
+        }]);
+        assert!(regex_plan.dictionary_fields.contains(&field));
+
+        for (text, fuzziness, with_positions, retained_exact) in [
+            ("body:alpha", Some(1), false, 0),
+            ("body:/.*alp/", None, false, 0),
+            ("body:[alpha TO delta]", None, false, 0),
+            ("body:\"alpha bet\"*", None, true, 1),
+            ("body:\"alpha beta\" OR body:/.*alp/", None, true, 2),
         ] {
             let (plan, field) = plan(text, fuzziness);
             assert_eq!(
@@ -456,10 +748,24 @@ mod tests {
                 Some(&with_positions),
                 "{text}"
             );
-            assert!(plan.exact_postings.is_empty(), "{text}");
+            assert_eq!(plan.exact_postings.len(), retained_exact, "{text}");
+            assert!(plan.regex_expansions.is_empty(), "{text}");
             assert!(plan.dictionary_fields.is_empty(), "{text}");
             assert!(plan.fast_fields.is_empty(), "{text}");
         }
+    }
+
+    #[test]
+    fn test_extract_regex_literal_prefix_is_conservative() {
+        assert_eq!(extract_regex_literal_prefix("alp.*"), b"alp");
+        assert_eq!(extract_regex_literal_prefix("^err_902[0-9]+"), b"err_902");
+        assert_eq!(extract_regex_literal_prefix("alpa*"), b"alp");
+        assert_eq!(extract_regex_literal_prefix("alpa?"), b"alp");
+        assert_eq!(extract_regex_literal_prefix("alpa{0,2}"), b"alp");
+        assert!(extract_regex_literal_prefix("a*").is_empty());
+        assert!(extract_regex_literal_prefix(".*alp").is_empty());
+        assert!(extract_regex_literal_prefix("alp|bet").is_empty());
+        assert!(extract_regex_literal_prefix("(?i)alp.*").is_empty());
     }
 
     #[test]

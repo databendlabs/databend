@@ -30,8 +30,9 @@ use tantivy::query::Bm25StatisticsProvider;
 use tantivy::query::Query;
 
 use crate::io::read::inverted_index::inverted_index_bundle_loader::load_bundle_searcher;
-use crate::io::read::inverted_index::inverted_index_bundle_loader::with_bundle_search_scope;
+use crate::io::read::inverted_index::inverted_index_bundle_loader::with_bundle_search_scope_and_tail;
 use crate::io::read::inverted_index::inverted_index_warmup::InvertedIndexWarmupInfo;
+use crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome;
 
 /// The matched rows of a block, with their scores when the reader scores them.
 pub type InvertedIndexFilterResult = Option<(Vec<u32>, Option<Vec<F32>>)>;
@@ -103,15 +104,25 @@ impl InvertedIndexReader {
         query: Box<dyn Query>,
         row_count: u64,
     ) -> Result<InvertedIndexFilterResult> {
-        let (searcher, term_infos) =
+        let (searcher, term_infos, cold_tail) =
             load_bundle_searcher(&self.storage, index_path, object_size, self.policy).await?;
-        with_bundle_search_scope(self.storage.clone(), self.read_settings, async {
-            let statistics = self
-                .warmup
-                .warm_searcher(&searcher, &term_infos, self.has_score)
-                .await?;
-            self.search(searcher.searcher(), &statistics, query, row_count)
-        })
+        with_bundle_search_scope_and_tail(
+            self.storage.clone(),
+            self.read_settings,
+            cold_tail,
+            async {
+                match self
+                    .warmup
+                    .warm_searcher_for_query(&searcher, &term_infos, query.as_ref(), self.has_score)
+                    .await?
+                {
+                    WarmupOutcome::Empty => Ok(None),
+                    WarmupOutcome::Ready(statistics) => {
+                        self.search(searcher.searcher(), &statistics, query, row_count)
+                    }
+                }
+            },
+        )
         .await
     }
 

@@ -70,6 +70,7 @@ use tantivy::directory::error::OpenWriteError;
 
 use crate::io::FuseCaches;
 use crate::io::InvertedIndexCache;
+use crate::io::read::inverted_index::cold_tail::ColdBundleTail;
 
 const CACHE_PAGE_SIZE: usize = 64 * 1024;
 const MAX_FULL_LOOKUP_CACHE_SIZE: usize = 1024 * 1024;
@@ -129,6 +130,20 @@ fn whole_lookup_cache_key(location: &str, component: &str, file_id: usize) -> St
     format!("{LOOKUP_FULL_CACHE_KEY_PREFIX}{location}:{component}:{file_id}")
 }
 
+fn page_cache_key(
+    kind: PageCacheKind,
+    location: &str,
+    component: &str,
+    file_id: usize,
+    page_no: usize,
+) -> String {
+    let prefix = match kind {
+        PageCacheKind::Lookup => LOOKUP_PAGE_CACHE_KEY_PREFIX,
+        PageCacheKind::Payload => PAYLOAD_CACHE_KEY_PREFIX,
+    };
+    format!("{prefix}{location}:{component}:{file_id}:{page_no}")
+}
+
 type FetchLock = tokio::sync::Mutex<()>;
 static FETCH_LOCKS: LazyLock<Mutex<HashMap<String, Weak<FetchLock>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -169,6 +184,7 @@ fn footer_fetch_lock(location: &str) -> Arc<FetchLock> {
 struct BundleSearchScope {
     storage: DiskCachedStorage,
     read_settings: ReadSettings,
+    cold_tail: Option<ColdBundleTail>,
 }
 
 tokio::task_local! {
@@ -178,9 +194,19 @@ tokio::task_local! {
 /// Pins the warmed ranges and supplies the calling table's operator and read settings for any
 /// range misses. The cached searcher must not retain credentials, settings, or metrics from the
 /// query that opened it.
+#[cfg(test)]
 pub(crate) async fn with_bundle_search_scope<F: Future>(
     storage: DiskCachedStorage,
     read_settings: ReadSettings,
+    search: F,
+) -> F::Output {
+    with_bundle_search_scope_and_tail(storage, read_settings, None, search).await
+}
+
+pub(crate) async fn with_bundle_search_scope_and_tail<F: Future>(
+    storage: DiskCachedStorage,
+    read_settings: ReadSettings,
+    cold_tail: Option<ColdBundleTail>,
     search: F,
 ) -> F::Output {
     SEARCH_SCOPE
@@ -188,6 +214,7 @@ pub(crate) async fn with_bundle_search_scope<F: Future>(
             BundleSearchScope {
                 storage,
                 read_settings,
+                cold_tail,
             },
             with_search_scope(search),
         )
@@ -304,14 +331,35 @@ impl RemoteBundleFileHandle {
     }
 
     fn page_key(&self, kind: PageCacheKind, page_no: usize) -> String {
-        let prefix = match kind {
-            PageCacheKind::Lookup => LOOKUP_PAGE_CACHE_KEY_PREFIX,
-            PageCacheKind::Payload => PAYLOAD_CACHE_KEY_PREFIX,
-        };
-        format!(
-            "{prefix}{}:{}:{}:{page_no}",
-            self.location, self.component_name, self.file_id
+        page_cache_key(
+            kind,
+            &self.location,
+            &self.component_name,
+            self.file_id,
+            page_no,
         )
+    }
+
+    fn slice_from_cold_tail(&self, range: &Range<usize>) -> io::Result<Option<Bytes>> {
+        let Ok(Some(tail)) = SEARCH_SCOPE.try_with(|scope| scope.cold_tail.clone()) else {
+            return Ok(None);
+        };
+        let absolute = self.absolute_range(range)?;
+        Ok(tail.slice(self.object.as_ref(), absolute))
+    }
+
+    fn cold_tail_page(&self, kind: PageCacheKind, page_no: usize) -> io::Result<Option<Bytes>> {
+        let page_range = self.page_range(page_no)?;
+        let Some(slice) = self.slice_from_cold_tail(&page_range)? else {
+            return Ok(None);
+        };
+        // Copy only the requested 64 KiB page so dropping `ColdBundleTail` releases the rest of
+        // the 1 MiB tail buffer and non-matching blocks never insert unused payload pages.
+        Ok(Some(self.insert_page(
+            kind,
+            page_no,
+            Bytes::copy_from_slice(&slice),
+        )))
     }
 
     fn cached_page(&self, kind: PageCacheKind, page_no: usize) -> io::Result<Option<Bytes>> {
@@ -523,19 +571,23 @@ impl RemoteBundleFileHandle {
         // full-read singleflight per component instead of translating it into page requests.
         let fetch_lock = full_payload_fetch_lock(&self.location, self.file_id);
         let _guard = fetch_lock.lock().await;
-        if let Some(data) = self.cached_full_payload() {
-            return Ok(OwnedBytes::new(data.to_vec()));
+        if let Some(cached) = self.cached_full_payload() {
+            return Ok(OwnedBytes::new(cached.to_vec()));
         }
-        let data = self
-            .fetch(
-                storage,
-                0..self.len(),
-                Some((
-                    CacheKind::of::<inverted::FullPayload>(),
-                    self.full_payload_cache.policy().disk,
-                )),
-            )
-            .await?;
+        let data = match self.slice_from_cold_tail(&(0..self.len()))? {
+            Some(slice) => Bytes::copy_from_slice(&slice),
+            None => {
+                self.fetch(
+                    storage,
+                    0..self.len(),
+                    Some((
+                        CacheKind::of::<inverted::FullPayload>(),
+                        self.full_payload_cache.policy().disk,
+                    )),
+                )
+                .await?
+            }
+        };
         // Full components are stored as one entry in a separate memory pool. Oversized files
         // are only pinned for this search; they must not evict hot payload pages.
         let cache = &self.full_payload_cache;
@@ -643,6 +695,10 @@ impl RemoteBundleFileHandle {
             RangeCachePolicy::LookupWhole => {}
         }
 
+        if let Some(slice) = self.slice_from_cold_tail(&range)? {
+            return Ok(OwnedBytes::new(slice.to_vec()));
+        }
+
         self.fetch(storage, range, None)
             .await
             .map(|data| OwnedBytes::new(data.to_vec()))
@@ -698,6 +754,8 @@ impl RemoteBundleFileHandle {
         let mut request_pages = HashMap::new();
         for page_no in first_page..=last_page {
             if let Some(page) = self.cached_page(kind, page_no)? {
+                request_pages.insert(page_no, page);
+            } else if let Some(page) = self.cold_tail_page(kind, page_no)? {
                 request_pages.insert(page_no, page);
             }
         }
@@ -954,14 +1012,15 @@ impl FooterCacheState {
         );
     }
 
-    fn populate_small_lookup_cache(
+    fn populate_tail_lookup_cache(
         &self,
         tail: &Bytes,
         tail_start: u64,
         footer: &InvertedIndexBundleFooter,
     ) {
-        // Only whole Lookup files that are fully covered by this tail are stored. `.idx` / `.pos`
-        // / `.store` stay uncached even when the tail already contains them.
+        // Only Lookup entries (whole small lookup files and trailing pages of >1 MiB `.term`
+        // dictionaries) are eagerly cached from the tail. `.idx` / `.pos` / `.store` stay out of
+        // `payload_cache` until a search actually requests specific pages via `ColdBundleTail`.
         if !self.lookup_cache.is_enabled() {
             return;
         }
@@ -970,26 +1029,69 @@ impl FooterCacheState {
                 continue;
             };
             let component = component_name(path);
-            if range_cache_policy(component, file_len) != RangeCachePolicy::LookupWhole
-                || range.start < tail_start
-                || range.end > footer.footer_start
-            {
-                continue;
+            match range_cache_policy(component, file_len) {
+                RangeCachePolicy::LookupWhole => {
+                    if range.start < tail_start || range.end > footer.footer_start {
+                        continue;
+                    }
+                    let Ok(start) = usize::try_from(range.start - tail_start) else {
+                        continue;
+                    };
+                    let Ok(end) = usize::try_from(range.end - tail_start) else {
+                        continue;
+                    };
+                    let Some(data) = tail.get(start..end) else {
+                        continue;
+                    };
+                    let key = whole_lookup_cache_key(&self.location, component, file_id);
+                    self.lookup_cache.fill(
+                        &key,
+                        InvertedIndexLookupBytes::new(Bytes::copy_from_slice(data)),
+                    );
+                }
+                RangeCachePolicy::Pages(PageCacheKind::Lookup) => {
+                    let Ok(file_len_usize) = usize::try_from(file_len) else {
+                        continue;
+                    };
+                    if file_len_usize == 0 || range.end <= tail_start {
+                        continue;
+                    }
+                    let total_pages = file_len_usize.div_ceil(CACHE_PAGE_SIZE);
+                    let first_offset = usize::try_from(tail_start.saturating_sub(range.start))
+                        .unwrap_or(usize::MAX);
+                    let first_page = first_offset / CACHE_PAGE_SIZE;
+                    for page_no in first_page..total_pages {
+                        let logical_start = page_no * CACHE_PAGE_SIZE;
+                        let logical_end = (logical_start + CACHE_PAGE_SIZE).min(file_len_usize);
+                        let abs_start = range.start + logical_start as u64;
+                        let abs_end = range.start + logical_end as u64;
+                        if abs_start < tail_start || abs_end > footer.footer_start {
+                            continue;
+                        }
+                        let Ok(start) = usize::try_from(abs_start - tail_start) else {
+                            continue;
+                        };
+                        let Ok(end) = usize::try_from(abs_end - tail_start) else {
+                            continue;
+                        };
+                        let Some(data) = tail.get(start..end) else {
+                            continue;
+                        };
+                        let key = page_cache_key(
+                            PageCacheKind::Lookup,
+                            &self.location,
+                            component,
+                            file_id,
+                            page_no,
+                        );
+                        self.lookup_cache.fill(
+                            &key,
+                            InvertedIndexLookupBytes::new(Bytes::copy_from_slice(data)),
+                        );
+                    }
+                }
+                RangeCachePolicy::Pages(PageCacheKind::Payload) => {}
             }
-            let Ok(start) = usize::try_from(range.start - tail_start) else {
-                continue;
-            };
-            let Ok(end) = usize::try_from(range.end - tail_start) else {
-                continue;
-            };
-            let Some(data) = tail.get(start..end) else {
-                continue;
-            };
-            let key = whole_lookup_cache_key(&self.location, component, file_id);
-            self.lookup_cache.fill(
-                &key,
-                InvertedIndexLookupBytes::new(Bytes::copy_from_slice(data)),
-            );
         }
     }
 
@@ -997,9 +1099,9 @@ impl FooterCacheState {
         &self,
         storage: &DiskCachedStorage,
         location: &str,
-    ) -> Result<InvertedIndexBundleFooter> {
+    ) -> Result<(InvertedIndexBundleFooter, Option<ColdBundleTail>)> {
         if let Some(footer) = self.load() {
-            return Ok(footer);
+            return Ok((footer, None));
         }
         if !self.meta_cache.is_enabled() {
             return self.fetch_and_store(storage, location).await;
@@ -1010,7 +1112,7 @@ impl FooterCacheState {
         let fetch_lock = footer_fetch_lock(location);
         let _guard = fetch_lock.lock().await;
         if let Some(footer) = self.load() {
-            return Ok(footer);
+            return Ok((footer, None));
         }
         self.fetch_and_store(storage, location).await
     }
@@ -1019,7 +1121,7 @@ impl FooterCacheState {
         &self,
         storage: &DiskCachedStorage,
         location: &str,
-    ) -> Result<InvertedIndexBundleFooter> {
+    ) -> Result<(InvertedIndexBundleFooter, Option<ColdBundleTail>)> {
         let initial_read_size = u64::try_from(INVERTED_INDEX_BUNDLE_INITIAL_FOOTER_READ_SIZE)
             .map_err(|_| ErrorCode::StorageOther("inverted-index footer read size is invalid"))?;
         let tail_start = self.object_size.saturating_sub(initial_read_size);
@@ -1083,9 +1185,15 @@ impl FooterCacheState {
             (footer_bytes, footer)
         };
 
-        self.populate_small_lookup_cache(&tail_bytes, tail_start, &footer);
+        self.populate_tail_lookup_cache(&tail_bytes, tail_start, &footer);
+        let cold_tail = ColdBundleTail::new(
+            self.location.clone(),
+            tail_start,
+            footer.footer_start,
+            &tail_bytes,
+        );
         self.store(footer_bytes);
-        Ok(footer)
+        Ok((footer, cold_tail))
     }
 }
 
@@ -1093,6 +1201,7 @@ impl FooterCacheState {
 struct BundleSearcherReader<'a> {
     storage: &'a DiskCachedStorage,
     caches: &'a InvertedIndexCache,
+    cold_tail: Mutex<Option<ColdBundleTail>>,
 }
 
 impl Reader for BundleSearcherReader<'_> {
@@ -1116,7 +1225,8 @@ impl Reader for BundleSearcherReader<'_> {
         let caches = self.caches.with_policy(*policy);
         let cache_state =
             FooterCacheState::new(location, *object_size, caches.meta, caches.lookup.clone());
-        let footer = cache_state.load_or_fetch(self.storage, location).await?;
+        let (footer, cold_tail) = cache_state.load_or_fetch(self.storage, location).await?;
+        *self.cold_tail.lock() = cold_tail;
         // The searcher keeps handles of the process-wide caches that hold it. Evicting it ends
         // that cycle; the caches themselves live as long as the process.
         let remote = RemoteBundleDirectory {
@@ -1133,8 +1243,8 @@ impl Reader for BundleSearcherReader<'_> {
 }
 
 /// The searcher of a bundle, opened once for all its searches unless `policy` does not cache
-/// it, and the cache its searches keep term infos in. Index files are immutable, so the
-/// location and size identify one.
+/// it, the cache its searches keep term infos in, and any transient tail bytes from a cold open.
+/// Index files are immutable, so the location and size identify one.
 pub(crate) async fn load_bundle_searcher(
     storage: &DiskCachedStorage,
     location: &str,
@@ -1143,6 +1253,7 @@ pub(crate) async fn load_bundle_searcher(
 ) -> Result<(
     CacheRef<InvertedIndexSearcher>,
     MemCache<InvertedIndexTermInfo>,
+    Option<ColdBundleTail>,
 )> {
     let caches = &FuseCaches::instance().inverted;
     load_bundle_searcher_from(caches, storage, location, object_size, policy).await
@@ -1157,8 +1268,13 @@ async fn load_bundle_searcher_from(
 ) -> Result<(
     CacheRef<InvertedIndexSearcher>,
     MemCache<InvertedIndexTermInfo>,
+    Option<ColdBundleTail>,
 )> {
-    let reader = BundleSearcherReader { storage, caches };
+    let reader = BundleSearcherReader {
+        storage,
+        caches,
+        cold_tail: Mutex::new(None),
+    };
     let searcher = caches
         .searcher
         .with_policy(policy)
@@ -1171,7 +1287,11 @@ async fn load_bundle_searcher_from(
     } else {
         CachePolicy::BYPASS
     };
-    Ok((searcher, caches.term_info.with_policy(term_policy)))
+    Ok((
+        searcher,
+        caches.term_info.with_policy(term_policy),
+        reader.cold_tail.into_inner(),
+    ))
 }
 
 #[cfg(test)]
@@ -2011,7 +2131,7 @@ mod tests {
             };
             let mut counts = Vec::new();
             for _ in 0..2 {
-                let (searcher, term_infos) = load_bundle_searcher_from(
+                let (searcher, term_infos, _) = load_bundle_searcher_from(
                     &caches,
                     &storage,
                     &location,
@@ -2134,6 +2254,7 @@ mod tests {
                 &BundleSearcherReader {
                     storage: &old,
                     caches: &caches,
+                    cold_tail: parking_lot::Mutex::new(None),
                 },
                 key.clone(),
             )
@@ -2147,6 +2268,7 @@ mod tests {
                 &BundleSearcherReader {
                     storage: &current,
                     caches: &caches,
+                    cold_tail: parking_lot::Mutex::new(None),
                 },
                 key,
             )
@@ -2221,6 +2343,7 @@ mod tests {
                 let reader = BundleSearcherReader {
                     storage: &old,
                     caches: &caches,
+                    cold_tail: parking_lot::Mutex::new(None),
                 };
                 caches.searcher.get(&reader, key).await.map(drop)
             }
@@ -2235,6 +2358,7 @@ mod tests {
         let reader = BundleSearcherReader {
             storage: &current,
             caches: &caches,
+            cold_tail: parking_lot::Mutex::new(None),
         };
         let (_, second) = tokio::join!(release, caches.searcher.get(&reader, key.clone()));
         assert!(first.await.unwrap().is_err());
@@ -2569,7 +2693,7 @@ mod tests {
         operator.write("index", object).await?;
         let state = cache_state("index", object_size);
         for _ in 0..2 {
-            let footer = state
+            let (footer, _) = state
                 .load_or_fetch(
                     &DiskCachedStorage::with_disk(operator.clone(), None),
                     "index",
@@ -2617,7 +2741,7 @@ mod tests {
         operator.write("index", object).await?;
         let state = cache_state("index", object_size);
 
-        let footer = state
+        let (footer, _) = state
             .load_or_fetch(&DiskCachedStorage::with_disk(operator, None), "index")
             .await?;
 
@@ -2691,6 +2815,448 @@ mod tests {
         )
         .await?;
         assert_eq!(bytes.as_ref(), b"terms");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_large_term_dictionary_prefills_trailing_lookup_pages_from_tail() -> Result<()> {
+        let term_len = MAX_FULL_LOOKUP_CACHE_SIZE + 2 * CACHE_PAGE_SIZE + 123;
+        let term_bytes = (0..term_len).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let object = InvertedIndexBundleFooter::build(
+            [
+                ("segment.idx", b"postings".as_slice()),
+                ("segment.term", term_bytes.as_slice()),
+            ],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            b"managed".to_vec(),
+            b"meta".to_vec(),
+        )?;
+        let object_size = object.len() as u64;
+        let tail_start =
+            object_size.saturating_sub(INVERTED_INDEX_BUNDLE_INITIAL_FOOTER_READ_SIZE as u64);
+        let operator = Operator::new(Memory::default())?.finish();
+        operator.write("large-term", object).await?;
+        let state = cache_state("large-term", object_size);
+
+        let (footer, cold_tail) = state
+            .load_or_fetch(&DiskCachedStorage::with_disk(operator, None), "large-term")
+            .await?;
+        assert!(cold_tail.is_some());
+
+        let (term_id, (_, term_range)) = footer
+            .file_ranges
+            .files
+            .iter()
+            .enumerate()
+            .find(|(_, (p, _))| component_name(p) == "term")
+            .unwrap();
+        let total_pages = term_len.div_ceil(CACHE_PAGE_SIZE);
+        let mut cached_pages = 0usize;
+        for page_no in 0..total_pages {
+            let start = page_no * CACHE_PAGE_SIZE;
+            let end = (start + CACHE_PAGE_SIZE).min(term_len);
+            let abs_start = term_range.start + start as u64;
+            let abs_end = term_range.start + end as u64;
+            let key = page_cache_key(
+                PageCacheKind::Lookup,
+                "large-term",
+                "term",
+                term_id,
+                page_no,
+            );
+            let entry = state.lookup_cache.lookup(&key);
+            if abs_start >= tail_start && abs_end <= footer.footer_start {
+                assert_eq!(entry.unwrap().data.as_ref(), &term_bytes[start..end]);
+                cached_pages += 1;
+            } else {
+                assert!(entry.is_none());
+            }
+        }
+        assert!(cached_pages > 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_cold_small_bundle_search_uses_single_read_without_polluting_payload_cache()
+    -> Result<()> {
+        use tantivy::collector::TopDocs;
+        use tantivy::query::QueryParser;
+        use tantivy::query_grammar::parse_query;
+
+        use crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome;
+
+        let (fixture, _, storage, ranges) = expansion_bundle_fixture().await?;
+        let location = fixture.location.to_string();
+        let object_size = storage.operator().read(&location).await?.len() as u64;
+        assert!(object_size < INVERTED_INDEX_BUNDLE_INITIAL_FOOTER_READ_SIZE as u64);
+
+        let fresh_caches = || InvertedIndexCache {
+            meta: cache_state(&location, object_size).meta_cache,
+            lookup: lookup_cache(4 * MAX_FULL_LOOKUP_CACHE_SIZE),
+            payload: payload_cache(16 * 1024 * 1024),
+            full_payload: full_payload_cache(16 * 1024 * 1024),
+            searcher: local_cache(
+                CacheKind::of::<inverted::Searcher>(),
+                LegacyCapacity::Bytes(1 << 24),
+            ),
+            term_info: term_info_cache(),
+        };
+
+        // 1. Non-matching cold query (`alpha AND absent`): 1 read total, 0 payload pages cached.
+        let caches = fresh_caches();
+        ranges.lock().unwrap().clear();
+        let (searcher, term_infos, cold_tail) = load_bundle_searcher_from(
+            &caches,
+            &storage,
+            &location,
+            object_size,
+            CachePolicy::DEFAULT,
+        )
+        .await?;
+        let index = searcher.searcher().index();
+        let schema = index.schema();
+        let body = schema.get_field("body")?;
+        let parser = QueryParser::new(schema.clone(), vec![body], index.tokenizers().clone());
+        let absent_text = "body:alpha AND body:absent";
+        let absent_query = parser.parse_query(absent_text)?;
+        let absent_warmup = crate::io::read::InvertedIndexWarmupInfo::try_create(
+            absent_query.as_ref(),
+            &parse_query(absent_text).unwrap(),
+            &schema,
+            &[body],
+            None,
+        )?;
+        let empty = with_bundle_search_scope_and_tail(
+            storage.clone(),
+            ReadSettings::default(),
+            cold_tail,
+            async {
+                Ok::<_, ErrorCode>(matches!(
+                    absent_warmup
+                        .warm_searcher_for_query(
+                            &searcher,
+                            &term_infos,
+                            absent_query.as_ref(),
+                            true
+                        )
+                        .await?,
+                    WarmupOutcome::Empty
+                ))
+            },
+        )
+        .await?;
+        assert!(empty);
+        assert_eq!(*ranges.lock().unwrap(), vec![0..object_size]);
+        assert_eq!(caches.payload.stats().items, 0);
+
+        // 2. Matching cold phrase query (`"alpha beta"`): 1 read total (no second GET for `.idx`
+        //    or `.pos`), and only the requested `.idx` and `.pos` pages enter `payload_cache`.
+        let caches = fresh_caches();
+        ranges.lock().unwrap().clear();
+        let (searcher, term_infos, cold_tail) = load_bundle_searcher_from(
+            &caches,
+            &storage,
+            &location,
+            object_size,
+            CachePolicy::DEFAULT,
+        )
+        .await?;
+        let phrase_text = "body:\"alpha beta\"";
+        let phrase_query = parser.parse_query(phrase_text)?;
+        let phrase_warmup = crate::io::read::InvertedIndexWarmupInfo::try_create(
+            phrase_query.as_ref(),
+            &parse_query(phrase_text).unwrap(),
+            &schema,
+            &[body],
+            None,
+        )?;
+        let hits = with_bundle_search_scope_and_tail(
+            storage.clone(),
+            ReadSettings::default(),
+            cold_tail,
+            async {
+                match phrase_warmup
+                    .warm_searcher_for_query(&searcher, &term_infos, phrase_query.as_ref(), true)
+                    .await?
+                {
+                    WarmupOutcome::Empty => Ok::<_, ErrorCode>(0),
+                    WarmupOutcome::Ready(stats) => Ok(searcher
+                        .searcher()
+                        .search_with_statistics_provider(
+                            phrase_query.as_ref(),
+                            &TopDocs::with_limit(5000).order_by_score(),
+                            &stats,
+                        )?
+                        .len()),
+                }
+            },
+        )
+        .await?;
+        assert_eq!(hits, 2000);
+        assert_eq!(*ranges.lock().unwrap(), vec![0..object_size]);
+        assert_eq!(caches.payload.stats().items, 2);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_multistage_warmup_short_circuits_disjoint_phrases_and_selective_regex()
+    -> Result<()> {
+        use databend_storages_common_index::collect_index_open_slices;
+        use tantivy::Index;
+        use tantivy::IndexSettings;
+        use tantivy::collector::DocSetCollector;
+        use tantivy::collector::TopDocs;
+        use tantivy::directory::RamDirectory;
+        use tantivy::query::QueryParser;
+        use tantivy::query_grammar::parse_query;
+        use tantivy::schema::Schema;
+        use tantivy::schema::TEXT;
+
+        use crate::io::read::inverted_index::inverted_index_warmup::WarmupOutcome;
+
+        // Build a bundle whose `.idx` (> 192 KiB) and `.pos` (> 384 KiB) span multiple 64 KiB
+        // pages, with `alpha` only on even rows, `beta` only on odd rows, and `rareneedlexyz`
+        // only on row 7. Use pure alphanumeric tokens because `TEXT` (`SimpleTokenizer`) splits
+        // on underscores.
+        let mut schema_builder = Schema::builder();
+        let body = schema_builder.add_text_field("body", TEXT);
+        let schema = schema_builder.build();
+        let raw = RamDirectory::default();
+        let ram_index = Index::create(raw.clone(), schema.clone(), IndexSettings::default())?;
+        let mut writer = ram_index.writer_with_num_threads(1, 50_000_000)?;
+        for row in 0..3000u32 {
+            let mut text = if row % 2 == 0 {
+                String::from("alpha commoneven")
+            } else {
+                String::from("beta commonodd")
+            };
+            if row == 7 {
+                text.push_str(" rareneedlexyz");
+            }
+            for tok in 0..20 {
+                text.push_str(&format!(" filler{}x{}", (row + tok) % 1500, tok));
+            }
+            writer.add_document(tantivy::doc!(body => text))?;
+        }
+        writer.commit()?;
+        drop(writer);
+        let ref_searcher = ram_index.reader()?.searcher();
+
+        let open_slices = collect_index_open_slices(raw.clone())?;
+        let mut paths = ram_index
+            .directory()
+            .list_managed_files()
+            .into_iter()
+            .filter(|p| p != Path::new(".managed.json") && p != Path::new("meta.json"))
+            .filter(|p| raw.exists(p).unwrap())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        let files = paths
+            .into_iter()
+            .map(|p| raw.atomic_read(&p).map(|b| (p, b)))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let bundle_data = InvertedIndexBundleFooter::build(
+            files,
+            BTreeMap::new(),
+            open_slices,
+            raw.atomic_read(Path::new(".managed.json"))?,
+            raw.atomic_read(Path::new("meta.json"))?,
+        )?;
+        let footer = InvertedIndexBundleFooter::open(&bundle_data)?;
+        let find_range = |ext: &str| {
+            footer
+                .file_ranges
+                .files
+                .iter()
+                .find(|(p, _)| component_name(p) == ext)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let idx_range = find_range("idx");
+        let pos_range = find_range("pos");
+        let norm_range = find_range("fieldnorm");
+        assert!(
+            idx_range.end - idx_range.start > (2 * CACHE_PAGE_SIZE) as u64,
+            "idx_len={}",
+            idx_range.end - idx_range.start
+        );
+
+        let layer = RecordingLayer::default();
+        let ranges = layer.ranges.clone();
+        let operator = Operator::new(Memory::default())?.layer(layer).finish();
+        let location = "multistage-large-bundle";
+        operator.write(location, bundle_data).await?;
+        let storage = DiskCachedStorage::with_disk(operator, None);
+
+        let run_query = |text: &str, has_score: bool| {
+            let text = text.to_string();
+            let footer = footer.clone();
+            let storage = storage.clone();
+            let ranges = ranges.clone();
+            let schema = schema.clone();
+            async move {
+                let remote = RemoteBundleDirectory {
+                    location: Arc::from(location),
+                    file_ranges: footer.file_ranges.clone(),
+                    external_files: footer.external_files.clone(),
+                    lookup_cache: no_lookup_cache(),
+                    payload_cache: payload_cache(16 * 1024 * 1024),
+                    full_payload_cache: full_payload_cache(16 * 1024 * 1024),
+                };
+                let page_cache = remote.payload_cache.clone();
+                let full_cache = remote.full_payload_cache.clone();
+                let pin =
+                    SearchPinDirectory::shared(Arc::new(remote), InvertedIndexSearcher::retains);
+                let searcher = InvertedIndexSearcher::open(FooterDirectory::new(pin, footer))?;
+                let mut parser = QueryParser::new(
+                    schema.clone(),
+                    vec![body],
+                    searcher.searcher().index().tokenizers().clone(),
+                );
+                parser.allow_regexes();
+                let query = parser.parse_query(&text)?;
+                let ast = parse_query(&text).unwrap();
+                let warmup = crate::io::read::InvertedIndexWarmupInfo::try_create(
+                    query.as_ref(),
+                    &ast,
+                    &schema,
+                    &[body],
+                    None,
+                )?;
+                let term_infos = term_info_cache();
+                ranges.lock().unwrap().clear();
+                let outcome = with_bundle_search_scope(storage, ReadSettings::default(), async {
+                    match warmup
+                        .warm_searcher_for_query(&searcher, &term_infos, query.as_ref(), has_score)
+                        .await?
+                    {
+                        WarmupOutcome::Empty => Ok::<_, ErrorCode>(Vec::new()),
+                        WarmupOutcome::Ready(stats) => {
+                            if has_score {
+                                Ok(searcher
+                                    .searcher()
+                                    .search_with_statistics_provider(
+                                        query.as_ref(),
+                                        &TopDocs::with_limit(7000).order_by_score(),
+                                        &stats,
+                                    )?
+                                    .into_iter()
+                                    .map(|(s, d)| (d.doc_id, Some(s)))
+                                    .collect())
+                            } else {
+                                let mut docs: Vec<_> = searcher
+                                    .searcher()
+                                    .search(query.as_ref(), &DocSetCollector)?
+                                    .into_iter()
+                                    .map(|d| (d.doc_id, None))
+                                    .collect();
+                                docs.sort_unstable_by_key(|(id, _)| *id);
+                                Ok(docs)
+                            }
+                        }
+                    }
+                })
+                .await?;
+                let recorded = ranges.lock().unwrap().clone();
+                Ok::<_, ErrorCode>((outcome, recorded, page_cache, full_cache))
+            }
+        };
+
+        let overlaps = |reads: &[Range<u64>], target: &Range<u64>| {
+            reads
+                .iter()
+                .any(|r| r.start < target.end && r.end > target.start)
+        };
+
+        // Stage 1 dictionary short-circuit: 0 `.idx`, 0 `.pos`, and 0 `.fieldnorm` reads.
+        for empty_q in [
+            "body:alpha AND body:absent",
+            "body:\"alpha absent\"",
+            "body:\"absent alpha\"*",
+            "body:/zzz_nonexistent_.*/",
+            "body:absent^2",
+        ] {
+            let (rows, reads, _, _) = run_query(empty_q, true).await?;
+            assert!(rows.is_empty(), "{empty_q}");
+            assert!(!overlaps(&reads, &idx_range), "{empty_q}: {reads:?}");
+            assert!(!overlaps(&reads, &pos_range), "{empty_q}: {reads:?}");
+            assert!(!overlaps(&reads, &norm_range), "{empty_q}: {reads:?}");
+        }
+
+        // Stage 2 disjoint phrase short-circuit (`"alpha beta"` — both exist in 1,200 rows each,
+        // 0 rows contain both): warms `.idx`, skips `.pos` and `.fieldnorm` completely!
+        let (rows, reads, _, _) = run_query("body:\"alpha beta\"", true).await?;
+        assert!(rows.is_empty());
+        assert!(overlaps(&reads, &idx_range));
+        assert!(
+            !overlaps(&reads, &pos_range),
+            "disjoint phrase read .pos: {reads:?}"
+        );
+        assert!(
+            !overlaps(&reads, &norm_range),
+            "disjoint phrase read .fieldnorm: {reads:?}"
+        );
+
+        // Stage 1B selective regex prefix (`body:/rareneedle.*/`): warms paged `.idx` slice,
+        // NOT the full >192 KiB `.idx` component.
+        let (rows, reads, page_cache, full_cache) = run_query("body:/rareneedle.*/", true).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 7);
+        assert_eq!(full_cache.stats().items, 0);
+        assert!(page_cache.stats().items >= 1);
+        let idx_bytes_read: u64 = reads
+            .iter()
+            .filter(|r| r.start < idx_range.end && r.end > idx_range.start)
+            .map(|r| r.end - r.start)
+            .sum();
+        assert!(
+            idx_bytes_read < (idx_range.end - idx_range.start),
+            "expected partial .idx read, got {idx_bytes_read} vs {}",
+            idx_range.end - idx_range.start
+        );
+
+        // Differential parity against native in-RAM Tantivy across boolean, negation, boost,
+        // slop phrases, term sets, and regex queries.
+        let mut ref_parser =
+            QueryParser::new(schema.clone(), vec![body], ram_index.tokenizers().clone());
+        ref_parser.allow_regexes();
+        for q in [
+            "body:alpha",
+            "body:\"alpha commoneven\"",
+            "body:\"commoneven alpha\"~2",
+            "body:\"alpha beta\" OR body:rareneedlexyz",
+            "* -body:alpha",
+            "(* -body:absent)^2",
+            "body:alpha^2 OR body:rareneedlexyz",
+            "body: IN [rareneedlexyz absent]",
+            "body:/rareneedle.*/",
+        ] {
+            let parsed = ref_parser.parse_query(q)?;
+            for has_score in [false, true] {
+                let (actual, _, _, _) = run_query(q, has_score).await?;
+                let expected: Vec<(u32, Option<f32>)> = if has_score {
+                    ref_searcher
+                        .search(parsed.as_ref(), &TopDocs::with_limit(7000).order_by_score())?
+                        .into_iter()
+                        .map(|(s, d)| (d.doc_id, Some(s)))
+                        .collect()
+                } else {
+                    let mut docs: Vec<_> = ref_searcher
+                        .search(parsed.as_ref(), &DocSetCollector)?
+                        .into_iter()
+                        .map(|d| (d.doc_id, None))
+                        .collect();
+                    docs.sort_unstable_by_key(|(id, _)| *id);
+                    docs
+                };
+                assert_eq!(
+                    actual, expected,
+                    "parity mismatch on query={q}, score={has_score}"
+                );
+            }
+        }
         Ok(())
     }
 }
