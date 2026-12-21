@@ -35,8 +35,8 @@ runs:
           --no-fail-fast \
           --hide-progress-bar \
           --run-ignored only \
-          -p databend-enterprise-query \
-          --lib \
+          --workspace \
+          -E 'package(databend-enterprise-query) & kind(lib)' \
           real_s3::streaming_block_gc_across_list_pages
       env:
         DATABEND_TEST_S3_BUCKET: databend-ci
@@ -53,8 +53,8 @@ runs:
           --no-fail-fast \
           --hide-progress-bar \
           --run-ignored only \
-          -p databend-enterprise-query \
-          --lib \
+          --workspace \
+          -E 'package(databend-enterprise-query) & kind(lib)' \
           storage_class_tests::real_s3::
       env:
         DATABEND_TEST_S3_BUCKET: databend-ci
@@ -73,8 +73,8 @@ runs:
           --no-fail-fast \
           --hide-progress-bar \
           --run-ignored only \
-          -p databend-common-storage \
-          --lib \
+          --workspace \
+          -E 'package(databend-common-storage) & kind(lib)' \
           s3_region::tests::real_s3::
       env:
         DATABEND_TEST_S3_BUCKET: databend-ci

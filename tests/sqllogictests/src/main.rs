@@ -39,6 +39,9 @@ use crate::error::Result;
 use crate::hook::Hooks;
 use crate::report::ErrorRecord;
 use crate::report::RunReport;
+use crate::schedule::ScheduledFile;
+use crate::schedule::ScheduledGroup;
+use crate::schedule::build_execution_plan;
 use crate::settings_matrix::SettingsGroup;
 use crate::settings_matrix::collect_settings_passes;
 use crate::util::ColumnType;
@@ -52,6 +55,7 @@ mod diagnostics;
 mod error;
 mod hook;
 mod report;
+mod schedule;
 mod settings_matrix;
 mod util;
 
@@ -224,26 +228,6 @@ async fn create_databend(
     Ok(Databend::create(client))
 }
 
-struct ScheduledFile {
-    path: PathBuf,
-    settings_passes: Vec<SettingsGroup>,
-    work_units: usize,
-}
-
-fn order_files_for_execution(files: &mut [ScheduledFile], parallel: usize) {
-    if parallel <= 1 {
-        return;
-    }
-    // Start multi-pass / record-heavy files first (LPT scheduling) so a large file near the
-    // end of alphabetical path order (e.g. `type_matrix/keyed_operators.test`) does not
-    // straggle alone while all other worker slots sit idle.
-    files.sort_by(|a, b| {
-        b.work_units
-            .cmp(&a.work_units)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-}
-
 async fn run_suits(
     args: SqlLogicTestArgs,
     selected_paths: &[PathBuf],
@@ -254,23 +238,17 @@ async fn run_suits(
     let mut files = Vec::with_capacity(selected_paths.len());
     let start = Instant::now();
     for suit_file in selected_paths.iter().cloned() {
-        let records_in_file = parse_file::<ColumnType>(&suit_file)
-            .map_err(|error| {
-                DSqlLogicTestError::SelfError(format!(
-                    "failed to parse {}: {error}",
-                    suit_file.display()
-                ))
-            })?
-            .len();
+        let records = parse_file::<ColumnType>(&suit_file).map_err(|error| {
+            DSqlLogicTestError::SelfError(format!(
+                "failed to parse {}: {error}",
+                suit_file.display()
+            ))
+        })?;
         // Each `# run-with-settings:` directive reruns the whole file once more.
         let settings_passes = collect_settings_passes(&suit_file)?;
-        let work_units = records_in_file * (1 + settings_passes.len());
-        num_of_tests += work_units;
-        files.push(ScheduledFile {
-            path: suit_file,
-            settings_passes,
-            work_units,
-        });
+        let scheduled = ScheduledFile::from_records(suit_file, &records, settings_passes);
+        num_of_tests += scheduled.work_units;
+        files.push(scheduled);
     }
     let selected_files = files.len();
 
@@ -304,28 +282,27 @@ async fn run_suits(
         }
     } else {
         // Every file runs once with default settings, plus once per
-        // `# run-with-settings:` directive. Files run in parallel, but the
-        // passes of one file run sequentially: each pass gets its own sandbox
-        // tenant, yet some state (e.g. internal stage storage paths) is not
-        // tenant-scoped, so concurrent passes of the same file could pollute
-        // each other.
-        order_files_for_execution(&mut files, args.parallel);
-        let mut tasks = Vec::with_capacity(files.len());
-        for scheduled in &files {
-            let client_type = client_type.clone();
-            tasks.push(async move {
-                let mut error_records = vec![];
-                let passes =
-                    std::iter::once(None).chain(scheduled.settings_passes.iter().map(Some));
-                for settings in passes {
-                    error_records.extend(
-                        run_file_async(&client_type, args.bench, &scheduled.path, settings).await?,
-                    );
-                }
-                Ok(error_records)
-            });
+        // `# run-with-settings:` directive. Independent groups run in parallel
+        // (LPT order), while passes of one file, files sharing stateful
+        // `include` targets, and global-cache tests are serialized by the
+        // execution plan so non-tenant-scoped stage paths and `system.caches`
+        // state cannot collide across concurrent workers.
+        let plan = build_execution_plan(files, args.parallel);
+        let parallel_tasks: Vec<_> = plan
+            .parallel_groups
+            .iter()
+            .map(|group| run_scheduled_group(group, client_type.clone(), args.bench))
+            .collect();
+        let mut error_records =
+            run_parallel_async(parallel_tasks, args.parallel, args.no_fail_fast).await;
+        if args.no_fail_fast || error_records.is_empty() {
+            let exclusive_tasks: Vec<_> = plan
+                .exclusive_groups
+                .iter()
+                .map(|group| run_scheduled_group(group, client_type.clone(), args.bench))
+                .collect();
+            error_records.extend(run_parallel_async(exclusive_tasks, 1, args.no_fail_fast).await);
         }
-        let error_records = run_parallel_async(tasks).await;
         let report = RunReport::new(
             selected_files,
             num_of_tests,
@@ -352,13 +329,32 @@ async fn run_suits(
     Ok(())
 }
 
+async fn run_scheduled_group(
+    group: &ScheduledGroup,
+    client_type: ClientType,
+    bench: bool,
+) -> std::result::Result<Vec<ErrorRecord>, ErrorRecord> {
+    let mut error_records = vec![];
+    for scheduled in &group.files {
+        let passes = std::iter::once(None).chain(scheduled.settings_passes.iter().map(Some));
+        for settings in passes {
+            error_records
+                .extend(run_file_async(&client_type, bench, &scheduled.path, settings).await?);
+        }
+    }
+    Ok(error_records)
+}
+
 async fn run_parallel_async(
     tasks: Vec<impl Future<Output = std::result::Result<Vec<ErrorRecord>, ErrorRecord>>>,
+    parallel: usize,
+    no_fail_fast: bool,
 ) -> Vec<ErrorRecord> {
-    let args = SqlLogicTestArgs::parse();
-    let jobs = tasks.len().clamp(1, args.parallel);
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let jobs = tasks.len().min(parallel.max(1));
     let tasks = stream::iter(tasks).buffer_unordered(jobs);
-    let no_fail_fast = args.no_fail_fast;
     if !no_fail_fast {
         tasks
             .filter_map(|result| async { result.err() })
@@ -445,60 +441,4 @@ async fn run_file_async(
         );
     }
     Ok(error_records)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_files() -> Vec<ScheduledFile> {
-        vec![
-            ScheduledFile {
-                path: PathBuf::from("a_small.test"),
-                settings_passes: vec![],
-                work_units: 10,
-            },
-            ScheduledFile {
-                path: PathBuf::from("z_heavy.test"),
-                settings_passes: vec![],
-                work_units: 900,
-            },
-            ScheduledFile {
-                path: PathBuf::from("m_medium.test"),
-                settings_passes: vec![],
-                work_units: 100,
-            },
-            ScheduledFile {
-                path: PathBuf::from("b_medium.test"),
-                settings_passes: vec![],
-                work_units: 100,
-            },
-        ]
-    }
-
-    #[test]
-    fn serial_execution_preserves_original_file_order() {
-        let mut files = sample_files();
-        order_files_for_execution(&mut files, 1);
-        let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
-        assert_eq!(paths, vec![
-            Path::new("a_small.test"),
-            Path::new("z_heavy.test"),
-            Path::new("m_medium.test"),
-            Path::new("b_medium.test"),
-        ]);
-    }
-
-    #[test]
-    fn parallel_execution_schedules_heaviest_files_first() {
-        let mut files = sample_files();
-        order_files_for_execution(&mut files, 8);
-        let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
-        assert_eq!(paths, vec![
-            Path::new("z_heavy.test"),
-            Path::new("b_medium.test"),
-            Path::new("m_medium.test"),
-            Path::new("a_small.test"),
-        ]);
-    }
 }

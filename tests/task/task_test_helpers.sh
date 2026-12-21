@@ -89,14 +89,14 @@ wait_sql_scalar_ge() {
     exit 1
 }
 
-# Wait until the wall-clock second advances past `max(completed_at)` of the given tasks,
-# because `system_task.task_run` stores `completed_at` at whole-second granularity when
-# ordering parent/child `AFTER` runs.
+# Wait until all runs matching `task_filter_sql` have finished recording `completed_at` and the
+# wall-clock second has advanced past `max(completed_at)`, because `system_task.task_run` stores
+# `completed_at` at whole-second granularity when ordering parent/child `AFTER` runs.
 wait_past_task_completion_second() {
     local auth="$1"
     local task_filter_sql="$2"
-    local timeout_sec="${3:-5}"
+    local timeout_sec="${3:-10}"
     wait_sql_scalar_ge "$auth" \
-        "SELECT if(max(completed_at) IS NULL OR max(completed_at) < date_trunc('second', now()), 1, 0) FROM system_task.task_run WHERE ${task_filter_sql}" \
+        "SELECT if(count_if(state IN ('SCHEDULED', 'EXECUTING')) = 0 AND (max(completed_at) IS NULL OR max(completed_at) < date_trunc('second', now())), 1, 0) FROM system_task.task_run WHERE ${task_filter_sql}" \
         1 "$timeout_sec"
 }

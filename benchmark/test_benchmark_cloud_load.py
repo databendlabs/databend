@@ -3,10 +3,12 @@
 
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchmark_cloud_load as bcl
 
 
@@ -61,6 +63,26 @@ class TestBenchmarkCloudLoad(unittest.TestCase):
             ["benchmark-1-q0", "benchmark-1-q1", "benchmark-1-q2"],
         )
 
+    def test_load_config_defaults_to_unique_temp_database(self) -> None:
+        saved = dict(bcl.os.environ)
+        try:
+            bcl.os.environ.pop("BENCHMARK_DATABASE", None)
+            bcl.os.environ.update(
+                {
+                    "BENCHMARK_ID": "98765",
+                    "BENCHMARK_DATASET": "load",
+                    "BENCHMARK_VERSION": "v1.2.999-nightly",
+                    "CLOUD_USER": "u",
+                    "CLOUD_PASSWORD": "p",
+                    "CLOUD_GATEWAY": "gw.example.com",
+                }
+            )
+            cfg = bcl.load_config()
+            self.assertEqual(cfg.database, "load_test_98765")
+        finally:
+            bcl.os.environ.clear()
+            bcl.os.environ.update(saved)
+
     def test_parallel_load_preserves_query_order_and_cleans_up_warehouses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             qdir = Path(tmp)
@@ -109,8 +131,8 @@ class TestBenchmarkCloudLoad(unittest.TestCase):
             )
 
             sqls = [sql for _, _, sql in FakeRunner.events if sql]
-            create_db_calls = [s for s in sqls if s.startswith("CREATE DATABASE IF NOT EXISTS")]
-            self.assertEqual(len(create_db_calls), 1)
+            create_db_calls = [s for s in sqls if s.startswith("CREATE DATABASE ")]
+            self.assertEqual(create_db_calls, ["CREATE DATABASE load_test_12345;"])
             for wh in ["benchmark-12345-q0", "benchmark-12345-q1", "benchmark-12345-q2"]:
                 self.assertTrue(
                     any(f"CREATE WAREHOUSE '{wh}'" in s for s in sqls),
@@ -121,6 +143,27 @@ class TestBenchmarkCloudLoad(unittest.TestCase):
                     f"missing DROP WAREHOUSE for {wh}",
                 )
             self.assertIn("DROP DATABASE IF EXISTS load_test_12345;", sqls)
+
+    def test_does_not_drop_preexisting_database_when_create_fails(self) -> None:
+        class ExistingDbRunner(FakeRunner):
+            def run(self, args=None, *, sql=None, capture_output=False):
+                if sql and sql.startswith("CREATE DATABASE "):
+                    raise subprocess.CalledProcessError(1, ["bendsql"], stderr="exists")
+                return super().run(args, sql=sql, capture_output=capture_output)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q_file = Path(tmp) / "00.sql"
+            q_file.write_text("COPY INTO hits_0;", encoding="utf-8")
+            with self.assertRaises(subprocess.CalledProcessError):
+                bcl.execute_load_queries(
+                    self._config(tries=1),
+                    [q_file],
+                    runner_factory=ExistingDbRunner,
+                    wait_fn=lambda _r, _w: None,
+                )
+            sqls = [sql for _, _, sql in ExistingDbRunner.events if sql]
+            self.assertFalse(any(s.startswith("DROP DATABASE") for s in sqls))
+            self.assertTrue(any("DROP WAREHOUSE IF EXISTS 'benchmark-12345'" in s for s in sqls))
 
 
 if __name__ == "__main__":

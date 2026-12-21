@@ -106,7 +106,8 @@ def load_config() -> BenchmarkConfig:
     raw_cache_size = os.environ.get("BENCHMARK_CACHE_SIZE", "")
     cache_size = raw_cache_size.strip() or "0"
     version = os.environ.get("BENCHMARK_VERSION", "")
-    database = os.environ.get("BENCHMARK_DATABASE", "default")
+    raw_database = os.environ.get("BENCHMARK_DATABASE", "").strip()
+    database = raw_database or f"load_test_{benchmark_id}"
     tries_raw = os.environ.get("BENCHMARK_TRIES", "3")
     source = os.environ.get("BENCHMARK_SOURCE", "")
     source_id = os.environ.get("BENCHMARK_SOURCE_ID", "")
@@ -277,22 +278,26 @@ def execute_load_queries(
     configured size, then drop each warehouse immediately as its query completes."""
     warehouses = query_warehouses(config.warehouse, len(queries))
     db_lock = threading.Lock()
-    db_state = {"initialized": False, "error": None}
+    db_state = {"created": False, "error": None}
 
     def ensure_database_initialized(warehouse: str) -> None:
         with db_lock:
             if db_state["error"] is not None:
                 raise db_state["error"]
-            if db_state["initialized"]:
+            if db_state["created"]:
                 return
             try:
                 init_runner = runner_factory()
                 init_runner.set_dsn(build_dsn(config, warehouse=warehouse))
                 logger.info("Creating database %s for load dataset...", config.database)
+                # Plain CREATE DATABASE (under db_lock so only one worker runs it) fails fast if
+                # BENCHMARK_DATABASE points to an existing database such as `default`, ensuring
+                # cleanup never drops a pre-existing database.
                 init_runner.run(
                     ["--database", "default"],
-                    sql=f"CREATE DATABASE IF NOT EXISTS {config.database};",
+                    sql=f"CREATE DATABASE {config.database};",
                 )
+                db_state["created"] = True
                 init_runner.set_dsn(
                     build_dsn(config, database=config.database, warehouse=warehouse)
                 )
@@ -304,7 +309,6 @@ def execute_load_queries(
                 if analyze_sql is not None and analyze_sql.exists():
                     logger.info("Analyze tables...")
                     execute_sql_file(init_runner, analyze_sql)
-                db_state["initialized"] = True
             except Exception as exc:
                 db_state["error"] = exc
                 raise
@@ -366,11 +370,12 @@ def execute_load_queries(
             ]
             ordered_results = [future.result() for future in futures]
     finally:
-        try:
-            logger.info("Dropping database %s...", config.database)
-            cleanup_runner.run(sql=f"DROP DATABASE IF EXISTS {config.database};")
-        except Exception as exc:  # pragma: no cover - best-effort cleanup
-            logger.error("Failed to drop database %s: %s", config.database, exc)
+        if db_state["created"]:
+            try:
+                logger.info("Dropping database %s...", config.database)
+                cleanup_runner.run(sql=f"DROP DATABASE IF EXISTS {config.database};")
+            except Exception as exc:  # pragma: no cover - best-effort cleanup
+                logger.error("Failed to drop database %s: %s", config.database, exc)
         for warehouse in warehouses:
             wh_literal = quote_literal(warehouse)
             try:

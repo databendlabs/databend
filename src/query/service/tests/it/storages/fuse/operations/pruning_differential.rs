@@ -26,9 +26,8 @@
 //! infinities, long strings with truncated statistics, the extremes of the types, columns
 //! added after the block was written, empty arrays and maps.
 //!
-//! The filters are generated from a fixed seed. Those of the kinds that pruned wrongly are
-//! grouped under [`Known`] so their minimal regression filters are always pinned and checked
-//! alongside the sampled general cases against one shared fixture.
+//! The filters are generated from a fixed seed. Those of the kinds that pruned wrongly have
+//! their own tests, see [`Known`], which always check the smallest filters that did.
 //!
 //! The test checks a sample of the filters. To check more of them, or others:
 //!
@@ -48,7 +47,7 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 
 /// The kinds of filters that pruned wrongly (#21216, and #21166 for
-/// [`Known::EmptyCollection`]): each bucket is checked and reported distinctly.
+/// [`Known::EmptyCollection`]): each has a test of its own.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Known {
     /// `CAST(column AS type) = constant` was folded as `column = constant'`, with the constant
@@ -743,7 +742,7 @@ impl Tables {
     async fn failures(&self, table: &str, cases: &[Case]) -> Vec<String> {
         let outcomes: Vec<Outcome> = futures::stream::iter(cases.iter().enumerate())
             .map(|(turn, case)| self.check(table, &case.filter, turn))
-            .buffered(16)
+            .buffered(8)
             .collect()
             .await;
         let checked = outcomes
@@ -1104,40 +1103,42 @@ fn cases() -> (Cases, Cases) {
     (scalar, nested)
 }
 
-const ALL_BUCKETS: &[Option<Known>] = &[
-    None,
-    Some(Known::CastComparison),
-    Some(Known::FloatArithmetic),
-    Some(Known::EmptyCollection),
-    Some(Known::VariantComparison),
-];
-
-fn bucket_label(known: Option<Known>) -> String {
-    match known {
-        None => "general".to_string(),
-        Some(kind) => format!("{kind:?}"),
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_pruned_scans_select_the_rows_where_the_filter_is_true() -> Result<()> {
-    // Share one fixture (~100 block-producing inserts) across all buckets while preserving
-    // per-bucket coverage checks and failure attribution.
+async fn check_kind(known: Option<Known>) -> Result<()> {
     let tables = Tables::create().await?;
     let (scalar, nested) = cases();
     let mut failures = vec![];
-    for &known in ALL_BUCKETS {
-        let label = bucket_label(known);
-        for (table, by_kind) in [("t", &scalar), ("n", &nested)] {
-            if let Some(bucket_cases) = by_kind.get(&known) {
-                for failure in tables.failures(table, bucket_cases).await {
-                    failures.push(format!("[{label}] {failure}"));
-                }
-            }
+    for (table, cases) in [("t", scalar), ("n", nested)] {
+        if let Some(cases) = cases.get(&known) {
+            failures.extend(tables.failures(table, cases).await);
         }
     }
     // The test fails once the fixture is gone: unwinding through it can hang the test.
     drop(tables);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruned_scans_select_the_rows_where_the_filter_is_true() -> Result<()> {
+    check_kind(None).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruned_scans_of_cast_comparisons() -> Result<()> {
+    check_kind(Some(Known::CastComparison)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruned_scans_of_float_arithmetic() -> Result<()> {
+    check_kind(Some(Known::FloatArithmetic)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruned_scans_of_empty_collections() -> Result<()> {
+    check_kind(Some(Known::EmptyCollection)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pruned_scans_of_variant_comparisons() -> Result<()> {
+    check_kind(Some(Known::VariantComparison)).await
 }
