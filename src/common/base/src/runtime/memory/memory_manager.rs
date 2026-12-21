@@ -512,7 +512,7 @@ impl QueriesMemoryManager {
 /// Applies this thread's buffered allocation statistics to their memory stats. Runs inside
 /// `wait_memory`, where the limit is not enforced, so it neither fails nor waits.
 fn flush_thread_stat_buffers() {
-    let _ = MemStatBuffer::flush_current::<false>(0);
+    MemStatBuffer::flush_and_detach_current();
     let _ = GlobalStatBuffer::current().flush::<false>(0);
 }
 

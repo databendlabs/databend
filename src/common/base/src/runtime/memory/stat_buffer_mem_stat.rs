@@ -322,9 +322,10 @@ impl MemStatBuffer {
     }
 
     pub(crate) fn restore_positive_current(parked: ParkedPositiveStat) {
-        let _ = Self::flush_current::<false>(0);
+        Self::flush_and_detach_current();
         unsafe {
             let b = &mut *Self::current_ptr();
+            debug_assert!(b.cached.is_none() && b.memory_usage == 0);
             b.memory_usage = parked.usage;
             b.cached = parked.cached;
         }
