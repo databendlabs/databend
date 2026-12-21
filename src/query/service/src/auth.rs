@@ -236,13 +236,19 @@ impl AuthMgr {
                         }
                         info!("JWT create user: {}", user_info.name);
                         user_api
-                            .create_user(
-                                &tenant,
-                                user_info.clone(),
-                                &CreateOption::CreateIfNotExists,
-                            )
+                            .create_user(&tenant, user_info, &CreateOption::CreateIfNotExists)
                             .await?;
-                        user_info
+                        // The insert may have lost to another login. Use the persisted
+                        // account, including its stage ID, rather than the proposed user.
+                        let persisted = user_api
+                            .get_user_with_client_ip(&tenant, identity, client_ip.as_deref())
+                            .await?;
+                        if persisted.auth_info != AuthInfo::JWT {
+                            return Err(ErrorCode::AuthenticateFailure(
+                                "Authentication failed: user exists but is not configured for JWT authentication",
+                            ));
+                        }
+                        persisted
                     }
                 };
 

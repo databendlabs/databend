@@ -34,5 +34,5 @@ echo "Starting databend-test"
 ./databend-test $1 --mode 'standalone' --run-dir 1_stateful --print-time
 
 # User-stage cleanup is disabled on servers that allow tenant overrides.
-ENABLE_SANDBOX_TENANT=0 "$SCRIPT_PATH/deploy/databend-query-standalone.sh"
+ENABLE_SANDBOX_TENANT=0 ENABLE_USER_STAGE_INSTANCE_ID=1 "$SCRIPT_PATH/deploy/databend-query-standalone.sh"
 ./databend-test $1 --mode 'standalone' --run-dir 8_single_tenant --print-time

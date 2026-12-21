@@ -106,6 +106,7 @@ fn test_decode_v91_user() -> anyhow::Result<()> {
         ],
         password_update_on: Some(Utc.with_ymd_and_hms(2023, 12, 25, 10, 0, 0).unwrap()),
         lockout_time: Some(Utc.with_ymd_and_hms(2023, 12, 28, 12, 0, 9).unwrap()),
+        stage_id: None,
         created_on: DateTime::<Utc>::from_timestamp(1702603569, 0).unwrap(),
         update_on: DateTime::<Utc>::from_timestamp(1702603570, 0).unwrap(),
     };

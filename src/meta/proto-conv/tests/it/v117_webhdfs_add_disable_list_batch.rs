@@ -48,6 +48,7 @@ fn test_v117_webhdfs_add_disable_list_batch() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "webhdfs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Webhdfs(StorageWebhdfsConfig {
                 disable_list_batch: true,

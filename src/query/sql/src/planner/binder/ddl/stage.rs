@@ -86,7 +86,8 @@ impl Binder {
         let mut stage_info = match location {
             None => {
                 if stage_name == "~" {
-                    StageInfo::new_user_stage(&self.ctx.get_current_user()?.name)
+                    let user = self.ctx.get_current_user()?;
+                    StageInfo::new_user_stage(&user.name, user.stage_id)
                 } else {
                     StageInfo::new_internal_stage(stage_name)
                 }

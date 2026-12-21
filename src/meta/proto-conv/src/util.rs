@@ -225,6 +225,7 @@ const META_CHANGE_LOG: &[(u64, &str)] = &[
     (193, "2026-11-02: Add: CsvFileFormatParams quote_non_numeric quote style"),
     (194, "2026-11-25: Add: TableDataType TimestampNtz"),
     (195, "2026-12-16: Add: data_mask.proto/DatamaskMeta.strict"),
+    (196, "2026-12-21: Add: UserInfo.stage_id and StageInfo.user_stage_id"),
     // Dear developer:
     //      If you're gonna add a new metadata version, you'll have to add a test for it.
     //      You could just copy an existing test file(e.g., `../tests/it/v024_table_meta.rs`)
@@ -240,6 +241,9 @@ pub const VER: u64 = META_CHANGE_LOG.last().unwrap().0;
 ///
 /// This is written to every message that needs to be serialized independently.
 pub const MIN_READER_VER: u64 = 24;
+
+/// Older readers must not silently resolve an isolated stage to its name-based prefix.
+pub const USER_STAGE_ID_VER: u64 = 196;
 
 /// Attribute of a reader:
 /// The minimal message version(`message.ver`) that a reader can read.

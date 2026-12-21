@@ -74,6 +74,7 @@ fn test_user_info() -> mt::principal::UserInfo {
         password_fails: vec![],
         password_update_on: None,
         lockout_time: None,
+        stage_id: None,
         created_on: DateTime::<Utc>::default(),
         update_on: DateTime::<Utc>::default(),
     }
@@ -83,6 +84,7 @@ pub(crate) fn test_fs_stage_info() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::LegacyInternal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Fs(mt::storage::StorageFsConfig {
                 root: "/dir/to/files".to_string(),
@@ -122,6 +124,7 @@ pub(crate) fn test_s3_stage_info() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "s3://mybucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::S3(StorageS3Config {
                 bucket: "mybucket".to_string(),
@@ -160,6 +163,7 @@ pub(crate) fn test_s3_stage_info_v16() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "s3://mybucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::S3(StorageS3Config {
                 bucket: "mybucket".to_string(),
@@ -200,6 +204,7 @@ pub(crate) fn test_s3_stage_info_v14() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "s3://mybucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::S3(StorageS3Config {
                 bucket: "mybucket".to_string(),
@@ -241,6 +246,7 @@ pub(crate) fn test_gcs_stage_info() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "gcs://my_bucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Gcs(StorageGcsConfig {
                 endpoint_url: "https://storage.googleapis.com".to_string(),
@@ -279,6 +285,7 @@ pub(crate) fn test_oss_stage_info() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "oss://my_bucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Oss(StorageOssConfig {
                 endpoint_url: "https://oss-cn-litang.example.com".to_string(),
@@ -321,6 +328,7 @@ pub(crate) fn test_webhdfs_stage_info() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "webhdfs://path/to/stage/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Webhdfs(StorageWebhdfsConfig {
                 endpoint_url: "https://webhdfs.example.com".to_string(),
@@ -358,6 +366,7 @@ pub(crate) fn test_obs_stage_info() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "obs://bucket/to/stage/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Obs(StorageObsConfig {
                 endpoint_url: "https://obs.example.com".to_string(),
@@ -395,6 +404,7 @@ pub(crate) fn test_cos_stage_info() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "cos://bucket/to/stage/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Cos(StorageCosConfig {
                 endpoint_url: "https://cos.example.com".to_string(),
@@ -451,6 +461,26 @@ fn test_user_pb_from_to() -> anyhow::Result<()> {
     let got = mt::principal::UserInfo::from_pb(test_user_info_pb)?;
     assert_eq!(got, test_user_info);
 
+    Ok(())
+}
+
+#[test]
+fn test_user_stage_instance_id_pb_from_to() -> anyhow::Result<()> {
+    let mut user = test_user_info();
+    let legacy = user.to_pb();
+    assert_eq!(legacy.stage_id, None);
+    assert_eq!(mt::principal::UserInfo::from_pb(legacy)?.stage_id, None);
+
+    let id = uuid::Uuid::new_v4();
+    user.stage_id = Some(id);
+    let pb = user.to_pb();
+    assert_eq!(pb.min_reader_ver, 195);
+    assert_eq!(mt::principal::UserInfo::from_pb(pb)?, user);
+
+    let stage = mt::principal::StageInfo::new_user_stage(&user.name, user.stage_id);
+    let pb = stage.to_pb();
+    assert_eq!(pb.min_reader_ver, 195);
+    assert_eq!(mt::principal::StageInfo::from_pb(pb)?, stage);
     Ok(())
 }
 
@@ -816,6 +846,7 @@ pub(crate) fn test_internal_stage_info_v17() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::Internal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Fs(StorageFsConfig {
                 root: "/dir/to/files".to_string(),
@@ -848,6 +879,7 @@ pub(crate) fn test_stage_info_v18() -> mt::principal::StageInfo {
     mt::principal::StageInfo {
         stage_name: "root".to_string(),
         stage_type: mt::principal::StageType::User,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Fs(StorageFsConfig {
                 root: "/dir/to/files".to_string(),

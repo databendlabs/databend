@@ -25,13 +25,14 @@ use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::schema::TaggableObject;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_sql::plans::DropUserPlan;
-use databend_common_storage::StageFilesInfo;
 use databend_common_users::UserApiProvider;
 use databend_meta_client::types::MatchSeq;
+use databend_storages_common_io::Files;
+use futures_util::StreamExt;
 use log::debug;
+use opendal::ErrorKind;
 
 use crate::interpreters::Interpreter;
-use crate::interpreters::RemoveUserStageInterpreter;
 use crate::interpreters::interpreter_object_tag::cleanup_object_tags;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
@@ -50,23 +51,53 @@ impl DropUserInterpreter {
         Ok(DropUserInterpreter { ctx, plan })
     }
 
+    async fn purge_stage(&self, stage: &StageInfo) -> Result<()> {
+        let prefix = stage.stage_prefix();
+        let op = self.ctx.get_application_level_data_operator()?.operator();
+        let check_aborting = || {
+            self.ctx
+                .check_aborting()
+                .with_context(|| "while purging the user stage")
+        };
+        check_aborting()?;
+        let lister = match op
+            .lister_with(prefix.trim_start_matches('/'))
+            .recursive(true)
+            .await
+        {
+            Ok(lister) => lister,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let files = Files::create(self.ctx.clone(), op);
+        // Deletion needs only the listed paths. Unlike the query listing helper, do not
+        // stat the entries: a concurrent purge may already have removed them.
+        let paths = lister.filter_map(|entry| async move {
+            match entry {
+                Ok(entry) if entry.metadata().is_file() => Some(Ok(entry.path().to_owned())),
+                Ok(_) => None,
+                // A stream error terminates the underlying lister; do not mistake
+                // a partial listing for a complete purge.
+                Err(err) => Some(Err(ErrorCode::from(err))),
+            }
+        });
+        let mut batches = Box::pin(paths.chunks(1000));
+        while let Some(batch) = batches.next().await {
+            check_aborting()?;
+            files
+                .remove_file_in_batch(&batch.into_iter().collect::<Result<Vec<_>>>()?)
+                .await?;
+        }
+        check_aborting()
+    }
+
     async fn purge_stage_and_drop_user(&self, tenant: &Tenant) -> Result<()> {
         const MAX_DROP_ATTEMPTS: usize = 3;
 
         let user = &self.plan.user;
         let user_mgr = UserApiProvider::instance();
         let user_api = user_mgr.user_api(tenant);
-        let mut original_created_on = None;
-        let check_aborting = || -> Result<()> {
-            self.ctx
-                .check_aborting()
-                .with_context(|| "while purging the user stage")
-        };
-        let prefix = StageInfo::new_user_stage(&user.username).stage_prefix();
-        let files = StageFilesInfo {
-            path: prefix.trim_start_matches('/').to_string(),
-            ..Default::default()
-        };
+        let mut original_account = None;
 
         // Re-read after the last CAS miss too, to preserve the missing-user semantics.
         for attempt in 0..=MAX_DROP_ATTEMPTS {
@@ -77,23 +108,41 @@ impl DropUserInterpreter {
                 }
                 Err(err) => return Err(err),
             };
-            // Do not purge again if the username now belongs to a different account.
-            let created_on = existing.data.created_on;
-            if *original_created_on.get_or_insert(created_on) != created_on
-                || attempt == MAX_DROP_ATTEMPTS
-            {
+            let stage_id = existing.data.stage_id;
+            let account = (stage_id, existing.data.created_on);
+            if *original_account.get_or_insert(account) != account || attempt == MAX_DROP_ATTEMPTS {
                 break;
             }
 
-            // Purge before deleting metadata: JWT login can recreate the user as soon as its
-            // record is gone. Use the application operator to avoid creating an unused stage
-            // directory just to list it. On storage failure, leave the account retryable.
-            check_aborting()?;
-            let op = self.ctx.get_application_level_data_operator()?.operator();
-            RemoveUserStageInterpreter::remove_all(self.ctx.clone(), op, files.clone(), true)
-                .await?;
-            // The stage helper can return early on cancellation.
-            check_aborting()?;
+            // Once all Query nodes allocate IDs, new accounts cannot reuse a legacy root.
+            // Until then, do not purge name-based roots at all.
+            let purge_stage = if stage_id.is_some() {
+                true
+            } else if GlobalConfig::instance()
+                .query
+                .common
+                .enable_user_stage_instance_id
+                && StageInfo::is_valid_prefix_name(&existing.data.name)
+            {
+                // Remove the named-stage check when LegacyInternal support is removed.
+                !user_mgr
+                    .get_stage(tenant, "user")
+                    .await
+                    .or_unknown_stage()?
+                    .is_some_and(|stage| stage.stage_type == StageType::LegacyInternal)
+                    && !user_mgr.get_users(tenant).await?.iter().any(|other| {
+                        other.name == existing.data.name
+                            && other.hostname != existing.data.hostname
+                            && other.stage_id.is_none()
+                    })
+            } else {
+                false
+            };
+            // On storage failure leave the old account retryable.
+            if purge_stage {
+                self.purge_stage(&StageInfo::new_user_stage(&existing.data.name, stage_id))
+                    .await?;
+            }
 
             if user_api
                 .drop_user_with_seq(user, MatchSeq::Exact(existing.seq))
@@ -132,23 +181,12 @@ impl Interpreter for DropUserInterpreter {
             let user_mgr = UserApiProvider::instance();
             let config = &GlobalConfig::instance().query;
 
-            // The stage prefix contains only the username. A server serving multiple tenants
-            // cannot tell which tenant owns the files. Also leave legacy names that cannot
-            // be opened as stage prefixes, and built-in users, to the metadata-only path.
+            // Keep storage cleanup scoped to single-tenant deployments. Configured users
+            // cannot be dropped through SQL.
             let purge_stage = tenant == config.tenant_id
                 && !config.common.management_mode
                 && !config.common.internal_enable_sandbox_tenant
-                && StageInfo::is_valid_prefix_name(&user.username)
                 && user_mgr.get_configured_user(&user.username).is_none();
-
-            // A LegacyInternal stage named `user` owns /stage/user/, the parent of
-            // every user stage. Remove this guard when LegacyInternal support is removed.
-            let purge_stage = purge_stage
-                && !user_mgr
-                    .get_stage(&tenant, "user")
-                    .await
-                    .or_unknown_stage()?
-                    .is_some_and(|stage| stage.stage_type == StageType::LegacyInternal);
             if purge_stage {
                 self.purge_stage_and_drop_user(&tenant).await?;
             } else {

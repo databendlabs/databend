@@ -350,7 +350,7 @@ impl Session {
         // password this connection has not proven: the connection stays dropped. ALTER USER
         // keeps `created_on`; a configured user is built anew, with a new one, on each read.
         if user_api.get_configured_user(&identity.username).is_none()
-            && reloaded.created_on != user.created_on
+            && (reloaded.stage_id != user.stage_id || reloaded.created_on != user.created_on)
         {
             return Err(ErrorCode::UnknownUser(format!(
                 "User {} was dropped or replaced after this connection logged in, reconnect",
