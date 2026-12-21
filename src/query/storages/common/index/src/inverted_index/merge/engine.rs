@@ -51,6 +51,7 @@ use super::plan::scan_source_field_spans;
 use super::source::MergeSource;
 use super::source::MergeSourceReader;
 use super::source::open_merge_source;
+use super::stats::WindowReadStats;
 use super::window::OutputSlice;
 use super::window::WindowMemoryLimits;
 use super::window::merge_window;
@@ -176,6 +177,7 @@ fn merge_sources_parallel_with_limits(
         .into());
     }
     let merge_start = Instant::now();
+    let read_stats = WindowReadStats::default();
     let (threads, num_sources, num_outputs) =
         (options.threads.max(1), sources.len(), outputs.len());
     let source_rows: Vec<u32> = sources.iter().map(|s| s.reader.max_doc()).collect();
@@ -334,6 +336,7 @@ fn merge_sources_parallel_with_limits(
                 armed: true,
             };
             for _ in 0..workers {
+                let read_stats = &read_stats;
                 let (
                     sources,
                     field_readers,
@@ -383,6 +386,7 @@ fn merge_sources_parallel_with_limits(
                                     batch_start..batch_end,
                                     &mut decomp,
                                     limits,
+                                    read_stats,
                                     check.as_ref(),
                                 )?;
                                 scheduler.publish_window(w, slices);
@@ -439,9 +443,10 @@ fn merge_sources_parallel_with_limits(
         all_sizes.extend(batch_sizes);
     }
     log::info!(
-        "inverted index merge finished: sources={num_sources}, outputs={num_outputs}, windows={}, batches={num_batches}, costs_ms={costs_ms}, spans_ms={spans_ms}, ff_ms={ff_ms}, merge_ms={merge_ms}, fin_ms={fin_ms}, total_ms={}",
+        "inverted index merge finished: sources={num_sources}, outputs={num_outputs}, windows={}, batches={num_batches}, costs_ms={costs_ms}, spans_ms={spans_ms}, ff_ms={ff_ms}, merge_ms={merge_ms}, fin_ms={fin_ms}, total_ms={}, reads: {}",
         windows.len(),
-        merge_start.elapsed().as_millis()
+        merge_start.elapsed().as_millis(),
+        read_stats.summary(&sources)
     );
     Ok(all_sizes)
 }

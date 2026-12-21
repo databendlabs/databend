@@ -18,6 +18,7 @@
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tantivy::directory::OwnedBytes;
 use tantivy::index::InvertedIndexReader;
@@ -34,6 +35,8 @@ use super::source::json_term_record_option;
 use super::sstable::CompactTermInfo;
 use super::sstable::FastTermSstableReader;
 use super::sstable::KeyLoserTree;
+use super::stats::SLOW_WINDOW;
+use super::stats::WindowReadStats;
 use crate::RowMapping;
 
 #[derive(Debug, Clone, Copy)]
@@ -358,8 +361,10 @@ pub(super) fn merge_window(
     output_range: Range<usize>,
     decomp: &mut zstd::bulk::Decompressor<'_>,
     limits: WindowMemoryLimits,
+    stats: &WindowReadStats,
     check_interrupt: &dyn Fn() -> io::Result<()>,
 ) -> tantivy::Result<Vec<OutputSlice>> {
+    let window_start = Instant::now();
     let field = window.field;
     let first = sources
         .first()
@@ -396,6 +401,12 @@ pub(super) fn merge_window(
         }
     }
     let bulk_read = window_raw_bytes <= limits.raw_limit;
+    let num_active = active_src.iter().filter(|active| **active).count();
+    WindowReadStats::add(&stats.windows, 1);
+    WindowReadStats::add(&stats.active_sources, num_active as u64);
+    if bulk_read {
+        WindowReadStats::add(&stats.bulk_windows, 1);
+    }
 
     // Stagger source read order so concurrent workers avoid lockstep streaming chunk edges.
     let stagger = if num_sources > 1 {
@@ -411,8 +422,16 @@ pub(super) fn merge_window(
             if active_src[src]
                 && let Some(span) = &spans[src]
             {
-                source_bytes[src] =
-                    Some(read_window_bytes(&sources[src], field, span, field_option)?);
+                let since = Instant::now();
+                let bytes = read_window_bytes(&sources[src], field, span, field_option)?;
+                WindowReadStats::add_since(&stats.bulk_nanos, since);
+                WindowReadStats::add(&stats.bulk_reads, 1);
+                WindowReadStats::add(
+                    &stats.bulk_bytes,
+                    (bytes.postings.len() + bytes.positions.as_ref().map_or(0, |(p, _)| p.len()))
+                        as u64,
+                );
+                source_bytes[src] = Some(bytes);
             }
         }
     }
@@ -463,6 +482,8 @@ pub(super) fn merge_window(
         };
         let (has_freq, has_positions) = (option.has_freq(), option.has_positions());
         let matches = merger.matches();
+        WindowReadStats::add(&stats.terms, 1);
+        WindowReadStats::add(&stats.posting_lists, matches.len() as u64);
         let term_raw_bytes: usize = matches.iter().fold(0usize, |acc, &(_, ti)| {
             acc.saturating_add(ti.postings_len())
                 .saturating_add(if has_positions { ti.positions_len() } else { 0 })
@@ -485,7 +506,14 @@ pub(super) fn merge_window(
                         .slices_for(term_info, need_pos)
                         .ok_or_else(|| invalid("term postings outside window span"))?
                 } else {
+                    let since = Instant::now();
                     let (p, pos) = read_term_bytes(&sources[src], field, term_info, need_pos)?;
+                    WindowReadStats::add_since(&stats.term_nanos, since);
+                    WindowReadStats::add(&stats.term_reads, 1);
+                    WindowReadStats::add(
+                        &stats.term_bytes,
+                        (p.len() + pos.as_ref().map_or(0, |pos| pos.len())) as u64,
+                    );
                     postings_owned = p;
                     positions_owned = pos;
                     (
@@ -571,6 +599,7 @@ pub(super) fn merge_window(
         }
 
         if overflowed {
+            WindowReadStats::add(&stats.direct_terms, 1);
             for &local_ord in &touched {
                 let bucket = &mut buckets[local_ord as usize];
                 clear_and_trim(&mut bucket.pending);
@@ -663,6 +692,20 @@ pub(super) fn merge_window(
         touched.clear();
     }
 
+    let elapsed = window_start.elapsed();
+    if elapsed >= SLOW_WINDOW {
+        WindowReadStats::add(&stats.slow_windows, 1);
+        let active: Vec<usize> = (0..num_sources).filter(|&s| active_src[s]).collect();
+        log::info!(
+            "slow inverted index merge window: window={}, field={}, outputs={:?}, bulk_read={bulk_read}, raw_bytes={window_raw_bytes}, active_sources={}, sources={:?}, elapsed_ms={}",
+            window.id,
+            field.field_id(),
+            output_range,
+            active.len(),
+            &active[..active.len().min(32)],
+            elapsed.as_millis()
+        );
+    }
     Ok(buckets.into_iter().map(|b| b.slice).collect())
 }
 

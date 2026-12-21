@@ -42,6 +42,7 @@ use tantivy::schema::Type;
 use tantivy_common::json_path_writer::JSON_END_OF_PATH;
 
 use super::invalid;
+use super::stats::StreamReadCounts;
 use super::streaming_file::STREAMING_CHUNK_SIZE;
 use super::streaming_file::StreamingFileHandle;
 use crate::inverted_index::bundle::InvertedIndexBundleFooter;
@@ -285,6 +286,15 @@ impl MergeSourceDirectory {
                 .map_err(|e| tantivy::TantivyError::IoError(Arc::new(e)))?;
         }
         Ok(directory)
+    }
+
+    /// The reads of the streamed files of this source, for the merge logs.
+    pub(super) fn stream_read_counts(&self) -> StreamReadCounts {
+        let mut counts = StreamReadCounts::default();
+        for stream in self.inner.streams.lock().unwrap().values() {
+            counts += stream.read_counts();
+        }
+        counts
     }
 
     fn maybe_stream(&self, path: &Path) -> io::Result<Option<Arc<StreamingFileHandle>>> {

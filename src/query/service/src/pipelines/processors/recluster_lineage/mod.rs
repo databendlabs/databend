@@ -18,6 +18,7 @@ databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 
 mod cutter;
 mod plan;
+mod progress;
 mod source;
 
 pub use plan::RECLUSTER_LINEAGE_FALLBACK;
