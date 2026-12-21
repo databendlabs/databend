@@ -998,14 +998,6 @@ pub struct TablePrivilegeTarget<'a> {
     pub table_id: u64,
 }
 
-/// Result of `filter_db_tables_by_visibility`.
-pub struct DbTableVisibilityResult {
-    /// Indexes into the input `tables` slice that are visible.
-    pub visible_table_indexes: Vec<usize>,
-    /// Owner roles of the tables found visible through their ownership, by index into `tables`.
-    pub table_owners: Vec<(usize, String)>,
-}
-
 /// Maximum batch size for `mget_ownerships` calls to avoid oversized RPC payloads.
 /// Aligned with `KVPbApi::CHUNK_SIZE = 256` as the default batch size.
 pub const MGET_OWNERSHIP_BATCH_SIZE: usize = 256;
@@ -1147,7 +1139,6 @@ pub async fn filter_tables_by_privilege(
 }
 
 /// Return visible table indexes, checking grants first, then database and table ownership.
-/// Callers can reuse the owner roles obtained from the batched table lookups.
 pub async fn filter_db_tables_by_visibility(
     checker: &GrantObjectVisibilityChecker,
     effective_roles: &[RoleInfo],
@@ -1156,7 +1147,7 @@ pub async fn filter_db_tables_by_visibility(
     db_name: &str,
     db_id: u64,
     tables: &[TableVisibilityTarget<'_>],
-) -> Result<DbTableVisibilityResult> {
+) -> Result<Vec<usize>> {
     let mut visible_table_indexes = Vec::with_capacity(tables.len());
     let mut unresolved: Vec<usize> = Vec::new();
 
@@ -1170,10 +1161,7 @@ pub async fn filter_db_tables_by_visibility(
     }
 
     if unresolved.is_empty() {
-        return Ok(DbTableVisibilityResult {
-            visible_table_indexes,
-            table_owners: vec![],
-        });
+        return Ok(visible_table_indexes);
     }
 
     // Phase 2: database ownership check (uses get_ownership to preserve role-existence semantics)
@@ -1195,14 +1183,10 @@ pub async fn filter_db_tables_by_visibility(
         && is_role_owner(Some(&owner.role), effective_roles)
     {
         visible_table_indexes.extend(unresolved);
-        return Ok(DbTableVisibilityResult {
-            visible_table_indexes,
-            table_owners: vec![],
-        });
+        return Ok(visible_table_indexes);
     }
 
     // Phase 3: batch table ownership check
-    let mut table_owners = Vec::new();
     for batch in unresolved.chunks(MGET_OWNERSHIP_BATCH_SIZE) {
         let ownership_objects: Vec<OwnershipObject> = batch
             .iter()
@@ -1226,13 +1210,9 @@ pub async fn filter_db_tables_by_visibility(
                 && is_role_owner(Some(&owner.role), effective_roles)
             {
                 visible_table_indexes.push(index);
-                table_owners.push((index, owner.role));
             }
         }
     }
 
-    Ok(DbTableVisibilityResult {
-        visible_table_indexes,
-        table_owners,
-    })
+    Ok(visible_table_indexes)
 }

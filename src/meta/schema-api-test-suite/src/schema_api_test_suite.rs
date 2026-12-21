@@ -8822,27 +8822,6 @@ impl SchemaApiTestSuite {
                 .collect::<Vec<_>>()
         );
 
-        // Listing names and ids by prefix, then reading the metadata of the listed tables, skips
-        // the same unreadable table.
-        let listed = mt
-            .list_table_ids_with_prefix(ListTableReq::new(&tenant, db_id), "tb1")
-            .await?;
-        assert_eq!(
-            vec![("tb1", tb_ids[0]), ("tb1_future", bad_id)],
-            listed
-                .iter()
-                .map(|(name, id)| (name.as_str(), id.table_id))
-                .collect::<Vec<_>>()
-        );
-        let tables = mt.mget_listed_table_metas(listed).await?;
-        assert_eq!(
-            vec![("tb1", tb_ids[0])],
-            tables
-                .iter()
-                .map(|(name, id, _)| (name.as_str(), id.table_id))
-                .collect::<Vec<_>>()
-        );
-
         Ok(())
     }
 

@@ -64,6 +64,8 @@ pub struct StreamTable {
     max_batch_size: Option<u64>,
 
     source_table: Option<Arc<dyn Table>>,
+    /// The database name that `source_table` was resolved by.
+    source_database: Option<String>,
 }
 
 impl StreamTable {
@@ -72,6 +74,7 @@ impl StreamTable {
             info,
             max_batch_size: None,
             source_table: None,
+            source_database: None,
         }))
     }
 
@@ -79,6 +82,7 @@ impl StreamTable {
     pub fn bind_source(
         &self,
         source: Arc<dyn Table>,
+        source_database: String,
         max_batch_size: Option<u64>,
     ) -> Arc<dyn Table> {
         let mut info = self.info.clone();
@@ -93,7 +97,14 @@ impl StreamTable {
             info,
             max_batch_size,
             source_table: Some(source),
+            source_database: Some(source_database),
         })
+    }
+
+    /// The database and table names of the bound base table, as the binder resolved them.
+    pub fn bound_source_name(&self) -> Option<(&str, &str)> {
+        let source = self.source_table.as_ref()?;
+        Some((self.source_database.as_deref()?, source.name()))
     }
 
     pub fn description() -> StorageDescription {

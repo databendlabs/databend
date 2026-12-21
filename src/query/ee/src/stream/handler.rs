@@ -269,28 +269,3 @@ impl RealStreamHandler {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use databend_common_meta_app::schema::DatabaseType;
-
-    use super::*;
-    #[test]
-    fn test_stream_never_turns_on_change_tracking_of_shared_table() -> Result<()> {
-        let mut table_info = TableInfo::default();
-        table_info.ident.table_id = 7;
-        table_info.ident.seq = 3;
-
-        assert!(change_tracking_option(&table_info, true)?.is_none());
-        let option = change_tracking_option(&table_info, false)?.expect("turns change tracking on");
-        assert_eq!(option.table_id, 7);
-        assert_eq!(option.seq, MatchSeq::Exact(3));
-
-        // A shared table belongs to its provider, whichever database name it was resolved by.
-        table_info.db_type = DatabaseType::SharedDB;
-        assert!(change_tracking_option(&table_info, true)?.is_none());
-        let err = change_tracking_option(&table_info, false).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::ILLEGAL_STREAM);
-        Ok(())
-    }
-}

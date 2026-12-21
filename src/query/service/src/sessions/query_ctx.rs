@@ -111,6 +111,7 @@ use databend_common_meta_app::principal::COPY_MAX_FILES_PER_COMMIT;
 use databend_common_meta_app::principal::FileFormatParams;
 use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::OnErrorMode;
+use databend_common_meta_app::principal::OwnershipInfo;
 use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::StageInfo;
@@ -528,6 +529,11 @@ impl QueryContext {
     // Get the current session.
     pub fn get_current_session(&self) -> Arc<Session> {
         self.shared.session.clone()
+    }
+
+    /// All ownerships of the tenant, listed once in the query.
+    pub async fn list_ownerships(&self) -> Result<Arc<Vec<OwnershipInfo>>> {
+        self.shared.list_ownerships().await
     }
 
     // Get one session by session id.

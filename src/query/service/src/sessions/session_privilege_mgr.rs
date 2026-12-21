@@ -22,6 +22,7 @@ use databend_common_exception::Result;
 use databend_common_management::RoleApi;
 use databend_common_management::WarehouseInfo;
 use databend_common_meta_app::principal::GrantObject;
+use databend_common_meta_app::principal::OwnershipInfo;
 use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::UserInfo;
@@ -466,7 +467,7 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
                 return cell
                     .get_or_try_init(|| async move {
                         let checker = self
-                            .build_visibility_checker_with_roles(roles, false, &object)
+                            .build_visibility_checker_with_roles(&roles, &object)
                             .await?;
                         Ok(Arc::new(checker))
                     })
@@ -477,7 +478,7 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
 
         // No query context shared available, or an uncached object: build directly.
         Ok(Arc::new(
-            self.build_visibility_checker_with_roles(roles, false, &object)
+            self.build_visibility_checker_with_roles(&roles, &object)
                 .await?,
         ))
     }
@@ -493,6 +494,20 @@ impl SessionPrivilegeManager for SessionPrivilegeManagerImpl<'_> {
 }
 
 impl<'a> SessionPrivilegeManagerImpl<'a> {
+    /// All ownerships of the tenant, listed once in the current query.
+    async fn list_ownerships(&self) -> Result<Arc<Vec<OwnershipInfo>>> {
+        if let Some(shared) = self.session_ctx.get_query_context_shared() {
+            return shared.list_ownerships().await;
+        }
+        let user_api = UserApiProvider::instance();
+        let role_api = user_api.role_api(&self.session_ctx.get_current_tenant());
+        let ownerships = role_api
+            .list_ownerships()
+            .await
+            .map_err(meta_service_error)?;
+        Ok(Arc::new(ownerships.into_iter().map(|o| o.data).collect()))
+    }
+
     fn is_account_admin(roles: &[RoleInfo]) -> bool {
         roles
             .iter()
@@ -501,38 +516,30 @@ impl<'a> SessionPrivilegeManagerImpl<'a> {
 
     async fn build_visibility_checker_with_roles(
         &self,
-        roles: Vec<RoleInfo>,
-        ignore_ownership: bool,
+        roles: &[RoleInfo],
         object: &Object,
     ) -> Result<GrantObjectVisibilityChecker> {
-        let ownership_infos = if ignore_ownership || Self::is_account_admin(&roles) {
-            vec![]
-        } else {
-            let user_api = UserApiProvider::instance();
-            let role_api = user_api.role_api(&self.session_ctx.get_current_tenant());
-            let ownerships = match object.to_ownership_object() {
-                Some(obj) => role_api
+        let role_names: HashSet<&str> = roles.iter().map(|role| role.name.as_str()).collect();
+        let owned = |o: &OwnershipInfo| role_names.contains(o.role.as_str());
+        let ownership_infos: Vec<_> = match object.to_ownership_object() {
+            Some(obj) => {
+                let user_api = UserApiProvider::instance();
+                let role_api = user_api.role_api(&self.session_ctx.get_current_tenant());
+                let ownerships = role_api
                     .list_ownerships_by_owner_object(obj)
                     .await
-                    .map_err(meta_service_error)?,
-                None => role_api
-                    .list_ownerships()
-                    .await
-                    .map_err(meta_service_error)?
-                    .into_iter()
-                    .map(|item| item.data)
-                    .collect(),
-            };
-            let role_names: HashSet<&str> = roles.iter().map(|role| role.name.as_str()).collect();
-            ownerships
-                .into_iter()
-                .filter(|o| role_names.contains(o.role.as_str()))
-                .collect()
+                    .map_err(meta_service_error)?;
+                ownerships.into_iter().filter(owned).collect()
+            }
+            None => {
+                let ownerships = self.list_ownerships().await?;
+                ownerships.iter().filter(|o| owned(o)).cloned().collect()
+            }
         };
 
         Ok(GrantObjectVisibilityChecker::new(
             &self.get_current_user()?,
-            &roles,
+            roles,
             &ownership_infos,
         ))
     }

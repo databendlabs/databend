@@ -18,10 +18,14 @@ use std::sync::Arc;
 
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogManager;
+use databend_common_catalog::database::Database;
 use databend_common_catalog::database::TableInfoFilter;
+use databend_common_catalog::database::is_system_database;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::ErrorCodeResultExt;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TableDataType;
@@ -53,14 +57,17 @@ use log::warn;
 
 use crate::table::AsyncOneBlockSystemTable;
 use crate::table::AsyncSystemTable;
+use crate::util::MAX_OWNERSHIP_KEYS_PER_REQUEST;
+use crate::util::NameFilter;
+use crate::util::VisibilityStrategy;
 use crate::util::disable_catalog_refresh;
 use crate::util::extract_leveled_strings;
+use crate::util::filter_visible_tables;
 use crate::util::generate_default_catalog_meta;
 use crate::util::is_database_visible;
 use crate::util::is_projected;
 use crate::util::list_visible_tables;
 use crate::util::prefilter_rows;
-use crate::util::required_prefix;
 use crate::util::visibility_strategy;
 
 pub type FullStreamsTable = StreamsTable<true>;
@@ -102,8 +109,7 @@ impl<const T: bool> AsyncSystemTable for StreamsTable<T> {
                 ctx.session_state()?,
             )
             .await?;
-        // Do not refresh ATTACH tables: listing by name builds tables only to keep the streams,
-        // and `stream_status` reads nothing that a refresh changes.
+        // Listing by name builds tables only to keep the streams, so do not refresh ATTACH tables.
         let ctl = disable_catalog_refresh(ctl)?;
         let ctl_name = ctl.name();
 
@@ -116,10 +122,10 @@ impl<const T: bool> AsyncSystemTable for StreamsTable<T> {
             Some(expr) => extract_leveled_strings(expr, &["database", "name"], &func_ctx)?,
             None => (vec![], vec![]),
         };
-        let name_prefix = filter
-            .as_ref()
-            .map(|expr| required_prefix(expr, "name", &func_ctx))
-            .unwrap_or_default();
+        let name_filter = filter.as_ref().map(|filter| NameFilter {
+            filter,
+            func_ctx: &func_ctx,
+        });
 
         let mut dbs = Vec::new();
         for db in &db_names {
@@ -146,41 +152,33 @@ impl<const T: bool> AsyncSystemTable for StreamsTable<T> {
             }
         }
 
-        // Look up the ownership of the named streams only when the filter names their databases
-        // too. Otherwise one listing of all ownerships decides what grants do not.
-        let preload_ownerships = db_names.is_empty() || stream_names.is_empty();
-        let strategy = visibility_strategy(
-            &ctx,
-            &ctl,
-            db_names.len(),
-            stream_names.len(),
-            preload_ownerships,
-        )
-        .await?;
-        let mut rows = Vec::new();
-        let mut owners = HashMap::new();
-        for db in dbs {
+        let strategy =
+            visibility_strategy(&ctx, &ctl, db_names.len(), stream_names.len(), true).await?;
+        let concurrency = (ctx.get_settings().get_max_threads()? as usize).max(1);
+        let visible_dbs = dbs.iter().filter(|db| {
             let db_id = db.get_db_info().database_id.db_id;
+            is_database_visible(&strategy, &ctl_name, db.name(), db_id)
+        });
+        let (ctl_ref, tenant_ref, strategy_ref) = (&ctl, &tenant, &strategy);
+        let names = &stream_names;
+        let mut listings = stream::iter(visible_dbs)
+            .map(move |db| async move {
+                let listed =
+                    list_visible_streams(ctl_ref, tenant_ref, strategy_ref, db, names, name_filter)
+                        .await;
+                (db, listed)
+            })
+            // Boxed, or the `Send` future of `get_full_data` fails to compile with "lifetime
+            // bound not satisfied" (rust-lang/rust#100013).
+            .buffered(concurrency)
+            .boxed();
+        let mut rows = Vec::new();
+        while let Some((db, listed)) = listings.next().await {
             let db_name = db.name();
-            if !is_database_visible(&strategy, &ctl_name, db_name, db_id) {
-                continue;
-            }
-            let listed = list_visible_tables(
-                &ctl,
-                &tenant,
-                &strategy,
-                &db,
-                &stream_names,
-                &name_prefix,
-                TableInfoFilter::Engine(STREAM_ENGINE),
-            )
-            .await?;
-            let visible = match listed {
+            let visible = match listed? {
                 Ok(visible) => visible,
                 Err(err) => {
-                    // Swallow the errors related with sharing. Listing tables in a shared
-                    // database is easy to get errors with invalid configs, but system.streams
-                    // is better not to be affected by it.
+                    // A misconfigured share must not hide streams from other databases.
                     let msg = format!("Failed to list tables in database: {}, {}", db_name, err);
                     warn!("{}", msg);
                     ctx.push_warning(msg);
@@ -188,18 +186,21 @@ impl<const T: bool> AsyncSystemTable for StreamsTable<T> {
                     continue;
                 }
             };
-            owners.extend(visible.owners);
-            for table in visible.tables {
+            let db_id = db.get_db_info().database_id.db_id;
+            for table in visible {
                 rows.push(StreamRow::try_create(db_name, db_id, table)?);
             }
         }
-        resolve_missing_source_databases(&ctl, &mut rows).await;
-        resolve_source_names(&ctl, &tenant, &mut rows).await?;
+
         let schema = &self.table_info.meta.schema;
         let need_owners = T && is_projected(&push_downs, schema, "owner");
         let need_status = T
             && (is_projected(&push_downs, schema, "invalid_reason")
                 || is_projected(&push_downs, schema, "has_data"));
+        if need_status || is_projected(&push_downs, schema, "table_name") {
+            resolve_missing_source_databases(&ctl, &mut rows).await;
+            resolve_source_names(&ctl, &tenant, &mut rows).await?;
+        }
         if !need_owners && !need_status {
             return Ok(Self::build_block(&ctl_name, &rows, None));
         }
@@ -207,14 +208,12 @@ impl<const T: bool> AsyncSystemTable for StreamsTable<T> {
         // Compute the costly columns only for the rows that can pass the filter.
         if let Some(filter) = &filter {
             let block = Self::build_block(&ctl_name, &rows, None);
-            let selection = prefilter_rows(
-                filter.clone(),
-                schema.clone(),
-                block,
-                &COSTLY_COLUMNS,
-                func_ctx.clone(),
-            )
-            .await;
+            let column_index = |name: &str| {
+                (!COSTLY_COLUMNS.contains(&name))
+                    .then(|| schema.index_of(name).ok())
+                    .flatten()
+            };
+            let selection = prefilter_rows(filter, block, column_index, &func_ctx).await;
             if let Some(selection) = selection {
                 let mut index = 0;
                 rows.retain(|_| {
@@ -224,7 +223,7 @@ impl<const T: bool> AsyncSystemTable for StreamsTable<T> {
             }
         }
         let owners = if need_owners {
-            stream_owners(&tenant, &ctl_name, &rows, owners).await
+            stream_owners(&tenant, &ctl_name, &rows).await
         } else {
             vec![None; rows.len()]
         };
@@ -235,6 +234,38 @@ impl<const T: bool> AsyncSystemTable for StreamsTable<T> {
         };
         let costly = CostlyColumns { owners, status };
         Ok(Self::build_block(&ctl_name, &rows, Some(costly)))
+    }
+}
+
+/// Lists the visible streams of `db`. Unlike `Catalog::mget_tables`, neither path finds the
+/// session's temporary tables, and the listing skips a table whose metadata cannot be decoded.
+async fn list_visible_streams(
+    ctl: &Arc<dyn Catalog>,
+    tenant: &Tenant,
+    strategy: &VisibilityStrategy,
+    db: &Arc<dyn Database>,
+    names: &[String],
+    name_filter: Option<NameFilter<'_>>,
+) -> Result<std::result::Result<Vec<Arc<dyn Table>>, ErrorCode>> {
+    let keep = TableInfoFilter::Engine(STREAM_ENGINE);
+    match names {
+        // System databases are listed instead: `system` and `information_schema` cannot get a
+        // table by name.
+        [name] if !is_system_database(db.name()) => {
+            let table = match db.get_table(name).await.or_unknown_table() {
+                Ok(table) => table,
+                Err(err) => return Ok(Err(err)),
+            };
+            let streams = table
+                .into_iter()
+                .filter(|table| keep.keep(table.get_table_info()))
+                .collect();
+            let db_id = db.get_db_info().database_id.db_id;
+            filter_visible_tables(strategy, &ctl.name(), db.name(), db_id, streams)
+                .await
+                .map(Ok)
+        }
+        _ => list_visible_tables(ctl, tenant, strategy, db, &[], name_filter, keep).await,
     }
 }
 
@@ -277,8 +308,7 @@ impl StreamRow {
     }
 
     fn stream(&self) -> &StreamTable {
-        // Safe unwrap: checked in `try_create`.
-        StreamTable::try_from_table(self.table.as_ref()).unwrap()
+        StreamTable::try_from_table(self.table.as_ref()).expect("checked in StreamRow::try_create")
     }
 
     fn table_name(&self) -> Option<String> {
@@ -371,20 +401,14 @@ async fn resolve_source_names(
     Ok(())
 }
 
-/// At about 64 bytes per key, a lookup of this many ownerships stays far below the 32 MiB limit
-/// of a meta request.
-const MAX_OWNERSHIP_KEYS_PER_REQUEST: usize = 65536;
-
-/// The owner role of each stream, reusing the owners read while checking visibility.
+/// The owner role of each stream.
 async fn stream_owners(
     tenant: &Tenant,
     catalog_name: &str,
     rows: &[StreamRow],
-    mut owners: HashMap<u64, String>,
 ) -> Vec<Option<String>> {
     let objects: Vec<OwnershipObject> = rows
         .iter()
-        .filter(|row| !owners.contains_key(&row.table.get_id()))
         .map(|row| OwnershipObject::Table {
             catalog_name: catalog_name.to_string(),
             db_id: row.db_id,
@@ -394,48 +418,26 @@ async fn stream_owners(
     // One meta request either way: a lookup of these streams, or, for too many keys for one
     // request, a listing of all ownerships.
     let user_api = UserApiProvider::instance();
-    let found = match objects.len() {
-        0 => Ok(vec![]),
-        n if n <= MAX_OWNERSHIP_KEYS_PER_REQUEST => user_api
+    let owners = if objects.len() <= MAX_OWNERSHIP_KEYS_PER_REQUEST {
+        user_api
             .mget_ownerships(tenant, &objects)
             .await
-            .map(|ownerships| {
-                objects
-                    .iter()
-                    .zip(ownerships)
-                    .filter_map(|(object, ownership)| Some((object, ownership?.role)))
-                    .collect::<Vec<_>>()
-            }),
-        _ => user_api.list_ownerships(tenant).await.map(|all| {
-            objects
-                .iter()
-                .filter_map(|object| Some((object, all.get(object)?.clone())))
-                .collect()
-        }),
+            .map(|ownerships| ownerships.into_iter().map(|o| o.map(|o| o.role)).collect())
+    } else {
+        user_api
+            .list_ownerships(tenant)
+            .await
+            .map(|all| objects.iter().map(|o| all.get(o).cloned()).collect())
     };
-    match found {
-        Ok(found) => {
-            for (object, role) in found {
-                if let OwnershipObject::Table { table_id, .. } = object {
-                    owners.insert(*table_id, role);
-                }
-            }
-        }
-        Err(err) => warn!("Failed to get the owners of streams: {}", err),
-    }
-    rows.iter()
-        .map(|row| owners.get(&row.table.get_id()).cloned())
-        .collect()
+    owners.unwrap_or_else(|err| {
+        warn!("Failed to get the owners of streams: {}", err);
+        vec![None; rows.len()]
+    })
 }
 
 /// `invalid_reason` and `has_data` of each stream, as `StreamTable::source_table` resolves its
 /// source. The sources are read by name in one batch per database; a stream that the batch does
 /// not settle calls `source_table` itself.
-///
-/// `ctl` does not refresh ATTACH sources from their storage. Refreshing changes their snapshot
-/// location, schema, comments and indexes, but none of what this reads: the table id, the change
-/// tracking options, the table seq and the storage operator. Only an ATTACH source that fails to
-/// refresh differs: its streams show no `invalid_reason` here, and reading them fails.
 async fn stream_status(
     ctx: &Arc<dyn TableContext>,
     ctl: &Arc<dyn Catalog>,
@@ -459,10 +461,18 @@ async fn stream_status(
         let mut lookups = stream::iter(names)
             .map(|(db, tables)| async move {
                 let tables: Vec<String> = tables.into_iter().map(str::to_string).collect();
-                (db, ctl.mget_tables(tenant, db, &tables).await)
+                // One table is read as `source_table` reads it, in one request once the table id
+                // is cached. A batch also reads the database and costs more for one table.
+                let result = match tables.as_slice() {
+                    [table] => match ctl.get_table(tenant, db, table).await {
+                        Ok(table) => Ok(vec![table]),
+                        Err(err) if err.code() == ErrorCode::UNKNOWN_TABLE => Ok(vec![]),
+                        Err(err) => Err(err),
+                    },
+                    _ => ctl.mget_tables(tenant, db, &tables).await,
+                };
+                (db, result)
             })
-            // Boxed, or the `Send` future of `get_full_data` fails to compile with "lifetime
-            // bound not satisfied" (rust-lang/rust#100013).
             .buffer_unordered(concurrency)
             .boxed();
         while let Some((db, result)) = lookups.next().await {
@@ -508,7 +518,6 @@ async fn stream_status(
             };
             result.map_err(|e| (e, indexes))
         })
-        // Boxed for the same reason as the source lookups above.
         .buffer_unordered(io_concurrency)
         .boxed();
     while let Some(result) = checks.next().await {

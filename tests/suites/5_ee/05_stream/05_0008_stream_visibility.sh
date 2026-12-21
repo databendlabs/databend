@@ -47,7 +47,6 @@ set role $role;
 set secondary roles none;
 select 'all', database, name, owner, has_data from system.streams where database like 'ssv%' order by database, name;
 select 'db', database, name from system.streams where database in ('ssv_db', 'ssv_src') order by database, name;
-select 'prefix', name, table_name from system.streams where database = 'ssv_db' and name like 's%' order by name;
 select 'by_name', name, owner from system.streams where database = 'ssv_db' and name = 's2';
 select 'owned_db', name from system.streams where database = 'ssv_src' and name = 's';
 SQL

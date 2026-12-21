@@ -164,11 +164,11 @@ pub trait Database: DynClone + Sync + Send {
         Ok(vec![])
     }
 
-    /// Lists the names and ids of the tables whose name starts with `name_prefix` without
-    /// reading their metadata, or `None` if this database cannot. Then list its tables through
-    /// `Catalog::list_tables`, as some catalogs list the tables of their databases themselves.
+    /// Lists the names and ids of the tables without reading their metadata, or `None` if this
+    /// database cannot. Then list its tables through `Catalog::list_tables`, as some catalogs
+    /// list the tables of their databases themselves.
     #[async_backtrace::framed]
-    async fn list_table_ids(&self, _name_prefix: &str) -> Result<Option<Vec<(String, u64)>>> {
+    async fn list_table_ids(&self) -> Result<Option<Vec<(String, u64)>>> {
         Ok(None)
     }
 

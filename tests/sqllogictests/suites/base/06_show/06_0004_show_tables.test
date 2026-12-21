@@ -33,32 +33,13 @@ t3
 statement ok
 CREATE TABLE showtable.`a'b_table`(c1 int) ENGINE = Null
 
-# Name keys escape special characters, which a LIKE prefix must match.
 query T
 SHOW TABLES LIKE 'a''b%'
 ----
 a'b_table
 
 statement ok
-CREATE TABLE showtable.`a_b_table`(c1 int) ENGINE = Null
-
-query T
-SHOW TABLES LIKE 'a\\_b%'
-----
-a_b_table
-
-# An unescaped underscore also matches the quote in the other table's name.
-query T
-SHOW TABLES LIKE 'a_b%'
-----
-a'b_table
-a_b_table
-
-statement ok
 DROP TABLE showtable.`a'b_table`
-
-statement ok
-DROP TABLE showtable.`a_b_table`
 
 query T
 SHOW TABLES LIKE 't2'

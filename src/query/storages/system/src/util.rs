@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalQueryRuntime;
@@ -26,19 +24,20 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ConstantFolder;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Evaluator;
 use databend_common_expression::FunctionContext;
-use databend_common_expression::Scalar;
 use databend_common_expression::TableSchema;
-use databend_common_expression::TableSchemaRef;
 use databend_common_expression::expr::*;
 use databend_common_expression::filter_helper::FilterHelpers;
 use databend_common_expression::type_check::check_string;
 use databend_common_expression::types::MutableBitmap;
+use databend_common_expression::types::StringType;
+use databend_common_expression::utils::FromData;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::principal::GrantObject;
+use databend_common_meta_app::principal::OwnershipInfo;
+use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::CatalogMeta;
 use databend_common_meta_app::schema::CatalogOption;
@@ -47,8 +46,10 @@ use databend_common_meta_app::tenant::Tenant;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
 use databend_common_users::TableVisibilityTarget;
+use databend_common_users::UserApiProvider;
 use databend_common_users::filter_db_tables_by_visibility;
 use databend_common_users::is_invisible_history_table;
+use databend_common_users::is_role_owner;
 use log::trace;
 use log::warn;
 
@@ -101,138 +102,67 @@ pub fn extract_leveled_strings(
     Ok((res1, res2))
 }
 
-/// A prefix that every value of the string `column` passing `filter` starts with, or an empty
-/// string. It comes from a required `LIKE` or from the range that `LIKE 'abc%'` plans as.
-pub fn required_prefix(filter: &Expr<String>, column: &str, func_ctx: &FunctionContext) -> String {
-    let literals = |func_name: &str| {
-        let mut values = Vec::new();
-        let mut reversed = Vec::new();
-        filter.find_function_literals(func_name, &mut |id, scalar, column_is_left| {
-            if id == column {
-                match (column_is_left, scalar) {
-                    (true, Scalar::String(s)) => values.push(s.clone()),
-                    _ => reversed.push(scalar.clone()),
-                }
-            }
-        });
-        // Replacing a literal also replaces its uses with the column on the right.
-        values.retain(|v| {
-            !reversed.contains(&Scalar::String(v.clone()))
-                && is_required(filter, func_name, column, v, func_ctx)
-        });
-        values
-    };
-
-    let mut prefixes: Vec<String> = literals("like")
-        .iter()
-        .map(|pattern| like_pattern_prefix(pattern))
-        .collect();
-    let lower_bounds = literals("gte");
-    if !lower_bounds.is_empty() {
-        for upper in literals("lt") {
-            for lower in &lower_bounds {
-                prefixes.push(range_prefix(lower, &upper));
+/// The top-level conjuncts of `filter`: a row passes `filter` only if it passes each of them.
+fn conjuncts<'a>(filter: &'a Expr<String>, out: &mut Vec<&'a Expr<String>>) {
+    match filter {
+        Expr::FunctionCall(FunctionCall { function, args, .. })
+            if matches!(function.signature.name.as_str(), "and" | "and_filters") =>
+        {
+            for arg in args {
+                conjuncts(arg, out);
             }
         }
+        _ => out.push(filter),
     }
-    prefixes
-        .into_iter()
-        .max_by_key(|p| p.len())
-        .unwrap_or_default()
 }
 
-/// Whether `filter` is false once the calls of `func_name` on `column` and `value` are false.
-fn is_required(
+/// Only deterministic top-level conjuncts on available columns can safely discard rows.
+/// The scan still applies the full filter. `None` keeps every row.
+/// Evaluate on the query runtime, not the system table's IO worker.
+pub async fn prefilter_rows<F>(
     filter: &Expr<String>,
-    func_name: &str,
-    column: &str,
-    value: &str,
-    func_ctx: &FunctionContext,
-) -> bool {
-    let value = Scalar::String(value.to_string());
-    let replaced = filter.replace_function_literals(func_name, &mut |id, scalar, call| {
-        (id == column && *scalar == value).then(|| {
-            Expr::Constant(Constant {
-                span: None,
-                scalar: Scalar::Boolean(false),
-                data_type: call.function.signature.return_type.clone(),
-            })
-        })
-    });
-    let (folded, _) = ConstantFolder::fold(Cow::Owned(replaced), func_ctx, &BUILTIN_FUNCTIONS);
-    matches!(
-        folded.as_ref(),
-        Expr::Constant(Constant {
-            scalar: Scalar::Boolean(false),
-            ..
-        })
-    )
-}
-
-/// The literal text that LIKE `pattern` starts with, under its default `\` escape.
-fn like_pattern_prefix(pattern: &str) -> String {
-    let mut prefix = String::new();
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '%' | '_' => break,
-            '\\' => match chars.next() {
-                Some(escaped @ ('%' | '_' | '\\')) => prefix.push(escaped),
-                _ => break,
-            },
-            c => prefix.push(c),
-        }
-    }
-    prefix
-}
-
-/// A prefix of every string in `[lower, upper)` under byte order.
-fn range_prefix(lower: &str, upper: &str) -> String {
-    let (l, u) = (lower.as_bytes(), upper.as_bytes());
-    // `LIKE 't1%'` plans as `['t1', 't2')`, whose strings all start with 't1'.
-    if let (Some((last_l, head_l)), Some((last_u, head_u))) = (l.split_last(), u.split_last()) {
-        if head_l == head_u && last_l.checked_add(1) == Some(*last_u) {
-            return lower.to_string();
-        }
-    }
-    // A string between the bounds keeps the bytes they share.
-    let mut len = l.iter().zip(u).take_while(|(a, b)| a == b).count();
-    while !lower.is_char_boundary(len) {
-        len -= 1;
-    }
-    lower[..len].to_string()
-}
-
-/// The rows of `block` that can pass `filter`, so that a system table computes its costly
-/// columns for them only. `block` follows `schema`, with placeholders in the `unavailable`
-/// columns. `None` keeps every row, e.g., if `filter` reads an unavailable column. The scan
-/// still applies `filter` afterwards, so this only skips work.
-///
-/// System tables run on the IO runtime, so the filter is evaluated on the query runtime.
-pub async fn prefilter_rows(
-    filter: Expr<String>,
-    schema: TableSchemaRef,
     block: DataBlock,
-    unavailable: &[&str],
-    func_ctx: FunctionContext,
-) -> Option<MutableBitmap> {
-    if !filter.is_deterministic(&BUILTIN_FUNCTIONS)
-        || filter
-            .column_refs()
-            .keys()
-            .any(|name| unavailable.contains(&name.as_str()))
-    {
+    column_index: F,
+    func_ctx: &FunctionContext,
+) -> Option<MutableBitmap>
+where
+    F: Fn(&str) -> Option<usize>,
+{
+    let mut parts = Vec::new();
+    conjuncts(filter, &mut parts);
+    let column_index = &column_index;
+    let exprs: Vec<Expr> = parts
+        .into_iter()
+        .filter(|part| part.is_deterministic(&BUILTIN_FUNCTIONS))
+        .filter_map(|part| {
+            part.clone()
+                .project_column_ref(|name| {
+                    column_index(name).ok_or_else(|| ErrorCode::Internal("column not in the block"))
+                })
+                .ok()
+        })
+        .collect();
+    if exprs.is_empty() {
         return None;
     }
-    let expr = filter
-        .project_column_ref(|name| schema.index_of(name))
-        .ok()?;
+    let func_ctx = func_ctx.clone();
     let evaluate = async move {
-        let value = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS)
-            .run(&expr)
-            .ok()?;
-        let predicate = FilterHelpers::decode_predicate(value);
-        Some(FilterHelpers::filter_to_bitmap(predicate, block.num_rows()))
+        let rows = block.num_rows();
+        let evaluator = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS);
+        let mut selection: Option<MutableBitmap> = None;
+        for expr in &exprs {
+            // A conjunct that fails to evaluate here is left to the scan.
+            let Ok(value) = evaluator.run(expr) else {
+                continue;
+            };
+            let accepted =
+                FilterHelpers::filter_to_bitmap(FilterHelpers::decode_predicate(value), rows);
+            selection = Some(match selection {
+                None => accepted,
+                Some(selected) => selected & &accepted.freeze(),
+            });
+        }
+        selection
     };
     GlobalQueryRuntime::instance()
         .runtime()
@@ -240,6 +170,40 @@ pub async fn prefilter_rows(
         .await
         .ok()
         .flatten()
+}
+
+/// Filter on `database` and `name` before reading table metadata.
+#[derive(Clone, Copy)]
+pub(crate) struct NameFilter<'a> {
+    pub filter: &'a Expr<String>,
+    pub func_ctx: &'a FunctionContext,
+}
+
+impl NameFilter<'_> {
+    async fn select(&self, db_name: &str, tables: Vec<(String, u64)>) -> Vec<(String, u64)> {
+        if tables.is_empty() {
+            return tables;
+        }
+        let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
+        let block = DataBlock::new_from_columns(vec![
+            StringType::from_data(vec![db_name; tables.len()]),
+            StringType::from_data(names),
+        ]);
+        let column_index = |name: &str| match name {
+            "database" => Some(0),
+            "name" => Some(1),
+            _ => None,
+        };
+        match prefilter_rows(self.filter, block, column_index, self.func_ctx).await {
+            Some(selection) => tables
+                .into_iter()
+                .enumerate()
+                .filter(|(row, _)| selection.get(*row))
+                .map(|(_, table)| table)
+                .collect(),
+            None => tables,
+        }
+    }
 }
 
 /// Whether the scan reads `column` of `schema`.
@@ -261,8 +225,6 @@ pub struct DatabaseWithTables {
     pub name: String,
     pub id: u64,
     pub tables: Vec<Arc<dyn Table>>,
-    /// Owner role by table id, for the tables found visible through their ownership.
-    pub owners: HashMap<u64, String>,
 }
 
 /// Maximum number of db * table combinations for using optimized path.
@@ -312,16 +274,25 @@ pub(crate) enum VisibilityStrategy {
         effective_roles: Vec<databend_common_meta_app::principal::RoleInfo>,
         tenant: Tenant,
     },
-    /// Check grants first. On the first miss, use the query's cached ownership checker.
+    /// Check grants first. On the first miss, use the query's cached ownership checker, or for one
+    /// database, look up the owners by key until the query lists all ownerships.
     GrantsThenPreloaded {
         grants_checker: Arc<GrantObjectVisibilityChecker>,
         ctx: Arc<dyn TableContext>,
+        /// Only one database is listed, so one lookup of its owner and the owners of its tables
+        /// costs one meta request, as a listing of all ownerships does.
+        lookup_by_key: bool,
     },
 }
 
-/// For bounded filters, check grants first. `preload_ownerships` selects a single listing
-/// instead of per-key lookups when grants alone do not decide visibility. Other filters use
-/// `Preloaded`. External catalogs and users with global privileges skip the check.
+/// At about 64 bytes per key, a lookup of this many ownerships stays far below the 32 MiB limit
+/// of a meta request.
+pub(crate) const MAX_OWNERSHIP_KEYS_PER_REQUEST: usize = 65536;
+
+/// For bounded filters, check grants first. `preload_ownerships` selects a single listing, or for
+/// one database a single lookup by key, instead of per-key lookups when grants alone do not decide
+/// visibility. Other filters use `Preloaded`, and so does a filter that names no database when
+/// `preload_ownerships` is set. External catalogs and users with global privileges skip the check.
 pub(crate) async fn visibility_strategy(
     ctx: &Arc<dyn TableContext>,
     catalog: &Arc<dyn Catalog>,
@@ -332,15 +303,22 @@ pub(crate) async fn visibility_strategy(
     if catalog.is_external() {
         return Ok(VisibilityStrategy::NoCheck);
     }
-    if should_use_optimized_visibility_path(db_count, table_count) {
-        let grants_checker = ctx.get_visibility_checker(true, Object::All).await?;
-        if grants_checker.has_global_db_table_privilege() {
-            return Ok(VisibilityStrategy::NoCheck);
-        }
+    // Global privileges come from grants alone, so check them before listing ownerships.
+    let grants_checker = ctx.get_visibility_checker(true, Object::All).await?;
+    if grants_checker.has_global_db_table_privilege() {
+        return Ok(VisibilityStrategy::NoCheck);
+    }
+    // `GrantsThenPreloaded` cannot leave out a database before reading it, so a filter that names
+    // no database would read every one. Listing all ownerships first leaves out the hidden ones.
+    let grants_first = !ctx.ownerships_listed()
+        && should_use_optimized_visibility_path(db_count, table_count)
+        && !(preload_ownerships && db_count == 0);
+    if grants_first {
         if preload_ownerships {
             return Ok(VisibilityStrategy::GrantsThenPreloaded {
                 grants_checker,
                 ctx: ctx.clone(),
+                lookup_by_key: db_count == 1,
             });
         }
         let effective_roles = ctx.get_all_effective_roles().await?;
@@ -351,30 +329,17 @@ pub(crate) async fn visibility_strategy(
         });
     }
     let visibility_checker = ctx.get_visibility_checker(false, Object::All).await?;
-    if visibility_checker.has_global_db_table_privilege() {
-        return Ok(VisibilityStrategy::NoCheck);
-    }
     Ok(VisibilityStrategy::Preloaded(visibility_checker))
 }
 
-/// Collects visible tables with unified permission checking logic, see `visibility_strategy`.
-///
-/// # Arguments
-/// * `ctx` - Table context for getting user/roles info
-/// * `catalog` - The catalog to query
-/// * `filtered_db_names` - Database names from filter (empty = list all)
-/// * `filtered_table_names` - Table names from filter (empty = list all)
-/// * `name_prefix` - Prefix that every table name in the filter starts with
-/// * `keep` - Which tables to return, decided from their metadata before they are built
-///
-/// # Returns
-/// Visible tables and the strategy to reuse for related tables such as stream sources.
+/// Filter listed names by predicate and visibility before loading metadata. Return the
+/// strategy too so callers can check related tables, such as stream sources.
 pub(crate) async fn collect_visible_tables(
     ctx: &Arc<dyn TableContext>,
     catalog: &Arc<dyn Catalog>,
     filtered_db_names: &[String],
     filtered_table_names: &[String],
-    name_prefix: &str,
+    name_filter: Option<NameFilter<'_>>,
     keep: TableInfoFilter,
 ) -> Result<(Vec<DatabaseWithTables>, VisibilityStrategy)> {
     let tenant = ctx.get_tenant();
@@ -389,7 +354,6 @@ pub(crate) async fn collect_visible_tables(
 
     let catalog_name = catalog.name();
 
-    // Get databases and tables
     let t = std::time::Instant::now();
     let databases = get_databases(catalog, &tenant, filtered_db_names).await?;
     trace!(
@@ -414,34 +378,31 @@ pub(crate) async fn collect_visible_tables(
             &strategy,
             &db,
             filtered_table_names,
-            name_prefix,
+            name_filter,
             keep,
         )
         .await?;
-        let mut visible = match listed {
-            Ok(visible) => visible,
+        let mut tables = match listed {
+            Ok(tables) => tables,
             Err(err) => {
                 warn!("Failed to get tables in database {}: {}", db_name, err);
                 continue;
             }
         };
         // Neither global privileges nor ownership reveals these, so drop them for every strategy.
-        visible
-            .tables
-            .retain(|table| !is_invisible_history_table(&catalog_name, &db_name, table.name()));
+        tables.retain(|table| !is_invisible_history_table(&catalog_name, &db_name, table.name()));
         trace!(
             "collect_visible_tables: list_visible_tables('{}', {}) took {:?}",
             db_name,
-            visible.tables.len(),
+            tables.len(),
             t.elapsed()
         );
 
-        if !visible.tables.is_empty() {
+        if !tables.is_empty() {
             result.push(DatabaseWithTables {
                 name: db_name,
                 id: db_id,
-                tables: visible.tables,
-                owners: visible.owners,
+                tables,
             });
         }
     }
@@ -461,22 +422,11 @@ pub(crate) fn is_database_visible(
         VisibilityStrategy::Preloaded(checker) => {
             checker.check_database_visibility(catalog_name, db_name, db_id)
         }
+        // Grants alone cannot rule out database or table ownership.
         VisibilityStrategy::Optimized { .. } | VisibilityStrategy::GrantsThenPreloaded { .. } => {
-            // For optimized path, we CANNOT filter databases early because:
-            // 1. User might only have table-level ownership (no db grants)
-            // 2. User might own the database (db ownership, no grants)
-            // We must check at table level with full ownership info.
             true
         }
     }
-}
-
-/// Visible tables of one database, with the owner roles read while checking them.
-#[derive(Default)]
-pub(crate) struct VisibleTables {
-    pub tables: Vec<Arc<dyn Table>>,
-    /// Owner role by table id, for the tables found visible through their ownership.
-    pub owners: HashMap<u64, String>,
 }
 
 /// Filter visible tables based on strategy.
@@ -486,13 +436,7 @@ pub(crate) async fn filter_visible_tables(
     db_name: &str,
     db_id: u64,
     tables: Vec<Arc<dyn Table>>,
-) -> Result<VisibleTables> {
-    if let VisibilityStrategy::NoCheck = strategy {
-        return Ok(VisibleTables {
-            tables,
-            owners: HashMap::new(),
-        });
-    }
+) -> Result<Vec<Arc<dyn Table>>> {
     let targets: Vec<TableVisibilityTarget> = tables
         .iter()
         .map(|t| TableVisibilityTarget {
@@ -500,15 +444,8 @@ pub(crate) async fn filter_visible_tables(
             table_id: t.get_id(),
         })
         .collect();
-    let (visible, owners) =
-        visible_targets(strategy, catalog_name, db_name, db_id, &targets).await?;
-    Ok(VisibleTables {
-        owners: owners
-            .into_iter()
-            .map(|(i, role)| (tables[i].get_id(), role))
-            .collect(),
-        tables: visible.into_iter().map(|i| tables[i].clone()).collect(),
-    })
+    let visible = visible_targets(strategy, catalog_name, db_name, db_id, &targets).await?;
+    Ok(visible.into_iter().map(|i| tables[i].clone()).collect())
 }
 
 /// Indexes of the `targets` that `checker` shows.
@@ -527,38 +464,97 @@ fn visible_by_checker(
         .collect()
 }
 
-/// Indexes of the visible `targets`, with the owner roles read while checking them.
+/// Indexes of the `targets` that the grants make `visible`, and of those the user owns, or all of
+/// them for the owner of the database, in one lookup of the ownerships by key.
+async fn visible_by_owner_keys(
+    ctx: &Arc<dyn TableContext>,
+    catalog_name: &str,
+    db_id: u64,
+    targets: &[TableVisibilityTarget<'_>],
+    mut visible: Vec<usize>,
+) -> Result<Vec<usize>> {
+    let mut granted = vec![false; targets.len()];
+    for &i in &visible {
+        granted[i] = true;
+    }
+    let unresolved: Vec<usize> = (0..targets.len()).filter(|&i| !granted[i]).collect();
+    let mut objects = vec![OwnershipObject::Database {
+        catalog_name: catalog_name.to_string(),
+        db_id,
+    }];
+    objects.extend(unresolved.iter().map(|&i| OwnershipObject::Table {
+        catalog_name: catalog_name.to_string(),
+        db_id,
+        table_id: targets[i].table_id,
+    }));
+    let owners = UserApiProvider::instance()
+        .mget_ownerships(&ctx.get_tenant(), &objects)
+        .await?;
+    let roles = ctx.get_all_effective_roles().await?;
+    let owned = |owner: &Option<OwnershipInfo>| {
+        is_role_owner(owner.as_ref().map(|o| o.role.as_str()), &roles)
+    };
+    if owners.first().is_some_and(owned) {
+        return Ok((0..targets.len()).collect());
+    }
+    let owned_tables = unresolved.into_iter().zip(owners.iter().skip(1));
+    visible.extend(
+        owned_tables
+            .filter(|&(_, owner)| owned(owner))
+            .map(|(i, _)| i),
+    );
+    visible.sort_unstable();
+    Ok(visible)
+}
+
+/// Indexes of the visible `targets`.
 async fn visible_targets(
     strategy: &VisibilityStrategy,
     catalog_name: &str,
     db_name: &str,
     db_id: u64,
     targets: &[TableVisibilityTarget<'_>],
-) -> Result<(Vec<usize>, Vec<(usize, String)>)> {
+) -> Result<Vec<usize>> {
     match strategy {
-        VisibilityStrategy::NoCheck => Ok(((0..targets.len()).collect(), vec![])),
-        VisibilityStrategy::Preloaded(checker) => Ok((
-            visible_by_checker(checker, catalog_name, db_name, db_id, targets),
-            vec![],
+        VisibilityStrategy::NoCheck => Ok((0..targets.len()).collect()),
+        VisibilityStrategy::Preloaded(checker) => Ok(visible_by_checker(
+            checker,
+            catalog_name,
+            db_name,
+            db_id,
+            targets,
         )),
         VisibilityStrategy::GrantsThenPreloaded {
             grants_checker,
             ctx,
+            lookup_by_key,
         } => {
             let visible = visible_by_checker(grants_checker, catalog_name, db_name, db_id, targets);
             if visible.len() == targets.len() {
-                return Ok((visible, vec![]));
+                return Ok(visible);
+            }
+            // Once the query has listed all ownerships, the checker costs no meta request.
+            if *lookup_by_key
+                && targets.len() < MAX_OWNERSHIP_KEYS_PER_REQUEST
+                && !ctx.ownerships_listed()
+            {
+                return visible_by_owner_keys(ctx, catalog_name, db_id, targets, visible).await;
             }
             let checker = ctx.get_visibility_checker(false, Object::All).await?;
-            let visible = visible_by_checker(&checker, catalog_name, db_name, db_id, targets);
-            Ok((visible, vec![]))
+            Ok(visible_by_checker(
+                &checker,
+                catalog_name,
+                db_name,
+                db_id,
+                targets,
+            ))
         }
         VisibilityStrategy::Optimized {
             grants_checker,
             effective_roles,
             tenant,
         } => {
-            let result = filter_db_tables_by_visibility(
+            filter_db_tables_by_visibility(
                 grants_checker,
                 effective_roles,
                 tenant,
@@ -567,8 +563,7 @@ async fn visible_targets(
                 db_id,
                 targets,
             )
-            .await?;
-            Ok((result.visible_table_indexes, result.table_owners))
+            .await
         }
     }
 }
@@ -590,22 +585,16 @@ async fn get_databases(
     }
 }
 
-/// Lists the tables of `db` that `keep` accepts and the user can see.
-///
-/// Only the tables in `names` are read if it is not empty, otherwise only those whose name
-/// starts with `name_prefix`. When the database lists table ids without metadata, visibility is
-/// checked first and only the metadata of the visible tables is read. A failed listing is
-/// returned inside, so that the caller can skip the database; a failed visibility check fails
-/// the call.
+/// The inner result lets callers skip a failed listing without swallowing visibility errors.
 pub(crate) async fn list_visible_tables(
     catalog: &Arc<dyn Catalog>,
     tenant: &Tenant,
     strategy: &VisibilityStrategy,
     db: &Arc<dyn Database>,
     names: &[String],
-    name_prefix: &str,
+    name_filter: Option<NameFilter<'_>>,
     keep: TableInfoFilter,
-) -> Result<std::result::Result<VisibleTables, ErrorCode>> {
+) -> Result<std::result::Result<Vec<Arc<dyn Table>>, ErrorCode>> {
     let catalog_name = catalog.name();
     let db_name = db.name();
     let db_id = db.get_db_info().database_id.db_id;
@@ -613,8 +602,12 @@ pub(crate) async fn list_visible_tables(
         // The catalog also finds the temporary tables of the session by name.
         catalog.mget_tables(tenant, db_name, names).await
     } else {
-        match db.list_table_ids(name_prefix).await {
+        match db.list_table_ids().await {
             Ok(Some(ids)) => {
+                let ids = match name_filter {
+                    Some(name_filter) => name_filter.select(db_name, ids).await,
+                    None => ids,
+                };
                 return list_visible_tables_by_ids(strategy, &catalog_name, db, ids, keep).await;
             }
             Ok(None) => catalog.list_tables(tenant, db_name).await,
@@ -625,8 +618,7 @@ pub(crate) async fn list_visible_tables(
         Ok(tables) => tables,
         Err(err) => return Ok(Err(err)),
     };
-    tables
-        .retain(|table| table.name().starts_with(name_prefix) && keep.keep(table.get_table_info()));
+    tables.retain(|table| keep.keep(table.get_table_info()));
     filter_visible_tables(strategy, &catalog_name, db_name, db_id, tables)
         .await
         .map(Ok)
@@ -640,8 +632,7 @@ async fn list_visible_tables_by_ids(
     db: &Arc<dyn Database>,
     mut ids: Vec<(String, u64)>,
     keep: TableInfoFilter,
-) -> Result<std::result::Result<VisibleTables, ErrorCode>> {
-    let mut owners = HashMap::new();
+) -> Result<std::result::Result<Vec<Arc<dyn Table>>, ErrorCode>> {
     if !matches!(strategy, VisibilityStrategy::NoCheck) {
         let db_id = db.get_db_info().database_id.db_id;
         let targets: Vec<_> = ids
@@ -651,18 +642,13 @@ async fn list_visible_tables_by_ids(
                 table_id: *id,
             })
             .collect();
-        let (visible, roles) =
-            visible_targets(strategy, catalog_name, db.name(), db_id, &targets).await?;
-        owners.extend(roles.into_iter().map(|(i, role)| (ids[i].1, role)));
+        let visible = visible_targets(strategy, catalog_name, db.name(), db_id, &targets).await?;
         ids = visible
             .into_iter()
             .map(|i| std::mem::take(&mut ids[i]))
             .collect();
     }
-    Ok(db
-        .list_tables_by_ids(ids, keep)
-        .await
-        .map(|tables| VisibleTables { tables, owners }))
+    Ok(db.list_tables_by_ids(ids, keep).await)
 }
 
 /// Disable table info refresh for catalog (for performance).

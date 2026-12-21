@@ -74,6 +74,7 @@ use log::warn;
 
 use crate::table::AsyncOneBlockSystemTable;
 use crate::table::AsyncSystemTable;
+use crate::util::NameFilter;
 use crate::util::VisibilityStrategy;
 use crate::util::collect_visible_tables;
 use crate::util::disable_catalog_refresh;
@@ -81,7 +82,6 @@ use crate::util::extract_leveled_strings;
 use crate::util::generate_default_catalog_meta;
 use crate::util::is_projected;
 use crate::util::list_visible_tables;
-use crate::util::required_prefix;
 use crate::util::should_use_optimized_visibility_path;
 
 pub struct TablesTable<const WITH_HISTORY: bool, const WITHOUT_VIEW: bool> {
@@ -360,7 +360,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
         db_names: &[String],
         tables_ids: &[u64],
         tables_names: &mut BTreeSet<String>,
-        name_prefix: &str,
+        name_filter: Option<NameFilter<'_>>,
         get_owner_field: bool,
     ) -> Result<
         Option<(
@@ -404,7 +404,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                 ctl,
                 db_names,
                 &table_names_vec,
-                name_prefix,
+                name_filter,
                 Self::FILTER,
             )
             .await?;
@@ -412,14 +412,10 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
             for db_info in db_with_tables {
                 let db_id = db_info.id;
                 let db_name = db_info.name;
-                let mut known_owners = db_info.owners;
-
-                if get_owner_field {
-                    // The visibility check already read the owners of some tables.
+                let table_owners = if get_owner_field {
                     let ownership_objects: Vec<OwnershipObject> = db_info
                         .tables
                         .iter()
-                        .filter(|t| !known_owners.contains_key(&t.get_id()))
                         .map(|t| OwnershipObject::Table {
                             catalog_name: ctl_name.to_string(),
                             db_id,
@@ -427,31 +423,18 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                         })
                         .collect();
                     let t = std::time::Instant::now();
-                    let ownerships = if ownership_objects.is_empty() {
-                        vec![]
-                    } else {
-                        user_api.mget_ownerships(tenant, &ownership_objects).await?
-                    };
-                    for (object, ownership) in ownership_objects.iter().zip(ownerships) {
-                        if let (OwnershipObject::Table { table_id, .. }, Some(ownership)) =
-                            (object, ownership)
-                        {
-                            known_owners.insert(*table_id, ownership.role);
-                        }
-                    }
+                    let ownerships = user_api.mget_ownerships(tenant, &ownership_objects).await?;
                     trace!(
                         "try_optimized_path: mget_ownerships({}) took {:?}",
                         ownership_objects.len(),
                         t.elapsed()
                     );
-                }
+                    ownerships.into_iter().map(|o| o.map(|o| o.role)).collect()
+                } else {
+                    vec![None; db_info.tables.len()]
+                };
 
-                for table in db_info.tables {
-                    let owner = if get_owner_field {
-                        known_owners.get(&table.get_id()).cloned()
-                    } else {
-                        None
-                    };
+                for (table, owner) in db_info.tables.into_iter().zip(table_owners) {
                     catalogs.push(ctl_name.to_string());
                     databases.push(db_name.clone());
                     databases_ids.push(db_id);
@@ -461,7 +444,6 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
             }
         }
 
-        // Always return Some - empty result is valid (no matching tables)
         Ok(Some((
             catalogs,
             databases,
@@ -575,7 +557,6 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
         let mut owners: Vec<Option<String>> = Vec::new();
         let user_api = UserApiProvider::instance();
 
-        let mut name_prefix = String::new();
         let mut tables_names: BTreeSet<String> = BTreeSet::new();
         let mut tables_ids: Vec<u64> = Vec::new();
         let mut db_name: Vec<String> = Vec::new();
@@ -612,6 +593,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
         }
 
         let func_ctx = ctx.get_function_context()?;
+        let mut filter_expr = None;
         if let Some(push_downs) = &push_downs {
             if let Some(Projection::Columns(v)) = push_downs.projection.as_ref() {
                 projection_empty = v.is_empty();
@@ -625,7 +607,6 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
 
             if let Some(filter) = push_downs.filters.as_ref().map(|f| &f.filter) {
                 let expr = filter.as_expr(&BUILTIN_FUNCTIONS);
-                name_prefix = required_prefix(&expr, "name", &func_ctx);
 
                 let leveld_results = FilterHelpers::find_leveled_eq_filters(
                     &expr,
@@ -674,8 +655,13 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                         }
                     }
                 }
+                filter_expr = Some(expr);
             }
         }
+        let name_filter = filter_expr.as_ref().map(|filter| NameFilter {
+            filter,
+            func_ctx: &func_ctx,
+        });
 
         let ctl_name = catalog_impl.name();
         let is_external_catalog = catalog_impl.is_external();
@@ -726,7 +712,6 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
             && !WITH_HISTORY
             && !is_external_catalog;
 
-        // Use optimized path for precise filters, slow path otherwise
         let mut used_optimized_path = false;
         if use_optimized_path {
             if let Some((opt_catalogs, opt_databases, opt_databases_ids, opt_tables, opt_owners)) =
@@ -738,7 +723,7 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                     &db_name,
                     &tables_ids,
                     &mut tables_names,
-                    &name_prefix,
+                    name_filter,
                     get_owner_field,
                 )
                 .await?
@@ -900,12 +885,11 @@ where TablesTable<WITH_HISTORY, WITHOUT_VIEW>: HistoryAware
                                 &VisibilityStrategy::NoCheck,
                                 &db,
                                 &[],
-                                &name_prefix,
+                                name_filter,
                                 Self::FILTER,
                             )
                             .await
                             .and_then(|listed| listed)
-                            .map(|visible| visible.tables)
                         } else {
                             Self::list_tables(ctl, &tenant, db_name, mock_table).await
                         };

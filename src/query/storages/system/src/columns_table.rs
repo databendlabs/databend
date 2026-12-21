@@ -310,9 +310,9 @@ async fn collect_visible_stream_sources(
     let catalog_name = catalog.name();
     let mut visible = HashMap::new();
     for ((name, id), group) in groups {
-        let visible_sources =
+        let tables =
             filter_visible_tables(strategy, &catalog_name, &name, id, group.tables).await?;
-        for source in visible_sources.tables {
+        for source in tables {
             for &stream_id in &group.stream_ids[&source.get_id()] {
                 visible.insert(stream_id, source.clone());
             }
@@ -350,7 +350,7 @@ pub(crate) async fn dump_tables(
         &catalog,
         &db_names,
         &table_names,
-        "",
+        None,
         TableInfoFilter::All,
     )
     .await

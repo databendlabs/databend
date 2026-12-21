@@ -57,6 +57,8 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::QuerySpecificValues;
+use databend_common_management::RoleApi;
+use databend_common_meta_app::principal::OwnershipInfo;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::tenant::Tenant;
@@ -68,6 +70,7 @@ use databend_common_storage::StorageMetrics;
 use databend_common_storages_fuse::operations::RowFetchSemaphores;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
+use databend_common_users::UserApiProvider;
 use databend_storages_common_session::ResolvedTempTables;
 use databend_storages_common_session::SessionState;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -79,6 +82,7 @@ use crate::clusters::Cluster;
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::access_log::ObjectDomain;
 use crate::interpreters::common::LineageOrigin;
+use crate::meta_service_error;
 use crate::pipelines::executor::PlanNodeMemoryUsage;
 use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
@@ -242,6 +246,10 @@ pub struct QueryContextShared {
     /// Shared across all QueryContext instances within this query.
     pub(super) visibility_checker_cache: tokio::sync::OnceCell<Arc<GrantObjectVisibilityChecker>>,
 
+    /// All ownerships of the tenant, listed at most once in a query: the privilege check of a
+    /// statement and the visibility checker can both need them.
+    ownerships_cache: tokio::sync::OnceCell<Arc<Vec<OwnershipInfo>>>,
+
     /// Sequence visibility checker shared by the query: `nextval` asks for it per VALUES row
     /// and per block, and building it lists all sequence ownerships.
     pub(super) sequence_visibility_checker_cache:
@@ -350,6 +358,7 @@ impl QueryContextShared {
             recursive_cte_tables: Arc::new(RwLock::new(HashMap::new())),
             logical_recursive_cte_runtime_ids: Arc::new(RwLock::new(HashMap::new())),
             visibility_checker_cache: Default::default(),
+            ownerships_cache: Default::default(),
             sequence_visibility_checker_cache: Default::default(),
             row_fetch_semaphores: Default::default(),
             #[cfg(feature = "python-udf")]
@@ -542,6 +551,26 @@ impl QueryContextShared {
         self.session.get_current_tenant()
     }
 
+    /// All ownerships of the tenant, listed once in the query.
+    pub async fn list_ownerships(&self) -> Result<Arc<Vec<OwnershipInfo>>> {
+        self.ownerships_cache
+            .get_or_try_init(|| async {
+                let ownerships = UserApiProvider::instance()
+                    .role_api(&self.get_tenant())
+                    .list_ownerships()
+                    .await
+                    .map_err(meta_service_error)?;
+                Ok(Arc::new(ownerships.into_iter().map(|o| o.data).collect()))
+            })
+            .await
+            .cloned()
+    }
+
+    /// Whether the query has listed all ownerships of the tenant.
+    pub fn ownerships_listed(&self) -> bool {
+        self.ownerships_cache.initialized()
+    }
+
     pub fn get_settings(&self) -> Arc<Settings> {
         self.session.get_settings()
     }
@@ -710,7 +739,7 @@ impl QueryContextShared {
                             })?;
                         // Only the full source belongs in the ordinary table cache.
                         let database_id =
-                            db_id.map(|id| ((catalog.name(), source_database_name), id));
+                            db_id.map(|id| ((catalog.name(), source_database_name.clone()), id));
                         self.cache_resolved_table(meta_key, source, database_id)?
                     }
                 };
@@ -732,7 +761,7 @@ impl QueryContextShared {
             }
         };
 
-        Ok(stream.bind_source(source_table, max_batch_size))
+        Ok(stream.bind_source(source_table, source_database_name, max_batch_size))
     }
 
     pub fn evict_table_from_cache(&self, catalog: &str, database: &str, table: &str) -> Result<()> {

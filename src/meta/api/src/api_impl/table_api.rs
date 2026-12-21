@@ -136,7 +136,6 @@ use databend_meta_client::types::txn_op::Request;
 use databend_meta_client::types::txn_op_response::Response;
 use fastrace::func_name;
 use futures::StreamExt;
-use futures::TryStreamExt;
 use log::debug;
 use log::error;
 use log::info;
@@ -168,7 +167,6 @@ use crate::kv_app_error::KVAppError;
 use crate::kv_fetch_util::deserialize_struct_get_response;
 use crate::kv_fetch_util::mget_pb_values;
 use crate::kv_pb_api::KVPbApi;
-use crate::kv_pb_api::decode_non_empty_item;
 use crate::kv_pb_api::errors::PbApiReadError;
 use crate::kv_pb_crud_api::KVPbCrudApi;
 use crate::txn_backoff::txn_backoff;
@@ -2156,15 +2154,14 @@ where
     ) -> Result<Vec<(String, TableId, SeqV<TableMeta>)>, KVAppError> {
         debug!(req :? =(&req); "SchemaApi: {}", func_name!());
 
-        let tables = self.list_table_ids_with_prefix(req, "").await?;
+        let tables = self.list_table_ids(req).await?;
         self.mget_listed_table_metas(tables).await
     }
 
-    /// The metadata of the `tables` given by name and id, such as those of
-    /// `list_table_ids_with_prefix`, read in chunks. A table whose metadata is missing is left
-    /// out, and so is, with a warning, one whose metadata cannot be decoded (e.g., written by a
-    /// newer version), so that one unreadable table does not fail a listing. KV and stream
-    /// errors still fail the read.
+    /// The metadata of the `tables` given by name and id, such as those of `list_table_ids`,
+    /// read in chunks. A table whose metadata is missing is left out, and so is, with a warning,
+    /// one whose metadata cannot be decoded (e.g., written by a newer version), so that one
+    /// unreadable table does not fail a listing. KV and stream errors still fail the read.
     #[logcall::logcall]
     #[fastrace::trace]
     async fn mget_listed_table_metas(
@@ -2202,29 +2199,22 @@ where
         Ok(res)
     }
 
-    /// The names and ids of the tables whose name starts with `name_prefix`, without reading
-    /// their metadata.
+    /// The names and ids of the tables in a database, without reading their metadata.
     #[logcall::logcall]
     #[fastrace::trace]
-    async fn list_table_ids_with_prefix(
+    async fn list_table_ids(
         &self,
         req: ListTableReq,
-        name_prefix: &str,
     ) -> Result<Vec<(String, TableId)>, KVAppError> {
-        debug!(req :? =(&req), name_prefix :? =(name_prefix); "SchemaApi: {}", func_name!());
+        debug!(req :? =(&req); "SchemaApi: {}", func_name!());
 
-        // The last key segment escapes each byte independently. An empty prefix leaves
-        // the trailing slash after the database id, so it lists exactly that database.
-        let prefix = DBIdTableName::new(req.database_id.db_id, name_prefix).to_string_key();
-        let items = self
-            .list_kv(ListOptions::unlimited(prefix.as_str()))
-            .await?;
-        Ok(items
-            .map(decode_non_empty_item::<DBIdTableName, MetaError>)
-            .map_ok(|item| (item.key.table_name, item.seqv.data))
-            .map_err(MetaError::from)
-            .try_collect()
-            .await?)
+        // Use empty name to scan all tables
+        let dir = DirName::new(DBIdTableName::new(req.database_id.db_id, ""));
+        let names_and_ids = self.list_pb_vec(ListOptions::unlimited(&dir)).await?;
+        Ok(names_and_ids
+            .into_iter()
+            .map(|(name, id)| (name.table_name, id.data))
+            .collect())
     }
 
     #[logcall::logcall]

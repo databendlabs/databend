@@ -42,7 +42,8 @@ grant select on system.statistics to role stream_priv_role;
 grant insert, update, delete on stream_priv.sink to role stream_priv_role;
 SQL
 
-expect_denied "create stream stream_priv.s on table stream_priv_src.t" Select
+create_stream="create stream stream_priv.s on table stream_priv_src.t"
+expect_denied "$create_stream" Select
 echo "create stream requires source SELECT"
 
 # A temporary table, which its session reads without grants, is rejected as temporary.
@@ -56,21 +57,16 @@ if ! grep -q '\[2733\].*is temporary' <<<"$output"; then
 fi
 echo "create stream on a temporary table is rejected as temporary"
 
-bendsql_connect_root_null <<SQL
-grant select on stream_priv_src.t to role stream_priv_role;
-SQL
-expect_denied "create stream stream_priv.s on table stream_priv_src.t" Alter
+grant_select="grant select on stream_priv_src.t to role stream_priv_role"
+bendsql_connect_root_null --query="$grant_select"
+expect_denied "$create_stream" Alter
 echo "turning change tracking on requires source ALTER"
 
-bendsql_connect_root_null <<SQL
-grant alter on stream_priv_src.t to role stream_priv_role;
-SQL
-user_sql "create stream stream_priv.s on table stream_priv_src.t" --output null
+bendsql_connect_root_null --query="grant alter on stream_priv_src.t to role stream_priv_role"
+user_sql "$create_stream" --output null
 echo "create stream with source SELECT and ALTER"
 
-bendsql_connect_root_null <<SQL
-revoke alter on stream_priv_src.t from role stream_priv_role;
-SQL
+bendsql_connect_root_null --query="revoke alter on stream_priv_src.t from role stream_priv_role"
 user_sql "create stream stream_priv.s2 on table stream_priv_src.t" --output null
 echo "create stream with source SELECT once change tracking is on"
 # The role that creates a stream owns it, as for a table.
@@ -87,9 +83,7 @@ expect_denied "desc stream_priv.s" Select
 echo "stream reads require source SELECT"
 user_sql "select count(*) from system.columns where database = 'stream_priv' and table = 's'"
 
-bendsql_connect_root_null <<SQL
-grant select on stream_priv_src.t to role stream_priv_role;
-SQL
+bendsql_connect_root_null --query="$grant_select"
 user_sql "select a from stream_priv.s"
 user_sql "desc stream_priv.s" | cut -f1,2
 # Even with source SELECT, only the ordinary table has statistics.
@@ -105,25 +99,19 @@ revoke insert, update, delete on stream_priv.sink from role stream_priv_role;
 grant ownership on stream_priv.sink to role stream_priv_role;
 SQL
 user_sql "create stream stream_priv.s3 on table stream_priv.sink" --output null
-bendsql_connect_root_null <<SQL
-revoke create on stream_priv.* from role stream_priv_role;
-SQL
+bendsql_connect_root_null --query="revoke create on stream_priv.* from role stream_priv_role"
 check_columns() {
 	user_sql "select table, name from system.columns where database = 'stream_priv' order by table, name"
 	# lower() is not pushed down, so this query loads all ownerships.
 	user_sql "select table, name from system.columns where lower(database) = 'stream_priv' order by table, name"
 }
 check_columns
-bendsql_connect_root_null <<SQL
-grant ownership on stream_priv.sink to role account_admin;
-SQL
+bendsql_connect_root_null --query="grant ownership on stream_priv.sink to role account_admin"
 check_columns
 user_sql "drop stream stream_priv.s3" --output null
 
 # Renaming the base table keeps the grant, which follows its ID.
-bendsql_connect_root_null <<SQL
-alter table stream_priv_src.t rename to t2;
-SQL
+bendsql_connect_root_null --query="alter table stream_priv_src.t rename to t2"
 user_sql "select count(*) from stream_priv.s2"
 
 # A grant on the database of the base table is enough too.
@@ -134,9 +122,7 @@ SQL
 user_sql "select count(*) from stream_priv.s2"
 
 # The owner can drop its streams without DROP on the database, even after the base table is dropped.
-bendsql_connect_root_null <<SQL
-drop table stream_priv_src.t2;
-SQL
+bendsql_connect_root_null --query="drop table stream_priv_src.t2"
 user_sql "drop stream stream_priv.s" --output null
 user_sql "drop stream stream_priv.s2" --output null
 echo "the owner drops its streams"

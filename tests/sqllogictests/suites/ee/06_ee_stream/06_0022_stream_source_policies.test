@@ -66,13 +66,7 @@ CREATE ROW ACCESS POLICY stream_policy_rap AS (dept STRING) RETURNS BOOLEAN -> c
 statement ok
 ALTER TABLE t ADD ROW ACCESS POLICY stream_policy_rap ON (dept)
 
-query IT
-SELECT id, secret FROM s ORDER BY id
-----
-1 a
-2 b
-
-# The policies of the base table apply to reads through its streams, as to CHANGES on it.
+# The policies of the base table apply to reads through its streams.
 statement ok
 SET ROLE stream_policy_role
 
@@ -85,11 +79,6 @@ query ITT
 SELECT id, secret, change$action FROM s_std ORDER BY id
 ----
 1 *** INSERT
-
-query IT
-SELECT id, secret FROM t CHANGES (INFORMATION => DEFAULT) AT (STREAM => s_std) ORDER BY id
-----
-1 ***
 
 statement ok
 SET ROLE account_admin

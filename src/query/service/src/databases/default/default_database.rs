@@ -24,7 +24,6 @@ use databend_common_meta_api::SecurityApi;
 use databend_common_meta_api::TableApi;
 use databend_common_meta_app::app_error::AppError;
 use databend_common_meta_app::app_error::UnknownTable;
-use databend_common_meta_app::schema::CatalogInfo;
 use databend_common_meta_app::schema::CommitTableMetaReply;
 use databend_common_meta_app::schema::CommitTableMetaReq;
 use databend_common_meta_app::schema::CreateTableReply;
@@ -48,13 +47,14 @@ use databend_common_meta_app::schema::TableId;
 use databend_common_meta_app::schema::TableIdHistoryIdent;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::TruncateTableReply;
 use databend_common_meta_app::schema::TruncateTableReq;
 use databend_common_meta_app::schema::UndropTableReq;
 use databend_common_meta_app::schema::UpdateDatabaseOptionsReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
-use databend_common_meta_app::schema::table_niv::TableNIV;
+use databend_meta_client::types::SeqV;
 use log::warn;
 
 use crate::databases::Database;
@@ -76,20 +76,15 @@ impl DefaultDatabase {
         engine.is_empty() || engine.eq_ignore_ascii_case(Self::NAME)
     }
 
-    /// The table `table_niv` that `table_name` in database `db_name` resolved to.
-    pub fn table_info(db_name: &str, table_name: &str, table_niv: TableNIV) -> TableInfo {
-        let (_name, id, seq_meta) = table_niv.unpack();
-        TableInfo {
-            ident: TableIdent {
-                table_id: id.table_id,
-                seq: seq_meta.seq,
-            },
-            desc: format!("'{}'.'{}'", db_name, table_name),
-            name: table_name.to_string(),
-            meta: seq_meta.data,
-            db_type: DatabaseType::NormalDB,
-            catalog_info: Default::default(),
-        }
+    pub fn table_info(db: &str, name: &str, id: TableId, meta: SeqV<TableMeta>) -> TableInfo {
+        TableInfo::new_full(
+            db,
+            name,
+            TableIdent::new(id.table_id, meta.seq),
+            meta.data,
+            Default::default(),
+            DatabaseType::NormalDB,
+        )
     }
 
     pub fn unknown_table_error(db_name: &str, table_name: &str) -> ErrorCode {
@@ -133,24 +128,10 @@ impl DefaultDatabase {
             .list_tables(ListTableReq::new(self.get_tenant(), db_id))
             .await?;
 
-        let table_infos = name_id_metas
-            .iter()
-            .map(|(name, id, meta)| {
-                Arc::new(TableInfo {
-                    ident: TableIdent {
-                        table_id: id.table_id,
-                        seq: meta.seq,
-                    },
-                    desc: format!("'{}'.'{}'", self.get_db_name(), name),
-                    name: name.to_string(),
-                    meta: meta.data.clone(),
-                    db_type: DatabaseType::NormalDB,
-                    catalog_info: Default::default(),
-                })
-            })
-            .collect::<Vec<_>>();
-
-        Ok(table_infos)
+        Ok(name_id_metas
+            .into_iter()
+            .map(|(name, id, meta)| Arc::new(Self::table_info(self.get_db_name(), &name, id, meta)))
+            .collect())
     }
 }
 #[async_trait::async_trait]
@@ -183,7 +164,8 @@ impl Database for DefaultDatabase {
             return Err(Self::unknown_table_error(self.get_db_name(), table_name));
         };
 
-        let table_info = Self::table_info(self.get_db_name(), table_name, table_niv);
+        let (_, id, meta) = table_niv.unpack();
+        let table_info = Self::table_info(self.get_db_name(), table_name, id, meta);
         self.get_table_by_info(&table_info)
     }
 
@@ -199,31 +181,13 @@ impl Database for DefaultDatabase {
             .await
             .map_err(meta_service_error)?;
 
-        let table_infos: Vec<Arc<TableInfo>> = metas
-            .into_iter()
-            .map(|(table_id, seqv)| {
-                Arc::new(TableInfo {
-                    ident: TableIdent {
-                        table_id: table_id.table_id,
-                        seq: seqv.seq,
-                    },
-                    desc: format!(
-                        "'{}'.'{}'",
-                        self.db_info.name_ident.database_name(),
-                        table_name
-                    ),
-                    name: table_name.to_string(),
-                    meta: seqv.data,
-                    db_type: DatabaseType::NormalDB,
-                    catalog_info: Default::default(),
-                })
-            })
-            .collect();
-
         // An explicitly requested table history must still report load failures.
-        table_infos
-            .iter()
-            .map(|info| self.get_table_by_info(info))
+        metas
+            .into_iter()
+            .map(|(id, meta)| {
+                let info = Self::table_info(self.get_db_name(), table_name, id, meta);
+                self.get_table_by_info(&info)
+            })
             .collect()
     }
 
@@ -234,13 +198,9 @@ impl Database for DefaultDatabase {
     }
 
     #[async_backtrace::framed]
-    async fn list_table_ids(&self, name_prefix: &str) -> Result<Option<Vec<(String, u64)>>> {
+    async fn list_table_ids(&self) -> Result<Option<Vec<(String, u64)>>> {
         let req = ListTableReq::new(self.get_tenant(), self.db_info.database_id);
-        let names_and_ids = self
-            .ctx
-            .meta
-            .list_table_ids_with_prefix(req, name_prefix)
-            .await?;
+        let names_and_ids = self.ctx.meta.list_table_ids(req).await?;
         Ok(Some(
             names_and_ids
                 .into_iter()
@@ -260,17 +220,13 @@ impl Database for DefaultDatabase {
             .map(|(name, id)| (name, TableId::new(id)))
             .collect();
         let metas = self.ctx.meta.mget_listed_table_metas(listed).await?;
-        let db_id = self.db_info.database_id.db_id;
         let table_infos = metas
             .into_iter()
             // A table dropped since it was listed keeps its metadata until it is vacuumed.
             .filter(|(_, _, meta)| meta.data.drop_on.is_none())
-            .map(|(name, id, meta)| {
-                let niv = TableNIV::new(DBIdTableName::new(db_id, &name), id, meta);
-                Arc::new(Self::table_info(self.get_db_name(), &name, niv))
-            })
-            // Leave out the tables `keep` rejects before building them.
+            .map(|(name, id, meta)| Self::table_info(self.get_db_name(), &name, id, meta))
             .filter(|info| keep.keep(info))
+            .map(Arc::new)
             .collect();
         Ok(self.load_tables(table_infos))
     }
@@ -315,13 +271,12 @@ impl Database for DefaultDatabase {
             .into_iter()
             .filter(|i| i.value().drop_on.is_some())
             .map(|niv| {
-                Arc::new(TableInfo::new_full(
+                let (name, id, meta) = niv.unpack();
+                Arc::new(Self::table_info(
                     self.get_db_name(),
-                    &niv.name().table_name,
-                    TableIdent::new(niv.id().table_id, niv.value().seq),
-                    niv.value().data.clone(),
-                    Arc::new(CatalogInfo::default()),
-                    DatabaseType::NormalDB,
+                    &name.table_name,
+                    id,
+                    meta,
                 ))
             })
             .collect::<Vec<_>>();

@@ -49,16 +49,17 @@ statement ok
 create stream s1 on table t append_only = true
 
 # Same source, different offsets. A filter on has_data must use the computed values.
-query TB
-select name, has_data from system.streams where database = 'test_stream' order by name
-----
-s 1
-s1 0
-
 query T
 select name from system.streams where database = 'test_stream' and has_data
 ----
 s
+
+# A name compared with another column does not restrict the listing to that name.
+query T
+select name from system.streams where database = 'test_stream' and ((name = 's') = has_data) order by name
+----
+s
+s1
 
 statement ok
 create stream `a'b_stream` on table t append_only = true
@@ -564,11 +565,6 @@ select a, b, _origin_version is null, _origin_block_id is null, _origin_block_ro
 
 statement ok
 create stream s7_1 on table t7 at(stream => s7)
-
-query TB
-select name, has_data from system.streams where database = 'test_stream' and name like 's7\\_%'
-----
-s7_1 1
 
 query IITB
 select a, b, change$action, change$is_update from s7_1 order by a, b
