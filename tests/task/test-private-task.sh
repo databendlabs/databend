@@ -39,17 +39,17 @@ echo 'Start Meta service HA cluster(3 nodes)...'
 nohup ./target/${BUILD_PROFILE}/databend-meta -c scripts/ci/deploy/config/databend-meta-node-1.toml >./.databend/meta-1.out 2>&1 &
 python3 scripts/ci/wait_tcp.py --timeout 30 --port 9191
 
-sleep 1
+sleep 0.3
 
 nohup ./target/${BUILD_PROFILE}/databend-meta -c scripts/ci/deploy/config/databend-meta-node-2.toml >./.databend/meta-2.out 2>&1 &
 python3 scripts/ci/wait_tcp.py --timeout 30 --port 28202
 
-sleep 1
+sleep 0.3
 
 nohup ./target/${BUILD_PROFILE}/databend-meta -c scripts/ci/deploy/config/databend-meta-node-3.toml >./.databend/meta-3.out 2>&1 &
 python3 scripts/ci/wait_tcp.py --timeout 30 --port 28302
 
-sleep 1
+sleep 0.3
 
 # Start only 2 query nodes
 echo 'Start databend-query node-1'
@@ -70,22 +70,7 @@ response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-
 create_table_query_id=$(echo $response | jq -r '.id')
 echo "Create Table Query ID: $create_table_query_id"
 
-check_response_error() {
-    local response="$1"
-    local error_msg=$(echo "$response" | jq -r 'if .state == "Failed" then .error.message else empty end')
-
-    if [ -n "$error_msg" ]; then
-        echo "[Test Error] $error_msg" >&2
-        exit 1
-    fi
-}
-
-query_sql_with_auth() {
-    local auth="$1"
-    local sql="$2"
-
-    curl -s -u "$auth" -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "$(jq -nc --arg sql "$sql" '{sql: $sql}')"
-}
+source ./tests/task/task_test_helpers.sh
 
 response=$(query_sql_with_auth "root:" "SET GLOBAL enterprise_license = '${QUERY_DATABEND_ENTERPRISE_LICENSE}'")
 check_response_error "$response"
@@ -161,22 +146,8 @@ check_response_error "$response"
 execute_script_task_query_id=$(echo $response | jq -r '.id')
 echo "Execute Script Task Query ID: $execute_script_task_query_id"
 
-sleep 5
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM t_script ORDER BY c1\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["10"],["20"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Private task executes multiple statements"
-else
-    echo "❌ Expected private task script block to execute all statements"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1 FROM t_script ORDER BY c1" '[["10"],["20"]]' 15
+echo "✅ Private task executes multiple statements"
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK db_session_task DATABASE = 'task_session_db' AS insert into session_target values(42)\"}")
 check_response_error "$response"
@@ -188,22 +159,8 @@ check_response_error "$response"
 execute_db_session_task_query_id=$(echo $response | jq -r '.id')
 echo "Execute DB Session Task Query ID: $execute_db_session_task_query_id"
 
-sleep 5
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM task_session_db.session_target ORDER BY c1\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["42"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Private task applies DATABASE session parameter"
-else
-    echo "❌ Expected private task DATABASE session parameter to resolve unqualified table"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1 FROM task_session_db.session_target ORDER BY c1" '[["42"]]' 15
+echo "✅ Private task applies DATABASE session parameter"
 
 # The query log of both nodes, which query_history is loaded from.
 count_finished_queries() {
@@ -241,22 +198,8 @@ check_response_error "$response"
 execute_ms_schedule_task_query_id=$(echo $response | jq -r '.id')
 echo "Execute Millisecond Schedule Task Query ID: $execute_ms_schedule_task_query_id"
 
-sleep 5
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM t_ms ORDER BY c1\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["1"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Private task executes millisecond schedule task"
-else
-    echo "❌ Expected private task millisecond schedule task to execute"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1 FROM t_ms ORDER BY c1" '[["1"]]' 15
+echo "✅ Private task executes millisecond schedule task"
 
 response=$(query_sql_with_auth "root:" "CREATE TASK overlap_schedule_task SCHEDULE = 500 MILLISECOND AS SELECT sleep(2)")
 check_response_error "$response"
@@ -304,12 +247,19 @@ else
     exit 1
 fi
 
-sleep 5
+wait_sql_scalar_ge "root:" \
+    "SELECT count(*) FROM TASK_HISTORY(TASK_NAME => 'overlap_schedule_task', RESULT_LIMIT => 10) WHERE state = 'SUCCEEDED'" \
+    2 15
+wait_sql_scalar_ge "root:" \
+    "SELECT count_if(state = 'SKIPPED' AND error_message LIKE 'OVERLAPPING_EXECUTION:%') FROM system_task.task_run WHERE task_name = 'overlap_schedule_task'" \
+    1 15
 
 response=$(query_sql_with_auth "root:" "ALTER TASK overlap_schedule_task SUSPEND")
 check_response_error "$response"
 
-sleep 3
+wait_sql_data "root:" \
+    "SELECT count_if(state IN ('SCHEDULED', 'EXECUTING')) FROM system_task.task_run WHERE task_name = 'overlap_schedule_task'" \
+    '[["0"]]' 15
 
 response=$(query_sql_with_auth "root:" "SELECT count(*) FROM TASK_HISTORY(TASK_NAME => 'overlap_schedule_task', RESULT_LIMIT => 10) WHERE state = 'SUCCEEDED'")
 check_response_error "$response"
@@ -367,12 +317,16 @@ check_response_error "$response"
 response=$(query_sql_with_auth "root:" "ALTER TASK when_false_task RESUME")
 check_response_error "$response"
 
-sleep 2
+wait_sql_scalar_ge "root:" \
+    "SELECT count_if(state = 'SKIPPED' AND error_message LIKE 'WHEN_CONDITION_FALSE:%') FROM system_task.task_run WHERE task_name = 'when_false_task'" \
+    2 15
 
 response=$(query_sql_with_auth "root:" "ALTER TASK when_false_task SUSPEND")
 check_response_error "$response"
 
-sleep 1
+wait_sql_data "root:" \
+    "SELECT count_if(state IN ('SCHEDULED', 'EXECUTING')) FROM system_task.task_run WHERE task_name = 'when_false_task'" \
+    '[["0"]]' 15
 
 response=$(query_sql_with_auth "root:" "SELECT count_if(state = 'SKIPPED' AND error_message LIKE 'WHEN_CONDITION_FALSE:%'), count_if(state IN ('EXECUTING', 'SUCCEEDED', 'FAILED')) FROM system_task.task_run WHERE task_name = 'when_false_task'")
 check_response_error "$response"
@@ -432,7 +386,9 @@ check_response_error "$response"
 response=$(query_sql_with_auth "root:" "ALTER TASK when_error_task RESUME")
 check_response_error "$response"
 
-sleep 2
+wait_sql_scalar_ge "root:" \
+    "SELECT count_if(state = 'FAILED' AND error_code != 0 AND error_message LIKE 'WHEN_CONDITION_EVALUATION_ERROR:%') FROM system_task.task_run WHERE task_name = 'when_error_task'" \
+    2 15
 
 response=$(query_sql_with_auth "root:" "SELECT count_if(state = 'FAILED' AND error_code != 0 AND error_message LIKE 'WHEN_CONDITION_EVALUATION_ERROR:%') FROM system_task.task_run WHERE task_name = 'when_error_task'")
 check_response_error "$response"
@@ -468,7 +424,12 @@ check_response_error "$response"
 response=$(query_sql_with_auth "root:" "ALTER TASK failed_recovery_task RESUME")
 check_response_error "$response"
 
-sleep 5
+wait_sql_data "root:" \
+    "SELECT state FROM system.tasks WHERE name = 'failed_recovery_task'" \
+    '[["Suspended"]]' 15
+wait_sql_data "root:" \
+    "SELECT count_if(state = 'EXECUTING' AND completed_at IS NULL) FROM system_task.task_run WHERE task_name = 'failed_recovery_task'" \
+    '[["0"]]' 15
 
 response=$(query_sql_with_auth "root:" "SELECT state, exception_text FROM TASK_HISTORY(TASK_NAME => 'failed_recovery_task', RESULT_LIMIT => 1)")
 check_response_error "$response"
@@ -915,7 +876,7 @@ check_response_error "$response"
 create_task_1_query_id=$(echo $response | jq -r '.id')
 echo "Create Task 1 Query ID: $create_task_1_query_id"
 
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_2 SCHEDULE = 25 SECOND AS insert into t1 values(1)\"}")
+response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_2 SCHEDULE = 6 SECOND AS insert into t1 values(1)\"}")
 check_response_error "$response"
 create_task_2_query_id=$(echo $response | jq -r '.id')
 echo "Create Task 2 ID: $create_task_2_query_id"
@@ -940,14 +901,14 @@ else
     exit 1
 fi
 
-sleep 5
-
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"ALTER TASK my_task_3 RESUME\"}")
 check_response_error "$response"
 alter_task_3_query_id=$(echo $response | jq -r '.id')
 echo "Resume Task 3 ID: $alter_task_3_query_id"
 
-sleep 5
+wait_sql_data "root:" \
+    "SELECT count(*) FROM system_task.task_after WHERE next_task = 'my_task_3'" \
+    '[["2"]]' 20
 
 # Check Task Afters 1
 
@@ -961,22 +922,9 @@ check_response_error "$response"
 execute_task_2_query_id=$(echo $response | jq -r '.id')
 echo "Execute Task 2 ID: $execute_task_2_query_id"
 
-sleep 25
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM t1 ORDER BY c1\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["0"],["1"],["2"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Query result matches expected"
-else
-    echo "❌ Mismatch"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1 FROM t1 ORDER BY c1" '[["0"],["1"],["2"]]' 25
+wait_past_task_completion_second "root:" "task_name IN ('my_task_1', 'my_task_2', 'my_task_3')"
+echo "✅ Query result matches expected"
 
 # Check Task Afters With Schedule Root
 
@@ -985,7 +933,11 @@ check_response_error "$response"
 execute_task_1_query_id=$(echo $response | jq -r '.id')
 echo "Execute Task 1 ID: $execute_task_1_query_id"
 
-sleep 25
+wait_sql_scalar_ge "root:" \
+    "SELECT count_if(state = 'SUCCEEDED') FROM system_task.task_run WHERE task_name = 'my_task_1'" \
+    2 15
+# Confirm my_task_3 does not fire when only one of its two AFTER predecessors ran.
+sleep 2
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM t1 ORDER BY c1\"}")
 check_response_error "$response"
@@ -1002,27 +954,15 @@ else
     exit 1
 fi
 
+wait_past_task_completion_second "root:" "task_name = 'my_task_1'"
+
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"ALTER TASK my_task_2 RESUME\"}")
 check_response_error "$response"
 alter_task_2_query_id=$(echo $response | jq -r '.id')
 echo "Resume Task 2 ID: $alter_task_2_query_id"
 
-sleep 40
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM t1 ORDER BY c1\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["0"],["0"],["1"],["1"],["2"],["2"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Query result matches expected"
-else
-    echo "❌ Mismatch"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1 FROM t1 ORDER BY c1" '[["0"],["0"],["1"],["1"],["2"],["2"]]' 25
+echo "✅ Query result matches expected"
 
 # Test whether the schedule can be restored after restart
 
@@ -1042,22 +982,10 @@ python3 scripts/ci/wait_tcp.py --timeout 30 --port 9092
 
 echo "Started 2-node cluster with private task enabled..."
 
-sleep 45
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM t1 ORDER BY c1\"}")
+wait_sql_data "root:" "SELECT c1 FROM t1 ORDER BY c1" '[["0"],["0"],["1"],["1"],["1"],["2"],["2"]]' 30
+response=$(query_sql_with_auth "root:" "ALTER TASK my_task_2 SUSPEND")
 check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["0"],["0"],["1"],["1"],["1"],["2"],["2"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Query result matches expected"
-else
-    echo "❌ Mismatch"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+echo "✅ Query result matches expected"
 
 # Show Task
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"Describe Task my_task_1\"}")
@@ -1224,7 +1152,9 @@ check_response_error "$response"
 response=$(query_sql_with_auth "root:" "EXECUTE TASK quote_history_task")
 check_response_error "$response"
 
-sleep 5
+wait_sql_data "root:" \
+    "SELECT count_if(state = 'SUCCEEDED') FROM system_task.task_run WHERE task_name IN ('role_a_history_task', 'role_b_history_task', 'quote_history_task')" \
+    '[["3"]]' 20
 
 response=$(query_sql_with_auth "task_history_user_a:task_history_pwd" "SELECT * FROM TASK_HISTORY(TASK_NAME => 'role_a_history_task', RESULT_LIMIT => 1)")
 check_response_error "$response"
@@ -1339,33 +1269,20 @@ check_response_error "$response"
 create_table_query_id_1=$(echo $response | jq -r '.id')
 echo "Create Table Query ID: $create_table_query_id_1"
 
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_4 SCHEDULE = USING CRON '*/25 * * * * *' 'UTC' AS insert into t2 values(0)\"}")
+response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_4 SCHEDULE = USING CRON '*/2 * * * * *' 'UTC' AS insert into t2 values(0)\"}")
 check_response_error "$response"
 create_task_4_query_id=$(echo $response | jq -r '.id')
 echo "Create Task 4 Query ID: $create_task_4_query_id"
-
-sleep 5
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"ALTER TASK my_task_4 RESUME\"}")
 check_response_error "$response"
 alter_task_4_query_id=$(echo $response | jq -r '.id')
 echo "Resume Task 4 ID: $alter_task_4_query_id"
 
-sleep 80
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT count(*) FROM t2\"}")
+wait_sql_scalar_ge "root:" "SELECT count(*) FROM t2" 3 25
+response=$(query_sql_with_auth "root:" "ALTER TASK my_task_4 SUSPEND")
 check_response_error "$response"
-
-actual=$(echo "$response" | jq -r '.data[0][0]')
-
-if [ "$actual" -ge 3 ]; then
-    echo "✅ Query result matches expected"
-else
-    echo "❌ Mismatch"
-    echo "Expected at least 3 cron task runs"
-    echo "Actual  : $actual"
-    exit 1
-fi
+echo "✅ Query result matches expected"
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT * FROM TASK_HISTORY(TASK_NAME => 'my_task_4', RESULT_LIMIT => 1)\"}")
 check_response_error "$response"
@@ -1379,7 +1296,7 @@ actual=$(echo "$response" | jq -c '.data')
 name=$(echo "$response" | jq -r '.data[0][0]')
 schedule=$(echo "$response" | jq -r '.data[0][4]')
 if [ "$name" = "my_task_4" ] &&
-    [ "$schedule" = "CRON */25 * * * * * TIMEZONE UTC" ]; then
+    [ "$schedule" = "CRON */2 * * * * * TIMEZONE UTC" ]; then
     echo "✅ TASK_HISTORY preserves cron timezone schedule"
 else
     echo "❌ Expected TASK_HISTORY to preserve cron timezone schedule"
@@ -1405,12 +1322,12 @@ check_response_error "$response"
 create_table_query_id_2=$(echo $response | jq -r '.id')
 echo "Create Table Query ID: $create_table_query_id_2"
 
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_5 SCHEDULE = 25 SECOND WHEN EXISTS (SELECT 1 FROM t3 WHERE c2 = 1) AS insert into t3 values(1, 0)\"}")
+response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_5 SCHEDULE = 8 SECOND WHEN EXISTS (SELECT 1 FROM t3 WHERE c2 = 1) AS insert into t3 values(1, 0)\"}")
 check_response_error "$response"
 create_task_5_query_id=$(echo $response | jq -r '.id')
 echo "Create Task 5 Query ID: $create_task_5_query_id"
 
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_6 SCHEDULE = 25 SECOND WHEN EXISTS (SELECT 1 FROM t3 WHERE c2 = 1) AS insert into t3 values(2, 0)\"}")
+response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_6 SCHEDULE = 8 SECOND WHEN EXISTS (SELECT 1 FROM t3 WHERE c2 = 1) AS insert into t3 values(2, 0)\"}")
 check_response_error "$response"
 create_task_6_query_id=$(echo $response | jq -r '.id')
 echo "Create Task 6 Query ID: $create_task_6_query_id"
@@ -1419,8 +1336,6 @@ response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-
 check_response_error "$response"
 create_task_7_query_id=$(echo $response | jq -r '.id')
 echo "Create Task 7 Query ID: $create_task_7_query_id"
-
-sleep 5
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"ALTER TASK my_task_5 RESUME\"}")
 check_response_error "$response"
@@ -1437,7 +1352,12 @@ check_response_error "$response"
 alter_task_7_query_id=$(echo $response | jq -r '.id')
 echo "Resume Task 7 ID: $alter_task_7_query_id"
 
-sleep 30
+wait_sql_data "root:" \
+    "SELECT count(*) FROM system_task.task_after WHERE next_task = 'my_task_7'" \
+    '[["2"]]' 20
+wait_sql_scalar_ge "root:" \
+    "SELECT count(DISTINCT task_name) FROM system_task.task_run WHERE task_name IN ('my_task_5', 'my_task_6') AND state = 'SKIPPED'" \
+    2 25
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM t3 ORDER BY c1\"}")
 check_response_error "$response"
@@ -1454,71 +1374,39 @@ else
     exit 1
 fi
 
+wait_past_task_completion_second "root:" "task_name IN ('my_task_5', 'my_task_6', 'my_task_7')"
+
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"INSERT INTO t3 VALUES (1, 1)\"}")
 check_response_error "$response"
 insert_t3_query_id=$(echo $response | jq -r '.id')
 echo "INSERT T3 (1, 1) ID: $insert_t3_query_id"
 
-sleep 25
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1, c2 FROM t3 ORDER BY c1, c2\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["1","0"],["1","1"],["2","0"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Query result matches expected"
-else
-    echo "❌ Mismatch"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1, c2 FROM t3 ORDER BY c1, c2" '[["1","0"],["1","1"],["2","0"]]' 25
+wait_sql_scalar_ge "root:" \
+    "SELECT count_if(state = 'SKIPPED') FROM system_task.task_run WHERE task_name = 'my_task_7'" \
+    1 15
+echo "✅ Query result matches expected"
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"EXECUTE TASK my_task_7\"}")
 check_response_error "$response"
 execute_task_7_query_id=$(echo $response | jq -r '.id')
 echo "Execute Task 7 ID: $execute_task_7_query_id"
 
-sleep 5
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1, c2 FROM t3 ORDER BY c1, c2\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["1","0"],["1","1"],["2","0"],["3","0"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Query result matches expected"
-else
-    echo "❌ Mismatch"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1, c2 FROM t3 ORDER BY c1, c2" '[["1","0"],["1","1"],["2","0"],["3","0"]]' 15
+wait_past_task_completion_second "root:" "task_name IN ('my_task_5', 'my_task_6', 'my_task_7')"
+echo "✅ Query result matches expected"
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"INSERT INTO t3 VALUES (2, 2)\"}")
 check_response_error "$response"
 insert_t3_query_id_1=$(echo $response | jq -r '.id')
 echo "INSERT T3 (2, 2) ID: $insert_t3_query_id_1"
 
-sleep 30
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1, c2 FROM t3 ORDER BY c1, c2\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["1","0"],["1","0"],["1","1"],["2","0"],["2","0"],["2","2"],["3","0"],["3","0"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Query result matches expected"
-else
-    echo "❌ Mismatch"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1, c2 FROM t3 ORDER BY c1, c2" '[["1","0"],["1","0"],["1","1"],["2","0"],["2","0"],["2","2"],["3","0"],["3","0"]]' 25
+for task in my_task_5 my_task_6 my_task_7; do
+    response=$(query_sql_with_auth "root:" "ALTER TASK ${task} SUSPEND")
+    check_response_error "$response"
+done
+echo "✅ Query result matches expected"
 
 # Test that a scheduled task keeps running when the meta leader restarts: every watch of the task
 # messages ends with the leader, and the task service must watch again to run the task. The leader
