@@ -93,11 +93,6 @@ impl InnerConfig {
     ///
     /// In the future, we could have `ConfigV1` and `ConfigV2`.
     pub async fn init(cfg: Config, check_meta: bool) -> Result<Self> {
-        if cfg.storage.typ.is_empty() {
-            return Err(ErrorCode::InvalidConfig(
-                "storage type is not configured, set `storage.type` to an object storage such as s3",
-            ));
-        }
         let mut cfg: Self = cfg.try_into()?;
 
         // Handle the node_id and node_secret for query node.
@@ -130,7 +125,11 @@ impl InnerConfig {
     ///
     /// This function is served for tests only.
     pub fn load_for_test() -> Result<Self> {
-        Config::load_with_config_file("")?.try_into()
+        let mut config = Config::load_with_config_file("")?;
+        if config.storage.typ.is_empty() {
+            config.storage.typ = "memory".to_string();
+        }
+        config.try_into()
     }
 
     /// The server memory limit in bytes: `max_server_memory_usage`, or when that is 0,

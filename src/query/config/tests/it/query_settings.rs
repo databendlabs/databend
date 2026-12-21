@@ -24,6 +24,7 @@ fn test_query_settings_from_env() {
         [
             ("QUERY_SETTINGS_MAX_THREADS", Some("8")),
             ("QUERY_SETTINGS_TIMEZONE", Some("Asia/Shanghai")),
+            ("STORAGE_TYPE", Some("memory")),
         ],
         || Config::load_with_config_file(""),
     )

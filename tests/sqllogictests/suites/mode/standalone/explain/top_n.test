@@ -253,16 +253,19 @@ set max_threads = 1;
 statement ok
 set max_storage_io_requests = 1;
 
-# On object storage a scan prefetches more blocks than max_storage_io_requests before
-# the TopN boundary arrives (see adjust_io_request_for_plan), so how many rows it reads
-# varies between runs; the enable_top_n = 0 plans below still show every row is read.
+# On object storage a scan runs up to 4x max_storage_io_requests readers unless
+# max_memory_usage caps them at 64 MiB each (adjust_io_request_for_plan).
+statement ok
+set max_memory_usage = 67108863;
+
+# Only the 6 rows of [1, 1002], [2] and [3] are scanned out of 56.
 query T
 explain analyze partial select a from t_top_n_interleaved order by a limit 3
 ----
 TableScan
 ├── table: default.default.t_top_n_interleaved
 ├── estimated rows: 56.00
-└── output rows: <slt:ignore>
+└── output rows: 6
 
 query I
 select a from t_top_n_interleaved order by a limit 3
@@ -314,7 +317,7 @@ explain analyze partial select a, b from t_top_n_multi_key order by a, b limit 3
 TableScan
 ├── table: default.default.t_top_n_multi_key
 ├── estimated rows: 57.00
-└── output rows: <slt:ignore>
+└── output rows: 7
 
 query II
 select a, b from t_top_n_multi_key order by a, b limit 3
@@ -355,7 +358,7 @@ explain analyze partial select a from t_top_n_interleaved_desc order by a desc l
 TableScan
 ├── table: default.default.t_top_n_interleaved_desc
 ├── estimated rows: 56.00
-└── output rows: <slt:ignore>
+└── output rows: 6
 
 query I
 select a from t_top_n_interleaved_desc order by a desc limit 3
@@ -363,6 +366,9 @@ select a from t_top_n_interleaved_desc order by a desc limit 3
 10
 9
 8
+
+statement ok
+unset max_memory_usage;
 
 statement ok
 unset max_storage_io_requests;

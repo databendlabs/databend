@@ -9,6 +9,23 @@ fi
 
 META_DIR=/var/lib/databend/meta
 if [ -z "$QUERY_CONFIG_FILE" ] && [ "$QUERY_STORAGE_TYPE" = "memory" ]; then
+    # Memory storage keeps no data across restarts, so it uses a fresh meta dir. Volumes of an
+    # image that stored data on the local filesystem would look empty: refuse to start on them.
+    for dir in /var/lib/databend/meta /var/lib/databend/query; do
+        if [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+            cat >&2 <<EOF
+==> $dir is not empty, but this image keeps no data in it: local filesystem storage
+    is no longer supported, and the default storage is memory, which loses all data
+    when the container stops.
+    To keep the data, copy the content of /var/lib/databend/query to the root of an
+    S3 bucket, for example 'aws s3 sync /var/lib/databend/query s3://<bucket>/', then
+    start with QUERY_STORAGE_TYPE=s3, AWS_S3_ENDPOINT, AWS_S3_BUCKET, AWS_ACCESS_KEY_ID,
+    AWS_SECRET_ACCESS_KEY and the same /var/lib/databend/meta volume.
+    To start empty in memory instead, remove the volumes.
+EOF
+            exit 1
+        fi
+    done
     META_DIR=$(mktemp -d /tmp/databend-meta.XXXXXX)
 fi
 

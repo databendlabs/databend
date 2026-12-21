@@ -347,7 +347,7 @@ create or replace table rf_probe_3k_fuse32(number UInt64 not null) bloom_index_c
 select (number % 1000) * 100 + (number DIV 1000) as number from numbers(100000);
 
 # TODO: on object storage, the runtime filter of these scans polls the IO runtime for
-# longer than the debug CPU budget (Long poll on GlobalIORuntime). Fixed separately;
+# longer than the debug CPU budget (Long poll on GlobalIORuntime). Fixed by #21547;
 # skipped until then.
 onlyif todo
 query I

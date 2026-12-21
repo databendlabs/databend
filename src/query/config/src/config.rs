@@ -4099,15 +4099,6 @@ mod config_converters {
                 });
             }
 
-            let storage = if storage.typ.is_empty() {
-                StorageConfig {
-                    typ: "memory".to_string(),
-                    ..storage
-                }
-            } else {
-                storage
-            };
-
             Ok(InnerConfig {
                 query: query.try_into()?,
                 lineage,
@@ -4182,7 +4173,6 @@ mod config_converters {
 
 #[cfg(test)]
 mod test {
-    use std::ffi::OsString;
 
     use clap::Parser;
     use temp_env::with_vars;
@@ -4200,10 +4190,11 @@ mod test {
     #[test]
     fn test_config_default() {
         let setting_default = InnerConfig::default();
-        let config_default: InnerConfig = Cmd::parse_from(Vec::<OsString>::new())
-            .config
-            .try_into()
-            .expect("parse from args must succeed");
+        let config_default: InnerConfig =
+            Cmd::parse_from(["databend-query", "--storage-type=memory"])
+                .config
+                .try_into()
+                .expect("parse from args must succeed");
 
         assert_eq!(
             setting_default, config_default,
@@ -4216,7 +4207,7 @@ mod test {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             file.path(),
-            "[query.presign_upload]\nmax_expire_secs = 60\n[query.presign_download]\nenabled = false",
+            "[storage]\ntype = 'memory'\n[query.presign_upload]\nmax_expire_secs = 60\n[query.presign_download]\nenabled = false",
         )
         .unwrap();
         with_vars(
@@ -4270,7 +4261,8 @@ mod test {
 
     #[test]
     fn test_lineage_config_enables_history_backend() {
-        let config: Config = toml::from_str("[lineage]\non = true").unwrap();
+        let config: Config =
+            toml::from_str("[storage]\ntype = 'memory'\n[lineage]\non = true").unwrap();
         let inner: InnerConfig = config.try_into().unwrap();
 
         assert!(inner.lineage.enabled());
@@ -4286,7 +4278,7 @@ mod test {
     #[test]
     fn test_lineage_config_preserves_disabled_history_tables() {
         let config: Config = toml::from_str(
-            "[lineage]\non = true\nretention = 24\n\
+            "[storage]\ntype = 'memory'\n[lineage]\non = true\nretention = 24\n\
              [log.history]\non = false\nlog_only = true\n\
              [[log.history.tables]]\ntable_name = 'query_history'\nretention = 12",
         )
@@ -4541,6 +4533,7 @@ role_arn = "{FILE_ROLE_ARN}"
     fn test_endpoint_url_policy_round_trips_through_inner() {
         let args = vec![
             "databend-query",
+            "--storage-type=memory",
             "--storage-endpoint-url-policy=strict",
             "--storage-endpoint-url-allowed-hosts=s3.us-east-1.amazonaws.com",
             "--storage-endpoint-url-allowed-hosts=*.storage.googleapis.com",
