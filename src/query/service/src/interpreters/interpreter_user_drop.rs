@@ -118,11 +118,8 @@ impl DropUserInterpreter {
             // Until then, do not purge name-based roots at all.
             let purge_stage = if stage_id.is_some() {
                 true
-            } else if GlobalConfig::instance()
-                .query
-                .common
-                .enable_user_stage_instance_id
-                && StageInfo::is_valid_prefix_name(&existing.data.name)
+            } else if StageInfo::is_valid_prefix_name(&existing.data.name)
+                && user_mgr.user_stage_instance_id_enabled(tenant).await?
             {
                 // Remove the named-stage check when LegacyInternal support is removed.
                 !user_mgr

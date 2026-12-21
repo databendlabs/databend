@@ -226,6 +226,18 @@ impl UserApiProvider {
         Ok(res)
     }
 
+    /// Read the tenant's persisted rollout setting, not a session or watched snapshot.
+    pub async fn user_stage_instance_id_enabled(&self, tenant: &Tenant) -> Result<bool> {
+        match self
+            .setting_api(tenant)
+            .get_setting("enable_user_stage_instance_id")
+            .await?
+        {
+            Some(setting) => Ok(setting.data.value.as_u64()? == 1),
+            None => Ok(false),
+        }
+    }
+
     // Add a new user info.
     #[async_backtrace::framed]
     pub async fn create_user(
@@ -264,10 +276,9 @@ impl UserApiProvider {
                 user_info.name
             )));
         }
-        user_info.stage_id = GlobalConfig::instance()
-            .query
-            .common
-            .enable_user_stage_instance_id
+        user_info.stage_id = self
+            .user_stage_instance_id_enabled(tenant)
+            .await?
             .then(Uuid::new_v4);
         let client = self.user_api(tenant);
         let overriding = create_option.is_overriding();
