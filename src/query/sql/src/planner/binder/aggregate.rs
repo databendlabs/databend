@@ -47,7 +47,7 @@ use crate::binder::ColumnBindingBuilder;
 use crate::binder::GROUPING_FUNC_NAME;
 use crate::binder::GroupingKeyScope;
 use crate::binder::GroupingScopeState;
-use crate::binder::NameResolutionResult;
+use crate::binder::ResolvedRef;
 use crate::binder::SelectClauseExprs;
 use crate::binder::SelectItems;
 use crate::binder::Visibility;
@@ -60,7 +60,6 @@ use crate::planner::semantic::CoreExprId;
 use crate::planner::semantic::FullTypeCheckAdapter;
 use crate::planner::semantic::GroupingKeyIdentities;
 use crate::planner::semantic::TypeChecker;
-use crate::planner::semantic::normalize_identifier;
 use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
 use crate::plans::AggregateFunctionScalarSortDesc;
@@ -196,6 +195,20 @@ impl GroupItem {
 pub(crate) enum ExpandedGroup {
     Normal(Vec<GroupItem>),
     GroupingSets(Vec<Vec<GroupItem>>),
+}
+
+impl ExpandedGroup {
+    /// The items, of every grouping set.
+    pub(crate) fn items(&self) -> impl Iterator<Item = &GroupItem> {
+        let (normal, sets) = match self {
+            ExpandedGroup::Normal(items) => (Some(items), None),
+            ExpandedGroup::GroupingSets(sets) => (None, Some(sets)),
+        };
+        normal
+            .into_iter()
+            .flatten()
+            .chain(sets.into_iter().flatten().flatten())
+    }
 }
 
 /// A lowered GROUP BY. ALL is expanded once the aggregates of the SELECT
@@ -1060,12 +1073,11 @@ impl Binder {
         &self,
         clauses: &SelectClauseExprs<'_>,
         udaf_names: &HashSet<String>,
-        input_context: &BindContext,
     ) -> Option<ExpandedGroup> {
         match clauses.group_by()? {
             LoweredGroupBy::All => Some(ExpandedGroup::Normal(
                 clauses
-                    .group_by_all(&self.name_resolution_ctx, udaf_names, input_context)
+                    .group_by_all(&self.name_resolution_ctx, udaf_names)
                     .into_iter()
                     .map(GroupItem::Position)
                     .collect(),
@@ -1441,9 +1453,9 @@ impl Binder {
             // is that item, which is a key itself.
             let positions = match item {
                 GroupItem::Position(position) => Ok((None, vec![*position])),
-                GroupItem::Expr { root, name } => self
-                    .group_item_alias_positions(bind_context, arena, *root, group_by_aliases)
-                    .ok_or((*root, name)),
+                GroupItem::Expr { root, name } => {
+                    Self::group_item_alias_positions(arena, *root).ok_or((*root, name))
+                }
             };
             // What the key is written as: its expression, or the SELECT
             // items it names.
@@ -1638,18 +1650,18 @@ impl Binder {
 
     /// The SELECT items that a GROUP BY item names, and the span of the
     /// name, if the item is a bare name that no input column has but the
-    /// explicit alias of SELECT items.
+    /// explicit alias of SELECT items, as its name is resolved.
     fn group_item_alias_positions(
-        &self,
-        bind_context: &BindContext,
         arena: &CoreExprArena<'_>,
         root: CoreExprId,
-        aliases: AliasLookup<'_>,
     ) -> Option<(Span, Vec<usize>)> {
-        let name = normalize_identifier(arena.bare_name(root)?, &self.name_resolution_ctx);
+        let name = arena.bare_name(root)?;
         // Other results, errors included, are left to the type checker.
-        match bind_context.resolve_name(None, None, &name, aliases, &self.name_resolution_ctx) {
-            Ok(NameResolutionResult::SelectItems { positions, .. }) => Some((name.span, positions)),
+        match arena.resolved_ref(root)? {
+            Ok(ResolvedRef::Items(items)) => Some((
+                name.span,
+                items.iter().map(|item| item.position()).collect(),
+            )),
             _ => None,
         }
     }

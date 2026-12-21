@@ -170,19 +170,15 @@ where A: TypeCheckAdapter
         span: Span,
         function: &CoreAsyncFunction<'_>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        if matches!(
-            self.bind_context.expr_context,
-            ExprContext::InAsyncFunction { .. }
-        ) {
+        if matches!(self.bind_context.expr_context, ExprContext::InAsyncFunction) {
             return Err(
                 ErrorCode::SemanticError("async functions cannot be nested".to_string())
                     .set_span(span),
             );
         }
-        let alias_first = self.bind_context.expr_context.prefer_resolve_alias();
         let original_context = self
             .bind_context
-            .replace_expr_context(ExprContext::InAsyncFunction { alias_first });
+            .replace_expr_context(ExprContext::InAsyncFunction);
         let result = match function {
             CoreAsyncFunction::Sleep(argument) => {
                 let (scalar, _) = *self.resolve_core(arena, argument.expr)?;
@@ -238,7 +234,7 @@ where A: TypeCheckAdapter
             }
             match &sequence.column {
                 ColumnID::Name(ident) => {
-                    let ident = normalize_identifier(ident, self.name_resolution_ctx);
+                    let ident = normalize_identifier(ident, self.object_names());
                     (ident.name.to_string(), format!("nextval({ident})"))
                 }
                 ColumnID::Position(pos) => {
@@ -284,9 +280,9 @@ where A: TypeCheckAdapter
                 .dictionary
                 .table
                 .as_ref()
-                .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name);
+                .map(|ident| normalize_identifier(ident, self.object_names()).name);
             let dict_name = match &function.dictionary.column {
-                ColumnID::Name(ident) => normalize_identifier(ident, self.name_resolution_ctx).name,
+                ColumnID::Name(ident) => normalize_identifier(ident, self.object_names()).name,
                 ColumnID::Position(pos) => {
                     return Err(ErrorCode::SemanticError(format!(
                         "dict_get function argument don't support identifier {pos}"

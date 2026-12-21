@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod aggregate_rewriter;
+mod ast_pool;
 mod async_function_rewriter;
 mod count_set_ops;
 mod distinct_to_groupby;
@@ -28,6 +29,7 @@ mod view_rewriter;
 mod window_check;
 
 pub use aggregate_rewriter::AggregateRewriter;
+pub use ast_pool::AstPool;
 pub(crate) use async_function_rewriter::AsyncFunctionRewriter;
 pub use count_set_ops::CountSetOps;
 pub use distinct_to_groupby::DistinctToGroupBy;
@@ -57,6 +59,8 @@ pub use stored_column::inc_stored_column_rewrite_scans;
 pub(crate) use stored_column::rewrite_scalar_with_stored_columns;
 pub(crate) use type_check::AdjacentDayFunction;
 pub use type_check::AuthFunction;
+pub(crate) use type_check::ClauseScope;
+pub(crate) use type_check::CoreDefinition;
 pub(crate) use type_check::CoreExprArena;
 pub(crate) use type_check::CoreExprId;
 pub use type_check::FullTypeCheckAdapter;
@@ -72,11 +76,13 @@ pub use type_check::TypeChecker;
 pub(crate) use type_check::UdafNames;
 pub use type_check::UdfAdapter;
 pub(crate) use type_check::adjacent_day_function;
+pub(crate) use type_check::column_masking_policy;
 pub(crate) use type_check::extract_function;
 pub(crate) use type_check::is_context_function;
 pub(crate) use type_check::is_value_function;
 pub(crate) use type_check::is_vector_distance_function;
 pub(crate) use type_check::last_day_function;
+pub(crate) use type_check::masking_policy_signature;
 pub(crate) use type_check::sql_udf_aggregates;
 pub(crate) use type_check::sql_udf_body;
 pub use types::check_timestamp_ntz_enabled;

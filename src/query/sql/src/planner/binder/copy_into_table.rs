@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -644,7 +645,8 @@ impl Binder {
             .await?;
 
         // Generate an analyzed select list with from context
-        let select_list = self.normalize_select_list(&mut from_context, select_list)?;
+        let ast_pool = self.ast_pool.share();
+        let select_list = self.normalize_select_list(&ast_pool, &mut from_context, select_list)?;
 
         for item in select_list.items.iter() {
             if !self.check_allowed_scalar_expr_with_subquery_for_copy_table(&item.scalar)? {

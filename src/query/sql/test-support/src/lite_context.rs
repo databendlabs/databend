@@ -1305,7 +1305,14 @@ impl LiteTableContext {
                 PolicyType::RowAccessPolicy,
                 &self.tenant,
                 policy.policy_id,
-                || async move { Ok(RawPolicyDef { body, args }) },
+                || async move {
+                    // Only a data mask has a compatible syntax.
+                    Ok(RawPolicyDef {
+                        body,
+                        args,
+                        strict: true,
+                    })
+                },
             )
             .await?;
 
