@@ -217,9 +217,13 @@ pub enum TokenKind {
     #[regex(r#"\$[0-9]+"#)]
     ColumnPosition,
 
-    #[regex(r#"`([^`]|``)*`"#)]
-    #[regex(r#""([^"\\]|\\.|"")*""#)]
-    #[regex(r#"'([^'\\]|\\.|'')*'"#)]
+    // `(a|b)*` written as `a*(ba*)*`: logos lexes each repetition of `(a|b)*` with a call, which
+    // overflows the stack of a debug build on a literal of a few hundred KiB. Only the plain
+    // `[^']*` runs are lexed in a loop: each escape or doubled quote still takes a call, and so
+    // does each character of `$$ ... $$` below. Release builds turn the calls into a loop.
+    #[regex(r#"`[^`]*(``[^`]*)*`"#)]
+    #[regex(r#""[^"\\]*((\\.|"")[^"\\]*)*""#)]
+    #[regex(r#"'[^'\\]*((\\.|'')[^'\\]*)*'"#)]
     LiteralString,
 
     #[regex(r#"\$\$([^\$]|(\$[^\$]))*\$\$"#)]
@@ -2114,7 +2118,27 @@ pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
 
 #[cfg(test)]
 mod tests {
+    use logos::Logos;
+
+    use super::TokenKind;
     use super::all_reserved_keywords;
+
+    #[test]
+    fn test_long_quoted_string() {
+        let source = format!("SELECT '{}'", "a".repeat(1_000_000));
+        let tokens = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                TokenKind::lexer(&source)
+                    .spanned()
+                    .map(|(token, span)| (token, span.len()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(tokens[1..], [(TokenKind::LiteralString, 1_000_002)]);
+    }
 
     #[test]
     fn test_is_ident_or_keyword_token() {
