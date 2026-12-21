@@ -22,12 +22,9 @@ use databend_common_meta_app::principal::UserInfo;
 use databend_common_sql::plans::KillPlan;
 use databend_common_version::BUILD_INFO;
 use databend_query::servers::flight::v1::actions::KILL_QUERY;
-use databend_query::servers::flight::v1::actions::KILL_QUERY_V2;
 use databend_query::servers::flight::v1::actions::KillQueryRequest;
-use databend_query::servers::flight::v1::actions::LegacyKillQueryRequest;
 use databend_query::servers::flight::v1::actions::flight_actions;
 use databend_query::sessions::SessionManager;
-use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::set_meta_user;
 
@@ -58,115 +55,13 @@ fn test_session_access() {
 }
 
 #[test]
-fn test_kill_wire_compatibility() -> anyhow::Result<()> {
-    let plan = KillPlan {
-        id: "p-target".to_string(),
-        kill_connection: false,
-    };
-    let old_payload = serde_json::to_vec(&plan)?;
-    let received: LegacyKillQueryRequest = serde_json::from_slice(&old_payload)?;
-    assert!(received.access.is_none());
-    assert_eq!(received.plan, plan);
-
-    let request = LegacyKillQueryRequest {
-        plan: plan.clone(),
-        access: Some(SessionAccess {
-            tenant: "tenant1".to_string(),
-            user: UserIdentity::new("u1", "%"),
-            is_super: true,
-        }),
-    };
-    let payload = serde_json::to_vec(&request)?;
-    // An old receiver still accepts the unchanged top-level KillPlan fields.
-    assert_eq!(serde_json::from_slice::<KillPlan>(&payload)?, plan);
-    let received: LegacyKillQueryRequest = serde_json::from_slice(&payload)?;
-    assert_eq!(received.access.unwrap().tenant, "tenant1");
-    // Unlike legacy requests, v2 must always carry requester access.
+fn test_kill_query_request_requires_access() {
     assert!(
         serde_json::from_slice::<KillQueryRequest>(
             b"{\"plan\":{\"id\":\"x\",\"kill_connection\":false}}"
         )
         .is_err()
     );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_legacy_kill_respects_tenant() -> anyhow::Result<()> {
-    let mut config = ConfigBuilder::create().config();
-    config.query.common.internal_enable_sandbox_tenant = true;
-    let fixture = TestFixture::setup_with_config(&config).await?;
-    let actions = flight_actions();
-    for (kill_connection, by_query_id, prefixed) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, true, true),
-        (true, true, false),
-        (true, true, true),
-    ] {
-        for (requester_tenant, is_super, target_tenant, expected) in [
-            (Some("test"), true, "test", Ok(true)),
-            (Some("other_tenant"), true, "test", Ok(false)),
-            (Some(""), true, "test", Ok(false)),
-            (
-                Some("test"),
-                false,
-                "test",
-                Err(ErrorCode::PERMISSION_DENIED),
-            ),
-            (None, true, "test", Ok(true)),
-            (None, true, "other_tenant", Ok(false)),
-        ] {
-            let target = fixture
-                .new_session_with_type(SessionType::HTTPQuery)
-                .await?;
-            target
-                .get_settings()
-                .set_setting("sandbox_tenant".to_string(), target_tenant.to_string())?;
-            target
-                .set_authed_user(UserInfo::new_no_auth("u1", "%"), None)
-                .await?;
-            let ctx = target.create_query_context(&BUILD_INFO).await?;
-            if prefixed {
-                ctx.update_init_query_id(format!("p-{}", uuid::Uuid::new_v4()));
-            }
-            let request = LegacyKillQueryRequest {
-                plan: KillPlan {
-                    id: if by_query_id {
-                        ctx.get_id()
-                    } else {
-                        target.get_id()
-                    },
-                    kill_connection,
-                },
-                access: requester_tenant.map(|tenant| SessionAccess {
-                    tenant: tenant.to_string(),
-                    user: UserIdentity::new("u2", "%"),
-                    is_super,
-                }),
-            };
-            let response = actions
-                .do_action(KILL_QUERY, &serde_json::to_vec(&request)?)
-                .await;
-            let expected = if expected == Ok(true) && kill_connection && by_query_id {
-                Err(ErrorCode::BAD_ARGUMENTS)
-            } else {
-                expected
-            };
-            match expected {
-                Ok(found) => assert_eq!(serde_json::from_slice::<bool>(&response?)?, found),
-                Err(code) => assert_eq!(response.unwrap_err().code(), code),
-            }
-            let canceled = expected == Ok(true);
-            assert_eq!(
-                ctx.get_abort_checker().try_check_aborting().is_err(),
-                canceled
-            );
-            assert_eq!(target.is_aborting(), canceled && kill_connection);
-        }
-    }
-    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -201,7 +96,7 @@ async fn test_kill_query_id_ignores_fragment_sessions() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_kill_v2_authorizes_target() -> anyhow::Result<()> {
+async fn test_kill_authorizes_target() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     let actions = flight_actions();
 
@@ -243,7 +138,7 @@ async fn test_kill_v2_authorizes_target() -> anyhow::Result<()> {
                 },
             };
             let response = actions
-                .do_action(KILL_QUERY_V2, &serde_json::to_vec(&request)?)
+                .do_action(KILL_QUERY, &serde_json::to_vec(&request)?)
                 .await;
             let expected = if expected == Ok(true) && kill_connection && by_query_id {
                 Err(ErrorCode::BAD_ARGUMENTS)

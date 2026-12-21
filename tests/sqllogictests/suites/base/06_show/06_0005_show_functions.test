@@ -27,9 +27,8 @@ SHOW FUNCTIONS LIKE 'sleep'
 sleep 0 (empty)
 
 query TBT
-SHOW FUNCTIONS WHERE name IN ('dict_get', 'nextval', 'read_file')
+SHOW FUNCTIONS WHERE name IN ('nextval', 'read_file')
 ----
-dict_get 0 (empty)
 nextval 0 (empty)
 read_file 0 (empty)
 

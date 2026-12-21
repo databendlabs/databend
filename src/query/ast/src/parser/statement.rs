@@ -1587,115 +1587,6 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
-    // DICTIONARY
-    let create_dictionary = map_res(
-        rule! {
-            CREATE ~ ( OR ~ ^REPLACE )? ~ DICTIONARY ~ ( IF ~ ^NOT ~ ^EXISTS )?
-            ~ #dot_separated_idents_1_to_3
-            ~ "(" ~ ^#comma_separated_list1(column_def) ~ ^")"
-            ~ PRIMARY ~ ^KEY  ~ ^#comma_separated_list1(ident)
-            ~ ^SOURCE ~ ^"(" ~ ^#ident ~ ^"("
-            ~ ( #table_option )?
-            ~ ^")" ~ ^")"
-            ~ ( COMMENT ~ ^#literal_string )?
-        },
-        |(
-            _,
-            opt_or_replace,
-            _,
-            opt_if_not_exists,
-            (catalog, database, dictionary_name),
-            _,
-            columns,
-            _,
-            _,
-            _,
-            primary_keys,
-            _,
-            _,
-            source_name,
-            _,
-            opt_source_options,
-            _,
-            _,
-            opt_comment,
-        )| {
-            let create_option =
-                parse_create_option(opt_or_replace.is_some(), opt_if_not_exists.is_some())?;
-            Ok(Statement::CreateDictionary(CreateDictionaryStmt {
-                create_option,
-                catalog,
-                database,
-                dictionary_name,
-                columns,
-                primary_keys,
-                source_name,
-                source_options: opt_source_options.unwrap_or_default(),
-                comment: opt_comment.map(|(_, comment)| comment),
-            }))
-        },
-    );
-    let drop_dictionary = map(
-        rule! {
-            DROP ~ DICTIONARY ~ ( IF ~ ^EXISTS )? ~ #dot_separated_idents_1_to_3
-        },
-        |(_, _, opt_if_exists, (catalog, database, dictionary_name))| {
-            Statement::DropDictionary(DropDictionaryStmt {
-                if_exists: opt_if_exists.is_some(),
-                catalog,
-                database,
-                dictionary_name,
-            })
-        },
-    );
-    let show_dictionaries = map(
-        rule! {
-            SHOW ~ DICTIONARIES ~ ((FROM|IN) ~ #ident)? ~ #show_limit?
-        },
-        |(_, _, db, limit)| {
-            let database = match db {
-                Some((_, d)) => Some(d),
-                _ => None,
-            };
-            Statement::ShowDictionaries(ShowDictionariesStmt { database, limit })
-        },
-    );
-    let show_create_dictionary = map(
-        rule! {
-            SHOW ~ CREATE ~ DICTIONARY ~ #dot_separated_idents_1_to_3
-        },
-        |(_, _, _, (catalog, database, dictionary_name))| {
-            Statement::ShowCreateDictionary(ShowCreateDictionaryStmt {
-                catalog,
-                database,
-                dictionary_name,
-            })
-        },
-    );
-    let rename_dictionary = map(
-        rule! {
-            RENAME ~ DICTIONARY ~ ( IF ~ ^EXISTS )? ~ #dot_separated_idents_1_to_3 ~ TO ~ #dot_separated_idents_1_to_3
-        },
-        |(
-            _,
-            _,
-            opt_if_exists,
-            (catalog, database, dictionary),
-            _,
-            (new_catalog, new_database, new_dictionary),
-        )| {
-            Statement::RenameDictionary(RenameDictionaryStmt {
-                if_exists: opt_if_exists.is_some(),
-                catalog,
-                database,
-                dictionary,
-                new_catalog,
-                new_database,
-                new_dictionary,
-            })
-        },
-    );
-
     let create_view = map_res(
         rule! {
             CREATE ~ ( OR ~ ^REPLACE )? ~ VIEW ~ ( IF ~ ^NOT ~ ^EXISTS )?
@@ -3297,9 +3188,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 | #show_virtual_columns : "`SHOW VIRTUAL COLUMNS FROM <table> [FROM|IN <catalog>.<database>] [<show_limit>]`"
             )
             | (
-                #show_dictionaries : "`SHOW DICTIONARIES [<show_option>, ...]`"
-                | #show_create_dictionary : "`SHOW CREATE DICTIONARY <dictionary_name> `"
-                | #show_users : "`SHOW USERS`"
+                #show_users : "`SHOW USERS`"
                 | #show_public_keys : "`SHOW PUBLIC KEYS FOR USER <user_name>`"
                 | #show_roles : "`SHOW ROLES`"
                 | #show_grants : "`SHOW GRANTS {FOR  { ROLE <role_name> | USER <user> }] | ON {DATABASE <db_name> | TABLE <db_name>.<table_name>} }`"
@@ -3439,7 +3328,6 @@ AS
                 | #create_share : "`CREATE [OR REPLACE] SHARE [IF NOT EXISTS] <name> [CONNECTION = <connection>] [COMMENT = '<string_literal>']`"
                 | #create_database : "`CREATE [OR REPLACE] DATABASE [IF NOT EXISTS] <database> [FROM SHARE <provider>.<share>] [ENGINE = <engine>]`"
                 | #create_table : "`CREATE [OR REPLACE] TABLE [IF NOT EXISTS] [<database>.]<table> [<source>] [<table_options>]`"
-                | #create_dictionary : "`CREATE [OR REPLACE] DICTIONARY [IF NOT EXISTS] <dictionary_name> [(<column>, ...)] PRIMARY KEY [<primary_key>, ...] SOURCE (<source_name> ([<source_options>])) [COMMENT <comment>] `"
                 | #create_view : "`CREATE [OR REPLACE] VIEW [IF NOT EXISTS] [<database>.]<view> [(<column>, ...)] AS SELECT ...`"
                 | #create_materialized_view : "`CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] [<database>.]<view> [(<column>, ...)] [CLUSTER BY [LINEAR] (...)] [COMMENT = '<string_literal>'] AS SELECT ...`"
                 | #create_table_index: "`CREATE [OR REPLACE] <index_type> INDEX [IF NOT EXISTS] <index> ON [<database>.]<table>(<column>, ...)`"
@@ -3490,7 +3378,6 @@ AS
                 | #drop_share : "`DROP SHARE [IF EXISTS] <name>`"
                 | #drop_database : "`DROP DATABASE [IF EXISTS] <database>`"
                 | #drop_table : "`DROP TABLE [IF EXISTS] [<database>.]<table>`"
-                | #drop_dictionary : "`DROP DICTIONARY [IF EXISTS] <dictionary_name>`"
                 | #drop_view : "`DROP VIEW [IF EXISTS] [<database>.]<view>`"
                 | #drop_materialized_view : "`DROP MATERIALIZED VIEW [IF EXISTS] [<database>.]<view>`"
                 | #drop_table_index: "`DROP <index_type> INDEX [IF EXISTS] <index> ON [<database>.]<table>`"
@@ -3553,7 +3440,6 @@ AS
             #rename_warehouse: "`RENAME WAREHOUSE <warehouse> TO <new_warehouse>`"
             | #rename_workload_group: "`RENAME WORKLOAD GROUP <old_name> TO <new_name>`"
             | #rename_table : "`RENAME TABLE [<database>.]<table> TO <new_table>`"
-            | #rename_dictionary: "`RENAME DICTIONARY [<database>.]<old_dict_name> TO <new_dict_name>`"
         ).parse(i),
         RESUME => rule!(#resume_warehouse: "`RESUME WAREHOUSE <warehouse>`").parse(i),
         SUSPEND => rule!(#suspend_warehouse: "`SUSPEND WAREHOUSE <warehouse>`").parse(i),

@@ -32,8 +32,6 @@ use super::settings_getter_setter::SpillFileFormat;
 static DEFAULT_SETTINGS: OnceLock<Arc<DefaultSettings>> = OnceLock::new();
 
 // Default value of cost factor settings
-#[allow(dead_code)]
-static COST_FACTOR_COMPUTE_PER_ROW: u64 = 1;
 static COST_FACTOR_HASH_TABLE_PER_ROW: u64 = 10;
 static COST_FACTOR_AGGREGATE_PER_ROW: u64 = 5;
 static COST_FACTOR_NETWORK_PER_ROW: u64 = 50;

@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use jwt_simple::prelude::Serialize;
 use log::info;
 use poem::IntoResponse;
 use poem::error::Result as PoemResult;
 use poem::web::Json;
+use serde::Serialize;
 
 use crate::servers::http::error::HttpErrorCode;
 use crate::servers::http::error::QueryError;

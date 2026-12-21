@@ -3176,27 +3176,6 @@ impl Debug for MetaConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
 #[serde(default)]
-pub struct LocalConfig {
-    // sql to run
-    #[clap(long, value_name = "VALUE", default_value = "SELECT 1")]
-    pub sql: String,
-
-    // name1=filepath1,name2=filepath2
-    #[clap(long, value_name = "VALUE", default_value = "")]
-    pub table: String,
-}
-
-impl Default for LocalConfig {
-    fn default() -> Self {
-        Self {
-            sql: "SELECT 1".to_string(),
-            table: "".to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
-#[serde(default)]
 pub struct CacheConfig {
     /// Deprecated, kept for backward compatibility: name `ownership` in `meta_service_caches`
     /// instead. When true, it enables [`MetaServiceCache::Ownership`] as that name does, and the

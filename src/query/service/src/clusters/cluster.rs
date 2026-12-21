@@ -892,7 +892,6 @@ impl ClusterDiscovery {
                 "storage_allow_insecure": cfg.storage.allow_insecure
             },
             "meta_config": {
-                "meta_embedded": cfg.meta.embedded_dir.is_empty(),
                 "meta_client_timeout": cfg.meta.client_timeout_in_second,
                 "rpc_client_timeout_secs": cfg.query.common.rpc_client_timeout_secs,
                 "endpoints": cfg.meta.endpoints,

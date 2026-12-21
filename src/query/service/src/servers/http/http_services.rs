@@ -22,57 +22,35 @@ use databend_common_http::HttpError;
 use databend_common_http::HttpShutdownHandler;
 use databend_common_http::TlsConfig;
 use databend_meta_client::types::anyerror::AnyError;
-use http::StatusCode;
 use log::info;
 use poem::Endpoint;
 use poem::EndpointExt;
-use poem::IntoResponse;
 use poem::Route;
 use poem::get;
 use poem::middleware::CatchPanic;
 use poem::middleware::NormalizePath;
 use poem::middleware::TrailingSlash;
 
-use super::v1::HttpQueryContext;
 use crate::servers::Server;
 use crate::servers::http::middleware::PanicHandler;
 use crate::servers::http::middleware::json_response;
 use crate::servers::http::v1::query_route;
 
-#[derive(Copy, Clone)]
-pub enum HttpHandlerKind {
-    Query,
-}
-
-impl HttpHandlerKind {
-    pub fn usage(&self, sock: SocketAddr) -> String {
-        match self {
-            HttpHandlerKind::Query => {
-                format!(
-                    r#" curl -u${{USER}} -p${{PASSWORD}}: --request POST '{:?}/v1/query/' --header 'Content-Type: application/json' --data-raw '{{"sql": "SELECT avg(number) FROM numbers(100000000)"}}'
-"#,
-                    sock,
-                )
-            }
-        }
-    }
-}
-
 pub struct HttpHandler {
     shutdown_handler: HttpShutdownHandler,
-    kind: HttpHandlerKind,
-}
-
-#[poem::handler]
-#[async_backtrace::framed]
-pub async fn verify_handler(_ctx: &HttpQueryContext) -> poem::Result<impl IntoResponse> {
-    Ok(StatusCode::OK)
 }
 
 impl HttpHandler {
-    pub fn create(kind: HttpHandlerKind) -> Box<dyn Server> {
+    pub fn usage(sock: SocketAddr) -> String {
+        format!(
+            r#" curl -u${{USER}} -p${{PASSWORD}}: --request POST '{:?}/v1/query/' --header 'Content-Type: application/json' --data-raw '{{"sql": "SELECT avg(number) FROM numbers(100000000)"}}'
+"#,
+            sock,
+        )
+    }
+
+    pub fn create() -> Box<dyn Server> {
         Box::new(HttpHandler {
-            kind,
             shutdown_handler: HttpShutdownHandler::create("http handler".to_string()),
         })
     }
@@ -82,18 +60,14 @@ impl HttpHandler {
     async fn build_router(&self, sock: SocketAddr) -> impl Endpoint + use<> {
         let ep_usage = Route::new().at(
             "/",
-            get(poem::endpoint::make_sync(move |_| {
-                HttpHandlerKind::Query.usage(sock)
-            })),
+            get(poem::endpoint::make_sync(move |_| HttpHandler::usage(sock))),
         );
         let ep_health = Route::new().at("/", get(poem::endpoint::make_sync(move |_| "ok")));
 
-        let ep = match self.kind {
-            HttpHandlerKind::Query => Route::new()
-                .at("/", ep_usage)
-                .nest("/health", ep_health)
-                .nest("/v1", query_route()),
-        };
+        let ep = Route::new()
+            .at("/", ep_usage)
+            .nest("/health", ep_health)
+            .nest("/v1", query_route());
         ep.with(NormalizePath::new(TrailingSlash::Trim))
             .with(CatchPanic::new().with_handler(PanicHandler::new()))
             .around(json_response)

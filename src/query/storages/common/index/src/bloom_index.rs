@@ -825,9 +825,6 @@ impl BloomIndex {
     pub fn build_filter_bloom_name(version: u64, field: &TableField) -> Result<String> {
         let index_version = BlockBloomFilterIndexVersion::try_from(version)?;
         match index_version {
-            BlockBloomFilterIndexVersion::V0(_) => Err(ErrorCode::DeprecatedIndexFormat(
-                "bloom filter index version(v0) is deprecated",
-            )),
             BlockBloomFilterIndexVersion::V2(_) | BlockBloomFilterIndexVersion::V3(_) => {
                 Ok(format!("Bloom({})", field.name()))
             }

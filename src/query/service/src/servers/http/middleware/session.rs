@@ -69,7 +69,6 @@ use uuid::Uuid;
 use crate::auth::AuthMgr;
 use crate::auth::Credential;
 use crate::clusters::ClusterDiscovery;
-use crate::servers::HttpHandlerKind;
 use crate::servers::http::error::HttpErrorCode;
 use crate::servers::http::error::JsonErrorOnly;
 use crate::servers::http::error::QueryError;
@@ -121,16 +120,14 @@ impl EndpointKind {
 }
 
 pub struct HTTPSessionMiddleware {
-    pub kind: HttpHandlerKind,
     pub endpoint_kind: EndpointKind,
     pub auth_manager: Arc<AuthMgr>,
 }
 
 impl HTTPSessionMiddleware {
-    pub fn create(kind: HttpHandlerKind, endpoint_kind: EndpointKind) -> HTTPSessionMiddleware {
+    pub fn create(endpoint_kind: EndpointKind) -> HTTPSessionMiddleware {
         let auth_manager = AuthMgr::instance();
         HTTPSessionMiddleware {
-            kind,
             endpoint_kind,
             auth_manager,
         }
@@ -168,11 +165,7 @@ fn extract_baggage_from_headers(headers: &HeaderMap) -> Option<Vec<(String, Stri
     Some(result)
 }
 
-fn get_credential(
-    req: &Request,
-    _kind: HttpHandlerKind,
-    endpoint_kind: EndpointKind,
-) -> Result<Credential> {
+fn get_credential(req: &Request, endpoint_kind: EndpointKind) -> Result<Credential> {
     if matches!(endpoint_kind, EndpointKind::NoAuth) {
         return Ok(Credential::NoNeed);
     }
@@ -310,7 +303,6 @@ impl<E: Endpoint> Middleware<E> for HTTPSessionMiddleware {
     fn transform(&self, ep: E) -> Self::Output {
         HTTPSessionEndpoint {
             ep,
-            kind: self.kind,
             endpoint_kind: self.endpoint_kind,
             auth_manager: self.auth_manager.clone(),
         }
@@ -319,7 +311,6 @@ impl<E: Endpoint> Middleware<E> for HTTPSessionMiddleware {
 
 pub struct HTTPSessionEndpoint<E> {
     ep: E,
-    pub kind: HttpHandlerKind,
     pub endpoint_kind: EndpointKind,
     pub auth_manager: Arc<AuthMgr>,
 }
@@ -371,7 +362,7 @@ impl<E> HTTPSessionEndpoint<E> {
 
         login_history.user_agent = user_agent.clone().unwrap_or_default();
 
-        let credential = get_credential(req, self.kind, self.endpoint_kind)?;
+        let credential = get_credential(req, self.endpoint_kind)?;
         login_history.auth_type = credential.type_name();
 
         // Extract and record username from credential before authenticate

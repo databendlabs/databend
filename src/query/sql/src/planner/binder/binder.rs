@@ -444,14 +444,6 @@ impl Binder {
             }
             Statement::AnalyzeTable(stmt) => self.bind_analyze_table(stmt).await?,
             Statement::ExistsTable(stmt) => self.bind_exists_table(stmt).await?,
-            // Dictionaries
-            Statement::CreateDictionary(stmt) => self.bind_create_dictionary(stmt).await?,
-            Statement::DropDictionary(stmt) => self.bind_drop_dictionary(stmt).await?,
-            Statement::ShowCreateDictionary(stmt) => self.bind_show_create_dictionary(stmt).await?,
-            Statement::ShowDictionaries(stmt) => {
-                self.bind_show_dictionaries(bind_context, stmt).await?
-            }
-            Statement::RenameDictionary(stmt) => self.bind_rename_dictionary(stmt).await?,
             // Views
             Statement::CreateView(stmt) => self.bind_create_view(stmt).await?,
             Statement::AlterView(stmt) => self.bind_alter_view(stmt).await?,

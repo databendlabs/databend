@@ -432,18 +432,6 @@ impl From<ErrorCode> for tonic::Status {
     }
 }
 
-impl From<sqlx::Error> for ErrorCode {
-    fn from(error: sqlx::Error) -> Self {
-        ErrorCode::DictionarySourceError(format!("Dictionary Sqlx Error, cause: {}", error))
-    }
-}
-
-impl From<redis::RedisError> for ErrorCode {
-    fn from(error: redis::RedisError) -> Self {
-        ErrorCode::DictionarySourceError(format!("Dictionary Redis Error, cause: {}", error))
-    }
-}
-
 impl From<tokio::task::JoinError> for ErrorCode {
     fn from(error: tokio::task::JoinError) -> Self {
         if error.is_panic() {

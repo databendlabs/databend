@@ -23,7 +23,6 @@ mod statement_settings;
 mod table_maintenance;
 
 pub mod binder;
-pub mod dataframe;
 mod execution;
 mod expression;
 pub mod optimizer;

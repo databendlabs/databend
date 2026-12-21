@@ -1,7 +1,6 @@
 """Databend Test Helper
 
-A Python library for starting and stopping Databend processes during testing.
-Provides utilities for managing databend-meta and databend-query instances.
+Python utilities for starting, configuring, and stopping local databend-meta clusters.
 """
 
 from importlib import import_module
@@ -14,12 +13,6 @@ except PackageNotFoundError:
     __version__ = "0.0.0+uninstalled"
 
 _EXPORTS = {
-    "DatabendMeta": ".meta",
-    "DatabendQuery": ".query",
-    "ProgressReporter": ".progress",
-    "MetaCluster": ".meta_cluster",
-    "QueryCluster": ".query_cluster",
-    "DatabendCluster": ".cluster",
     "LocalMetaCluster": ".local_meta_cluster",
     "LocalMetaNode": ".local_meta_cluster",
     "MetaNodePorts": ".local_meta_cluster",
@@ -29,8 +22,6 @@ _EXPORTS = {
     "MetaClientProfile": ".meta_config",
     "write_password_file": ".meta_config",
     "render_meta_config": ".meta_config",
-    "MetaArgs": ".args",
-    "QueryArgs": ".args",
 }
 
 __all__ = list(_EXPORTS)

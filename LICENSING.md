@@ -8,7 +8,6 @@ and unlocked with a paid license key. Only the following directories and files a
 ```
 src/binaries/query/ee_main.rs
 src/meta/binaries/meta/ee_main.rs
-src/meta/ee/
 src/query/ee/
 src/bendsave/
 ```

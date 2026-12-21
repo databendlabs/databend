@@ -50,7 +50,6 @@ use databend_common_sql::IndexType;
 use opendal::Buffer;
 use parking_lot::Mutex;
 
-use super::block_format::FuseParquetBlockFormat;
 use super::read_block_context::ReadBlockContext;
 use super::read_state::BloomRuntimeFilterRef;
 use super::read_state::RuntimeFilterPredicateRef;
@@ -264,14 +263,12 @@ impl TwoPhaseRfPlan {
             ctx.clone(),
             FuseStorageFormat::Parquet,
             rf_reader.read_context(),
-            FuseParquetBlockFormat::create(),
             Arc::new(None),
         )?;
         let remain_read_ctx = ReadBlockContext::create(
             ctx.clone(),
             FuseStorageFormat::Parquet,
             remain_reader.read_context(),
-            FuseParquetBlockFormat::create(),
             read_block_context.virtual_reader(),
         )?;
         let rf_field_levels = rf_reader.field_levels_cache();
