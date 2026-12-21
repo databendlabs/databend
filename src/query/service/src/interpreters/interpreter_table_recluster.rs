@@ -632,6 +632,7 @@ impl ReclusterTableInterpreter {
             snapshot,
             claim_manager.is_some(),
             linear_final_carry.is_index_merge_disabled(),
+            linear_final_carry.is_lineage_disabled(),
         )?;
         physical_plan.adjust_plan_id(&mut 0);
         if self.plan.is_final && self.ctx.get_cluster().nodes.len() > 1 {
@@ -849,6 +850,7 @@ impl ReclusterTableInterpreter {
         snapshot: Arc<TableSnapshot>,
         acquire_commit_lock: bool,
         disable_index_merge: bool,
+        disable_lineage_gather: bool,
     ) -> Result<PhysicalPlan> {
         let table_meta_timestamps = self
             .ctx
@@ -879,6 +881,7 @@ impl ReclusterTableInterpreter {
                     table_meta_timestamps,
                     table_info: table_info.clone(),
                     meta: PhysicalPlanMeta::new("Recluster"),
+                    lineage_disabled: disable_lineage_gather,
                 });
                 (
                     plan,

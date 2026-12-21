@@ -103,6 +103,10 @@ pub struct Recluster {
     pub task_batches: Option<Vec<Vec<usize>>>,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// Set after a `RECLUSTER_LINEAGE_FALLBACK` error of this statement: MergeBlocks tasks
+    /// use the other merge paths instead of the lineage gather.
+    #[serde(default)]
+    pub lineage_disabled: bool,
 }
 
 #[typetag::serde]
@@ -126,6 +130,7 @@ impl IPhysicalPlan for Recluster {
             task_batches: self.task_batches.clone(),
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
+            lineage_disabled: self.lineage_disabled,
         })
     }
 
@@ -336,6 +341,7 @@ impl Recluster {
         // re-aggregation need the other merge paths.
         let lineage_keys = (task.kind == ReclusterTaskKind::MergeBlocks
             && !multiway_merge
+            && !self.lineage_disabled
             && settings.get_enable_recluster_lineage_gather()?
             && matches!(table.get_storage_format(), FuseStorageFormat::Parquet)
             && cluster_stats_gen.is_linear()
@@ -1087,6 +1093,7 @@ mod tests {
                 task_batches: Some(vec![(0..task_count).rev().collect()]),
                 table_info: table.get_table_info().clone(),
                 table_meta_timestamps,
+                lineage_disabled: false,
             };
 
             // Placement already checked the coordinator's input bound. A smaller
