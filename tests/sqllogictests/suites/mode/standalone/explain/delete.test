@@ -123,8 +123,8 @@ CommitSink
             ├── apply join filters: [#0]
             └── estimated rows: 3.50
 
-# On a change tracking table, the scan of a DELETE outputs no stream column: the DELETE
-# computes them when it rewrites a block.
+# On a change tracking table, the scan of a copy-on-write DELETE outputs no stream column: the
+# DELETE computes them when it rewrites a block.
 statement ok
 create or replace table t_ct(a int) change_tracking = true
 

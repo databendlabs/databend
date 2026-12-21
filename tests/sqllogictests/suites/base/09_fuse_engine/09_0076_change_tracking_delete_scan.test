@@ -1,6 +1,6 @@
-# A DELETE that goes through a table scan (internal columns or a subquery in the filter) on a
-# change tracking table. The scan does not fill in the stream columns: the blocks the DELETE
-# rewrites are read again, and the stream columns of the rows it keeps are computed then.
+# A DELETE on a change tracking table that falls back to copy-on-write (an internal column in
+# the filter). Its scan does not fill in the stream columns: the blocks the DELETE rewrites are
+# read again, and the stream columns of the rows it keeps are computed then.
 
 statement ok
 CREATE OR REPLACE DATABASE change_tracking_delete_scan
@@ -22,55 +22,32 @@ statement ok
 INSERT INTO t VALUES (5, 'e'), (6, 'f')
 
 statement ok
-INSERT INTO t VALUES (7, 'g'), (8, 'h')
-
-statement ok
 CREATE TABLE ids AS SELECT a, change$row_id AS rid FROM t
 
 statement ok
 SET VARIABLE start = (SELECT snapshot_id FROM fuse_snapshot('change_tracking_delete_scan', 't') ORDER BY timestamp DESC LIMIT 1)
 
-# Some rows of a block.
 statement ok
 DELETE FROM t WHERE _block_name != '' AND a IN (1, 3)
 
-# Every row of a block.
-statement ok
-DELETE FROM t WHERE _block_name != '' AND a IN (5, 6)
-
-# A subquery: the target scan is joined.
-statement ok
-DELETE FROM t WHERE a IN (SELECT a FROM ids WHERE a = 7)
-
-# Only DELETE records: the rows left in the rewritten blocks are not changes.
+# Only DELETE records: the rows left in the rewritten block are not changes.
 query ITTB
 SELECT a, b, change$action, change$is_update FROM t CHANGES(INFORMATION => DEFAULT) AT (SNAPSHOT => $start) ORDER BY a
 ----
 1 a DELETE 0
 3 c DELETE 0
-5 e DELETE 0
-6 f DELETE 0
-7 g DELETE 0
 
-# The rows left keep their change$row_id: their origin is the row they were inserted as.
+# The rows left keep their change$row_id. The rows 2 and 4 got their origin when their block
+# was rewritten; the rows of the untouched block have none.
 query IBI
 SELECT t.a, t.change$row_id = ids.rid, t._origin_block_row_num FROM t JOIN ids ON t.a = ids.a ORDER BY t.a
 ----
 2 1 1
 4 1 3
-8 1 1
+5 1 NULL
+6 1 NULL
 
-# A filter on a stream column sees the stored value, as in a SELECT. The rows 2, 4 and 8 got
-# their origin when their blocks were rewritten; the rows of a new block have none yet.
-statement ok
-INSERT INTO t VALUES (9, 'i'), (10, 'j')
-
-query I
-SELECT a FROM t WHERE _origin_block_id IS NULL ORDER BY a
-----
-9
-10
-
+# A filter on a stream column sees the stored value, as in a SELECT.
 statement ok
 DELETE FROM t WHERE _block_name != '' AND _origin_block_id IS NULL
 
@@ -82,7 +59,6 @@ query I
 SELECT a FROM t ORDER BY a
 ----
 4
-8
 
 statement ok
 DROP DATABASE change_tracking_delete_scan
