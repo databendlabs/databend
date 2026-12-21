@@ -49,6 +49,7 @@ fn test_v118_webhdfs_add_user_name() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "webhdfs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Webhdfs(StorageWebhdfsConfig {
                 disable_list_batch: true,

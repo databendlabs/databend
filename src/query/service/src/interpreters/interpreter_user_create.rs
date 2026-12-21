@@ -97,6 +97,7 @@ impl Interpreter for CreateUserInterpreter {
 
                 created_on: now,
                 update_on: now,
+                stage_id: None,
             };
             if let Some(role) = user_info.option.default_role() {
                 user_mgr.get_role(&tenant, role.clone()).await?;

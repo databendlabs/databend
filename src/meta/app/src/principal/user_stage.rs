@@ -25,6 +25,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_io::constants::NAN_BYTES_SNAKE;
 use databend_common_io::escape_string;
+use uuid::Uuid;
 
 use crate::principal::FileFormatParams;
 use crate::principal::UserIdentity;
@@ -444,6 +445,8 @@ pub struct CopyOptions {
 pub struct StageInfo {
     pub stage_name: String,
     pub stage_type: StageType,
+    /// Instance ID copied from UserInfo for an in-memory user stage.
+    pub user_stage_id: Option<Uuid>,
     pub stage_params: StageParams,
     /// Runtime flag to allow ambient credential chain usage for stage operators.
     ///
@@ -483,10 +486,11 @@ impl StageInfo {
     }
 
     /// Create a new user stage.
-    pub fn new_user_stage(user: &str) -> StageInfo {
+    pub fn new_user_stage(user: &str, stage_id: Option<Uuid>) -> StageInfo {
         StageInfo {
             stage_name: user.to_string(),
             stage_type: StageType::User,
+            user_stage_id: stage_id,
             ..Default::default()
         }
     }
@@ -522,7 +526,11 @@ impl StageInfo {
                 unreachable!("stage_prefix should never be called on external stage, must be a bug")
             }
             StageType::Internal => format!("/stage/internal/{}/", self.stage_name),
-            StageType::User => format!("/stage/user/{}/", self.stage_name),
+            StageType::User => match self.user_stage_id {
+                // Keep this outside /stage/, where a legacy named stage can own any directory.
+                Some(id) => format!("/user_stage/{id}/"),
+                None => format!("/stage/user/{}/", self.stage_name),
+            },
         }
     }
 }

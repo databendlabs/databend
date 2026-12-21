@@ -24,6 +24,7 @@ use enumflags2::BitFlags;
 use enumflags2::bitflags;
 use serde::Deserialize;
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::principal::AuthInfo;
 use crate::principal::BUILTIN_ROLE_ACCOUNT_ADMIN;
@@ -66,6 +67,9 @@ pub struct UserInfo {
 
     pub created_on: DateTime<Utc>,
     pub update_on: DateTime<Utc>,
+
+    /// Immutable user-stage instance ID. None denotes the legacy name-based layout.
+    pub stage_id: Option<Uuid>,
 }
 
 impl UserInfo {
@@ -89,6 +93,7 @@ impl UserInfo {
             lockout_time: None,
             created_on: now,
             update_on: now,
+            stage_id: None,
         }
     }
 

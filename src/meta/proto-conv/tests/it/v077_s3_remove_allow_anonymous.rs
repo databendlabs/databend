@@ -47,6 +47,7 @@ fn test_v077_s3_remove_allow_anonymous() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "s3://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::LegacyInternal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::S3(StorageS3Config {
                 bucket: "test".to_string(),

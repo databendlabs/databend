@@ -89,6 +89,7 @@ fn test_user_stage_webhdfs_v30() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "webhdfs://path/to/stage/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Webhdfs(mt::storage::StorageWebhdfsConfig {
                 endpoint_url: "https://webhdfs.example.com".to_string(),
@@ -140,6 +141,7 @@ fn test_user_stage_fs_v22() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::LegacyInternal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Fs(mt::storage::StorageFsConfig {
                 root: "/dir/to/files".to_string(),
@@ -185,6 +187,7 @@ fn test_user_stage_fs_v21() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::LegacyInternal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Fs(mt::storage::StorageFsConfig {
                 root: "/dir/to/files".to_string(),
@@ -229,6 +232,7 @@ fn test_user_stage_fs_v20() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::LegacyInternal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Fs(mt::storage::StorageFsConfig {
                 root: "/dir/to/files".to_string(),
@@ -274,6 +278,7 @@ fn test_user_stage_fs_v16() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::LegacyInternal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Fs(mt::storage::StorageFsConfig {
                 root: "/dir/to/files".to_string(),
@@ -325,6 +330,7 @@ fn test_user_stage_s3_v16() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "s3://mybucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::S3(mt::storage::StorageS3Config {
                 bucket: "mybucket".to_string(),
@@ -379,6 +385,7 @@ fn test_user_stage_gcs_v16() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "gcs://my_bucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Gcs(mt::storage::StorageGcsConfig {
                 endpoint_url: "https://storage.googleapis.com".to_string(),
@@ -432,6 +439,7 @@ fn test_user_stage_oss_v16() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "oss://my_bucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Oss(mt::storage::StorageOssConfig {
                 endpoint_url: "https://oss-cn-litang.example.com".to_string(),
@@ -492,6 +500,7 @@ fn test_user_stage_oss_v13() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "oss://my_bucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Oss(mt::storage::StorageOssConfig {
                 endpoint_url: "https://oss-cn-litang.example.com".to_string(),
@@ -548,6 +557,7 @@ fn test_user_stage_s3_v11() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "s3://mybucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::S3(mt::storage::StorageS3Config {
                 bucket: "mybucket".to_string(),
@@ -603,6 +613,7 @@ fn test_user_stage_s3_v8() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "s3://mybucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::S3(mt::storage::StorageS3Config {
                 bucket: "mybucket".to_string(),
@@ -653,6 +664,7 @@ fn test_user_stage_fs_v6() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::LegacyInternal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Fs(mt::storage::StorageFsConfig {
                 root: "/dir/to/files".to_string(),
@@ -703,6 +715,7 @@ fn test_user_stage_s3_v6() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "s3://mybucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::S3(mt::storage::StorageS3Config {
                 bucket: "mybucket".to_string(),
@@ -756,6 +769,7 @@ fn test_user_stage_gcs_v6() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "gcs://my_bucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Gcs(mt::storage::StorageGcsConfig {
                 endpoint_url: "https://storage.googleapis.com".to_string(),
@@ -805,6 +819,7 @@ fn test_user_stage_fs_v4() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::LegacyInternal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Fs(mt::storage::StorageFsConfig {
                 root: "/dir/to/files".to_string(),
@@ -855,6 +870,7 @@ fn test_user_stage_s3_v4() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "s3://mybucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::S3(mt::storage::StorageS3Config {
                 bucket: "mybucket".to_string(),
@@ -907,6 +923,7 @@ fn test_user_stage_gcs_v4() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "gcs://my_bucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Gcs(mt::storage::StorageGcsConfig {
                 endpoint_url: "https://storage.googleapis.com".to_string(),
@@ -959,6 +976,7 @@ fn test_user_stage_s3_v1() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "s3://mybucket/data/files".to_string(),
         stage_type: mt::principal::StageType::External,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::S3(mt::storage::StorageS3Config {
                 bucket: "mybucket".to_string(),
@@ -1011,6 +1029,7 @@ fn test_internal_stage_v17() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "fs://dir/to/files".to_string(),
         stage_type: mt::principal::StageType::Internal,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Fs(mt::storage::StorageFsConfig {
                 root: "/dir/to/files".to_string(),
@@ -1057,6 +1076,7 @@ fn test_user_stage_v19() -> anyhow::Result<()> {
     let want = mt::principal::StageInfo {
         stage_name: "root".to_string(),
         stage_type: mt::principal::StageType::User,
+        user_stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: mt::storage::StorageParams::Fs(mt::storage::StorageFsConfig {
                 root: "/dir/to/files".to_string(),
