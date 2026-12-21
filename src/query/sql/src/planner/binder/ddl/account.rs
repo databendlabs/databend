@@ -47,10 +47,12 @@ use databend_common_meta_app::principal::PublicKeyEntry;
 use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserOption;
 use databend_common_meta_app::principal::UserPrivilegeSet;
+use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::principal::normalize_public_key;
 use databend_common_meta_app::row_access_policy::RowAccessPolicyNameIdent;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_users::UserApiProvider;
+use databend_common_users::role_util::privilege_denied;
 use databend_common_users::validate_public_key_pem;
 
 use crate::BindContext;
@@ -489,12 +491,44 @@ impl Binder {
             user_options,
         } = stmt;
 
+        let current_user = self.ctx.get_current_user()?.identity();
         let user_identity = if let Some(user) = user {
             UserIdentity::from(user.clone())
         } else {
             // None means current user
-            self.ctx.get_current_user()?.identity()
+            current_user.clone()
         };
+
+        // Altering another user requires ALTER on *.*. Check it before the target is read: the
+        // rest of the binding validates the statement against the target's stored state.
+        // Altering oneself is checked in `PrivilegeAccess`, which lets a user change their own
+        // password without any privilege.
+        if user_identity != current_user {
+            if let Err(err) = self
+                .ctx
+                .validate_privilege(&GrantObject::Global, UserPrivilegeType::Alter, false)
+                .await
+            {
+                if err.code() != ErrorCode::PERMISSION_DENIED {
+                    return Err(err);
+                }
+                let roles_name = self
+                    .ctx
+                    .get_all_effective_roles()
+                    .await?
+                    .iter()
+                    .map(|r| r.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                return Err(privilege_denied(
+                    &UserPrivilegeType::Alter,
+                    &GrantObject::Global,
+                    &current_user,
+                    &roles_name,
+                ));
+            }
+        }
+
         let user_api = UserApiProvider::instance();
         if user_api
             .get_configured_user(&user_identity.username)
