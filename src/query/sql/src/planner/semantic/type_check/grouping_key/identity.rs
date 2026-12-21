@@ -285,7 +285,6 @@ impl GroupingKeyIdentities {
 fn async_function_tag(function: &CoreAsyncFunction<'_>) -> String {
     match function {
         CoreAsyncFunction::NextVal { sequence } => format!("nextval/{sequence}"),
-        CoreAsyncFunction::DictGet(function) => format!("dict_get/{}", function.dictionary),
         CoreAsyncFunction::ReadFile(function) => {
             format!("read_file/{}", function.stage.is_some())
         }
@@ -342,7 +341,6 @@ fn describe_out_of_domain(expr: &CoreExpr<'_>) -> String {
         CoreExpr::AsyncFunction { function, .. } => {
             let name = match function {
                 CoreAsyncFunction::NextVal { .. } => "nextval",
-                CoreAsyncFunction::DictGet(_) => "dict_get",
                 CoreAsyncFunction::ReadFile(_) => "read_file",
                 CoreAsyncFunction::Sleep(_) => "sleep",
             };

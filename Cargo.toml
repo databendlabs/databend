@@ -17,7 +17,6 @@ members = [
     "src/meta/plugins/cache",
     "src/meta/cli-config",
     "src/meta/control",
-    "src/meta/ee",
     "src/meta/admin",
     "src/meta/process",
     "src/meta/proto-conv",
@@ -44,7 +43,6 @@ default-members = [
     "src/meta/plugins/cache",
     "src/meta/cli-config",
     "src/meta/control",
-    "src/meta/ee",
     "src/meta/admin",
     "src/meta/process",
     "src/meta/proto-conv",
@@ -403,7 +401,6 @@ rand = { version = "0.8.5", features = ["small_rng", "serde1"] }
 rand_distr = "0.4.3"
 rayon = "1.9.0"
 recursive = "0.1.1"
-redis = { version = "0.27.5", features = ["tokio-comp", "connection-manager"] }
 regex = "1.8.1"
 regex-syntax = "0.8"
 reqsign = { version = "0.16.5", default-features = false, features = ["services-aws"] }
@@ -447,7 +444,6 @@ smallvec = "1.13.2"
 snailquote = "0.3.1"
 snap = "1"
 socket2 = "0.5.3"
-sqlx = { version = "0.8", default-features = false, features = ["mysql", "runtime-tokio"] }
 stacker = "0.1.21"
 state = "0.6.0"
 strength_reduce = "0.2.4"

@@ -22,7 +22,6 @@ use itertools::Either;
 use zerocopy::IntoBytes as AsBytes;
 use zerocopy::little_endian::U64 as LittleU64;
 
-use super::GraphLinks;
 use super::GraphLinksFormat;
 use super::header::HEADER_VERSION_COMPRESSED;
 use super::header::HeaderCompressed;
@@ -31,10 +30,8 @@ use crate::hnsw_index::common::bitpacking::packed_bits;
 use crate::hnsw_index::common::bitpacking_links::MIN_BITS_PER_VALUE;
 use crate::hnsw_index::common::bitpacking_links::pack_links;
 use crate::hnsw_index::common::bitpacking_ordered;
-use crate::hnsw_index::common::hugepage::HugePageBytes;
 use crate::hnsw_index::common::types::PointOffsetType;
 use crate::hnsw_index::common::zeros::WriteZerosExt;
-use crate::hnsw_index::graph_links::GraphLinksView;
 
 pub struct GraphLinksSerializer {
     m: usize,
@@ -145,37 +142,6 @@ impl GraphLinksSerializer {
             reindex,
             level_offsets,
         }
-    }
-
-    pub fn to_graph_links_ram(&self) -> GraphLinks {
-        let format = match &self.kind {
-            Kind::Uncompressed { .. } => GraphLinksFormat::Plain,
-            Kind::Compressed { .. } => GraphLinksFormat::Compressed,
-        };
-
-        let size = self.level_offsets.as_bytes().len()
-            + self.reindex.as_bytes().len()
-            + self.links.len()
-            + (match &self.kind {
-                Kind::Uncompressed {
-                    offsets_padding: padding,
-                    offsets,
-                } => size_of::<HeaderPlain>() + padding + offsets.as_bytes().len(),
-                Kind::Compressed {
-                    compressed_offsets,
-                    offsets_parameters: _,
-                } => size_of::<HeaderCompressed>() + compressed_offsets.len(),
-            });
-
-        let mut data = Vec::with_capacity(size);
-        // Unwrap should be the safe as `impl Write` for `Vec` never fails.
-        self.serialize_to_writer(&mut data).unwrap();
-        debug_assert_eq!(data.len(), size);
-        // Unwrap should be safe as we just created the data.
-        GraphLinks::try_new(HugePageBytes::from_slice(&data), |x| {
-            GraphLinksView::load(x, format)
-        })
-        .unwrap()
     }
 
     pub(crate) fn serialize_to_writer(&self, writer: &mut impl Write) -> std::io::Result<()> {

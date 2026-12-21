@@ -483,18 +483,12 @@ def sqllogic_hook(session):
         ("prepare", "tpch"),
         ("prepare", "tpcds"),
         ("prepare", "stage"),
-        ("prepare", "dictionaries"),
-        ("cleanup", "dictionaries"),
     }
     if tuple(session.posargs) not in valid_hooks:
-        session.error(
-            "valid hooks: prepare <tpch|tpcds|stage|dictionaries>; "
-            "cleanup dictionaries"
-        )
-    if session.posargs[1] != "dictionaries":
-        session.install(f"databend-driver=={PYTHON_DRIVER_PINNED[0]}")
-        if session.posargs[1] in {"tpch", "tpcds"}:
-            session.install(f"duckdb=={SQLLOGIC_DUCKDB_VERSION}")
+        session.error("valid hooks: prepare <tpch|tpcds|stage>")
+    session.install(f"databend-driver=={PYTHON_DRIVER_PINNED[0]}")
+    if session.posargs[1] in {"tpch", "tpcds"}:
+        session.install(f"duckdb=={SQLLOGIC_DUCKDB_VERSION}")
     session.run(
         "python",
         str(Path(__file__).parent / "sqllogic" / "hooks.py"),

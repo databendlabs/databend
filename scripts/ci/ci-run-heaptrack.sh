@@ -10,7 +10,8 @@ cd "$SCRIPT_PATH/../../" || exit 1
 usage() {
 	cat <<'USAGE'
 Usage:
-  make heaptrack
+  make heaptrack-meta
+  make heaptrack-query
 
 Environment variables:
   HEAPTRACK_TARGET            Target to profile: meta|query. Default: meta
@@ -41,8 +42,8 @@ Notes:
   <output>.raw.zst
 
 Examples:
-  make heaptrack
-  HEAPTRACK_TARGET=query make heaptrack
+  make heaptrack-meta
+  make heaptrack-query
 USAGE
 }
 

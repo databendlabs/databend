@@ -18,7 +18,6 @@ mod column;
 mod connection;
 mod data_mask;
 pub mod database;
-mod dictionary;
 mod dynamic_table;
 pub(crate) mod index;
 pub(crate) mod materialized_view;

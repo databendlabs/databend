@@ -69,7 +69,6 @@ opendal = { workspace = true }
 parking_lot = { workspace = true }
 prqlc = { workspace = true }
 recursive = { workspace = true }
-regex = { workspace = true }
 roaring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

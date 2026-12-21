@@ -266,19 +266,6 @@ impl TableMetaLocationGenerator {
         )
     }
 
-    pub fn block_vector_index_location(&self) -> Location {
-        let uuid = Uuid::now_v7();
-        (
-            format!(
-                "{}{}_v{}.parquet",
-                self.block_vector_index_prefix(),
-                uuid.as_simple(),
-                BlockFilter::VERSION,
-            ),
-            BlockFilter::VERSION,
-        )
-    }
-
     pub fn block_spatial_index_location(
         &self,
         table_meta_timestamps: TableMetaTimestamps,
@@ -441,14 +428,6 @@ impl TableMetaLocationGenerator {
             .find(|(suffix, _)| table_statistics_location.as_ref().ends_with(suffix))
             .map(|(_, version)| *version)
             .unwrap_or(SNAPSHOT_STATISTICS_V4.version())
-    }
-
-    pub fn gen_agg_index_location_from_block_location(loc: &str, index_id: u64) -> String {
-        let splits = loc.split('/').collect::<Vec<_>>();
-        let len = splits.len();
-        let prefix = splits[..len - 2].join("/");
-        let block_name = trim_object_prefix(splits[len - 1]);
-        format!("{prefix}/{FUSE_TBL_AGG_INDEX_PREFIX}/{index_id}/{block_name}")
     }
 
     pub fn agg_index_location_prefix(&self) -> &str {

@@ -354,17 +354,8 @@ impl Settings {
         })
     }
 
-    // Get storage read buffer size.
-    pub fn get_storage_read_buffer_size(&self) -> Result<u64> {
-        self.try_get_u64("storage_read_buffer_size")
-    }
-
     pub fn get_input_read_buffer_size(&self) -> Result<u64> {
         self.try_get_u64("input_read_buffer_size")
-    }
-
-    pub fn get_enable_new_copy_for_text_formats(&self) -> Result<u64> {
-        self.try_get_u64("enable_new_copy_for_text_formats")
     }
 
     pub fn get_enable_purge_duplicated_files_in_copy(&self) -> Result<bool> {
@@ -497,10 +488,6 @@ impl Settings {
         Ok(self.try_get_u64("inlist_to_join_threshold")? as usize)
     }
 
-    pub fn get_bloom_runtime_filter(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_bloom_runtime_filter")? != 0)
-    }
-
     pub fn get_enable_join_runtime_filter(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_join_runtime_filter")? != 0)
     }
@@ -549,10 +536,6 @@ impl Settings {
         Ok(self.try_get_u64("max_cte_recursive_depth")? as usize)
     }
 
-    pub fn get_enable_materialized_cte(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_materialized_cte")? != 0)
-    }
-
     pub fn get_sql_dialect(&self) -> Result<Dialect> {
         match self.try_get_string("sql_dialect")?.to_lowercase().as_str() {
             "hive" => Ok(Dialect::Hive),
@@ -565,21 +548,6 @@ impl Settings {
 
     pub fn get_date_format_style(&self) -> Result<String> {
         Ok(self.try_get_string("date_format_style")?.to_lowercase())
-    }
-
-    pub fn get_collation(&self) -> Result<&str> {
-        match self.try_get_string("collation")?.to_lowercase().as_str() {
-            "utf8" => Ok("utf8"),
-            _ => Ok("binary"),
-        }
-    }
-
-    pub fn get_enable_hive_parquet_predict_pushdown(&self) -> Result<u64> {
-        self.try_get_u64("enable_hive_parquet_predict_pushdown")
-    }
-
-    pub fn get_hive_parquet_chunk_size(&self) -> Result<u64> {
-        self.try_get_u64("hive_parquet_chunk_size")
     }
 
     pub fn get_load_file_metadata_expire_hours(&self) -> Result<u64> {
@@ -789,10 +757,6 @@ impl Settings {
         Ok(self.try_get_u64("enable_distributed_copy_into")? != 0)
     }
 
-    pub fn get_enable_distributed_merge_into(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_distributed_merge_into")? != 0)
-    }
-
     pub fn get_enable_distributed_replace(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_distributed_replace_into")? != 0)
     }
@@ -826,10 +790,6 @@ impl Settings {
         Ok(self.try_get_u64("enable_auto_analyze")? != 0)
     }
 
-    pub fn get_enable_aggregating_index_scan(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_aggregating_index_scan")? != 0)
-    }
-
     pub fn get_enable_materialized_view_rewrite(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_materialized_view_rewrite")? != 0)
     }
@@ -856,14 +816,6 @@ impl Settings {
 
     pub fn get_auto_compaction_segments_limit(&self) -> Result<u64> {
         self.try_get_u64("auto_compaction_segments_limit")
-    }
-
-    pub fn get_use_parquet2(&self) -> Result<bool> {
-        Ok(self.try_get_u64("use_parquet2")? != 0)
-    }
-
-    pub fn set_use_parquet2(&self, val: bool) -> Result<()> {
-        self.try_set_u64("use_parquet2", u64::from(val))
     }
 
     pub fn get_enable_replace_into_partitioning(&self) -> Result<bool> {
@@ -1003,10 +955,6 @@ impl Settings {
         }
     }
 
-    pub fn get_enable_refresh_aggregating_index_after_write(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_refresh_aggregating_index_after_write")? != 0)
-    }
-
     pub fn get_parse_datetime_ignore_remainder(&self) -> Result<bool> {
         Ok(self.try_get_u64("parse_datetime_ignore_remainder")? != 0)
     }
@@ -1023,9 +971,6 @@ impl Settings {
         Ok(self.try_get_u64("enable_timestamp_ntz")? != 0)
     }
 
-    pub fn get_enable_dst_hour_fix(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_dst_hour_fix")? != 0)
-    }
     pub fn get_disable_variant_check(&self) -> Result<bool> {
         Ok(self.try_get_u64("disable_variant_check")? != 0)
     }
@@ -1132,14 +1077,6 @@ impl Settings {
 
     pub fn get_enable_selector_executor(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_selector_executor")? == 1)
-    }
-
-    pub fn get_dynamic_sample_time_budget_ms(&self) -> Result<u64> {
-        self.try_get_u64("dynamic_sample_time_budget_ms")
-    }
-
-    pub fn get_enable_backpressure_spiller(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_backpressure_spiller")? != 0)
     }
 
     // Get grouping_sets_channel_size.

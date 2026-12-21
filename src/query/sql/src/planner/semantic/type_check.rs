@@ -34,7 +34,6 @@ use databend_common_expression::ContextDeps;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::aggregate_function::AggregateRegistry;
-use databend_common_expression::types::DataType;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::UDFScript;
@@ -59,7 +58,6 @@ use crate::binder::SelectItems;
 use crate::optimizer::ir::SExpr;
 use crate::planner::expression::UDFValidator;
 use crate::planner::expression::UdfValidationConfig;
-use crate::plans::DictGetFunctionArgument;
 
 const DEFAULT_DECIMAL_PRECISION: u8 = 38;
 const DEFAULT_DECIMAL_SCALE: u8 = 0;
@@ -396,13 +394,6 @@ pub struct TypeCheckSubqueryPlan {
     pub output_context: BindContext,
 }
 
-pub struct TypeCheckDictionary {
-    pub db_name: String,
-    pub attr_type: DataType,
-    pub primary_type: DataType,
-    pub func_arg: DictGetFunctionArgument,
-}
-
 #[derive(Clone)]
 pub struct FullTypeCheckAdapter {
     ctx: Arc<dyn TableContext>,
@@ -542,15 +533,6 @@ pub trait TypeCheckAdapter: Clone + Sized {
 
     fn validate_sequence(&self, _sequence_name: &str) -> Result<()> {
         Err(missing_type_check_adapter_dependency("sequence resolver"))
-    }
-
-    fn resolve_dictionary(
-        &self,
-        _db_name: Option<&str>,
-        _dict_name: &str,
-        _attr_name: &str,
-    ) -> Result<TypeCheckDictionary> {
-        Err(missing_type_check_adapter_dependency("dictionary resolver"))
     }
 
     fn resolve_read_file_stage_info(&self, _span: Span, _stage_name: &str) -> Result<StageInfo> {

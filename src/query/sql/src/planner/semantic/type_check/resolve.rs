@@ -287,10 +287,10 @@ where A: TypeCheckAdapter
     }
 
     /// How the names of the objects that an expression calls or reads are
-    /// normalized, such as UDFs, sequences and dictionaries, and the body of
-    /// a SQL UDF it calls: as the session does, in the body of a definition
-    /// too. These are names of the catalog, not of the namespace of the
-    /// expression, see `column_names`.
+    /// normalized, such as UDFs and sequences, and the body of a SQL UDF it
+    /// calls: as the session does, in the body of a definition too. These are
+    /// names of the catalog, not of the namespace of the expression, see
+    /// `column_names`.
     pub(super) fn object_names(&self) -> &'a NameResolutionContext {
         self.session_names
     }

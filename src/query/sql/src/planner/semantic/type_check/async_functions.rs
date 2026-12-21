@@ -35,19 +35,12 @@ use crate::binder::wrap_cast;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::AsyncFunctionArgument;
 use crate::plans::AsyncFunctionCall;
-use crate::plans::ConstantExpr;
 use crate::plans::ReadFileFunctionArgument;
 use crate::plans::ScalarExpr;
 
 pub(super) struct CoreAsyncFunctionArg {
     expr: CoreExprId,
     display: String,
-}
-
-pub(super) struct CoreDictGetFunction<'a> {
-    pub(super) dictionary: &'a ColumnRef,
-    field: CoreAsyncFunctionArg,
-    key: CoreAsyncFunctionArg,
 }
 
 pub(super) struct CoreReadFileFunction {
@@ -57,7 +50,6 @@ pub(super) struct CoreReadFileFunction {
 
 pub(super) enum CoreAsyncFunction<'a> {
     NextVal { sequence: &'a ColumnRef },
-    DictGet(CoreDictGetFunction<'a>),
     ReadFile(CoreReadFileFunction),
     Sleep(CoreAsyncFunctionArg),
 }
@@ -67,7 +59,6 @@ impl CoreAsyncFunction<'_> {
     pub(super) fn args(&self) -> Vec<CoreExprId> {
         match self {
             CoreAsyncFunction::NextVal { .. } => vec![],
-            CoreAsyncFunction::DictGet(function) => vec![function.field.expr, function.key.expr],
             CoreAsyncFunction::ReadFile(function) => function
                 .stage
                 .iter()
@@ -120,19 +111,6 @@ impl<'a> CoreExprArena<'a> {
                     .set_span(span));
                 };
                 CoreAsyncFunction::NextVal { sequence: column }
-            }
-            "dict_get" => {
-                let [Expr::ColumnRef { column, .. }, field, key] = func.args.as_slice() else {
-                    return Err(ErrorCode::SemanticError(
-                        "async function can only used as column".to_string(),
-                    )
-                    .set_span(span));
-                };
-                CoreAsyncFunction::DictGet(CoreDictGetFunction {
-                    dictionary: column,
-                    field: self.lower_async_function_arg(field)?,
-                    key: self.lower_async_function_arg(key)?,
-                })
             }
             "read_file" => match func.args.as_slice() {
                 [location] => CoreAsyncFunction::ReadFile(CoreReadFileFunction {
@@ -199,15 +177,11 @@ where A: TypeCheckAdapter
                     return_type,
                 ))
             }
-            // A sequence gives new values, and a dictionary or a stage file may change, so the
+            // A sequence gives new values, and a stage file may change, so the
             // result of a query calling them is not cached.
             CoreAsyncFunction::NextVal { sequence } => {
                 self.adapter.set_result_cache_uncacheable();
                 self.resolve_nextval_async_function(span, sequence)?
-            }
-            CoreAsyncFunction::DictGet(function) => {
-                self.adapter.set_result_cache_uncacheable();
-                self.resolve_dict_get_async_function(arena, span, function)?
             }
             CoreAsyncFunction::ReadFile(function) => {
                 self.adapter.set_result_cache_uncacheable();
@@ -259,84 +233,6 @@ where A: TypeCheckAdapter
         };
 
         Ok(Box::new((async_func.into(), return_type)))
-    }
-
-    fn resolve_dict_get_async_function(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        span: Span,
-        function: &CoreDictGetFunction<'_>,
-    ) -> Result<Box<(ScalarExpr, DataType)>> {
-        // Get dict_name and dict_meta.
-        let (db_name, dict_name) = {
-            if function.dictionary.database.is_some() {
-                return Err(ErrorCode::SemanticError(
-                    "dict_get function argument identifier should contain one or two parts"
-                        .to_string(),
-                )
-                .set_span(span));
-            }
-            let db_name = function
-                .dictionary
-                .table
-                .as_ref()
-                .map(|ident| normalize_identifier(ident, self.object_names()).name);
-            let dict_name = match &function.dictionary.column {
-                ColumnID::Name(ident) => normalize_identifier(ident, self.object_names()).name,
-                ColumnID::Position(pos) => {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "dict_get function argument don't support identifier {pos}"
-                    ))
-                    .set_span(span));
-                }
-            };
-            (db_name, dict_name)
-        };
-
-        // Get attr_name, attr_type and return_type.
-        let deref!((field_scalar, _field_data_type)) =
-            self.resolve_core(arena, function.field.expr)?;
-        let Ok(field_expr) = ConstantExpr::try_from(field_scalar.clone()) else {
-            return Err(ErrorCode::SemanticError(format!(
-                "invalid arguments for dict_get function, attr_name must be a constant string, but got {}",
-                function.field.display
-            ))
-            .set_span(field_scalar.span()));
-        };
-        let Some(attr_name) = field_expr.value.as_string() else {
-            return Err(ErrorCode::SemanticError(format!(
-                "invalid arguments for dict_get function, attr_name must be a constant string, but got {}",
-                function.field.display
-            ))
-            .set_span(field_scalar.span()));
-        };
-        let dictionary =
-            self.adapter
-                .resolve_dictionary(db_name.as_deref(), &dict_name, attr_name)?;
-
-        let mut args = Vec::with_capacity(1);
-        let deref!((key_scalar, key_type)) = self.resolve_core(arena, function.key.expr)?;
-
-        if dictionary.primary_type != key_type.remove_nullable() {
-            args.push(wrap_cast(&key_scalar, &dictionary.primary_type));
-        } else {
-            args.push(key_scalar);
-        }
-        let display_name = format!(
-            "dict_get({}.{dict_name}, {}, {})",
-            dictionary.db_name, function.field.display, function.key.display,
-        );
-        Ok(Box::new((
-            ScalarExpr::AsyncFunctionCall(AsyncFunctionCall {
-                span,
-                func_name: "dict_get".to_string(),
-                display_name,
-                return_type: Box::new(dictionary.attr_type.clone()),
-                arguments: args,
-                func_arg: AsyncFunctionArgument::DictGetFunction(dictionary.func_arg),
-            }),
-            dictionary.attr_type,
-        )))
     }
 
     fn resolve_read_file_async_function(

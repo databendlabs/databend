@@ -140,7 +140,6 @@ http = { workspace = true }
 humantime = { workspace = true }
 itertools = { workspace = true }
 jsonb = { workspace = true }
-jwt-simple = { workspace = true }
 log = { workspace = true }
 lz4_flex = { workspace = true }
 match-template = { workspace = true }
@@ -158,7 +157,6 @@ poem = { workspace = true }
 prometheus-client = { workspace = true }
 rand = { workspace = true }
 recursive = { workspace = true }
-redis = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
@@ -169,7 +167,6 @@ serde_json = { workspace = true }
 serde_stacker = { workspace = true }
 sha2 = { workspace = true }
 socket2 = { workspace = true }
-sqlx = { workspace = true }
 subtle = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
@@ -190,6 +187,7 @@ databend-common-sql-test-support = { workspace = true }
 databend-enterprise-query = { workspace = true }
 databend-storages-common-pruner = { workspace = true }
 goldenfile = { workspace = true }
+jwt-simple = { workspace = true }
 maplit = { workspace = true }
 mysql_async = { workspace = true }
 p256 = { workspace = true }
@@ -198,8 +196,6 @@ pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 temp-env = { workspace = true }
 wiremock = { workspace = true }
-
-[build-dependencies]
 
 [lints]
 workspace = true

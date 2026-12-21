@@ -896,9 +896,8 @@ impl FuseTable {
 
         // Process snapshots in chunks
         for chunk in snapshot_files.chunks(max_threads) {
-            // Since we want to get all the snapshot referenced files, so set `ignore_timestamp` true
             let snapshot_lite_extends = snapshots_io
-                .read_snapshot_lite_extends(chunk, root_snapshot_lite.clone(), true)
+                .read_snapshot_lite_extends(chunk, root_snapshot_lite.clone())
                 .await?;
             for snapshot_lite_extend in snapshot_lite_extends.into_iter().flatten() {
                 segments.extend(snapshot_lite_extend.segments);
@@ -946,13 +945,8 @@ impl FuseTable {
             return Ok(None);
         };
 
-        let ver = TableMetaLocationGenerator::snapshot_version(root_snapshot_location.as_str());
         let root_snapshot_lite = Arc::new(SnapshotLiteExtended {
-            format_version: ver,
-            snapshot_id: root_snapshot.snapshot_id,
-            timestamp: root_snapshot.timestamp,
             segments: HashSet::from_iter(root_snapshot.segments.clone()),
-            table_statistics_location: root_snapshot.table_statistics_location(),
         });
 
         let snapshots_io = SnapshotsIO::create(ctx.clone(), self.get_operator());

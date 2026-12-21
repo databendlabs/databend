@@ -46,7 +46,6 @@ use databend_common_users::EnsureUser;
 use databend_common_users::UserApiProvider;
 use databend_common_version::DATABEND_SEMVER;
 use databend_query::servers::HttpHandler;
-use databend_query::servers::HttpHandlerKind;
 use databend_query::servers::admin::v1::instance_status::InstanceStatus;
 use databend_query::servers::admin::v1::instance_status::instance_status_handler;
 use databend_query::servers::http::error::QueryError;
@@ -1847,7 +1846,7 @@ async fn test_http_handler_tls_server() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
 
     let listening = srv.start(address_str.parse()?).await?;
 
@@ -1891,7 +1890,7 @@ async fn test_http_handler_tls_server_failed_case_1() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
 
     let listening = srv.start(address_str.parse()?).await?;
 
@@ -1919,7 +1918,7 @@ async fn test_http_service_tls_server_mutual_tls() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
     let listening = srv.start(address_str.parse()?).await?;
 
     // test cert is issued for "localhost"
@@ -1971,7 +1970,7 @@ async fn test_http_service_tls_server_mutual_tls_failed() -> anyhow::Result<()> 
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
 
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
     let listening = srv.start(address_str.parse()?).await?;
 
     // test cert is issued for "localhost"
