@@ -667,17 +667,8 @@ fn merge_into_to_format_tree<I: IdHumanizer>(
         table_entry.name(),
     );
 
-    let target_build_optimization = false;
-    let target_build_optimization_format = FormatTreeNode::new(format!(
-        "target_build_optimization: {}",
-        target_build_optimization
-    ));
     let distributed_format =
         FormatTreeNode::new(format!("distributed: {}", merge_into.distributed));
-    let can_try_update_column_only_format = FormatTreeNode::new(format!(
-        "can_try_update_column_only: {}",
-        merge_into.can_try_update_column_only
-    ));
     // add matched clauses
     let mut matched_children = Vec::with_capacity(merge_into.matched_evaluators.len());
     let target_schema = table_entry.table().schema_with_stream();
@@ -742,8 +733,6 @@ fn merge_into_to_format_tree<I: IdHumanizer>(
     }
     let all_children = [
         vec![distributed_format],
-        vec![target_build_optimization_format],
-        vec![can_try_update_column_only_format],
         matched_children,
         unmatched_children,
     ]

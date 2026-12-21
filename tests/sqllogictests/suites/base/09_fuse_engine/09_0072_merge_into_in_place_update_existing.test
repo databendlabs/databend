@@ -34,6 +34,11 @@ include ./09_0061_mutation_key_matrix.test
 
 include ../03_common/03_0048_nondeterministic_update.test
 
+## 09_0030 sets auto_compaction_imperfect_blocks_threshold = 2, which compacts the rows that
+## issue_20259 inserts into one segment, and its _segment_name checks expect one per INSERT.
+statement ok
+unset auto_compaction_imperfect_blocks_threshold
+
 include ../issues/issue_20259.test
 
 statement ok

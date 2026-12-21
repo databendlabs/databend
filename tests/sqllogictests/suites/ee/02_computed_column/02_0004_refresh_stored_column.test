@@ -1,0 +1,1080 @@
+## Copyright 2026 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     http://www.apache.org/licenses/LICENSE-2.0
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+statement ok
+CREATE OR REPLACE DATABASE test_refresh_stored_column
+
+statement ok
+USE test_refresh_stored_column
+
+statement ok
+SET enable_stored_column_rewrite = 0
+
+## 1. Instant metadata-only ADD COLUMN ... STORED on a multi-block table.
+statement ok
+CREATE TABLE t1 (
+    id INT,
+    dt DATE,
+    payload VARIANT,
+    note STRING
+) CLUSTER BY (dt)
+
+statement ok
+INSERT INTO t1 VALUES
+    (1, '2026-01-01', '{"k": "alpha", "v": 10}', 'short'),
+    (2, '2026-01-01', '{"k": "beta",  "v": 20}', 'medium')
+
+statement ok
+INSERT INTO t1 VALUES
+    (3, '2026-01-02', '{"k": "gamma", "v": 30}', 'longer_note'),
+    (4, '2026-01-02', '{"k": "alpha", "v": 40}', 'x')
+
+statement ok
+INSERT INTO t1 VALUES
+    (5, '2026-01-03', '{"k": "delta", "v": 50}', 'hot_a'),
+    (6, '2026-01-03', '{"k": "alpha", "v": 60}', 'hot_b')
+
+## Snapshot block locations and V4 format_version before adding STORED column.
+statement ok
+CREATE TABLE pre_blocks AS SELECT block_location FROM fuse_block('test_refresh_stored_column', 't1')
+
+query IB
+SELECT format_version, snapshot_location LIKE '%_v4.mpk' FROM fuse_snapshot('test_refresh_stored_column', 't1') LIMIT 1
+----
+4 1
+
+## ADD COLUMN ... STORED is metadata-only (does not rewrite existing blocks, bumps snapshot to V5).
+statement ok
+ALTER TABLE t1 ADD COLUMN k STRING AS (payload['k']::STRING) STORED
+
+query IB
+SELECT format_version, snapshot_location LIKE '%_v5.mpk' FROM fuse_snapshot('test_refresh_stored_column', 't1') LIMIT 1
+----
+5 1
+
+query I
+SELECT count(*) FROM fuse_block('test_refresh_stored_column', 't1') b
+JOIN pre_blocks p ON b.block_location = p.block_location
+----
+3
+
+## Read-time per-block fallback: full scan, prewhere filter, default_stats guard (NULL default),
+## length-only + stored, and join.
+query ITTT
+SELECT id, k, note, payload['k']::STRING FROM t1 ORDER BY id
+----
+1 alpha short alpha
+2 beta medium beta
+3 gamma longer_note gamma
+4 alpha x alpha
+5 delta hot_a delta
+6 alpha hot_b alpha
+
+query IT
+SELECT id, k FROM t1 WHERE k = 'alpha' ORDER BY id
+----
+1 alpha
+4 alpha
+6 alpha
+
+query I
+SELECT count(*) FROM t1 WHERE k IS NULL
+----
+0
+
+query II
+SELECT id, octet_length(note) FROM t1 WHERE k = 'gamma'
+----
+3 11
+
+query IT
+SELECT t1.id, t1.k FROM t1 JOIN (SELECT 2 AS id UNION ALL SELECT 5) s ON t1.id = s.id ORDER BY t1.id
+----
+2 beta
+5 delta
+
+## DROP STORED must reject while unmaterialized blocks exist.
+statement error Cannot drop STORED expression on column 'k' while 3 block\(s\) are not yet materialized
+ALTER TABLE t1 MODIFY COLUMN k DROP STORED
+
+## 2. Targeted hot-window REFRESH STORED COLUMN WHERE ...
+query I
+REFRESH STORED COLUMN k ON t1 WHERE dt >= '2026-01-03'
+----
+1
+
+## Running the same WHERE again is a no-op; snapshot stays V5 while 2 blocks remain unmaterialized.
+query I
+REFRESH STORED COLUMN k ON t1 WHERE dt >= '2026-01-03'
+----
+0
+
+query I
+SELECT format_version FROM fuse_snapshot('test_refresh_stored_column', 't1') LIMIT 1
+----
+5
+
+## Mixed materialized (_cg/) + unmaterialized (fallback) blocks produce identical results.
+query IT
+SELECT id, k FROM t1 WHERE k = 'alpha' ORDER BY id
+----
+1 alpha
+4 alpha
+6 alpha
+
+## New INSERT after ADD COLUMN materializes k natively in its base block (not needing refresh).
+statement ok
+INSERT INTO t1 VALUES (7, '2026-01-04', '{"k": "alpha", "v": 70}', 'new_row')
+
+## LIMIT 1 refreshes exactly 1 of the 2 remaining legacy blocks.
+query I
+REFRESH STORED COLUMN k ON t1 LIMIT 1
+----
+1
+
+## Next refresh drains the last legacy block; the newly inserted block is skipped.
+query I
+REFRESH STORED COLUMN k ON t1
+----
+1
+
+## Fully materialized -> idempotent 0, snapshot auto-downgrades to V4, segments mix V4 (native) + V5 (_cg/).
+query I
+REFRESH STORED COLUMN k ON t1
+----
+0
+
+query IB
+SELECT format_version, snapshot_location LIKE '%_v4.mpk' FROM fuse_snapshot('test_refresh_stored_column', 't1') LIMIT 1
+----
+4 1
+
+query II
+SELECT format_version, count(*) FROM fuse_segment('test_refresh_stored_column', 't1') GROUP BY format_version ORDER BY format_version
+----
+4 1
+5 3
+
+## DROP COLUMN on an unmaterialized STORED column also downgrades V5 back to V4.
+statement ok
+ALTER TABLE t1 ADD COLUMN s_drop BIGINT AS (id + 99) STORED
+
+query I
+SELECT format_version FROM fuse_snapshot('test_refresh_stored_column', 't1') LIMIT 1
+----
+5
+
+statement ok
+ALTER TABLE t1 DROP COLUMN s_drop
+
+query I
+SELECT format_version FROM fuse_snapshot('test_refresh_stored_column', 't1') LIMIT 1
+----
+4
+
+## Verify stats & data after full materialization.
+query IT
+SELECT id, k FROM t1 WHERE k = 'alpha' ORDER BY id
+----
+1 alpha
+4 alpha
+6 alpha
+7 alpha
+
+query I
+SELECT count(*) FROM t1 WHERE k = 'not_present'
+----
+0
+
+## 3. Multi-column single-pass refresh, default-column dependency, and error validation.
+statement ok
+ALTER TABLE t1 ADD COLUMN bonus INT DEFAULT 100
+
+statement ok
+ALTER TABLE t1 ADD COLUMN v_total BIGINT AS (payload['v']::INT + bonus) STORED
+
+statement ok
+ALTER TABLE t1 ADD COLUMN k_len INT AS (length(payload['k']::STRING)::INT) STORED
+
+## Fallback works with unmaterialized DEFAULT dependency AND multi-conjunct prewhere (base + stored).
+query III
+SELECT id, v_total, k_len FROM t1 ORDER BY id
+----
+1 110 5
+2 120 4
+3 130 5
+4 140 5
+5 150 5
+6 160 5
+7 170 5
+
+query III
+SELECT id, v_total, k_len FROM t1 WHERE note != 'x' AND k = 'alpha' AND v_total >= 110 ORDER BY id
+----
+1 110 5
+6 160 5
+7 170 5
+
+## Validation errors.
+statement error is not a stored computed column
+REFRESH STORED COLUMN note ON t1
+
+statement error does not exist
+REFRESH STORED COLUMN no_such_col ON t1
+
+statement error not found
+REFRESH STORED COLUMN ON t1 WHERE block_location = 'no/such/block.parquet'
+
+## Single-pass multi-column refresh materializes both v_total and k_len into one _cg/ per block.
+query I
+REFRESH STORED COLUMNS v_total, k_len ON t1
+----
+4
+
+query I
+REFRESH STORED COLUMN ON t1
+----
+0
+
+query ITII
+SELECT id, k, v_total, k_len FROM t1 ORDER BY id
+----
+1 alpha 110 5
+2 beta 120 4
+3 gamma 130 5
+4 alpha 140 5
+5 delta 150 5
+6 alpha 160 5
+7 alpha 170 5
+
+## 4. Adaptive _cg/ coalescing when adding and refreshing 5+ stored columns sequentially.
+statement ok
+ALTER TABLE t1 ADD COLUMN s3 BIGINT AS (id + 1) STORED
+
+query I
+REFRESH STORED COLUMN s3 ON t1
+----
+4
+
+statement ok
+ALTER TABLE t1 ADD COLUMN s4 BIGINT AS (id + 2) STORED
+
+query I
+REFRESH STORED COLUMN s4 ON t1
+----
+4
+
+statement ok
+ALTER TABLE t1 ADD COLUMN s5 BIGINT AS (id + 3) STORED
+
+query I
+REFRESH STORED COLUMN s5 ON t1
+----
+4
+
+statement ok
+ALTER TABLE t1 ADD COLUMN s6 BIGINT AS (id + 4) STORED
+
+query I
+REFRESH STORED COLUMN s6 ON t1
+----
+4
+
+## Verify base group 0 was never rewritten and adaptive coalescing kept total files <= 4 per block (15 vs 27).
+query I
+SELECT count(DISTINCT e.block_location) FROM fuse_encoding('test_refresh_stored_column', 't1') e
+JOIN pre_blocks p ON e.block_location = p.block_location
+----
+3
+
+query I
+SELECT count(DISTINCT block_location) FROM fuse_encoding('test_refresh_stored_column', 't1')
+----
+15
+
+query ITIIIII
+SELECT id, k, v_total, s3, s4, s5, s6 FROM t1 ORDER BY id
+----
+1 alpha 110 2 3 4 5
+2 beta 120 3 4 5 6
+3 gamma 130 4 5 6 7
+4 alpha 140 5 6 7 8
+5 delta 150 6 7 8 9
+6 alpha 160 7 8 9 10
+7 alpha 170 8 9 10 11
+
+## Now DROP STORED succeeds because every block is materialized.
+statement ok
+ALTER TABLE t1 MODIFY COLUMN s6 DROP STORED
+
+query II
+SELECT id, s6 FROM t1 ORDER BY id
+----
+1 5
+2 6
+3 7
+4 8
+5 9
+6 10
+7 11
+
+## 5. DML (UPDATE, DELETE, MERGE INTO), CLONE V5 preservation, column_oriented guards,
+## and maintenance (RECLUSTER, COMPACT, ANALYZE, VACUUM) on mixed unmaterialized + split blocks.
+statement ok
+ALTER TABLE t1 ADD COLUMN s_unmat BIGINT AS (id * 10) STORED
+
+## column_oriented rejects while unmaterialized blocks exist.
+statement error unmaterialized block
+ALTER TABLE t1 SET OPTIONS(segment_format = 'column_oriented')
+
+## CLONE while unmaterialized preserves V5 and refreshes independently; split blocks also reject column_oriented.
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+CREATE TABLE t1_clone CLONE t1
+
+statement ok
+SET enable_experimental_clone_table = 0
+
+query I
+SELECT format_version FROM fuse_snapshot('test_refresh_stored_column', 't1_clone') LIMIT 1
+----
+5
+
+query I
+REFRESH STORED COLUMN s_unmat ON t1_clone
+----
+4
+
+query I
+SELECT format_version FROM fuse_snapshot('test_refresh_stored_column', 't1_clone') LIMIT 1
+----
+4
+
+statement error split column-group blocks
+ALTER TABLE t1_clone SET OPTIONS(segment_format = 'column_oriented')
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+query II
+MERGE INTO t1 USING (SELECT 1 AS id, 'updated_note' AS note UNION ALL SELECT 8, 'inserted_note') src
+ON t1.id = src.id
+WHEN MATCHED THEN UPDATE SET t1.note = src.note
+WHEN NOT MATCHED THEN INSERT (id, dt, payload, note) VALUES (src.id, '2026-01-05', '{"k": "omega", "v": 80}', src.note)
+----
+1 1
+
+statement ok
+UPDATE t1 SET note = 'u2' WHERE id = 2
+
+statement ok
+DELETE FROM t1 WHERE id = 4
+
+query ITTTII
+SELECT id, k, note, payload['k']::STRING, v_total, s_unmat FROM t1 ORDER BY id
+----
+1 alpha updated_note alpha 110 10
+2 beta u2 beta 120 20
+3 gamma longer_note gamma 130 30
+5 delta hot_a delta 150 50
+6 alpha hot_b alpha 160 60
+7 alpha new_row alpha 170 70
+8 omega inserted_note omega 180 80
+
+statement ok
+ANALYZE TABLE t1
+
+statement ok
+ALTER TABLE t1 RECLUSTER FINAL
+
+statement ok
+OPTIMIZE TABLE t1 COMPACT
+
+statement ok
+VACUUM TABLE t1
+
+query ITII
+SELECT id, k, v_total, s_unmat FROM t1 ORDER BY id
+----
+1 alpha 110 10
+2 beta 120 20
+3 gamma 130 30
+5 delta 150 50
+6 alpha 160 60
+7 alpha 170 70
+8 omega 180 80
+
+query ITII
+SELECT id, k, v_total, s_unmat FROM t1_clone ORDER BY id
+----
+1 alpha 110 10
+2 beta 120 20
+3 gamma 130 30
+4 alpha 140 40
+5 delta 150 50
+6 alpha 160 60
+7 alpha 170 70
+
+## 6. Coexistence with ENABLE_VIRTUAL_COLUMN = true (REFRESH VIRTUAL COLUMN + REFRESH STORED COLUMN)
+## and Tuple stored column inner projection.
+statement ok
+CREATE TABLE t_vc (
+    id INT,
+    v VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc VALUES
+    (1, '{"a": "x", "b": 100}'),
+    (2, '{"a": "y", "b": 200}')
+
+statement ok
+ALTER TABLE t_vc ADD COLUMN b_stored INT AS (v['b']::INT) STORED
+
+statement ok
+ALTER TABLE t_vc ADD COLUMN pair TUPLE(STRING, INT) NOT NULL AS ((v['a']::STRING, v['b']::INT)) STORED
+
+## Query both virtual path v['a'] and unmaterialized stored columns + tuple inner projection.
+query ITIT
+SELECT id, v['a']::STRING, b_stored, pair.1 FROM t_vc ORDER BY id
+----
+1 x 100 x
+2 y 200 y
+
+## Refresh stored column first (makes block split), then REFRESH VIRTUAL COLUMN on the split block!
+query I
+REFRESH STORED COLUMN ON t_vc
+----
+1
+
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc OVERWRITE
+
+query ITITI
+SELECT id, v['a']::STRING, b_stored, pair.1, pair.2 FROM t_vc ORDER BY id
+----
+1 x 100 x 100
+2 y 200 y 200
+
+## Add another stored column on top of a block with both _cg/ and _vb_v2/ sidecars!
+statement ok
+ALTER TABLE t_vc ADD COLUMN b_plus BIGINT AS (v['b']::INT + 1) STORED
+
+query ITII
+SELECT id, v['a']::STRING, b_stored, b_plus FROM t_vc ORDER BY id
+----
+1 x 100 101
+2 y 200 201
+
+query I
+REFRESH STORED COLUMN b_plus ON t_vc
+----
+1
+
+query ITII
+SELECT id, v['a']::STRING, b_stored, b_plus FROM t_vc ORDER BY id
+----
+1 x 100 101
+2 y 200 201
+
+## 7. Multiway-merge RECLUSTER on overlapping unmaterialized legacy blocks preserves STORED values.
+statement ok
+CREATE TABLE t_mw (
+    id INT,
+    val INT
+) CLUSTER BY (id)
+
+statement ok
+INSERT INTO t_mw VALUES (10, 100), (30, 300)
+
+statement ok
+INSERT INTO t_mw VALUES (20, 200), (40, 400)
+
+statement ok
+ALTER TABLE t_mw ADD COLUMN doubled BIGINT AS (val * 2) STORED
+
+statement ok
+SET enable_recluster_multiway_merge = 1
+
+statement ok
+ALTER TABLE t_mw RECLUSTER FINAL
+
+statement ok
+SET enable_recluster_multiway_merge = 0
+
+query III
+SELECT id, val, doubled FROM t_mw ORDER BY id
+----
+10 100 200
+20 200 400
+30 300 600
+40 400 800
+
+query I
+SELECT count(*) FROM t_mw WHERE doubled = 400
+----
+1
+
+## 7b. Range recluster (default enable_range_recluster = 1) with overlapping unmaterialized
+## legacy blocks must bypass lineage gather and preserve STORED values (0 NULLs).
+statement ok
+CREATE TABLE t_range_recl (
+    id INT,
+    val INT
+) CLUSTER BY (id)
+
+statement ok
+INSERT INTO t_range_recl VALUES (1, 10), (100, 1000)
+
+statement ok
+INSERT INTO t_range_recl VALUES (2, 20), (99, 990)
+
+statement ok
+INSERT INTO t_range_recl VALUES (3, 30), (98, 980)
+
+statement ok
+INSERT INTO t_range_recl VALUES (4, 40), (97, 970)
+
+statement ok
+INSERT INTO t_range_recl VALUES (5, 50), (96, 960)
+
+statement ok
+INSERT INTO t_range_recl VALUES (6, 60), (95, 950)
+
+statement ok
+INSERT INTO t_range_recl VALUES (7, 70), (94, 940)
+
+statement ok
+INSERT INTO t_range_recl VALUES (8, 80), (93, 930)
+
+statement ok
+INSERT INTO t_range_recl VALUES (9, 90), (92, 920)
+
+statement ok
+ALTER TABLE t_range_recl ADD COLUMN doubled BIGINT AS (val * 2) STORED
+
+statement ok
+ALTER TABLE t_range_recl RECLUSTER FINAL
+
+query III
+SELECT count(*), count_if(doubled IS NULL), sum(doubled) FROM t_range_recl
+----
+18 0 18180
+
+## 8. Streams (standard + append-only) over CHANGE_TRACKING table do not re-emit unchanged rows after REFRESH.
+statement ok
+CREATE TABLE t_stream (
+    id INT,
+    payload VARIANT
+) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO t_stream VALUES (1, '{"x": 10}'), (2, '{"x": 20}')
+
+statement ok
+CREATE STREAM s_std ON TABLE t_stream APPEND_ONLY = false
+
+statement ok
+CREATE STREAM s_app ON TABLE t_stream APPEND_ONLY = true
+
+statement ok
+ALTER TABLE t_stream ADD COLUMN x INT AS (payload['x']::INT) STORED
+
+query I
+REFRESH STORED COLUMN x ON t_stream
+----
+1
+
+query II
+SELECT id, x FROM t_stream WHERE x = 20
+----
+2 20
+
+statement ok
+INSERT INTO t_stream VALUES (3, '{"x": 30}')
+
+query IITB
+SELECT id, x, change$action, change$is_update FROM s_std ORDER BY id
+----
+3 30 INSERT 0
+
+query IITB
+SELECT id, x, change$action, change$is_update FROM s_app ORDER BY id
+----
+3 30 INSERT 0
+
+## DROP STORED is rejected while CHANGE_TRACKING is enabled so historical stream offsets
+## never lose fallback evaluation on pre-refresh blocks.
+statement error change tracking is enabled
+ALTER TABLE t_stream MODIFY COLUMN x DROP STORED
+
+## 9. Materialized STORED VARIANT served from virtual column sidecar (planned_ignore_column_ids)
+## must not trigger fallback evaluation against empty string defaults.
+statement ok
+CREATE TABLE t_vc_stored_var (
+    id INT,
+    s STRING NOT NULL,
+    v VARIANT NOT NULL AS (parse_json(s)) STORED
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc_stored_var (id, s) VALUES
+    (1, '{"a": "hello"}'),
+    (2, '{"a": "world"}')
+
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc_stored_var OVERWRITE
+
+query IT
+SELECT id, v['a']::STRING FROM t_vc_stored_var ORDER BY id
+----
+1 hello
+2 world
+
+## 10. Explicit BLOOM_INDEX_COLUMNS / APPROX_DISTINCT_COLUMNS outside refreshed column group.
+statement ok
+CREATE TABLE t_bloom_subset (
+    id INT,
+    payload VARIANT
+) BLOOM_INDEX_COLUMNS = 'id' APPROX_DISTINCT_COLUMNS = 'id'
+
+statement ok
+INSERT INTO t_bloom_subset VALUES (1, '{"k": "p"}'), (2, '{"k": "q"}')
+
+statement ok
+ALTER TABLE t_bloom_subset ADD COLUMN k STRING AS (payload['k']::STRING) STORED
+
+query I
+REFRESH STORED COLUMN k ON t_bloom_subset
+----
+1
+
+query IT
+SELECT id, k FROM t_bloom_subset ORDER BY id
+----
+1 p
+2 q
+
+## 11. Pre-ADD virtual sidecar + newly added STORED VARIANT (bypass stale sidecar, invalidate on REFRESH)
+## and post-ADD virtual sidecar over unmaterialized NOT NULL STORED VARIANT (including timezone change).
+statement ok
+CREATE TABLE t_vc_pre_add (
+    id INT,
+    payload VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc_pre_add VALUES
+    (1, '{"a": "v1"}'),
+    (2, '{"a": "v2"}')
+
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc_pre_add OVERWRITE
+
+statement ok
+ALTER TABLE t_vc_pre_add ADD COLUMN derived VARIANT AS (payload) STORED
+
+query IT
+SELECT id, derived['a']::STRING FROM t_vc_pre_add ORDER BY id
+----
+1 v1
+2 v2
+
+query I
+REFRESH STORED COLUMN derived ON t_vc_pre_add
+----
+1
+
+query I
+SELECT format_version FROM fuse_snapshot('test_refresh_stored_column', 't_vc_pre_add') LIMIT 1
+----
+4
+
+query IT
+SELECT id, derived['a']::STRING FROM t_vc_pre_add ORDER BY id
+----
+1 v1
+2 v2
+
+statement ok
+ALTER TABLE t_vc_pre_add MODIFY COLUMN derived DROP STORED
+
+query IT
+SELECT id, derived['a']::STRING FROM t_vc_pre_add ORDER BY id
+----
+1 v1
+2 v2
+
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE t_vc_unmat_tz (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_vc_unmat_tz VALUES (1, '2026-01-01 00:00:00')
+
+statement ok
+ALTER TABLE t_vc_unmat_tz ADD COLUMN v VARIANT NOT NULL AS (object_construct('h', to_hour(ts))) STORED
+
+statement ok
+REFRESH VIRTUAL COLUMN ON t_vc_unmat_tz OVERWRITE
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query IIT
+SELECT id, v['h']::INT, v::STRING FROM t_vc_unmat_tz WHERE v['h']::INT = 8
+----
+1 8 {"h":8}
+
+statement ok
+SET timezone = 'UTC'
+
+## 12. User column named `block_location` (unquoted or quoted `BLOCK_LOCATION`) resolves as table predicate.
+statement ok
+CREATE TABLE t_col_loc (id INT, block_location STRING, `BLOCK_LOCATION` STRING)
+
+statement ok
+INSERT INTO t_col_loc VALUES (1, 'hot', 'HOT')
+
+statement ok
+INSERT INTO t_col_loc VALUES (2, 'cold', 'COLD')
+
+statement ok
+ALTER TABLE t_col_loc ADD COLUMN tag STRING AS (concat(block_location, '_', `BLOCK_LOCATION`, '_', id::STRING)) STORED
+
+query I
+REFRESH STORED COLUMN tag ON t_col_loc WHERE block_location = 'hot'
+----
+1
+
+query I
+REFRESH STORED COLUMN tag ON t_col_loc WHERE `BLOCK_LOCATION` = 'COLD'
+----
+1
+
+query IT
+SELECT id, tag FROM t_col_loc ORDER BY id
+----
+1 hot_HOT_1
+2 cold_COLD_2
+
+## 13. Refreshing a table index on an unmaterialized lazy STORED column rejects until refreshed.
+statement ok
+CREATE TABLE t_inv_stored (
+    id INT NOT NULL,
+    s STRING NOT NULL
+)
+
+statement ok
+INSERT INTO t_inv_stored (id, s) VALUES (1, 'base')
+
+statement ok
+ALTER TABLE t_inv_stored ADD COLUMN s2 STRING NOT NULL AS (concat('tag', id::STRING)) STORED
+
+statement ok
+CREATE INVERTED INDEX idx_inv_s2 ON t_inv_stored(s2)
+
+statement error unmaterialized STORED column
+REFRESH INVERTED INDEX idx_inv_s2 ON t_inv_stored
+
+query I
+REFRESH STORED COLUMN s2 ON t_inv_stored
+----
+1
+
+statement ok
+REFRESH INVERTED INDEX idx_inv_s2 ON t_inv_stored
+
+query IT
+SELECT id, s2 FROM t_inv_stored WHERE match(s2, 'tag1')
+----
+1 tag1
+
+## 14. REFRESH STORED COLUMN works cleanly on PARTITION BY and CLUSTER BY tables.
+statement ok
+CREATE TABLE t_part_stored (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    h INT NOT NULL AS (to_hour(ts)::INT) STORED
+) PARTITION BY (h)
+
+statement ok
+INSERT INTO t_part_stored (id, ts) VALUES (1, '2026-01-01 00:00:00')
+
+statement ok
+ALTER TABLE t_part_stored ADD COLUMN tag STRING NOT NULL AS (concat('t', id::STRING)) STORED
+
+query I
+REFRESH STORED COLUMN ON t_part_stored
+----
+1
+
+query IIT
+SELECT id, h, tag FROM t_part_stored WHERE h = 0
+----
+1 0 t1
+
+statement ok
+CREATE TABLE t_cluster_stored (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    h INT NOT NULL AS (to_hour(ts)::INT) STORED
+) CLUSTER BY (h)
+
+statement ok
+INSERT INTO t_cluster_stored (id, ts) VALUES (1, '2026-01-01 00:00:00')
+
+statement ok
+ALTER TABLE t_cluster_stored ADD COLUMN tag STRING NOT NULL AS (concat('t', id::STRING)) STORED
+
+query I
+REFRESH STORED COLUMN ON t_cluster_stored
+----
+1
+
+query IIT
+SELECT id, h, tag FROM t_cluster_stored WHERE h = 0
+----
+1 0 t1
+
+## 15. Sequential REFRESH (no column list) -> ADD STORED COLUMN -> REFRESH -> verify _cg/ materialization
+## via fuse_column + mixed split/native blocks + pre-existing stored col + DROP STORED + MySQL dialect read.
+statement ok
+CREATE TABLE t_seq (id INT, payload VARIANT)
+
+statement ok
+INSERT INTO t_seq VALUES (1, '{"a": 10, "b": 20, "c": 30}'), (2, '{"a": 30, "b": 40, "c": 50}')
+
+statement ok
+ALTER TABLE t_seq ADD COLUMN s1 INT AS (payload['a']::INT) STORED
+
+query I
+REFRESH STORED COLUMN ON t_seq
+----
+1
+
+statement ok
+ALTER TABLE t_seq ADD COLUMN s2 INT AS (payload['b']::INT) STORED
+
+query I
+REFRESH STORED COLUMN ON t_seq
+----
+1
+
+query TB
+SELECT column_name, block_location LIKE '%/_cg/%' FROM fuse_column('test_refresh_stored_column', 't_seq')
+WHERE column_name IN ('s1', 's2') ORDER BY column_name
+----
+s1 1
+s2 1
+
+## Insert a new native block after split refresh, add s3, and refresh both blocks.
+statement ok
+INSERT INTO t_seq VALUES (3, '{"a": 50, "b": 60, "c": 70}')
+
+statement ok
+ALTER TABLE t_seq ADD COLUMN s3 INT AS (payload['c']::INT) STORED
+
+query I
+REFRESH STORED COLUMN ON t_seq
+----
+2
+
+query TI
+SELECT column_name, count(*) FROM fuse_column('test_refresh_stored_column', 't_seq')
+WHERE column_name IN ('s1', 's2', 's3') AND bytes_compressed > 0
+GROUP BY column_name ORDER BY column_name
+----
+s1 2
+s2 2
+s3 2
+
+statement ok
+ALTER TABLE t_seq MODIFY COLUMN s2 DROP STORED
+
+statement ok
+ALTER TABLE t_seq MODIFY COLUMN s3 DROP STORED
+
+query IIII
+SELECT id, s1, s2, s3 FROM t_seq ORDER BY id
+----
+1 10 20 30
+2 30 40 50
+3 50 60 70
+
+statement ok
+SET sql_dialect = 'MySQL'
+
+query IIII
+SELECT id, s1, s2, s3 FROM t_seq ORDER BY id
+----
+1 10 20 30
+2 30 40 50
+3 50 60 70
+
+statement ok
+SET sql_dialect = 'PostgreSQL'
+
+## Pre-existing STORED col -> no-op REFRESH -> ADD new STORED col -> REFRESH materializes new col.
+statement ok
+CREATE TABLE t_seq_pre (id INT, payload VARIANT, s1 INT AS (payload['a']::INT) STORED)
+
+statement ok
+INSERT INTO t_seq_pre (id, payload) VALUES (1, '{"a": 1, "b": 2}')
+
+query I
+REFRESH STORED COLUMN ON t_seq_pre
+----
+0
+
+statement ok
+ALTER TABLE t_seq_pre ADD COLUMN s2 INT AS (payload['b']::INT) STORED
+
+query I
+REFRESH STORED COLUMN ON t_seq_pre
+----
+1
+
+query TB
+SELECT column_name, block_location LIKE '%/_cg/%' FROM fuse_column('test_refresh_stored_column', 't_seq_pre')
+WHERE column_name = 's2'
+----
+s2 1
+
+statement ok
+ALTER TABLE t_seq_pre MODIFY COLUMN s2 DROP STORED
+
+query III
+SELECT id, s1, s2 FROM t_seq_pre
+----
+1 1 2
+
+## 16. Named TUPLE dependency, MySQL-dialect V5 fallback/refresh, and _cg/ dependency chain.
+statement ok
+CREATE TABLE t_named_tup (id INT, tup TUPLE(a INT, b VARCHAR))
+
+statement ok
+INSERT INTO t_named_tup VALUES (1, (10, 'x')), (2, (20, 'y'))
+
+statement ok
+ALTER TABLE t_named_tup ADD COLUMN s_a BIGINT AS (tup:a * 5) STORED
+
+query III
+SELECT id, tup:a, s_a FROM t_named_tup ORDER BY id
+----
+1 10 50
+2 20 100
+
+statement ok
+SET sql_dialect = 'MySQL'
+
+query II
+SELECT id, s_a FROM t_named_tup ORDER BY id
+----
+1 50
+2 100
+
+query I
+REFRESH STORED COLUMN ON t_named_tup
+----
+1
+
+statement ok
+SET sql_dialect = 'PostgreSQL'
+
+statement ok
+ALTER TABLE t_named_tup MODIFY COLUMN s_a DROP STORED
+
+statement ok
+ALTER TABLE t_named_tup ADD COLUMN s_from_cg BIGINT AS (s_a + 1) STORED
+
+query III
+SELECT id, s_a, s_from_cg FROM t_named_tup ORDER BY id
+----
+1 50 51
+2 100 101
+
+query I
+REFRESH STORED COLUMN ON t_named_tup
+----
+1
+
+statement ok
+ALTER TABLE t_named_tup MODIFY COLUMN s_from_cg DROP STORED
+
+query III
+SELECT id, s_a, s_from_cg FROM t_named_tup ORDER BY id
+----
+1 50 51
+2 100 101
+
+statement ok
+UNSET sql_dialect
+
+## Authoritative 0-path (`S1`) virtual-column blocks transition to `S0` when a newly
+## added STORED VARIANT column is materialized via REFRESH STORED COLUMN, so ordinary
+## REFRESH VIRTUAL COLUMN builds `_vb_v2` without requiring OVERWRITE.
+statement ok
+CREATE TABLE t_s1_stored_vc (
+    id INT NOT NULL,
+    v_arr VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_s1_stored_vc VALUES (1, '[1, 2]'), (2, '{}')
+
+query I
+REFRESH VIRTUAL COLUMN ON t_s1_stored_vc
+----
+0
+
+statement ok
+ALTER TABLE t_s1_stored_vc ADD COLUMN v_obj VARIANT NOT NULL AS (object_construct('k', id * 10)) STORED
+
+query I
+REFRESH STORED COLUMN v_obj ON t_s1_stored_vc
+----
+1
+
+query I
+REFRESH VIRTUAL COLUMN ON t_s1_stored_vc
+----
+1
+
+query I
+REFRESH VIRTUAL COLUMN ON t_s1_stored_vc
+----
+0
+
+query II
+SELECT id, v_obj['k']::INT FROM t_s1_stored_vc ORDER BY id
+----
+1 10
+2 20
+
+statement ok
+UNSET enable_stored_column_rewrite
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE IF EXISTS test_refresh_stored_column

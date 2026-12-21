@@ -155,6 +155,7 @@ use crate::plans::RefreshDatabaseCachePlan;
 use crate::plans::RefreshDynamicTablePlan;
 use crate::plans::RefreshLineagePlan;
 use crate::plans::RefreshMaterializedViewPlan;
+use crate::plans::RefreshStoredColumnPlan;
 use crate::plans::RefreshTableCachePlan;
 use crate::plans::RefreshTableIndexPlan;
 use crate::plans::RefreshVirtualColumnPlan;
@@ -394,6 +395,9 @@ pub enum Plan {
     // Virtual Columns
     RefreshVirtualColumn(Box<RefreshVirtualColumnPlan>),
     VacuumVirtualColumn(Box<VacuumVirtualColumnPlan>),
+
+    // Stored Columns
+    RefreshStoredColumn(Box<RefreshStoredColumnPlan>),
 
     // Account
     AlterUser(Box<AlterUserPlan>),
@@ -637,6 +641,7 @@ impl Plan {
             Plan::DescribeTask(plan) => plan.schema(),
             Plan::RefreshVirtualColumn(plan) => plan.schema(),
             Plan::VacuumVirtualColumn(plan) => plan.schema(),
+            Plan::RefreshStoredColumn(plan) => plan.schema(),
             Plan::RefreshTableIndex(plan) => plan.schema(),
             Plan::ShowTasks(plan) => plan.schema(),
             Plan::ExecuteTask(plan) => plan.schema(),

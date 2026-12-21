@@ -87,6 +87,10 @@ impl SessionManager {
         GlobalInstance::get()
     }
 
+    pub fn try_instance() -> Option<Arc<SessionManager>> {
+        GlobalInstance::try_get()
+    }
+
     #[async_backtrace::framed]
     pub async fn create_session(&self, typ: SessionType) -> Result<Session> {
         self.create_session_with_conn_id(typ, None).await
@@ -170,7 +174,7 @@ impl SessionManager {
             _ => None,
         };
 
-        let session_ctx = SessionContext::try_create(settings, typ.clone(), user)?;
+        let session_ctx = SessionContext::try_create(settings, user)?;
         let session = Session::try_create(id, typ, Box::new(session_ctx), mysql_conn_id)?;
 
         Ok(session)

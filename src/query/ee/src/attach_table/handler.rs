@@ -33,7 +33,6 @@ use databend_common_storages_fuse::operations::load_last_snapshot_hint;
 use databend_enterprise_attach_table::AttachTableHandler;
 use databend_enterprise_attach_table::AttachTableHandlerWrapper;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 
 pub struct RealAttachTableHandler {}
@@ -68,9 +67,13 @@ impl AttachTableHandler for RealAttachTableHandler {
         options.insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), snapshot_loc.clone());
 
         let reader = SnapshotReader::new(operator.clone());
+        let snapshot_version =
+            databend_common_storages_fuse::io::TableMetaLocationGenerator::snapshot_version(
+                &snapshot_loc,
+            );
         let snapshot = FuseCaches::instance()
             .snapshots
-            .get(&reader, snapshot_loc.clone(), TableSnapshot::VERSION)
+            .get(&reader, snapshot_loc.clone(), snapshot_version)
             .await?;
         let stat = TableStatistics {
             number_of_rows: snapshot.summary.row_count,

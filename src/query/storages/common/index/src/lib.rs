@@ -55,6 +55,7 @@ pub use hnsw_index::FixedLengthPriorityQueue;
 pub use hnsw_index::HNSWIndex;
 pub use hnsw_index::ScoredPointOffset;
 pub use hnsw_index::VectorIndexFile;
+pub use hnsw_index::default_search_ef;
 pub use hnsw_index::hnsw_component_names;
 pub use index::Index;
 pub use index_common::IndexFile;

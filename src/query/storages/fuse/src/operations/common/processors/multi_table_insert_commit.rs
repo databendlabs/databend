@@ -40,8 +40,6 @@ use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_table_meta::meta::BlockHLL;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
-use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::Versioned;
 use log::debug;
 use log::error;
 use log::info;
@@ -451,6 +449,7 @@ async fn write_new_snapshot_and_build_table_meta(
             insert_rows,
             insert_top_n,
             refresh_top_n,
+            table_meta_timestamps.segment_block_timestamp,
             CachePolicy::DEFAULT,
         )
         .await?;
@@ -473,7 +472,7 @@ async fn write_new_snapshot_and_build_table_meta(
     let dal = fuse_table.get_operator();
     let location_generator = &fuse_table.meta_location_generator;
     let location =
-        location_generator.gen_snapshot_location(&snapshot.snapshot_id, TableSnapshot::VERSION)?;
+        location_generator.gen_snapshot_location(&snapshot.snapshot_id, snapshot.format_version)?;
     dal.write(&location, snapshot.to_bytes()?).await?;
     if let (Some(table_statistics), Some(table_statistics_location)) =
         (&table_statistics, snapshot.table_statistics_location())

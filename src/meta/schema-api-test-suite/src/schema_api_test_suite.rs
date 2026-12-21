@@ -181,6 +181,10 @@ use databend_common_meta_app::schema::index_id_ident::IndexId;
 use databend_common_meta_app::schema::index_id_ident::IndexIdIdent;
 use databend_common_meta_app::schema::index_id_to_name_ident::IndexIdToNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
+use databend_common_meta_app::schema::marked_deleted_index_id::MarkedDeletedIndexId;
+use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedIndexIdIdent;
+use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
+use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
 use databend_common_meta_app::schema::sequence_storage::SequenceStorageIdent;
 use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::schema::vacuum_watermark_ident::VacuumWatermarkIdent;
@@ -452,6 +456,8 @@ impl SchemaApiTestSuite {
         self.table_index_create_drop(&b.build().await).await?;
         self.index_create_list_drop(&b.build().await).await?;
         self.marked_deleted_indexes_scoped_by_tenant(&b.build().await)
+            .await?;
+        self.gc_dropped_table_and_db_cleans_marked_deleted_indexes(&b.build().await)
             .await?;
         self.table_lock_revision(&b.build().await).await?;
         self.gc_dropped_db_after_undrop(&b.build().await).await?;
@@ -1975,6 +1981,7 @@ impl SchemaApiTestSuite {
             db_id: reply.db_id,
             table_id: reply.table_id,
             prev_table_id: reply.prev_table_id,
+            catalog_name: None,
             orphan_table_name: reply.orphan_table_name.clone(),
         };
 
@@ -3412,6 +3419,7 @@ impl SchemaApiTestSuite {
                     db_id: create_table_as_dropped_resp.db_id,
                     table_id: create_table_as_dropped_resp.table_id,
                     prev_table_id: create_table_as_dropped_resp.prev_table_id,
+                    catalog_name: None,
                     orphan_table_name: create_table_as_dropped_resp.orphan_table_name.clone(),
                 };
 
@@ -7213,6 +7221,7 @@ impl SchemaApiTestSuite {
                 db_id: create_table_as_dropped_resp.db_id,
                 table_id: create_table_as_dropped_resp.table_id,
                 prev_table_id: Some(1111),
+                catalog_name: None,
                 orphan_table_name: create_table_as_dropped_resp.orphan_table_name.clone(),
             };
             let resp = mt.commit_table_meta(commit_table_req).await;
@@ -7248,6 +7257,7 @@ impl SchemaApiTestSuite {
                 db_id: create_table_as_dropped_resp.db_id,
                 table_id: create_table_as_dropped_resp.table_id,
                 prev_table_id: create_table_as_dropped_resp.prev_table_id,
+                catalog_name: None,
                 orphan_table_name: create_table_as_dropped_resp.orphan_table_name.clone(),
             };
             let resp = mt.commit_table_meta(commit_table_req).await;
@@ -7293,6 +7303,7 @@ impl SchemaApiTestSuite {
             };
             let commit_table_req = CommitTableMetaReq {
                 name_ident: table_name_ident,
+                catalog_name: None,
                 db_id: create_table_as_dropped_resp.db_id,
                 table_id: create_table_as_dropped_resp.table_id,
                 prev_table_id: create_table_as_dropped_resp.prev_table_id,
@@ -7357,6 +7368,7 @@ impl SchemaApiTestSuite {
                 db_id: create_table_as_dropped_resp.db_id,
                 table_id: create_table_as_dropped_resp.table_id,
                 prev_table_id: create_table_as_dropped_resp.prev_table_id,
+                catalog_name: None,
                 orphan_table_name: create_table_as_dropped_resp.orphan_table_name.clone(),
             };
             mt.commit_table_meta(commit_table_req).await?;
@@ -7508,6 +7520,7 @@ impl SchemaApiTestSuite {
                 db_id: resp.db_id,
                 table_id: resp.table_id,
                 prev_table_id: resp.prev_table_id,
+                catalog_name: None,
                 orphan_table_name: resp.orphan_table_name.clone(),
             })
             .await?;
@@ -7916,6 +7929,7 @@ impl SchemaApiTestSuite {
             db_id: create_reply.db_id,
             table_id: create_reply.table_id,
             prev_table_id: create_reply.prev_table_id,
+            catalog_name: None,
             orphan_table_name: create_reply.orphan_table_name,
         })
         .await?;
@@ -7990,6 +8004,7 @@ impl SchemaApiTestSuite {
                 db_id: create_reply.db_id,
                 table_id: create_reply.table_id,
                 prev_table_id: create_reply.prev_table_id,
+                catalog_name: None,
                 orphan_table_name: create_reply.orphan_table_name,
             })
             .await
@@ -8093,6 +8108,7 @@ impl SchemaApiTestSuite {
                     db_id: *db_id,
                     table_id: resp.table_id,
                     prev_table_id: resp.prev_table_id,
+                    catalog_name: None,
                     orphan_table_name: resp.orphan_table_name.clone(),
                 };
                 let resp = arc_mt.commit_table_meta(commit_table_req).await;
@@ -9907,6 +9923,277 @@ impl SchemaApiTestSuite {
         assert!(
             db_info.meta.drop_on.is_none(),
             "Database should not be marked as dropped"
+        );
+
+        Ok(())
+    }
+
+    async fn gc_dropped_table_and_db_cleans_marked_deleted_indexes<
+        MT: kvapi::KVApi<Error = MetaError> + DatabaseApi + TableApi + IndexApi + GarbageCollectionApi,
+    >(
+        self,
+        mt: &MT,
+    ) -> anyhow::Result<()> {
+        // Case 1: dropping and GCing a single table removes both its
+        // `__fd_marked_deleted_table_index` and `__fd_marked_deleted_index` tombstones.
+        let mut util_tbl = DbTableHarness::new(
+            mt,
+            "tenant_gc_idx_tbl",
+            "db_gc_idx_tbl",
+            "tb_gc_idx_tbl",
+            "eng",
+        );
+        let tenant_tbl = util_tbl.tenant();
+        util_tbl.create_db().await?;
+        let (table_id_1, _) = util_tbl.create_table().await?;
+        mt.create_table_index(CreateTableIndexReq {
+            create_option: CreateOption::Create,
+            index_type: TableIndexType::Inverted,
+            tenant: tenant_tbl.clone(),
+            table_id: table_id_1,
+            name: "idx_inv_1".to_string(),
+            column_ids: vec![0],
+            sync_creation: true,
+            options: BTreeMap::new(),
+        })
+        .await?;
+        mt.drop_table_index(DropTableIndexReq {
+            index_type: TableIndexType::Inverted,
+            tenant: tenant_tbl.clone(),
+            if_exists: false,
+            table_id: table_id_1,
+            name: "idx_inv_1".to_string(),
+        })
+        .await?;
+        let agg_ident_1 = IndexNameIdent::new(&tenant_tbl, "idx_agg_1");
+        mt.create_index(CreateIndexReq {
+            override_existing: false,
+            name_ident: agg_ident_1.clone(),
+            meta: IndexMeta {
+                table_id: table_id_1,
+                index_type: IndexType::AGGREGATING,
+                created_on: Utc::now(),
+                dropped_on: None,
+                updated_on: None,
+                original_query: "SELECT a".to_string(),
+                query: "SELECT a".to_string(),
+                sync_creation: false,
+            },
+        })
+        .await?;
+        mt.drop_index(&agg_ident_1).await?;
+
+        let tbl_idx_reply_1 = mt
+            .list_marked_deleted_table_indexes(&tenant_tbl, Some(table_id_1))
+            .await?;
+        let tbl_idx_entries_1 = tbl_idx_reply_1
+            .table_indexes
+            .get(&table_id_1)
+            .expect("table_id_1 marked-deleted table index entry");
+        assert_eq!(tbl_idx_entries_1.len(), 1);
+        let raw_tbl_idx_key_1 = MarkedDeletedTableIndexIdIdent::new_generic(
+            &tenant_tbl,
+            MarkedDeletedTableIndexId::new(
+                table_id_1,
+                tbl_idx_entries_1[0].0.clone(),
+                tbl_idx_entries_1[0].1.clone(),
+            ),
+        )
+        .to_string_key();
+
+        let agg_idx_reply_1 = mt
+            .list_marked_deleted_indexes(&tenant_tbl, Some(table_id_1))
+            .await?;
+        let agg_idx_entries_1 = agg_idx_reply_1
+            .table_indexes
+            .get(&table_id_1)
+            .expect("table_id_1 marked-deleted index entry");
+        assert_eq!(agg_idx_entries_1.len(), 1);
+        let raw_agg_idx_key_1 = MarkedDeletedIndexIdIdent::new_generic(
+            &tenant_tbl,
+            MarkedDeletedIndexId::new(table_id_1, agg_idx_entries_1[0].0),
+        )
+        .to_string_key();
+
+        assert!(mt.get_kv(&raw_tbl_idx_key_1).await?.is_some());
+        assert!(mt.get_kv(&raw_agg_idx_key_1).await?.is_some());
+
+        util_tbl.drop_table_by_id().await?;
+        let dropped = mt
+            .get_drop_table_infos(ListDroppedTableReq::new(&tenant_tbl))
+            .await?;
+        mt.gc_drop_tables(GcDroppedTableReq {
+            tenant: tenant_tbl.clone(),
+            catalog: "default".to_string(),
+            drop_ids: dropped.drop_ids,
+        })
+        .await?;
+
+        assert!(
+            mt.get_kv(&raw_tbl_idx_key_1).await?.is_none(),
+            "raw marked-deleted table index key should be physically deleted: {raw_tbl_idx_key_1}"
+        );
+        assert!(
+            mt.get_kv(&raw_agg_idx_key_1).await?.is_none(),
+            "raw marked-deleted index key should be physically deleted: {raw_agg_idx_key_1}"
+        );
+
+        // Case 2: dropping and GCing an entire database also cleans its tables'
+        // active indexes and marked-deleted index tombstones.
+        let mut util_db = DbTableHarness::new(
+            mt,
+            "tenant_gc_idx_db",
+            "db_gc_idx_db",
+            "tb_gc_idx_db",
+            "eng",
+        );
+        let tenant_db = util_db.tenant();
+        util_db.create_db().await?;
+        let (table_id_2, _) = util_db.create_table().await?;
+        mt.create_table_index(CreateTableIndexReq {
+            create_option: CreateOption::Create,
+            index_type: TableIndexType::Vector,
+            tenant: tenant_db.clone(),
+            table_id: table_id_2,
+            name: "idx_vec_2".to_string(),
+            column_ids: vec![0],
+            sync_creation: true,
+            options: BTreeMap::new(),
+        })
+        .await?;
+        mt.drop_table_index(DropTableIndexReq {
+            index_type: TableIndexType::Vector,
+            tenant: tenant_db.clone(),
+            if_exists: false,
+            table_id: table_id_2,
+            name: "idx_vec_2".to_string(),
+        })
+        .await?;
+        let agg_ident_2 = IndexNameIdent::new(&tenant_db, "idx_agg_2");
+        mt.create_index(CreateIndexReq {
+            override_existing: false,
+            name_ident: agg_ident_2.clone(),
+            meta: IndexMeta {
+                table_id: table_id_2,
+                index_type: IndexType::AGGREGATING,
+                created_on: Utc::now(),
+                dropped_on: None,
+                updated_on: None,
+                original_query: "SELECT a".to_string(),
+                query: "SELECT a".to_string(),
+                sync_creation: false,
+            },
+        })
+        .await?;
+        mt.drop_index(&agg_ident_2).await?;
+
+        // Sibling tenant with its own dropped indexes must remain untouched by GC in other tenants.
+        let mut util_sibling = DbTableHarness::new(
+            mt,
+            "tenant_gc_idx_sibling",
+            "db_gc_idx_sibling",
+            "tb_gc_idx_sibling",
+            "eng",
+        );
+        let tenant_sibling = util_sibling.tenant();
+        util_sibling.create_db().await?;
+        let (sibling_table_id, _) = util_sibling.create_table().await?;
+        mt.create_table_index(CreateTableIndexReq {
+            create_option: CreateOption::Create,
+            index_type: TableIndexType::Spatial,
+            tenant: tenant_sibling.clone(),
+            table_id: sibling_table_id,
+            name: "idx_sib_spa".to_string(),
+            column_ids: vec![0],
+            sync_creation: true,
+            options: BTreeMap::new(),
+        })
+        .await?;
+        mt.drop_table_index(DropTableIndexReq {
+            index_type: TableIndexType::Spatial,
+            tenant: tenant_sibling.clone(),
+            if_exists: false,
+            table_id: sibling_table_id,
+            name: "idx_sib_spa".to_string(),
+        })
+        .await?;
+
+        let tbl_idx_reply_2 = mt
+            .list_marked_deleted_table_indexes(&tenant_db, Some(table_id_2))
+            .await?;
+        let tbl_idx_entries_2 = tbl_idx_reply_2
+            .table_indexes
+            .get(&table_id_2)
+            .expect("table_id_2 marked-deleted table index entry");
+        assert_eq!(tbl_idx_entries_2.len(), 1);
+        let raw_tbl_idx_key_2 = MarkedDeletedTableIndexIdIdent::new_generic(
+            &tenant_db,
+            MarkedDeletedTableIndexId::new(
+                table_id_2,
+                tbl_idx_entries_2[0].0.clone(),
+                tbl_idx_entries_2[0].1.clone(),
+            ),
+        )
+        .to_string_key();
+
+        let agg_idx_reply_2 = mt
+            .list_marked_deleted_indexes(&tenant_db, Some(table_id_2))
+            .await?;
+        let agg_idx_entries_2 = agg_idx_reply_2
+            .table_indexes
+            .get(&table_id_2)
+            .expect("table_id_2 marked-deleted index entry");
+        assert_eq!(agg_idx_entries_2.len(), 1);
+        let raw_agg_idx_key_2 = MarkedDeletedIndexIdIdent::new_generic(
+            &tenant_db,
+            MarkedDeletedIndexId::new(table_id_2, agg_idx_entries_2[0].0),
+        )
+        .to_string_key();
+
+        let sibling_reply = mt
+            .list_marked_deleted_table_indexes(&tenant_sibling, Some(sibling_table_id))
+            .await?;
+        let sibling_entries = sibling_reply
+            .table_indexes
+            .get(&sibling_table_id)
+            .expect("sibling marked-deleted table index entry");
+        assert_eq!(sibling_entries.len(), 1);
+        let raw_sibling_key = MarkedDeletedTableIndexIdIdent::new_generic(
+            &tenant_sibling,
+            MarkedDeletedTableIndexId::new(
+                sibling_table_id,
+                sibling_entries[0].0.clone(),
+                sibling_entries[0].1.clone(),
+            ),
+        )
+        .to_string_key();
+
+        assert!(mt.get_kv(&raw_tbl_idx_key_2).await?.is_some());
+        assert!(mt.get_kv(&raw_agg_idx_key_2).await?.is_some());
+        assert!(mt.get_kv(&raw_sibling_key).await?.is_some());
+
+        util_db.drop_db().await?;
+        let dropped = mt
+            .get_drop_table_infos(ListDroppedTableReq::new(&tenant_db))
+            .await?;
+        mt.gc_drop_tables(GcDroppedTableReq {
+            tenant: tenant_db.clone(),
+            catalog: "default".to_string(),
+            drop_ids: dropped.drop_ids,
+        })
+        .await?;
+
+        assert!(
+            mt.get_kv(&raw_tbl_idx_key_2).await?.is_none(),
+            "raw marked-deleted table index key should be physically deleted: {raw_tbl_idx_key_2}"
+        );
+        assert!(
+            mt.get_kv(&raw_agg_idx_key_2).await?.is_none(),
+            "raw marked-deleted index key should be physically deleted: {raw_agg_idx_key_2}"
+        );
+        assert!(
+            mt.get_kv(&raw_sibling_key).await?.is_some(),
+            "sibling tenant tombstone must survive GC in another tenant: {raw_sibling_key}"
         );
 
         Ok(())

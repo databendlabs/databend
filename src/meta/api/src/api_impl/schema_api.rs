@@ -246,57 +246,17 @@ pub(crate) async fn construct_drop_table_txn_operations(
 
     tb_meta.drop_on = Some(Utc::now());
 
-    // Delete table-policy references when dropping table
-    //
-    // Concurrency safety:
-    // - The `table_meta.seq` condition below protects against concurrent modifications
-    // - Using `txn_del` (instead of `txn_delete_exact`) is safe here because:
-    //   1. Any concurrent unset/modify of policies will change `table_meta.seq`, causing this txn to fail
-    //   2. Deleting a non-existent reference is idempotent and won't cause errors (returns success=false)
-    //   3. The transaction ensures atomicity - either all references are deleted or none
-    //
-    // This avoids the overhead of reading each reference's seq while maintaining correctness.
-    let policy_ids: HashSet<u64> = tb_meta
-        .column_mask_policy_columns_ids
-        .values()
-        .map(|policy_map| policy_map.policy_id)
-        .collect();
-
-    txn.if_then.extend(policy_ids.into_iter().map(|policy_id| {
-        txn_del(&MaskPolicyTableIdIdent::new_generic(
-            tenant.clone(),
-            MaskPolicyIdTableId {
-                policy_id,
-                table_id,
-            },
-        ))
-    }));
-
-    // Delete row access policy reference
-    if let Some(policy_map) = &tb_meta.row_access_policy_columns_ids {
-        txn.if_then
-            .push(txn_del(&RowAccessPolicyTableIdIdent::new_generic(
-                tenant.clone(),
-                RowAccessPolicyIdTableId {
-                    policy_id: policy_map.policy_id,
-                    table_id,
-                },
-            )));
-    }
-
-    if is_materialized_view_engine(&tb_meta.engine) {
-        // MVDefinition and the source relationship are immutable and owned by
-        // this table ID. The TableId seq condition below prevents a concurrent
-        // MV lifecycle change; txn_del is idempotent when either key is absent.
-        let source_table_id = tb_meta.materialized_view_source_table_id()?;
-        let def_ident = MVDefinitionIdent::new(tenant, table_id);
-        txn.if_then.push(txn_del(&def_ident));
-        txn.if_then.push(txn_del(&SourceTableMVIdent::new_generic(
-            tenant,
-            SourceTableMV::new(source_table_id, table_id),
-        )));
-        mv_changes.remove(source_table_id, table_id);
-    }
+    construct_table_reference_cleanup_operations(
+        kv_api,
+        tenant,
+        catalog_name,
+        db_id,
+        table_id,
+        &tb_meta,
+        txn,
+        mv_changes,
+    )
+    .await?;
 
     // There must NOT be concurrent txn(b) that list-then-delete tables:
     // Otherwise, (b) may not delete all of the tables, if this txn(a) is operating on some table.
@@ -346,6 +306,77 @@ pub(crate) async fn construct_drop_table_txn_operations(
         }
     }
 
+    Ok((tb_id_seq, table_id))
+}
+
+/// Appends the operations that remove what a table leaving its name keeps outside its meta:
+/// policy references, materialized view relationships, ownership and tags.
+///
+/// The table meta itself is not written: a dropped table also needs `drop_on` and its meta
+/// written by the caller, while a table superseded by a staged replace keeps its meta untouched.
+/// The caller must guard `tb_meta` with a seq condition on its `TableId`.
+pub(crate) async fn construct_table_reference_cleanup_operations(
+    kv_api: &(impl kvapi::KVApi<Error = MetaError> + ?Sized),
+    tenant: &Tenant,
+    catalog_name: Option<String>,
+    db_id: u64,
+    table_id: u64,
+    tb_meta: &TableMeta,
+    txn: &mut TxnRequest,
+    mv_changes: &mut MVSourceChanges,
+) -> Result<(), KVAppError> {
+    // Delete table-policy references when dropping table
+    //
+    // Concurrency safety:
+    // - The caller's `table_meta.seq` condition protects against concurrent modifications
+    // - Using `txn_del` (instead of `txn_delete_exact`) is safe here because:
+    //   1. Any concurrent unset/modify of policies will change `table_meta.seq`, causing this txn to fail
+    //   2. Deleting a non-existent reference is idempotent and won't cause errors (returns success=false)
+    //   3. The transaction ensures atomicity - either all references are deleted or none
+    //
+    // This avoids the overhead of reading each reference's seq while maintaining correctness.
+    let policy_ids: HashSet<u64> = tb_meta
+        .column_mask_policy_columns_ids
+        .values()
+        .map(|policy_map| policy_map.policy_id)
+        .collect();
+
+    txn.if_then.extend(policy_ids.into_iter().map(|policy_id| {
+        txn_del(&MaskPolicyTableIdIdent::new_generic(
+            tenant.clone(),
+            MaskPolicyIdTableId {
+                policy_id,
+                table_id,
+            },
+        ))
+    }));
+
+    // Delete row access policy reference
+    if let Some(policy_map) = &tb_meta.row_access_policy_columns_ids {
+        txn.if_then
+            .push(txn_del(&RowAccessPolicyTableIdIdent::new_generic(
+                tenant.clone(),
+                RowAccessPolicyIdTableId {
+                    policy_id: policy_map.policy_id,
+                    table_id,
+                },
+            )));
+    }
+
+    if is_materialized_view_engine(&tb_meta.engine) {
+        // MVDefinition and the source relationship are immutable and owned by
+        // this table ID. The caller's TableId seq condition prevents a concurrent
+        // MV lifecycle change; txn_del is idempotent when either key is absent.
+        let source_table_id = tb_meta.materialized_view_source_table_id()?;
+        let def_ident = MVDefinitionIdent::new(tenant, table_id);
+        txn.if_then.push(txn_del(&def_ident));
+        txn.if_then.push(txn_del(&SourceTableMVIdent::new_generic(
+            tenant,
+            SourceTableMV::new(source_table_id, table_id),
+        )));
+        mv_changes.remove(source_table_id, table_id);
+    }
+
     // Clean up ownership if catalog_name is provided (CREATE OR REPLACE case)
     if let Some(catalog_name) = catalog_name {
         let ownership_object = OwnershipObject::Table {
@@ -383,7 +414,7 @@ pub(crate) async fn construct_drop_table_txn_operations(
         txn.if_then.push(txn_del(&tag_ref_key));
     }
 
-    Ok((tb_id_seq, table_id))
+    Ok(())
 }
 
 /// Returns (db_meta_seq, db_meta)

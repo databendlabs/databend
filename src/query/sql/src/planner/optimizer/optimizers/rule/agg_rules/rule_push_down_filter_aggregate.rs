@@ -17,9 +17,9 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
-use crate::plans::Aggregate;
 use crate::plans::Filter;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 
 /// Input:   Filter
 ///           \
@@ -73,14 +73,18 @@ impl Rule for RulePushDownFilterAggregate {
         s_expr: &SExpr,
         state: &mut TransformResult,
     ) -> databend_common_exception::Result<()> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(());
+        };
         let aggregate_expr = s_expr.unary_child();
-        let aggregate: Aggregate = aggregate_expr.plan().clone().try_into()?;
+        let RelOperator::Aggregate(aggregate) = aggregate_expr.plan() else {
+            return Ok(());
+        };
         let aggregate_child_prop = aggregate_expr.unary_child().derive_relational_prop()?;
         let allowed = aggregate.child_group_columns(&aggregate_child_prop.output_columns);
         let mut pushed_down_predicates = vec![];
         let mut remaining_predicates = vec![];
-        for predicate in filter.predicates.into_iter() {
+        for predicate in filter.predicates.iter().cloned() {
             let predicate_used_columns = predicate.used_columns();
             if predicate_used_columns.is_subset(&allowed) {
                 pushed_down_predicates.push(predicate.clone());
@@ -113,7 +117,7 @@ impl Rule for RulePushDownFilterAggregate {
                 .ref_build_unary(Filter {
                     predicates: pushed_down_predicates,
                 })
-                .build_unary(aggregate);
+                .build_unary(aggregate_expr.plan.clone());
             let mut result = if remaining_predicates.is_empty() {
                 aggregate
             } else {

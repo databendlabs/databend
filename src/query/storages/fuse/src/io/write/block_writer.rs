@@ -96,6 +96,7 @@ pub fn serialize_block_with_column_stats(
     column_stats: Option<&StatisticsOfColumns>,
     block: DataBlock,
 ) -> Result<(HashMap<ColumnId, ColumnMeta>, Buffer)> {
+    GlobalIORuntime::debug_assert_not_on_io_runtime("parquet block serialize");
     let schema = Arc::new(schema.remove_virtual_computed_fields());
     match write_settings.storage_format {
         FuseStorageFormat::Parquet => {
@@ -253,8 +254,12 @@ impl BlockBuilder {
             if let Some(ref virtual_column_builder) = self.virtual_column_builder {
                 let mut virtual_column_builder = virtual_column_builder.clone();
                 virtual_column_builder.add_block(&data_block)?;
-                let virtual_column_state =
-                    virtual_column_builder.finalize(&self.write_settings, &block_location)?;
+                let virtual_column_state = virtual_column_builder.finalize_for_table(
+                    &self.write_settings,
+                    &block_location,
+                    &self.meta_locations,
+                    Some(self.table_meta_timestamps),
+                )?;
                 Some(virtual_column_state)
             } else {
                 None

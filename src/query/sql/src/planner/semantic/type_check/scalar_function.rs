@@ -684,8 +684,15 @@ where A: TypeCheckAdapter
     }
 
     /// Check before constant folding, including implicit casts of arguments.
-    fn check_context_independent(&self, expr: &EExpr) -> Result<()> {
+    pub(super) fn check_context_independent(&self, expr: &EExpr) -> Result<()> {
         if self.require_context_independent && !expr.is_context_independent(&BUILTIN_FUNCTIONS) {
+            return Err(ErrorCode::SemanticError(
+                "The expression may depend on the session context",
+            ));
+        }
+        if let Some(validate) = self.pre_fold_expr_validator
+            && !validate(expr, &self.func_ctx)
+        {
             return Err(ErrorCode::SemanticError(
                 "The expression may depend on the session context",
             ));

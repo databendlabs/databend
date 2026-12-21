@@ -59,6 +59,7 @@ fi
 # NOTE: create with runner user first to avoid permission issues
 mkdir -p "${CARGO_HOME}/git"
 mkdir -p "${CARGO_HOME}/registry"
+mkdir -p "${CARGO_HOME}/wrapper"
 
 if [[ $INTERACTIVE == "true" ]]; then
 	echo "==> build-tool with interactive..." >&2
@@ -66,12 +67,29 @@ if [[ $INTERACTIVE == "true" ]]; then
 fi
 
 EXTRA_ARGS="${EXTRA_ARGS} --env PROTOC=/workspace/scripts/setup/protoc_with_includes.sh"
+EXTRA_ARGS="${EXTRA_ARGS} --env DATABEND_THINLTO_CACHE_DIR=/workspace/target/thinlto-cache"
 
 for var in ${BYPASS_ENV_VARS//,/ }; do
 	EXTRA_ARGS="${EXTRA_ARGS} --env ${var}"
 done
 
-if [[ $ENABLE_SCCACHE == "true" ]]; then
+WRAPPER_SRC="scripts/build/databend_rustc_wrapper.rs"
+WRAPPER_CONTAINER_BIN="/opt/databend-wrapper/databend-rustc-wrapper"
+if [[ -f "${WRAPPER_SRC}" ]]; then
+	BOOTSTRAP_WRAPPER="if [[ ! -x ${WRAPPER_CONTAINER_BIN} || /workspace/${WRAPPER_SRC} -nt ${WRAPPER_CONTAINER_BIN} ]]; then /opt/rust/cargo/bin/rustc --edition=2021 -O /workspace/${WRAPPER_SRC} -o ${WRAPPER_CONTAINER_BIN}.\$\$ && mv -f ${WRAPPER_CONTAINER_BIN}.\$\$ ${WRAPPER_CONTAINER_BIN}; fi"
+	if [[ $ENABLE_SCCACHE == "true" ]]; then
+		env | grep -E "^SCCACHE_" >"${CARGO_HOME}/sccache.env"
+		EXTRA_ARGS="${EXTRA_ARGS} --env RUSTC_WRAPPER=${WRAPPER_CONTAINER_BIN} --env DATABEND_INNER_SCCACHE=sccache --env-file ${CARGO_HOME}/sccache.env"
+		if [[ $COMMAND == "cargo" ]]; then
+			COMMAND_ARGS="${COMMAND_ARGS} && sccache --show-adv-stats"
+		fi
+	else
+		EXTRA_ARGS="${EXTRA_ARGS} --env RUSTC_WRAPPER=${WRAPPER_CONTAINER_BIN}"
+	fi
+	if [[ -n "${COMMAND_ARGS}" ]]; then
+		COMMAND_ARGS="${BOOTSTRAP_WRAPPER} && ${COMMAND_ARGS}"
+	fi
+elif [[ $ENABLE_SCCACHE == "true" ]]; then
 	env | grep -E "^SCCACHE_" >"${CARGO_HOME}/sccache.env"
 	EXTRA_ARGS="${EXTRA_ARGS} --env RUSTC_WRAPPER=sccache --env-file ${CARGO_HOME}/sccache.env"
 	if [[ $COMMAND == "cargo" ]]; then
@@ -84,6 +102,7 @@ exec docker run --rm --tty ${EXTRA_ARGS} \
 	--user "${_UID}:${_GID}" \
 	--volume "${CARGO_HOME}/registry:/opt/rust/cargo/registry" \
 	--volume "${CARGO_HOME}/git:/opt/rust/cargo/git" \
+	--volume "${CARGO_HOME}/wrapper:/opt/databend-wrapper" \
 	--volume "${PWD}:/workspace" \
 	--workdir "/workspace" \
 	"${IMAGE}" /bin/bash -c "${COMMAND_ARGS}"

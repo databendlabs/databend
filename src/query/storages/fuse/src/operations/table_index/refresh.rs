@@ -15,10 +15,12 @@
 //! Shared 3-stage table-index refresh pipeline used by both distributed SQL
 //! `REFRESH <type> INDEX` and local post-write refresh hooks.
 
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
@@ -28,6 +30,7 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::sources::PrefetchAsyncSourcer;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::executor::physical_plans::MutationKind;
+use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::Statistics;
@@ -81,13 +84,23 @@ impl FuseTable {
             .map(|(name, index)| (name.clone(), index.version.clone()))
             .collect();
         let processed = Arc::new(AtomicUsize::new(0));
+        let all_fields: Vec<usize> = specs
+            .iter()
+            .flat_map(|s| s.fields.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let base_reader = self.create_block_reader(
+            ctx.clone(),
+            Projection::Columns(all_fields),
+            CachePolicy::READ_ONLY,
+        )?;
 
         // Stage 1 (Async I/O): prefetch compressed Parquet column chunks for projected index columns.
         pipeline.add_source(
             |output| {
                 let source = TableIndexRefreshSource::create(
-                    self.clone(),
-                    ctx.clone(),
+                    base_reader.clone(),
                     part_source.clone(),
                     specs.clone(),
                     read_settings,
@@ -115,6 +128,7 @@ impl FuseTable {
             ctx,
             operator,
             locations,
+            table_meta_timestamps,
             active_vector_versions,
             processed,
             total_blocks,

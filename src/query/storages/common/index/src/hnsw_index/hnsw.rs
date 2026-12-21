@@ -145,6 +145,17 @@ pub struct HNSWIndex {
 /// Above this threshold, the recall gain rarely justifies the extra graph traversal.
 pub const ACORN_MAX_SELECTIVITY: f64 = 0.4;
 
+/// Fewest candidates the HNSW search keeps without `vector_search_ef`: a small
+/// LIMIT needs many more than a multiple of it.
+pub const MIN_DEFAULT_SEARCH_EF: usize = 800;
+
+/// The HNSW ef without `vector_search_ef`, for `limit` candidates: twice them, at
+/// least [`MIN_DEFAULT_SEARCH_EF`]. Beyond twice, a large LIMIT gains little recall
+/// for much more time.
+pub fn default_search_ef(limit: usize) -> usize {
+    limit.saturating_mul(2).max(MIN_DEFAULT_SEARCH_EF)
+}
+
 /// The graph search algorithm for a filter that passes `passing` of the `points`
 /// of the graph: ACORN when it passes at most `max_selectivity` of them, as the
 /// links of the points it rejects are then needed to reach the points it passes.
@@ -326,11 +337,10 @@ impl HNSWIndex {
             vector: &self.encoded_vectors,
         });
 
-        // ef is used to maintain the size of the set of candidate points in the search process,
-        // the larger the search precision is higher, the smaller the speed is faster,
-        // take 4 times the limit is a more balanced parameter.
+        // ef is the size of the candidate set of the search: larger finds more of the
+        // nearest rows, smaller is faster. See `default_search_ef`.
         let ef = search_ef
-            .unwrap_or_else(|| limit.saturating_mul(4))
+            .unwrap_or_else(|| default_search_ef(limit))
             .max(limit);
         let query_filter_scorer = FilteredScorer::new(&raw_scorer, rows);
 

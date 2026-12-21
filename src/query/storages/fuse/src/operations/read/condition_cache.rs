@@ -191,22 +191,27 @@ pub fn condition_keys(
     Some(ConditionKeys { whole, leading })
 }
 
-/// The key of a filter: the filter, the columns it reads by id, type, default and computed
-/// expression (a column can be renamed, dropped and added again, or altered), and the function
-/// context the filter is evaluated with.
+/// The key of a filter: the filter, the columns it reads by id, type, default, initial default
+/// and computed expression (a column can be renamed, dropped and added again, or altered),
+/// and the function context the filter is evaluated with. A column without an initial default
+/// has the key it had before initial defaults existed.
 fn key_of(filter: &Expr<String>, schema: &TableSchema, func_ctx: &FunctionContext) -> Option<u128> {
     let mut columns: Vec<String> = Vec::new();
     for name in filter.column_refs().into_keys() {
         // Internal columns, e.g. `_row_id`, are not in the schema and depend on the snapshot.
         let field = schema.field_with_name(&name).ok()?;
-        columns.push(format!(
+        let mut column = format!(
             "{}:{}:{:?}:{:?}:{:?}",
             name,
             field.column_id(),
             field.data_type(),
             field.default_expr(),
             field.computed_expr(),
-        ));
+        );
+        if let Some(literal) = schema.initial_default(field.column_id()) {
+            column.push_str(&format!(":{literal:?}"));
+        }
+        columns.push(column);
     }
     columns.sort();
 

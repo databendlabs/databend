@@ -1857,9 +1857,6 @@ pub struct QueryConfig {
     #[clap(long)]
     pub management_mode: bool,
 
-    #[clap(long)]
-    pub embedded_mode: bool,
-
     /// Deprecated: jwt_key_file is deprecated, use jwt_key_files to add a list of available jwks url
     #[clap(long, value_name = "VALUE", default_value_t)]
     pub jwt_key_file: String,

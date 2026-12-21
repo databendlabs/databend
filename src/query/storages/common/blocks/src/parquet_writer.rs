@@ -34,6 +34,7 @@
 
 mod block;
 mod bulk;
+mod passthrough;
 
 use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
@@ -43,6 +44,11 @@ pub use self::bulk::BulkBlockParquetWriter;
 pub use self::bulk::ChunkedWriteBuffer;
 pub use self::bulk::DEFAULT_CHUNK_SIZE;
 pub use self::bulk::LeafColumnWriter;
+pub use self::passthrough::ParquetAssemblePlan;
+pub use self::passthrough::PreEncodedColumnChunk;
+pub use self::passthrough::SingleLeafEncoder;
+pub use self::passthrough::assemble_parquet_with_passthrough;
+pub use self::passthrough::assemble_parquet_with_passthrough_plan;
 
 /// Result of finishing a [`BulkBlockParquetWriter`] / [`BlockParquetWriter`]: the serialized
 /// single-row-group Parquet bytes plus the file metadata.

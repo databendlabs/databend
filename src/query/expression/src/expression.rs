@@ -24,6 +24,7 @@ use enum_as_inner::EnumAsInner;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::FunctionContext;
 use crate::FunctionKind;
 use crate::Symbol;
 use crate::cast_plan::resolve_cast_plan;
@@ -122,11 +123,23 @@ impl Expr {
     }
 }
 
+fn same_stored_scalar(left: &Scalar, right: &Scalar) -> bool {
+    left.as_ref().same_stored_value(&right.as_ref())
+}
+
+fn hash_stored_scalar<H: std::hash::Hasher>(scalar: &Scalar, state: &mut H) {
+    scalar.as_ref().hash_stored_value(state);
+}
+
 #[derive(Debug, Educe, Clone)]
-#[educe(Hash(bound = false))]
+#[educe(PartialEq, Eq, Hash(bound = false))]
 pub struct Constant {
-    #[educe(Hash(ignore))]
+    #[educe(Hash(ignore), PartialEq(ignore))]
     pub span: Span,
+    #[educe(
+        PartialEq(method(same_stored_scalar)),
+        Hash(method(hash_stored_scalar))
+    )]
     pub scalar: Scalar,
     pub data_type: DataType,
 }
@@ -265,18 +278,7 @@ impl<Index: ColumnIndex> PartialEq for Expr<Index> {
     #[recursive::recursive]
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (
-                Expr::Constant(Constant {
-                    scalar: l_scalar,
-                    data_type: l_data_type,
-                    ..
-                }),
-                Expr::Constant(Constant {
-                    scalar: r_scalar,
-                    data_type: r_data_type,
-                    ..
-                }),
-            ) => l_scalar.eq(r_scalar) && l_data_type.eq(r_data_type),
+            (Expr::Constant(left), Expr::Constant(right)) => left.eq(right),
             (
                 Expr::ColumnRef(ColumnRef {
                     id: l_id,
@@ -517,6 +519,10 @@ pub enum RemoteExpr<Index: ColumnIndex = usize> {
     Constant {
         #[educe(Hash(ignore), PartialEq(ignore))]
         span: Span,
+        #[educe(
+            PartialEq(method(same_stored_scalar)),
+            Hash(method(hash_stored_scalar))
+        )]
         scalar: Scalar,
         data_type: DataType,
     },
@@ -999,6 +1005,71 @@ impl<Index: ColumnIndex> Expr<Index> {
                         .all(|arg| arg.is_context_independent(registry))
             }
             Expr::LambdaFunctionCall(_) => false,
+        }
+    }
+
+    /// Whether this expression is deterministic and session-safe for transparent routing
+    /// to a persisted `STORED` column in `func_ctx`.
+    ///
+    /// Compared with [`Self::is_context_independent`], this predicate:
+    /// 1. Recurses into composite `CastStep`s (`VariantToArray`, `VariantToMap`, `Elements`, `Tuple`)
+    ///    and `LambdaFunctionCall` bodies (`array_filter`, `array_transform`, ...);
+    /// 2. Allows rounding-only numeric/decimal casts registered via
+    ///    [`FunctionRegistry::register_rounding_dependent`] when `func_ctx.rounding_mode` matches
+    ///    Databend's default `STORED` materialization mode;
+    /// 3. Strictly rejects non-deterministic functions and session-sensitive conversions
+    ///    (timezone, date/binary/geometry formats, `now()`, `today()`, `current_user()`, etc.).
+    #[recursive::recursive]
+    pub fn is_stored_eval_safe(
+        &self,
+        func_ctx: &FunctionContext,
+        registry: &FunctionRegistry,
+    ) -> bool {
+        match self {
+            Expr::ColumnRef(_) | Expr::Constant(_) => true,
+            Expr::Cast(cast) => {
+                resolve_cast_plan(cast.expr.data_type(), &cast.dest_type, registry)
+                    .is_some_and(|plan| plan.is_stored_eval_safe(func_ctx, registry))
+                    && cast.expr.is_stored_eval_safe(func_ctx, registry)
+            }
+            Expr::FunctionCall(call) => {
+                registry.is_stored_eval_safe_function(
+                    &call.id,
+                    &call.function.signature.name,
+                    &call.function.signature.args_type,
+                    func_ctx,
+                ) && call
+                    .args
+                    .iter()
+                    .all(|arg| arg.is_stored_eval_safe(func_ctx, registry))
+            }
+            Expr::LambdaFunctionCall(call) => {
+                // `Evaluator::run_array_reduce` casts each lambda iteration result back to the
+                // array element type outside `lambda_expr`; validate that implicit cast plan too.
+                let reduce_cast_safe = !call.name.eq_ignore_ascii_case("array_reduce")
+                    || match call
+                        .args
+                        .last()
+                        .map(|arg| arg.data_type().remove_nullable())
+                    {
+                        Some(DataType::Array(elem_ty))
+                            if call.lambda_expr.data_type() != elem_ty.as_ref() =>
+                        {
+                            resolve_cast_plan(call.lambda_expr.data_type(), &elem_ty, registry)
+                                .is_some_and(|plan| plan.is_stored_eval_safe(func_ctx, registry))
+                        }
+                        _ => true,
+                    };
+                reduce_cast_safe
+                    && registry
+                        .get_property(&call.name)
+                        .is_none_or(|p| p.kind == FunctionKind::Scalar && !p.non_deterministic)
+                    && call
+                        .args
+                        .iter()
+                        .all(|arg| arg.is_stored_eval_safe(func_ctx, registry))
+                    && call.lambda_expr.is_stored_eval_safe(func_ctx, registry)
+            }
         }
     }
 

@@ -382,13 +382,15 @@ pub(super) fn visit_raw_jsonb_object_paths_bounded(
     max_paths: usize,
     weight: u64,
 ) -> Result<(), ()> {
-    match jsonb_codec::validate_header(row_bytes).ok_or(())? {
-        (jsonb_codec::SCALAR_CONTAINER_TAG, _) => {
-            validate_scalar_container(row_bytes, 0)?;
+    match jsonb_codec::validate_header(row_bytes) {
+        Some((jsonb_codec::SCALAR_CONTAINER_TAG, _))
+            if validate_scalar_container(row_bytes, 0).is_ok() =>
+        {
             Ok(())
         }
-        (jsonb_codec::ARRAY_CONTAINER_TAG, _) | (jsonb_codec::OBJECT_CONTAINER_TAG, 0) => Ok(()),
-        (jsonb_codec::OBJECT_CONTAINER_TAG, len) => walk_paths_bounded_recursive(
+        Some((jsonb_codec::ARRAY_CONTAINER_TAG, _))
+        | Some((jsonb_codec::OBJECT_CONTAINER_TAG, 0)) => Ok(()),
+        Some((jsonb_codec::OBJECT_CONTAINER_TAG, len)) => walk_paths_bounded_recursive(
             row_bytes,
             Some(ROOT_NODE_ID),
             len,
@@ -399,7 +401,28 @@ pub(super) fn visit_raw_jsonb_object_paths_bounded(
             max_paths,
             weight,
         ),
-        _ => Err(()),
+        _ => {
+            // Fall back via `jsonb::from_slice` (e.g. legacy UTF-8 text JSON rows)
+            // before mutating `trie`/`counts`, keeping path-statistics extraction
+            // aligned with `VirtualColumnBuilder`'s canonicalization fallback.
+            let canonical = canonicalize_noncanonical_jsonb(row_bytes).ok_or(())?;
+            match jsonb_codec::validate_header(&canonical).ok_or(())? {
+                (jsonb_codec::OBJECT_CONTAINER_TAG, len) if len > 0 => {
+                    walk_paths_bounded_recursive(
+                        &canonical,
+                        Some(ROOT_NODE_ID),
+                        len,
+                        0,
+                        trie,
+                        counts,
+                        complete,
+                        max_paths,
+                        weight,
+                    )
+                }
+                _ => Ok(()),
+            }
+        }
     }
 }
 
@@ -699,5 +722,42 @@ mod tests {
             trie.clear();
             assert_eq!(trie.num_paths(), 0);
         }
+    }
+
+    #[test]
+    fn test_bounded_path_walker_falls_back_on_raw_text_json() {
+        let mut trie = JsonbPathTrie::default();
+        let mut counts = Vec::new();
+        let mut complete = true;
+
+        visit_raw_jsonb_object_paths_bounded(
+            br#"  {"a": 1, "nested": {"b": "x"}}"#,
+            &mut trie,
+            &mut counts,
+            &mut complete,
+            16,
+            2,
+        )
+        .unwrap();
+        assert!(complete);
+        assert_eq!(trie.num_paths(), 2);
+        assert_eq!(counts, vec![2, 2]);
+        let mut paths = vec![trie.canonical_path(0), trie.canonical_path(1)];
+        paths.sort();
+        assert_eq!(paths, vec!["a".to_string(), "nested.b".to_string()]);
+
+        assert!(
+            visit_raw_jsonb_object_paths_bounded(
+                b"{not valid json",
+                &mut trie,
+                &mut counts,
+                &mut complete,
+                16,
+                1,
+            )
+            .is_err()
+        );
+        assert_eq!(trie.num_paths(), 2);
+        assert_eq!(counts, vec![2, 2]);
     }
 }

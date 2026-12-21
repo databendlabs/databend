@@ -27,6 +27,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::plan_refresh_table_index;
 
 use crate::interpreters::Interpreter;
+use crate::physical_plans::RefreshCommitSpec;
 use crate::physical_plans::RefreshKind;
 use crate::physical_plans::build_refresh_physical_plan;
 use crate::pipelines::PipelineBuildResult;
@@ -125,7 +126,10 @@ impl Interpreter for RefreshTableIndexInterpreter {
                     index_names: active_names,
                     table_meta_timestamps: planned.table_meta_timestamps,
                 },
-                planned.indexes,
+                RefreshCommitSpec {
+                    expected_indexes: planned.indexes,
+                    ..Default::default()
+                },
                 planned.table_meta_timestamps,
             )?;
             let commit_res =

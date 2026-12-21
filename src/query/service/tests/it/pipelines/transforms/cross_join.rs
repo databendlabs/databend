@@ -87,6 +87,7 @@ fn cross_join(probe: DataBlock, build: DataBlock, predicate: Option<Expr>) -> Ha
         join_type: JoinType::Cross,
         marker_index: None,
         from_correlated_subquery: false,
+        mark_nulls_from_key: false,
         probe_to_build: vec![],
         output_schema: Arc::new(DataSchema::new(fields)),
         stat_info: None,

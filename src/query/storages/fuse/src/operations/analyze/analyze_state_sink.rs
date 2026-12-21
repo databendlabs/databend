@@ -599,12 +599,12 @@ impl SinkAnalyzeState {
                 table
                     .meta_location_generator
                     .snapshot_statistics_location_from_uuid(
-                        &stats.snapshot_id,
+                        &snapshot.snapshot_id,
                         stats.format_version(),
                     )?,
             );
         }
-        Ok(snapshot)
+        Ok(snapshot.with_resolved_format_version())
     }
 
     /// The statistics file to write alongside the snapshot, if anything in it is wanted.

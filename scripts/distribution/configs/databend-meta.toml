@@ -8,6 +8,18 @@ grpc_api_address        = "0.0.0.0:9191"
 # in case databend-meta cluster changes.
 grpc_api_advertise_host = "localhost"
 
+# Require a bearer token on every admin API path except /v1/health.
+# Roll it out with `strict = false` first, as described in docs/admin-auth-rollout.md
+# of https://github.com/databendlabs/databend-meta. Generate each token with
+# `openssl rand -hex 32`, and keep this file as secret as the tokens.
+#
+# [admin_auth]
+# strict = false
+#
+# [[admin_auth.tokens]]
+# name = "ops"
+# token = "<at least 32 visible ASCII characters>"
+
 [log]
 
 [log.file]

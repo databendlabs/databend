@@ -761,7 +761,7 @@ error:
   | ^^^^^^^^^^^^^^^^^^^^^^ no function matches signature `min_scale(Float64)`, you might need to add explicit type casts.
 
 candidate functions:
-  min_scale(NULL) :: NULL  : unable to unify `Float64` with `NULL`
+  min_scale(NULL) :: NULL
 
 
 

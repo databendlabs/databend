@@ -40,6 +40,7 @@ use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::Versioned;
 use futures::future::try_join_all;
 use log::debug;
@@ -73,6 +74,7 @@ pub struct WriteTableIndexTransform {
     ctx: Arc<dyn TableContext>,
     operator: Operator,
     locations: TableMetaLocationGenerator,
+    table_meta_timestamps: TableMetaTimestamps,
     active_vector_versions: BTreeMap<String, String>,
     processed: Arc<AtomicUsize>,
     total_blocks: usize,
@@ -197,6 +199,7 @@ impl WriteTableIndexTransform {
         ctx: Arc<dyn TableContext>,
         operator: Operator,
         locations: TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
         active_vector_versions: BTreeMap<String, String>,
         processed: Arc<AtomicUsize>,
         total_blocks: usize,
@@ -205,6 +208,7 @@ impl WriteTableIndexTransform {
             ctx,
             operator,
             locations,
+            table_meta_timestamps,
             active_vector_versions,
             processed,
             total_blocks,
@@ -441,7 +445,9 @@ impl WriteTableIndexTransform {
         } else {
             Some(SpatialIndexBuilder::serialize_spatial_index(
                 result,
-                &self.locations.block_spatial_index_location(),
+                &self
+                    .locations
+                    .block_spatial_index_location(self.table_meta_timestamps),
             )?)
         };
         block.spatial_index_size = state.as_ref().map(|state| state.size);

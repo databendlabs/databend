@@ -25,6 +25,7 @@ pub use column_group::ColumnGroupBloomMeta;
 pub use column_group::ColumnGroupFileMeta;
 pub use segment::BlockIndexMeta;
 pub use segment::BlockMeta;
+pub use segment::BlockVirtualState;
 pub use segment::ColumnMeta;
 pub use segment::DraftVirtualBlockMeta;
 pub use segment::DraftVirtualColumnBlockMeta;

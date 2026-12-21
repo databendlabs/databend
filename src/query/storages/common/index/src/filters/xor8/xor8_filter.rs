@@ -25,6 +25,7 @@ use databend_common_expression::types::DataType;
 use parquet::data_type::AsBytes;
 use xorfilter::Xor8;
 
+use super::DigestAccumulator;
 use crate::Index;
 use crate::filters::Filter;
 use crate::filters::FilterBuilder;
@@ -34,6 +35,7 @@ use crate::filters::FilterBuilder;
 /// When a filter is built, the source key set should be updated(by calling `add_keys()`), although Xor8 itself allows.
 pub struct Xor8Builder {
     builder: xorfilter::Xor8Builder,
+    digests: DigestAccumulator,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -86,27 +88,37 @@ impl FilterBuilder for Xor8Builder {
     type Error = Xor8BuildingError;
 
     fn add_key<K: Hash>(&mut self, key: &K) {
-        self.builder.insert(key)
+        self.digests.push(self.builder.hash(key));
     }
 
     fn add_keys<K: Hash>(&mut self, keys: &[K]) {
-        self.builder.populate(keys)
+        self.digests.reserve(keys.len());
+        for key in keys {
+            self.digests.push(self.builder.hash(key));
+        }
     }
 
     fn add_digest(&mut self, digest: u64) {
-        self.builder.populate_digests(std::iter::once(&digest))
+        self.digests.push(digest);
     }
 
     fn add_digests<'i, I: IntoIterator<Item = &'i u64>>(&mut self, digests: I) {
-        self.builder.populate_digests(digests)
+        self.digests.extend(digests.into_iter().copied());
     }
 
-    fn build(mut self) -> Result<Self::Filter, Self::Error> {
-        let f = self
-            .builder
-            .build()
-            .map_err(|e| Xor8BuildingError::new(&e))?;
+    fn add_owned_digests(&mut self, digests: Vec<u64>) {
+        self.digests.add_owned(digests);
+    }
 
+    fn build(self) -> Result<Self::Filter, Self::Error> {
+        let Self {
+            mut builder,
+            digests,
+        } = self;
+        let unique = digests.into_unique_digests();
+        let f = builder
+            .build_from_digests(&unique)
+            .map_err(|e| Xor8BuildingError::new(&e))?;
         Ok(Xor8Filter { filter: f })
     }
 }
@@ -115,7 +127,19 @@ impl Xor8Builder {
     pub fn create() -> Self {
         Xor8Builder {
             builder: xorfilter::Xor8Builder::default(),
+            digests: DigestAccumulator::default(),
         }
+    }
+
+    pub(super) fn build_from_unique_digests(
+        &mut self,
+        digests: &[u64],
+    ) -> Result<Xor8Filter, Xor8BuildingError> {
+        let f = self
+            .builder
+            .build_from_digests(digests)
+            .map_err(|e| Xor8BuildingError::new(&e))?;
+        Ok(Xor8Filter { filter: f })
     }
 }
 
@@ -209,5 +233,34 @@ impl Xor8BuildingError {
 impl From<Xor8BuildingError> for ErrorCode {
     fn from(e: Xor8BuildingError) -> Self {
         ErrorCode::Internal(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_owned_digests_matches_upstream_hashset_builder_bit_for_bit() {
+        let mut raw_digests: Vec<u64> = (0..4096_u64)
+            .map(|i| (i % 997).wrapping_mul(0x9e3779b97f4a7c15))
+            .collect();
+
+        let mut upstream = xorfilter::Xor8Builder::default();
+        upstream.populate_digests(raw_digests.iter());
+        let expected = Xor8Filter {
+            filter: upstream.build().unwrap(),
+        }
+        .to_bytes()
+        .unwrap();
+
+        let mut b1 = Xor8Builder::create();
+        b1.add_owned_digests(raw_digests.clone());
+        assert_eq!(b1.build().unwrap().to_bytes().unwrap(), expected);
+
+        raw_digests.reverse();
+        let mut b2 = Xor8Builder::create();
+        b2.add_owned_digests(raw_digests);
+        assert_eq!(b2.build().unwrap().to_bytes().unwrap(), expected);
     }
 }

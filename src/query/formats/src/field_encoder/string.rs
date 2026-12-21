@@ -91,15 +91,19 @@ impl FieldEncoderToString {
             Column::Binary(c) => Ok(self.encode_binary(c, row_index)?),
             Column::String(c) => Ok(Cow::Borrowed(unsafe { c.index_unchecked(row_index) })),
             Column::Timestamp(c) => Ok(Cow::Owned(
-                self.timestamp_text(unsafe { *c.get_unchecked(row_index) })
-                    .to_string(),
+                self.timestamp_text(
+                    unsafe { *c.get_unchecked(row_index) },
+                    self.settings.timezone,
+                )
+                .to_string(),
             )),
             Column::TimestampTz(c) => Ok(Cow::Owned(
                 self.timestamp_tz_text(unsafe { *c.get_unchecked(row_index) })
                     .to_string(),
             )),
             Column::TimestampNtz(c) => Ok(Cow::Owned(
-                format_timestamp(unsafe { *c.get_unchecked(row_index) }, &CIVIL_TZ).to_string(),
+                self.timestamp_text(unsafe { *c.get_unchecked(row_index) }, CIVIL_TZ)
+                    .to_string(),
             )),
             Column::Date(c) => Ok(Cow::Owned(
                 self.date_text(unsafe { *c.get_unchecked(row_index) })
@@ -173,7 +177,10 @@ impl FieldEncoderToString {
                 self.write_quoted_string(unsafe { c.index_unchecked(row_index) }, out)
             }
             Column::Timestamp(c) => self.write_quoted_text(
-                self.timestamp_text(unsafe { *c.get_unchecked(row_index) }),
+                self.timestamp_text(
+                    unsafe { *c.get_unchecked(row_index) },
+                    self.settings.timezone,
+                ),
                 out,
             ),
             Column::TimestampTz(c) => self.write_quoted_text(
@@ -181,7 +188,7 @@ impl FieldEncoderToString {
                 out,
             ),
             Column::TimestampNtz(c) => self.write_quoted_text(
-                format_timestamp(unsafe { *c.get_unchecked(row_index) }, &CIVIL_TZ),
+                self.timestamp_text(unsafe { *c.get_unchecked(row_index) }, CIVIL_TZ),
                 out,
             ),
             Column::Date(c) => {
@@ -231,10 +238,10 @@ impl FieldEncoderToString {
     }
 
     #[inline]
-    fn timestamp_text(&self, value: i64) -> impl Display + '_ {
+    fn timestamp_text(&self, value: i64, timezone: chrono_tz::Tz) -> impl Display + '_ {
         fmt::from_fn(move |out| match self.settings.http_json_result_mode {
             HttpHandlerDataFormat::Display => {
-                Display::fmt(&format_timestamp(value, &self.settings.timezone), out)
+                Display::fmt(&format_timestamp(value, &timezone), out)
             }
             HttpHandlerDataFormat::Driver => Display::fmt(&value, out),
         })

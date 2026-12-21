@@ -41,6 +41,7 @@ use serde::Serialize;
 
 use crate::BaseTableColumn;
 use crate::ColumnEntry;
+use crate::ColumnSet;
 use crate::MetadataRef;
 use crate::ScalarExpr;
 use crate::Symbol;
@@ -116,9 +117,12 @@ impl CollectStatisticsOptimizer {
         self
     }
 
-    async fn optimize_async(&mut self, s_expr: &SExpr) -> Result<SExpr> {
+    async fn optimize_async(&mut self, s_expr: SExpr) -> Result<SExpr> {
         let mut collector = TraceCollector::default();
-        let s_expr = self.collect(s_expr, &mut collector).await?;
+        let s_expr = self
+            .collect(&s_expr, &mut collector)
+            .await?
+            .unwrap_or(s_expr);
         // Candidate read plans live in metadata, not in the query tree. Collect their
         // scan statistics so materialized-view rewrite can compare rewrite costs.
         self.collect_materialized_view_candidates().await?;
@@ -174,7 +178,8 @@ impl CollectStatisticsOptimizer {
             }
             let mut updated = Vec::with_capacity(read_plans.len());
             for read_plan in read_plans {
-                updated.push(self.collect(&read_plan, &mut collector).await?);
+                let collected = self.collect(&read_plan, &mut collector).await?;
+                updated.push(collected.unwrap_or(read_plan));
             }
             self.metadata
                 .write()
@@ -194,12 +199,17 @@ impl CollectStatisticsOptimizer {
     }
 
     #[async_recursion::async_recursion(#[recursive::recursive])]
-    async fn collect(&mut self, s_expr: &SExpr, collector: &mut TraceCollector) -> Result<SExpr> {
+    async fn collect(
+        &mut self,
+        s_expr: &SExpr,
+        collector: &mut TraceCollector,
+    ) -> Result<Option<SExpr>> {
         match s_expr.plan.as_ref() {
             RelOperator::Scan(scan) => {
-                let (table_entry, columns, column_data_types, total_table_columns) = {
+                let (table_entry, columns, column_data_types, virtual_columns, total_table_columns) = {
                     let metadata = self.metadata.read();
                     let mut column_data_types = HashMap::new();
+                    let mut virtual_columns = ColumnSet::new();
                     let mut total_table_columns = 0usize;
                     let columns = metadata
                         .columns_by_table_index(scan.table_index)
@@ -238,6 +248,7 @@ impl CollectStatisticsOptimizer {
                                 None
                             }
                             ColumnEntry::VirtualColumn(virtual_col) => {
+                                virtual_columns.insert(virtual_col.column_index);
                                 column_data_types.insert(
                                     virtual_col.column_index,
                                     DataType::from(&virtual_col.data_type),
@@ -251,6 +262,7 @@ impl CollectStatisticsOptimizer {
                         metadata.table(scan.table_index).clone(),
                         columns,
                         column_data_types,
+                        virtual_columns,
                         total_table_columns,
                     )
                 };
@@ -341,6 +353,7 @@ impl CollectStatisticsOptimizer {
                     count_min_sketch,
                     approx_top_n,
                     column_data_types,
+                    virtual_columns,
                     total_table_columns,
                 });
                 let mut s_expr = s_expr.replace_plan(scan.clone());
@@ -383,22 +396,26 @@ impl CollectStatisticsOptimizer {
                         }
                     }
                 }
-                Ok(s_expr)
+                Ok(Some(s_expr))
             }
             RelOperator::MaterializedCTERef(cte_ref) => {
-                let def_with_stats = self.collect(&cte_ref.def, collector).await?;
+                let Some(def_with_stats) = self.collect(&cte_ref.def, collector).await? else {
+                    return Ok(None);
+                };
                 let mut new_cte_ref = cte_ref.clone();
                 new_cte_ref.def = def_with_stats;
 
-                Ok(s_expr.replace_plan(new_cte_ref))
+                Ok(Some(s_expr.replace_plan(new_cte_ref)))
             }
             _ => {
-                let mut children = Vec::with_capacity(s_expr.arity());
-                for child in s_expr.children() {
-                    let child = Box::pin(self.collect(child, collector)).await?;
-                    children.push(Arc::new(child));
+                let mut children: Option<Vec<_>> = None;
+                for (index, child) in s_expr.children.iter().enumerate() {
+                    if let Some(new_child) = Box::pin(self.collect(child, collector)).await? {
+                        children.get_or_insert_with(|| s_expr.children.clone())[index] =
+                            Arc::new(new_child);
+                    }
                 }
-                Ok(s_expr.replace_children(children))
+                Ok(children.map(|children| s_expr.replace_children(children)))
             }
         }
     }
@@ -695,6 +712,6 @@ impl Optimizer for CollectStatisticsOptimizer {
     }
 
     async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
-        self.optimize_async(&s_expr).await
+        self.optimize_async(s_expr).await
     }
 }

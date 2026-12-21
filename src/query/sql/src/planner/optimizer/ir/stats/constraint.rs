@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::ops::Bound;
+use std::sync::Arc;
 
 use databend_common_exception::Result;
 use databend_common_statistics::Datum;
@@ -37,6 +38,13 @@ pub(super) enum ValueConstraint {
     Range {
         lower: Bound<Datum>,
         upper: Bound<Datum>,
+    },
+    /// `contains([v1, ..., vk], col)`: narrows bounds to `[min, max]` of
+    /// surviving values, caps NDV to the surviving count, and clears NULLs when
+    /// `not_null`.
+    In {
+        values: Arc<[Datum]>,
+        not_null: bool,
     },
 }
 
@@ -91,6 +99,50 @@ impl ValueConstraint {
                     StatRangeBounds::Imprecise => {}
                 }
             }
+            ValueConstraint::In { values, not_null } => {
+                let Some(bounds) = column_stat.bounds() else {
+                    if *not_null {
+                        clear_for_empty_result(column_stat);
+                    }
+                    return Ok(());
+                };
+                if column_stat.ndv().upper == 0.0 {
+                    if *not_null {
+                        column_stat.set_null_count(StatCount::exact(0));
+                    }
+                    return Ok(());
+                }
+                let mut min_val = None;
+                let mut max_val = None;
+                let mut matching_count = 0usize;
+                for value in values.iter().filter(|v| bounds.contains_datum(v)) {
+                    min_val = Datum::min(min_val, Some(value.clone()));
+                    max_val = Datum::max(max_val, Some(value.clone()));
+                    matching_count += 1;
+                }
+                let (Some(min_val), Some(max_val)) = (min_val, max_val) else {
+                    clear_non_null_for_in_constraint(column_stat, *not_null);
+                    return Ok(());
+                };
+                match bounds.restrict_by_range(&Bound::Included(min_val), &Bound::Included(max_val))
+                {
+                    StatRangeBounds::Bounds(new_bounds) => {
+                        column_stat
+                            .restrict_to_bounds(new_bounds)
+                            .map_err(databend_common_exception::ErrorCode::Internal)?;
+                    }
+                    StatRangeBounds::Empty => {
+                        clear_non_null_for_in_constraint(column_stat, *not_null);
+                        return Ok(());
+                    }
+                    StatRangeBounds::Imprecise => {}
+                }
+                column_stat.clear_histogram();
+                column_stat.set_ndv(column_stat.ndv().reduce(matching_count as f64));
+                if *not_null {
+                    column_stat.set_null_count(StatCount::exact(0));
+                }
+            }
         }
         Ok(())
     }
@@ -100,7 +152,14 @@ impl ValueConstraint {
         constraints: &[ValueConstraint],
     ) -> Result<ColumnStat> {
         for constraint in constraints {
-            constraint.apply(&mut column_stat)?;
+            if !matches!(constraint, ValueConstraint::In { .. }) {
+                constraint.apply(&mut column_stat)?;
+            }
+        }
+        for constraint in constraints {
+            if matches!(constraint, ValueConstraint::In { .. }) {
+                constraint.apply(&mut column_stat)?;
+            }
         }
 
         Ok(column_stat)
@@ -118,6 +177,16 @@ fn apply_range_bounds(column_stat: &mut ColumnStat, bounds: StatBounds) -> Resul
     column_stat.set_null_count(StatCount::exact(0));
 
     Ok(())
+}
+
+fn clear_non_null_for_in_constraint(column_stat: &mut ColumnStat, not_null: bool) {
+    if not_null || column_stat.null_count().upper() == 0.0 {
+        clear_for_empty_result(column_stat);
+    } else {
+        *column_stat = ColumnStat::AllNull {
+            null_count: column_stat.null_count(),
+        };
+    }
 }
 
 pub(super) fn clear_for_empty_result(column_stat: &mut ColumnStat) {

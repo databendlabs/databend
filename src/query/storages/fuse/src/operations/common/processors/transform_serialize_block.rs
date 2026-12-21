@@ -100,7 +100,7 @@ pub struct TransformSerializeBlock {
     output: Arc<OutputPort>,
     output_data: Option<DataBlock>,
 
-    block_builder: BlockBuilder,
+    pub(crate) block_builder: BlockBuilder,
     dal: Operator,
     table_id: Option<u64>, // Only used in multi table insert
     kind: MutationKind,
@@ -745,7 +745,7 @@ fn column_group_builder(
 }
 
 /// The column group file that `written` describes, as a block of only the written columns.
-fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
+pub(crate) fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
     let block = written.block_meta;
     RewrittenColumnGroup {
         group: ColumnGroupFileMeta {

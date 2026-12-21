@@ -74,7 +74,7 @@ impl ReplaceIntoProcessor {
         delete_when: Option<(Expr, usize)>,
     ) -> Result<Self> {
         let replace_into_mutator = ReplaceIntoMutator::try_create(
-            ctx.as_ref(),
+            ctx.clone(),
             on_conflict_fields,
             cluster_keys,
             bloom_filter_column_indexes,

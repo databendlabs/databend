@@ -135,6 +135,8 @@ pub struct QueryContextShared {
     query_lineage: Arc<RwLock<Option<QueryLineage>>>,
     lineage_origin: Arc<RwLock<LineageOrigin>>,
     lineage_suppressed: AtomicBool,
+    /// Set for a replayed submission: planning must not run SQL of its own.
+    nested_execution_forbidden: AtomicBool,
     pending_lineage_logs: Arc<RwLock<Vec<String>>>,
     pub(super) audited_named_objects: Mutex<HashMap<ObjectDomain, HashSet<String>>>,
     /// The coordinator's role for audit attribution only, never for authorization.
@@ -288,6 +290,7 @@ impl QueryContextShared {
             query_lineage: Arc::new(RwLock::new(None)),
             lineage_origin: Arc::new(RwLock::new(LineageOrigin::default())),
             lineage_suppressed: AtomicBool::new(false),
+            nested_execution_forbidden: AtomicBool::new(false),
             audited_named_objects: Mutex::default(),
             remote_audit_role: OnceLock::new(),
             pending_lineage_logs: Arc::new(RwLock::new(Vec::new())),
@@ -869,6 +872,15 @@ impl QueryContextShared {
         self.lineage_suppressed.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn forbid_nested_execution(&self) {
+        self.nested_execution_forbidden
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_nested_execution_forbidden(&self) -> bool {
+        self.nested_execution_forbidden.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn attach_pending_lineage_logs(&self, logs: Vec<String>) {
         *self.pending_lineage_logs.write() = logs;
     }
@@ -979,7 +991,15 @@ impl QueryContextShared {
             self.add_query_profiles(&executor.fetch_profiling(false));
         }
 
-        self.query_profiles.read().values().cloned().collect()
+        self.query_profiles
+            .read()
+            .values()
+            .cloned()
+            .map(|mut p| {
+                p.annotate_variant_optimization_hint();
+                p
+            })
+            .collect()
     }
 
     pub fn add_query_profiles(&self, profiles: &HashMap<u32, PlanProfile>) {

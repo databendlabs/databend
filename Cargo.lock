@@ -334,7 +334,6 @@ dependencies = [
  "arrow-ipc",
  "arrow-json",
  "arrow-ord",
- "arrow-pyarrow",
  "arrow-row",
  "arrow-schema",
  "arrow-select",
@@ -516,18 +515,6 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "arrow-select",
-]
-
-[[package]]
-name = "arrow-pyarrow"
-version = "58.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ffb9be5a873590f825aef50df20e0f8dff5fd42a77058e28bbe7bd44bb53dec"
-dependencies = [
- "arrow-array",
- "arrow-data",
- "arrow-schema",
- "pyo3",
 ]
 
 [[package]]
@@ -1353,34 +1340,6 @@ name = "beef"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a8241f3ebb85c056b509d4327ad0358fbbba6ffb340bf388f26350aeda225b1"
-
-[[package]]
-name = "bendpy"
-version = "0.1.0"
-dependencies = [
- "arrow",
- "arrow-schema",
- "ctor",
- "databend-common-base",
- "databend-common-catalog",
- "databend-common-config",
- "databend-common-exception",
- "databend-common-expression",
- "databend-common-license",
- "databend-common-meta-app",
- "databend-common-meta-store",
- "databend-common-telemetry",
- "databend-common-tracing",
- "databend-common-version",
- "databend-meta-runtime",
- "databend-query",
- "pyo3",
- "pyo3-build-config",
- "serde_json",
- "sysinfo",
- "tokio",
- "tokio-stream",
-]
 
 [[package]]
 name = "bigdecimal"
@@ -3689,6 +3648,7 @@ dependencies = [
  "futures",
  "log",
  "mlua",
+ "poem",
  "prost 0.14.3",
  "raft-log",
  "reqwest",
@@ -4893,8 +4853,8 @@ dependencies = [
 
 [[package]]
 name = "databend-meta"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyerror",
  "anyhow",
@@ -4905,20 +4865,24 @@ dependencies = [
  "chrono",
  "databend-base",
  "databend-meta-base",
- "databend-meta-client 260629.13.0",
- "databend-meta-kvapi 260629.13.0",
+ "databend-meta-client 261129.0.0",
+ "databend-meta-grpc-types",
+ "databend-meta-kvapi 261129.0.0",
  "databend-meta-leveled-store",
  "databend-meta-metrics",
+ "databend-meta-proto",
  "databend-meta-raft-config",
  "databend-meta-raft-log",
- "databend-meta-runtime-api 260629.13.0",
+ "databend-meta-raft-types",
+ "databend-meta-runtime-api 261129.0.0",
  "databend-meta-sled-store",
  "databend-meta-snapshot-db",
  "databend-meta-snapshot-store",
  "databend-meta-state-machine",
+ "databend-meta-storage-types",
  "databend-meta-store-compat",
- "databend-meta-types 260629.13.0",
- "databend-meta-version 260629.13.0",
+ "databend-meta-types 261129.0.0",
+ "databend-meta-version 261129.0.0",
  "derive_more 2.1.1",
  "display-more 0.2.7",
  "fastrace",
@@ -4980,8 +4944,8 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-base"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyerror",
  "deepsize",
@@ -5087,8 +5051,8 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-client"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyerror",
  "arrow-flight",
@@ -5097,11 +5061,11 @@ dependencies = [
  "chrono",
  "databend-base",
  "databend-meta-client-types",
- "databend-meta-kvapi 260629.13.0",
- "databend-meta-kvapi-test-suite 260629.13.0",
+ "databend-meta-kvapi 261129.0.0",
+ "databend-meta-kvapi-test-suite 261129.0.0",
  "databend-meta-raft-config",
- "databend-meta-runtime-api 260629.13.0",
- "databend-meta-version 260629.13.0",
+ "databend-meta-runtime-api 261129.0.0",
+ "databend-meta-version 261129.0.0",
  "derive_more 2.1.1",
  "display-more 0.2.7",
  "fastrace",
@@ -5123,8 +5087,8 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-client-types"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyerror",
  "databend-meta-proto",
@@ -5137,6 +5101,17 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tonic",
+]
+
+[[package]]
+name = "databend-meta-grpc-types"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
+dependencies = [
+ "databend-meta-proto",
+ "databend-meta-types 261129.0.0",
+ "log",
+ "serde",
 ]
 
 [[package]]
@@ -5168,8 +5143,8 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-kvapi"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "async-trait",
  "databend-meta-client-types",
@@ -5198,12 +5173,12 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-kvapi-test-suite"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyhow",
  "databend-meta-client-types",
- "databend-meta-kvapi 260629.13.0",
+ "databend-meta-kvapi 261129.0.0",
  "display-more 0.2.7",
  "fastrace",
  "futures-util",
@@ -5214,14 +5189,14 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-leveled-store"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyhow",
  "async-trait",
  "databend-base",
  "databend-meta-snapshot-db",
- "databend-meta-types 260629.13.0",
+ "databend-meta-types 261129.0.0",
  "display-more 0.2.7",
  "futures",
  "futures-async-stream",
@@ -5232,7 +5207,6 @@ dependencies = [
  "openraft",
  "rotbl",
  "seq-marked",
- "serde_json",
  "state-machine-api",
  "stream-more",
  "tokio",
@@ -5240,12 +5214,12 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-metrics"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "databend-base",
  "databend-meta-raft-log",
- "databend-meta-types 260629.13.0",
+ "databend-meta-types 261129.0.0",
  "log",
  "prometheus-client 0.22.3",
 ]
@@ -5292,22 +5266,15 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-proto"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
- "anyerror",
  "databend-meta-base",
- "deepsize",
  "derive_more 2.1.1",
  "display-more 0.2.7",
  "map-api",
- "num-derive",
- "num-traits",
- "openraft",
  "prost 0.14.3",
  "prost-build 0.14.3",
- "serde",
- "serde_json",
  "state-machine-api",
  "tonic",
  "tonic-prost",
@@ -5316,12 +5283,12 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-raft-config"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyerror",
- "databend-meta-runtime-api 260629.13.0",
- "databend-meta-types 260629.13.0",
+ "databend-meta-runtime-api 261129.0.0",
+ "databend-meta-types 261129.0.0",
  "hostname",
  "log",
  "maplit",
@@ -5338,11 +5305,12 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-raft-log"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyerror",
- "databend-meta-types 260629.13.0",
+ "databend-meta-storage-types",
+ "databend-meta-types 261129.0.0",
  "deepsize",
  "display-more 0.2.7",
  "fastrace",
@@ -5354,6 +5322,24 @@ dependencies = [
  "serde",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "databend-meta-raft-types"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
+dependencies = [
+ "anyerror",
+ "databend-meta-types 261129.0.0",
+ "log",
+ "openraft",
+ "prost 0.14.3",
+ "prost-build 0.14.3",
+ "serde",
+ "serde_json",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
 ]
 
 [[package]]
@@ -5387,8 +5373,8 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-runtime-api"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "env_logger 0.11.8",
  "log",
@@ -5399,29 +5385,29 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-sled-store"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyerror",
  "byteorder",
- "databend-meta-types 260629.13.0",
+ "databend-meta-storage-types",
  "fastrace",
  "log",
  "serde",
  "serde_json",
  "sled",
- "state-machine-api",
  "tempfile",
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "databend-meta-snapshot-db"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "bincode 2.0.1",
- "databend-meta-types 260629.13.0",
+ "databend-meta-storage-types",
+ "databend-meta-types 261129.0.0",
  "futures-util",
  "log",
  "map-api",
@@ -5434,14 +5420,15 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-snapshot-store"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "databend-meta-leveled-store",
  "databend-meta-raft-config",
- "databend-meta-runtime-api 260629.13.0",
+ "databend-meta-raft-types",
+ "databend-meta-runtime-api 261129.0.0",
  "databend-meta-snapshot-db",
- "databend-meta-types 260629.13.0",
+ "databend-meta-types 261129.0.0",
  "futures",
  "futures-util",
  "log",
@@ -5455,19 +5442,18 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-state-machine"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "async-trait",
  "databend-base",
- "databend-meta-kvapi 260629.13.0",
  "databend-meta-leveled-store",
  "databend-meta-metrics",
  "databend-meta-raft-config",
- "databend-meta-runtime-api 260629.13.0",
+ "databend-meta-runtime-api 261129.0.0",
  "databend-meta-snapshot-db",
  "databend-meta-snapshot-store",
- "databend-meta-types 260629.13.0",
+ "databend-meta-types 261129.0.0",
  "display-more 0.2.7",
  "fastrace",
  "futures",
@@ -5483,20 +5469,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "databend-meta-storage-types"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
+dependencies = [
+ "databend-meta-types 261129.0.0",
+ "serde",
+ "state-machine-api",
+]
+
+[[package]]
 name = "databend-meta-store-compat"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyerror",
  "anyhow",
  "databend-meta-leveled-store",
  "databend-meta-raft-config",
  "databend-meta-raft-log",
- "databend-meta-runtime-api 260629.13.0",
+ "databend-meta-runtime-api 261129.0.0",
  "databend-meta-sled-store",
  "databend-meta-snapshot-db",
  "databend-meta-snapshot-store",
- "databend-meta-types 260629.13.0",
+ "databend-meta-storage-types",
+ "databend-meta-types 261129.0.0",
  "derive_more 2.1.1",
  "fastrace",
  "fs_extra",
@@ -5515,13 +5512,14 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-test-harness"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyhow",
  "databend-meta",
- "databend-meta-runtime-api 260629.13.0",
- "databend-meta-types 260629.13.0",
+ "databend-meta-raft-types",
+ "databend-meta-runtime-api 261129.0.0",
+ "databend-meta-types 261129.0.0",
  "fastrace",
  "log",
  "maplit",
@@ -5562,22 +5560,19 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-types"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "anyerror",
  "databend-meta-base",
- "databend-meta-proto",
  "deepsize",
  "derive_more 2.1.1",
  "display-more 0.2.7",
  "log",
  "map-api",
- "num-traits",
  "num_cpus",
  "openraft",
  "serde",
- "serde_json",
  "state-machine-api",
  "thiserror 1.0.69",
  "tonic",
@@ -5600,8 +5595,8 @@ dependencies = [
 
 [[package]]
 name = "databend-meta-version"
-version = "260629.13.0"
-source = "git+https://github.com/databendlabs/databend-meta.git?tag=v260629.13.0#839853bb2ac19c40623298fed834b2336f377e95"
+version = "261129.0.0"
+source = "git+https://github.com/databendlabs/databend-meta.git?tag=v261129.0.0#e2f5dba5bb987c20bda59decdcace8e7c6e2f314"
 dependencies = [
  "semver",
 ]
@@ -8202,7 +8197,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.3",
+ "socket2 0.5.9",
  "tokio",
  "tower-service",
  "tracing",
@@ -8263,7 +8258,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.0",
+ "windows-core 0.57.0",
 ]
 
 [[package]]
@@ -8892,7 +8887,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9602,8 +9597,8 @@ dependencies = [
 
 [[package]]
 name = "map-api"
-version = "0.5.1"
-source = "git+https://github.com/databendlabs/map-api?tag=v0.5.1#fd0d83693adce1e5f207d7350932ccaf16e49e01"
+version = "0.5.2"
+source = "git+https://github.com/databendlabs/map-api?tag=v0.5.2#dc1991f9ccd2c9c714193a8408f23325355feb67"
 dependencies = [
  "async-trait",
  "deepsize",
@@ -10122,7 +10117,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10270,7 +10265,7 @@ version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af1844ef2428cc3e1cb900be36181049ef3d3193c63e43026cfe202983b27a56"
 dependencies = [
- "proc-macro-crate 3.3.0",
+ "proc-macro-crate 1.3.1",
  "proc-macro2",
  "quote",
  "syn 2.0.106",
@@ -10796,7 +10791,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "58.4.0"
-source = "git+https://github.com/datafuse-extras/arrow-rs.git?rev=8ea9852#8ea985265e2fd97c924cd4f0cb61c7462e9ee524"
+source = "git+https://github.com/datafuse-extras/arrow-rs.git?rev=6cfabec#6cfabec600429490433f31b6eb9e8ea8d882c9cb"
 dependencies = [
  "ahash 0.8.12",
  "arrow-array",
@@ -11629,7 +11624,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "343d3bd7056eda839b03204e68deff7d1b13aba7af2b2fd16890697274262ee7"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.14.0",
+ "itertools 0.11.0",
  "log",
  "multimap 0.10.1",
  "petgraph 0.8.3",
@@ -11663,7 +11658,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.11.0",
  "proc-macro2",
  "quote",
  "syn 2.0.106",
@@ -11676,7 +11671,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27c6023962132f4b30eb4c172c91ce92d933da334c59c23cddee82358ddafb0b"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.11.0",
  "proc-macro2",
  "quote",
  "syn 2.0.106",
@@ -11921,7 +11916,6 @@ version = "0.28.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bf94ee265674bf76c09fa430b0e99c26e319c945d96ca0d5a8215f31bf81cf7"
 dependencies = [
- "python3-dll-a",
  "target-lexicon 0.13.5",
 ]
 
@@ -11958,15 +11952,6 @@ dependencies = [
  "pyo3-build-config",
  "quote",
  "syn 2.0.106",
-]
-
-[[package]]
-name = "python3-dll-a"
-version = "0.2.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49fe4227a288cf9493942ad0220ea3f185f4d1f2a14f197f7344d6d02f4ed4ed"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -13728,7 +13713,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -16422,7 +16407,7 @@ version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf221c93e13a30d793f7645a0e7762c55d169dbb0a49671918a2319d289b10bb"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

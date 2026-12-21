@@ -1,0 +1,436 @@
+## Default-on MutationInPlace coverage for:
+## 1. Tables with enable_virtual_column = true (with and without refreshed _vb_v2 sidecars).
+## 2. Tables with expression CLUSTER BY (e.g. DATE_TRUNC(MONTH, ts), id) preserving clustering
+##    level > 0 when updated rows stay in the same evaluated bucket, and re-sorting to level 0
+##    when an updated row crosses into a different evaluated bucket.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0076_ip_vc_cluster
+
+statement ok
+CREATE DATABASE db_09_0076_ip_vc_cluster
+
+statement ok
+USE db_09_0076_ip_vc_cluster
+
+statement ok
+SET enable_compact_after_write = 0
+
+# Verify enable_mutation_in_place_update is enabled by default without manual SET.
+query I
+SELECT value::INT FROM system.settings WHERE name = 'enable_mutation_in_place_update'
+----
+1
+
+# 1. Virtual-column table uses MutationInPlace by default, preserves block count, and works
+#    seamlessly across MERGE INTO, UPDATE ... FROM, and REFRESH VIRTUAL COLUMN.
+statement ok
+CREATE TABLE vc_target (
+    id BIGINT NOT NULL,
+    ver INT NOT NULL,
+    title VARCHAR,
+    payload VARIANT
+) ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO vc_target VALUES
+    (1, 10, 'a', parse_json('{"cat":"books","price":100}')),
+    (2, 10, 'b', parse_json('{"cat":"tech","price":200}')),
+    (3, 10, 'c', parse_json('{"cat":"home","price":300}'))
+
+statement ok
+INSERT INTO vc_target VALUES
+    (4, 10, 'd', parse_json('{"cat":"toys","price":400}')),
+    (5, 10, 'e', parse_json('{"cat":"auto","price":500}'))
+
+statement ok
+REFRESH VIRTUAL COLUMN ON vc_target
+
+statement ok
+CREATE TABLE vc_src (
+    id BIGINT NOT NULL,
+    ver INT NOT NULL,
+    title VARCHAR,
+    payload VARIANT
+)
+
+statement ok
+INSERT INTO vc_src VALUES
+    (1, 5, 'stale', parse_json('{"cat":"stale","price":1}')),
+    (2, 20, 'b_v2', parse_json('{"cat":"tech_v2","price":250}')),
+    (6, 20, 'f_new', parse_json('{"cat":"music","price":600}'))
+
+query T
+EXPLAIN
+MERGE INTO vc_target t
+USING vc_src s
+ON t.id = s.id
+WHEN MATCHED AND s.ver > t.ver THEN
+    UPDATE SET ver = s.ver, title = s.title, payload = s.payload
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, title, payload) VALUES (s.id, s.ver, s.title, s.payload)
+----
+<slt:ignore>MutationInPlace<slt:ignore>
+
+statement ok
+MERGE INTO vc_target t
+USING vc_src s
+ON t.id = s.id
+WHEN MATCHED AND s.ver > t.ver THEN
+    UPDATE SET ver = s.ver, title = s.title, payload = s.payload
+WHEN NOT MATCHED THEN
+    INSERT (id, ver, title, payload) VALUES (s.id, s.ver, s.title, s.payload)
+
+# Reads before REFRESH VIRTUAL COLUMN must see updated & untouched JSON paths accurately.
+query IITTI
+SELECT id, ver, title, payload:cat::VARCHAR, payload:price::INT
+FROM vc_target
+ORDER BY id
+----
+1 10 a books 100
+2 20 b_v2 tech_v2 250
+3 10 c home 300
+4 10 d toys 400
+5 10 e auto 500
+6 20 f_new music 600
+
+# Block 1 was patched in place (still 2 base blocks + 1 new insert block = 3 blocks total, not 4).
+query I
+SELECT block_count FROM fuse_snapshot('db_09_0076_ip_vc_cluster', 'vc_target') LIMIT 1
+----
+3
+
+statement ok
+REFRESH VIRTUAL COLUMN ON vc_target
+
+# UPDATE ... FROM on virtual-column table also runs in place by default.
+statement ok
+UPDATE vc_target t
+SET title = 'd_upd', payload = parse_json('{"cat":"toys_v2","price":450}')
+FROM (SELECT 4::BIGINT AS id) s
+WHERE t.id = s.id
+
+statement ok
+REFRESH VIRTUAL COLUMN ON vc_target
+
+query IITTI
+SELECT id, ver, title, payload:cat::VARCHAR, payload:price::INT
+FROM vc_target
+ORDER BY id
+----
+1 10 a books 100
+2 20 b_v2 tech_v2 250
+3 10 c home 300
+4 10 d_upd toys_v2 450
+5 10 e auto 500
+6 20 f_new music 600
+
+# 2. Expression CLUSTER BY (DATE_TRUNC(MONTH, ts), id):
+#    Same-month timestamp updates preserve clustering level > 0; cross-month updates re-sort and
+#    reset clustering level to 0.
+statement ok
+CREATE TABLE expr_clustered (
+    id INT NOT NULL,
+    ts TIMESTAMP NOT NULL,
+    val VARCHAR
+) CLUSTER BY (DATE_TRUNC(MONTH, ts), id)
+
+statement ok
+INSERT INTO expr_clustered VALUES
+    (1, '2026-01-05 10:00:00', 'v1'),
+    (3, '2026-01-10 10:00:00', 'v3')
+
+statement ok
+INSERT INTO expr_clustered VALUES
+    (2, '2026-01-08 10:00:00', 'v2'),
+    (4, '2026-02-02 10:00:00', 'v4')
+
+statement ok
+ALTER TABLE expr_clustered RECLUSTER FINAL
+
+query IB
+SELECT count(*), min(level) >= 1
+FROM clustering_statistics('db_09_0076_ip_vc_cluster', 'expr_clustered')
+----
+1 1
+
+# Same-month timestamp update on id=2 (2026-01-08 -> 2026-01-25): DATE_TRUNC(MONTH, ts) is still
+# 2026-01-01, so the block stays sorted and keeps its reclustered level >= 1!
+statement ok
+MERGE INTO expr_clustered t
+USING (SELECT 2::INT AS id, '2026-01-25 18:30:00'::TIMESTAMP AS ts, 'v2_jan'::VARCHAR AS val) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET ts = s.ts, val = s.val
+
+query IB
+SELECT count(*), min(level) >= 1
+FROM clustering_statistics('db_09_0076_ip_vc_cluster', 'expr_clustered')
+----
+1 1
+
+query ITT
+SELECT id, to_string(ts), val FROM expr_clustered ORDER BY id
+----
+1 2026-01-05 10:00:00.000000 v1
+2 2026-01-25 18:30:00.000000 v2_jan
+3 2026-01-10 10:00:00.000000 v3
+4 2026-02-02 10:00:00.000000 v4
+
+# Cross-month timestamp update on id=2 (2026-01-25 -> 2026-03-15): DATE_TRUNC(MONTH, ts) changes
+# from 2026-01-01 to 2026-03-01, so the block is re-sorted and its clustering level resets to 0
+# with updated max cluster key [2026-03-01, 2].
+statement ok
+MERGE INTO expr_clustered t
+USING (SELECT 2::INT AS id, '2026-03-15 09:00:00'::TIMESTAMP AS ts, 'v2_mar'::VARCHAR AS val) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET ts = s.ts, val = s.val
+
+query IIT
+SELECT count(*), min(level), max
+FROM clustering_statistics('db_09_0076_ip_vc_cluster', 'expr_clustered')
+GROUP BY max
+----
+1 0 ['2026-03-01', 2]
+
+query ITT
+SELECT id, to_string(ts), val FROM expr_clustered ORDER BY id
+----
+1 2026-01-05 10:00:00.000000 v1
+2 2026-03-15 09:00:00.000000 v2_mar
+3 2026-01-10 10:00:00.000000 v3
+4 2026-02-02 10:00:00.000000 v4
+
+# Part 4: MERGE INTO pins preserved `source` on Build (`RIGHT OUTER`) when its linear-width
+# estimated memory fits within budget, without altering ordinary SELECT LEFT/RIGHT JOIN cost
+# decisions and while falling back to CBO commutation when `source` exceeds `max_memory_usage / 4`.
+statement ok
+CREATE TABLE vc_merge_feed (
+    id BIGINT NOT NULL,
+    payload VARCHAR NOT NULL,
+    data VARIANT
+) ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO vc_merge_feed
+SELECT
+    number,
+    repeat('x', 3500),
+    parse_json(concat('{"s":"ok","tags":["a","b"],"f1":"v1","f2":"v2","f3":"v3","f4":"v4","blob":"', repeat('x', 3500), '"}'))
+FROM numbers(1000)
+
+statement ok
+CREATE TABLE merge_target_2200 (
+    id BIGINT NOT NULL,
+    payload VARCHAR,
+    v1 VARIANT,
+    v2 VARIANT,
+    v3 VARIANT,
+    v4 VARIANT,
+    v5 VARIANT
+)
+
+statement ok
+INSERT INTO merge_target_2200 (id)
+SELECT number FROM numbers(2200)
+
+statement ok
+CREATE OR REPLACE VIEW v_vc_merge_src AS
+SELECT
+    id,
+    payload,
+    TRY_CAST(OBJECT_CONSTRUCT('s', data['s']::STRING, 'f1', data['f1']::STRING) AS VARIANT) AS v1,
+    TRY_CAST(OBJECT_CONSTRUCT('f2', data['f2']::STRING, 'f3', data['f3']::STRING) AS VARIANT) AS v2,
+    TRY_CAST(OBJECT_CONSTRUCT('f4', data['f4']::STRING) AS VARIANT) AS v3,
+    TRY_CAST(array_transform(data['tags'], x -> OBJECT_CONSTRUCT('t', x::STRING)) AS VARIANT) AS v4,
+    TRY_CAST(array_transform(data['tags'], x -> x::STRING) AS VARIANT) AS v5
+FROM vc_merge_feed
+
+# (a) Default memory budget: MERGE INTO keeps `v_vc_merge_src` on Build (`RIGHT OUTER`).
+query T
+EXPLAIN
+MERGE INTO merge_target_2200 t
+USING v_vc_merge_src s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET payload = s.payload, v1 = s.v1, v2 = s.v2, v3 = s.v3, v4 = s.v4, v5 = s.v5
+WHEN NOT MATCHED THEN INSERT (id, payload, v1, v2, v3, v4, v5) VALUES (s.id, s.payload, s.v1, s.v2, s.v3, s.v4, s.v5)
+----
+<slt:ignore>MutationInPlace<slt:ignore>join type: RIGHT OUTER<slt:ignore>(Build)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.vc_merge_feed<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.merge_target_2200<slt:ignore>
+
+# (b) Ordinary SELECT LEFT JOIN on the exact same tables is untouched by MERGE INTO pinning
+# (wide payload makes linear build_weight of 1000 rows >> 2200 narrow rows, staying LEFT OUTER).
+query T
+EXPLAIN
+SELECT s.id, t.id, s.payload, s.v1, s.v2, s.v3, s.v4, s.v5
+FROM v_vc_merge_src s
+LEFT JOIN merge_target_2200 t ON s.id = t.id
+----
+<slt:ignore>join type: LEFT OUTER<slt:ignore>(Build)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.merge_target_2200<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.vc_merge_feed<slt:ignore>
+
+# (c) Tiny explicit `max_memory_usage` (512 KiB -> 128 KiB MERGE source cap): `v_vc_merge_src`
+# (~1000 rows * ~3.8 KiB) exceeds budget and safely commutes to `LEFT OUTER`.
+statement ok
+SET max_memory_usage = 524288
+
+query T
+EXPLAIN
+MERGE INTO merge_target_2200 t
+USING v_vc_merge_src s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET payload = s.payload, v1 = s.v1, v2 = s.v2, v3 = s.v3, v4 = s.v4, v5 = s.v5
+WHEN NOT MATCHED THEN INSERT (id, payload, v1, v2, v3, v4, v5) VALUES (s.id, s.payload, s.v1, s.v2, s.v3, s.v4, s.v5)
+----
+<slt:ignore>MutationInPlace<slt:ignore>join type: LEFT OUTER<slt:ignore>(Build)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.merge_target_2200<slt:ignore>(Probe)<slt:ignore>table: default.db_09_0076_ip_vc_cluster.vc_merge_feed<slt:ignore>
+
+statement ok
+UNSET max_memory_usage
+
+# Part 5: Multi-page in-place MERGE splicing (VARIANT + VARCHAR + unchanged Bloom/HLL columns)
+# preserves exact values, Bloom/range pruning, and HLL stats on untouched columns.
+statement ok
+CREATE TABLE splice_target (
+    id BIGINT NOT NULL,
+    tag VARCHAR NOT NULL,
+    title VARCHAR NOT NULL,
+    attrs VARIANT
+)
+
+statement ok
+INSERT INTO splice_target
+SELECT
+    number AS id,
+    concat('tag_', (number % 500)::VARCHAR) AS tag,
+    concat('title_', number::VARCHAR) AS title,
+    parse_json(concat('{"k":', number::VARCHAR, ',"pad":"', repeat('p', 400), '"}')) AS attrs
+FROM numbers(4096)
+
+statement ok
+MERGE INTO splice_target t
+USING (
+    SELECT 5::BIGINT AS id, 'title_5_upd'::VARCHAR AS title, parse_json('{"k":5,"pad":"upd5"}') AS attrs
+    UNION ALL
+    SELECT 2048::BIGINT AS id, 'title_2048_upd'::VARCHAR AS title, parse_json('{"k":2048,"pad":"upd2048"}') AS attrs
+    UNION ALL
+    SELECT 4090::BIGINT AS id, 'title_4090_upd'::VARCHAR AS title, parse_json('{"k":4090,"pad":"upd4090"}') AS attrs
+) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET title = s.title, attrs = s.attrs
+
+query ITTTII
+SELECT id, tag, title, left(attrs:pad::VARCHAR, 7), length(attrs:pad::VARCHAR), attrs:k::INT
+FROM splice_target
+WHERE id IN (0, 5, 2048, 4090, 4095)
+ORDER BY id
+----
+0 tag_0 title_0 ppppppp 400 0
+5 tag_5 title_5_upd upd5 4 5
+2048 tag_48 title_2048_upd upd2048 7 2048
+4090 tag_90 title_4090_upd upd4090 7 4090
+4095 tag_95 title_4095 ppppppp 400 4095
+
+# Verify Bloom + Range pruning still work on both unchanged (`tag`) and updated (`title`) columns,
+# and HLL distinct counts are preserved for unchanged columns.
+query III
+SELECT
+    (SELECT count() FROM splice_target WHERE tag = 'tag_48'),
+    (SELECT count() FROM splice_target WHERE title = 'title_2048_upd'),
+    (SELECT count() FROM splice_target WHERE title = 'title_2048')
+----
+9 1 0
+
+query TB
+SELECT column_name, distinct_count > 400
+FROM fuse_statistic('db_09_0076_ip_vc_cluster', 'splice_target')
+WHERE column_name = 'tag'
+----
+tag 1
+
+# Part 6: Partitioned + linear multi-column clustered table (`PARTITION BY (DATE_TRUNC(DAY, ts))`
+# + `CLUSTER BY (id, site, status, upd_dt)`): same-day `ts` and tie-breaker `status`/`upd_dt`
+# updates preserve row order on the turbo path, while order-breaking updates still re-sort cleanly.
+statement ok
+CREATE TABLE part_cluster_target (
+    id BIGINT NOT NULL,
+    site VARCHAR NOT NULL,
+    status VARCHAR NOT NULL,
+    upd_dt DATE NOT NULL,
+    last_upd TIMESTAMP NOT NULL,
+    payload VARIANT
+) PARTITION BY (DATE_TRUNC(DAY, last_upd)) CLUSTER BY (id, site, status, upd_dt)
+
+statement ok
+INSERT INTO part_cluster_target
+SELECT
+    number AS id,
+    'MLA' AS site,
+    'active' AS status,
+    '2026-08-30'::DATE AS upd_dt,
+    '2026-08-30 08:00:00'::TIMESTAMP AS last_upd,
+    parse_json(concat('{"v":', number::VARCHAR, ',"pad":"', repeat('a', 200), '"}')) AS payload
+FROM numbers(512)
+
+# (a) Interior + endpoint tie-breaker update (`status`, `upd_dt`, same-day `last_upd`): order preserved!
+statement ok
+MERGE INTO part_cluster_target t
+USING (
+    SELECT 0::BIGINT AS id, 'MLA' AS site, 'paused' AS status, '2026-08-31'::DATE AS upd_dt, '2026-08-30 09:30:00'::TIMESTAMP AS last_upd, parse_json('{"v":0,"pad":"u0"}') AS payload
+    UNION ALL
+    SELECT 255::BIGINT AS id, 'MLA' AS site, 'closed' AS status, '2026-08-31'::DATE AS upd_dt, '2026-08-30 09:45:00'::TIMESTAMP AS last_upd, parse_json('{"v":255,"pad":"u255"}') AS payload
+    UNION ALL
+    SELECT 511::BIGINT AS id, 'MLA' AS site, 'closed' AS status, '2026-08-31'::DATE AS upd_dt, '2026-08-30 09:59:00'::TIMESTAMP AS last_upd, parse_json('{"v":511,"pad":"u511"}') AS payload
+) s
+ON t.id = s.id AND t.site = s.site
+WHEN MATCHED THEN UPDATE SET status = s.status, upd_dt = s.upd_dt, last_upd = s.last_upd, payload = s.payload
+
+query ITTTTT
+SELECT id, site, status, upd_dt, last_upd, payload:pad::VARCHAR
+FROM part_cluster_target
+WHERE id IN (0, 1, 255, 256, 511)
+ORDER BY id
+----
+0 MLA paused 2026-08-31 2026-08-30 09:30:00.000000 u0
+1 MLA active 2026-08-30 2026-08-30 08:00:00.000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+255 MLA closed 2026-08-31 2026-08-30 09:45:00.000000 u255
+256 MLA active 2026-08-30 2026-08-30 08:00:00.000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+511 MLA closed 2026-08-31 2026-08-30 09:59:00.000000 u511
+
+query II
+SELECT
+    (SELECT count() FROM part_cluster_target WHERE status = 'closed' AND upd_dt = '2026-08-31'),
+    (SELECT count() FROM part_cluster_target WHERE DATE_TRUNC(DAY, last_upd) = '2026-08-30 00:00:00')
+----
+2 512
+
+# (b) Order-breaking update on duplicate leading keys falls back cleanly and re-sorts.
+statement ok
+CREATE TABLE reorder_cluster_target (
+    k1 INT NOT NULL,
+    k2 VARCHAR NOT NULL,
+    val INT NOT NULL
+) CLUSTER BY (k1, k2)
+
+statement ok
+INSERT INTO reorder_cluster_target VALUES (1, 'a', 10), (1, 'b', 20), (1, 'c', 30)
+
+statement ok
+MERGE INTO reorder_cluster_target t
+USING (SELECT 10 AS val, 'z' AS new_k2) s
+ON t.val = s.val
+WHEN MATCHED THEN UPDATE SET k2 = s.new_k2
+
+query ITI
+SELECT k1, k2, val FROM reorder_cluster_target ORDER BY k1, k2
+----
+1 b 20
+1 c 30
+1 z 10
+
+query I
+SELECT count() FROM reorder_cluster_target WHERE k1 = 1 AND k2 = 'z'
+----
+1
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE db_09_0076_ip_vc_cluster
