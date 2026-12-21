@@ -82,7 +82,7 @@ pub struct ReadDataTransform {
     index_score: Option<InternalColumnType>,
     context: Arc<dyn TableContext>,
     runtime_scan_filters: RuntimeScanFilters,
-    expr_runtime_pruner: Option<ExprRuntimePruner>,
+    expr_runtime_pruner: Option<Arc<ExprRuntimePruner>>,
     two_phase_rf_gate: Arc<TwoPhaseRfGate>,
     two_phase_rf: Option<TwoPhaseRfPlan>,
     two_phase_rf_initialized: bool,
@@ -166,7 +166,7 @@ impl ReadDataTransform {
         Ok(())
     }
 
-    fn create_runtime_pruners(&self) -> Result<ExprRuntimePruner> {
+    fn create_runtime_pruners(&self) -> Result<Arc<ExprRuntimePruner>> {
         let read_settings = self.read_block_context.read_settings();
         let inlist_bloom_prune_threshold =
             self.context
@@ -187,7 +187,7 @@ impl ReadDataTransform {
                 .collect(),
         );
 
-        Ok(runtime_filter)
+        Ok(Arc::new(runtime_filter))
     }
 
     fn consume(&mut self, mut data: DataBlock) -> Result<()> {

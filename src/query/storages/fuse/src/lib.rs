@@ -39,6 +39,7 @@ pub(crate) mod test_utils {
 
     use databend_common_base::base::GlobalInstance;
     use databend_common_base::runtime::GlobalIORuntime;
+    use databend_common_base::runtime::GlobalPruningRuntime;
     use databend_common_config::CacheConfig;
     use databend_common_exception::Result;
     use databend_storages_common_cache::CacheManager;
@@ -48,6 +49,7 @@ pub(crate) mod test_utils {
         INIT.get_or_init(|| {
             GlobalInstance::init_production();
             GlobalIORuntime::init(1)?;
+            GlobalPruningRuntime::init(1)?;
             // The legacy backend: its default capacities do not depend on the memory limit.
             let config = CacheConfig {
                 shared_memory_enabled: false,
