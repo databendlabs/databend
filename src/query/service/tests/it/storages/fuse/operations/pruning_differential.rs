@@ -1121,7 +1121,7 @@ fn bucket_label(known: Option<Known>) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pruned_scans_select_the_rows_where_the_filter_is_true() -> Result<()> {
-    // Share one fixture (~100 block-producing INSERTs) across all buckets while preserving
+    // Share one fixture (~100 block-producing inserts) across all buckets while preserving
     // per-bucket coverage checks and failure attribution.
     let tables = Tables::create().await?;
     let (scalar, nested) = cases();
