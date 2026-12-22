@@ -62,12 +62,18 @@ pub(super) enum SplitItem<'a> {
     Companion(CompanionCall<'a>),
 }
 
+/// ```text
+/// SELECT g, count(DISTINCT g, x), count(DISTINCT x, x), count(DISTINCT y), sum(v)
+/// FROM t GROUP BY g
+///
+/// items         = [Distinct(args [g, x], set 0), Distinct(args [x], set 0),
+///                  Distinct(args [y], set 1), Companion(Sum)]
+/// extra_cols    = [x, y]          // distinct arguments outside GROUP BY
+/// distinct_sets = [0b01, 0b10]    // masks over extra_cols: {x}, {y}
+/// ```
 pub(super) struct ClassifiedAggregate<'a> {
     pub items: Vec<SplitItem<'a>>,
-    /// Distinct arguments outside `GROUP BY` over all calls, in first-seen order.
     pub extra_cols: Vec<&'a BoundColumnRef>,
-    /// Distinct key sets (`D_s \ G`) as masks over `extra_cols`, in first-seen order. Equal masks
-    /// share one set, so permuted or repeated arguments deduplicate once.
     pub distinct_sets: Vec<u32>,
 }
 

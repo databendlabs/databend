@@ -193,7 +193,7 @@ Aggregate(Final)
     ├── group items: []
     ├── aggregate functions: [sum0(__split_distinct_hit_5 (#7)) AS (#5), sum(__split_distinct_sum_6 (#8)) AS (#6)]
     └── EvalScalar
-        ├── scalars: [if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#7), __split_distinct_sum_6 (#8) AS (#8)]
+        ├── scalars: [if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#7)]
         └── Aggregate(Final)
             ├── group items: [t.x (#2) AS (#2), t.y (#3) AS (#3)]
             ├── aggregate functions: [sum(t.g (#0)) AS (#8)]
@@ -271,7 +271,7 @@ Aggregate(Final)
     ├── group items: [t.g (#0) AS (#0)]
     ├── aggregate functions: [sum0(__split_distinct_hit_5 (#12)) AS (#5), sum0(__split_distinct_hit_6 (#13)) AS (#6), min(__split_distinct_min_7 (#14)) AS (#7), sum0(__split_distinct_b0_8 (#16)) AS (#8)]
     └── EvalScalar
-        ├── scalars: [t.g (#0) AS (#0), if(and(eq(_grouping_id (#11), 4), is_not_null(__distinct_key_x_2 (#9))), 1, 0) AS (#12), if(and(eq(_grouping_id (#11), 2), is_not_null(__distinct_key_y_3 (#10))), 1, 0) AS (#13), __split_distinct_min_7 (#14) AS (#14), if(eq(_grouping_id (#11), 4), __split_distinct_count_8 (#15), 0) AS (#16)]
+        ├── scalars: [if(and(eq(_grouping_id (#11), 4), is_not_null(__distinct_key_x_2 (#9))), 1, 0) AS (#12), if(and(eq(_grouping_id (#11), 2), is_not_null(__distinct_key_y_3 (#10))), 1, 0) AS (#13), if(eq(_grouping_id (#11), 4), __split_distinct_count_8 (#15), 0) AS (#16)]
         └── Aggregate(Final)
             ├── group items: [t.g (#0) AS (#0), __distinct_key_x_2 (#9) AS (#9), __distinct_key_y_3 (#10) AS (#10), _grouping_id (#11) AS (#11)]
             ├── aggregate functions: [min(t.h (#1)) AS (#14), count() AS (#15)]
@@ -377,7 +377,7 @@ Aggregate(Final)
     ├── group items: [t.g (#0) AS (#0)]
     ├── aggregate functions: [sum0(__split_distinct_hit_5 (#8)) AS (#5), sum0(__split_distinct_hit_6 (#9)) AS (#6), sum0(__split_distinct_hit_7 (#10)) AS (#7)]
     └── EvalScalar
-        ├── scalars: [t.g (#0) AS (#0), if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#8), if(and(is_not_null(t.y (#3)), is_not_null(t.x (#2))), 1, 0) AS (#9), if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#10)]
+        ├── scalars: [if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#8), if(and(is_not_null(t.y (#3)), is_not_null(t.x (#2))), 1, 0) AS (#9), if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#10)]
         └── Aggregate(Final)
             ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2), t.y (#3) AS (#3)]
             ├── aggregate functions: []
