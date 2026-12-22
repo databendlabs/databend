@@ -15,7 +15,8 @@
 use databend_common_exception::Result;
 
 use super::classify::classify_aggregate_plan;
-use super::rewrite::build_split_plan;
+use super::multi_set::build_multi_set_plan;
+use super::single_set::build_single_set_plan;
 use crate::MetadataRef;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::RelExpr;
@@ -87,7 +88,17 @@ impl Rule for RuleSplitGroupedCountDistinct {
         }
 
         let child = s_expr.unary_child_arc();
-        if let Some(plan) = build_split_plan(agg, classified, child, &self.metadata)? {
+        let plan = if num_sets == 1 {
+            Some(build_single_set_plan(
+                agg,
+                classified,
+                child,
+                &self.metadata,
+            )?)
+        } else {
+            build_multi_set_plan(agg, classified, child, &self.metadata)?
+        };
+        if let Some(plan) = plan {
             state.add_result(plan);
         }
         Ok(())
