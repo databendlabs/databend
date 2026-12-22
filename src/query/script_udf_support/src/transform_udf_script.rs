@@ -1038,6 +1038,8 @@ impl TransformUdfScript {
         result_batch: RecordBatch,
         data_block: &mut DataBlock,
     ) -> Result<()> {
+        check_result_shape(&func.name, &result_batch, data_block.num_rows())?;
+
         // Convert to DataBlock and add column to data_block
         let schema = DataSchema::try_from(&(*result_batch.schema())).map_err(|err| {
             ErrorCode::UDFDataError(format!(
@@ -1080,6 +1082,26 @@ impl TransformUdfScript {
         data_block.add_entry(entry);
         Ok(())
     }
+}
+
+/// Checks that a script runtime returned the result column for every input row.
+///
+/// Only the first column is the result; a Python runtime may append an error column.
+/// The result column is added to the input block as is, and later operators index it
+/// by the rows of that block without bounds checks, so its length must match.
+fn check_result_shape(name: &str, result_batch: &RecordBatch, num_rows: usize) -> Result<()> {
+    if result_batch.num_columns() == 0 {
+        return Err(ErrorCode::UDFDataError(format!(
+            "Function {name:?} returned no result column"
+        )));
+    }
+    if result_batch.num_rows() != num_rows {
+        return Err(ErrorCode::UDFDataError(format!(
+            "Function {name:?} returned {} rows, but it was called with {num_rows} rows",
+            result_batch.num_rows()
+        )));
+    }
+    Ok(())
 }
 
 pub(super) mod venv {
@@ -1670,6 +1692,34 @@ mod tests {
 
         assert_eq!(output.num_columns(), 0);
         assert_eq!(output.num_rows(), 5);
+    }
+
+    #[test]
+    fn test_check_result_shape_requires_one_result_per_input_row() {
+        let batch = |values: Vec<i64>| {
+            let schema = Schema::new(vec![Field::new("result", ArrowDataType::Int64, true)]);
+            RecordBatch::try_new(Arc::new(schema), vec![Arc::new(
+                arrow_array::Int64Array::from(values),
+            )])
+            .unwrap()
+        };
+        let assert_rejected = |result: Result<()>| {
+            let err = result.expect_err("result shape should be rejected");
+            assert_eq!(err.code(), ErrorCode::U_D_F_DATA_ERROR, "{err}");
+        };
+
+        assert!(check_result_shape("f", &batch(vec![1, 2, 3]), 3).is_ok());
+        // Fewer or more rows than the block the result column is added to.
+        assert_rejected(check_result_shape("f", &batch(vec![1]), 3));
+        assert_rejected(check_result_shape("f", &batch(vec![1, 2, 3, 4]), 3));
+
+        let no_columns = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::default().with_row_count(Some(3)),
+        )
+        .unwrap();
+        assert_rejected(check_result_shape("f", &no_columns, 3));
     }
 
     #[test]
