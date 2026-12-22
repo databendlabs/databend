@@ -539,6 +539,37 @@ $$;
 statement ok
 DROP TABLE t_script_variant;
 
+# The stored body of a SQL UDF that aggregates is expanded in place: its
+# names, such as a lambda parameter, are no script names, while the arguments
+# of the call still read script variables.
+statement ok
+CREATE OR REPLACE FUNCTION f_script_names AS (a) -> sum(a) + array_transform([1], x -> x + 1)[1];
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_names(number) FROM numbers(3)) + (SELECT x);
+    RETURN y;
+END;
+$$;
+----
+105
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 10;
+    LET y := (SELECT f_script_names(number + n) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+35
+
+statement ok
+DROP FUNCTION f_script_names;
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

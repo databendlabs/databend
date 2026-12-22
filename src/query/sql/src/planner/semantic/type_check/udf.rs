@@ -942,6 +942,10 @@ where A: super::TypeCheckAdapter
             })
             .collect::<HashMap<_, _>>();
         let mut expr = body;
+        // The stored body is no text of the statement: its names are no
+        // script names, see `ScriptName`, unlike those of the arguments put in
+        // place of its parameters below.
+        expr.walk_mut(&mut StoredBodyColumnRefs)?;
         expr.walk_mut(&mut SqlUdfParameterSubstitution {
             arguments: &arguments,
             name_resolution_ctx: self.object_names(),
@@ -1576,6 +1580,22 @@ pub(crate) fn sql_udf_aggregates(
         names: &aggregating,
         name_resolution_ctx,
     }))
+}
+
+/// Clear the spans of the column references of a stored SQL UDF body: a
+/// reference without a span is no script name, see `ScriptName`.
+struct StoredBodyColumnRefs;
+
+impl AstVisitorMut for StoredBodyColumnRefs {
+    type Error = ErrorCode;
+    type Break = ();
+
+    fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
+        if let Expr::ColumnRef { span, .. } = expr {
+            *span = None;
+        }
+        Ok(VisitControl::Continue)
+    }
 }
 
 /// Put the arguments of a SQL UDF call in place of its parameters. A name
