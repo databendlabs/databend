@@ -17,13 +17,13 @@ query T
 explain select count(distinct i64) from t
 ----
 AggregateFinal
-├── output columns: [count(_1) (#4)]
+├── output columns: [count(DISTINCT i64) (#4)]
 ├── group by: []
-├── aggregate functions: [count()]
+├── aggregate functions: [count(i64)]
 ├── estimated rows: 1.00
 └── AggregatePartial
     ├── group by: []
-    ├── aggregate functions: [count()]
+    ├── aggregate functions: [count(i64)]
     ├── estimated rows: 1.00
     └── AggregateFinal
         ├── output columns: [t.i64 (#1)]

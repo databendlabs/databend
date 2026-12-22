@@ -3,10 +3,10 @@ description: 10 groups over 1M rows: deduplicate (g, x) first, then count x, whi
 sql: SELECT g, count(DISTINCT x) FROM t GROUP BY g
 raw_plan:
 EvalScalar
-├── scalars: [t.g (#0) AS (#0), count(DISTINCT x) (#4) AS (#4)]
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT x) (#5) AS (#5)]
 └── Aggregate(Initial)
     ├── group items: [t.g (#0) AS (#0)]
-    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#4)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5)]
     └── EvalScalar
         ├── scalars: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
         └── Scan
@@ -18,10 +18,10 @@ EvalScalar
 optimized_plan:
 Aggregate(Final)
 ├── group items: [t.g (#0) AS (#0)]
-├── aggregate functions: [count(t.x (#2)) AS (#4)]
+├── aggregate functions: [count(t.x (#2)) AS (#5)]
 └── Aggregate(Partial)
     ├── group items: [t.g (#0) AS (#0)]
-    ├── aggregate functions: [count(t.x (#2)) AS (#4)]
+    ├── aggregate functions: [count(t.x (#2)) AS (#5)]
     └── Aggregate(Final)
         ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
         ├── aggregate functions: []
@@ -39,10 +39,10 @@ description: 100K groups over 1M rows keep small sets: unchanged.
 sql: SELECT h, count(DISTINCT x) FROM t GROUP BY h
 raw_plan:
 EvalScalar
-├── scalars: [t.h (#1) AS (#1), count(DISTINCT x) (#4) AS (#4)]
+├── scalars: [t.h (#1) AS (#1), count(DISTINCT x) (#5) AS (#5)]
 └── Aggregate(Initial)
     ├── group items: [t.h (#1) AS (#1)]
-    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#4)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5)]
     └── EvalScalar
         ├── scalars: [t.h (#1) AS (#1), t.x (#2) AS (#2)]
         └── Scan
@@ -54,10 +54,10 @@ EvalScalar
 optimized_plan:
 Aggregate(Final)
 ├── group items: [t.h (#1) AS (#1)]
-├── aggregate functions: [count_distinct(t.x (#2)) AS (#4)]
+├── aggregate functions: [count_distinct(t.x (#2)) AS (#5)]
 └── Aggregate(Partial)
     ├── group items: [t.h (#1) AS (#1)]
-    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#4)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5)]
     └── Scan
         ├── table: default.t (#0)
         ├── filters: []
@@ -69,10 +69,10 @@ description: Decomposable companion count(*) is pre-aggregated per (g, x) and ro
 sql: SELECT g, count(DISTINCT x), count(*) FROM t GROUP BY g
 raw_plan:
 EvalScalar
-├── scalars: [t.g (#0) AS (#0), count(DISTINCT x) (#4) AS (#4), COUNT(*) (#5) AS (#5)]
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT x) (#5) AS (#5), COUNT(*) (#6) AS (#6)]
 └── Aggregate(Initial)
     ├── group items: [t.g (#0) AS (#0)]
-    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#4), count() AS (#5)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), count() AS (#6)]
     └── EvalScalar
         ├── scalars: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
         └── Scan
@@ -84,16 +84,16 @@ EvalScalar
 optimized_plan:
 Aggregate(Final)
 ├── group items: [t.g (#0) AS (#0)]
-├── aggregate functions: [count(t.x (#2)) AS (#4), sum0(__split_distinct_count_5 (#6)) AS (#5)]
+├── aggregate functions: [count(t.x (#2)) AS (#5), sum0(__split_distinct_count_6 (#7)) AS (#6)]
 └── Aggregate(Partial)
     ├── group items: [t.g (#0) AS (#0)]
-    ├── aggregate functions: [count(t.x (#2)) AS (#4), sum0(__split_distinct_count_5 (#6)) AS (#5)]
+    ├── aggregate functions: [count(t.x (#2)) AS (#5), sum0(__split_distinct_count_6 (#7)) AS (#6)]
     └── Aggregate(Final)
         ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
-        ├── aggregate functions: [count() AS (#6)]
+        ├── aggregate functions: [count() AS (#7)]
         └── Aggregate(Partial)
             ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
-            ├── aggregate functions: [count() AS (#6)]
+            ├── aggregate functions: [count() AS (#7)]
             └── Scan
                 ├── table: default.t (#0)
                 ├── filters: []
@@ -105,12 +105,12 @@ description: Group keys compare legacy bitmaps by their raw bytes, unlike the di
 sql: SELECT g, count(DISTINCT b) FROM t GROUP BY g
 raw_plan:
 EvalScalar
-├── scalars: [t.g (#0) AS (#0), count(DISTINCT b) (#4) AS (#4)]
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT b) (#5) AS (#5)]
 └── Aggregate(Initial)
     ├── group items: [t.g (#0) AS (#0)]
-    ├── aggregate functions: [count_distinct(t.b (#3)) AS (#4)]
+    ├── aggregate functions: [count_distinct(t.b (#4)) AS (#5)]
     └── EvalScalar
-        ├── scalars: [t.g (#0) AS (#0), t.b (#3) AS (#3)]
+        ├── scalars: [t.g (#0) AS (#0), t.b (#4) AS (#4)]
         └── Scan
             ├── table: default.t (#0)
             ├── filters: []
@@ -120,13 +120,273 @@ EvalScalar
 optimized_plan:
 Aggregate(Final)
 ├── group items: [t.g (#0) AS (#0)]
-├── aggregate functions: [count_distinct(t.b (#3)) AS (#4)]
+├── aggregate functions: [count_distinct(t.b (#4)) AS (#5)]
 └── Aggregate(Partial)
     ├── group items: [t.g (#0) AS (#0)]
-    ├── aggregate functions: [count_distinct(t.b (#3)) AS (#4)]
+    ├── aggregate functions: [count_distinct(t.b (#4)) AS (#5)]
     └── Scan
         ├── table: default.t (#0)
         ├── filters: []
         ├── order by: []
         └── limit: NONE
+
+=== companion_sum_and_avg ===
+description: Companion SUM and binder-lowered AVG split alongside COUNT(DISTINCT).
+sql: SELECT g, count(DISTINCT x), sum(x), avg(x) FROM t GROUP BY g
+raw_plan:
+EvalScalar
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT x) (#5) AS (#5), sum(x) (#6) AS (#6), divide(sum(x) (#6), if(eq(count(x) (#7), 0), 1, count(x) (#7))) AS (#8)]
+└── Aggregate(Initial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), sum(t.x (#2)) AS (#6), count(t.x (#2)) AS (#7)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+EvalScalar
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT x) (#5) AS (#5), sum(x) (#6) AS (#6), divide(sum(x) (#6), if(eq(count(x) (#7), 0), 1, count(x) (#7))) AS (#8)]
+└── Aggregate(Final)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [count(t.x (#2)) AS (#5), sum(__split_distinct_sum_6 (#9)) AS (#6), sum0(__split_distinct_count_7 (#10)) AS (#7)]
+    └── Aggregate(Partial)
+        ├── group items: [t.g (#0) AS (#0)]
+        ├── aggregate functions: [count(t.x (#2)) AS (#5), sum(__split_distinct_sum_6 (#9)) AS (#6), sum0(__split_distinct_count_7 (#10)) AS (#7)]
+        └── Aggregate(Final)
+            ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
+            ├── aggregate functions: [sum(t.x (#2)) AS (#9), count(t.x (#2)) AS (#10)]
+            └── Aggregate(Partial)
+                ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
+                ├── aggregate functions: [sum(t.x (#2)) AS (#9), count(t.x (#2)) AS (#10)]
+                └── Scan
+                    ├── table: default.t (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+=== composite_nullable_distinct ===
+description: Composite COUNT(DISTINCT x, y) with nullable columns deduplicates (x, y) and counts non-null pairs.
+sql: SELECT count(DISTINCT x, y), sum(g) FROM t
+raw_plan:
+EvalScalar
+├── scalars: [count(DISTINCT x, y) (#5) AS (#5), sum(g) (#6) AS (#6)]
+└── Aggregate(Initial)
+    ├── group items: []
+    ├── aggregate functions: [count_distinct(t.x (#2), t.y (#3)) AS (#5), sum(t.g (#0)) AS (#6)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), t.x (#2) AS (#2), t.y (#3) AS (#3)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: []
+├── aggregate functions: [sum0(__split_distinct_valid_5 (#7)) AS (#5), sum(__split_distinct_sum_6 (#8)) AS (#6)]
+└── Aggregate(Partial)
+    ├── group items: []
+    ├── aggregate functions: [sum0(__split_distinct_valid_5 (#7)) AS (#5), sum(__split_distinct_sum_6 (#8)) AS (#6)]
+    └── EvalScalar
+        ├── scalars: [if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#7), __split_distinct_sum_6 (#8) AS (#8)]
+        └── Aggregate(Final)
+            ├── group items: [t.x (#2) AS (#2), t.y (#3) AS (#3)]
+            ├── aggregate functions: [sum(t.g (#0)) AS (#8)]
+            └── Aggregate(Partial)
+                ├── group items: [t.x (#2) AS (#2), t.y (#3) AS (#3)]
+                ├── aggregate functions: [sum(t.g (#0)) AS (#8)]
+                └── Scan
+                    ├── table: default.t (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
+
+=== multi_distinct_global ===
+description: Ungrouped multi-column COUNT(DISTINCT x), COUNT(DISTINCT y) + SUM splits via GroupingSets.
+sql: SELECT count(DISTINCT x), count(DISTINCT y), sum(g) FROM t
+raw_plan:
+EvalScalar
+├── scalars: [count(DISTINCT x) (#5) AS (#5), count(DISTINCT y) (#6) AS (#6), sum(g) (#7) AS (#7)]
+└── Aggregate(Initial)
+    ├── group items: []
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), count_distinct(t.y (#3)) AS (#6), sum(t.g (#0)) AS (#7)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), t.x (#2) AS (#2), t.y (#3) AS (#3)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: []
+├── aggregate functions: [sum0(__split_distinct_hit_5 (#11)) AS (#5), sum0(__split_distinct_hit_6 (#12)) AS (#6), sum(__split_distinct_b0_7 (#14)) AS (#7)]
+└── Aggregate(Partial)
+    ├── group items: []
+    ├── aggregate functions: [sum0(__split_distinct_hit_5 (#11)) AS (#5), sum0(__split_distinct_hit_6 (#12)) AS (#6), sum(__split_distinct_b0_7 (#14)) AS (#7)]
+    └── EvalScalar
+        ├── scalars: [if(and(eq(_grouping_id (#10), 2), is_not_null(__distinct_key_x_2 (#8))), 1, 0) AS (#11), if(and(eq(_grouping_id (#10), 1), is_not_null(__distinct_key_y_3 (#9))), 1, 0) AS (#12), if(eq(_grouping_id (#10), 2), __split_distinct_sum_7 (#13), CAST(NULL AS Int64 NULL)) AS (#14)]
+        └── Aggregate(Final)
+            ├── group items: [__distinct_key_x_2 (#8) AS (#8), __distinct_key_y_3 (#9) AS (#9), _grouping_id (#10) AS (#10)]
+            ├── aggregate functions: [sum(t.g (#0)) AS (#13)]
+            └── Aggregate(Partial)
+                ├── group items: [__distinct_key_x_2 (#8) AS (#8), __distinct_key_y_3 (#9) AS (#9), _grouping_id (#10) AS (#10)]
+                ├── aggregate functions: [sum(t.g (#0)) AS (#13)]
+                └── EvalScalar
+                    ├── scalars: [t.g (#0) AS (#0), t.x (#2) AS (#2), t.y (#3) AS (#3), t.x (#2) AS (#8), t.y (#3) AS (#9)]
+                    └── Scan
+                        ├── table: default.t (#0)
+                        ├── filters: []
+                        ├── order by: []
+                        └── limit: NONE
+
+=== multi_distinct_few_groups ===
+description: Few groups with multiple COUNT(DISTINCT) calls split via GroupingSets and roll up companions.
+sql: SELECT g, count(DISTINCT x), count(DISTINCT y), min(h), count(*) FROM t GROUP BY g
+raw_plan:
+EvalScalar
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT x) (#5) AS (#5), count(DISTINCT y) (#6) AS (#6), min(h) (#7) AS (#7), COUNT(*) (#8) AS (#8)]
+└── Aggregate(Initial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), count_distinct(t.y (#3)) AS (#6), min(t.h (#1)) AS (#7), count() AS (#8)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), t.h (#1) AS (#1), t.x (#2) AS (#2), t.y (#3) AS (#3)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: [t.g (#0) AS (#0)]
+├── aggregate functions: [sum0(__split_distinct_hit_5 (#12)) AS (#5), sum0(__split_distinct_hit_6 (#13)) AS (#6), min(__split_distinct_min_7 (#14)) AS (#7), sum0(__split_distinct_b0_8 (#16)) AS (#8)]
+└── Aggregate(Partial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [sum0(__split_distinct_hit_5 (#12)) AS (#5), sum0(__split_distinct_hit_6 (#13)) AS (#6), min(__split_distinct_min_7 (#14)) AS (#7), sum0(__split_distinct_b0_8 (#16)) AS (#8)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), if(and(eq(_grouping_id (#11), 4), is_not_null(__distinct_key_x_2 (#9))), 1, 0) AS (#12), if(and(eq(_grouping_id (#11), 2), is_not_null(__distinct_key_y_3 (#10))), 1, 0) AS (#13), __split_distinct_min_7 (#14) AS (#14), if(eq(_grouping_id (#11), 4), __split_distinct_count_8 (#15), 0) AS (#16)]
+        └── Aggregate(Final)
+            ├── group items: [t.g (#0) AS (#0), __distinct_key_x_2 (#9) AS (#9), __distinct_key_y_3 (#10) AS (#10), _grouping_id (#11) AS (#11)]
+            ├── aggregate functions: [min(t.h (#1)) AS (#14), count() AS (#15)]
+            └── Aggregate(Partial)
+                ├── group items: [t.g (#0) AS (#0), __distinct_key_x_2 (#9) AS (#9), __distinct_key_y_3 (#10) AS (#10), _grouping_id (#11) AS (#11)]
+                ├── aggregate functions: [min(t.h (#1)) AS (#14), count() AS (#15)]
+                └── EvalScalar
+                    ├── scalars: [t.g (#0) AS (#0), t.h (#1) AS (#1), t.x (#2) AS (#2), t.y (#3) AS (#3), t.x (#2) AS (#9), t.y (#3) AS (#10)]
+                    └── Scan
+                        ├── table: default.t (#0)
+                        ├── filters: []
+                        ├── order by: []
+                        └── limit: NONE
+
+=== multi_distinct_many_groups ===
+description: High-cardinality GROUP BY skips multi-distinct expansion to avoid row amplification.
+sql: SELECT h, count(DISTINCT x), count(DISTINCT y) FROM t GROUP BY h
+raw_plan:
+EvalScalar
+├── scalars: [t.h (#1) AS (#1), count(DISTINCT x) (#5) AS (#5), count(DISTINCT y) (#6) AS (#6)]
+└── Aggregate(Initial)
+    ├── group items: [t.h (#1) AS (#1)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), count_distinct(t.y (#3)) AS (#6)]
+    └── EvalScalar
+        ├── scalars: [t.h (#1) AS (#1), t.x (#2) AS (#2), t.y (#3) AS (#3)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: [t.h (#1) AS (#1)]
+├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), count_distinct(t.y (#3)) AS (#6)]
+└── Aggregate(Partial)
+    ├── group items: [t.h (#1) AS (#1)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), count_distinct(t.y (#3)) AS (#6)]
+    └── Scan
+        ├── table: default.t (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+=== decimal128_single_distinct ===
+description: Decimal128 single COUNT(DISTINCT y) splits into two-stage GROUP BY (g, y) -> count(y).
+sql: SELECT g, count(DISTINCT y) FROM t GROUP BY g
+raw_plan:
+EvalScalar
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT y) (#5) AS (#5)]
+└── Aggregate(Initial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [count_distinct(t.y (#3)) AS (#5)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), t.y (#3) AS (#3)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: [t.g (#0) AS (#0)]
+├── aggregate functions: [count(t.y (#3)) AS (#5)]
+└── Aggregate(Partial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [count(t.y (#3)) AS (#5)]
+    └── Aggregate(Final)
+        ├── group items: [t.g (#0) AS (#0), t.y (#3) AS (#3)]
+        ├── aggregate functions: []
+        └── Aggregate(Partial)
+            ├── group items: [t.g (#0) AS (#0), t.y (#3) AS (#3)]
+            ├── aggregate functions: []
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+=== canonical_set_and_group_overlap ===
+description: Permuted composite keys share one inner GROUP BY, and group-key prefixes reduce to extra keys.
+sql: SELECT g, count(DISTINCT x, y), count(DISTINCT y, x), count(DISTINCT g, x, y) FROM t GROUP BY g
+raw_plan:
+EvalScalar
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT x, y) (#5) AS (#5), count(DISTINCT y, x) (#6) AS (#6), count(DISTINCT g, x, y) (#7) AS (#7)]
+└── Aggregate(Initial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [count_distinct(t.x (#2), t.y (#3)) AS (#5), count_distinct(t.y (#3), t.x (#2)) AS (#6), count_distinct(t.g (#0), t.x (#2), t.y (#3)) AS (#7)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), t.x (#2) AS (#2), t.y (#3) AS (#3)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: [t.g (#0) AS (#0)]
+├── aggregate functions: [sum0(__split_distinct_valid_5 (#8)) AS (#5), sum0(__split_distinct_valid_6 (#9)) AS (#6), sum0(__split_distinct_valid_7 (#10)) AS (#7)]
+└── Aggregate(Partial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [sum0(__split_distinct_valid_5 (#8)) AS (#5), sum0(__split_distinct_valid_6 (#9)) AS (#6), sum0(__split_distinct_valid_7 (#10)) AS (#7)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#8), if(and(is_not_null(t.y (#3)), is_not_null(t.x (#2))), 1, 0) AS (#9), if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#10)]
+        └── Aggregate(Final)
+            ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2), t.y (#3) AS (#3)]
+            ├── aggregate functions: []
+            └── Aggregate(Partial)
+                ├── group items: [t.g (#0) AS (#0), t.x (#2) AS (#2), t.y (#3) AS (#3)]
+                ├── aggregate functions: []
+                └── Scan
+                    ├── table: default.t (#0)
+                    ├── filters: []
+                    ├── order by: []
+                    └── limit: NONE
 
