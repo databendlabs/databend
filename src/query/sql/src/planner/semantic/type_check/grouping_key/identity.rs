@@ -73,6 +73,7 @@ use super::context_chain;
 use crate::IndexType;
 use crate::Symbol;
 use crate::binder::ExprContext;
+use crate::binder::LambdaParamId;
 use crate::binder::ResolvedRef;
 use crate::binder::SelectItemSource;
 use crate::planner::semantic::normalize_identifier;
@@ -498,23 +499,10 @@ where A: TypeCheckAdapter
         })
     }
 
-    /// The body of a lambda node, and its parameters, which the identity of
-    /// the body refers to by position, see `NodeTag::LambdaParam`.
-    fn lambda_body(arena: &CoreExprArena<'_>, id: CoreExprId) -> Option<(CoreExprId, Vec<String>)> {
-        match arena.get(id) {
-            CoreExpr::LambdaFunction {
-                lambda_params,
-                lambda_expr,
-                ..
-            } => Some((*lambda_expr, lambda_params.clone())),
-            _ => None,
-        }
-    }
-
-    /// Run `f` on `child` of the node `id`, with the parameters in scope if
-    /// it is the body of a lambda. The names of the body are resolved, as a
-    /// lambda body sees them, see `resolve_names.rs`; the parameters only
-    /// give positions to the references to them, see `NodeTag::LambdaParam`.
+    /// Run `f` on `child` of the node `id`, inside the lambda if it is the
+    /// body of one. The names of the body are resolved, as a lambda body sees
+    /// them, see `resolve_names.rs`, to the positions of the parameters, see
+    /// `NodeTag::LambdaParam`.
     fn with_identity_child<T>(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -522,28 +510,25 @@ where A: TypeCheckAdapter
         child: CoreExprId,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let Some((_, params)) = Self::lambda_body(arena, id).filter(|(body, _)| *body == child)
-        else {
+        if !matches!(
+            arena.get(id),
+            CoreExpr::LambdaFunction { lambda_expr, .. } if *lambda_expr == child
+        ) {
             return f(self);
-        };
-        self.grouping_key.identity_lambda_params.push(params);
+        }
+        self.grouping_key.identity_lambda_depth += 1;
         let result = f(self);
-        self.grouping_key.identity_lambda_params.pop();
+        self.grouping_key.identity_lambda_depth -= 1;
         result
     }
 
-    /// The position of the parameter `name` of a lambda around the node whose
-    /// identity is computed, `None` for one of a lambda outside it.
-    fn identity_lambda_param(&self, name: &str) -> Option<NodeTag> {
-        self.grouping_key
-            .identity_lambda_params
-            .iter()
-            .rev()
-            .enumerate()
-            .find_map(|(depth, params)| {
-                let index = params.iter().position(|param| *param == name)?;
-                Some(NodeTag::LambdaParam { depth, index })
-            })
+    /// The parameter `param` of a lambda around the node whose identity is
+    /// computed, `None` for one of a lambda outside it.
+    fn identity_lambda_param(&self, param: LambdaParamId) -> Option<NodeTag> {
+        (param.depth < self.grouping_key.identity_lambda_depth).then_some(NodeTag::LambdaParam {
+            depth: param.depth,
+            index: param.index,
+        })
     }
 
     /// Other aliases are expanded before, see `alias_reference`. A computed
@@ -563,7 +548,7 @@ where A: TypeCheckAdapter
                 }
                 NodeTag::Column(first)
             }
-            ResolvedRef::LambdaParam(name) => self.identity_lambda_param(name)?,
+            ResolvedRef::LambdaParam(param) => self.identity_lambda_param(*param)?,
             ResolvedRef::Parameter(_) => return None,
         })
     }
@@ -791,7 +776,7 @@ where A: TypeCheckAdapter
     ) -> Option<PartId> {
         // In a lambda body, the identity of a node depends on the lambdas
         // around it.
-        let memo = memo && self.grouping_key.identity_lambda_params.is_empty();
+        let memo = memo && self.grouping_key.identity_lambda_depth == 0;
         if memo && let Some(part) = self.grouping_key_memo.parts.get(&(id.index, scope)) {
             return *part;
         }

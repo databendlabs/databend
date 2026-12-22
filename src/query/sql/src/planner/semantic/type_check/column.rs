@@ -123,7 +123,7 @@ where A: TypeCheckAdapter
         values: ItemValues<'_>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         let column = match reference {
-            ResolvedRef::LambdaParam(name) => match self.lambda_param(&name) {
+            ResolvedRef::LambdaParam(param) => match self.lambda_param(param) {
                 Some(param) => ResolvedRef::Column(param.clone()),
                 None => {
                     return Err(ErrorCode::Internal(format!(

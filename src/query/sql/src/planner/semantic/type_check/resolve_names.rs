@@ -56,6 +56,7 @@ use crate::BindContext;
 use crate::NameResolutionContext;
 use crate::binder::AliasLookup;
 use crate::binder::ExprContext;
+use crate::binder::LambdaParamId;
 use crate::binder::NameOrder;
 use crate::binder::ParamId;
 use crate::binder::ResolvedRef;
@@ -680,13 +681,9 @@ impl<'s> Resolver<'s> {
             .map(|table| normalize_identifier(table, names).name);
         let column = normalize_identifier(name.column, names);
         if table.is_none()
-            && self
-                .lambda_params
-                .iter()
-                .flatten()
-                .any(|p| *p == column.name)
+            && let Some(param) = self.lambda_param(&column.name)
         {
-            return Ok(Some(ResolvedRef::LambdaParam(column.name)));
+            return Ok(Some(ResolvedRef::LambdaParam(param)));
         }
         name.scope.input.try_resolve_name_in(
             self.order,
@@ -718,8 +715,8 @@ impl<'s> Resolver<'s> {
         match ident {
             ColumnID::Name(ident) => {
                 let name = normalize_identifier(ident, names);
-                if unqualified && self.lambda_params.iter().flatten().any(|p| *p == name.name) {
-                    return Ok(ResolvedRef::LambdaParam(name.name));
+                if unqualified && let Some(param) = self.lambda_param(&name.name) {
+                    return Ok(ResolvedRef::LambdaParam(param));
                 }
                 match self.namespace {
                     Namespace::Query(scope) => scope.input.resolve_name_in(
@@ -760,6 +757,19 @@ impl<'s> Resolver<'s> {
         }
     }
 
+    /// The parameter `name` of the innermost lambda around the resolver that
+    /// has one.
+    fn lambda_param(&self, name: &str) -> Option<LambdaParamId> {
+        self.lambda_params
+            .iter()
+            .rev()
+            .enumerate()
+            .find_map(|(depth, params)| {
+                let index = params.iter().position(|param| param == name)?;
+                Some(LambdaParamId { depth, index })
+            })
+    }
+
     fn name_env(&self) -> NameEnv {
         NameEnv {
             order: self.order,
@@ -788,5 +798,78 @@ impl<'s> Resolver<'s> {
         let order = self.order.in_aggregate_arguments();
         let aliases = self.aliases;
         self.with(order, aliases, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_ast::parser::Dialect;
+    use databend_common_ast::parser::parse_expr;
+    use databend_common_ast::parser::tokenize_sql;
+
+    use super::*;
+    use crate::planner::semantic::AstPool;
+
+    /// The lambda parameters that the column references of `sql`, a body of
+    /// a definition with the parameter `p`, resolve to, by name as written.
+    fn lambda_params_of(sql: &str) -> Vec<(String, Option<LambdaParamId>)> {
+        let tokens = tokenize_sql(sql).unwrap();
+        let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
+        let ast_pool = AstPool::new();
+        let names = NameResolutionContext::default();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &names);
+        let root = arena.lower_ast_expr(&expr).unwrap();
+        arena.resolve_definition(root, &["p".to_string()], None, Vec::new(), &names);
+        let mut refs = arena
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| match node {
+                CoreExpr::ColumnRef { column, .. } => Some((index, column.to_string())),
+                _ => None,
+            })
+            .map(|(index, name)| {
+                let param = match arena.resolved_ref(CoreExprId { index }) {
+                    Some(Ok(ResolvedRef::LambdaParam(param))) => Some(*param),
+                    _ => None,
+                };
+                (name, param)
+            })
+            .collect::<Vec<_>>();
+        refs.sort_by(|a, b| a.0.cmp(&b.0));
+        refs
+    }
+
+    fn param(depth: usize, index: usize) -> Option<LambdaParamId> {
+        Some(LambdaParamId { depth, index })
+    }
+
+    #[test]
+    fn lambda_params_resolve_to_their_positions() {
+        // Counted out from the innermost lambda.
+        assert_eq!(
+            lambda_params_of("array_transform(p, x -> array_transform(p, y -> x + y))"),
+            vec![
+                ("p".to_string(), None),
+                ("p".to_string(), None),
+                ("x".to_string(), param(1, 0)),
+                ("y".to_string(), param(0, 0)),
+            ]
+        );
+        // The position in the parameter list.
+        assert_eq!(lambda_params_of("map_filter(p, (k, v) -> v > k)"), vec![
+            ("k".to_string(), param(0, 0)),
+            ("p".to_string(), None),
+            ("v".to_string(), param(0, 1)),
+        ]);
+        // An inner parameter shadows an outer one of the same name.
+        assert_eq!(
+            lambda_params_of("array_transform(p, x -> array_transform(p, x -> x))"),
+            vec![
+                ("p".to_string(), None),
+                ("p".to_string(), None),
+                ("x".to_string(), param(0, 0)),
+            ]
+        );
     }
 }
