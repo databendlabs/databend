@@ -926,7 +926,6 @@ impl LiteTableContext {
                     .await
                     .map_err(|err| ErrorCode::Internal(err.to_string()))?,
                 default_catalog: default_catalog_dyn,
-                external_catalogs: HashMap::<String, Arc<dyn Catalog>>::new(),
                 catalog_creators: HashMap::<CatalogType, Arc<dyn CatalogCreator>>::new(),
                 catalog_caches: Default::default(),
             });

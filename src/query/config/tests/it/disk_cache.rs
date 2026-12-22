@@ -199,6 +199,12 @@ fn test_retired_cli_toml_and_env_configs_do_not_error() {
         "--disk-cache-spatial-index-meta-size=1024",
         "--disk-cache-spatial-index-data-size=1024",
         "--disk-cache-virtual-column-meta-size=1024",
+        "--http-handler-tls-server-root-ca-cert=/tmp/ca.pem",
+        "--api-tls-server-root-ca-cert=/tmp/ca.pem",
+        "--storage-hdfs-name-node=hdfs://127.0.0.1:9000",
+        "--storage-hdfs-root=/data",
+        "--hive-meta-store-address=127.0.0.1:9083",
+        "--hive-thrift-protocol=binary",
     ])
     .expect("retired CLI flags must parse cleanly without error");
     parsed.retired.warn_if_present();
@@ -209,6 +215,8 @@ fn test_retired_cli_toml_and_env_configs_do_not_error() {
 [query]
 share_endpoint_address = "http://127.0.0.1:8080"
 share_endpoint_auth_token_file = "/tmp/token"
+http_handler_tls_server_root_ca_cert = "/tmp/ca.pem"
+api_tls_server_root_ca_cert = "/tmp/ca.pem"
 internal_merge_on_read_mutation = true
 max_cached_queries_profiles = 50
 table_disk_cache_mb_size = 1024
@@ -236,9 +244,18 @@ type = "fs"
 storage_type = "fs"
 storage_num_cpus = 4
 
+[storage.hdfs]
+name_node = "hdfs://127.0.0.1:9000"
+root = "/data"
+
 [catalog]
 address = "127.0.0.1:9083"
 meta_store_address = "127.0.0.1:9083"
+protocol = "binary"
+
+[catalogs.my_hive]
+type = "hive"
+address = "127.0.0.1:9083"
 protocol = "binary"
 
 [cache]

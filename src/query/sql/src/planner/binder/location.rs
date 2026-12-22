@@ -42,7 +42,6 @@ use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_app::storage::StorageWebhdfsConfig;
 use databend_common_storage::EndpointPolicyScope;
-use databend_common_storage::STDIN_FD;
 use databend_common_storage::auto_detect_storage_params;
 use databend_common_storage::check_storage_params_endpoints;
 use databend_common_storage::ensure_secure_storage_params;
@@ -186,7 +185,6 @@ fn parse_s3_params(l: &mut UriLocation, root: String) -> Result<StorageParams> {
         security_token,
         master_key,
         root,
-        disable_credential_loader: false,
         allow_credential_chain: None,
         enable_virtual_host_style,
         role_arn,
@@ -348,53 +346,6 @@ fn parse_cos_params(l: &mut UriLocation, root: String) -> Result<StorageParams> 
         .check()
         .map_err(|err| Error::new(ErrorKind::InvalidInput, err.to_string()))?;
 
-    Ok(sp)
-}
-
-/// Generally, the URI is in the pattern hdfs://<namenode>/<path>.
-/// If <namenode> is empty (i.e. `hdfs:///<path>`),  use <namenode> configured somewhere else, e.g. in XML config file.
-/// For databend user can specify <namenode> in connection options.
-/// refer to https://www.vertica.com/docs/9.3.x/HTML/Content/Authoring/HadoopIntegrationGuide/libhdfs/HdfsURL.htm
-#[cfg(feature = "storage-hdfs")]
-fn parse_hdfs_params(l: &mut UriLocation, root: String) -> Result<StorageParams> {
-    let name_node_from_uri = if l.name.is_empty() {
-        None
-    } else {
-        Some(format!("hdfs://{}", l.name))
-    };
-    let name_node_option = l.connection.get("name_node");
-
-    let name_node = match (name_node_option, name_node_from_uri) {
-        (Some(n1), Some(n2)) => {
-            if n1 != &n2 {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "name_node in uri({n2}) and from connection option 'name_node'({n1}) not match."
-                    ),
-                ));
-            } else {
-                n2
-            }
-        }
-        (Some(n1), None) => n1.to_string(),
-        (None, Some(n2)) => n2,
-        (None, None) => {
-            // we prefer user to specify name_node in options
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "name_node is required for storage hdfs",
-            ));
-        }
-    };
-    let sp = StorageParams::Hdfs(databend_common_meta_app::storage::StorageHdfsConfig {
-        name_node,
-        root,
-        network_config: None,
-    });
-    l.connection
-        .check()
-        .map_err(|err| Error::new(ErrorKind::InvalidInput, err.to_string()))?;
     Ok(sp)
 }
 
@@ -660,8 +611,6 @@ fn build_uri_storage_params(
     let sp = match protocol {
         Scheme::Azblob => parse_azure_params(l, root)?,
         Scheme::Gcs => parse_gcs_params(l, root)?,
-        #[cfg(feature = "storage-hdfs")]
-        Scheme::Hdfs => parse_hdfs_params(l, root)?,
         Scheme::Ipfs => parse_ipfs_params(l, root)?,
         Scheme::S3 => parse_s3_params(l, root)?,
         Scheme::Obs => parse_obs_params(l, root)?,
@@ -686,14 +635,7 @@ fn build_uri_storage_params(
             // HTTP is special that we don't support dir, always return / instead.
             return Ok((StorageParams::Http(cfg), "/".to_string()));
         }
-        Scheme::Fs => {
-            if root == "/" && path == STDIN_FD {
-                StorageParams::Memory
-            } else {
-                let cfg = StorageFsConfig { root };
-                StorageParams::Fs(cfg)
-            }
-        }
+        Scheme::Fs => StorageParams::Fs(StorageFsConfig { root }),
         Scheme::Webhdfs => parse_webhdfs_params(l, root)?,
         Scheme::Huggingface => parse_huggingface_params(l, root)?,
         v => {
