@@ -34,7 +34,7 @@ use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_materialized_view::get_materialized_view_handler;
+use databend_enterprise_features::materialized_view::get_materialized_view_handler;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_FILTERS;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_INDEX_RECORD;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_MODE;

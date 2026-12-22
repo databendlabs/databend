@@ -1,9 +1,6 @@
 # run-with-settings: enable_block_stream_write=0
 
 statement ok
-set enable_distributed_merge_into = 1;
-
-statement ok
 drop database if exists db;
 
 statement ok
@@ -1553,5 +1550,3 @@ DROP TABLE merge_prune_target;
 statement ok
 DROP TABLE merge_prune_source;
 
-statement ok
-set enable_distributed_merge_into = 0;

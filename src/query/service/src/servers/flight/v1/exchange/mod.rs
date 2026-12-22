@@ -74,7 +74,6 @@ mod exchange_transform_scatter;
 mod exchange_transform_shuffle;
 mod fuse_part_exchange;
 mod hash_send_sink;
-mod hash_send_source;
 mod hash_send_transform;
 #[cfg(test)]
 mod hash_shuffle_tests;
@@ -103,5 +102,4 @@ pub use exchange_transform_shuffle::ExchangeShuffleMeta;
 pub use exchange_transform_shuffle::ExchangeShuffleTransform;
 pub use fuse_part_exchange::FusePartExchangeInjector;
 pub use hash_send_sink::HashSendSink;
-pub use hash_send_source::HashSendSource;
 pub use hash_send_transform::HashSendTransform;

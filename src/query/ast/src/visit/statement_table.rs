@@ -503,47 +503,6 @@ impl WalkMut for CreateTableIndexStmt {
     }
 }
 
-impl Walk for CreateDictionaryStmt {
-    fn walk<V: Visitor + ?Sized>(
-        &self,
-        visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!((&self.catalog, &self.database, &self.dictionary_name).walk(visitor));
-        for column in &self.columns {
-            try_walk!(column.walk(visitor));
-        }
-        for primary_key in &self.primary_keys {
-            try_walk!(primary_key.walk(visitor));
-        }
-        try_walk!(self.source_name.walk(visitor));
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl WalkMut for CreateDictionaryStmt {
-    fn walk_mut<V: VisitorMut + ?Sized>(
-        &mut self,
-        visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!(
-            (
-                &mut self.catalog,
-                &mut self.database,
-                &mut self.dictionary_name
-            )
-                .walk_mut(visitor)
-        );
-        for column in &mut self.columns {
-            try_walk!(column.walk_mut(visitor));
-        }
-        for primary_key in &mut self.primary_keys {
-            try_walk!(primary_key.walk_mut(visitor));
-        }
-        try_walk!(self.source_name.walk_mut(visitor));
-        Ok(VisitControl::Continue)
-    }
-}
-
 impl Walk for CreateDynamicTableStmt {
     fn walk<V: Visitor + ?Sized>(
         &self,

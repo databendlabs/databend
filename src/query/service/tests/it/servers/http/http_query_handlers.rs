@@ -46,7 +46,6 @@ use databend_common_users::EnsureUser;
 use databend_common_users::UserApiProvider;
 use databend_common_version::DATABEND_SEMVER;
 use databend_query::servers::HttpHandler;
-use databend_query::servers::HttpHandlerKind;
 use databend_query::servers::admin::v1::instance_status::InstanceStatus;
 use databend_query::servers::admin::v1::instance_status::instance_status_handler;
 use databend_query::servers::http::error::QueryError;
@@ -1847,7 +1846,7 @@ async fn test_http_handler_tls_server() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
 
     let listening = srv.start(address_str.parse()?).await?;
 
@@ -1891,7 +1890,7 @@ async fn test_http_handler_tls_server_failed_case_1() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
 
     let listening = srv.start(address_str.parse()?).await?;
 
@@ -1902,91 +1901,6 @@ async fn test_http_handler_tls_server_failed_case_1() -> anyhow::Result<()> {
 
     // kick off
     let client = reqwest::Client::builder().build().unwrap();
-    let resp = client.post(&url).json(&json).send().await;
-    assert!(resp.is_err(), "{:?}", resp.err());
-
-    Ok(())
-}
-
-#[ignore = "remove client cert support for now"]
-#[tokio::test(flavor = "current_thread")]
-async fn test_http_service_tls_server_mutual_tls() -> anyhow::Result<()> {
-    let config = ConfigBuilder::create()
-        .http_handler_tls_server_key(TEST_TLS_SERVER_KEY)
-        .http_handler_tls_server_cert(TEST_TLS_SERVER_CERT)
-        .http_handler_tls_server_root_ca_cert(TEST_TLS_CA_CERT)
-        .build();
-    let _fixture = TestFixture::setup_with_config(&config).await?;
-
-    let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
-    let listening = srv.start(address_str.parse()?).await?;
-
-    // test cert is issued for "localhost"
-    let url = format!("https://{}:{}/v1/query", TEST_CN_NAME, listening.port());
-    let sql = "select * from system.tables limit 10";
-    let json = serde_json::json!({"sql": sql.to_string()});
-
-    // get identity
-    let mut buf = Vec::new();
-    File::open(TEST_TLS_CLIENT_KEY)?.read_to_end(&mut buf)?;
-    File::open(TEST_TLS_CLIENT_CERT)?.read_to_end(&mut buf)?;
-    let pkcs12 = reqwest::Identity::from_pem(&buf).unwrap();
-    let mut buf = Vec::new();
-    File::open(TEST_TLS_CA_CERT)?.read_to_end(&mut buf)?;
-    let cert = reqwest::Certificate::from_pem(&buf).unwrap();
-    // kick off
-    let client = reqwest::Client::builder()
-        .identity(pkcs12)
-        .add_root_certificate(cert)
-        .build()
-        .expect("preconfigured rustls tls");
-    let resp = client
-        .post(&url)
-        .json(&json)
-        .basic_auth("root", Some(""))
-        .send()
-        .await;
-    assert!(resp.is_ok(), "{:?}", resp.err());
-    let resp = resp.unwrap();
-    assert!(resp.status().is_success(), "{:?}", resp);
-    let res = resp.json::<TestQueryResponse>().await;
-    assert!(res.is_ok(), "{:?}", res);
-    let res = res.unwrap();
-    assert!(!res.data.is_empty(), "{:?}", res);
-
-    Ok(())
-}
-
-// cannot connect with server unless it have CA signed identity
-#[ignore = "remove client cert support for now"]
-#[tokio::test(flavor = "current_thread")]
-async fn test_http_service_tls_server_mutual_tls_failed() -> anyhow::Result<()> {
-    let config = ConfigBuilder::create()
-        .http_handler_tls_server_key(TEST_TLS_SERVER_KEY)
-        .http_handler_tls_server_cert(TEST_TLS_SERVER_CERT)
-        .http_handler_tls_server_root_ca_cert(TEST_TLS_CA_CERT)
-        .build();
-    let _fixture = TestFixture::setup_with_config(&config).await?;
-
-    let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
-    let listening = srv.start(address_str.parse()?).await?;
-
-    // test cert is issued for "localhost"
-    let url = format!("https://{}:{}/v1/query", TEST_CN_NAME, listening.port());
-    let sql = "select * from system.tables limit 10";
-    let json = serde_json::json!({"sql": sql.to_string()});
-
-    let mut buf = Vec::new();
-    File::open(TEST_TLS_CA_CERT)?.read_to_end(&mut buf)?;
-    let cert = reqwest::Certificate::from_pem(&buf).unwrap();
-    // kick off
-    let client = reqwest::Client::builder()
-        .add_root_certificate(cert)
-        .build()
-        .expect("preconfigured rustls tls");
     let resp = client.post(&url).json(&json).send().await;
     assert!(resp.is_err(), "{:?}", resp.err());
 

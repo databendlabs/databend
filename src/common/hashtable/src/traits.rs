@@ -95,6 +95,23 @@ unsafe impl Keyable for U256 {
     }
 }
 
+unsafe impl Keyable for i256 {
+    #[inline(always)]
+    fn equals_zero(this: &Self) -> bool {
+        *this == i256::ZERO
+    }
+
+    #[inline(always)]
+    fn is_zero(this: &MaybeUninit<Self>) -> bool {
+        *unsafe { this.assume_init_ref() } == i256::ZERO
+    }
+
+    #[inline(always)]
+    fn hash(&self) -> u64 {
+        self.fast_hash()
+    }
+}
+
 unsafe impl Keyable for OrderedFloat<f32> {
     #[inline(always)]
     fn is_zero(this: &MaybeUninit<Self>) -> bool {

@@ -28,8 +28,6 @@ use databend_common_expression::is_internal_column;
 use databend_common_license::license::Feature;
 use databend_common_license::license::Feature::ComputedColumn;
 use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_common_management::RoleApi;
-use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_app::schema::CommitTableMetaReq;
 use databend_common_meta_app::schema::CreateOption;
@@ -45,7 +43,6 @@ use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::TableNameIdent;
 use databend_common_meta_app::schema::TablePartition;
 use databend_common_meta_app::schema::UpdateTableMetaReq;
-use databend_common_meta_app::tenant::Tenant;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::DefaultExprBinder;
@@ -65,9 +62,7 @@ use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::InvertedIndexUserDictionary;
 use databend_common_storages_fuse::io::MAX_INVERTED_INDEX_USER_DICTIONARY_SIZE;
-use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_attach_table::get_attach_table_handler;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_session::TempTblMgrRef;
 use databend_storages_common_session::abort_staged_temp_table;
@@ -90,8 +85,10 @@ use databend_storages_common_table_meta::table::cluster_type_from_options;
 use log::error;
 use log::info;
 
+use crate::ee_features::get_attach_table_handler;
 use crate::interpreters::InsertInterpreter;
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::grant_table_ownership;
 use crate::interpreters::common::lineage_enabled;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_count_min_sketch_error_rate;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_frequency_columns;
@@ -334,7 +331,8 @@ impl CreateTableInterpreter {
         let db_id = reply.db_id;
 
         if temp_prefix.is_none() && !external_catalog {
-            self.process_ownership(&tenant, reply).await?;
+            grant_table_ownership(&self.ctx, &self.plan.catalog, reply.db_id, reply.table_id)
+                .await?;
         }
 
         // If the table creation query contains column definitions, like 'CREATE TABLE t1(a int) AS SELECT * from t2',
@@ -685,7 +683,7 @@ impl CreateTableInterpreter {
             )
             .await;
         }
-        self.process_ownership(&tenant, reply).await?;
+        grant_table_ownership(&self.ctx, &self.plan.catalog, reply.db_id, reply.table_id).await?;
 
         Ok(PipelineBuildResult::create())
     }
@@ -863,27 +861,6 @@ impl CreateTableInterpreter {
         Ok(())
     }
 
-    // revoke ownership handling is now integrated into the create_table transaction
-    async fn process_ownership(&self, tenant: &Tenant, reply: CreateTableReply) -> Result<()> {
-        // grant the ownership of the table to the current role.
-        let current_role = self.ctx.get_current_role();
-        let role_api = UserApiProvider::instance().role_api(tenant);
-        if let Some(current_role) = current_role {
-            role_api
-                .grant_ownership(
-                    &OwnershipObject::Table {
-                        catalog_name: self.plan.catalog.clone(),
-                        db_id: reply.db_id,
-                        table_id: reply.table_id,
-                    },
-                    &current_role.name,
-                )
-                .await?;
-            RoleCacheManager::instance().invalidate_cache(tenant);
-        }
-        Ok(())
-    }
-
     #[async_backtrace::framed]
     async fn create_table(&self) -> Result<PipelineBuildResult> {
         let catalog = self.ctx.get_catalog(self.plan.catalog.as_str()).await?;
@@ -949,7 +926,7 @@ impl CreateTableInterpreter {
             self.register_temp_table(prefix).await?;
         }
         if temp_prefix.is_none() && !catalog.is_external() {
-            self.process_ownership(&self.ctx.get_tenant(), reply.clone())
+            grant_table_ownership(&self.ctx, &self.plan.catalog, reply.db_id, reply.table_id)
                 .await?;
         }
         if req.as_dropped {

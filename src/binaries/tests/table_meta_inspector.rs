@@ -32,3 +32,31 @@ fn missing_input_reports_error_and_exits_with_failure() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn config_backed_fs_inspection_initializes_runtime_without_panicking() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config_path = dir.path().join("query.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[storage]\ntype = \"fs\"\nallow_insecure = true\n[storage.fs]\ndata_path = {:?}\n",
+            dir.path().to_string_lossy()
+        ),
+    )?;
+
+    let input = "no_such_file";
+    let output = Command::new(env!("CARGO_BIN_EXE_table-meta-inspector"))
+        .current_dir(dir.path())
+        .args(["-c", config_path.to_str().unwrap(), "-t", "sg", "-i", input])
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("StorageNotFound") && stderr.contains(input),
+        "unexpected stderr: {stderr}"
+    );
+    Ok(())
+}

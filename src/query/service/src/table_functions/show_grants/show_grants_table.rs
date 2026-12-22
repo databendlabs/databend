@@ -62,9 +62,9 @@ use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::Object;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_resources_management::ResourcesManagement;
 use itertools::Itertools;
 
+use crate::ee_features::ResourcesManagement;
 use crate::meta_service_error;
 use crate::sessions::TableContext;
 

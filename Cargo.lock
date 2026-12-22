@@ -767,12 +767,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-task"
-version = "4.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b75356056920673b02621b35afd0f7dda9306d03c79a30f5c56c44cf256e3de"
-
-[[package]]
 name = "async-trait"
 version = "0.1.89"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1244,20 +1238,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backoff"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b62ddb9cb1ec0a098ad4bbf9344d0713fa193ae1a80af55febcff2627b6a00c1"
-dependencies = [
- "futures-core",
- "getrandom 0.2.16",
- "instant",
- "pin-project-lite",
- "rand 0.8.5",
- "tokio",
-]
-
-[[package]]
 name = "backoff-series"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1416,9 +1396,6 @@ name = "bitflags"
 version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c8214115b7bf84099f1309324e63141d4c5d7cc26862f97a0a857dbefe165bd"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "bitmaps"
@@ -1500,19 +1477,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
 dependencies = [
  "generic-array 0.14.7",
-]
-
-[[package]]
-name = "blocking"
-version = "1.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "703f41c54fc768e63e091340b424302bb1c29ef4aa0c7f10fe849dfb114d29ea"
-dependencies = [
- "async-channel",
- "async-task",
- "futures-io",
- "futures-lite",
- "piper",
 ]
 
 [[package]]
@@ -2100,20 +2064,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b63caa9aa9397e2d9480a9b13673856c78d8ac123288526c37d7839f2a86990"
 
 [[package]]
-name = "combine"
-version = "4.6.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
-dependencies = [
- "bytes",
- "futures-core",
- "memchr",
- "pin-project-lite",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "comfy-table"
 version = "7.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2477,21 +2427,6 @@ name = "crawdad"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87fbd1ecd2ed790e11c8fbe034f9b3e7687404818d1bdfd8218d26ec645ec7c5"
-
-[[package]]
-name = "crc"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9710d3b3739c2e349eb44fe848ad0b7c8cb1e42bd87ee49371df2f7acaf3e675"
-dependencies = [
- "crc-catalog",
-]
-
-[[package]]
-name = "crc-catalog"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19d374276b40fb8bbdee95aef7c7fa6b5316ec764510eb64b8dd0e2ed0d7e7f5"
 
 [[package]]
 name = "crc32c"
@@ -3206,12 +3141,10 @@ dependencies = [
  "parquet",
  "paste",
  "prost 0.14.3",
- "redis",
  "reqwest",
  "rustc-demangle",
  "serde",
  "serde_json",
- "sqlx",
  "tantivy",
  "thiserror 1.0.69",
  "tokio",
@@ -3410,7 +3343,7 @@ dependencies = [
  "simple_hll",
  "siphasher 0.3.11",
  "stringslice",
- "twox-hash 1.6.3",
+ "twox-hash 2.1.0",
  "unicase",
  "uuid",
 ]
@@ -3427,7 +3360,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "log",
- "semver",
  "thiserror 1.0.69",
  "tokio",
  "tonic",
@@ -3506,7 +3438,6 @@ dependencies = [
  "databend-common-base",
  "databend-common-exception",
  "display-more 0.2.7",
- "jwt-simple",
  "serde",
  "serde_json",
 ]
@@ -3634,7 +3565,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
- "databend-common-building",
  "databend-common-meta-app",
  "databend-common-meta-process",
  "databend-common-proto-conv",
@@ -3772,7 +3702,6 @@ dependencies = [
  "bumpalo",
  "bytesize",
  "databend-base",
- "databend-common-ast",
  "databend-common-base",
  "databend-common-catalog",
  "databend-common-column",
@@ -3787,7 +3716,6 @@ dependencies = [
  "divan",
  "enum-as-inner",
  "fastrace",
- "futures",
  "itertools 0.13.0",
  "jsonb",
  "log",
@@ -3912,9 +3840,7 @@ dependencies = [
  "databend-common-storages-basic",
  "databend-common-tracing",
  "databend-common-users",
- "databend-enterprise-data-mask-feature",
- "databend-enterprise-materialized-view",
- "databend-enterprise-row-access-policy-feature",
+ "databend-enterprise-features",
  "databend-meta-client 260205.13.7",
  "databend-storages-common-cache",
  "databend-storages-common-stage",
@@ -3937,7 +3863,6 @@ dependencies = [
  "proptest",
  "prqlc",
  "recursive",
- "regex",
  "roaring 0.10.12",
  "serde",
  "serde_json",
@@ -4004,6 +3929,7 @@ dependencies = [
  "anyhow",
  "arrow-schema",
  "async-backtrace",
+ "async-trait",
  "base64 0.22.1",
  "borsh",
  "chrono",
@@ -4014,7 +3940,6 @@ dependencies = [
  "databend-common-expression",
  "databend-common-meta-app",
  "databend-common-metrics",
- "databend-enterprise-storage-encryption",
  "futures",
  "hmac 0.12.1",
  "http 1.3.1",
@@ -4098,7 +4023,6 @@ dependencies = [
  "async-backtrace",
  "async-channel",
  "async-trait",
- "backoff",
  "bumpalo",
  "bytes",
  "chrono",
@@ -4122,8 +4046,7 @@ dependencies = [
  "databend-common-storage",
  "databend-common-tracing",
  "databend-common-users",
- "databend-enterprise-fail-safe",
- "databend-enterprise-vacuum-handler",
+ "databend-enterprise-features",
  "databend-meta-client 260205.13.7",
  "databend-storages-common-blocks",
  "databend-storages-common-cache",
@@ -4448,15 +4371,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "databend-common-telemetry"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "databend-common-timezone"
 version = "0.1.0"
 dependencies = [
@@ -4564,69 +4478,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "databend-enterprise-attach-table"
-version = "0.1.0"
-dependencies = [
- "async-backtrace",
- "async-trait",
- "databend-common-base",
- "databend-common-exception",
- "databend-common-meta-app",
- "databend-common-sql",
-]
-
-[[package]]
-name = "databend-enterprise-data-mask-feature"
+name = "databend-enterprise-features"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "databend-common-base",
+ "databend-common-catalog",
  "databend-common-exception",
+ "databend-common-license",
  "databend-common-meta-app",
  "databend-common-meta-store",
  "databend-meta-client 260205.13.7",
 ]
-
-[[package]]
-name = "databend-enterprise-data-sharing"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "databend-common-base",
- "databend-common-exception",
- "databend-common-license",
- "databend-common-meta-app",
- "databend-meta-client 260205.13.7",
-]
-
-[[package]]
-name = "databend-enterprise-fail-safe"
-version = "0.1.0"
-dependencies = [
- "async-backtrace",
- "async-trait",
- "databend-common-base",
- "databend-common-catalog",
- "databend-common-exception",
- "databend-common-meta-app",
-]
-
-[[package]]
-name = "databend-enterprise-materialized-view"
-version = "0.1.0"
-dependencies = [
- "async-backtrace",
- "async-trait",
- "databend-common-base",
- "databend-common-catalog",
- "databend-common-exception",
- "databend-common-meta-app",
- "databend-meta-client 260205.13.7",
-]
-
-[[package]]
-name = "databend-enterprise-meta"
-version = "0.1.0"
 
 [[package]]
 name = "databend-enterprise-query"
@@ -4657,17 +4520,8 @@ dependencies = [
  "databend-common-tracing",
  "databend-common-users",
  "databend-common-version",
- "databend-enterprise-attach-table",
- "databend-enterprise-data-mask-feature",
- "databend-enterprise-data-sharing",
- "databend-enterprise-fail-safe",
- "databend-enterprise-materialized-view",
- "databend-enterprise-resources-management",
- "databend-enterprise-row-access-policy-feature",
- "databend-enterprise-storage-encryption",
- "databend-enterprise-stream-handler",
- "databend-enterprise-table-ref-handler",
- "databend-enterprise-vacuum-handler",
+ "databend-enterprise-features",
+ "databend-enterprise-query",
  "databend-meta-client 260205.13.7",
  "databend-meta-runtime",
  "databend-query",
@@ -4691,76 +4545,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "walkdir",
-]
-
-[[package]]
-name = "databend-enterprise-resources-management"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "databend-common-base",
- "databend-common-config",
- "databend-common-exception",
- "databend-common-management",
- "databend-meta-client 260205.13.7",
-]
-
-[[package]]
-name = "databend-enterprise-row-access-policy-feature"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "databend-common-base",
- "databend-common-exception",
- "databend-common-meta-app",
- "databend-common-meta-store",
- "databend-meta-client 260205.13.7",
-]
-
-[[package]]
-name = "databend-enterprise-storage-encryption"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "databend-common-base",
- "databend-common-exception",
-]
-
-[[package]]
-name = "databend-enterprise-stream-handler"
-version = "0.1.0"
-dependencies = [
- "async-backtrace",
- "async-trait",
- "databend-common-base",
- "databend-common-catalog",
- "databend-common-exception",
- "databend-common-meta-app",
- "databend-common-sql",
-]
-
-[[package]]
-name = "databend-enterprise-table-ref-handler"
-version = "0.1.0"
-dependencies = [
- "async-backtrace",
- "async-trait",
- "databend-common-base",
- "databend-common-catalog",
- "databend-common-exception",
- "databend-common-sql",
-]
-
-[[package]]
-name = "databend-enterprise-vacuum-handler"
-version = "0.1.0"
-dependencies = [
- "async-backtrace",
- "async-trait",
- "databend-common-base",
- "databend-common-catalog",
- "databend-common-exception",
- "databend-common-meta-app",
 ]
 
 [[package]]
@@ -5632,7 +5416,6 @@ dependencies = [
  "async-recursion",
  "async-stream",
  "async-trait",
- "backoff",
  "backon",
  "base64 0.22.1",
  "buf-list",
@@ -5687,20 +5470,11 @@ dependencies = [
  "databend-common-storages-parquet",
  "databend-common-storages-stream",
  "databend-common-storages-system",
- "databend-common-telemetry",
  "databend-common-tracing",
  "databend-common-users",
  "databend-common-version",
- "databend-enterprise-attach-table",
- "databend-enterprise-data-mask-feature",
- "databend-enterprise-data-sharing",
- "databend-enterprise-materialized-view",
+ "databend-enterprise-features",
  "databend-enterprise-query",
- "databend-enterprise-resources-management",
- "databend-enterprise-row-access-policy-feature",
- "databend-enterprise-stream-handler",
- "databend-enterprise-table-ref-handler",
- "databend-enterprise-vacuum-handler",
  "databend-meta-client 260205.13.7",
  "databend-meta-plugin-semaphore",
  "databend-meta-runtime",
@@ -5755,7 +5529,6 @@ dependencies = [
  "proptest",
  "rand 0.8.5",
  "recursive",
- "redis",
  "regex",
  "reqwest",
  "rustls",
@@ -5766,7 +5539,6 @@ dependencies = [
  "serde_stacker",
  "sha2 0.10.9",
  "socket2 0.5.9",
- "sqlx",
  "subtle",
  "sysinfo",
  "temp-env",
@@ -6309,15 +6081,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "des"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
-dependencies = [
- "cipher 0.4.4",
-]
-
-[[package]]
 name = "diff"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6456,18 +6219,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dns-lookup"
-version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e39034cee21a2f5bbb66ba0e3689819c4bb5d00382a282006e802a7ffa6c41d"
-dependencies = [
- "cfg-if",
- "libc",
- "socket2 0.6.3",
- "windows-sys 0.60.2",
-]
-
-[[package]]
 name = "document-features"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6475,12 +6226,6 @@ checksum = "95249b50c6c185bee49034bcb378a49dc2b5dff0be90ff6616d31d64febab05d"
 dependencies = [
  "litrs",
 ]
-
-[[package]]
-name = "dotenvy"
-version = "0.15.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "downcast-rs"
@@ -6562,9 +6307,6 @@ name = "either"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "elliptic-curve"
@@ -7177,31 +6919,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "futures-intrusive"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d930c203dd0b6ff06e0201a4a2fe9149b43c684fd4420555b26d21b1a02956f"
-dependencies = [
- "futures-core",
- "lock_api",
- "parking_lot 0.12.3",
-]
-
-[[package]]
 name = "futures-io"
 version = "0.3.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e5c1b78ca4aae1ac06c48a526a655760685149f0d465d21f37abfe57ce075c6"
-
-[[package]]
-name = "futures-lite"
-version = "2.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5edaec856126859abb19ed65f39e90fea3a9574b9707f13539acf4abf7eb532"
-dependencies = [
- "futures-core",
- "pin-project-lite",
-]
 
 [[package]]
 name = "futures-macro"
@@ -7265,34 +6986,6 @@ dependencies = [
  "serde",
  "serde_json",
 ]
-
-[[package]]
-name = "g2gen"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5a7e0eb46f83a20260b850117d204366674e85d3a908d90865c78df9a6b1dfc"
-dependencies = [
- "g2poly",
- "proc-macro2",
- "quote",
- "syn 2.0.106",
-]
-
-[[package]]
-name = "g2p"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "539e2644c030d3bf4cd208cb842d2ce2f80e82e6e8472390bcef83ceba0d80ad"
-dependencies = [
- "g2gen",
- "g2poly",
-]
-
-[[package]]
-name = "g2poly"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "312d2295c7302019c395cfb90dacd00a82a2eabd700429bba9c7a3f38dbbe11b"
 
 [[package]]
 name = "genawaiter2"
@@ -7741,71 +7434,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
 dependencies = [
  "hashbrown 0.15.3",
-]
-
-[[package]]
-name = "hdfs-native"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51610510377a0847d53b78b53f9c6c9b7df3ffb300d1181b2e04f68bba363734"
-dependencies = [
- "aes 0.8.4",
- "base64 0.22.1",
- "bitflags 2.9.0",
- "bumpalo",
- "bytes",
- "cbc",
- "chrono",
- "cipher 0.4.4",
- "crc",
- "ctr",
- "des",
- "dns-lookup",
- "futures",
- "g2p",
- "hex",
- "hmac 0.12.1",
- "libc",
- "libloading 0.9.0",
- "log",
- "md-5",
- "num-traits",
- "once_cell",
- "prost 0.14.3",
- "prost-types 0.14.3",
- "rand 0.9.2",
- "regex",
- "roxmltree",
- "socket2 0.6.3",
- "thiserror 2.0.20",
- "tokio",
- "url",
- "uuid",
- "whoami",
-]
-
-[[package]]
-name = "hdfs-sys"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33e2d5cefba2d51a26b44d2a493f963a32725a0f6593c91be4a610ad449c49cb"
-dependencies = [
- "cc",
- "java-locator",
-]
-
-[[package]]
-name = "hdrs"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c42a693bfe5dc8fcad1f24044c5ec355c5f157b8ce63c7d62f51cecbc7878d"
-dependencies = [
- "blocking",
- "errno",
- "futures",
- "hdfs-sys",
- "libc",
- "log",
 ]
 
 [[package]]
@@ -8842,15 +8470,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "java-locator"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09c46c1fe465c59b1474e665e85e1256c3893dd00927b8d55f63b09044c1e64f"
-dependencies = [
- "glob",
-]
-
-[[package]]
 name = "jieba-macros"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9195,16 +8814,6 @@ checksum = "6a793df0d7afeac54f95b471d3af7f0d4fb975699f972341a4b76988d49cdf0c"
 dependencies = [
  "cfg-if",
  "windows-targets 0.53.5",
-]
-
-[[package]]
-name = "libloading"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "754ca22de805bb5744484a5b151a9e1a8e837d5dc232c2d7d8c2e3492edc8b60"
-dependencies = [
- "cfg-if",
- "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -10368,8 +9977,6 @@ dependencies = [
  "fastrace",
  "futures",
  "getrandom 0.2.16",
- "hdfs-native",
- "hdrs",
  "http 1.3.1",
  "http-body 1.0.1",
  "jiff",
@@ -10696,7 +10303,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "indexmap 2.14.0",
- "libloading 0.8.7",
+ "libloading",
  "md-5",
  "opendal 0.55.0",
  "orc-rust",
@@ -11106,17 +10713,6 @@ name = "pin-utils"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
-
-[[package]]
-name = "piper"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96c8c490f422ef9a4efd2cb5b42b76c8613d7e7dfc1caf667b8a3350a5acc066"
-dependencies = [
- "atomic-waker",
- "fastrand",
- "futures-io",
-]
 
 [[package]]
 name = "pkcs1"
@@ -12267,32 +11863,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redis"
-version = "0.27.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09d8f99a4090c89cc489a94833c901ead69bfbf3877b4867d5482e321ee875bc"
-dependencies = [
- "arc-swap",
- "async-trait",
- "backon",
- "bytes",
- "combine",
- "futures",
- "futures-util",
- "itertools 0.13.0",
- "itoa",
- "num-bigint",
- "percent-encoding",
- "pin-project-lite",
- "ryu",
- "sha1_smol",
- "socket2 0.5.9",
- "tokio",
- "tokio-util",
- "url",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12698,15 +12268,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "roxmltree"
-version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb"
-dependencies = [
- "memchr",
 ]
 
 [[package]]
@@ -13389,7 +12950,7 @@ dependencies = [
 [[package]]
 name = "serfig"
 version = "0.1.0"
-source = "git+https://github.com/datafuse-extras/serfig?rev=610ac6d#610ac6dfa251206d3667d169b772de7b0f05d151"
+source = "git+https://github.com/datafuse-extras/serfig?rev=278e208#278e2083904aff6193dcb76599c84c43cfcd2975"
 dependencies = [
  "anyhow",
  "indexmap 2.14.0",
@@ -13421,12 +12982,6 @@ dependencies = [
  "cpufeatures 0.3.0",
  "digest 0.11.3",
 ]
-
-[[package]]
-name = "sha1_smol"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"
@@ -13852,129 +13407,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sqlx"
-version = "0.8.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3a85280daca669cfd3bcb68a337882a8bc57ec882f72c5d13a430613a738e"
-dependencies = [
- "sqlx-core",
- "sqlx-macros",
- "sqlx-mysql",
-]
-
-[[package]]
-name = "sqlx-core"
-version = "0.8.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f743f2a3cea30a58cd479013f75550e879009e3a02f616f18ca699335aa248c3"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "crc",
- "crossbeam-queue",
- "either",
- "event-listener",
- "futures-core",
- "futures-intrusive",
- "futures-io",
- "futures-util",
- "hashbrown 0.15.3",
- "hashlink",
- "indexmap 2.14.0",
- "log",
- "memchr",
- "once_cell",
- "percent-encoding",
- "serde",
- "sha2 0.10.9",
- "smallvec",
- "thiserror 2.0.20",
- "tokio",
- "tokio-stream",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "sqlx-macros"
-version = "0.8.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f4200e0fde19834956d4252347c12a083bdcb237d7a1a1446bffd8768417dce"
-dependencies = [
- "proc-macro2",
- "quote",
- "sqlx-core",
- "sqlx-macros-core",
- "syn 2.0.106",
-]
-
-[[package]]
-name = "sqlx-macros-core"
-version = "0.8.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "882ceaa29cade31beca7129b6beeb05737f44f82dbe2a9806ecea5a7093d00b7"
-dependencies = [
- "dotenvy",
- "either",
- "heck 0.5.0",
- "hex",
- "once_cell",
- "proc-macro2",
- "quote",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx-core",
- "sqlx-mysql",
- "syn 2.0.106",
- "tempfile",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "sqlx-mysql"
-version = "0.8.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0afdd3aa7a629683c2d750c2df343025545087081ab5942593a5288855b1b7a7"
-dependencies = [
- "atoi",
- "base64 0.22.1",
- "bitflags 2.9.0",
- "byteorder",
- "bytes",
- "crc",
- "digest 0.10.7",
- "dotenvy",
- "either",
- "futures-channel",
- "futures-core",
- "futures-io",
- "futures-util",
- "generic-array 0.14.7",
- "hex",
- "hkdf",
- "hmac 0.12.1",
- "itoa",
- "log",
- "md-5",
- "memchr",
- "once_cell",
- "percent-encoding",
- "rand 0.8.5",
- "rsa",
- "serde",
- "sha1 0.10.6",
- "sha2 0.10.9",
- "smallvec",
- "sqlx-core",
- "stringprep",
- "thiserror 2.0.20",
- "tracing",
- "whoami",
-]
-
-[[package]]
 name = "stable_deref_trait"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14042,17 +13474,6 @@ name = "strength_reduce"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
-
-[[package]]
-name = "stringprep"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4df3d392d81bd458a8a621b8bffbd2302a12ffe288a9d931670948749463b1"
-dependencies = [
- "unicode-bidi",
- "unicode-normalization",
- "unicode-properties",
-]
 
 [[package]]
 name = "stringslice"
@@ -15242,7 +14663,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
 dependencies = [
  "cfg-if",
- "rand 0.8.5",
  "static_assertions",
 ]
 
@@ -15362,12 +14782,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b844d17643ee918803943289730bec8aac480150456169e647ed0b576ba539"
 
 [[package]]
-name = "unicode-bidi"
-version = "0.3.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
-
-[[package]]
 name = "unicode-blocks"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15387,12 +14801,6 @@ checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
 dependencies = [
  "tinyvec",
 ]
-
-[[package]]
-name = "unicode-properties"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e70f2a8b45122e719eb623c01822704c4e0907e7e426a05927e1a1cfff5b75d0"
 
 [[package]]
 name = "unicode-segmentation"
@@ -15782,12 +15190,6 @@ checksum = "5428f8bf88ea5ddc08faddef2ac4a67e390b88186c703ce6dbd955e1c145aca5"
 dependencies = [
  "wit-bindgen 0.51.0",
 ]
-
-[[package]]
-name = "wasite"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8dad83b4f25e74f184f64c43b150b91efe7647395b42289f38e50566d82855b"
 
 [[package]]
 name = "wasix"
@@ -16318,17 +15720,6 @@ dependencies = [
  "env_home",
  "rustix 1.0.7",
  "winsafe",
-]
-
-[[package]]
-name = "whoami"
-version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6994d13118ab492c3c80c1f81928718159254c53c472bf9ce36f8dae4add02a7"
-dependencies = [
- "redox_syscall 0.5.12",
- "wasite",
- "web-sys",
 ]
 
 [[package]]

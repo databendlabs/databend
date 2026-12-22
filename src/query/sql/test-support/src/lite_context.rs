@@ -685,35 +685,6 @@ impl Catalog for DummyCatalog {
         unsupported("catalog::get_mv_definition")
     }
 
-    async fn create_dictionary(&self, _req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
-        unsupported("catalog::create_dictionary")
-    }
-
-    async fn drop_dictionary(
-        &self,
-        _dict_ident: dictionary_name_ident::DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>> {
-        unsupported("catalog::drop_dictionary")
-    }
-
-    async fn get_dictionary(
-        &self,
-        _req: dictionary_name_ident::DictionaryNameIdent,
-    ) -> Result<Option<GetDictionaryReply>> {
-        Ok(None)
-    }
-
-    async fn list_dictionaries(
-        &self,
-        _req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>> {
-        Ok(vec![])
-    }
-
-    async fn rename_dictionary(&self, _req: RenameDictionaryReq) -> Result<()> {
-        unsupported("catalog::rename_dictionary")
-    }
-
     async fn get_autoincrement_next_value(
         &self,
         _req: GetAutoIncrementNextValueReq,
@@ -955,7 +926,6 @@ impl LiteTableContext {
                     .await
                     .map_err(|err| ErrorCode::Internal(err.to_string()))?,
                 default_catalog: default_catalog_dyn,
-                external_catalogs: HashMap::<String, Arc<dyn Catalog>>::new(),
                 catalog_creators: HashMap::<CatalogType, Arc<dyn CatalogCreator>>::new(),
                 catalog_caches: Default::default(),
             });
@@ -1305,7 +1275,14 @@ impl LiteTableContext {
                 PolicyType::RowAccessPolicy,
                 &self.tenant,
                 policy.policy_id,
-                || async move { Ok(RawPolicyDef { body, args }) },
+                || async move {
+                    // Only a data mask has a compatible syntax.
+                    Ok(RawPolicyDef {
+                        body,
+                        args,
+                        strict: true,
+                    })
+                },
             )
             .await?;
 

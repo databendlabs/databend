@@ -15,10 +15,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Debug;
-use std::fmt::Display;
 use std::fmt::Formatter;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::Duration;
 
 use databend_base::uniq_id::GlobalUniq;
@@ -38,8 +36,6 @@ use databend_meta_client::DEFAULT_GRPC_MESSAGE_SIZE;
 use databend_meta_client::RpcClientConf;
 use databend_meta_client::RpcClientTlsConfig;
 use databend_meta_client::Secret;
-use serde::Deserialize;
-use serde::Serialize;
 
 pub use super::config::CacheConfig;
 pub use super::config::CacheStorageTypeConfig;
@@ -72,11 +68,6 @@ pub struct InnerConfig {
 
     // Storage backend config.
     pub storage: StorageConfig,
-
-    // external catalog config.
-    // - Later, catalog information SHOULD be kept in KV Service
-    // - currently only supports HIVE (via hive meta store)
-    pub catalogs: HashMap<String, CatalogConfig>,
 
     // Cache Config
     pub cache: CacheConfig,
@@ -193,7 +184,6 @@ impl Debug for InnerConfig {
             .field("log", &self.log)
             .field("meta", &self.meta)
             .field("storage", &self.storage)
-            .field("catalogs", &self.catalogs)
             .field("cache", &self.cache)
             .field("spill", &self.spill)
             .finish()
@@ -239,13 +229,6 @@ impl Default for QueryConfig {
 }
 
 impl QueryConfig {
-    pub fn to_rpc_client_tls_config(&self) -> RpcClientTlsConfig {
-        RpcClientTlsConfig {
-            rpc_tls_server_root_ca_cert: self.common.rpc_tls_query_server_root_ca_cert.clone(),
-            domain_name: self.common.rpc_tls_query_service_domain_name.clone(),
-        }
-    }
-
     /// Returns TLS config for use with `ConnectionFactory`.
     pub fn to_grpc_tls_config(&self) -> databend_common_grpc::RpcClientTlsConfig {
         databend_common_grpc::RpcClientTlsConfig {
@@ -335,102 +318,8 @@ impl MetaConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogConfig {
-    #[serde(rename = "type")]
-    pub ty: String,
-
-    #[serde(flatten)]
-    pub hive: CatalogHiveConfig,
-}
-
-impl CatalogConfig {
-    pub fn validate(&self) -> Result<()> {
-        match self.ty.as_str() {
-            "hive" => self.hive.validate(),
-            ty => Err(ErrorCode::CatalogNotSupported(format!(
-                "got unsupported catalog type in config: {}",
-                ty
-            ))),
-        }
-    }
-}
-
-impl Default for CatalogConfig {
-    fn default() -> Self {
-        Self {
-            ty: "hive".to_string(),
-            hive: CatalogHiveConfig::default(),
-        }
-    }
-}
-
-// TODO: add compat protocol support
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ThriftProtocol {
-    Binary,
-}
-
-impl FromStr for ThriftProtocol {
-    type Err = ErrorCode;
-
-    fn from_str(s: &str) -> Result<ThriftProtocol> {
-        let s = s.to_lowercase();
-        match s.as_str() {
-            "binary" => Ok(ThriftProtocol::Binary),
-            _ => Err(ErrorCode::StorageOther("invalid thrift protocol spec")),
-        }
-    }
-}
-
-impl Display for ThriftProtocol {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        match self {
-            Self::Binary => write!(f, "binary"),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CatalogHiveConfig {
-    #[serde(rename = "address")]
-    pub metastore_address: String,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    pub meta_store_address: Option<String>,
-
-    pub protocol: String,
-}
-
-impl CatalogHiveConfig {
-    pub fn validate(&self) -> Result<()> {
-        if self.meta_store_address.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`meta_store_address` is deprecated, please use `address` instead",
-            ));
-        }
-
-        // Keep the same behavior as before: validate thrift protocol spec.
-        self.protocol.parse::<ThriftProtocol>()?;
-
-        Ok(())
-    }
-}
-
-impl Default for CatalogHiveConfig {
-    fn default() -> Self {
-        Self {
-            metastore_address: "127.0.0.1:9083".to_string(),
-            meta_store_address: None,
-            protocol: ThriftProtocol::Binary.to_string(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpillConfig {
-    pub(crate) local_writable_root: Option<String>,
     pub(crate) path: String,
 
     /// Ratio of the reserve of the disk space.
@@ -449,14 +338,6 @@ pub struct SpillConfig {
     /// bytes limit).
     pub sort_spilling_disk_quota_ratio: u64,
 
-    /// Maximum percentage of the global local spill quota that materialized
-    /// CTE execution may use for one query.
-    pub materialized_cte_spilling_disk_quota_ratio: u64,
-
-    /// Maximum percentage of the global local spill quota that window
-    /// partitioners may use for one query.
-    pub window_partition_spilling_disk_quota_ratio: u64,
-
     /// Maximum percentage of the global local spill quota that HTTP
     /// result-set spilling may use for one query.
     pub result_set_spilling_disk_quota_ratio: u64,
@@ -474,10 +355,6 @@ impl SpillConfig {
 
         if !self.path.is_empty() {
             return Some(self.path.clone().into());
-        }
-
-        if let Some(root) = &self.local_writable_root {
-            return Some(PathBuf::from(root).join("temp/_query_spill"));
         }
 
         None
@@ -511,16 +388,6 @@ impl SpillConfig {
         self.quota_bytes_from_ratio(self.sort_spilling_disk_quota_ratio)
     }
 
-    /// Per-query quota for materialized CTE execution.
-    pub fn materialized_cte_spill_bytes_limit(&self) -> usize {
-        self.quota_bytes_from_ratio(self.materialized_cte_spilling_disk_quota_ratio)
-    }
-
-    /// Per-query quota for window partitioners.
-    pub fn window_partition_spill_bytes_limit(&self) -> usize {
-        self.quota_bytes_from_ratio(self.window_partition_spilling_disk_quota_ratio)
-    }
-
     /// Per-query quota for HTTP result-set spilling.
     pub fn result_set_spill_bytes_limit(&self) -> usize {
         self.quota_bytes_from_ratio(self.result_set_spilling_disk_quota_ratio)
@@ -528,15 +395,12 @@ impl SpillConfig {
 
     pub fn new_for_test(path: String, reserved_disk_ratio: f64, global_bytes_limit: u64) -> Self {
         Self {
-            local_writable_root: None,
             path,
             reserved_disk_ratio: OrderedFloat(reserved_disk_ratio),
             global_bytes_limit,
             storage_params: None,
             // Use the same defaults as the external config.
             sort_spilling_disk_quota_ratio: 60,
-            materialized_cte_spilling_disk_quota_ratio: 60,
-            window_partition_spilling_disk_quota_ratio: 60,
             // TODO: keep 0 to avoid deleting local result-set spill dir before HTTP pagination finishes.
             result_set_spilling_disk_quota_ratio: 0,
             buffer_pool_workers: 2,
@@ -547,14 +411,11 @@ impl SpillConfig {
 impl Default for SpillConfig {
     fn default() -> Self {
         Self {
-            local_writable_root: None,
             path: "".to_string(),
             reserved_disk_ratio: OrderedFloat(0.1),
             global_bytes_limit: u64::MAX,
             storage_params: None,
             sort_spilling_disk_quota_ratio: 60,
-            materialized_cte_spilling_disk_quota_ratio: 60,
-            window_partition_spilling_disk_quota_ratio: 60,
             // TODO: keep 0 to avoid deleting local result-set spill dir before HTTP pagination finishes.
             result_set_spilling_disk_quota_ratio: 0,
             buffer_pool_workers: 2,

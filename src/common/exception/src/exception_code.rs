@@ -352,8 +352,6 @@ build_exceptions! {
     UnclusteredTable(1118, "55000"),
     /// Unmatch mask policy return type
     UnmatchMaskPolicyReturnType(1121, "22000"),
-    /// Empty share endpoint config
-    EmptyShareEndpointConfig(1130),
     /// Unknown row policy
     UnknownRowAccessPolicy(1131, "42704"),
     /// Alter Table error
@@ -699,13 +697,11 @@ build_exceptions! {
     /// Storage other error
     StorageOther(4000, "58000"),
 
-    // Dictionary Errors [3113-3115]
+    // Dictionary Errors [3113-3114]
     /// Dictionary already exists
     DictionaryAlreadyExists(3113, "42000"),
     /// Unknown dictionary
     UnknownDictionary(3114, "42704"),
-    /// Dictionary source error
-    DictionarySourceError(3115, "HV000"),
 
     // Workload Management Errors [3140-3143]
     /// Invalid workload

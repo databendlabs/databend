@@ -17,13 +17,13 @@ query T
 explain select count(distinct i64) from t
 ----
 AggregateFinal
-├── output columns: [count(_1) (#4)]
+├── output columns: [count(DISTINCT i64) (#4)]
 ├── group by: []
-├── aggregate functions: [count()]
+├── aggregate functions: [count(i64)]
 ├── estimated rows: 1.00
 └── AggregatePartial
     ├── group by: []
-    ├── aggregate functions: [count()]
+    ├── aggregate functions: [count(i64)]
     ├── estimated rows: 1.00
     └── AggregateFinal
         ├── output columns: [t.i64 (#1)]
@@ -100,6 +100,34 @@ digraph {
 
 query T
 settings (max_threads = 2) explain pipeline select count() from (select i32 from t group by i32)
+----
+digraph {
+    0 [ label = "PartitionStreamSource" ]
+    1 [ label = "AsyncReadDataTransform" ]
+    2 [ label = "DeserializeDataTransform" ]
+    3 [ label = "CountDistinctRoute" ]
+    4 [ label = "Resize" ]
+    5 [ label = "CountDistinctBuild" ]
+    6 [ label = "CountDistinctBuild" ]
+    7 [ label = "Resize" ]
+    8 [ label = "CountDistinctSum" ]
+    9 [ label = "CompoundBlockOperator(Project)" ]
+    0 -> 1 [ label = "" ]
+    1 -> 2 [ label = "" ]
+    2 -> 3 [ label = "" ]
+    3 -> 4 [ label = "" ]
+    4 -> 5 [ label = "from: 0, to: 0" ]
+    4 -> 6 [ label = "from: 1, to: 0" ]
+    5 -> 7 [ label = "from: 0, to: 0" ]
+    6 -> 7 [ label = "from: 0, to: 1" ]
+    7 -> 8 [ label = "" ]
+    8 -> 9 [ label = "" ]
+}
+
+# COUNT(*) and COUNT(x) next to COUNT(DISTINCT) are split into a count of the rows of each key
+# and their sum. The streams count those rows as they route the keys.
+query T
+settings (max_threads = 2) explain pipeline select count(i32), count(), count(distinct i64) from t
 ----
 digraph {
     0 [ label = "PartitionStreamSource" ]

@@ -19,8 +19,8 @@ use databend_common_exception::Result;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_sql::plans::UseWarehousePlan;
-use databend_enterprise_resources_management::ResourcesManagement;
 
+use crate::ee_features::ResourcesManagement;
 use crate::interpreters::Interpreter;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;

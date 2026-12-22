@@ -342,17 +342,11 @@ fn test_date_and_timestamp_clamp_to_minimum() {
         assert_eq!(clamped, expected);
         let encoded = value.to_le_bytes();
         let mut scalar_builder = ColumnBuilder::with_capacity(&DataType::Timestamp, 1);
-        let mut batch_builder = ColumnBuilder::with_capacity(&DataType::Timestamp, 1);
         scalar_builder.push_binary(&mut encoded.as_slice()).unwrap();
-        batch_builder
-            .push_fix_len_binaries(&encoded, size_of::<i64>(), 1)
-            .unwrap();
-        for column in [scalar_builder.build(), batch_builder.build()] {
-            let Column::Timestamp(values) = column else {
-                panic!("expected timestamp column");
-            };
-            assert_eq!(values.as_slice(), &[expected]);
-        }
+        let Column::Timestamp(values) = scalar_builder.build() else {
+            panic!("expected timestamp column");
+        };
+        assert_eq!(values.as_slice(), &[expected]);
     }
 }
 

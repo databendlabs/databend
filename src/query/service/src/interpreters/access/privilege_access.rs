@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
@@ -25,7 +26,6 @@ use databend_common_catalog::table::Table;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_management::RoleApi;
 use databend_common_management::WarehouseInfo;
 use databend_common_meta_api::DatamaskApi;
 use databend_common_meta_api::RowAccessPolicyApi;
@@ -48,9 +48,12 @@ use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_settings::is_rbac_upgrade_setting;
 use databend_common_sql::DefinitionScope;
+use databend_common_sql::IndexType;
+use databend_common_sql::Metadata;
 use databend_common_sql::Planner;
 use databend_common_sql::binder::MutationType;
 use databend_common_sql::plans::AlterSharePlanAction;
+use databend_common_sql::plans::CreateStreamPlan;
 use databend_common_sql::plans::InsertInputSource;
 use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::ModifyColumnAction;
@@ -60,12 +63,12 @@ use databend_common_sql::plans::RewriteKind;
 use databend_common_sql::plans::SetScalarsOrQuery;
 use databend_common_sql::plans::ShareGrantObject;
 use databend_common_sql::plans::TagSetObject;
+use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::MGET_OWNERSHIP_BATCH_SIZE;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_resources_management::ResourcesManagement;
-use databend_meta_client::types::SeqV;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_STORAGE_PREFIX;
 use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
@@ -73,6 +76,7 @@ use fastrace::Span;
 use fastrace::future::FutureExt;
 use parking_lot::Mutex;
 
+use crate::ee_features::ResourcesManagement;
 use crate::history_tables::session::get_history_log_user;
 use crate::interpreters::access::AccessChecker;
 use crate::meta_service_error;
@@ -159,17 +163,16 @@ impl QueryAccessCache {
     }
 }
 
-/// A table referenced by a query whose explicit SELECT grants did not match. It is authorized
-/// only if the current roles own the table or its database.
-struct PendingSelectOwnership<'a> {
+/// A table whose explicit grants did not match; check table or database ownership.
+struct PendingOwnership<'a> {
     catalog_name: &'a str,
-    db_name: &'a str,
-    table_name: &'a str,
+    db_name: Cow<'a, str>,
+    table_name: Cow<'a, str>,
     db_id: u64,
     table_id: u64,
 }
 
-impl PendingSelectOwnership<'_> {
+impl PendingOwnership<'_> {
     fn table_owner(&self) -> OwnershipObject {
         OwnershipObject::Table {
             catalog_name: self.catalog_name.to_string(),
@@ -267,11 +270,6 @@ async fn load_ownership_checks(
         }
     }
     Ok(checks)
-}
-
-enum ObjectId {
-    Database(u64),
-    Table(u64, u64),
 }
 
 // table functions that need `Super` privilege
@@ -553,30 +551,58 @@ impl PrivilegeAccess {
         Ok(())
     }
 
-    async fn get_role_names_and_ownerships(
+    /// SHOW can reuse the ownership listing after a database-owner miss. USE cannot.
+    async fn check_db_tb_ownership(
         &self,
-        tenant: &Tenant,
-    ) -> Result<(Vec<String>, Vec<SeqV<OwnershipInfo>>)> {
-        let roles = self.ctx.get_all_effective_roles().await?;
-        let roles_name = roles
-            .iter()
-            .map(|role| role.name.to_string())
-            .collect::<Vec<_>>();
-
-        if roles_name
-            .iter()
-            .any(|role_name| role_name == BUILTIN_ROLE_ACCOUNT_ADMIN)
-        {
-            return Ok((roles_name, Vec::new()));
+        identity: &str,
+        catalog: &str,
+        database: &str,
+        db_id: u64,
+        check_db_first: bool,
+    ) -> Result<()> {
+        let roles: HashSet<_> = self
+            .ctx
+            .get_all_effective_roles()
+            .await?
+            .into_iter()
+            .map(|role| role.name)
+            .collect();
+        if roles.contains(BUILTIN_ROLE_ACCOUNT_ADMIN) {
+            return Ok(());
         }
 
-        let user_api = UserApiProvider::instance();
-        let ownerships = user_api
-            .role_api(tenant)
-            .list_ownerships()
-            .await
-            .map_err(meta_service_error)?;
-        Ok((roles_name, ownerships))
+        if check_db_first && !self.ctx.ownerships_listed() {
+            let object = OwnershipObject::Database {
+                catalog_name: catalog.to_string(),
+                db_id,
+            };
+            let owners = UserApiProvider::instance()
+                .mget_ownerships(&self.ctx.get_tenant(), &[object])
+                .await?;
+            if owners
+                .into_iter()
+                .flatten()
+                .any(|o| roles.contains(&o.role))
+            {
+                return Ok(());
+            }
+        }
+
+        let ownerships = self.ctx.list_ownerships().await?;
+        if ownerships.iter().any(|owner| {
+            matches!(
+                &owner.object,
+                OwnershipObject::Database { catalog_name, db_id: id }
+                    | OwnershipObject::Table { catalog_name, db_id: id, .. }
+                    if catalog_name == catalog && *id == db_id
+            ) && roles.contains(&owner.role)
+        }) {
+            return Ok(());
+        }
+        Err(ErrorCode::PermissionDenied(format!(
+            "Permission denied: User {} does not have the required privileges for database '{}'",
+            identity, database
+        )))
     }
 
     async fn validate_db_access(
@@ -610,15 +636,8 @@ impl PrivilegeAccess {
                 return Ok(());
             }
             Err(_err) => {
-                match self
-                    .convert_to_id(&tenant, &catalog, db_name, None, false)
-                    .await
-                {
-                    Ok(obj) => {
-                        let (db_id, _) = match obj {
-                            ObjectId::Table(db_id, table_id) => (db_id, Some(table_id)),
-                            ObjectId::Database(db_id) => (db_id, None),
-                        };
+                match self.get_database_id(&tenant, &catalog, db_name).await {
+                    Ok(db_id) => {
                         if let Err(err) = self
                             .validate_access(
                                 &GrantObject::DatabaseById(catalog_name.to_string(), db_id),
@@ -750,27 +769,22 @@ impl PrivilegeAccess {
                     Ok(_) => return Ok(()),
                     Err(_err) => {
                         match self
-                            .convert_to_id(
+                            .resolve_table_ids(
                                 &tenant,
                                 &catalog,
                                 db_name,
-                                Some(table_name),
+                                table_name,
                                 disable_table_info_refresh,
                             )
                             .await
                         {
-                            Ok(obj) => {
-                                let (db_id, table_id) = match obj {
-                                    ObjectId::Table(db_id, table_id) => (db_id, Some(table_id)),
-                                    ObjectId::Database(db_id) => (db_id, None),
-                                };
-                                // Note: validate_table_access is not used for validate Create Table privilege
+                            Ok((db_id, table_id)) => {
                                 if let Err(err) = self
                                     .validate_access(
                                         &GrantObject::TableById(
                                             catalog_name.to_string(),
                                             db_id,
-                                            table_id.unwrap(),
+                                            table_id,
                                         ),
                                         privilege,
                                         false,
@@ -834,7 +848,7 @@ impl PrivilegeAccess {
     ///
     /// Returns the resolved `(db_id, table_id)` when no explicit grant matched, so the caller can
     /// batch the ownership fallback of all such tables with
-    /// [`Self::validate_table_select_ownership`].
+    /// [`Self::validate_table_ownership`].
     #[fastrace::trace(name = "Access.SelectTable")]
     async fn check_table_select_grants(
         &self,
@@ -905,23 +919,26 @@ impl PrivilegeAccess {
             .ctx
             .get_table(catalog_name, db_name, table_name)
             .await?;
-        let db_id = match self.ctx.get_resolved_database_id(catalog_name, db_name) {
-            Some(id) => id,
+        Ok((
+            self.bound_database_id(catalog_name, db_name).await?,
+            table.get_id(),
+        ))
+    }
+
+    async fn bound_database_id(&self, catalog_name: &str, db_name: &str) -> Result<u64> {
+        match self.ctx.get_resolved_database_id(catalog_name, db_name) {
+            Some(id) => Ok(id),
             None => {
                 let catalog = self.ctx.get_catalog(catalog_name).await?;
                 self.get_database_id(&self.ctx.get_tenant(), &catalog, db_name)
-                    .await?
+                    .await
             }
-        };
-        Ok((db_id, table.get_id()))
+        }
     }
 
     /// Fetches, in batches, the table and database ownerships that
-    /// [`Self::validate_table_select_ownership`] will consult for `pending`.
-    async fn prefetch_select_ownerships(
-        &self,
-        pending: &[PendingSelectOwnership<'_>],
-    ) -> Result<()> {
+    /// [`Self::validate_table_ownership`] will consult for `pending`.
+    async fn prefetch_select_ownerships(&self, pending: &[PendingOwnership<'_>]) -> Result<()> {
         let session = self.ctx.get_current_session();
 
         let mut seen = HashSet::new();
@@ -954,21 +971,21 @@ impl PrivilegeAccess {
         Ok(())
     }
 
-    /// Authorizes SELECT on a table whose explicit grants did not match, by ownership of the
-    /// table or its database.
-    async fn validate_table_select_ownership(
+    /// Authorizes `privilege` on a table whose explicit grants did not match, by ownership of
+    /// the table or its database.
+    async fn validate_table_ownership(
         &self,
-        table: &PendingSelectOwnership<'_>,
+        table: &PendingOwnership<'_>,
+        privilege: UserPrivilegeType,
     ) -> Result<()> {
-        let PendingSelectOwnership {
+        let PendingOwnership {
             catalog_name,
-            db_name,
-            table_name,
+            ref db_name,
+            ref table_name,
             db_id,
             table_id,
         } = *table;
         let session = self.ctx.get_current_session();
-        let privilege = UserPrivilegeType::Select;
         let id_object = GrantObject::TableById(catalog_name.to_string(), db_id, table_id);
         if self
             .has_ownership(&session, &id_object, false, false)
@@ -994,6 +1011,245 @@ impl PrivilegeAccess {
             current_user.identity().display(),
             roles_name,
         )))
+    }
+
+    /// Checks the grants on a table that a statement resolves by ID, such as the base table of a
+    /// stream or materialized view: grants by ID first, then legacy grants by name. `names`
+    /// resolves the current database and table names only when no grant by ID matches.
+    ///
+    /// Returns the table when no grant matched: ownership decides, see
+    /// [`Self::validate_table_ownership`].
+    async fn check_table_grants_by_id<'a, F, Fut>(
+        &self,
+        catalog_name: &'a str,
+        db_id: u64,
+        table_id: u64,
+        privilege: UserPrivilegeType,
+        names: F,
+    ) -> Result<Option<PendingOwnership<'a>>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(String, String)>>,
+    {
+        let session = self.ctx.get_current_session();
+        let id_object = GrantObject::TableById(catalog_name.to_string(), db_id, table_id);
+        if session.has_privilege(&id_object, privilege, false).await? {
+            return Ok(None);
+        }
+        let (db_name, table_name) = names().await?;
+        let name_object = GrantObject::Table(
+            catalog_name.to_string(),
+            db_name.clone(),
+            table_name.clone(),
+        );
+        if session
+            .has_privilege(&name_object, privilege, false)
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(PendingOwnership {
+            catalog_name,
+            db_id,
+            table_id,
+            db_name: db_name.into(),
+            table_name: table_name.into(),
+        }))
+    }
+
+    /// Checks `privilege` on a table that a statement resolves by ID: grants, then ownership.
+    async fn validate_table_access_by_id<F, Fut>(
+        &self,
+        catalog_name: &str,
+        db_id: u64,
+        table_id: u64,
+        privilege: UserPrivilegeType,
+        names: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(String, String)>>,
+    {
+        if let Some(table) = self
+            .check_table_grants_by_id(catalog_name, db_id, table_id, privilege, names)
+            .await?
+        {
+            self.validate_table_ownership(&table, privilege).await?;
+        }
+        Ok(())
+    }
+
+    /// Reading a stream reads its base table, so it needs SELECT on that table too: the table the
+    /// stream records by ID, whatever its current name.
+    async fn check_stream_source_grants<'a>(
+        &self,
+        catalog_name: &'a str,
+        stream: &dyn Table,
+    ) -> Result<Option<PendingOwnership<'a>>> {
+        let stream = StreamTable::try_from_table(stream)?;
+        let catalog = self.ctx.get_catalog(catalog_name).await?;
+        let table_id = stream.source_table_id()?;
+        let db_id = stream.source_database_id(catalog.as_ref()).await?;
+        self.check_table_grants_by_id(
+            catalog_name,
+            db_id,
+            table_id,
+            UserPrivilegeType::Select,
+            || async {
+                // The binder read these names when it bound the stream to its base table.
+                if let Some((db_name, table_name)) = stream.bound_source_name() {
+                    return Ok((db_name.to_string(), table_name.to_string()));
+                }
+                let db_name = stream
+                    .source_database_name(catalog.as_ref(), &self.ctx.get_tenant())
+                    .await?;
+                let table_name = stream.source_table_name(catalog.as_ref()).await?;
+                Ok((db_name, table_name))
+            },
+        )
+        .await
+    }
+
+    /// CREATE STREAM reads its base table and, when change tracking is off, turns it on. Check
+    /// the table this query has resolved, the one the stream handler then uses: SELECT, plus
+    /// ALTER to turn change tracking on, as `ALTER TABLE ... SET OPTIONS` requires.
+    async fn validate_create_stream_source_access(&self, plan: &CreateStreamPlan) -> Result<()> {
+        let catalog_name = plan.catalog.as_str();
+        let db_name = plan.table_database.as_str();
+        let table_name = plan.table_name.as_str();
+        let source = self
+            .ctx
+            .get_table(catalog_name, db_name, table_name)
+            .await?;
+        // The stream handler rejects sources that are not FUSE tables.
+        let Ok(fuse_table) = FuseTable::try_from_table(source.as_ref()) else {
+            return Ok(());
+        };
+        // The handler also rejects temporary tables, which have no persistent grants.
+        if source.is_temp() {
+            return Ok(());
+        }
+        // A shared table is read-only: the stream handler refuses to turn change tracking on.
+        let privileges: &[UserPrivilegeType] =
+            if !fuse_table.change_tracking_enabled() && !source.get_table_info().is_shared() {
+                &[UserPrivilegeType::Select, UserPrivilegeType::Alter]
+            } else {
+                &[UserPrivilegeType::Select]
+            };
+        let db_id = self.bound_database_id(catalog_name, db_name).await?;
+        for &privilege in privileges {
+            // `default.system_history` only supports SELECT and DROP. Its tables are created
+            // without change tracking, and turning it on needs ALTER: CREATE STREAM on them fails
+            // rather than alter a sensitive system table.
+            self.access_system_history(Some(catalog_name), Some(db_name), None, privilege)?;
+            self.validate_table_access_by_id(
+                catalog_name,
+                db_id,
+                source.get_id(),
+                privilege,
+                || async { Ok((db_name.to_string(), table_name.to_string())) },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Checks the privileges to read what `metadata` binds: SELECT on each table, READ on each
+    /// stage, and for a stream also SELECT on its base table. `skip_table` is the table that a DML
+    /// statement writes, which the statement checks itself.
+    async fn validate_read_tables(
+        &self,
+        metadata: &Metadata,
+        rewrite_kind: Option<&RewriteKind>,
+        skip_table: Option<IndexType>,
+    ) -> Result<()> {
+        // A table bound several times (self join, UNION ALL) is checked once.
+        let mut checked_tables = HashSet::new();
+        let mut pending_ownerships = Vec::new();
+        let mut streams = Vec::new();
+
+        for table in metadata.tables() {
+            if Some(table.index()) == skip_table {
+                continue;
+            }
+            let catalog_table = table.table();
+            if table.is_source_of_stage() {
+                match catalog_table.get_data_source_info() {
+                    DataSourceInfo::StageSource(stage_info) => {
+                        self.validate_stage_access(&stage_info.stage_info, UserPrivilegeType::Read)
+                            .await?;
+                    }
+                    DataSourceInfo::ParquetSource(stage_info) => {
+                        self.validate_stage_access(&stage_info.stage_info, UserPrivilegeType::Read)
+                            .await?;
+                    }
+                    DataSourceInfo::ORCSource(stage_info) => {
+                        self.validate_stage_access(
+                            &stage_info.stage_table_info.stage_info,
+                            UserPrivilegeType::Read,
+                        )
+                        .await?;
+                    }
+                    DataSourceInfo::TableSource(_) | DataSourceInfo::ResultScanSource(_) => {}
+                }
+                // Stage reads require READ on the stage, not SELECT on a table function.
+                continue;
+            }
+            // SHOW TAGS prints every column of system.tags and requires SUPER, checked above:
+            // reading the table in its filter shows nothing more.
+            let is_show_tags_table = matches!(rewrite_kind, Some(RewriteKind::ShowTags))
+                && table.catalog() == CATALOG_DEFAULT
+                && table.database() == "system"
+                && table.name() == "tags";
+            if is_show_tags_table || table.is_source_of_view() || catalog_table.is_temp() {
+                continue;
+            }
+
+            let catalog_name = table.catalog();
+            let db_name = table.database();
+            let table_name = table.name();
+            let bound_table_id = catalog_table.get_id();
+            if !checked_tables.insert((catalog_name, db_name, table_name, bound_table_id)) {
+                continue;
+            }
+            if let Some((db_id, table_id)) = self
+                .check_table_select_grants(catalog_name, db_name, table_name)
+                .await?
+            {
+                pending_ownerships.push(PendingOwnership {
+                    catalog_name,
+                    db_name: db_name.into(),
+                    table_name: table_name.into(),
+                    db_id,
+                    table_id,
+                });
+            }
+            if catalog_table.is_stream() {
+                streams.push((catalog_name, catalog_table));
+            }
+        }
+
+        for (catalog_name, stream) in streams {
+            if let Some(source) = self
+                .check_stream_source_grants(catalog_name, stream.as_ref())
+                .await?
+            {
+                pending_ownerships.push(source);
+            }
+        }
+
+        // Ownership is only a fallback for tables without a matching grant. Read it for
+        // all of them at once instead of up to two Meta lookups per table.
+        if !pending_ownerships.is_empty() {
+            self.prefetch_select_ownerships(&pending_ownerships)
+                .in_span(Span::enter_with_local_parent("Access.OwnershipPrefetch"))
+                .await?;
+        }
+        for table in &pending_ownerships {
+            self.validate_table_ownership(table, UserPrivilegeType::Select)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn validate_mv_source_access(&self, mv_table: &dyn Table) -> Result<()> {
@@ -1030,38 +1286,23 @@ impl PrivilegeAccess {
             })?
             .parse::<u64>()?;
 
-        // Current grants and ownership are ID-based. Avoid resolving names on the common path;
-        // only fall back to names for compatibility with legacy grants.
-        match self
-            .validate_access(
-                &GrantObject::TableById(CATALOG_DEFAULT.to_string(), source_db_id, source_table_id),
-                UserPrivilegeType::Select,
-                false,
-                false,
-            )
-            .await
-        {
-            Ok(()) => return Ok(()),
-            Err(err) if err.code() == ErrorCode::PERMISSION_DENIED => {}
-            Err(err) => return Err(err),
-        }
-
-        let source_db_name = source_catalog.get_db_name_by_id(source_db_id).await?;
-        let source_table_name = source_catalog
-            .get_table_name_by_id(source_table_id)
-            .await?
-            .ok_or_else(|| {
-                ErrorCode::InvalidMaterializedView(format!(
-                    "source table id {source_table_id} does not have a current name"
-                ))
-            })?;
-        self.validate_table_access(
+        self.validate_table_access_by_id(
             CATALOG_DEFAULT,
-            &source_db_name,
-            &source_table_name,
+            source_db_id,
+            source_table_id,
             UserPrivilegeType::Select,
-            false,
-            false,
+            || async {
+                let db_name = source_catalog.get_db_name_by_id(source_db_id).await?;
+                let table_name = source_catalog
+                    .get_table_name_by_id(source_table_id)
+                    .await?
+                    .ok_or_else(|| {
+                        ErrorCode::InvalidMaterializedView(format!(
+                            "source table id {source_table_id} does not have a current name"
+                        ))
+                    })?;
+                Ok((db_name, table_name))
+            },
         )
         .await
     }
@@ -1188,10 +1429,10 @@ impl PrivilegeAccess {
             Ok(()) => Ok(()),
             Err(err) if err.code() == ErrorCode::PERMISSION_DENIED => {
                 match self
-                    .convert_to_id(&tenant, &catalog, db_name, Some(table_name), false)
+                    .resolve_table_ids(&tenant, &catalog, db_name, table_name, false)
                     .await
                 {
-                    Ok(ObjectId::Table(db_id, table_id)) => {
+                    Ok((db_id, table_id)) => {
                         match self
                             .validate_access(
                                 &GrantObject::TableById(catalog_name.to_string(), db_id, table_id),
@@ -1225,7 +1466,6 @@ impl PrivilegeAccess {
                             Err(err) => Err(err),
                         }
                     }
-                    Ok(ObjectId::Database(_)) => unreachable!("table name is provided"),
                     Err(err) => Err(err.add_message("error on validating table index access")),
                 }
             }
@@ -1940,30 +2180,6 @@ impl PrivilegeAccess {
         }
     }
 
-    async fn convert_to_id(
-        &self,
-        tenant: &Tenant,
-        catalog: &Arc<dyn Catalog>,
-        database_name: &str,
-        table_name: Option<&str>,
-        disable_table_info_refresh: bool,
-    ) -> Result<ObjectId> {
-        if let Some(table_name) = table_name {
-            let (db_id, table_id) = self
-                .resolve_table_ids(
-                    tenant,
-                    catalog,
-                    database_name,
-                    table_name,
-                    disable_table_info_refresh,
-                )
-                .await?;
-            return Ok(ObjectId::Table(db_id, table_id));
-        }
-        let db_id = self.get_database_id(tenant, catalog, database_name).await?;
-        Ok(ObjectId::Database(db_id))
-    }
-
     async fn resolve_table_ids(
         &self,
         tenant: &Tenant,
@@ -2073,28 +2289,17 @@ impl AccessChecker for PrivilegeAccess {
                 match rewrite_kind {
                     // Check the SHOW target here, then check every user-supplied reference below.
                     Some(RewriteKind::ShowTables(catalog, database)) => {
-                        let clg = self.ctx.get_catalog(catalog).await?;
-                        let (show_db_id, table_id) = match self.convert_to_id(&tenant, &clg, database, None, false).await? {
-                            ObjectId::Table(db_id, table_id) => { (db_id, Some(table_id)) }
-                            ObjectId::Database(db_id) => { (db_id, None) }
-                        };
-
-                        if !has_priv(&tenant, database, None, show_db_id, table_id, grant_set, false).await? {
-                            let (roles_name, ownerships) =
-                                self.get_role_names_and_ownerships(&tenant).await?;
-                            check_db_tb_ownership_access(&identity, catalog, database, show_db_id, &ownerships, &roles_name)?;
+                        let ctl = self.ctx.get_catalog(catalog).await?;
+                        let db_id = self.get_database_id(&tenant, &ctl, database).await?;
+                        if !has_priv(&tenant, database, None, db_id, None, grant_set, false).await? {
+                            self.check_db_tb_ownership(&identity, catalog, database, db_id, true).await?;
                         }
                     }
                     Some(RewriteKind::ShowStreams(database)) => {
                         let ctl = self.ctx.get_catalog(&ctl_name).await?;
-                        let (show_db_id, table_id) = match self.convert_to_id(&tenant, &ctl, database, None, false).await? {
-                            ObjectId::Table(db_id, table_id) => { (db_id, Some(table_id)) }
-                            ObjectId::Database(db_id) => { (db_id, None) }
-                        };
-                        if !has_priv(&tenant, database, None, show_db_id, table_id, grant_set, true).await? {
-                            let (roles_name, ownerships) =
-                                self.get_role_names_and_ownerships(&tenant).await?;
-                            check_db_tb_ownership_access(&identity, &ctl_name, database, show_db_id, &ownerships, &roles_name)?;
+                        let db_id = self.get_database_id(&tenant, &ctl, database).await?;
+                        if !has_priv(&tenant, database, None, db_id, None, grant_set, true).await? {
+                            self.check_db_tb_ownership(&identity, &ctl_name, database, db_id, true).await?;
                         }
                     }
                     Some(RewriteKind::ShowColumns(catalog_name, database, table)) => {
@@ -2104,11 +2309,8 @@ impl AccessChecker for PrivilegeAccess {
                             && !self.has_ownership(&session, &GrantObject::Database(catalog_name.clone(), database.clone()), false, false).await?
                         {
                             let catalog = self.ctx.get_catalog(catalog_name).await?;
-                            let (db_id, table_id) = match self.convert_to_id(&tenant, &catalog, database, Some(table), false).await? {
-                                ObjectId::Table(db_id, table_id) => { (db_id, Some(table_id)) }
-                                ObjectId::Database(db_id) => { (db_id, None) }
-                            };
-                            if !has_priv(&tenant, database, Some(table), db_id, table_id, grant_set, false).await? {
+                            let (db_id, table_id) = self.resolve_table_ids(&tenant, &catalog, database, table, false).await?;
+                            if !has_priv(&tenant, database, Some(table), db_id, Some(table_id), grant_set, false).await? {
                                 return Err(ErrorCode::PermissionDenied(format!(
                                     "Permission denied: User {} does not have the required privileges for table '{}.{}'",
                                     identity, database, table
@@ -2144,62 +2346,7 @@ impl AccessChecker for PrivilegeAccess {
                 }
 
                 let metadata = metadata.read().clone();
-                // A table bound several times (self join, UNION ALL) is checked once.
-                let mut checked_tables = HashSet::new();
-                let mut pending_ownerships = Vec::new();
-
-                for table in metadata.tables() {
-                    if table.is_source_of_stage() {
-                        match table.table().get_data_source_info() {
-                            DataSourceInfo::StageSource(stage_info) => {
-                                self.validate_stage_access(&stage_info.stage_info, UserPrivilegeType::Read).await?;
-                            }
-                            DataSourceInfo::ParquetSource(stage_info) => {
-                                self.validate_stage_access(&stage_info.stage_info, UserPrivilegeType::Read).await?;
-                            }
-                            DataSourceInfo::ORCSource(stage_info) => {
-                                self.validate_stage_access(&stage_info.stage_table_info.stage_info, UserPrivilegeType::Read).await?;
-                            }
-                            DataSourceInfo::TableSource(_) | DataSourceInfo::ResultScanSource(_) => {}
-                        }
-                    }
-                    // SHOW TAGS prints every column of system.tags and requires SUPER, checked above:
-                    // reading the table in its filter shows nothing more.
-                    let is_show_tags_table = matches!(rewrite_kind, Some(RewriteKind::ShowTags))
-                        && table.catalog() == CATALOG_DEFAULT
-                        && table.database() == "system"
-                        && table.name() == "tags";
-                    if is_show_tags_table || table.is_source_of_view() || table.table().is_temp() {
-                        continue;
-                    }
-
-                    let catalog_name = table.catalog();
-                    // like this sql: copy into t from (select * from @s3); will bind a mock table with name `system.read_parquet(s3)`
-                    // this is no means to check table `system.read_parquet(s3)` privilege
-                    if !table.is_source_of_stage() {
-                        let catalog_table = table.table();
-                        let db_name = table.database();
-                        let table_name = table.name();
-                        let bound_table_id = catalog_table.get_id();
-                        if !checked_tables.insert((catalog_name, db_name, table_name, bound_table_id)) {
-                            continue;
-                        }
-                        if let Some((db_id, table_id)) = self.check_table_select_grants(catalog_name, db_name, table_name).await? {
-                            pending_ownerships.push(PendingSelectOwnership { catalog_name, db_name, table_name, db_id, table_id });
-                        }
-                    }
-                }
-
-                // Ownership is only a fallback for tables without a matching grant. Read it for
-                // all of them at once instead of up to two Meta lookups per table.
-                if !pending_ownerships.is_empty() {
-                    self.prefetch_select_ownerships(&pending_ownerships)
-                        .in_span(Span::enter_with_local_parent("Access.OwnershipPrefetch"))
-                        .await?;
-                }
-                for table in &pending_ownerships {
-                    self.validate_table_select_ownership(table).await?;
-                }
+                self.validate_read_tables(&metadata, rewrite_kind.as_ref(), None).await?;
             }
             Plan::ExplainAnalyze { plan, .. } | Plan::Explain { plan, .. } => {
                 self.check(ctx, plan).await?
@@ -2385,18 +2532,10 @@ impl AccessChecker for PrivilegeAccess {
             }
             Plan::UseDatabase(plan) => {
                 let ctl = self.ctx.get_catalog(&ctl_name).await?;
-                // Use db is special. Should not check the privilege.
-                // Just need to check user grant objects contain the db that be used.
-                let (show_db_id, _) = match self.convert_to_id(&tenant, &ctl, &plan.database, None, false).await? {
-                    ObjectId::Table(db_id, table_id) => { (db_id, Some(table_id)) }
-                    ObjectId::Database(db_id) => { (db_id, None) }
-                };
-                if has_priv(&tenant, &plan.database, None, show_db_id, None, grant_set, true).await? {
-                    return Ok(());
+                let db_id = self.get_database_id(&tenant, &ctl, &plan.database).await?;
+                if !has_priv(&tenant, &plan.database, None, db_id, None, grant_set, true).await? {
+                    self.check_db_tb_ownership(&identity, &ctl_name, &plan.database, db_id, false).await?;
                 }
-                let (roles_name, ownerships) =
-                    self.get_role_names_and_ownerships(&tenant).await?;
-                check_db_tb_ownership_access(&identity, &ctl_name, &plan.database, show_db_id, &ownerships, &roles_name)?;
             }
 
             // Virtual Column.
@@ -2416,7 +2555,14 @@ impl AccessChecker for PrivilegeAccess {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Select, false, false).await?
             }
             Plan::DescribeTable(plan) => {
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Select, false, false).await?
+                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Select, false, false).await?;
+                // A stream describes the columns of its base table.
+                let table = self.ctx.get_table(&plan.catalog, &plan.database, &plan.table).await?;
+                if table.is_stream()
+                    && let Some(source) = self.check_stream_source_grants(&plan.catalog, table.as_ref()).await?
+                {
+                    self.validate_table_ownership(&source, UserPrivilegeType::Select).await?;
+                }
             }
             Plan::CreateTable(plan) => {
                 let is_attach = plan.options.contains_key(OPT_KEY_STORAGE_PREFIX);
@@ -2694,14 +2840,6 @@ impl AccessChecker for PrivilegeAccess {
             Plan::AnalyzeTable(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
             }
-            // Dictionary
-            Plan::ShowCreateDictionary(_)
-            | Plan::CreateDictionary(_)
-            | Plan::DropDictionary(_)
-            | Plan::RenameDictionary(_) => {
-                self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, false, false)
-                    .await?;
-            }
             // Others.
             Plan::Insert(plan) => {
                 let target_table_privileges = if plan.overwrite {
@@ -2786,6 +2924,9 @@ impl AccessChecker for PrivilegeAccess {
                 for privilege in privileges {
                     self.validate_table_access(&plan.catalog_name, &plan.database_name, &plan.table_name, privilege, false, false).await?;
                 }
+                // The sources and subqueries of a DML statement are read as in a query.
+                let metadata = plan.metadata.read().clone();
+                self.validate_read_tables(&metadata, None, Some(plan.target_table_index)).await?;
             }
             Plan::CreateView(plan) => {
                 // Also covers CREATE OR REPLACE VIEW.
@@ -2831,10 +2972,21 @@ impl AccessChecker for PrivilegeAccess {
                 self.validate_mv_source_access(table.as_ref()).await?
             }
             Plan::CreateStream(plan) => {
-                self.validate_db_access(&plan.catalog, &plan.database, UserPrivilegeType::Create, false).await?
+                self.validate_db_access(&plan.catalog, &plan.database, UserPrivilegeType::Create, false).await?;
+                self.validate_create_stream_source_access(plan).await?;
             }
             Plan::DropStream(plan) => {
-                self.validate_db_access(&plan.catalog, &plan.database, UserPrivilegeType::Drop, plan.if_exists).await?
+                // Check the stream that the binder resolved, the one the handler drops.
+                if let Some(stream) = plan.stream {
+                    self.validate_table_access_by_id(
+                        &plan.catalog,
+                        stream.db_id,
+                        stream.table_id,
+                        UserPrivilegeType::Drop,
+                        || async { Ok((plan.database.clone(), plan.stream_name.clone())) },
+                    )
+                    .await?;
+                }
             }
             Plan::CreateDynamicTable(plan) => {
                 self.validate_db_access(
@@ -3287,61 +3439,6 @@ impl AccessChecker for PrivilegeAccess {
 
         Ok(())
     }
-}
-
-fn check_db_tb_ownership_access(
-    identity: &String,
-    catalog: &String,
-    database: &String,
-    show_db_id: u64,
-    ownerships: &[SeqV<OwnershipInfo>],
-    roles_name: &[String],
-) -> Result<()> {
-    // If contains account_admin even though the current role is not account_admin,
-    // It also as a admin user.
-    if roles_name
-        .iter()
-        .any(|role_name| role_name == BUILTIN_ROLE_ACCOUNT_ADMIN)
-    {
-        return Ok(());
-    }
-
-    for ownership in ownerships {
-        if roles_name.contains(&ownership.data.role) {
-            match &ownership.data.object {
-                OwnershipObject::Database {
-                    catalog_name,
-                    db_id,
-                } => {
-                    if catalog_name == catalog && *db_id == show_db_id {
-                        return Ok(());
-                    }
-                }
-                OwnershipObject::Table {
-                    catalog_name,
-                    db_id,
-                    table_id: _,
-                } => {
-                    if catalog_name == catalog && *db_id == show_db_id {
-                        return Ok(());
-                    }
-                }
-                OwnershipObject::UDF { .. }
-                | OwnershipObject::Stage { .. }
-                | OwnershipObject::Warehouse { .. }
-                | OwnershipObject::Connection { .. }
-                | OwnershipObject::Procedure { .. }
-                | OwnershipObject::Sequence { .. }
-                | OwnershipObject::MaskingPolicy { .. }
-                | OwnershipObject::RowAccessPolicy { .. } => {}
-            }
-        }
-    }
-
-    Err(ErrorCode::PermissionDenied(format!(
-        "Permission denied: User {} does not have the required privileges for database '{}'",
-        identity, database
-    )))
 }
 
 // TODO(liyz): replace it with verify_access

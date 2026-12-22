@@ -14,6 +14,7 @@
 
 mod analyze;
 mod append;
+mod backoff;
 mod changes;
 mod clone;
 mod commit;
@@ -44,6 +45,8 @@ pub use analyze::AnalyzeHistogramInfo;
 pub use analyze::AnalyzeOptions;
 pub use analyze::FrequencyOptions;
 pub use analyze::HistogramInfoSink;
+pub use backoff::ExponentialBackoff;
+pub use backoff::set_backoff;
 pub use changes::ChangesDesc;
 pub use changes::ChangesQuery;
 pub use changes::StreamBacklog;
@@ -52,6 +55,7 @@ pub use compact::CompactOptions;
 pub use merge_into::*;
 pub use mutation::*;
 pub use mutation_source::*;
+pub use navigate::SnapshotSchema;
 pub use read::BlockPartitionMeta;
 pub use read::BlockScanStats;
 pub use read::DeserializeDataTransform;

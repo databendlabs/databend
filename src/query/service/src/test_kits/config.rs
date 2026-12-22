@@ -85,11 +85,6 @@ ADDRESS = 'https://databend.com';"
         self
     }
 
-    pub fn api_tls_server_root_ca_cert(mut self, value: impl Into<String>) -> ConfigBuilder {
-        self.conf.query.common.api_tls_server_root_ca_cert = value.into();
-        self
-    }
-
     pub fn max_active_sessions(mut self, value: u64) -> ConfigBuilder {
         self.conf.query.common.max_active_sessions = value;
         self
@@ -131,14 +126,6 @@ ADDRESS = 'https://databend.com';"
 
     pub fn http_handler_tls_server_cert(mut self, value: impl Into<String>) -> ConfigBuilder {
         self.conf.query.common.http_handler_tls_server_cert = value.into();
-        self
-    }
-
-    pub fn http_handler_tls_server_root_ca_cert(
-        mut self,
-        value: impl Into<String>,
-    ) -> ConfigBuilder {
-        self.conf.query.common.http_handler_tls_server_root_ca_cert = value.into();
         self
     }
 

@@ -18,7 +18,6 @@ use crate::config::AzblobStorageConfig;
 use crate::config::CosStorageConfig;
 use crate::config::FsStorageConfig;
 use crate::config::GcsStorageConfig;
-use crate::config::HdfsConfig;
 use crate::config::LogConfig;
 use crate::config::MetaConfig;
 use crate::config::OTLPEndpointConfig;
@@ -49,11 +48,9 @@ impl Config {
             task: self.task,
             meta: self.meta.mask_display(),
             storage: self.storage.mask_display(),
-            catalog: self.catalog,
             cache: self.cache,
             spill: self.spill.mask_display(),
             telemetry: self.telemetry,
-            catalogs: self.catalogs,
         }
     }
 }
@@ -113,12 +110,6 @@ impl MetaConfig {
         // Mask MetaStore backend user password
         masked_config.password = mask_sensitive_field(&self.password);
 
-        // Mask deprecated password field
-        masked_config.meta_password = self
-            .meta_password
-            .as_ref()
-            .map(|password| mask_sensitive_field(password));
-
         masked_config
     }
 }
@@ -153,12 +144,6 @@ impl AzblobStorageConfig {
         let mut masked_config = self.clone();
         masked_config.account_key = mask_sensitive_field(&self.account_key);
         masked_config
-    }
-}
-
-impl HdfsConfig {
-    fn mask_display(&self) -> Self {
-        self.clone()
     }
 }
 
@@ -218,10 +203,6 @@ impl StorageConfig {
                 azblob: self.azblob.mask_display(),
                 ..self.clone()
             },
-            "hdfs" => Self {
-                hdfs: self.hdfs.mask_display(),
-                ..self.clone()
-            },
             "obs" => Self {
                 obs: self.obs.mask_display(),
                 ..self.clone()
@@ -251,8 +232,6 @@ impl SpillConfig {
             spill_local_disk_max_bytes,
             ref storage,
             sort_spilling_disk_quota_ratio,
-            materialized_cte_spilling_disk_quota_ratio,
-            window_partition_spilling_disk_quota_ratio,
             result_set_spilling_disk_quota_ratio,
             spill_buffer_pool_workers,
         } = *self;
@@ -263,8 +242,6 @@ impl SpillConfig {
             spill_local_disk_max_bytes,
             storage: storage.as_ref().map(|storage| storage.mask_display()),
             sort_spilling_disk_quota_ratio,
-            materialized_cte_spilling_disk_quota_ratio,
-            window_partition_spilling_disk_quota_ratio,
             result_set_spilling_disk_quota_ratio,
             spill_buffer_pool_workers,
         }
@@ -313,13 +290,11 @@ mod tests {
     fn test_meta_config_mask_display() {
         let config = MetaConfig {
             password: "password".to_string(),
-            meta_password: Some("meta_password".to_string()),
             ..MetaConfig::default()
         };
 
         let masked_config = config.mask_display();
         assert_eq!(masked_config.password, "******rd");
-        assert_eq!(masked_config.meta_password.unwrap(), "**********ord");
     }
 
     #[test]
@@ -472,8 +447,6 @@ mod tests {
             spill_local_disk_reserved_space_percentage: 30.0.into(),
             spill_local_disk_max_bytes: 10,
             sort_spilling_disk_quota_ratio: 60,
-            materialized_cte_spilling_disk_quota_ratio: 60,
-            window_partition_spilling_disk_quota_ratio: 30,
             result_set_spilling_disk_quota_ratio: 0,
             spill_buffer_pool_workers: 2,
             storage: Some(StorageConfig {

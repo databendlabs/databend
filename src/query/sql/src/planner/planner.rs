@@ -49,7 +49,6 @@ use sha2::Sha256;
 use super::context_values::resolve_context_values;
 use super::execution::RecordingQueryExecutor;
 use super::semantic::AggregateRewriter;
-use super::semantic::DistinctToGroupBy;
 use super::statement_settings::apply_statement_settings;
 use crate::Binder;
 use crate::CountSetOps;
@@ -522,7 +521,6 @@ impl Planner {
         stmt.drive_mut(&mut variable_normalizer);
         variable_normalizer.render_error()?;
 
-        stmt.drive_mut(&mut DistinctToGroupBy::default());
         stmt.drive_mut(&mut AggregateRewriter::default());
         let mut set_ops_counter = CountSetOps::default();
         stmt.drive_mut(&mut set_ops_counter);

@@ -19,9 +19,12 @@ use databend_common_ast::ast::ShowLimit;
 use databend_common_ast::ast::ShowStreamsStmt;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_ast::ast::quote::QuotedString;
+use databend_common_catalog::table::QualifiedTableId;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
+use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use log::debug;
 
 use crate::BindContext;
@@ -100,14 +103,67 @@ impl Binder {
         let (catalog, database, stream_name) =
             self.normalize_object_identifier_triple(catalog, database, stream);
 
-        let plan = DropStreamPlan {
+        let mut plan = DropStreamPlan {
             if_exists: *if_exists,
             tenant,
             catalog,
             database,
             stream_name,
+            stream: None,
         };
+        match self.resolve_drop_stream(&plan).await {
+            Ok(stream) => plan.stream = Some(stream),
+            Err(e)
+                if matches!(
+                    e.code(),
+                    ErrorCode::UNKNOWN_TABLE | ErrorCode::UNKNOWN_DATABASE
+                ) =>
+            {
+                if !plan.if_exists {
+                    return Err(plan.unknown_stream());
+                }
+            }
+            Err(e) => return Err(e),
+        }
         Ok(Plan::DropStream(plan.into()))
+    }
+
+    /// Resolves the stream to drop without binding its base table, so that a stream whose base
+    /// table was dropped can still be dropped.
+    async fn resolve_drop_stream(&self, plan: &DropStreamPlan) -> Result<QualifiedTableId> {
+        let catalog = self.ctx.get_catalog(&plan.catalog).await?;
+        let (table, db_id) = catalog
+            .get_table_with_db_id(&plan.tenant, &plan.database, &plan.stream_name)
+            .await?;
+        if !table.is_stream() {
+            return Err(ErrorCode::TableEngineNotSupported(format!(
+                "{}.{} is not STREAM, please use `DROP {} {}.{}`",
+                plan.database,
+                plan.stream_name,
+                if table.engine() == VIEW_ENGINE {
+                    "VIEW"
+                } else {
+                    "TABLE"
+                },
+                plan.database,
+                plan.stream_name
+            )));
+        }
+        let db_id = match db_id {
+            Some(id) => id,
+            None => {
+                catalog
+                    .get_database(&plan.tenant, &plan.database)
+                    .await?
+                    .get_db_info()
+                    .database_id
+                    .db_id
+            }
+        };
+        Ok(QualifiedTableId {
+            db_id,
+            table_id: table.get_id(),
+        })
     }
 
     #[async_backtrace::framed]

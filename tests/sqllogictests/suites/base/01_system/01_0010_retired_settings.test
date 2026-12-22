@@ -1,0 +1,58 @@
+# Retired settings are absent from system.settings / SHOW SETTINGS,
+# while legacy SET / SET GLOBAL / UNSET / UNSET GLOBAL / SETTINGS (...) / SET_VAR hints
+# remain silent no-ops without failing user workloads.
+
+query I
+SELECT count() FROM system.settings WHERE name IN (
+    'collation',
+    'dynamic_sample_time_budget_ms',
+    'enable_aggregating_index_scan',
+    'enable_backpressure_spiller',
+    'enable_bloom_runtime_filter',
+    'enable_distributed_compact',
+    'enable_distributed_merge_into',
+    'enable_distributed_recluster',
+    'enable_dst_hour_fix',
+    'enable_geo_create_table',
+    'enable_hive_parquet_predict_pushdown',
+    'enable_materialized_cte',
+    'enable_new_copy_for_text_formats',
+    'enable_refresh_aggregating_index_after_write',
+    'hive_parquet_chunk_size',
+    'nested_loop_join_threshold',
+    'storage_read_buffer_size',
+    'use_parquet2'
+)
+----
+0
+
+statement ok
+SET enable_distributed_merge_into = 1
+
+statement ok
+SET collation = 'utf8'
+
+statement ok
+SET enable_bloom_runtime_filter = 0
+
+statement ok
+SET GLOBAL enable_distributed_compact = 1
+
+statement ok
+UNSET enable_distributed_merge_into
+
+statement ok
+UNSET collation
+
+statement ok
+UNSET GLOBAL enable_distributed_compact
+
+query I
+SETTINGS (enable_distributed_merge_into = 1, use_parquet2 = 1) SELECT 1
+----
+1
+
+query I
+SELECT /*+ SET_VAR(enable_backpressure_spiller=1) SET_VAR(storage_read_buffer_size=200) */ 1
+----
+1

@@ -432,7 +432,7 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn get_quantized_vector(&self, i: u32) -> (f32, &[u8]) {
         let (offset, v_ptr) = self.get_vec_ptr(i);
         let vector_data_size = self.metadata.actual_dim;
@@ -446,23 +446,8 @@ impl<TStorage: EncodedStorage> EncodedVectorsU8<TStorage> {
         actual_dim + std::mem::size_of::<f32>()
     }
 
-    #[allow(dead_code)]
-    pub fn get_multiplier(&self) -> f32 {
-        self.metadata.multiplier
-    }
-
-    #[allow(dead_code)]
-    pub fn get_diff(&self) -> f32 {
-        self.metadata.get_shift()
-    }
-
     pub fn get_actual_dim(vector_parameters: &VectorParameters) -> usize {
         vector_parameters.dim + (ALIGNMENT - vector_parameters.dim % ALIGNMENT) % ALIGNMENT
-    }
-
-    #[allow(dead_code)]
-    pub fn vectors_count(&self) -> usize {
-        self.metadata.vector_parameters.count
     }
 }
 
