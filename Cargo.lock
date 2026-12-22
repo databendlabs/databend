@@ -13404,7 +13404,7 @@ dependencies = [
 [[package]]
 name = "serfig"
 version = "0.1.0"
-source = "git+https://github.com/datafuse-extras/serfig?rev=610ac6d#610ac6dfa251206d3667d169b772de7b0f05d151"
+source = "git+https://github.com/datafuse-extras/serfig?rev=278e208#278e2083904aff6193dcb76599c84c43cfcd2975"
 dependencies = [
  "anyhow",
  "indexmap 2.14.0",
