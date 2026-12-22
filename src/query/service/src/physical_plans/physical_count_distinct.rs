@@ -129,8 +129,10 @@ impl CountDistinct {
         for func in &count_final.agg_funcs {
             outputs.push(match func.arg_indices.as_slice() {
                 [arg] if is_plain(func, "sum0") => {
-                    let rows = group_final.agg_funcs.iter();
-                    let rows = rows.find(|rows| rows.output_column == *arg)?;
+                    let rows = group_final
+                        .agg_funcs
+                        .iter()
+                        .find(|rows| rows.output_column == *arg)?;
                     match rows.arg_indices.as_slice() {
                         [] => CountDistinctOutput::Rows(None),
                         [x] => {
