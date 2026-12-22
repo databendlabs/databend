@@ -18,6 +18,7 @@ use std::io::Write;
 
 use databend_common_config::CacheConfig;
 use databend_common_config::CacheStorageTypeConfig;
+use databend_common_config::Config;
 use databend_common_config::InnerConfig;
 use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
@@ -761,6 +762,75 @@ data_path = "/data/spill_storage"
     );
 
     fs::remove_file(file_path)?;
+
+    Ok(())
+}
+
+/// Platform `manage-service` runs `management_mode = true` without object storage (either with a
+/// legacy `[storage] type = "fs"` section or without `[storage]`), while non-management nodes must
+/// still reject both.
+#[tokio::test]
+async fn test_management_mode_allows_omitted_or_legacy_fs_storage() -> anyhow::Result<()> {
+    for (suffix, storage_toml) in [
+        (
+            "legacy_fs",
+            r#"
+[storage]
+type = "fs"
+
+[storage.fs]
+data_path = "/var/lib/databend/query/"
+"#,
+        ),
+        ("omitted", ""),
+    ] {
+        let file_path = temp_dir().join(format!(
+            "databend_test_management_mode_storage_{suffix}.toml"
+        ));
+        fs::write(
+            &file_path,
+            format!(
+                r#"
+[query]
+tenant_id = "default"
+cluster_id = "default"
+management_mode = true
+disable_system_table_load = true
+
+[meta]
+endpoints = ["meta-service.databend-system.svc:9191"]
+username = "root"
+password = "root"
+{storage_toml}
+"#
+            ),
+        )?;
+
+        let outer = temp_env::with_vars(
+            [("STORAGE_TYPE", None::<&str>), ("CONFIG_FILE", None)],
+            || Config::load_with_config_file(file_path.to_string_lossy().as_ref()),
+        )?;
+        fs::remove_file(&file_path)?;
+
+        let inner = InnerConfig::init(outer, true).await?;
+        assert!(inner.query.common.management_mode);
+        assert_eq!(inner.storage.params, StorageParams::Memory);
+    }
+
+    // Non-management nodes must still reject both omitted storage and `fs`.
+    for (storage_type, expected) in [
+        ("", "storage type is not configured"),
+        ("fs", "storage type `fs` is not supported"),
+    ] {
+        let mut outer = Config::default();
+        outer.query.management_mode = false;
+        outer.storage.typ = storage_type.to_string();
+        let err = match InnerConfig::init(outer, false).await {
+            Ok(_) => panic!("expected non-management storage `{storage_type}` to fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains(expected), "{err}");
+    }
 
     Ok(())
 }

@@ -603,12 +603,8 @@ impl StorageConfig {
             protected_sockets: vec![],
         }
     }
-}
 
-impl TryInto<InnerStorageConfig> for StorageConfig {
-    type Error = ErrorCode;
-
-    fn try_into(self) -> Result<InnerStorageConfig> {
+    fn into_inner(self, management_mode: bool) -> Result<InnerStorageConfig> {
         let storage_network_params = self.create_storage_network_params();
         let stage_path_traversal_policy =
             StagePathTraversalPolicy::from_str(&self.stage_path_traversal_policy)?;
@@ -658,6 +654,16 @@ impl TryInto<InnerStorageConfig> for StorageConfig {
                         cos_config.network_config = Some(storage_network_params);
                         StorageParams::Cos(cos_config)
                     }
+                    // Management-mode nodes (such as Databend Cloud `manage-service`) only serve
+                    // metadata operations against metasrv and may omit `[storage]` or retain a
+                    // legacy `[storage] type = "fs"` placeholder without object storage.
+                    "" if management_mode => StorageParams::Memory,
+                    "fs" if management_mode => {
+                        log::warn!(
+                            "storage.type = \"fs\" is ignored in management_mode; using placeholder storage"
+                        );
+                        StorageParams::Memory
+                    }
                     "" => {
                         return Err(ErrorCode::InvalidConfig(
                             "storage type is not configured, set `storage.type` to an object storage such as s3",
@@ -672,6 +678,14 @@ impl TryInto<InnerStorageConfig> for StorageConfig {
                 }
             },
         })
+    }
+}
+
+impl TryInto<InnerStorageConfig> for StorageConfig {
+    type Error = ErrorCode;
+
+    fn try_into(self) -> Result<InnerStorageConfig> {
+        self.into_inner(false)
     }
 }
 
@@ -3454,13 +3468,15 @@ mod config_converters {
                 });
             }
 
+            let management_mode = query.management_mode;
+
             Ok(InnerConfig {
                 query: query.try_into()?,
                 lineage,
                 log,
                 task,
                 meta,
-                storage: storage.try_into()?,
+                storage: storage.into_inner(management_mode)?,
                 cache,
                 spill,
                 telemetry,

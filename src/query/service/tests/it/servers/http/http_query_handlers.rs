@@ -3771,3 +3771,32 @@ async fn test_arrow_query_page_keeps_negotiated_decimal64_feature() -> anyhow::R
 
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_upload_to_stage_rejected_in_management_mode() -> anyhow::Result<()> {
+    let config = ConfigBuilder::create().with_management_mode().config();
+    let _fixture = TestFixture::setup_with_config(&config).await?;
+
+    let ep = create_endpoint()?;
+    let response = ep
+        .call(
+            Request::builder()
+                .uri("/v1/upload_to_stage".parse()?)
+                .method(Method::PUT)
+                .typed_header(headers::Authorization::basic("root", ""))
+                .header("x-databend-stage-name", "~")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+                .body(concat!(
+                    "--test\r\n",
+                    "Content-Disposition: form-data; name=\"upload\"; filename=\"data.csv\"\r\n\r\n",
+                    "42\n",
+                    "\r\n--test--\r\n"
+                )),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = response.into_body().into_string().await?;
+    assert!(body.contains("management-mode"), "{body}");
+
+    Ok(())
+}
