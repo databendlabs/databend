@@ -29,6 +29,7 @@ use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
@@ -231,65 +232,31 @@ impl ScriptRuntime {
         Ok(result_batch)
     }
 
+    /// The first error message of a Python call: arrow-udf-runtime appends them to the result
+    /// as a nullable `Utf8` column named `error`.
     #[cfg(feature = "python-udf")]
     fn python_error_from_batch(
         func: &ScriptUdfFunctionDesc,
         batch: &RecordBatch,
     ) -> Result<Option<String>> {
-        let schema = DataSchema::try_from(&(*batch.schema())).map_err(|err| {
-            ErrorCode::UDFDataError(format!(
-                "Failed to create schema from record batch for function '{}': {}",
-                func.name, err
-            ))
-        })?;
+        use databend_common_expression::ScalarRef;
 
-        if schema.fields().len() > 1 {
-            let error_field = &schema.fields()[1];
-            if error_field.name().eq_ignore_ascii_case("error") {
-                let result_block = DataBlock::from_record_batch(&schema, batch).map_err(|err| {
+        if batch.num_columns() < 2 || !batch.schema().field(1).name().eq_ignore_ascii_case("error")
+        {
+            return Ok(None);
+        }
+        let errors =
+            Column::from_arrow_rs(batch.column(1).clone(), &DataType::String.wrap_nullable())
+                .map_err(|err| {
                     ErrorCode::UDFDataError(format!(
-                        "Failed to create data block from record batch for function '{}': {}",
+                        "Failed to read the errors of function '{}': {}",
                         func.name, err
                     ))
                 })?;
-                let error_entry = result_block.get_by_offset(1);
-                if let Some(message) = Self::first_non_null_error(error_entry) {
-                    return Ok(Some(message));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    #[cfg(feature = "python-udf")]
-    fn first_non_null_error(entry: &BlockEntry) -> Option<String> {
-        use databend_common_expression::ScalarRef;
-
-        for row in 0..entry.len() {
-            if let Some(value) = entry.index(row) {
-                match value {
-                    ScalarRef::Null => continue,
-                    ScalarRef::String(message) => {
-                        if !message.is_empty() {
-                            return Some(message.to_string());
-                        }
-                    }
-                    ScalarRef::Binary(bytes) => {
-                        if let Ok(text) = str::from_utf8(bytes) {
-                            if !text.is_empty() {
-                                return Some(text.to_string());
-                            }
-                        } else {
-                            return Some("Python UDF returned non UTF-8 error payload".to_string());
-                        }
-                    }
-                    other => {
-                        return Some(format!("{other:?}"));
-                    }
-                }
-            }
-        }
-        None
+        Ok(errors.iter().find_map(|value| match value {
+            ScalarRef::String(message) if !message.is_empty() => Some(message.to_string()),
+            _ => None,
+        }))
     }
 
     #[cfg(feature = "python-udf")]
@@ -1040,45 +1007,31 @@ impl TransformUdfScript {
     ) -> Result<()> {
         check_result_shape(&func.name, &result_batch, data_block.num_rows())?;
 
-        // Convert to DataBlock and add column to data_block
-        let schema = DataSchema::try_from(&(*result_batch.schema())).map_err(|err| {
-            ErrorCode::UDFDataError(format!(
-                "Failed to create schema from record batch for function '{}': {}",
-                func.name, err
-            ))
-        })?;
-
-        let result_block = DataBlock::from_record_batch(&schema, &result_batch).map_err(|err| {
-            ErrorCode::UDFDataError(format!(
-                "Failed to create data block from record batch for function '{}': {}",
-                func.name, err
-            ))
-        })?;
+        // Every runtime builds the result from the field of the declared return type
+        // (`arrow_field_from_data_type`), and a WASM result is cast into it
+        // (`restore_wasm_result_batch`), so it has the layout Databend writes for the type.
+        let column = Column::from_arrow_rs(result_batch.column(0).clone(), &func.data_type)
+            .map_err(|err| {
+                ErrorCode::UDFDataError(format!(
+                    "Failed to read the result of function '{}': {}",
+                    func.name, err
+                ))
+            })?;
 
         let entry = if contains_variant(&func.data_type) {
-            let value = transform_variant(&result_block.get_by_offset(0).value(), false).map_err(
-                |err| {
-                    ErrorCode::UDFDataError(format!(
-                        "Failed to transform variant for function '{}': {}",
-                        func.name, err
-                    ))
-                },
-            )?;
+            let value = transform_variant(&Value::Column(column), false).map_err(|err| {
+                ErrorCode::UDFDataError(format!(
+                    "Failed to transform variant for function '{}': {}",
+                    func.name, err
+                ))
+            })?;
             BlockEntry::new(value, || {
                 (*func.data_type.to_owned(), data_block.num_rows())
             })
         } else {
-            result_block.get_by_offset(0).clone()
+            column.into()
         };
 
-        if entry.data_type() != func.data_type.as_ref().clone() {
-            return Err(ErrorCode::UDFDataError(format!(
-                "Function {:?} returned column with data type {:?} but expected {:?}",
-                func.name,
-                entry.data_type(),
-                func.data_type
-            )));
-        }
         data_block.add_entry(entry);
         Ok(())
     }

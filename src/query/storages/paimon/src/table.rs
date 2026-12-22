@@ -382,7 +382,7 @@ pub(crate) fn options_from_map(options: &HashMap<String, String>) -> Result<Opti
 pub(crate) fn paimon_schema_to_databend(schema: &PaimonTableSchema) -> Result<TableSchema> {
     let arrow_schema =
         paimon::arrow::build_target_arrow_schema(schema.fields()).map_err(map_paimon_error)?;
-    TableSchema::try_from(arrow_schema.as_ref()).map_err(ErrorCode::from_std_error)
+    TableSchema::from_foreign_arrow(arrow_schema.as_ref()).map_err(ErrorCode::from_std_error)
 }
 
 #[async_trait::async_trait]
