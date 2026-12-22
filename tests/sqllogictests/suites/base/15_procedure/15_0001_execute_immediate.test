@@ -485,6 +485,40 @@ BEGIN
 END;
 $$;
 
+# Only an integer or a name written as the item is a position: `+5` and `+k`
+# are constant expressions, as `+:k` is.
+query I
+SELECT count(*) FROM (SELECT number FROM numbers(3) ORDER BY +5)
+----
+3
+
+query I
+SELECT count(*) FROM numbers(3) GROUP BY +0
+----
+3
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 5;
+    LET y := (SELECT count(*) FROM (SELECT number FROM numbers(3) ORDER BY +k));
+    RETURN y;
+END;
+$$;
+----
+3
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 0;
+    LET y := (SELECT count(*) FROM (SELECT count(*) FROM numbers(3) GROUP BY +k));
+    RETURN y;
+END;
+$$;
+----
+1
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

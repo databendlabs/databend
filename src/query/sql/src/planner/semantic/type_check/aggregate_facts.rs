@@ -147,10 +147,11 @@ impl<'a> CoreExprArena<'a> {
         }
     }
 
-    /// The span and value of the node if it is an unsigned integer literal,
-    /// which a clause such as ORDER BY reads as a position in the SELECT list.
-    /// Read after names are resolved, it is also the value a script name that
-    /// SQL names nothing by stands for, see `ScriptName`.
+    /// The span and value of the node if it is an unsigned integer literal.
+    /// Read after names are resolved for a node written as a column
+    /// reference, it is the value a script name that SQL names nothing by
+    /// stands for, see `ScriptName`, which ORDER BY and GROUP BY read as a
+    /// position in the SELECT list.
     pub(crate) fn position_literal(&self, id: CoreExprId) -> Option<(Span, u64)> {
         match self.get(id) {
             CoreExpr::Literal {
