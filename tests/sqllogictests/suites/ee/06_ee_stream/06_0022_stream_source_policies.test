@@ -147,3 +147,6 @@ DROP MASKING POLICY stream_policy_mask
 
 statement ok
 DROP ROW ACCESS POLICY stream_policy_rap
+
+statement ok
+UNSET enable_experimental_row_access_policy
