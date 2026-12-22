@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use arrow_array::Array;
+use arrow_array::StringViewArray;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::types::months_days_micros;
 use databend_common_column::types::timestamp_tz;
@@ -25,6 +27,7 @@ use databend_common_expression::types::EncodedColumn;
 use databend_common_expression::types::Float64Type;
 use databend_common_expression::types::NarrowBuffer;
 use databend_common_expression::types::NullableColumn;
+use databend_common_expression::types::StringColumn;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::VariantType;
 use databend_common_expression::types::variant::JSONB_NULL;
@@ -62,11 +65,69 @@ fn test_reset_null_values() {
     let col = Column::Interval(vec![months_days_micros::new(1, -30, 0)].into());
     let reset = reset_null_row(col);
     assert_eq!(reset.as_interval().unwrap()[0].0, 0);
+}
 
-    // A VARIANT value becomes a JSON null, which is valid JSONB.
+/// A NULL row of a VARIANT holds a JSON null, which is valid JSONB, whatever it held: nothing,
+/// a value, or a JSON null already.
+#[test]
+fn test_reset_null_values_of_variant() {
     let value = jsonb::parse_value(b"{\"a\":1}").unwrap().to_vec().unwrap();
-    let reset = reset_null_row(VariantType::from_data(vec![value]));
-    assert_eq!(reset.as_variant().unwrap().index(0), Some(JSONB_NULL));
+    let col = VariantType::from_data_with_validity(
+        vec![value.clone(), vec![], value.clone(), JSONB_NULL.to_vec()],
+        vec![true, false, false, false],
+    );
+    let reset = reset_null_values(col).remove_nullable();
+    let reset = reset.as_variant().unwrap();
+    assert_eq!(reset.index(0), Some(value.as_slice()));
+    for row in 1..4 {
+        assert_eq!(reset.index(row), Some(JSONB_NULL), "row {row}");
+    }
+}
+
+/// The string of a NULL row is dropped from the data buffers that Arrow gets, also when the
+/// other rows reference the same string, which stays shared: their lengths add up to the
+/// length of the buffer, though they cover only half of it.
+#[test]
+fn test_reset_null_values_drops_string_from_shared_buffers() {
+    let shown = "shown, longer than an inlined view..";
+    let hidden = "hidden, longer than an inlined view.";
+    assert_eq!(shown.len(), hidden.len());
+    let strings = StringType::from_data(vec![shown, hidden]);
+    let validity = Bitmap::from(vec![true, true, false]);
+
+    // Views [shown, shown, hidden] over the buffer that holds both strings.
+    let col = strings.as_string().unwrap();
+    assert_eq!(col.total_buffer_len(), shown.len() + hidden.len());
+    let (shown_view, hidden_view) = (col.views()[0], col.views()[1]);
+    let repeated = Column::String(StringColumn::new_unchecked(
+        vec![shown_view, shown_view, hidden_view].into(),
+        col.data_buffers().clone(),
+        None,
+        Some(col.total_buffer_len()),
+    ));
+    // The same rows, as a dictionary, which is decoded before the buffers are compacted.
+    let dict = Column::Encoded(Box::new(EncodedColumn::Dict(DictColumn::new(
+        NarrowBuffer::pack([0u64, 0, 1].into_iter(), 1),
+        strings.clone(),
+    ))));
+
+    for col in [repeated, dict] {
+        let col = Column::Nullable(Box::new(NullableColumn::new(col, validity.clone())));
+        let reset = reset_null_values(col).remove_nullable();
+        let array = reset.into_arrow_rs();
+        let array = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(array.iter().collect::<Vec<_>>(), vec![
+            Some(shown),
+            Some(shown),
+            Some("")
+        ]);
+        let data = array
+            .data_buffers()
+            .iter()
+            .flat_map(|buffer| buffer.as_slice().to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(data, shown.as_bytes());
+    }
 }
 
 /// The NULL rows of the nullable values of an array are reset too, and the string of one of

@@ -422,6 +422,63 @@ impl<T: ViewType + ?Sized> BinaryViewColumnGeneric<T> {
         mutable.freeze()
     }
 
+    /// Garbage collect when the data buffers hold bytes that no view references. Unlike
+    /// [`Self::maybe_gc`], there is no size threshold, and views that reference the same bytes
+    /// are counted once, and keep sharing them.
+    pub fn gc_unreferenced(self) -> Self {
+        // Inlined values reference no buffer.
+        let ranges = || {
+            self.views
+                .iter()
+                .filter(|view| view.length > View::MAX_INLINE_SIZE)
+                .map(|view| {
+                    let start = view.offset as u64;
+                    (view.buffer_idx, start, start + view.length as u64)
+                })
+        };
+
+        // Views in buffer order that do not overlap, as a builder or a filter leaves them, each
+        // reference their own bytes.
+        let mut ordered = true;
+        let mut referenced = 0;
+        let mut end = (0, 0);
+        for (buffer, start, stop) in ranges() {
+            ordered &= (buffer, start) >= end;
+            end = (buffer, stop);
+            referenced += stop - start;
+        }
+        let total = self.total_buffer_len() as u64;
+        if ordered {
+            return if total > referenced { self.gc() } else { self };
+        }
+
+        // Views out of order, as a take or a dictionary leaves them, may repeat or overlap:
+        // count the bytes they cover once.
+        let mut ranges = ranges().collect::<Vec<_>>();
+        ranges.sort_unstable();
+        let mut covered = 0;
+        let mut end = (0, 0);
+        for (buffer, start, stop) in ranges {
+            let start = if buffer == end.0 {
+                start.max(end.1)
+            } else {
+                start
+            };
+            if stop > start {
+                covered += stop - start;
+                end = (buffer, stop);
+            }
+        }
+        if total <= covered {
+            self
+        } else if referenced > covered {
+            // Keeps one copy of a value that several rows reference.
+            self.gc_with_dict(None)
+        } else {
+            self.gc()
+        }
+    }
+
     pub fn is_sliced(&self) -> bool {
         !std::ptr::eq(self.views.as_ptr(), self.views.data_ptr())
     }

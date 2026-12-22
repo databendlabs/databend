@@ -18,6 +18,8 @@ use databend_common_column::binview::View;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::TrueIdxIter;
 use databend_common_column::buffer::Buffer;
+use databend_common_column::types::months_days_micros;
+use databend_common_column::types::timestamp_tz;
 
 use crate::Column;
 use crate::ColumnBuilder;
@@ -33,6 +35,9 @@ use crate::types::StringColumn;
 use crate::types::binary::BinaryColumn;
 use crate::types::decimal::DecimalColumn;
 use crate::types::geography::GeographyColumn;
+use crate::types::i256;
+use crate::types::number::F32;
+use crate::types::number::F64;
 use crate::types::number::NumberColumn;
 use crate::types::variant::JSONB_NULL;
 use crate::with_decimal_type;
@@ -90,14 +95,14 @@ fn reset_values(values: Column, validity: &Bitmap, nulls: &Bitmap) -> Column {
         Column::Interval(buffer) => Column::Interval(reset_fixed_values(buffer, nulls)),
         Column::Boolean(bits) => Column::Boolean(&bits & validity),
         Column::String(col) => Column::String(reset_string_values(col, nulls)),
-        Column::Binary(col) => Column::Binary(reset_binary_values(col, nulls, None)),
-        Column::Bitmap(col) => Column::Bitmap(reset_binary_values(col, nulls, None)),
-        // A NULL row holds a JSON null, as the dynamically typed builder writes, so that the
-        // values stay valid JSONB.
-        Column::Variant(col) => Column::Variant(reset_binary_values(col, nulls, Some(JSONB_NULL))),
-        Column::Geometry(col) => Column::Geometry(reset_binary_values(col, nulls, None)),
+        Column::Binary(col) => Column::Binary(reset_binary_values(col, nulls, &[])),
+        Column::Bitmap(col) => Column::Bitmap(reset_binary_values(col, nulls, &[])),
+        // A NULL row holds a JSON null, also one that is empty: an empty value is not valid
+        // JSONB, and a function that reads past the validity would fail on it.
+        Column::Variant(col) => Column::Variant(reset_binary_values(col, nulls, JSONB_NULL)),
+        Column::Geometry(col) => Column::Geometry(reset_binary_values(col, nulls, &[])),
         Column::Geography(col) => {
-            Column::Geography(GeographyColumn(reset_binary_values(col.0, nulls, None)))
+            Column::Geography(GeographyColumn(reset_binary_values(col.0, nulls, &[])))
         }
         Column::Array(col) if all_empty_at(col.offsets(), nulls) => Column::Array(col),
         Column::Map(col) if all_empty_at(col.offsets(), nulls) => Column::Map(col),
@@ -152,21 +157,49 @@ fn null_indices(nulls: &Bitmap) -> TrueIdxIter<'_> {
     TrueIdxIter::new(nulls.len(), Some(nulls))
 }
 
-/// `T` is a number type without padding bytes.
-fn reset_fixed_values<T: Copy + Default>(buffer: Buffer<T>, nulls: &Bitmap) -> Buffer<T> {
-    let default = T::default();
-    // Compared by stored bytes: `==` ignores the sign of a zero float, the offset of a
-    // timestamp with time zone and the components of an interval that sum up to zero.
-    fn bytes<T>(value: &T) -> &[u8] {
-        // SAFETY: `value` is a valid `T`, and `T` has no padding bytes to read.
-        unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
-    }
-    if null_indices(nulls).all(|row| bytes(&buffer[row]) == bytes(&default)) {
+/// A fixed-width value whose default value is stored as zero bytes, and that tells whether
+/// its own stored bytes are those. `==` does not: it ignores the sign of a zero float, the
+/// offset of a timestamp with time zone and the components of an interval that sum up to zero.
+trait FixedValue: Copy + Default {
+    fn is_default_bytes(&self) -> bool;
+}
+
+macro_rules! impl_fixed_value {
+    ($($t:ty => |$v:ident| $zero:expr),* $(,)?) => {
+        $(impl FixedValue for $t {
+            #[inline]
+            fn is_default_bytes(&self) -> bool {
+                let $v = self;
+                $zero
+            }
+        })*
+    };
+}
+
+impl_fixed_value! {
+    u8 => |v| *v == 0,
+    u16 => |v| *v == 0,
+    u32 => |v| *v == 0,
+    u64 => |v| *v == 0,
+    i8 => |v| *v == 0,
+    i16 => |v| *v == 0,
+    i32 => |v| *v == 0,
+    i64 => |v| *v == 0,
+    i128 => |v| *v == 0,
+    F32 => |v| v.0.to_bits() == 0,
+    F64 => |v| v.0.to_bits() == 0,
+    i256 => |v| v.0.0 == [0, 0],
+    months_days_micros => |v| v.0 == 0,
+    timestamp_tz => |v| v.0 == 0,
+}
+
+fn reset_fixed_values<T: FixedValue>(buffer: Buffer<T>, nulls: &Bitmap) -> Buffer<T> {
+    if null_indices(nulls).all(|row| buffer[row].is_default_bytes()) {
         return buffer;
     }
     let mut values = buffer.to_vec();
     for row in null_indices(nulls) {
-        values[row] = default;
+        values[row] = T::default();
     }
     values.into()
 }
@@ -189,82 +222,24 @@ fn reset_string_values(col: StringColumn, nulls: &Bitmap) -> StringColumn {
         None,
         Some(col.total_buffer_len()),
     );
-    if in_buffers { gc_string(col) } else { col }
-}
-
-/// Compacts the data buffers when they hold bytes that no row references.
-fn gc_string(col: StringColumn) -> StringColumn {
-    // Inlined strings reference no buffer.
-    let ranges = || {
-        col.views()
-            .iter()
-            .filter(|view| view.length > View::MAX_INLINE_SIZE)
-            .map(|view| {
-                let start = view.offset as u64;
-                (view.buffer_idx, start, start + view.length as u64)
-            })
-    };
-
-    // Views in buffer order that do not overlap, as a builder or a filter leaves them, each
-    // reference their own bytes.
-    let mut ordered = true;
-    let mut referenced = 0;
-    let mut end = (0, 0);
-    for (buffer, start, stop) in ranges() {
-        ordered &= (buffer, start) >= end;
-        end = (buffer, stop);
-        referenced += stop - start;
-    }
-    let total = col.total_buffer_len() as u64;
-    if ordered {
-        return if total > referenced { col.gc() } else { col };
-    }
-
-    // Views out of order, as a take or a dictionary leaves them, may repeat or overlap:
-    // count the bytes they cover once.
-    let mut ranges = ranges().collect::<Vec<_>>();
-    ranges.sort_unstable();
-    let mut covered = 0;
-    let mut end = (0, 0);
-    for (buffer, start, stop) in ranges {
-        let start = if buffer == end.0 {
-            start.max(end.1)
-        } else {
-            start
-        };
-        if stop > start {
-            covered += stop - start;
-            end = (buffer, stop);
-        }
-    }
-    if total <= covered {
-        col
-    } else if referenced > covered {
-        // Keeps one copy of a string that several rows reference.
-        col.gc_with_dict(None)
+    if in_buffers {
+        col.gc_unreferenced()
     } else {
-        col.gc()
+        col
     }
 }
 
-/// Rebuilds the column with `placeholder` (or nothing) on the NULL rows that hold a value. A
-/// NULL row that is empty or holds `placeholder` is kept as it is.
-fn reset_binary_values(
-    col: BinaryColumn,
-    nulls: &Bitmap,
-    placeholder: Option<&[u8]>,
-) -> BinaryColumn {
+/// Rebuilds the column with `placeholder` on its NULL rows, unless they all hold it already.
+fn reset_binary_values(col: BinaryColumn, nulls: &Bitmap, placeholder: &[u8]) -> BinaryColumn {
     let (data, offsets) = (col.data(), col.offsets());
     let value = |row: usize| &data[offsets[row] as usize..offsets[row + 1] as usize];
-    let holds_value = |value: &[u8]| !value.is_empty() && Some(value) != placeholder;
-    let placeholder = placeholder.unwrap_or_default();
 
-    // One pass over the NULL rows: how many hold a value, and how many bytes these hold.
+    // One pass over the NULL rows: how many are reset, and how many bytes these hold.
     let mut reset_rows = 0;
     let mut reset_bytes = 0;
     for row in null_indices(nulls) {
         let value = value(row);
-        if holds_value(value) {
+        if value != placeholder {
             reset_rows += 1;
             reset_bytes += value.len();
         }
@@ -279,12 +254,7 @@ fn reset_binary_values(
     let mut new_offsets = Vec::with_capacity(offsets.len());
     new_offsets.push(0);
     for (row, is_null) in nulls.iter().enumerate() {
-        let value = value(row);
-        new_data.extend_from_slice(if is_null && holds_value(value) {
-            placeholder
-        } else {
-            value
-        });
+        new_data.extend_from_slice(if is_null { placeholder } else { value(row) });
         new_offsets.push(new_data.len() as u64);
     }
     BinaryColumn::new(new_data.into(), new_offsets.into())
