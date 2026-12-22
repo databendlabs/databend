@@ -34,7 +34,6 @@ use databend_common_meta_app::storage::StorageAzblobConfig as InnerStorageAzblob
 use databend_common_meta_app::storage::StorageCosConfig as InnerStorageCosConfig;
 use databend_common_meta_app::storage::StorageFsConfig as InnerStorageFsConfig;
 use databend_common_meta_app::storage::StorageGcsConfig as InnerStorageGcsConfig;
-use databend_common_meta_app::storage::StorageHdfsConfig as InnerStorageHdfsConfig;
 use databend_common_meta_app::storage::StorageNetworkParams;
 use databend_common_meta_app::storage::StorageObsConfig as InnerStorageObsConfig;
 use databend_common_meta_app::storage::StorageOssConfig as InnerStorageOssConfig;
@@ -112,15 +111,12 @@ impl TelemetryConfig {
 }
 
 use super::inner;
-use super::inner::CatalogHiveConfig as InnerCatalogHiveConfig;
 use super::inner::InnerConfig;
 use super::inner::QueryConfig as InnerQueryConfig;
 use crate::builtin::BuiltInConfig;
 use crate::builtin::UDFConfig;
 use crate::builtin::UserConfig;
 use crate::toml::TomlIgnored;
-
-const CATALOG_HIVE: &str = "hive";
 
 /// Config for `query`.
 ///
@@ -157,16 +153,6 @@ pub struct Config {
     #[clap(flatten)]
     pub storage: StorageConfig,
 
-    /// Note: Legacy Config API
-    ///
-    /// When setting its all fields to empty strings, it will be ignored
-    ///
-    /// external catalog config.
-    /// - Later, catalog information SHOULD be kept in KV Service
-    /// - currently only supports HIVE (via hive meta store)
-    #[clap(flatten)]
-    pub catalog: HiveCatalogConfig,
-
     // cache configs
     #[clap(flatten)]
     pub cache: CacheConfig,
@@ -178,17 +164,6 @@ pub struct Config {
     // telemetry Config
     #[clap(flatten)]
     pub telemetry: TelemetryConfig,
-
-    /// external catalog config.
-    ///
-    /// - Later, catalog information SHOULD be kept in KV Service
-    /// - currently only supports HIVE (via hive meta store)
-    ///
-    /// Note:
-    ///
-    /// when converted from inner config, all catalog configurations will store in `catalogs`
-    #[clap(skip)]
-    pub catalogs: HashMap<String, inner::CatalogConfig>,
 }
 
 impl Default for Config {
@@ -425,10 +400,6 @@ pub struct StorageConfig {
     #[clap(flatten)]
     pub azblob: AzblobStorageConfig,
 
-    // hdfs storage backend config
-    #[clap(flatten)]
-    pub hdfs: HdfsConfig,
-
     // OBS storage backend config
     #[clap(flatten)]
     pub obs: ObsStorageConfig,
@@ -504,7 +475,6 @@ impl From<InnerStorageConfig> for StorageConfig {
             s3: Default::default(),
             oss: Default::default(),
             azblob: Default::default(),
-            hdfs: Default::default(),
             obs: Default::default(),
             webhdfs: Default::default(),
             cos: Default::default(),
@@ -530,16 +500,6 @@ impl From<InnerStorageConfig> for StorageConfig {
             StorageParams::Fs(v) => {
                 cfg.typ = "fs".to_string();
                 cfg.fs = v.into();
-            }
-            #[cfg(feature = "storage-hdfs")]
-            StorageParams::Hdfs(v) => {
-                cfg.typ = "hdfs".to_string();
-
-                if let Some(v) = v.network_config.as_ref() {
-                    cfg.update_storage_network_param(v);
-                }
-
-                cfg.hdfs = v.into();
             }
             StorageParams::Memory => {
                 cfg.typ = "memory".to_string();
@@ -668,12 +628,6 @@ impl TryInto<InnerStorageConfig> for StorageConfig {
                         gcs_config.network_config = Some(storage_network_params);
                         StorageParams::Gcs(gcs_config)
                     }
-                    #[cfg(feature = "storage-hdfs")]
-                    "hdfs" => {
-                        let mut hdfs_config: InnerStorageHdfsConfig = self.hdfs.try_into()?;
-                        hdfs_config.network_config = Some(storage_network_params);
-                        StorageParams::Hdfs(hdfs_config)
-                    }
                     "memory" => StorageParams::Memory,
                     "s3" => {
                         let mut s3config: InnerStorageS3Config = self.s3.try_into()?;
@@ -705,44 +659,6 @@ impl TryInto<InnerStorageConfig> for StorageConfig {
                 }
             },
         })
-    }
-}
-
-/// this is the legacy version of external catalog configuration
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Args)]
-#[serde(default)]
-pub struct HiveCatalogConfig {
-    #[clap(
-        long = "hive-meta-store-address",
-        value_name = "VALUE",
-        default_value_t
-    )]
-    pub address: String,
-
-    #[clap(long = "hive-thrift-protocol", value_name = "VALUE", default_value_t)]
-    pub protocol: String,
-}
-
-impl TryInto<InnerCatalogHiveConfig> for HiveCatalogConfig {
-    type Error = ErrorCode;
-    fn try_into(self) -> std::result::Result<InnerCatalogHiveConfig, Self::Error> {
-        let cfg = InnerCatalogHiveConfig {
-            metastore_address: self.address,
-            protocol: self.protocol,
-        };
-
-        cfg.validate()?;
-
-        Ok(cfg)
-    }
-}
-
-impl From<InnerCatalogHiveConfig> for HiveCatalogConfig {
-    fn from(inner: InnerCatalogHiveConfig) -> Self {
-        Self {
-            address: inner.metastore_address,
-            protocol: inner.protocol,
-        }
     }
 }
 
@@ -980,7 +896,6 @@ impl TryInto<InnerStorageS3Config> for S3StorageConfig {
             security_token: self.security_token,
             master_key: self.master_key,
             root: self.root,
-            disable_credential_loader: false,
             allow_credential_chain: None,
             enable_virtual_host_style: self.enable_virtual_host_style,
             role_arn: self.s3_role_arn,
@@ -1080,46 +995,6 @@ impl TryInto<InnerStorageAzblobConfig> for AzblobStorageConfig {
             account_key: self.account_key,
             root: self.azblob_root,
             allow_credential_chain: None,
-            network_config: None,
-        })
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Args, Debug)]
-#[serde(default)]
-pub struct HdfsConfig {
-    #[clap(long = "storage-hdfs-name-node", value_name = "VALUE", default_value_t)]
-    pub name_node: String,
-    /// # TODO(xuanwo)
-    ///
-    /// Clap doesn't allow us to use root directly.
-    #[clap(long = "storage-hdfs-root", value_name = "VALUE", default_value_t)]
-    #[serde(rename = "root")]
-    pub hdfs_root: String,
-}
-
-impl Default for HdfsConfig {
-    fn default() -> Self {
-        InnerStorageHdfsConfig::default().into()
-    }
-}
-
-impl From<InnerStorageHdfsConfig> for HdfsConfig {
-    fn from(inner: InnerStorageHdfsConfig) -> Self {
-        Self {
-            name_node: inner.name_node,
-            hdfs_root: inner.root,
-        }
-    }
-}
-
-impl TryInto<InnerStorageHdfsConfig> for HdfsConfig {
-    type Error = ErrorCode;
-
-    fn try_into(self) -> Result<InnerStorageHdfsConfig> {
-        Ok(InnerStorageHdfsConfig {
-            name_node: self.name_node,
-            root: self.hdfs_root,
             network_config: None,
         })
     }
@@ -1698,16 +1573,10 @@ pub struct QueryConfig {
     pub http_handler_tls_server_key: String,
 
     #[clap(long, value_name = "VALUE", default_value_t)]
-    pub http_handler_tls_server_root_ca_cert: String,
-
-    #[clap(long, value_name = "VALUE", default_value_t)]
     pub api_tls_server_cert: String,
 
     #[clap(long, value_name = "VALUE", default_value_t)]
     pub api_tls_server_key: String,
-
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub api_tls_server_root_ca_cert: String,
 
     /// rpc server cert
     #[clap(long, value_name = "VALUE", default_value_t)]
@@ -3514,8 +3383,6 @@ pub struct ResourcesManagementConfig {
 }
 
 mod config_converters {
-    use log::warn;
-
     use super::*;
 
     impl From<InnerConfig> for Config {
@@ -3527,9 +3394,6 @@ mod config_converters {
                 task: inner.task,
                 meta: inner.meta,
                 storage: inner.storage.into(),
-                catalog: HiveCatalogConfig::default(),
-
-                catalogs: inner.catalogs,
                 cache: inner.cache,
                 spill: inner.spill.into(),
                 telemetry: inner.telemetry,
@@ -3548,29 +3412,10 @@ mod config_converters {
                 task,
                 meta,
                 storage,
-                catalog,
                 cache,
                 spill,
                 telemetry,
-                catalogs: input_catalogs,
-                ..
             } = self;
-
-            let mut catalogs = input_catalogs;
-            for catalog in catalogs.values() {
-                catalog.validate()?;
-            }
-            if !catalog.address.is_empty() || !catalog.protocol.is_empty() {
-                warn!(
-                    "`catalog` is planned to be deprecated, please add catalog in `catalogs` instead"
-                );
-                let hive = catalog.try_into()?;
-                let catalog = inner::CatalogConfig {
-                    ty: "hive".to_string(),
-                    hive,
-                };
-                catalogs.insert(CATALOG_HIVE.to_string(), catalog);
-            }
 
             let spill = convert_local_spill_config(spill)?;
             let mut log: InnerLogConfig = log.try_into()?;
@@ -3603,7 +3448,6 @@ mod config_converters {
                 task,
                 meta,
                 storage: storage.try_into()?,
-                catalogs,
                 cache,
                 spill,
                 telemetry,

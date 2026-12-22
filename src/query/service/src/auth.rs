@@ -64,7 +64,6 @@ pub enum Credential {
         password: Option<Vec<u8>>,
         client_ip: Option<String>,
     },
-    NoNeed,
 }
 
 impl Credential {
@@ -73,7 +72,6 @@ impl Credential {
             Credential::Jwt { .. } => CredentialType::Jwt,
             Credential::KeyPair { .. } => CredentialType::KeyPair,
             Credential::Password { .. } => CredentialType::Password,
-            Credential::NoNeed => CredentialType::NoNeed,
         }
     }
 
@@ -82,7 +80,6 @@ impl Credential {
             Credential::Jwt { .. } => None,
             Credential::KeyPair { .. } => None,
             Credential::Password { name, .. } => Some(name.clone()),
-            Credential::NoNeed => None,
         }
     }
 }
@@ -111,7 +108,6 @@ impl AuthMgr {
             .get_network_policy()
             .unwrap_or_default();
         match credential {
-            Credential::NoNeed => Ok(String::new()),
             Credential::Jwt {
                 token: t,
                 client_ip,

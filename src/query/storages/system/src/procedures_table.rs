@@ -34,10 +34,8 @@ use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_expression::utils::FromData;
-use databend_common_meta_app::principal::GetProcedureReq;
 use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::ListProcedureReq;
-use databend_common_meta_app::principal::ProcedureIdentity;
 use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
@@ -259,51 +257,6 @@ impl ProceduresTable {
                 created_on: proc_info.meta.created_on,
             })
             .collect())
-    }
-
-    #[async_backtrace::framed]
-    pub async fn get_procedure(
-        tenant: &Tenant,
-        name: &str,
-        args: &str,
-    ) -> Result<Option<ProcedureDetail>> {
-        let user_api = UserApiProvider::instance();
-        let mgr = user_api.procedure_api(tenant);
-        let req = GetProcedureReq::new(tenant, ProcedureIdentity::new(name, args));
-
-        match mgr.get_procedure(&req).await.map_err(meta_service_error)? {
-            Some(reply) => {
-                // Format signature as (arg1,arg2,...)
-                let signature = if reply.procedure_meta.arg_names.is_empty() {
-                    "()".to_string()
-                } else {
-                    format!("({})", reply.procedure_meta.arg_names.join(","))
-                };
-
-                // Format returns as (Type1,Type2,...)
-                let returns = if reply.procedure_meta.return_types.is_empty() {
-                    "()".to_string()
-                } else {
-                    format!(
-                        "({})",
-                        reply
-                            .procedure_meta
-                            .return_types
-                            .iter()
-                            .map(|t| t.to_string())
-                            .join(",")
-                    )
-                };
-
-                Ok(Some(ProcedureDetail {
-                    signature,
-                    returns,
-                    language: reply.procedure_meta.procedure_language.clone(),
-                    body: reply.procedure_meta.script,
-                }))
-            }
-            None => Ok(None),
-        }
     }
 
     #[async_backtrace::framed]

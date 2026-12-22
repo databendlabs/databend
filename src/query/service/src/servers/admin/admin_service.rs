@@ -110,10 +110,6 @@ impl AdminService {
                 get(super::v1::procedures::get_procedure_by_id_local),
             )
             .at(
-                "/v1/procedures/:name",
-                get(super::v1::procedures::get_procedure_by_name_local),
-            )
-            .at(
                 "v1/queries/:query_id/graph_dump",
                 get(super::v1::query_dump::running_query_dump),
             )
@@ -190,10 +186,6 @@ impl AdminService {
                     get(super::v1::procedures::get_procedure_by_id),
                 )
                 .at(
-                    "/v1/tenants/:tenant/procedures/:name",
-                    get(super::v1::procedures::get_procedure_by_name),
-                )
-                .at(
                     "/v1/tenants/:tenant/databases/:database/tables/:table/clustering_information",
                     get(super::v1::clustering_information::clustering_information_handler),
                 )
@@ -224,11 +216,6 @@ impl AdminService {
             .cert_from_file(config.query.common.api_tls_server_cert.as_str())
             .key_from_file(config.query.common.api_tls_server_key.as_str());
 
-        // if Path::new(&config.query.api_tls_server_root_ca_cert).exists() {
-        //     cfg = cfg.client_auth_required(std::fs::read(
-        //         config.query.api_tls_server_root_ca_cert.as_str(),
-        //     )?);
-        // }
         Ok(cfg)
     }
 

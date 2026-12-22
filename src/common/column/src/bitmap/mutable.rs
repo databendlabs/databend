@@ -29,7 +29,6 @@ use super::utils::get_bit;
 use super::utils::set;
 use super::utils::set_bit;
 use crate::bitmap::utils::merge_reversed;
-use crate::bitmap::utils::set_bit_unchecked;
 use crate::error::Error;
 
 /// A container of booleans. [`MutableBitmap`] is semantically equivalent
@@ -347,14 +346,6 @@ impl MutableBitmap {
                 .resize((self.length + additional).saturating_add(7) / 8, 0);
             self.length += additional;
         }
-    }
-
-    /// Sets the position `index` to `value`
-    /// # Safety
-    /// Caller must ensure that `index < self.len()`
-    #[inline]
-    pub unsafe fn set_unchecked(&mut self, index: usize, value: bool) {
-        unsafe { set_bit_unchecked(self.buffer.as_mut_slice(), index, value) }
     }
 
     /// Shrinks the capacity of the [`MutableBitmap`] to fit its current length.

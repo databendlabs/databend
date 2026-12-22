@@ -683,7 +683,6 @@ async fn test_show_tables_ignores_broken_attached_table_refresh() -> anyhow::Res
                     root: "/".to_string(),
                     access_key_id: "access_key_id".to_string(),
                     secret_access_key: "secret_access_key".to_string(),
-                    disable_credential_loader: true,
                     ..Default::default()
                 })),
                 ..TableMeta::default()
