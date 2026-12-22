@@ -41,7 +41,7 @@ async fn test_impl_batch(args: &[(Scenario, &str, Vec<usize>)], prune: bool) {
 
     for (scenario, predicate, expected_rgs) in args {
         let (file, arrow_schema) = make_test_file_rg(*scenario).await;
-        let location = stage_file(&fixture, &file).await;
+        let location = stage_file(&file).await;
         let sql = format!("select * from {location} where {predicate}");
 
         let plan = get_data_source_plan(fixture.new_query_ctx().await.unwrap(), &sql)

@@ -34,7 +34,7 @@ async fn test_batch(batches: &[(Scenario, &str, RowSelection)]) {
     let fixture = create_parquet_test_fixture().await;
     for (scenario, predicate, expected_selection) in batches {
         let (file, arrow_schema) = make_test_file_page(*scenario).await;
-        let location = stage_file(&fixture, &file).await;
+        let location = stage_file(&file).await;
         let sql = format!("select * from {location} where {predicate}");
 
         let plan = get_data_source_plan(fixture.new_query_ctx().await.unwrap(), &sql)

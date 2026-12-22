@@ -343,22 +343,16 @@ statement ok
 create or replace table rf_probe_3k_fuse32(number UInt64 not null) bloom_index_columns = 'number' bloom_index_type = 'binary_fuse32' row_per_block = 1000 as
 select (number % 1000) * 100 + (number DIV 1000) as number from numbers(100000);
 
-# TODO: on object storage, the runtime filter of these scans polls the IO runtime for
-# longer than the debug CPU budget (Long poll on GlobalIORuntime). Fixed by #21547;
-# skipped until then.
-onlyif todo
 query I
 select count() from rf_probe_3k_xor8 where number in (select number from rf_build_3k);
 ----
 3000
 
-onlyif todo
 query I
 select count() from rf_probe_3k_fuse32 where number in (select number from rf_build_3k);
 ----
 3000
 
-onlyif todo
 query T
 explain analyze select * from rf_probe_3k_xor8 where number in (select number from rf_build_3k);
 ----
@@ -416,7 +410,6 @@ HashJoin
     ├── apply join filters: [#0]
     └── estimated rows: 100000.00
 
-onlyif todo
 query T
 explain analyze select * from rf_probe_3k_fuse32 where number in (select number from rf_build_3k);
 ----
