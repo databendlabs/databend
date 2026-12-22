@@ -35,10 +35,50 @@ impl StorageEncryptionHandler for () {
 }
 
 pub fn set_storage_encryption_handler(handler: Arc<dyn StorageEncryptionHandler>) {
-    GlobalInstance::set(handler);
+    GlobalInstance::set::<Arc<dyn StorageEncryptionHandler>>(handler);
 }
 
 /// Fetch the global `StorageEncryptionHandler`, falling back to the OSS disabled handler.
 pub fn get_storage_encryption_handler() -> Arc<dyn StorageEncryptionHandler> {
-    GlobalInstance::try_get().unwrap_or_else(|| Arc::new(()))
+    GlobalInstance::try_get::<Arc<dyn StorageEncryptionHandler>>().unwrap_or_else(|| Arc::new(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct LicensedHandler;
+
+    #[async_trait::async_trait]
+    impl StorageEncryptionHandler for LicensedHandler {
+        async fn check_license(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn storage_encryption_handler_falls_back_then_resolves_registered_trait_object() {
+        let thread_name = "test_storage_encryption_handler_lookup";
+        let handle = std::thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                GlobalInstance::init_testing(thread_name);
+                let uninit_err = rt
+                    .block_on(get_storage_encryption_handler().check_license())
+                    .unwrap_err();
+                assert_eq!(uninit_err.code(), ErrorCode::LICENSE_KEY_INVALID);
+
+                set_storage_encryption_handler(Arc::new(LicensedHandler));
+                rt.block_on(get_storage_encryption_handler().check_license())
+                    .unwrap();
+                GlobalInstance::drop_testing(thread_name);
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
 }
