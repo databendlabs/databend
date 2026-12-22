@@ -240,8 +240,8 @@ meta_password = "secret"
 meta_client_timeout_in_second = 4
 
 [storage]
-type = "memory"
-storage_type = "memory"
+type = "s3"
+storage_type = "s3"
 storage_num_cpus = 4
 
 [storage.hdfs]

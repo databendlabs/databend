@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use opendal::Result;
 use opendal::raw::Access;
+use opendal::raw::AccessorInfo;
 use opendal::raw::Layer;
 use opendal::raw::LayeredAccess;
 use opendal::raw::OpCopy;
@@ -36,6 +37,7 @@ use opendal::raw::RpRead;
 use opendal::raw::RpRename;
 use opendal::raw::RpStat;
 use opendal::raw::RpWrite;
+use opendal::raw::normalize_root;
 use opendal::raw::oio;
 
 /// Views the directory `dir` of the inner storage as its root, for storage that has no root of
@@ -58,9 +60,19 @@ impl<A: Access> Layer<A> for SubdirLayer {
     type LayeredAccess = SubdirAccessor<A>;
 
     fn layer(&self, inner: A) -> Self::LayeredAccess {
+        let inner_info = inner.info();
+        let root = normalize_root(&format!("{}{}", inner_info.root(), self.dir));
+        let full_capability = inner_info.full_capability();
+        let info = AccessorInfo::default();
+        info.set_scheme(inner_info.scheme())
+            .set_name(&inner_info.name())
+            .set_root(&root)
+            .set_native_capability(inner_info.native_capability())
+            .update_full_capability(|_| full_capability);
         SubdirAccessor {
             inner,
             dir: self.dir.clone(),
+            info: Arc::new(info),
         }
     }
 }
@@ -69,6 +81,7 @@ impl<A: Access> Layer<A> for SubdirLayer {
 pub struct SubdirAccessor<A> {
     inner: A,
     dir: Arc<str>,
+    info: Arc<AccessorInfo>,
 }
 
 fn join(dir: &str, path: &str) -> String {
@@ -84,6 +97,10 @@ impl<A: Access> LayeredAccess for SubdirAccessor<A> {
 
     fn inner(&self) -> &Self::Inner {
         &self.inner
+    }
+
+    fn info(&self) -> Arc<AccessorInfo> {
+        self.info.clone()
     }
 
     async fn create_dir(&self, path: &str, args: OpCreateDir) -> Result<RpCreateDir> {
@@ -181,6 +198,14 @@ mod tests {
         let root = Operator::new(services::Memory::default())?.finish();
         root.write("t/data", "table").await?;
         let sub = root.clone().layer(SubdirLayer::new("/stage/internal/s/"));
+        let other = root.clone().layer(SubdirLayer::new("/stage/internal/s2/"));
+        assert_eq!(sub.info().root(), "/stage/internal/s/");
+        assert_eq!(other.info().root(), "/stage/internal/s2/");
+        assert_eq!(sub.info().scheme(), root.info().scheme());
+        assert_eq!(
+            format!("{:?}", sub.info().full_capability()),
+            format!("{:?}", root.info().full_capability())
+        );
 
         sub.write("a.csv", "1").await?;
         sub.write("d/b.csv", "2").await?;

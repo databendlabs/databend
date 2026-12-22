@@ -74,10 +74,26 @@ use crate::unsupported_fs::FS_UNSUPPORTED;
 static METRIC_OPENDAL_RETRIES_COUNT: LazyLock<FamilyCounter<Vec<(&'static str, String)>>> =
     LazyLock::new(|| register_counter_family("opendal_retries_count"));
 
+/// An in-memory data store is process state owned by [`DataOperator`] and cannot be reopened from
+/// `StorageParams::Memory`; reuse that instance instead of the evictable [`OperatorCache`].
+fn memory_data_operator(cfg: &StorageParams) -> Option<Operator> {
+    if matches!(cfg, StorageParams::Memory)
+        && let Some(data_op) = GlobalInstance::try_get::<DataOperator>()
+        && matches!(data_op.params(), StorageParams::Memory)
+    {
+        Some(data_op.operator())
+    } else {
+        None
+    }
+}
+
 /// Build a fresh, uncached operator for `cfg` whose retries are counted in `stats`. The cached
 /// operators are shared by everything on the node that uses the same storage parameters, so
 /// this is the way to attribute retries to one activity.
 pub fn init_operator_observed(cfg: &StorageParams, stats: Arc<RetryStats>) -> Result<Operator> {
+    if let Some(op) = memory_data_operator(cfg) {
+        return Ok(op);
+    }
     init_operator_uncached_with(cfg, EndpointPolicyScope::Trusted, Some(stats))
 }
 
@@ -92,6 +108,9 @@ pub fn init_operator_with_policy_scope(
     cfg: &StorageParams,
     endpoint_policy_scope: EndpointPolicyScope,
 ) -> Result<Operator> {
+    if let Some(op) = memory_data_operator(cfg) {
+        return Ok(op);
+    }
     let cache = get_operator_cache();
     cache
         .get_or_create(cfg, endpoint_policy_scope)
@@ -840,7 +859,12 @@ impl DataOperator {
         spill_params: Option<StorageParams>,
     ) -> databend_common_exception::Result<DataOperator> {
         let data_params = conf.params.clone();
-        let operator = init_operator(&data_params)?;
+        let operator = match &data_params {
+            StorageParams::Memory => {
+                init_operator_uncached(&data_params, EndpointPolicyScope::Trusted)?
+            }
+            _ => init_operator(&data_params)?,
+        };
         check_operator(&operator, &data_params).await?;
 
         // Init spill operator
@@ -855,6 +879,7 @@ impl DataOperator {
                 EndpointPolicyScope::Trusted,
                 None,
             )?,
+            StorageParams::Memory => init_operator_uncached(&params, EndpointPolicyScope::Trusted)?,
             _ => init_operator(&params)?,
         };
         check_operator(&spill_operator, &params).await?;
@@ -1144,10 +1169,14 @@ mod tests {
     use opendal::ErrorKind;
     use opendal::layers::RetryInterceptor;
 
+    use super::DataOperator;
     use super::DatabendRetryInterceptor;
     use super::IcebergFileIO;
+    use super::init_operator;
+    use super::init_operator_observed;
     use crate::EndpointPolicyScope;
     use crate::RetryStats;
+    use crate::StorageConfig;
 
     #[test]
     fn retry_interceptor_updates_only_its_observation_scope() {
@@ -1494,5 +1523,45 @@ mod tests {
             assert_accepted(&cfg, EndpointPolicyScope::Trusted);
             assert_accepted(&with_credential_chain(cfg), EndpointPolicyScope::External);
         }
+    }
+
+    #[tokio::test]
+    async fn memory_data_operator_survives_operator_cache_eviction() {
+        init_test_runtime();
+        let conf = StorageConfig {
+            params: StorageParams::Memory,
+            ..Default::default()
+        };
+        DataOperator::init(&conf, None).await.unwrap();
+        DataOperator::instance()
+            .operator()
+            .write("t/block.parquet", "rows")
+            .await
+            .unwrap();
+
+        // Fill the operator cache past capacity so an LRU entry would be evicted.
+        for i in 0..1100 {
+            let _ = init_operator(&s3("us-east-1", &format!("https://s3.{i}.example.com")))
+                .expect("s3 operator");
+        }
+
+        assert_eq!(
+            init_operator(&StorageParams::Memory)
+                .unwrap()
+                .read("t/block.parquet")
+                .await
+                .unwrap()
+                .to_vec(),
+            b"rows"
+        );
+        assert_eq!(
+            init_operator_observed(&StorageParams::Memory, Arc::new(RetryStats::default()))
+                .unwrap()
+                .read("t/block.parquet")
+                .await
+                .unwrap()
+                .to_vec(),
+            b"rows"
+        );
     }
 }
