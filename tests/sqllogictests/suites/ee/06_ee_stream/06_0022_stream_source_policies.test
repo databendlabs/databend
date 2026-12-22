@@ -133,6 +133,66 @@ SELECT count(*) FROM s
 statement ok
 ALTER TABLE t DROP ROW ACCESS POLICY stream_policy_rap
 
+# A standard stream compares the values its reader sees, as Snowflake does: an UPDATE that only
+# changes masked values is no change for a masked reader, and consuming the stream as that
+# reader skips it for everyone.
+query I
+SELECT id FROM s_std WITH CONSUME ORDER BY id
+----
+1
+2
+3
+
+statement ok
+UPDATE t SET secret = 'z' WHERE id = 1
+
+statement ok
+SET ROLE stream_policy_role
+
+query ITTB
+SELECT id, secret, change$action, change$is_update FROM s_std ORDER BY change$action
+----
+
+statement ok
+SET ROLE account_admin
+
+query ITTB
+SELECT id, secret, change$action, change$is_update FROM s_std ORDER BY change$action
+----
+1 a DELETE 1
+1 z INSERT 1
+
+statement ok
+SET ROLE stream_policy_role
+
+query I
+SELECT id FROM s_std WITH CONSUME
+----
+
+statement ok
+SET ROLE account_admin
+
+query I
+SELECT count(*) FROM s_std
+----
+0
+
+# An UPDATE that also changes an unmasked column is a change for every reader.
+statement ok
+UPDATE t SET secret = 'y', dept = 'eng' WHERE id = 1
+
+statement ok
+SET ROLE stream_policy_role
+
+query ITTTB
+SELECT id, dept, secret, change$action, change$is_update FROM s_std ORDER BY change$action
+----
+1 sales *** DELETE 1
+1 eng *** INSERT 1
+
+statement ok
+SET ROLE account_admin
+
 statement ok
 ALTER TABLE t MODIFY COLUMN secret UNSET MASKING POLICY
 
