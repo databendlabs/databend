@@ -223,10 +223,6 @@ impl StageFilesInfo {
         thread_num: usize,
         max_files: Option<usize>,
     ) -> Result<Vec<StageFileInfo>> {
-        if self.path == STDIN_FD {
-            return Ok(vec![stdin_stage_info()]);
-        }
-
         if let Some(files) = &self.files {
             self.list_files(operator, thread_num, max_files, files)
                 .await
@@ -250,10 +246,6 @@ impl StageFilesInfo {
         thread_num: usize,
         max_files: Option<usize>,
     ) -> Result<StageFileInfoStream> {
-        if self.path == STDIN_FD {
-            return Ok(Box::pin(stream::iter(vec![Ok(stdin_stage_info())])));
-        }
-
         if let Some(files) = &self.files {
             let files = self
                 .list_files(operator, thread_num, max_files, files)
@@ -293,9 +285,6 @@ impl StageFilesInfo {
         pattern: Option<Regex>,
         max_files: Option<usize>,
     ) -> Result<StageFileInfoStream> {
-        if path == STDIN_FD {
-            return Ok(Box::pin(stream::once(async { Ok(stdin_stage_info()) })));
-        }
         let prefix_len = if path == "/" { 0 } else { path.len() };
         let prefix_meta = operator.stat(path).await;
         let file_exact: Option<Result<StageFileInfo>> = match prefix_meta {
@@ -404,20 +393,6 @@ fn check_file(path: &str, mode: EntryMode, pattern: &Option<Regex>) -> bool {
         pattern.as_ref().is_none_or(|p| p.is_match(path))
     } else {
         false
-    }
-}
-
-pub const STDIN_FD: &str = "/dev/fd/0";
-
-fn stdin_stage_info() -> StageFileInfo {
-    StageFileInfo {
-        path: STDIN_FD.to_string(),
-        size: u64::MAX,
-        md5: None,
-        last_modified: Some(Utc::now()),
-        etag: None,
-        status: StageFileStatus::NeedCopy,
-        creator: None,
     }
 }
 

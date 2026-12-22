@@ -31,9 +31,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 typetag = { workspace = true }
 
-[features]
-storage-hdfs = ["paimon/storage-hdfs"]
-
 [dev-dependencies]
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }

@@ -19,7 +19,6 @@ use http::StatusCode;
 use poem::IntoResponse;
 use poem::web::Json;
 use poem::web::Path;
-use poem::web::Query;
 
 #[poem::handler]
 #[async_backtrace::framed]
@@ -53,26 +52,6 @@ pub async fn get_procedure_by_id(
 
 #[poem::handler]
 #[async_backtrace::framed]
-pub async fn get_procedure_by_name(
-    Path((tenant, name)): Path<(String, String)>,
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> poem::Result<impl IntoResponse> {
-    let args = params.get("args").map(|s| s.as_str()).unwrap_or("");
-    match ProceduresTable::get_procedure(&Tenant::new_literal(&tenant), &name, args).await {
-        Ok(Some(procedure)) => Ok(Json(procedure)),
-        Ok(None) => Err(poem::Error::from_string(
-            format!("procedure not found: {}({})", name, args),
-            StatusCode::NOT_FOUND,
-        )),
-        Err(cause) => Err(poem::Error::from_string(
-            format!("failed to get procedure. cause: {:?}", cause),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )),
-    }
-}
-
-#[poem::handler]
-#[async_backtrace::framed]
 pub async fn list_procedures_local() -> poem::Result<impl IntoResponse> {
     let tenant = &GlobalConfig::instance().query.tenant_id;
     match ProceduresTable::get_procedures(tenant).await {
@@ -94,27 +73,6 @@ pub async fn get_procedure_by_id_local(
         Ok(Some(procedure)) => Ok(Json(procedure)),
         Ok(None) => Err(poem::Error::from_string(
             format!("procedure not found with id: {}", procedure_id),
-            StatusCode::NOT_FOUND,
-        )),
-        Err(cause) => Err(poem::Error::from_string(
-            format!("failed to get procedure. cause: {:?}", cause),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )),
-    }
-}
-
-#[poem::handler]
-#[async_backtrace::framed]
-pub async fn get_procedure_by_name_local(
-    Path(name): Path<String>,
-    Query(params): Query<std::collections::HashMap<String, String>>,
-) -> poem::Result<impl IntoResponse> {
-    let tenant = &GlobalConfig::instance().query.tenant_id;
-    let args = params.get("args").map(|s| s.as_str()).unwrap_or("");
-    match ProceduresTable::get_procedure(tenant, &name, args).await {
-        Ok(Some(procedure)) => Ok(Json(procedure)),
-        Ok(None) => Err(poem::Error::from_string(
-            format!("procedure not found: {}({})", name, args),
             StatusCode::NOT_FOUND,
         )),
         Err(cause) => Err(poem::Error::from_string(

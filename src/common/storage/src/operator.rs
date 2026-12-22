@@ -33,8 +33,6 @@ use databend_common_meta_app::storage::StorageAzblobConfig;
 use databend_common_meta_app::storage::StorageCosConfig;
 use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageGcsConfig;
-#[cfg(feature = "storage-hdfs")]
-use databend_common_meta_app::storage::StorageHdfsConfig;
 use databend_common_meta_app::storage::StorageHttpConfig;
 use databend_common_meta_app::storage::StorageHuggingfaceConfig;
 use databend_common_meta_app::storage::StorageIpfsConfig;
@@ -132,13 +130,12 @@ fn init_operator_uncached_with(
             endpoint_policy_scope,
             retry_stats,
         )?,
-        #[cfg(feature = "storage-hdfs")]
-        StorageParams::Hdfs(cfg) => build_operator(
-            init_hdfs_operator(cfg)?,
-            cfg.network_config.as_ref(),
-            endpoint_policy_scope,
-            retry_stats.clone(),
-        )?,
+        StorageParams::Hdfs(_) => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                anyhow!("HDFS storage backend is not supported"),
+            ));
+        }
         StorageParams::Http(cfg) => {
             let (builder, layer) = init_http_operator(cfg)?;
             build_operator(
@@ -525,18 +522,6 @@ fn sanitize_gcs_service_account(credential: &str) -> Result<String> {
         "private_key": field("private_key")?,
     });
     Ok(BASE64_STANDARD.encode(sanitized.to_string()))
-}
-
-/// init_hdfs_operator will init an opendal hdfs operator.
-#[cfg(feature = "storage-hdfs")]
-fn init_hdfs_operator(cfg: &StorageHdfsConfig) -> Result<impl Builder> {
-    let builder = services::Hdfs::default()
-        // Endpoint.
-        .name_node(&cfg.name_node)
-        // Root
-        .root(&cfg.root);
-
-    Ok(builder)
 }
 
 fn init_ipfs_operator(cfg: &StorageIpfsConfig) -> Result<impl Builder> {
