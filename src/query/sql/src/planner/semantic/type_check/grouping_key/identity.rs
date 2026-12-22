@@ -44,19 +44,17 @@
 //!   resolve as in the SELECT list, as in Snowflake: `k + 1` is the key
 //!   `a + 1` with `SELECT a AS k`, however either is written. An alias of the
 //!   column of its name, `a` or `a AS a`, is the column. Only the aliases of
-//!   the SELECT of the keys expand.
+//!   the SELECT of the keys expand, see `item_column`.
 //! - A part without columns is no key of an enclosing SELECT.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
 use databend_common_ast::Span;
-use databend_common_ast::ast::ColumnID;
-use databend_common_ast::ast::ColumnRef;
-use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Literal;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::Scalar;
 use databend_common_expression::resolve_type_name;
 use databend_common_expression::types::DataType;
@@ -69,14 +67,13 @@ use super::super::CoreExprId;
 use super::super::TypeCheckAdapter;
 use super::super::TypeChecker;
 use super::super::async_functions::CoreAsyncFunction;
-use super::super::lambda::LambdaBodyState;
 use super::super::scalar_fold::BoundScalar;
 use super::super::special_function::SpecialFunction;
 use super::context_chain;
+use crate::IndexType;
 use crate::Symbol;
-use crate::binder::AliasLookup;
 use crate::binder::ExprContext;
-use crate::binder::NameResolutionResult;
+use crate::binder::ResolvedRef;
 use crate::binder::SelectItemSource;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::BoundColumnRef;
@@ -85,6 +82,9 @@ use crate::plans::ScalarExpr;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum NodeTag {
     Column(Symbol),
+    /// An internal column of a table, which has no symbol before binding
+    /// adds it, see `ResolvedRef::InternalColumn`.
+    InternalColumn(IndexType, ColumnId),
     Literal(Scalar),
     Call(&'static str),
     /// The target type as the cast binds it, see `resolve_bound_cast`.
@@ -137,9 +137,17 @@ impl NodeTag {
     }
 }
 
+/// The SELECT items, by position, that an alias to expand refers to.
 struct AliasReference {
-    name: String,
     positions: SmallVec<[usize; 2]>,
+}
+
+/// The name written at the column reference `id`, for diagnostics.
+fn written_name(arena: &CoreExprArena<'_>, id: CoreExprId) -> String {
+    match arena.get(id) {
+        CoreExpr::ColumnRef { column, .. } => column.column.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn map_access_paths(paths: &VecDeque<(Span, Literal)>) -> Vec<String> {
@@ -216,7 +224,7 @@ impl GroupingKeyIdentities {
             return part;
         }
         let part = self.column_free.len() as PartId;
-        let column_free = !matches!(node.0, NodeTag::Column(_))
+        let column_free = !matches!(node.0, NodeTag::Column(_) | NodeTag::InternalColumn(..))
             && node.1.iter().all(|child| self.column_free[*child as usize]);
         self.column_free.push(column_free);
         if let (NodeTag::MapAccess(paths), [base]) = (&node.0, node.1.as_slice()) {
@@ -277,7 +285,6 @@ impl GroupingKeyIdentities {
 fn async_function_tag(function: &CoreAsyncFunction<'_>) -> String {
     match function {
         CoreAsyncFunction::NextVal { sequence } => format!("nextval/{sequence}"),
-        CoreAsyncFunction::DictGet(function) => format!("dict_get/{}", function.dictionary),
         CoreAsyncFunction::ReadFile(function) => {
             format!("read_file/{}", function.stage.is_some())
         }
@@ -334,7 +341,6 @@ fn describe_out_of_domain(expr: &CoreExpr<'_>) -> String {
         CoreExpr::AsyncFunction { function, .. } => {
             let name = match function {
                 CoreAsyncFunction::NextVal { .. } => "nextval",
-                CoreAsyncFunction::DictGet(_) => "dict_get",
                 CoreAsyncFunction::ReadFile(_) => "read_file",
                 CoreAsyncFunction::Sleep(_) => "sleep",
             };
@@ -395,10 +401,7 @@ where A: TypeCheckAdapter
         id: CoreExprId,
     ) -> Option<(NodeTag, SmallVec<[CoreExprId; 4]>)> {
         Some(match arena.get(id) {
-            CoreExpr::ColumnRef { column, .. } => match self.identity_lambda_param(column) {
-                Some(param) => (param, smallvec![]),
-                None => (NodeTag::Column(self.identity_column(column)?), smallvec![]),
-            },
+            CoreExpr::ColumnRef { .. } => (self.identity_column(arena, id)?, smallvec![]),
             CoreExpr::Literal { value, .. } => (NodeTag::Literal(value.clone()), smallvec![]),
             CoreExpr::Call {
                 func_name, args, ..
@@ -468,7 +471,7 @@ where A: TypeCheckAdapter
                 has_window: false,
                 ..
             } => (
-                NodeTag::Udf(normalize_identifier(name, self.name_resolution_ctx).name),
+                NodeTag::Udf(normalize_identifier(name, self.object_names()).name),
                 args.iter().map(|(_, arg)| *arg).collect(),
             ),
             CoreExpr::ScalarFunction {
@@ -505,7 +508,9 @@ where A: TypeCheckAdapter
     }
 
     /// Run `f` on `child` of the node `id`, with the parameters in scope if
-    /// it is the body of a lambda, whose names resolve as `LambdaBodyState`.
+    /// it is the body of a lambda. The names of the body are resolved, as a
+    /// lambda body sees them, see `resolve_names.rs`; the parameters only
+    /// give positions to the references to them, see `NodeTag::LambdaParam`.
     fn with_identity_child<T>(
         &mut self,
         arena: &CoreExprArena<'_>,
@@ -517,16 +522,15 @@ where A: TypeCheckAdapter
         else {
             return f(self);
         };
-        let state = LambdaBodyState::enter(self);
         self.grouping_key.identity_lambda_params.push(params);
         let result = f(self);
         self.grouping_key.identity_lambda_params.pop();
-        state.leave(self);
         result
     }
 
-    fn identity_lambda_param(&self, column: &ColumnRef) -> Option<NodeTag> {
-        let name = self.unqualified_name(column)?;
+    /// The position of the parameter `name` of a lambda around the node whose
+    /// identity is computed, `None` for one of a lambda outside it.
+    fn identity_lambda_param(&self, name: &str) -> Option<NodeTag> {
         self.grouping_key
             .identity_lambda_params
             .iter()
@@ -540,137 +544,67 @@ where A: TypeCheckAdapter
 
     /// Other aliases are expanded before, see `alias_reference`. A computed
     /// column is identified by its symbol, not its expression.
-    fn identity_column(&self, column: &ColumnRef) -> Option<Symbol> {
-        if self.is_lambda_param_ref(column) {
-            return None;
-        }
-        match self.resolve_column_name(column).ok()? {
-            NameResolutionResult::Column(binding) => Some(binding.index),
-            NameResolutionResult::Alias { index, .. } => self.same_name_column(index),
-            NameResolutionResult::SelectItems { positions, .. } => {
-                let mut columns = positions
-                    .iter()
-                    .map(|position| self.same_name_column(*position));
+    fn identity_column(&self, arena: &CoreExprArena<'_>, id: CoreExprId) -> Option<NodeTag> {
+        Some(match arena.resolved_ref(id)?.ok()? {
+            ResolvedRef::Column(binding) => NodeTag::Column(binding.index),
+            ResolvedRef::InternalColumn {
+                table_index,
+                column,
+            } => NodeTag::InternalColumn(*table_index, column.column_id()),
+            ResolvedRef::Items(items) => {
+                let mut columns = items.iter().map(|item| self.item_column(item.position()));
                 let first = columns.next()??;
-                columns.all(|column| column == Some(first)).then_some(first)
-            }
-            NameResolutionResult::InternalColumn(_) => None,
-        }
-    }
-
-    /// `a` or `a AS a`. A cast over the column, which takes its name too, is
-    /// not.
-    fn is_same_name_column_item(&self, position: usize) -> bool {
-        let Some(items) = &self.select_items else {
-            return false;
-        };
-        let item = items.exprs().item(position);
-        match &item.source {
-            SelectItemSource::Expr {
-                expr:
-                    Expr::ColumnRef {
-                        column:
-                            ColumnRef {
-                                column: ColumnID::Name(ident),
-                                ..
-                            },
-                        ..
-                    },
-                ..
-            } => normalize_identifier(ident, self.name_resolution_ctx).name == item.alias,
-            // A column that `*` expands to.
-            SelectItemSource::Star {
-                scalar: ScalarExpr::BoundColumnRef(column),
-                ..
-            } => column.column.column_name == item.alias,
-            SelectItemSource::Expr { .. } | SelectItemSource::Star { .. } => false,
-        }
-    }
-
-    fn same_name_column(&self, position: usize) -> Option<Symbol> {
-        if !self.is_same_name_column_item(position) {
-            return None;
-        }
-        match &self.select_items.as_ref()?.exprs().item(position).source {
-            SelectItemSource::Star { column, .. } => Some(*column),
-            SelectItemSource::Expr {
-                expr:
-                    Expr::ColumnRef {
-                        column:
-                            ColumnRef {
-                                database,
-                                table,
-                                column: ColumnID::Name(ident),
-                            },
-                        ..
-                    },
-                ..
-            } => {
-                let normalize = |ident| normalize_identifier(ident, self.name_resolution_ctx).name;
-                let database = database.as_ref().map(normalize);
-                let table = table.as_ref().map(normalize);
-                let ident = normalize_identifier(ident, self.name_resolution_ctx);
-                match self
-                    .bind_context
-                    .resolve_name(
-                        database.as_deref(),
-                        table.as_deref(),
-                        &ident,
-                        AliasLookup::all(&[]),
-                        self.name_resolution_ctx,
-                    )
-                    .ok()?
-                {
-                    NameResolutionResult::Column(binding) => Some(binding.index),
-                    _ => None,
+                if !columns.all(|column| column == Some(first)) {
+                    return None;
                 }
+                NodeTag::Column(first)
             }
-            SelectItemSource::Expr { .. } => None,
+            ResolvedRef::LambdaParam(name) => self.identity_lambda_param(name)?,
+            ResolvedRef::Parameter(_) => return None,
+        })
+    }
+
+    /// The column that the SELECT item at `position` is, if it is a column
+    /// named as its item, `a` or `a AS a`, or a column that `*` expands to:
+    /// its alias is a name of the column, so a reference to the item is the
+    /// column, in the keys of any SELECT. Another item, `a AS k` too, stands
+    /// for its value, and its alias expands only for the keys of its own
+    /// SELECT, see `alias_reference`: in a subquery, `k + 1` is `k` plus one,
+    /// not a key `a + 1` of the enclosing SELECT. A cast over the column,
+    /// which takes its name, is no column.
+    fn item_column(&self, position: usize) -> Option<Symbol> {
+        let items = self.select_items.as_ref()?.exprs();
+        let item = items.item(position);
+        match &item.source {
+            SelectItemSource::Star {
+                scalar: ScalarExpr::BoundColumnRef(_),
+                column,
+            } => Some(*column),
+            SelectItemSource::Expr { root, .. } => match items.arena().resolved_ref(*root) {
+                Some(Ok(ResolvedRef::Column(binding))) if binding.column_name == item.alias => {
+                    Some(binding.index)
+                }
+                _ => None,
+            },
+            SelectItemSource::Star { .. } => None,
         }
     }
 
     fn alias_reference(&self, arena: &CoreExprArena<'_>, id: CoreExprId) -> Option<AliasReference> {
-        let CoreExpr::ColumnRef { column, .. } = arena.get(id) else {
+        let ResolvedRef::Items(items) = arena.resolved_ref(id)?.ok()? else {
             return None;
         };
-        if self.is_lambda_param_ref(column) || self.identity_lambda_param(column).is_some() {
+        // Items that are columns of their names are those columns, see
+        // `item_column`.
+        if items
+            .iter()
+            .all(|item| self.item_column(item.position()).is_some())
+        {
             return None;
         }
-        let (name, positions) = match self.resolve_column_name(column).ok()? {
-            NameResolutionResult::Alias { alias, index, .. } => (alias, smallvec![index]),
-            NameResolutionResult::SelectItems { alias, positions } => (alias, positions.into()),
-            NameResolutionResult::Column(_) | NameResolutionResult::InternalColumn(_) => {
-                return None;
-            }
-        };
-        let same_name_column = positions
-            .iter()
-            .all(|position| self.is_same_name_column_item(*position));
-        (!same_name_column).then_some(AliasReference { name, positions })
-    }
-
-    /// The names of the item as in the SELECT list: an input column first, then
-    /// an alias of an item before it, whichever clause refers to the item.
-    fn with_select_item_names<T>(&mut self, position: usize, f: impl FnOnce(&mut Self) -> T) -> T {
-        let Some(lookup) = self
-            .select_items
-            .as_ref()
-            .map(|items| items.exprs().select_item_lookup(position))
-        else {
-            return f(self);
-        };
-        let aliases = std::mem::replace(&mut self.aliases, lookup);
-        let expr_context = self
-            .bind_context
-            .replace_expr_context(ExprContext::SelectClause);
-        let lambda_params = std::mem::take(&mut self.lambda_params);
-        let identity_lambda_params = std::mem::take(&mut self.grouping_key.identity_lambda_params);
-        let result = f(self);
-        self.grouping_key.identity_lambda_params = identity_lambda_params;
-        self.lambda_params = lambda_params;
-        self.bind_context.expr_context = expr_context;
-        self.aliases = aliases;
-        result
+        Some(AliasReference {
+            positions: items.iter().map(|item| item.position()).collect(),
+        })
     }
 
     /// Rejects the first node out of the domain, also in the item of an alias.
@@ -722,7 +656,7 @@ where A: TypeCheckAdapter
                 Some(first) if first != part => {
                     return Err(ErrorCode::SemanticError(format!(
                         "column {} reference or alias is ambiguous, please use another alias name",
-                        alias.name
+                        written_name(arena, id)
                     ))
                     .set_span(node_span(arena.get(id))));
                 }
@@ -730,7 +664,10 @@ where A: TypeCheckAdapter
             }
         }
         result.ok_or_else(|| {
-            ErrorCode::Internal(format!("alias {} names no SELECT item", alias.name))
+            ErrorCode::Internal(format!(
+                "alias {} names no SELECT item",
+                written_name(arena, id)
+            ))
         })
     }
 
@@ -747,10 +684,9 @@ where A: TypeCheckAdapter
             return Err(ErrorCode::Internal("SELECT items are not available"));
         };
         let part = match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => self
-                .with_select_item_names(position, |this| {
-                    this.insert_grouping_key_parts(items.arena(), *root, identities)
-                })?,
+            SelectItemSource::Expr { root, .. } => {
+                self.insert_grouping_key_parts(items.arena(), *root, identities)?
+            }
             SelectItemSource::Star { column, .. } => {
                 identities.insert((NodeTag::Column(*column), smallvec![]))
             }
@@ -826,9 +762,9 @@ where A: TypeCheckAdapter
         }
         let items = self.select_items.as_ref()?.exprs();
         let found = match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
-                this.subqueries_out_of_domain(items.arena(), *root)
-            }),
+            SelectItemSource::Expr { root, .. } => {
+                self.subqueries_out_of_domain(items.arena(), *root)
+            }
             SelectItemSource::Star { .. } => Some(false),
         };
         self.grouping_key_memo
@@ -939,9 +875,9 @@ where A: TypeCheckAdapter
         }
         let items = self.select_items.as_ref()?.exprs();
         let path = match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
-                this.access_path(items.arena(), *root, identities, 0, false)
-            }),
+            SelectItemSource::Expr { root, .. } => {
+                self.access_path(items.arena(), *root, identities, 0, false)
+            }
             SelectItemSource::Star { column, .. } => identities
                 .get(&(NodeTag::Column(*column), smallvec![]))
                 .map(AccessPath::node),
@@ -1000,14 +936,11 @@ where A: TypeCheckAdapter
         identities: &GroupingKeyIdentities,
     ) -> Result<Option<usize>> {
         if arena.bare_name(id).is_some()
-            && let CoreExpr::ColumnRef { column, .. } = arena.get(id)
+            && let Some(reference) = arena.resolved_ref(id)
         {
-            let positions = match self.resolve_column_name(column)? {
-                NameResolutionResult::Alias { index, .. } => vec![index],
-                NameResolutionResult::SelectItems { positions, .. } => positions,
-                NameResolutionResult::Column(_) | NameResolutionResult::InternalColumn(_) => {
-                    vec![]
-                }
+            let positions = match reference? {
+                ResolvedRef::Items(items) => items.iter().map(|item| item.position()).collect(),
+                _ => vec![],
             };
             if !positions.is_empty() {
                 return Ok(self.select_items_key(&positions, identities));
@@ -1054,9 +987,7 @@ where A: TypeCheckAdapter
         }
         let items = self.select_items.as_ref()?.exprs();
         let alias = match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => self.with_select_item_names(position, |this| {
-                this.alias_reference(items.arena(), *root)
-            }),
+            SelectItemSource::Expr { root, .. } => self.alias_reference(items.arena(), *root),
             SelectItemSource::Star { .. } => None,
         };
         let key = match alias {

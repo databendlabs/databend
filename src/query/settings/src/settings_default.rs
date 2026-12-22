@@ -32,8 +32,6 @@ use super::settings_getter_setter::SpillFileFormat;
 static DEFAULT_SETTINGS: OnceLock<Arc<DefaultSettings>> = OnceLock::new();
 
 // Default value of cost factor settings
-#[allow(dead_code)]
-static COST_FACTOR_COMPUTE_PER_ROW: u64 = 1;
 static COST_FACTOR_HASH_TABLE_PER_ROW: u64 = 10;
 static COST_FACTOR_AGGREGATE_PER_ROW: u64 = 5;
 static COST_FACTOR_NETWORK_PER_ROW: u64 = 50;
@@ -1133,7 +1131,7 @@ impl DefaultSettings {
                 }),
                 ("enable_recluster_inverted_index_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Reuse compatible inverted indexes during recluster.",
+                    desc: "Reuse compatible inverted indexes during recluster and compaction.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1196,6 +1194,13 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(2..=u64::MAX)),
+                }),
+                ("compact_newest_data_wait_secs", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(3600),
+                    desc: "Seconds after its last write during which the newest small blocks of a partition only merge among themselves in compaction, rather than into a full block. 0 disables the wait.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("enable_distributed_recluster", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
@@ -1299,6 +1304,13 @@ impl DefaultSettings {
                 ("enable_table_schema_refresh", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Refresh table schemas from storage when listing system.tables, system.columns, or system.statistics, and refresh system.tables statistics. This reflects changes invisible to the meta server (currently only read-only ATTACH tables). Disabled by default; refreshing an ATTACH table may require multiple storage requests.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_compatible_masking_policy", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Creates masking policies with the compatible syntax, checked as before: the body may name columns that are not its parameters. Disabled by default: the body must read only its parameters.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),

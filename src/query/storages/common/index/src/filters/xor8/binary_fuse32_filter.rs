@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::fmt::Display;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -27,13 +26,14 @@ use xorf::DmaSerializable;
 use xorf::Filter as XorFilter;
 use xorf::FilterRef as XorFilterRef;
 
+use super::DigestAccumulator;
 use crate::Index;
 use crate::filters::Filter;
 use crate::filters::FilterBuilder;
 
 #[derive(Default)]
 pub struct BinaryFuse32Builder {
-    digests: HashSet<u64>,
+    digests: DigestAccumulator,
 }
 
 // Databend-specific retry policy. The upstream xorf constructor does not expose
@@ -138,7 +138,7 @@ impl BinaryFuse32Builder {
     }
 
     pub(super) fn into_digests(self) -> Vec<u64> {
-        self.digests.into_iter().collect()
+        self.digests.into_unique_digests()
     }
 
     pub(super) fn build_from_digests(
@@ -274,21 +274,26 @@ impl FilterBuilder for BinaryFuse32Builder {
     fn add_key<K: Hash>(&mut self, key: &K) {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hasher);
-        self.digests.insert(hasher.finish());
+        self.digests.push(hasher.finish());
     }
 
     fn add_keys<K: Hash>(&mut self, keys: &[K]) {
+        self.digests.reserve(keys.len());
         for key in keys {
             self.add_key(key);
         }
     }
 
     fn add_digest(&mut self, digest: u64) {
-        self.digests.insert(digest);
+        self.digests.push(digest);
     }
 
     fn add_digests<'i, I: IntoIterator<Item = &'i u64>>(&mut self, digests: I) {
         self.digests.extend(digests.into_iter().copied());
+    }
+
+    fn add_owned_digests(&mut self, digests: Vec<u64>) {
+        self.digests.add_owned(digests);
     }
 
     fn build(self) -> Result<Self::Filter, Self::Error> {

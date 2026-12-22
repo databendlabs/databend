@@ -1,6 +1,8 @@
-# A distributed UPDATE/DELETE whose input reaches the target scan without a join or an
-# exchange skips the `_row_id` (block id) shuffle: each block is scanned by one node only,
-# so that node already holds every matched row of the block. A join keeps the shuffle.
+# Distributed UPDATE/DELETE plans whose target rows stay on the node that scanned their
+# target block skip the post-input `_row_id` (block-id) shuffle on both `MutationInPlace`
+# and copy-on-write `DataMutation`. Plan shapes are asserted in planner golden tests
+# (`src/query/sql/tests/it/optimizer/mutation_locality.txt`); this cluster suite verifies
+# end-to-end execution results across multi-segment, multi-block tables.
 
 query I
 SELECT if(count(*) >= 2, 1, 0) FROM system.clusters
@@ -12,218 +14,6 @@ CREATE OR REPLACE DATABASE mutation_skip_row_id_shuffle
 
 statement ok
 USE mutation_skip_row_id_shuffle
-
-statement ok
-CREATE OR REPLACE TABLE t_explain(a INT NOT NULL, s STRING NOT NULL)
-
-statement ok
-INSERT INTO t_explain VALUES (1, 'a'), (2, 'b')
-
-statement ok
-INSERT INTO t_explain VALUES (3, 'c'), (4, 'd')
-
-statement ok
-CREATE OR REPLACE TABLE t_source(a INT NOT NULL)
-
-statement ok
-INSERT INTO t_source VALUES (1), (3)
-
-# No Hash exchange between the Filter and MutationManipulate.
-query T
-EXPLAIN DELETE FROM t_explain WHERE _segment_name = 'none'
-----
-CommitSink
-└── Exchange
-    ├── output columns: []
-    ├── exchange type: Merge
-    └── DataMutation
-        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── MutationManipulate
-            ├── matched delete: [condition: None]
-            └── Filter
-                ├── output columns: [t_explain._segment_name (#2), t_explain._row_id (#3)]
-                ├── filters: [t_explain._segment_name (#2) = 'none']
-                ├── estimated rows: 2.00
-                └── TableScan
-                    ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                    ├── scan id: 0
-                    ├── output columns: [_segment_name (#2), _row_id (#3)]
-                    ├── read rows: 0
-                    ├── read size: 0
-                    ├── partitions total: 2
-                    ├── partitions scanned: 0
-                    ├── push downs: [filters: [t_explain._segment_name (#2) = 'none'], limit: NONE]
-                    └── estimated rows: 4.00
-
-statement ok
-CREATE OR REPLACE FUNCTION mutation_skip_row_id_shuffle_inc(INT) RETURNS INT LANGUAGE javascript HANDLER = 'inc' AS $$ export function inc(x) { return x + 1; } $$
-
-# A UDF in the filter adds Udf and EvalScalar between the Filter and the scan.
-query T
-EXPLAIN DELETE FROM t_explain WHERE mutation_skip_row_id_shuffle_inc(a) = 3
-----
-CommitSink
-└── Exchange
-    ├── output columns: []
-    ├── exchange type: Merge
-    └── DataMutation
-        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── MutationManipulate
-            ├── matched delete: [condition: None]
-            └── Filter
-                ├── output columns: [t_explain._row_id (#2)]
-                ├── filters: [is_true(inc(a) (#4) = 3)]
-                ├── estimated rows: 2.00
-                └── Udf
-                    ├── output columns: [t_explain._row_id (#2), inc(a)_arg_0 (#3), inc(a) (#4)]
-                    ├── estimated rows: 4.00
-                    ├── udf functions: inc(inc(a)_arg_0 (#3))
-                    └── EvalScalar
-                        ├── output columns: [t_explain._row_id (#2), inc(a)_arg_0 (#3)]
-                        ├── expressions: [CAST(t_explain.a (#0) AS Int32 NULL)]
-                        ├── estimated rows: 4.00
-                        └── TableScan
-                            ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                            ├── scan id: 0
-                            ├── output columns: [a (#0), _row_id (#2)]
-                            ├── read rows: 4
-                            ├── read size: < 1 KiB
-                            ├── partitions total: 2
-                            ├── partitions scanned: 2
-                            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
-                            ├── push downs: [filters: [], limit: NONE]
-                            └── estimated rows: 4.00
-
-statement ok
-DROP FUNCTION mutation_skip_row_id_shuffle_inc
-
-# UPDATE fetches the lazy column `s` with RowFetch after the scan.
-query T
-EXPLAIN UPDATE t_explain SET s = concat(s, '_u') WHERE _block_name != '' AND a > 2
-----
-CommitSink
-└── Exchange
-    ├── output columns: []
-    ├── exchange type: Merge
-    └── DataMutation
-        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── MutationManipulate
-            ├── matched update: [condition: None, update set s = concat(t_explain.s (#1), '_u')]
-            └── RowFetch
-                ├── output columns: [t_explain.a (#0), t_explain._block_name (#2), t_explain._row_id (#3), t_explain.s (#1)]
-                ├── columns to fetch: [s]
-                └── Filter
-                    ├── output columns: [t_explain.a (#0), t_explain._block_name (#2), t_explain._row_id (#3)]
-                    ├── filters: [t_explain.a (#0) > 2, t_explain._block_name (#2) <> '']
-                    ├── estimated rows: 2.00
-                    └── TableScan
-                        ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                        ├── scan id: 0
-                        ├── output columns: [a (#0), _block_name (#2), _row_id (#3)]
-                        ├── read rows: 2
-                        ├── read size: < 1 KiB
-                        ├── partitions total: 2
-                        ├── partitions scanned: 1
-                        ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                        ├── push downs: [filters: [t_explain.a (#0) > 2 and t_explain._block_name (#2) <> ''], limit: NONE]
-                        └── estimated rows: 4.00
-
-# Subqueries become joins after decorrelation and keep the Hash exchange on `_row_id`.
-query T
-EXPLAIN DELETE FROM t_explain WHERE _block_name != '' AND a IN (SELECT a FROM t_source)
-----
-CommitSink
-└── Exchange
-    ├── output columns: []
-    ├── exchange type: Merge
-    └── DataMutation
-        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── MutationManipulate
-            ├── matched delete: [condition: None]
-            └── Exchange
-                ├── output columns: [t_explain._block_name (#2), t_explain._row_id (#4)]
-                ├── exchange type: Hash(bit_and(bit_shift_right(t_explain._row_id (#4), 31), 2047))
-                └── HashJoin
-                    ├── output columns: [t_explain._block_name (#2), t_explain._row_id (#4)]
-                    ├── join type: LEFT SEMI
-                    ├── build keys: [subquery_3 (#3)]
-                    ├── probe keys: [t_explain.a (#0)]
-                    ├── keys is null equal: [false]
-                    ├── filters: []
-                    ├── build join filters:
-                    │   └── filter id:0, build key:subquery_3 (#3), probe targets:[t_explain.a (#0)@scan0], filter type:bloom,inlist,min_max
-                    ├── estimated rows: 2.00
-                    ├── Exchange(Build)
-                    │   ├── output columns: [t_source.a (#3)]
-                    │   ├── exchange type: Broadcast
-                    │   └── TableScan
-                    │       ├── table: default.mutation_skip_row_id_shuffle.t_source
-                    │       ├── scan id: 1
-                    │       ├── output columns: [a (#3)]
-                    │       ├── read rows: 2
-                    │       ├── read size: < 1 KiB
-                    │       ├── partitions total: 1
-                    │       ├── partitions scanned: 1
-                    │       ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 1 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                    │       ├── push downs: [filters: [], limit: NONE]
-                    │       └── estimated rows: 2.00
-                    └── Filter(Probe)
-                        ├── output columns: [t_explain.a (#0), t_explain._block_name (#2), t_explain._row_id (#4)]
-                        ├── filters: [t_explain._block_name (#2) <> '']
-                        ├── estimated rows: 2.00
-                        └── TableScan
-                            ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                            ├── scan id: 0
-                            ├── output columns: [a (#0), _block_name (#2), _row_id (#4)]
-                            ├── read rows: 4
-                            ├── read size: < 1 KiB
-                            ├── partitions total: 2
-                            ├── partitions scanned: 2
-                            ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 2 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>>]
-                            ├── push downs: [filters: [t_explain._block_name (#2) <> ''], limit: NONE]
-                            ├── apply join filters: [#0]
-                            └── estimated rows: 4.00
-
-# An in-place UPDATE ... FROM keeps the Hash exchange on `_row_id` when its join is folded away.
-statement ok
-SET enable_mutation_in_place_update = 1
-
-query T
-EXPLAIN UPDATE t_explain SET s = src.x FROM (SELECT 'x' AS x) AS src WHERE t_explain.a > 2
-----
-CommitSink
-└── Exchange
-    ├── output columns: []
-    ├── exchange type: Merge
-    └── MutationInPlace
-        ├── target table: default.mutation_skip_row_id_shuffle.t_explain
-        └── Exchange
-            ├── output columns: [t_explain._row_id (#3), x (#2)]
-            ├── exchange type: Hash(bit_and(bit_shift_right(t_explain._row_id (#3), 31), 2047))
-            └── EvalScalar
-                ├── output columns: [t_explain._row_id (#3), x (#2)]
-                ├── expressions: ['x']
-                ├── estimated rows: 2.00
-                └── TableScan
-                    ├── table: default.mutation_skip_row_id_shuffle.t_explain
-                    ├── scan id: 0
-                    ├── output columns: [_row_id (#3)]
-                    ├── read rows: 2
-                    ├── read size: < 1 KiB
-                    ├── partitions total: 2
-                    ├── partitions scanned: 1
-                    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 2 to 1 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>>]
-                    ├── push downs: [filters: [t_explain.a (#0) > 2], limit: NONE]
-                    └── estimated rows: 2.00
-
-statement ok
-UNSET enable_mutation_in_place_update
-
-statement ok
-DROP TABLE t_explain
-
-statement ok
-DROP TABLE t_source
 
 # 4 segments of several blocks each, so that every node scans and rewrites blocks.
 # The INSERTs run single-threaded, so the block layout does not depend on `max_threads`
@@ -255,7 +45,7 @@ SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM 
 ----
 4 1
 
-# Some rows of every block.
+# Some rows of every block (internal column forces CoW scan path without join).
 statement ok
 DELETE FROM t WHERE _block_name != '' AND a % 7 = 0
 
@@ -296,8 +86,207 @@ SELECT count(*), sum(a), count_if(a >= 1000), count_if(a >= 1000 AND s = concat(
 ----
 256 140386 85 17
 
+# UDF filter on in-place DELETE (Filter -> Udf -> EvalScalar -> TableScan).
+statement ok
+CREATE OR REPLACE FUNCTION mutation_skip_row_id_shuffle_inc(INT) RETURNS INT LANGUAGE javascript HANDLER = 'inc' AS $$ export function inc(x) { return x + 1; } $$
+
+statement ok
+DELETE FROM t WHERE mutation_skip_row_id_shuffle_inc(a) = 3
+
+query II
+SELECT count(*), count_if(a = 2) FROM t
+----
+255 0
+
+statement ok
+DROP FUNCTION mutation_skip_row_id_shuffle_inc
+
 statement ok
 DROP TABLE t
+
+# Distributed in-place and CoW subquery / join UPDATE and DELETE across 4 segments:
+# covers LeftSemi (`IN`), LeftAnti (`NOT IN`), RightMark (nullable `NOT IN`),
+# LeftSingle (correlated scalar subquery), correlated non-equi `IN` (decorrelated outer
+# scan copy sharing `table_index`), broadcast `UPDATE ... FROM` (`Inner`), folded-constant
+# `UPDATE ... FROM`, and shuffle-join / commuted-build fallback.
+statement ok
+CREATE OR REPLACE TABLE t_subq_keys(k INT NOT NULL, v INT NOT NULL, nk INT NULL)
+
+statement ok
+INSERT INTO t_subq_keys SELECT number * 10, number * 10 + 5, if(number = 39, NULL, number * 10) FROM numbers(40)
+
+statement ok
+CREATE OR REPLACE TABLE t_nullable_keys(nk INT NULL)
+
+statement ok
+INSERT INTO t_nullable_keys SELECT number * 20 FROM numbers(20) UNION ALL SELECT 390
+
+# 1. In-place mode (`enable_mutation_in_place_update = 1`)
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE OR REPLACE TABLE t_subq(a INT NOT NULL, s STRING NOT NULL, na INT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number, to_string(number), if(number % 50 = 0, NULL, number) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number + 100, to_string(number + 100), if((number + 100) % 50 = 0, NULL, number + 100) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number + 200, to_string(number + 200), if((number + 200) % 50 = 0, NULL, number + 200) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number + 300, to_string(number + 300), if((number + 300) % 50 = 0, NULL, number + 300) FROM numbers(100)
+
+statement ok
+UPDATE t_subq SET s = concat(s, '_sq') WHERE a IN (SELECT k FROM t_subq_keys)
+
+query III
+SELECT count(*), sum(a), count_if(s = concat(to_string(a), '_sq')) FROM t_subq
+----
+400 79800 40
+
+# Folded-constant UPDATE ... FROM (no remaining join).
+statement ok
+UPDATE t_subq SET s = src.tag FROM (SELECT 'const' AS tag) AS src WHERE t_subq.a = 399
+
+query II
+SELECT count(*), count_if(s = 'const') FROM t_subq
+----
+400 1
+
+# Nullable NOT IN (`Filter(marker) -> RightMark` join; `a = 350` has `na IS NULL` and is kept).
+statement ok
+DELETE FROM t_subq WHERE na NOT IN (SELECT nk FROM t_nullable_keys) AND (a >= 390 OR a = 350)
+
+query II
+SELECT count(*), sum(a) FROM t_subq WHERE a >= 390 OR a = 350
+----
+2 740
+
+statement ok
+DELETE FROM t_subq WHERE a IN (SELECT k FROM t_subq_keys)
+
+query II
+SELECT count(*), count_if(a % 10 = 0) FROM t_subq
+----
+351 0
+
+statement ok
+DROP TABLE t_subq
+
+# 2. Copy-on-write mode (`enable_mutation_in_place_update = 0`)
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+CREATE OR REPLACE TABLE t_cow(a INT NOT NULL, v INT NOT NULL, s STRING NOT NULL, na INT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_cow SELECT number, number, to_string(number), if(number % 50 = 0, NULL, number) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_cow SELECT number + 100, number + 100, to_string(number + 100), if((number + 100) % 50 = 0, NULL, number + 100) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_cow SELECT number + 200, number + 200, to_string(number + 200), if((number + 200) % 50 = 0, NULL, number + 200) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_cow SELECT number + 300, number + 300, to_string(number + 300), if((number + 300) % 50 = 0, NULL, number + 300) FROM numbers(100)
+
+# CoW LeftSemi (`IN`) UPDATE with lazy column `s`.
+statement ok
+UPDATE t_cow SET s = concat(s, '_cow') WHERE a IN (SELECT k FROM t_subq_keys)
+
+query III
+SELECT count(*), sum(a), count_if(s = concat(to_string(a), '_cow')) FROM t_cow
+----
+400 79800 40
+
+# CoW broadcast Inner (`UPDATE ... FROM`).
+statement ok
+UPDATE t_cow SET v = src.v FROM t_subq_keys AS src WHERE t_cow.a = src.k
+
+query II
+SELECT count_if(v = a + 5), count_if(v = a) FROM t_cow
+----
+40 360
+
+# CoW correlated scalar subquery (`LeftSingle` preserved across `OR`).
+statement ok
+UPDATE t_cow SET v = v + 100 WHERE t_cow.a IN (10, 11, 12) AND (t_cow.a = 11 OR t_cow.v = (SELECT src.v FROM t_subq_keys AS src WHERE src.k = t_cow.a))
+
+query II
+SELECT a, v FROM t_cow WHERE a IN (10, 11, 12) ORDER BY a
+----
+10 115
+11 111
+12 12
+
+# CoW correlated non-equi `IN` UPDATE (`derive_decorrelated_scan` outer copy shares `table_index`).
+statement ok
+UPDATE t_cow SET v = v + 1000 WHERE a < 30 AND a IN (SELECT src.k FROM t_subq_keys AS src WHERE src.k <= t_cow.a)
+
+query II
+SELECT count_if(v >= 1000), sum(if(v >= 1000, a, 0)) FROM t_cow
+----
+3 30
+
+# CoW folded-constant `UPDATE ... FROM`.
+statement ok
+UPDATE t_cow SET s = src.tag FROM (SELECT 'folded_cow' AS tag) AS src WHERE t_cow.a = 399
+
+query I
+SELECT count_if(s = 'folded_cow') FROM t_cow
+----
+1
+
+# CoW nullable `NOT IN` (`Filter(marker) -> RightMark`; `a = 350` has `na IS NULL` and is kept) DELETE.
+statement ok
+DELETE FROM t_cow WHERE na NOT IN (SELECT nk FROM t_nullable_keys) AND (a >= 390 OR a = 350)
+
+query II
+SELECT count(*), sum(a) FROM t_cow WHERE a >= 390 OR a = 350
+----
+2 740
+
+# CoW `LeftAnti` (`NOT IN`) DELETE.
+statement ok
+DELETE FROM t_cow WHERE a >= 380 AND a NOT IN (SELECT k FROM t_subq_keys)
+
+query II
+SELECT count(*), sum(a) FROM t_cow WHERE a >= 380
+----
+2 770
+
+# CoW shuffle-join fallback (`enforce_shuffle_join = 1`) must still produce exact results.
+statement ok
+SET enforce_shuffle_join = 1
+
+statement ok
+DELETE FROM t_cow WHERE a IN (SELECT k FROM t_subq_keys WHERE k < 100)
+
+query II
+SELECT count(*), count_if(a < 100 AND a % 10 = 0) FROM t_cow
+----
+372 0
+
+statement ok
+UNSET enforce_shuffle_join
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+statement ok
+DROP TABLE t_cow
+
+statement ok
+DROP TABLE t_subq_keys
+
+statement ok
+DROP TABLE t_nullable_keys
 
 # Change tracking: the scan also produces the stream columns that the rewrite keeps.
 statement ok

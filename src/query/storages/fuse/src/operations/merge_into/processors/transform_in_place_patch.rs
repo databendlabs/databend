@@ -25,14 +25,22 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
+use databend_storages_common_table_meta::meta::BlockMeta;
 
 use crate::io::FieldLevelsCache;
+use crate::operations::BlockMetaIndex;
+use crate::operations::merge_into::mutator::BatchCompletion;
 use crate::operations::merge_into::mutator::BlockPatchTask;
 use crate::operations::merge_into::mutator::ByteBudgetPermit;
+use crate::operations::merge_into::mutator::EvaluatedPatchDelta;
 use crate::operations::merge_into::mutator::InPlacePatchShared;
+use crate::operations::merge_into::mutator::InPlacePrefetchedBlock;
 use crate::operations::merge_into::mutator::InPlacePrefetchedTask;
 use crate::operations::merge_into::mutator::InPlaceUpdateSpec;
+use crate::operations::merge_into::mutator::MatchedBlockUploadTask;
 use crate::operations::merge_into::mutator::PatchSpec;
+use crate::operations::merge_into::mutator::PayloadDeletePrecheck;
+use crate::operations::merge_into::mutator::is_runs_covering_full_block;
 
 /// Pushes `data`, or keeps it in `pending` until the output takes it.
 fn push_or_keep(output: &OutputPort, pending: &mut Option<DataBlock>, data: DataBlock) {
@@ -43,32 +51,57 @@ fn push_or_keep(output: &OutputPort, pending: &mut Option<DataBlock>, data: Data
     }
 }
 
-/// Stage 1 of the in-place matched path: reads the files of the target block of each
-/// [`BlockPatchTask`], within the prefetch budget, as `TransformMatchedBlockPrefetch` does.
+enum PrefetchState {
+    Consume,
+    ResolveAndFetch(BlockPatchTask),
+    EvalPayloadDelete {
+        index: BlockMetaIndex,
+        block_meta: Arc<BlockMeta>,
+        runs: Vec<DataBlock>,
+    },
+    FetchFiles {
+        index: BlockMetaIndex,
+        block_meta: Arc<BlockMeta>,
+        runs: Vec<DataBlock>,
+        pre_evaluated_delta: Option<EvaluatedPatchDelta>,
+    },
+    Output(DataBlock),
+}
+
+/// Stage 1 of the in-place matched path: resolves the target [`BlockMeta`] of each
+/// [`BlockPatchTask`], short-circuits zero-IO full-block `DELETE`s (running any payload-only
+/// predicate evaluation strictly on `Event::Sync` / `QueryWorkerPool`), and otherwise reads the
+/// block files within the prefetch budget.
 pub struct TransformInPlacePrefetch {
     input: Arc<InputPort>,
     output: Arc<OutputPort>,
     shared: Arc<InPlacePatchShared>,
-    task: Option<BlockPatchTask>,
-    output_data: Option<DataBlock>,
+    delete_precheck: Option<PayloadDeletePrecheck>,
+    state: PrefetchState,
 }
 
 impl TransformInPlacePrefetch {
-    pub fn into_pipe_item(shared: Arc<InPlacePatchShared>) -> PipeItem {
+    pub fn try_into_pipe_item(
+        shared: Arc<InPlacePatchShared>,
+        spec: &InPlaceUpdateSpec,
+        func_ctx: FunctionContext,
+    ) -> Result<PipeItem> {
         let input = InputPort::create();
         let output = OutputPort::create();
+        let delete_precheck =
+            PayloadDeletePrecheck::try_create(spec, &shared.stored_types, func_ctx)?;
         let processor = Self {
             input: input.clone(),
             output: output.clone(),
             shared,
-            task: None,
-            output_data: None,
+            delete_precheck,
+            state: PrefetchState::Consume,
         };
-        PipeItem::create(
+        Ok(PipeItem::create(
             ProcessorPtr::create(Box::new(processor)),
             vec![input],
             vec![output],
-        )
+        ))
     }
 }
 
@@ -84,21 +117,32 @@ impl Processor for TransformInPlacePrefetch {
 
     fn event(&mut self) -> Result<Event> {
         if self.output.is_finished() {
-            // A prefetched task holds prefetch budget.
-            self.task = None;
-            self.output_data = None;
+            // Releases any prefetched task budget.
+            self.state = PrefetchState::Consume;
             self.input.finish();
             return Ok(Event::Finished);
         }
-        if let Some(data) = self.output_data.take() {
-            push_or_keep(&self.output, &mut self.output_data, data);
-            return Ok(Event::NeedConsume);
-        }
-        if self.task.is_some() {
-            return Ok(Event::Async);
+        match std::mem::replace(&mut self.state, PrefetchState::Consume) {
+            PrefetchState::Consume => {}
+            state @ (PrefetchState::ResolveAndFetch(_) | PrefetchState::FetchFiles { .. }) => {
+                self.state = state;
+                return Ok(Event::Async);
+            }
+            state @ PrefetchState::EvalPayloadDelete { .. } => {
+                self.state = state;
+                return Ok(Event::Sync);
+            }
+            PrefetchState::Output(data) => {
+                let mut pending = None;
+                push_or_keep(&self.output, &mut pending, data);
+                if let Some(data) = pending {
+                    self.state = PrefetchState::Output(data);
+                }
+                return Ok(Event::NeedConsume);
+            }
         }
         if let Some(data) = self.input.pull_data() {
-            self.task = Some(BlockPatchTask::try_from(data?)?);
+            self.state = PrefetchState::ResolveAndFetch(BlockPatchTask::try_from(data?)?);
             return Ok(Event::Async);
         }
         if self.input.is_finished() {
@@ -109,21 +153,153 @@ impl Processor for TransformInPlacePrefetch {
         Ok(Event::NeedData)
     }
 
-    async fn async_process(&mut self) -> Result<()> {
-        let task = self
-            .task
-            .take()
-            .ok_or_else(|| ErrorCode::Internal("in-place prefetch worker has no async work"))?;
-        let prefetched = self.shared.prefetch(task).await?;
-        self.output_data = Some(DataBlock::empty_with_meta(Box::new(prefetched)));
+    fn process(&mut self) -> Result<()> {
+        let PrefetchState::EvalPayloadDelete {
+            index,
+            block_meta,
+            runs,
+        } = std::mem::replace(&mut self.state, PrefetchState::Consume)
+        else {
+            return Err(ErrorCode::Internal(
+                "in-place prefetch worker has no synchronous work",
+            ));
+        };
+        let row_count = block_meta.row_count;
+        match self.delete_precheck.as_ref() {
+            Some(PayloadDeletePrecheck::Unconditional) => {
+                if is_runs_covering_full_block(row_count, &runs) {
+                    let logs = self.shared.record_full_block_deleted_logs(index, row_count);
+                    self.state = PrefetchState::Output(DataBlock::empty_with_meta(Box::new(
+                        InPlacePrefetchedTask::Log(logs),
+                    )));
+                } else {
+                    self.state = PrefetchState::FetchFiles {
+                        index,
+                        block_meta,
+                        runs,
+                        pre_evaluated_delta: None,
+                    };
+                }
+            }
+            Some(PayloadDeletePrecheck::AllPayloadDeletes(spec)) => {
+                let capacity_hint = runs
+                    .iter()
+                    .map(DataBlock::num_rows)
+                    .sum::<usize>()
+                    .min(row_count as usize);
+                let delta = EvaluatedPatchDelta::evaluate_runs(
+                    row_count as usize,
+                    capacity_hint,
+                    spec,
+                    runs,
+                    |_, _| {
+                        Err(ErrorCode::Internal(
+                            "payload-only delete unexpectedly requested target column",
+                        ))
+                    },
+                )?;
+                if delta.deleted_count() as u64 == row_count {
+                    let logs = self.shared.record_full_block_deleted_logs(index, row_count);
+                    self.state = PrefetchState::Output(DataBlock::empty_with_meta(Box::new(
+                        InPlacePrefetchedTask::Log(logs),
+                    )));
+                } else if !delta.is_empty() {
+                    self.state = PrefetchState::FetchFiles {
+                        index,
+                        block_meta,
+                        runs: Vec::new(),
+                        pre_evaluated_delta: Some(delta),
+                    };
+                }
+            }
+            Some(PayloadDeletePrecheck::LeadingPayloadDeletes {
+                wrap_row_id,
+                payload_num_columns,
+                predicates,
+                func_ctx,
+            }) => {
+                if is_runs_covering_full_block(row_count, &runs)
+                    && PayloadDeletePrecheck::leading_consumes_all_runs(
+                        *wrap_row_id,
+                        *payload_num_columns,
+                        predicates,
+                        func_ctx,
+                        &runs,
+                    )?
+                {
+                    let logs = self.shared.record_full_block_deleted_logs(index, row_count);
+                    self.state = PrefetchState::Output(DataBlock::empty_with_meta(Box::new(
+                        InPlacePrefetchedTask::Log(logs),
+                    )));
+                } else {
+                    self.state = PrefetchState::FetchFiles {
+                        index,
+                        block_meta,
+                        runs,
+                        pre_evaluated_delta: None,
+                    };
+                }
+            }
+            None => {
+                return Err(ErrorCode::Internal(
+                    "unexpected payload delete precheck state",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    async fn async_process(&mut self) -> Result<()> {
+        match std::mem::replace(&mut self.state, PrefetchState::Consume) {
+            PrefetchState::ResolveAndFetch(task) => {
+                let (index, block_meta) = self.shared.resolve_target_block(task.prefix).await?;
+                // Keep all `_row_id` coverage scans and predicate evaluation on `Event::Sync`
+                // (`QueryWorkerPool`), never on `GlobalIORuntime`.
+                if self.delete_precheck.is_some()
+                    && block_meta.row_count > 0
+                    && task.runs.iter().map(DataBlock::num_rows).sum::<usize>() as u64
+                        >= block_meta.row_count
+                {
+                    self.state = PrefetchState::EvalPayloadDelete {
+                        index,
+                        block_meta,
+                        runs: task.runs,
+                    };
+                    return Ok(());
+                }
+                let prefetched = self
+                    .shared
+                    .fetch_block_files(index, block_meta, task.runs, None)
+                    .await?;
+                self.state =
+                    PrefetchState::Output(DataBlock::empty_with_meta(Box::new(prefetched)));
+                Ok(())
+            }
+            PrefetchState::FetchFiles {
+                index,
+                block_meta,
+                runs,
+                pre_evaluated_delta,
+            } => {
+                let prefetched = self
+                    .shared
+                    .fetch_block_files(index, block_meta, runs, pre_evaluated_delta)
+                    .await?;
+                self.state =
+                    PrefetchState::Output(DataBlock::empty_with_meta(Box::new(prefetched)));
+                Ok(())
+            }
+            _ => Err(ErrorCode::Internal(
+                "in-place prefetch worker has no async work",
+            )),
+        }
     }
 }
 
 enum PatchState {
     Consume,
-    WaitUploadBudget(InPlacePrefetchedTask),
-    Patch(InPlacePrefetchedTask, ByteBudgetPermit),
+    WaitUploadBudget(Box<InPlacePrefetchedBlock>),
+    Patch(Box<InPlacePrefetchedBlock>, ByteBudgetPermit),
     Output(DataBlock),
 }
 
@@ -203,12 +379,19 @@ impl Processor for TransformInPlacePatch {
             }
         }
         if let Some(data) = self.input.pull_data() {
-            let task = InPlacePrefetchedTask::try_from(data?)?;
-            let (budget, bytes) = self.shared.upload_budget_req(&task);
-            self.state = match budget.try_acquire(bytes) {
-                Some(permit) => PatchState::Patch(task, permit),
-                None => PatchState::WaitUploadBudget(task),
-            };
+            match InPlacePrefetchedTask::try_from(data?)? {
+                InPlacePrefetchedTask::Log(logs) => {
+                    let upload = MatchedBlockUploadTask::Log(logs, BatchCompletion(None));
+                    self.state = PatchState::Output(DataBlock::empty_with_meta(Box::new(upload)));
+                }
+                InPlacePrefetchedTask::Patch(block) => {
+                    let (budget, bytes) = self.shared.upload_budget_req(&block);
+                    self.state = match budget.try_acquire(bytes) {
+                        Some(permit) => PatchState::Patch(block, permit),
+                        None => PatchState::WaitUploadBudget(block),
+                    };
+                }
+            }
             return self.event();
         }
         if self.input.is_finished() {
@@ -229,7 +412,7 @@ impl Processor for TransformInPlacePatch {
         };
         let upload = self
             .shared
-            .patch(task, &self.spec, &mut self.field_levels, permit)?;
+            .patch(*task, &self.spec, &mut self.field_levels, permit)?;
         if let Some(upload) = upload {
             self.state = PatchState::Output(DataBlock::empty_with_meta(Box::new(upload)));
         }

@@ -26,6 +26,7 @@ admin_api_address       = "127.0.0.1:{admin_port}"
 grpc_api_address        = "127.0.0.1:{grpc_port}"
 grpc_api_advertise_host = "127.0.0.1"
 {grpc_tls}
+{admin_tls}
 {grpc_auth}
 {admin_auth}
 [raft_config]
@@ -84,10 +85,15 @@ class MetaSecurityProfile:
     raft_secret_strict: bool = False
     admin_auth_strict: bool = False
     admin_tokens: tuple[MetaAdminToken, ...] = ()
+    admin_tls_server_cert: Path | None = None
+    admin_tls_server_key: Path | None = None
 
     def __post_init__(self):
         grpc_tls = (self.grpc_tls_server_cert, self.grpc_tls_server_key)
         _require_all_or_none("gRPC TLS", grpc_tls)
+
+        admin_tls = (self.admin_tls_server_cert, self.admin_tls_server_key)
+        _require_all_or_none("admin TLS", admin_tls)
 
         raft_tls = (
             self.raft_tls_server_cert,
@@ -105,6 +111,17 @@ class MetaSecurityProfile:
             {
                 "grpc_tls_server_cert": str(self.grpc_tls_server_cert),
                 "grpc_tls_server_key": str(self.grpc_tls_server_key),
+            }
+        )
+
+    def admin_tls_toml(self) -> str:
+        """Top-level keys that serve the admin API over TLS."""
+        if self.admin_tls_server_cert is None:
+            return ""
+        return _toml_lines(
+            {
+                "admin_tls_server_cert": str(self.admin_tls_server_cert),
+                "admin_tls_server_key": str(self.admin_tls_server_key),
             }
         )
 
@@ -228,6 +245,7 @@ def render_meta_config(
         admin_port=ports.admin,
         grpc_port=ports.grpc,
         grpc_tls=security.grpc_tls_toml(),
+        admin_tls=security.admin_tls_toml(),
         grpc_auth=security.grpc_auth_toml(),
         admin_auth=security.admin_auth_toml(),
         node_id=node_id,

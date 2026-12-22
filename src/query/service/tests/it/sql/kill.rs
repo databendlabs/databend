@@ -21,7 +21,6 @@ use databend_common_catalog::table_context::TableContextQueryIdentity;
 use databend_common_catalog::table_context::TableContextQueryState;
 use databend_common_exception::ErrorCode;
 use databend_common_meta_app::principal::UserInfo;
-use databend_common_meta_app::tenant::Tenant;
 use databend_common_version::BUILD_INFO;
 use databend_query::sessions::QueriesQueueManager;
 use databend_query::sessions::QueryEntry;
@@ -301,12 +300,12 @@ async fn test_kill_super_respects_tenant_before_queue_removal() -> anyhow::Resul
     let mut config = ConfigBuilder::create().config();
     config.query.common.max_running_queries = 1;
     config.query.common.global_statement_queue = false;
+    config.query.common.internal_enable_sandbox_tenant = true;
     let fixture = TestFixture::setup_with_config(&config).await?;
     fixture.execute_command("CREATE ROLE kill_admin").await?;
     fixture
         .execute_command("GRANT SUPER ON *.* TO ROLE kill_admin")
         .await?;
-    let manager = SessionManager::instance();
     let queue = QueriesQueueManager::instance();
     for role_super in [false, true] {
         for queued in [false, true] {
@@ -321,9 +320,12 @@ async fn test_kill_super_respects_tenant_before_queue_removal() -> anyhow::Resul
                 } else {
                     None
                 };
-                let mut target = manager.create_session(SessionType::Local).await?;
-                target.set_current_tenant(Tenant::new_literal("other_tenant"))?;
-                let target = manager.register_session(target)?;
+                let target = fixture
+                    .new_session_with_type(SessionType::HTTPQuery)
+                    .await?;
+                target
+                    .get_settings()
+                    .set_setting("sandbox_tenant".to_string(), "other_tenant".to_string())?;
                 target
                     .set_authed_user(UserInfo::new_no_auth("u1", "%"), None)
                     .await?;
@@ -400,7 +402,6 @@ async fn test_kill_legacy_session_fallback() -> anyhow::Result<()> {
         SessionType::MySQL,
         Box::new(SessionContext::try_create(
             fixture.default_session().get_settings(),
-            SessionType::MySQL,
             None,
         )?),
         Some(manager.alloc_mysql_conn_id()),
@@ -472,7 +473,6 @@ async fn test_kill_prefix_lookup_priority_and_no_permission_fallback() -> anyhow
             SessionType::MySQL,
             Box::new(SessionContext::try_create(
                 fixture.default_session().get_settings(),
-                SessionType::MySQL,
                 None,
             )?),
             Some(manager.alloc_mysql_conn_id()),

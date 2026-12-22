@@ -52,11 +52,9 @@ use databend_common_meta_store::MetaStoreProvider;
 use databend_common_metrics::cluster::*;
 use databend_common_settings::FlightKeepAliveParams;
 use databend_common_settings::Settings;
-use databend_common_telemetry::report_node_telemetry;
 use databend_common_version::DATABEND_TELEMETRY_API_KEY;
 use databend_common_version::DATABEND_TELEMETRY_ENDPOINT;
 use databend_common_version::DATABEND_TELEMETRY_SOURCE;
-use databend_enterprise_resources_management::ResourcesManagement;
 use databend_meta_client::types::NodeInfo;
 use databend_meta_client::types::SeqV;
 use databend_storages_common_cache::CacheManager;
@@ -78,6 +76,8 @@ use tokio::time::sleep as tokio_async_sleep;
 use tokio::time::sleep;
 
 use super::control_channel::ControlChannel;
+use super::telemetry::report_node_telemetry;
+use crate::ee_features::ResourcesManagement;
 use crate::servers::flight::FlightClient;
 use crate::servers::flight::FlightOperation;
 use crate::servers::flight::add_flight_error_context;
@@ -495,16 +495,10 @@ impl ClusterDiscovery {
     }
 
     pub async fn single_node_cluster(&self, config: &InnerConfig) -> Result<Arc<Cluster>> {
-        // For embedded/local mode with empty cluster_id and warehouse_id, skip meta lookup
-        let use_embedded_mode = databend_common_config::GlobalConfig::is_embedded_mode();
-
-        let node_info_opt = if use_embedded_mode {
-            None // Skip meta lookup for embedded mode
-        } else {
-            self.warehouse_manager
-                .get_node_info(&config.query.node_id)
-                .await?
-        };
+        let node_info_opt = self
+            .warehouse_manager
+            .get_node_info(&config.query.node_id)
+            .await?;
 
         match node_info_opt {
             None => {
@@ -521,15 +515,8 @@ impl ClusterDiscovery {
                     String::new(),
                     String::new(),
                 );
-
-                // For embedded mode, set virtual cluster/warehouse IDs to make node "assigned"
-                if use_embedded_mode {
-                    node_info.cluster_id = "embedded_cluster".to_string();
-                    node_info.warehouse_id = "embedded_warehouse".to_string();
-                } else {
-                    node_info.cluster_id = config.query.common.cluster_id.clone();
-                    node_info.warehouse_id = config.query.common.warehouse_id.clone();
-                }
+                node_info.cluster_id = config.query.common.cluster_id.clone();
+                node_info.warehouse_id = config.query.common.warehouse_id.clone();
                 Ok(Cluster::empty(node_info))
             }
             Some(v) => Ok(Cluster::create(
@@ -905,7 +892,6 @@ impl ClusterDiscovery {
                 "storage_allow_insecure": cfg.storage.allow_insecure
             },
             "meta_config": {
-                "meta_embedded": cfg.meta.embedded_dir.is_empty(),
                 "meta_client_timeout": cfg.meta.client_timeout_in_second,
                 "rpc_client_timeout_secs": cfg.query.common.rpc_client_timeout_secs,
                 "endpoints": cfg.meta.endpoints,

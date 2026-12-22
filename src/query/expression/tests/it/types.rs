@@ -198,26 +198,36 @@ fn test_timestamp_display_clamps_bounds() {
 fn test_timestamp_bounds_and_text_roundtrip() {
     assert_eq!(TIMESTAMP_MIN, -62_135_683_200_000_000);
     assert_eq!(TIMESTAMP_MAX, 253_402_300_799_999_999);
-    for tz in chrono_tz::TZ_VARIANTS {
-        let input = "0001-01-01 00:00:00.000000";
-        let micros = string_to_timestamp(input, &tz).unwrap();
-        assert_eq!(timestamp_to_string(micros, &tz).to_string(), input, "{tz}");
-        for micros in [
-            TIMESTAMP_MIN,
-            TIMESTAMP_MIN + 1,
-            -1,
-            0,
-            TIMESTAMP_MAX - 1,
-            TIMESTAMP_MAX,
-        ] {
-            let text = timestamp_to_string(micros, &tz).to_string();
-            assert_eq!(
-                string_to_timestamp(&text, &tz).unwrap(),
-                micros,
-                "{text} in {tz}"
-            );
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(4);
+    let chunk_size = chrono_tz::TZ_VARIANTS.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for chunk in chrono_tz::TZ_VARIANTS.chunks(chunk_size) {
+            scope.spawn(move || {
+                for tz in chunk {
+                    let input = "0001-01-01 00:00:00.000000";
+                    let micros = string_to_timestamp(input, tz).unwrap();
+                    assert_eq!(timestamp_to_string(micros, tz).to_string(), input, "{tz}");
+                    for micros in [
+                        TIMESTAMP_MIN,
+                        TIMESTAMP_MIN + 1,
+                        -1,
+                        0,
+                        TIMESTAMP_MAX - 1,
+                        TIMESTAMP_MAX,
+                    ] {
+                        let text = timestamp_to_string(micros, tz).to_string();
+                        assert_eq!(
+                            string_to_timestamp(&text, tz).unwrap(),
+                            micros,
+                            "{text} in {tz}"
+                        );
+                    }
+                }
+            });
         }
-    }
+    });
     assert_eq!(
         string_to_timestamp("0001-01-01 00:00:00", &Tz::Asia__Shanghai).unwrap(),
         -62_135_625_943_000_000,

@@ -46,8 +46,9 @@ stop_servers() {
 # Run every variant even if one fails (the former matrix used fail-fast: false),
 # then report all failures at once.
 failed=()
+read -r -a dedups <<< "${TEST_STAGE_DEDUPS:-full_path sub_path}"
 
-for dedup in full_path sub_path; do
+for dedup in "${dedups[@]}"; do
 	for size in small large; do
 		echo "Starting standalone DatabendQuery and DatabendMeta (clean state)"
 		stop_servers

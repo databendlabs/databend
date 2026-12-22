@@ -29,6 +29,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Expr;
 use databend_common_expression::TableSchemaRef;
@@ -718,6 +719,26 @@ impl ReclusterMutator {
         groups
     }
 
+    /// Whether recluster rewrites `indices`, blocks of one group, together only because they
+    /// are small: two or more blocks that fit one block and the memory budget. A level-0
+    /// group must also add up to a full block: compaction merges level-0 blocks that do not,
+    /// and recluster writing a block that is still not full would only rewrite it again.
+    fn merges_small_blocks(
+        &self,
+        group: ReclusterGroup,
+        indices: &[usize],
+        blocks: &[&ReclusterBlock],
+    ) -> bool {
+        if indices.len() < 2 {
+            return false;
+        }
+        let size: BlockSize = indices.iter().map(|&idx| blocks[idx].meta.size()).sum();
+        let thresholds = &self.properties.block_thresholds;
+        thresholds.fits(size)
+            && size.bytes <= self.properties.memory_threshold
+            && (group != ReclusterGroup::Level(0) || thresholds.is_full(size))
+    }
+
     /// Select a bounded joint-gain winner that can be placed on the executors.
     /// Resource-aware batches compete with singleton tasks under shared budgets.
     /// `None` requests compact/sort preparation, not an alternative overlap selector.
@@ -735,7 +756,7 @@ impl ReclusterMutator {
         }
 
         let groups = self.bin_blocks_into_groups(blocks);
-        if groups.values().any(|indices| {
+        if groups.iter().any(|((group, _), indices)| {
             if indices.len() == 2
                 && indices
                     .iter()
@@ -743,18 +764,7 @@ impl ReclusterMutator {
             {
                 return false;
             }
-            let (rows, bytes) = indices.iter().fold((0usize, 0usize), |acc, idx| {
-                (
-                    acc.0.saturating_add(blocks[*idx].meta.row_count as usize),
-                    acc.1.saturating_add(blocks[*idx].meta.block_size as usize),
-                )
-            });
-            indices.len() >= 2
-                && self
-                    .properties
-                    .block_thresholds
-                    .check_for_compact(rows, bytes)
-                && bytes <= self.properties.memory_threshold
+            self.merges_small_blocks(*group, indices, blocks)
         }) {
             return Ok(None);
         }
@@ -1409,22 +1419,11 @@ impl ReclusterMutator {
             return Ok(Vec::new());
         }
 
-        let mut total_rows = 0u64;
-        let mut total_bytes = 0u64;
-        for &idx in &indices {
-            total_rows += blocks[idx].meta.row_count;
-            total_bytes += blocks[idx].meta.block_size;
-        }
         // Physical small-block compaction intentionally takes precedence over strategy-specific
         // overlap depth gates. A compactable group is rewritten even when its strategy depth
         // is below the recluster threshold, so RECLUSTER also converges fragmented layouts.
-        if block_count >= 2
-            && self
-                .properties
-                .block_thresholds
-                .check_for_compact(total_rows as usize, total_bytes as usize)
-            && total_bytes as usize <= self.properties.memory_threshold
-        {
+        if self.merges_small_blocks(group, &indices, blocks) {
+            let total_bytes: u64 = indices.iter().map(|&idx| blocks[idx].meta.block_size).sum();
             let score = CandidateScore {
                 selected_total_bytes: total_bytes as usize,
                 max_depth: block_count,

@@ -14,31 +14,25 @@
 
 use std::sync::Arc;
 
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 
+use super::mutation_locality::finalize_distributed_mutation_input;
 use super::optimizer::query_logical_pipeline;
 use crate::binder::MutationStrategy;
 use crate::binder::MutationType;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::PhysicalPlanner;
-use crate::optimizer::ir::Distribution;
 use crate::optimizer::ir::MutationPlan;
 use crate::optimizer::ir::PExpr;
-use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
-use crate::optimizer::optimizers::distributed::BroadcastToShuffleOptimizer;
 use crate::optimizer::optimizers::recursive::RecursiveRuleOptimizer;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::pipeline::configure_distributed_optimization;
-use crate::plans::JoinType;
 use crate::plans::MatchedEvaluator;
 use crate::plans::Mutation;
-use crate::plans::Operator;
 use crate::plans::PhysicalRelOperator;
 use crate::plans::Plan;
-use crate::plans::RelOp;
 use crate::plans::RelOperator;
 
 /// Mutation-specific logical state, ready for input-plan selection. Keep preparation
@@ -127,93 +121,7 @@ pub(super) async fn optimize_mutation(
         planned_input = plan_input(opt_ctx.clone(), input, true).await?;
     }
     mutation.distributed = opt_ctx.get_enable_distributed_optimization();
-    let inner_rel_op = planned_input.plan.rel_op();
-    planned_input = match mutation.mutation_type {
-        MutationType::Merge => {
-            if mutation.distributed && inner_rel_op == RelOp::Join {
-                let PhysicalRelOperator::Join(join) = planned_input.plan() else {
-                    return Err(ErrorCode::Internal(format!(
-                        "Cannot downcast {:?} to Join",
-                        inner_rel_op
-                    )));
-                };
-                let join_type = join.join_type;
-                let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
-                let is_broadcast = broadcast_to_shuffle.matcher.matches(&planned_input)
-                    && broadcast_to_shuffle.is_broadcast(&planned_input)?;
-
-                // Compute `force_shuffle` before deciding whether `row_id_shuffle` can be skipped:
-                // - `Left` join may match target row_ids on multiple nodes and must be shuffled.
-                // - `LeftAnti` must be shuffled unless it is `NotMatchedOnly` with a non-broadcast
-                //   source probe (`LeftAnti(source, broadcast(target))`).
-                let probe_child = planned_input.child(0)?;
-                let probe_is_broadcast = RelExpr::with_p_expr(probe_child)
-                    .derive_physical_prop()?
-                    .distribution
-                    == Distribution::Broadcast;
-                let target_in_probe =
-                    contains_target_table(probe_child, mutation.target_table_index);
-                let force_shuffle = is_broadcast
-                    && (join_type == JoinType::Left
-                        || (join_type == JoinType::LeftAnti
-                            && (mutation.strategy != MutationStrategy::NotMatchedOnly
-                                || target_in_probe
-                                || probe_is_broadcast)));
-
-                // Skip the post-join block_id shuffle ONLY when we keep the broadcast join AND
-                // target rows flow strictly locally from the target Scan to the probe side with no
-                // intervening Exchange or Broadcast distribution, so each node owns disjoint blocks.
-                let local_target_probe =
-                    target_is_local_probe(&planned_input, mutation.target_table_index)?;
-                if !force_shuffle
-                    && is_broadcast
-                    && local_target_probe
-                    && matches!(
-                        mutation.strategy,
-                        MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched
-                    )
-                {
-                    mutation.row_id_shuffle = false;
-                }
-
-                if force_shuffle {
-                    broadcast_to_shuffle.optimize(&planned_input)?
-                } else {
-                    planned_input
-                }
-            } else {
-                planned_input
-            }
-        }
-        MutationType::Update | MutationType::Delete => {
-            // Without a join, target rows flow locally from the target `Scan`, which gives
-            // each block to exactly one node. Every node then already holds all matched rows
-            // of the blocks it rewrites, so the post-scan block_id shuffle can be skipped.
-            // A `Direct` mutation needs no check: its input ends at `MutationSource`, not
-            // `Scan`, and it has no such shuffle. An in-place UPDATE ... FROM whose join was
-            // folded away keeps the shuffle; only the join case below lifts it.
-            if mutation.distributed
-                && mutation.in_place.is_none()
-                && target_is_local_input(&planned_input, mutation.target_table_index)?
-            {
-                mutation.row_id_shuffle = false;
-            }
-            // An in-place UPDATE ... FROM is an inner join: with the source broadcast and each
-            // target row kept on the node that scanned it, all the matched rows of a target
-            // block are on that node. Any other join (e.g. a decorrelated subquery) keeps the
-            // shuffle.
-            if mutation.distributed && mutation.in_place.is_some() && inner_rel_op == RelOp::Join {
-                let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
-                if broadcast_to_shuffle.matcher.matches(&planned_input)
-                    && broadcast_to_shuffle.is_broadcast(&planned_input)?
-                    && target_is_local_probe(&planned_input, mutation.target_table_index)?
-                {
-                    mutation.row_id_shuffle = false;
-                }
-            }
-            planned_input
-        }
-    };
+    planned_input = finalize_distributed_mutation_input(planned_input, &mut mutation)?;
 
     Ok(Plan::DataMutation {
         schema,
@@ -243,8 +151,8 @@ fn prepare_empty_input(input: &SExpr, mutation: &mut Mutation) {
                         condition: None,
                         update: None,
                     }];
-                    if mutation.mutation_type == MutationType::Merge {
-                        mutation.refresh_merge_required_columns();
+                    if mutation.strategy != MutationStrategy::Direct {
+                        mutation.refresh_clause_required_columns();
                     }
                     break;
                 }
@@ -280,63 +188,5 @@ fn prepare_direct_source(s_expr: &SExpr, mutation: &mut Mutation) -> Result<Opti
             }
         }
         _ => Ok(None),
-    }
-}
-
-fn contains_target_table(s_expr: &PExpr, target_table_index: usize) -> bool {
-    if let PhysicalRelOperator::Scan(scan) = s_expr.plan() {
-        scan.table_index == target_table_index
-    } else {
-        s_expr
-            .children()
-            .any(|child| contains_target_table(child, target_table_index))
-    }
-}
-
-/// Returns true only if the join's probe side (`child(0)`) reaches the target `Scan`
-/// exclusively through block-locality-preserving unary operators and left-probe `child(0)`
-/// edges, with no `Exchange` and no `Broadcast` distribution along the path.
-fn target_is_local_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
-    if !matches!(s_expr.plan(), PhysicalRelOperator::Join(_)) {
-        return Ok(false);
-    }
-    walk_local_target(s_expr.child(0)?, target_table_index, true)
-}
-
-/// Returns true only if `s_expr` itself reaches the target `Scan` exclusively through
-/// block-locality-preserving unary operators, with no `Join`, no `Exchange` and no
-/// `Broadcast` or `Serial` distribution along the path.
-fn target_is_local_input(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
-    walk_local_target(s_expr, target_table_index, false)
-}
-
-/// Walks from `s_expr` down to the target `Scan`. `through_join` allows passing a `Join`
-/// along its probe side (`child(0)`).
-fn walk_local_target(
-    s_expr: &PExpr,
-    target_table_index: usize,
-    through_join: bool,
-) -> Result<bool> {
-    if matches!(
-        RelExpr::with_p_expr(s_expr)
-            .derive_physical_prop()?
-            .distribution,
-        Distribution::Broadcast | Distribution::Serial
-    ) {
-        return Ok(false);
-    }
-    match s_expr.plan() {
-        PhysicalRelOperator::Scan(scan) => Ok(scan.table_index == target_table_index),
-        PhysicalRelOperator::Exchange(_) => Ok(false),
-        PhysicalRelOperator::Filter(_)
-        | PhysicalRelOperator::EvalScalar(_)
-        | PhysicalRelOperator::Udf(_)
-        | PhysicalRelOperator::AsyncFunction(_) => {
-            walk_local_target(s_expr.child(0)?, target_table_index, through_join)
-        }
-        PhysicalRelOperator::Join(_) if through_join => {
-            walk_local_target(s_expr.child(0)?, target_table_index, through_join)
-        }
-        _ => Ok(false),
     }
 }

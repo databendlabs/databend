@@ -13,6 +13,7 @@ import os
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -72,6 +73,10 @@ class LocalMetaNode:
     # node whose config requires one.
     admin_token: str | None = field(default=None, repr=False)
 
+    # The CA that signed the certificate of a node that serves its admin API
+    # over TLS; the cluster then reads that API over HTTPS.
+    admin_tls_ca_cert: Path | None = None
+
 
 class LocalMetaCluster:
     """One local meta cluster, started and stopped as a context manager.
@@ -114,6 +119,12 @@ class LocalMetaCluster:
 
     def admin_address(self, node_id: int) -> str:
         return f"127.0.0.1:{self.admin_port(node_id)}"
+
+    def _admin_url(self, node_id: int, path: str) -> str:
+        """URL of `path` on the admin API of `node_id`, over HTTPS when it serves TLS."""
+        tls = self._nodes[node_id].admin_tls_ca_cert is not None
+        scheme = "https" if tls else "http"
+        return f"{scheme}://{self.admin_address(node_id)}{path}"
 
     def grpc_address(self, node_id: int | None = None) -> str:
         """gRPC address of `node_id`, or of the current leader when omitted."""
@@ -186,9 +197,10 @@ class LocalMetaCluster:
     def status(self, node_id: int | None = None) -> dict:
         """Cluster status as seen by `node_id`, or by the first node when omitted."""
         target_node = self.node_ids[0] if node_id is None else node_id
-        status_url = f"http://{self.admin_address(target_node)}/v1/cluster/status"
+        status_url = self._admin_url(target_node, "/v1/cluster/status")
         admin_token = self._nodes[target_node].admin_token
-        with _http_get(status_url, admin_token) as response:
+        tls_ca = self._nodes[target_node].admin_tls_ca_cert
+        with _http_get(status_url, admin_token, tls_ca) as response:
             return json.loads(response.read())
 
     def binary_versions(self) -> dict[int, str]:
@@ -273,8 +285,9 @@ class LocalMetaCluster:
 
     def _wait_health(self, node_id: int) -> None:
         """Wait until `node_id` answers its health endpoint."""
-        health_url = f"http://{self.admin_address(node_id)}/v1/health"
-        self._wait_until(lambda: _http_ok(health_url), [node_id], health_url)
+        health_url = self._admin_url(node_id, "/v1/health")
+        tls_ca = self._nodes[node_id].admin_tls_ca_cert
+        self._wait_until(lambda: _http_ok(health_url, tls_ca), [node_id], health_url)
 
     def _wait_voter(self, node_id: int) -> None:
         """Wait until `node_id` sees itself as a committed voter with a leader."""
@@ -367,21 +380,27 @@ def _port_in_use(port: int) -> bool:
         return probe_socket.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _http_get(url: str, admin_token: str | None = None):
+def _http_get(url: str, admin_token: str | None = None, tls_ca: Path | None = None):
     """GET `url` directly, ignoring any proxy configured in the environment.
 
     `admin_token`, when given, goes in the bearer header the admin API checks.
+    `tls_ca`, when given, is the only CA trusted for an HTTPS URL.
     """
     request = urllib.request.Request(url)
     if admin_token is not None:
         request.add_header("Authorization", f"Bearer {admin_token}")
-    return _NO_PROXY_OPENER.open(request, timeout=HTTP_TIMEOUT_SEC)
+    opener = _NO_PROXY_OPENER
+    if tls_ca is not None:
+        context = ssl.create_default_context(cafile=str(tls_ca))
+        https = urllib.request.HTTPSHandler(context=context)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), https)
+    return opener.open(request, timeout=HTTP_TIMEOUT_SEC)
 
 
-def _http_ok(url: str) -> bool:
+def _http_ok(url: str, tls_ca: Path | None = None) -> bool:
     """Report whether `url` answers with a success status."""
     try:
-        with _http_get(url) as response:
+        with _http_get(url, tls_ca=tls_ca) as response:
             return 200 <= response.status < 300
     except (urllib.error.URLError, OSError):
         return False

@@ -28,11 +28,11 @@ use databend_common_meta_app::tenant::Tenant;
 use databend_common_sql::plans::GrantPrivilegePlan;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_resources_management::ResourcesManagement;
 use log::debug;
 use log::error;
 use log::info;
 
+use crate::ee_features::ResourcesManagement;
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::validate_grant_object_exists;
 use crate::interpreters::util::check_system_history;

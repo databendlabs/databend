@@ -127,6 +127,7 @@ mod tests {
             join_type: JoinType::Cross,
             marker_index: None,
             from_correlated_subquery: false,
+            mark_nulls_from_key: false,
             is_lateral: false,
             single_to_inner: None,
             build_side_cache_info: None,

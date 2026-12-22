@@ -404,6 +404,20 @@ impl Domain {
 
     pub fn merge(&self, other: &Domain) -> Domain {
         match (self, other) {
+            (
+                Domain::Number(NumberDomain::Float32(this)),
+                Domain::Number(NumberDomain::Float32(other)),
+            ) => Domain::Number(NumberDomain::Float32(SimpleDomain {
+                min: crate::types::number::float_domain_min(this.min, other.min),
+                max: crate::types::number::float_domain_max(this.max, other.max),
+            })),
+            (
+                Domain::Number(NumberDomain::Float64(this)),
+                Domain::Number(NumberDomain::Float64(other)),
+            ) => Domain::Number(NumberDomain::Float64(SimpleDomain {
+                min: crate::types::number::float_domain_min(this.min, other.min),
+                max: crate::types::number::float_domain_max(this.max, other.max),
+            })),
             (Domain::Number(this), Domain::Number(other)) => {
                 with_number_type!(|TYPE| match (this, other) {
                     (NumberDomain::TYPE(this), NumberDomain::TYPE(other)) =>
@@ -441,6 +455,12 @@ impl Domain {
             }),
             (Domain::Timestamp(this), Domain::Timestamp(other)) => {
                 Domain::Timestamp(SimpleDomain {
+                    min: this.min.min(other.min),
+                    max: this.max.max(other.max),
+                })
+            }
+            (Domain::TimestampTz(this), Domain::TimestampTz(other)) => {
+                Domain::TimestampTz(SimpleDomain {
                     min: this.min.min(other.min),
                     max: this.max.max(other.max),
                 })
@@ -561,13 +581,16 @@ impl Domain {
             Domain::Number(NumberDomain::UInt64(SimpleDomain { min, max })) if min == max => {
                 Some(Scalar::Number(NumberScalar::UInt64(*min)))
             }
+            // Require identical IEEE-754 bit patterns so mixed `[-0.0, +0.0]` domains
+            // (`min = -0.0, max = +0.0`) never collapse to a single sign bit, while pure
+            // `[+0.0]` or `[-0.0]` singletons still fold cleanly.
             Domain::Number(NumberDomain::Float32(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() =>
+                if min.to_bits() == max.to_bits() && !min.is_nan() =>
             {
                 Some(Scalar::Number(NumberScalar::Float32(*min)))
             }
             Domain::Number(NumberDomain::Float64(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() =>
+                if min.to_bits() == max.to_bits() && !min.is_nan() =>
             {
                 Some(Scalar::Number(NumberScalar::Float64(*min)))
             }
@@ -595,16 +618,13 @@ impl Domain {
             Domain::Timestamp(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::Timestamp(*min))
             }
-            Domain::TimestampTz(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::TimestampTz(*min))
-            }
             Domain::TimestampNtz(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::TimestampNtz(*min))
             }
             Domain::Date(SimpleDomain { min, max }) if min == max => Some(Scalar::Date(*min)),
-            Domain::Interval(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::Interval(*min))
-            }
+            // `TimestampTz` and `Interval` order by UTC instant / `total_micros()`, so `min == max`
+            // does not identify a unique stored timezone offset or `(months, days, micros)` triple.
+            Domain::TimestampTz(_) | Domain::Interval(_) => None,
             Domain::Nullable(NullableDomain {
                 has_null: true,
                 value: None,

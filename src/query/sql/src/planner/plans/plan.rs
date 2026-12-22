@@ -26,11 +26,7 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::types::DataType;
 use educe::Educe;
 
-use super::CreateDictionaryPlan;
-use super::DropDictionaryPlan;
 use super::ModifyTableConnectionPlan;
-use super::RenameDictionaryPlan;
-use super::ShowCreateDictionaryPlan;
 use crate::BindContext;
 use crate::MetadataRef;
 use crate::binder::ExplainConfig;
@@ -514,12 +510,6 @@ pub enum Plan {
     CreateSequence(Box<CreateSequencePlan>),
     DropSequence(Box<DropSequencePlan>),
     DescSequence(Box<DescSequencePlan>),
-
-    // Dictionary
-    CreateDictionary(Box<CreateDictionaryPlan>),
-    DropDictionary(Box<DropDictionaryPlan>),
-    ShowCreateDictionary(Box<ShowCreateDictionaryPlan>),
-    RenameDictionary(Box<RenameDictionaryPlan>),
 }
 
 #[derive(Clone, Debug)]
@@ -541,7 +531,6 @@ pub enum RewriteKind {
     ShowColumns(String, String, String),
     ShowTablesStatus,
     ShowVirtualColumns,
-    ShowDictionaries(String),
     ShowStatistics,
 
     ShowStreams(String),
@@ -614,7 +603,6 @@ impl Plan {
             Plan::ShowCreateDatabase(plan) => plan.schema(),
             Plan::ShowShares(plan) => plan.schema(),
             Plan::DescShare(plan) => plan.schema(),
-            Plan::ShowCreateDictionary(plan) => plan.schema(),
             Plan::ShowCreateTable(plan) => plan.schema(),
             Plan::ShowCreateMaterializedView(plan) => plan.schema(),
             Plan::DescribeTable(plan) => plan.schema(),

@@ -63,7 +63,6 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::InvertedIndexUserDictionary;
 use databend_common_storages_fuse::io::MAX_INVERTED_INDEX_USER_DICTIONARY_SIZE;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_attach_table::get_attach_table_handler;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_session::TempTblMgrRef;
 use databend_storages_common_session::abort_staged_temp_table;
@@ -86,6 +85,7 @@ use databend_storages_common_table_meta::table::cluster_type_from_options;
 use log::error;
 use log::info;
 
+use crate::ee_features::get_attach_table_handler;
 use crate::interpreters::InsertInterpreter;
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::grant_table_ownership;
@@ -298,6 +298,7 @@ impl CreateTableInterpreter {
         // The prefix is moved into the pipeline's 'static finish hook, while the request itself can
         // be consumed by the catalog.
         let temp_prefix = req.table_meta.options.get(OPT_KEY_TEMP_PREFIX).cloned();
+        let catalog_name = req.catalog_name.clone();
         let reply = catalog.create_table(req).await?;
         if !reply.new_table && self.plan.create_option != CreateOption::CreateOrReplace {
             self.ctx.attach_query_lineage(None);
@@ -467,6 +468,7 @@ impl CreateTableInterpreter {
                             db_id,
                             table_id,
                             prev_table_id,
+                            catalog_name,
                             orphan_table_name,
                         };
                         catalog.commit_table_meta(req).await
@@ -538,7 +540,7 @@ impl CreateTableInterpreter {
         // if the tag changed between attempts.
         let mut source_info = clone.table_info.clone();
         let mut attempts = 0;
-        let (reply, mut staged_table_meta, source_snapshot, dictionaries) = loop {
+        let (reply, mut staged_table_meta, source_snapshot, dictionaries, catalog_name) = loop {
             let (req, source_snapshot) = self.build_clone_request(&source_info, clone).await?;
             // Read immutable dictionary snapshots before the source CAS. After it succeeds,
             // the source may drop its index and vacuum the old dictionary while we stage ours.
@@ -547,9 +549,16 @@ impl CreateTableInterpreter {
             let source = FuseTable::try_from_table(source_table.as_ref())?;
             let dictionaries = Self::read_clone_dictionaries(source, &req.table_meta).await?;
             let staged_table_meta = req.table_meta.clone();
+            let catalog_name = req.catalog_name.clone();
             match catalog.create_table(req).await {
                 Ok(reply) => {
-                    break (reply, staged_table_meta, source_snapshot, dictionaries);
+                    break (
+                        reply,
+                        staged_table_meta,
+                        source_snapshot,
+                        dictionaries,
+                        catalog_name,
+                    );
                 }
                 Err(err)
                     if attempts < CLONE_SOURCE_REFRESH_ATTEMPTS
@@ -640,6 +649,7 @@ impl CreateTableInterpreter {
             db_id: reply.db_id,
             table_id,
             prev_table_id: reply.prev_table_id,
+            catalog_name,
             orphan_table_name: reply.orphan_table_name.clone(),
         };
         catalog.commit_table_meta(commit_req).await?;
@@ -938,6 +948,7 @@ impl CreateTableInterpreter {
                     db_id: reply.db_id,
                     table_id: reply.table_id,
                     prev_table_id: reply.prev_table_id,
+                    catalog_name: req.catalog_name.clone(),
                     orphan_table_name: reply.orphan_table_name.clone(),
                 })
                 .await?;

@@ -34,7 +34,7 @@ use databend_common_statistics::Histogram;
 use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
+use databend_enterprise_features::row_access_policy::get_row_access_policy_handler;
 use databend_storages_common_table_meta::meta::LegacyHistogram;
 use educe::Educe;
 use serde::Serialize;

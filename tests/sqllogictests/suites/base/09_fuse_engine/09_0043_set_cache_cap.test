@@ -19,6 +19,10 @@ select count()>=1 from system.caches where name = 'memory_cache_segment_block_me
 1
 
 # Footers of parquet files read from a stage are cached.
+# Disable small-file fast read so the 100-row parquet file uses the footer metadata cache path.
+statement ok
+set parquet_fast_read_bytes = 0;
+
 statement ok
 create or replace stage s_09_0043;
 
@@ -47,6 +51,9 @@ query B
 select sum(hit) > 0 and sum(num_items) > 0 from system.caches where name = 'memory_cache_parquet_meta_data';
 ----
 1
+
+statement ok
+unset parquet_fast_read_bytes;
 
 statement ok
 drop stage s_09_0043;

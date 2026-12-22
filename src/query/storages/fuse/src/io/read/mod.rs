@@ -46,6 +46,7 @@ pub use block::cut_page;
 pub use block::parquet::DATA_PAGE;
 pub use block::parquet::DATA_PAGE_V2;
 pub use block::parquet::DICTIONARY_PAGE;
+pub(crate) use block::parquet::ParquetReadSchema;
 pub(crate) use block::parquet::chunk_parts;
 pub(crate) use block::parquet::pages;
 pub use bloom::BloomBlockFilterReader;

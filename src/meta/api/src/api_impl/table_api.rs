@@ -154,6 +154,7 @@ use super::materialized_view_api::put_source_table_metas;
 use super::materialized_view_api::records_materialized_view_count;
 use super::schema_api::VersionedTable;
 use super::schema_api::construct_drop_table_txn_operations;
+use super::schema_api::construct_table_reference_cleanup_operations;
 use super::schema_api::get_db_by_id_or_err;
 use super::schema_api::get_history_table_metas;
 use super::schema_api::handle_undrop_table;
@@ -1477,6 +1478,28 @@ where
                     txn_req
                         .condition
                         .push(txn_cond_seq(&visible_table_id, Eq, previous.seq));
+
+                    // A concurrent UNDROP can make a table visible during a plain CREATE.
+                    // Only clean up the predecessor for CREATE OR REPLACE.
+                    //
+                    // Keep the predecessor's meta untouched to preserve the table history
+                    // semantics established in #20562.
+                    if req.catalog_name.is_some() {
+                        // `TableEngineMismatch` above rules out replacing a materialized view,
+                        // so `mv_changes` stays empty and no source MV count needs rewriting.
+                        let mut mv_changes = MVSourceChanges::default();
+                        construct_table_reference_cleanup_operations(
+                            self,
+                            &tenant_dbname_tbname.tenant,
+                            req.catalog_name.clone(),
+                            db_id,
+                            visible_table_id.table_id,
+                            &previous.data,
+                            &mut txn_req,
+                            &mut mv_changes,
+                        )
+                        .await?;
+                    }
                 }
 
                 // undrop a table with no drop_on time

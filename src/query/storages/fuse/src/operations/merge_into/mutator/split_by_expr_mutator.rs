@@ -16,11 +16,9 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
-use databend_common_expression::types::DataType;
-use databend_common_functions::local_fn;
-use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 
-use super::utils::eval_predicate;
+use super::clause_claim::eval_predicate_bitmap;
+use super::clause_claim::prepare_filter_expr;
 
 pub struct SplitByExprMutator {
     expr: Option<Expr>,
@@ -28,29 +26,28 @@ pub struct SplitByExprMutator {
 }
 
 impl SplitByExprMutator {
-    #[allow(dead_code)]
-    pub fn create(expr: Option<Expr>, func_ctx: FunctionContext) -> Self {
-        Self { expr, func_ctx }
+    pub fn create(expr: Option<Expr>, func_ctx: FunctionContext) -> Result<Self> {
+        let expr = expr.map(prepare_filter_expr).transpose()?;
+        Ok(Self { expr, func_ctx })
     }
 
-    // first datablock satisfy expr, the second doesn't
+    /// Splits `data_block` into `(matching_rows, non_matching_rows)`.
     pub fn split_by_expr(&self, data_block: DataBlock) -> Result<(DataBlock, DataBlock)> {
-        if self.expr.is_none() {
-            Ok((data_block, DataBlock::empty()))
-        } else {
-            let filter: Expr = cast_expr_to_non_null_boolean(self.expr.as_ref().unwrap().clone())?;
-            assert_eq!(filter.data_type(), &DataType::Boolean);
-
-            let predicates = eval_predicate(&data_block, &filter, &self.func_ctx)?;
-            let (predicates_not, _) = local_fn!("not").eval(
-                [(predicates.clone().upcast(), DataType::Boolean)],
-                &self.func_ctx,
-                data_block.num_rows(),
-            )?;
-            Ok((
-                data_block.clone().filter_boolean_value(&predicates)?,
-                data_block.filter_boolean_value(&predicates_not.try_downcast().unwrap())?,
-            ))
+        let Some(filter) = &self.expr else {
+            return Ok((data_block, DataBlock::empty()));
+        };
+        if data_block.is_empty() {
+            return Ok((DataBlock::empty(), DataBlock::empty()));
         }
+        let mask = eval_predicate_bitmap(&data_block, filter, &self.func_ctx)?;
+        if mask.null_count() == 0 {
+            return Ok((data_block, DataBlock::empty()));
+        }
+        if mask.null_count() == data_block.num_rows() {
+            return Ok((DataBlock::empty(), data_block));
+        }
+        let matched = data_block.clone().filter_with_bitmap(&mask)?;
+        let rest = data_block.filter_with_bitmap(&(!&mask))?;
+        Ok((matched, rest))
     }
 }

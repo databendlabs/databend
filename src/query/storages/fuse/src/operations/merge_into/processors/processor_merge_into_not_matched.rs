@@ -78,7 +78,7 @@ impl MergeIntoNotMatchedProcessor {
                 },
                 split_mutator: {
                     let filter = item.1.as_ref().map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS));
-                    SplitByExprMutator::create(filter, func_ctx.clone())
+                    SplitByExprMutator::create(filter, func_ctx.clone())?
                 },
             });
         }

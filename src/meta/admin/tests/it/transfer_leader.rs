@@ -57,10 +57,12 @@ async fn test_transfer_leader() -> anyhow::Result<()> {
     {
         let timeout_at = Instant::now() + Duration::from_secs(5);
         while Instant::now() < timeout_at {
-            let resp = client.get(transfer_url()).send().await;
+            let resp = client.post(transfer_url()).send().await;
             info!("transfer_leader resp: {:?}", resp);
 
-            if resp.is_ok() {
+            if let Ok(resp) = resp {
+                let status = resp.status();
+                assert!(status.is_success(), "POST transfer_leader: {status}");
                 break;
             }
 

@@ -104,6 +104,10 @@ impl Drop for CachedStat {
 /// `record_memory` and `CachedStat::drop` always run without an active `&mut` borrow.
 type FlushWork = (i64, Option<CachedStat>, &'static MemStat);
 type UsageWork = (i64, Option<Arc<MemStat>>, &'static MemStat);
+pub(crate) struct ParkedPositiveStat {
+    usage: i64,
+    cached: Option<CachedStat>,
+}
 
 enum DeallocSwitch {
     Ready,
@@ -295,6 +299,36 @@ impl MemStatBuffer {
 
     pub fn flush_current<const FALLBACK: bool>(alloc: i64) -> Result<(), OutOfLimit> {
         Self::flush_ptr::<FALLBACK>(Self::current_ptr(), alloc)
+    }
+
+    pub(crate) fn pending_positive_current() -> usize {
+        let usage = unsafe { (*Self::current_ptr()).memory_usage };
+        usage.max(0) as usize
+    }
+
+    /// Parks pending positive buffered usage before an unlimited cache-reclaim scope so flushing
+    /// cache deallocations never consumes unvalidated positive query/workload-group allocations.
+    pub(crate) fn take_positive_current() -> Option<ParkedPositiveStat> {
+        unsafe {
+            let b = &mut *Self::current_ptr();
+            if b.memory_usage <= 0 {
+                return None;
+            }
+            Some(ParkedPositiveStat {
+                usage: std::mem::take(&mut b.memory_usage),
+                cached: b.cached.take(),
+            })
+        }
+    }
+
+    pub(crate) fn restore_positive_current(parked: ParkedPositiveStat) {
+        Self::flush_and_detach_current();
+        unsafe {
+            let b = &mut *Self::current_ptr();
+            debug_assert!(b.cached.is_none() && b.memory_usage == 0);
+            b.memory_usage = parked.usage;
+            b.cached = parked.cached;
+        }
     }
 
     fn flush_ptr<const FALLBACK: bool>(

@@ -807,6 +807,7 @@ mod tests {
             db_id: reply.db_id,
             table_id: reply.table_id,
             prev_table_id: reply.prev_table_id,
+            catalog_name: None,
             orphan_table_name: reply.orphan_table_name.clone(),
         }
     }

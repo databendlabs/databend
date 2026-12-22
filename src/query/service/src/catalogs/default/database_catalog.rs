@@ -34,8 +34,6 @@ use databend_common_meta_app::schema::CommitTableMetaReply;
 use databend_common_meta_app::schema::CommitTableMetaReq;
 use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
-use databend_common_meta_app::schema::CreateDictionaryReply;
-use databend_common_meta_app::schema::CreateDictionaryReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -46,7 +44,6 @@ use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::CreateTableTagReq;
 use databend_common_meta_app::schema::DatabaseId;
 use databend_common_meta_app::schema::DeleteLockRevReq;
-use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
 use databend_common_meta_app::schema::DropSequenceReply;
@@ -60,7 +57,6 @@ use databend_common_meta_app::schema::ExtendLockRevReq;
 use databend_common_meta_app::schema::GcDroppedTableReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
-use databend_common_meta_app::schema::GetDictionaryReply;
 use databend_common_meta_app::schema::GetMarkedDeletedTableIndexesReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
@@ -69,7 +65,6 @@ use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
 use databend_common_meta_app::schema::LeastVisibleTime;
-use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListDroppedTableReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
@@ -86,7 +81,6 @@ use databend_common_meta_app::schema::MVInfo;
 use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
-use databend_common_meta_app::schema::RenameDictionaryReq;
 use databend_common_meta_app::schema::RenameTableReply;
 use databend_common_meta_app::schema::RenameTableReq;
 use databend_common_meta_app::schema::SetTableColumnMaskPolicyReply;
@@ -109,13 +103,9 @@ use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
-use databend_common_meta_app::schema::dictionary_id_ident::DictionaryId;
-use databend_common_meta_app::schema::dictionary_id_ident::DictionaryIdIdent;
-use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_users::GrantObjectVisibilityChecker;
-use databend_meta_client::types::Change;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
 use databend_storages_common_session::SessionState;
@@ -936,52 +926,6 @@ impl Catalog for DatabaseCatalog {
             .cache_stream_source_table(stream, source, max_batch_size)
     }
 
-    /// Dictionary
-    #[async_backtrace::framed]
-    async fn create_dictionary(&self, req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
-        self.mutable_catalog.create_dictionary(req).await
-    }
-
-    #[async_backtrace::framed]
-    async fn get_dictionary_id(
-        &self,
-        dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryId>>> {
-        self.mutable_catalog.get_dictionary_id(dict_ident).await
-    }
-
-    #[async_backtrace::framed]
-    async fn update_dictionary_by_id(
-        &self,
-        id_ident: DictionaryIdIdent,
-        dictionary_meta: DictionaryMeta,
-    ) -> Result<Change<DictionaryMeta>> {
-        self.mutable_catalog
-            .update_dictionary_by_id(id_ident, dictionary_meta)
-            .await
-    }
-
-    #[async_backtrace::framed]
-    async fn drop_dictionary(
-        &self,
-        dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>> {
-        self.mutable_catalog.drop_dictionary(dict_ident).await
-    }
-
-    #[async_backtrace::framed]
-    async fn get_dictionary(&self, req: DictionaryNameIdent) -> Result<Option<GetDictionaryReply>> {
-        self.mutable_catalog.get_dictionary(req).await
-    }
-
-    #[async_backtrace::framed]
-    async fn list_dictionaries(
-        &self,
-        req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>> {
-        self.mutable_catalog.list_dictionaries(req).await
-    }
-
     async fn set_table_lvt(
         &self,
         name_ident: &LeastVisibleTimeIdent,
@@ -1009,10 +953,6 @@ impl Catalog for DatabaseCatalog {
         name_ident: &LeastVisibleTimeIdent,
     ) -> Result<Option<SeqV<LeastVisibleTime>>> {
         self.mutable_catalog.get_table_lvt(name_ident).await
-    }
-
-    async fn rename_dictionary(&self, req: RenameDictionaryReq) -> Result<()> {
-        self.mutable_catalog.rename_dictionary(req).await
     }
 
     async fn get_autoincrement_next_value(

@@ -25,9 +25,6 @@ use log::warn;
 
 use super::interpreter_catalog_create::CreateCatalogInterpreter;
 use super::interpreter_catalog_show_create::ShowCreateCatalogInterpreter;
-use super::interpreter_dictionary_create::CreateDictionaryInterpreter;
-use super::interpreter_dictionary_drop::DropDictionaryInterpreter;
-use super::interpreter_dictionary_show_create::ShowCreateDictionaryInterpreter;
 use super::interpreter_mutation::MutationInterpreter;
 use super::interpreter_table_index_create::CreateTableIndexInterpreter;
 use super::interpreter_table_index_drop::DropTableIndexInterpreter;
@@ -942,20 +939,6 @@ impl InterpreterFactory {
                 ctx,
                 *p.clone(),
             )?)),
-            // Dictionary
-            Plan::CreateDictionary(create_dictionary) => Ok(Arc::new(
-                CreateDictionaryInterpreter::try_create(ctx, *create_dictionary.clone())?,
-            )),
-            Plan::ShowCreateDictionary(show_create_table) => Ok(Arc::new(
-                ShowCreateDictionaryInterpreter::try_create(ctx, *show_create_table.clone())?,
-            )),
-            Plan::DropDictionary(drop_dict) => Ok(Arc::new(DropDictionaryInterpreter::try_create(
-                ctx,
-                *drop_dict.clone(),
-            )?)),
-            Plan::RenameDictionary(rename_dictionary) => Ok(Arc::new(
-                RenameDictionaryInterpreter::try_create(ctx, *rename_dictionary.clone())?,
-            )),
             Plan::CreateProcedure(p) => Ok(Arc::new(CreateProcedureInterpreter::try_create(
                 ctx,
                 *p.clone(),

@@ -68,6 +68,9 @@ def build_meta_node(
         config_text=config_text,
         stdout_path=node_dir / "stdout.log",
         admin_token=security.admin_token(),
+        admin_tls_ca_cert=(
+            TEST_CA_CERT if security.admin_tls_server_cert is not None else None
+        ),
     )
 
 
@@ -107,6 +110,14 @@ ADMIN_TOKEN = MetaAdminToken("ops", "ops-admin-token-for-tests-00000000000000")
 STRICT_ADMIN_AUTH = MetaSecurityProfile(
     admin_auth_strict=True,
     admin_tokens=(ADMIN_TOKEN,),
+)
+
+# STRICT_ADMIN_AUTH with the admin API served over TLS, with the certificate
+# under tests/certs.
+STRICT_ADMIN_AUTH_TLS = dataclasses.replace(
+    STRICT_ADMIN_AUTH,
+    admin_tls_server_cert=TEST_SERVER_CERT,
+    admin_tls_server_key=TEST_SERVER_KEY,
 )
 
 RAFT_SECRET = "raft-secret"

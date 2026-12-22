@@ -58,6 +58,9 @@ mod kernels;
 mod projected_block;
 mod property;
 mod stat_evaluator;
+mod stored_value_eq;
+#[cfg(test)]
+mod stored_value_eq_test;
 mod symbol;
 
 pub mod row_encoding;
@@ -93,7 +96,9 @@ pub use crate::stat_evaluator::*;
 pub use crate::symbol::*;
 pub use crate::types::type_name::resolve_type_name;
 pub use crate::types::type_name::resolve_type_name_by_str;
+pub use crate::utils::block_thresholds::BlockSize;
 pub use crate::utils::block_thresholds::BlockThresholds;
+pub use crate::utils::block_thresholds::even_pieces;
 pub use crate::utils::*;
 pub use crate::values::*;
 

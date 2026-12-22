@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use databend_common_ast::parser::parse_cluster_key_exprs;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataSchemaRef;
@@ -41,6 +43,7 @@ use crate::binder::Binder;
 use crate::binder::MutationStrategy;
 use crate::binder::MutationType;
 use crate::binder::conjunctions;
+use crate::inline_virtual_computed_fields;
 use crate::optimizer::ir::SExpr;
 use crate::parse_cluster_keys;
 use crate::parse_computed_field_index_expr;
@@ -346,9 +349,9 @@ impl Binder {
         input: &SExpr,
         mutation_type: &MutationType,
         strategy: &MutationStrategy,
-        update_from: bool,
         target_table_index: IndexType,
         row_id_index: Symbol,
+        target_field_symbols: &BTreeMap<FieldIndex, Symbol>,
         matched_evaluators: &mut [MatchedEvaluator],
     ) -> Result<Option<InPlaceUpdate>> {
         if !self
@@ -363,8 +366,9 @@ impl Binder {
                 strategy,
                 MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched
             ),
-            MutationType::Update => update_from && *strategy == MutationStrategy::MatchedOnly,
-            MutationType::Delete => false,
+            MutationType::Update | MutationType::Delete => {
+                *strategy == MutationStrategy::MatchedOnly
+            }
         };
         if !supported || table.engine() != FUSE_ENGINE || table.is_column_oriented() {
             return Ok(None);
@@ -382,25 +386,10 @@ impl Binder {
         }
 
         let metadata = self.metadata.read();
-        // The physical planner maps the target columns to the stored fields by name: a column
-        // alias list such as `t AS d(b, a)` must not rename them.
-        if bind_context
-            .columns
-            .iter()
-            .any(|binding| match metadata.column(binding.index) {
-                ColumnEntry::BaseTableColumn(column) => {
-                    column.table_index == target_table_index
-                        && column.column_name != binding.column_name
-                }
-                _ => false,
-            })
-        {
-            return Ok(None);
-        }
         let is_target =
             |column: Symbol| metadata.column(column).table_index() == Some(target_table_index);
-        // The target scan of the in-place path does not fill in the stream columns, see
-        // `reset_target_scan`: a join or a filter of the input must not read them.
+        // The target scan of the in-place path does not fill in the stream columns:
+        // a join or a filter of the input must not read them.
         let is_target_stream_column =
             |column: Symbol| is_target(column) && metadata.column(column).is_stream_column();
         if reads_column(input, &is_target_stream_column) {
@@ -429,7 +418,6 @@ impl Binder {
                 expr.collect_used_columns(&mut used_columns);
             }
         }
-        let schema_with_stream = table.schema_with_stream();
         // The clauses read target columns from the stored block: only its stored, top-level
         // columns. A stream column read in a scan holds a value the scan fills in, not the
         // stored one.
@@ -444,6 +432,7 @@ impl Binder {
                 return Ok(None);
             }
         }
+        drop(metadata);
 
         let input_equalities = MatchedEqualities::of_input(input, target_table_index);
         let mut unchanged = Vec::with_capacity(matched_evaluators.len());
@@ -456,8 +445,11 @@ impl Binder {
                     equalities.add(condition);
                 }
                 for (field, expr) in update_list {
-                    let name = schema_with_stream.field(*field).name();
-                    let target = Self::find_column_index(&metadata, target_table_index, name)?;
+                    let target = *target_field_symbols.get(field).ok_or_else(|| {
+                        ErrorCode::Internal(format!(
+                            "missing target column symbol for field index {field}"
+                        ))
+                    })?;
                     if equalities.keeps(target, expr) {
                         fields.insert(*field);
                     } else {
@@ -467,12 +459,12 @@ impl Binder {
             }
             unchanged.push(fields);
         }
-        drop(metadata);
 
         // A rewritten block keeps its partition, so a partition key must not change. A block
         // whose cluster key values change is sorted again and gets new cluster statistics,
         // except for a vector cluster key, whose blocks are grouped by a kmeans over the rows of
-        // a write. A key over a virtual computed field cannot be evaluated over a stored block.
+        // a write. Keys referencing virtual computed fields are inlined over the stored columns,
+        // matching `FuseTable::get_cluster_stats_gen`.
         let has_update = matched_evaluators.iter().any(|e| e.update.is_some());
         let mut write_set = update_set.clone();
         if has_update {
@@ -483,21 +475,14 @@ impl Binder {
             );
         }
         let table_schema = table.schema();
-        let is_virtual = |field: &FieldIndex| {
-            matches!(
-                table_schema.field(*field).computed_expr(),
-                Some(ComputedExpr::Virtual(_))
-            )
-        };
         let mut cluster_key_writes = BTreeSet::new();
         if let Some(cluster_keys) = table.resolve_cluster_keys() {
             let cluster_keys = parse_cluster_keys(self.ctx.clone(), table.clone(), cluster_keys)?;
             let vector = matches!(cluster_keys, ClusterKeys::Vector { .. });
             for key in cluster_keys.into_keys() {
+                let key =
+                    inline_virtual_computed_fields(self.ctx.clone(), table_schema.as_ref(), key)?;
                 for field in key.column_refs().keys() {
-                    if is_virtual(field) {
-                        return Ok(None);
-                    }
                     if write_set.contains(field) {
                         cluster_key_writes.insert(*field);
                     }
@@ -511,12 +496,16 @@ impl Binder {
             let partition_keys = parse_cluster_key_exprs(partition_keys)?;
             let partition_keys =
                 bind_normalized_key_exprs(self.ctx.clone(), table.clone(), partition_keys)?;
-            if partition_keys.iter().any(|key| {
-                key.column_refs()
+            for key in partition_keys {
+                let key =
+                    inline_virtual_computed_fields(self.ctx.clone(), table_schema.as_ref(), key)?;
+                if key
+                    .column_refs()
                     .keys()
-                    .any(|field| write_set.contains(field) || is_virtual(field))
-            }) {
-                return Ok(None);
+                    .any(|field| write_set.contains(field))
+                {
+                    return Ok(None);
+                }
             }
         }
 
@@ -530,29 +519,5 @@ impl Binder {
             cluster_key_writes,
             dedup: DedupMode::Error,
         }))
-    }
-}
-
-/// Makes the target scan of an in-place mutation read its columns directly: no lazy
-/// materialization and no stream columns.
-pub(super) fn reset_target_scan(s_expr: &SExpr, target_table_index: IndexType) -> SExpr {
-    match s_expr.plan() {
-        RelOperator::Scan(scan) if scan.table_index == target_table_index => {
-            let mut scan = scan.clone();
-            scan.is_lazy_table = false;
-            scan.set_update_stream_columns(false);
-            SExpr::create_leaf(Arc::new(scan.into()))
-        }
-        _ => {
-            let children = s_expr
-                .children()
-                .map(|child| Arc::new(reset_target_scan(child, target_table_index)))
-                .collect::<Vec<_>>();
-            if children.is_empty() {
-                s_expr.clone()
-            } else {
-                s_expr.replace_children(children)
-            }
-        }
     }
 }

@@ -22,6 +22,8 @@ use databend_common_exception::Result;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline_transforms::BlockCompactBuilder;
+use databend_common_pipeline_transforms::TransformCompactBlock;
 use databend_common_pipeline_transforms::blocks::CastSchemaBranch;
 use databend_common_pipeline_transforms::blocks::TransformBranchedCastSchema;
 use databend_common_pipeline_transforms::blocks::build_cast_exprs;
@@ -46,12 +48,14 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 
 impl PipelineBuilder {
-    /// Writes the rows that a MERGE INTO inserts, and on the copy-on-write path the rows it
-    /// updates, from the outputs `outputs` of the main pipeline; the other outputs pass through.
+    /// Writes the rows that a `MERGE INTO` appends (both `WHEN NOT MATCHED` rows on the in-place
+    /// and copy-on-write paths, and updated rows on the copy-on-write path) from `outputs` of the
+    /// main pipeline; the other outputs pass through unchanged.
     ///
-    /// The rows of a NOT MATCHED clause carry the clause's `SourceSchemaIndex` and get the
-    /// default values of the columns the clause does not insert. Then every row gets its stored
-    /// computed columns and is written as a plain INSERT writes, over the stored columns.
+    /// Missing columns of each `NOT MATCHED` clause are filled with defaults, stored computed
+    /// columns are evaluated, and blocks are laid out, compacted, and serialized over the stored
+    /// schema (`remove_virtual_computed_fields()`), preserving per-lane partition order when
+    /// `table.use_hash_write_distribution()` is enabled.
     pub(crate) fn build_mutation_append(
         &mut self,
         tbl: &Arc<dyn Table>,
@@ -62,7 +66,6 @@ impl PipelineBuilder {
         let ctx = self.ctx.clone();
         let table = FuseTable::try_from_table(tbl.as_ref())?;
         self.main_pipeline.build_on_outputs(outputs, |pipeline| {
-            let width = pipeline.output_len();
             fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched)?;
 
             let stored_schema: DataSchemaRef = Arc::new(DataSchema::from(
@@ -74,16 +77,29 @@ impl PipelineBuilder {
                 table,
                 stored_schema.as_ref().clone(),
             )?;
-            pipeline.try_resize(width)?;
-            // Avoid writing many small blocks, which is slow on object storage.
+            // Avoid writing many small blocks, which is slow on object storage. When hash write
+            // distribution is active, keep the hash-partitioned sorted lanes intact instead of
+            // funneling all partitions back through a single `BlockCompactBuilder`.
             let block_thresholds = table.get_block_thresholds();
-            build_compact_block_pipeline(pipeline, block_thresholds)?;
+            if table.use_hash_write_distribution() {
+                pipeline
+                    .add_accumulating_transformer(|| BlockCompactBuilder::new(block_thresholds));
+                pipeline.add_block_meta_transformer(|| TransformCompactBlock);
+            } else {
+                build_compact_block_pipeline(pipeline, block_thresholds)?;
+            }
             let cluster_stats_gen = table.cluster_gen_for_append(
                 ctx.clone(),
                 pipeline,
                 block_thresholds,
                 Some(stored_schema),
             )?;
+            if !table.use_hash_write_distribution() {
+                let max_threads = ctx.get_settings().get_max_threads()? as usize;
+                if pipeline.output_len() < max_threads {
+                    pipeline.try_resize(max_threads)?;
+                }
+            }
             pipeline.add_transform(|input, output| {
                 TransformSerializeBlock::try_create(
                     ctx.clone(),

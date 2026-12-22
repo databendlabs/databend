@@ -34,10 +34,6 @@ pub struct AsyncStreamSource<const SKIP_EMPTY_DATA_BLOCK: bool> {
 /// AsyncSource backed by a stream, and will skip empty data blocks
 pub type StreamSource = AsyncStreamSource<true>;
 
-/// AsyncSource backed by a stream, which will NOT skip empty data blocks.
-/// Needed in situations where an empty block with schema should be returned
-pub type StreamSourceNoSkipEmpty = AsyncStreamSource<false>;
-
 impl<const T: bool> AsyncStreamSource<T> {
     pub fn new(stream: Option<SendableDataBlockStream>) -> Self {
         AsyncStreamSource { stream }

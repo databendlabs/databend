@@ -21,18 +21,12 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::ColumnRef;
-use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::Expr;
-use databend_common_expression::ExprVisitor;
 use databend_common_expression::LimitType;
-use databend_common_expression::TableSchema;
-use databend_common_expression::type_check::check_cast;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
-use databend_common_expression::visit_expr;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline_transforms::BlockCompactBuilder;
 use databend_common_pipeline_transforms::TransformCompactBlock;
@@ -45,15 +39,17 @@ use databend_common_sql::ClusterKeys;
 use databend_common_sql::bind_normalized_key_exprs;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::executor::physical_plans::MutationKind;
+use databend_common_sql::inline_virtual_computed_fields;
 use databend_common_sql::parse_cluster_keys;
-use databend_common_sql::parse_computed_field_index_expr;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::FuseTable;
 use crate::io::StreamBlockProperties;
+use crate::operations::CompactIndexMerger;
 use crate::operations::SharedVectorLayout;
 use crate::operations::TransformBlockBuilder;
 use crate::operations::TransformBlockWriter;
+use crate::operations::TransformCompactAssembly;
 use crate::operations::TransformPartitionBy;
 use crate::operations::TransformSerializeBlock;
 use crate::operations::TransformVectorCluster;
@@ -154,7 +150,13 @@ impl FuseTable {
         block_thresholds: BlockThresholds,
         modified_schema: Option<Arc<DataSchema>>,
     ) -> Result<ClusterStatsGenerator> {
-        self.cluster_gen_for_append_impl(ctx, pipeline, block_thresholds, modified_schema, false)
+        self.cluster_gen_for_append_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            modified_schema,
+            ClusterGenTarget::Append,
+        )
     }
 
     pub fn cluster_gen_for_update(
@@ -164,7 +166,32 @@ impl FuseTable {
         block_thresholds: BlockThresholds,
         modified_schema: Option<Arc<DataSchema>>,
     ) -> Result<ClusterStatsGenerator> {
-        self.cluster_gen_for_append_impl(ctx, pipeline, block_thresholds, modified_schema, true)
+        self.cluster_gen_for_append_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            modified_schema,
+            ClusterGenTarget::Update,
+        )
+    }
+
+    /// The layout of compaction output, ending with [`TransformCompactAssembly`], which
+    /// puts the rows of each task in layout order and cuts them into the blocks the task
+    /// writes. A task holds one partition, so no partition split is needed.
+    pub fn cluster_gen_for_compact(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        pipeline: &mut Pipeline,
+        block_thresholds: BlockThresholds,
+        index_merger: Option<Arc<CompactIndexMerger>>,
+    ) -> Result<ClusterStatsGenerator> {
+        self.cluster_gen_for_append_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            None,
+            ClusterGenTarget::Compact(index_merger),
+        )
     }
 
     fn cluster_gen_for_append_impl(
@@ -173,7 +200,7 @@ impl FuseTable {
         pipeline: &mut Pipeline,
         block_thresholds: BlockThresholds,
         modified_schema: Option<Arc<DataSchema>>,
-        rewrite_replaced_block: bool,
+        target: ClusterGenTarget,
     ) -> Result<ClusterStatsGenerator> {
         let input_schema = modified_schema.unwrap_or_else(|| {
             DataSchema::from(&self.schema_with_stream().remove_virtual_computed_fields()).into()
@@ -196,7 +223,7 @@ impl FuseTable {
         }
 
         let partition_key_indices: Arc<[_]> = cluster_stats_gen.partition_key_index.clone().into();
-        if !rewrite_replaced_block && !partition_key_indices.is_empty() {
+        if matches!(target, ClusterGenTarget::Append) && !partition_key_indices.is_empty() {
             pipeline.add_accumulating_transformer({
                 let partition_key_indices = partition_key_indices.clone();
                 move || TransformPartitionBy::new(partition_key_indices.clone())
@@ -215,12 +242,24 @@ impl FuseTable {
         }
 
         let sort_desc: Arc<[_]> = cluster_stats_gen.sort_descs().into();
+        if let ClusterGenTarget::Compact(index_merger) = target {
+            let extra_key_num = cluster_stats_gen.extra_key_num;
+            pipeline.add_accumulating_transformer(move || {
+                TransformCompactAssembly::new(
+                    sort_desc.clone(),
+                    block_thresholds,
+                    extra_key_num,
+                    index_merger.clone(),
+                )
+            });
+            return Ok(cluster_stats_gen);
+        }
         if !sort_desc.is_empty() {
             pipeline.add_transformer(move || {
                 TransformSortPartial::new(LimitType::None, sort_desc.clone())
             });
         }
-        if rewrite_replaced_block && !partition_key_indices.is_empty() {
+        if matches!(target, ClusterGenTarget::Update) && !partition_key_indices.is_empty() {
             pipeline.add_accumulating_transformer(move || {
                 TransformPartitionBy::new_for_update(partition_key_indices.clone())
             });
@@ -407,38 +446,14 @@ impl FuseTable {
     }
 }
 
-/// `expr`, over the fields of `table_schema`, with each virtual computed field replaced by its
-/// expression, cast to the field type.
-pub(crate) fn inline_virtual_computed_fields(
-    ctx: Arc<dyn TableContext>,
-    table_schema: &TableSchema,
-    expr: Expr<usize>,
-) -> Result<Expr<usize>> {
-    struct Inliner<'a> {
-        ctx: Arc<dyn TableContext>,
-        table_schema: &'a TableSchema,
-    }
-
-    impl ExprVisitor<usize> for Inliner<'_> {
-        type Error = ErrorCode;
-
-        fn enter_column_ref(&mut self, column: &ColumnRef<usize>) -> Result<Option<Expr<usize>>> {
-            let field = self.table_schema.field(column.id);
-            let Some(ComputedExpr::Virtual(sql)) = field.computed_expr() else {
-                return Ok(None);
-            };
-            let data_schema = Arc::new(DataSchema::from(self.table_schema));
-            let expr = parse_computed_field_index_expr(self.ctx.clone(), data_schema, sql)?;
-            let expr = check_cast(
-                column.span,
-                false,
-                expr,
-                &column.data_type,
-                &BUILTIN_FUNCTIONS,
-            )?;
-            Ok(Some(visit_expr(&expr, self)?.unwrap_or(expr)))
-        }
-    }
-
-    Ok(visit_expr(&expr, &mut Inliner { ctx, table_schema })?.unwrap_or(expr))
+/// What a write with the table layout rewrites, which decides how its rows are split and
+/// sorted after the layout keys are evaluated.
+enum ClusterGenTarget {
+    /// New rows: split by partition, then each block sorted.
+    Append,
+    /// Rows written again in place of a block: each block sorted, then split by partition.
+    Update,
+    /// The rows of a compaction task, of one partition: assembled and cut by
+    /// [`TransformCompactAssembly`].
+    Compact(Option<Arc<CompactIndexMerger>>),
 }

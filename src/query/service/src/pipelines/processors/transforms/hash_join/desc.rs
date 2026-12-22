@@ -61,6 +61,11 @@ pub struct HashJoinDesc {
     pub(crate) marker_join_desc: MarkJoinDesc,
     /// Whether the Join are derived from correlated subquery.
     pub(crate) from_correlated_subquery: bool,
+    /// Whether NULL keys make the marks of this mark join NULL: an uncorrelated `x IN (subquery)`.
+    pub(crate) mark_nulls_from_key: bool,
+    /// The condition of a mark join, three-valued: a pair whose condition is NULL makes the
+    /// mark NULL unless another pair makes it true.
+    pub(crate) mark_condition: Option<Expr>,
     pub(crate) runtime_filter: RuntimeFiltersDesc,
 
     pub(crate) build_projection: BTreeSet<usize>,
@@ -148,6 +153,10 @@ impl HashJoinDesc {
     }
 
     pub fn create(join: &HashJoin) -> Result<HashJoinDesc> {
+        debug_assert!(
+            !join.mark_nulls_from_key
+                || (join.build_keys.len() == 1 && join.non_equi_conditions.is_empty())
+        );
         let other_predicate = Self::join_predicate(&join.join_type, &join.non_equi_conditions)?;
 
         let build_keys: Vec<Expr> = join
@@ -172,6 +181,11 @@ impl HashJoinDesc {
                 // marker_index: join.marker_index,
             },
             from_correlated_subquery: join.from_correlated_subquery,
+            mark_nulls_from_key: join.mark_nulls_from_key,
+            mark_condition: match join.join_type.is_mark_join() {
+                true => Self::join_predicate(&JoinType::RightMark, &join.non_equi_conditions)?,
+                false => None,
+            },
             single_to_inner: join.single_to_inner,
             runtime_filter: (&join.runtime_filter).into(),
             probe_to_build: join.probe_to_build.clone(),

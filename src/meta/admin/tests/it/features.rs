@@ -88,8 +88,8 @@ async fn test_features() -> anyhow::Result<()> {
         }
     }
 
-    // node-0 set feature
-    let resp = client.get(set_feature_url(0, "dummy", true)).send().await;
+    // node-0 set feature, with POST
+    let resp = client.post(set_feature_url(0, "dummy", true)).send().await;
     println!("node-0 set_feature resp: {:?}", resp);
     let text = resp?.text().await?;
     println!("node-0 set_feature body: {}", text);
@@ -115,7 +115,7 @@ async fn test_features() -> anyhow::Result<()> {
     let features: FeatureResponse = serde_json::from_str(&text).unwrap();
     assert_eq!(features.enabled, vec!["dummy".to_string()]);
 
-    // node-0 set feature false
+    // node-0 set feature false, with GET, which is deprecated but still served
     let resp = client.get(set_feature_url(0, "dummy", false)).send().await;
     println!("node-0 set_feature resp: {:?}", resp);
     let text = resp?.text().await?;

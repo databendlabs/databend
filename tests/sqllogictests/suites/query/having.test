@@ -68,3 +68,15 @@ creative_a 5.0
 
 statement ok
 drop function weighted_avg
+
+# The arguments of an aggregate in HAVING are evaluated before the aggregate,
+# where a set-returning function may be.
+query I
+SELECT a FROM (VALUES (1, 2), (3, 4)) t(a, b) GROUP BY a HAVING sum(unnest([b, b + 1])) > 0 ORDER BY a
+----
+1
+3
+
+# A set-returning function in HAVING itself is still rejected.
+statement error (?s)1065.*set-returning functions cannot be used in HAVING clause
+SELECT a FROM (VALUES (1, 2), (3, 4)) t(a, b) GROUP BY a HAVING unnest([a]) > 0

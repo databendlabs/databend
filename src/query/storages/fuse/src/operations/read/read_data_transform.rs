@@ -16,6 +16,8 @@ use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 
+use databend_common_base::runtime::GlobalPruningRuntime;
+use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::InternalColumnType;
@@ -82,7 +84,7 @@ pub struct ReadDataTransform {
     index_score: Option<InternalColumnType>,
     context: Arc<dyn TableContext>,
     runtime_scan_filters: RuntimeScanFilters,
-    expr_runtime_pruner: Option<ExprRuntimePruner>,
+    expr_runtime_pruner: Option<Arc<ExprRuntimePruner>>,
     two_phase_rf_gate: Arc<TwoPhaseRfGate>,
     two_phase_rf: Option<TwoPhaseRfPlan>,
     two_phase_rf_initialized: bool,
@@ -166,7 +168,7 @@ impl ReadDataTransform {
         Ok(())
     }
 
-    fn create_runtime_pruners(&self) -> Result<ExprRuntimePruner> {
+    fn create_runtime_pruners(&self) -> Result<Arc<ExprRuntimePruner>> {
         let read_settings = self.read_block_context.read_settings();
         let inlist_bloom_prune_threshold =
             self.context
@@ -187,7 +189,7 @@ impl ReadDataTransform {
                 .collect(),
         );
 
-        Ok(runtime_filter)
+        Ok(Arc::new(runtime_filter))
     }
 
     fn consume(&mut self, mut data: DataBlock) -> Result<()> {
@@ -249,15 +251,26 @@ impl ReadDataTransform {
         }
     }
 
+    async fn prune_by_runtime_filters(&self, part: &PartInfoPtr) -> Result<bool> {
+        let pruner = self.expr_runtime_pruner.clone().unwrap();
+        if pruner.is_empty() {
+            return pruner.prune(part).await;
+        }
+        let runtime = GlobalPruningRuntime::try_instance()
+            .ok_or_else(|| ErrorCode::Internal("the global pruning runtime is not set up"))?;
+        let part = part.clone();
+        let task = runtime.spawn(async move { pruner.prune(&part).await });
+        Runtime::try_join_all([task]).await?.pop().unwrap()
+    }
+
     async fn read_next(&mut self) -> Result<()> {
         // Batch only the metadata. Return each block before reading the next one so downstream
         // backpressure bounds both the read concurrency and the buffered block data.
         while let Some(part) = self.parts.next() {
-            let expr_runtime_pruner = self.expr_runtime_pruner.as_ref().unwrap();
             let part_info = FuseBlockPartInfo::from_part(&part)?;
             let stats = Self::runtime_scan_stats(part_info);
             if self.runtime_scan_filters.should_prune(stats)
-                || expr_runtime_pruner.prune(&part).await?
+                || self.prune_by_runtime_filters(&part).await?
             {
                 continue;
             }

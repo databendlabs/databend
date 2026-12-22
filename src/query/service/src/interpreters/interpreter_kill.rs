@@ -62,19 +62,11 @@
 //! lock cannot touch another request reusing that ID, even on the same session.
 //! Only that pinned context is canceled, never the connection's next statement.
 //!
-//! # Flight and rolling upgrades
+//! # Flight forwarding
 //!
-//! SUPER retains the legacy action, with upgraded senders appending optional
-//! requester access fields to the unchanged top-level plan fields. Upgraded
-//! receivers check that tenant; old receivers ignore the extra fields. Trusted
-//! old requests without access fields are limited to the receiver's configured
-//! tenant, not a wildcard. Their actual requester tenant cannot be recovered:
-//! identity-less old senders and old receivers remain an isolation limitation.
-//!
-//! Non-SUPER uses only `/actions/kill_query_v2`, carrying tenant, user identity
-//! and SUPER status. Unsupported v2 is treated as not found, with no legacy
-//! fallback. Old coordinators cannot resolve query-id KILL; use their actual
-//! session ids subject to the old node's privilege requirements.
+//! Cluster-wide `KILL` forwards [`KillQueryRequest`] over `/actions/kill_query`,
+//! carrying the requester's tenant, user identity, and global `SUPER` status so
+//! peer nodes enforce the same tenant and ownership authorization as local lookup.
 //!
 //! # HTTP query lifecycle
 //!
@@ -101,9 +93,7 @@ use crate::clusters::FlightParams;
 use crate::interpreters::Interpreter;
 use crate::pipelines::PipelineBuildResult;
 use crate::servers::flight::v1::actions::KILL_QUERY;
-use crate::servers::flight::v1::actions::KILL_QUERY_V2;
 use crate::servers::flight::v1::actions::KillQueryRequest;
-use crate::servers::flight::v1::actions::LegacyKillQueryRequest;
 use crate::sessions::INTERNAL_SESSION_ID_PREFIX;
 use crate::sessions::QueriesQueueManager;
 use crate::sessions::QueryContext;
@@ -180,37 +170,16 @@ impl KillInterpreter {
                 continue;
             }
 
-            let result = if access.is_super {
-                // Keep the legacy action for old receivers, which ignore the extra access
-                // field. Upgraded receivers enforce the sender's tenant for SUPER too.
-                let request = LegacyKillQueryRequest {
-                    plan: self.plan.clone(),
-                    access: Some(access.clone()),
-                };
-                let message = HashMap::from([(node_info.id.clone(), request)]);
-                warehouse
-                    .do_action::<_, bool>(KILL_QUERY, message, flight_params)
-                    .await
-            } else {
-                let request = KillQueryRequest {
-                    plan: self.plan.clone(),
-                    access: access.clone(),
-                };
-                let message = HashMap::from([(node_info.id.clone(), request)]);
-                warehouse
-                    .do_action::<_, bool>(KILL_QUERY_V2, message, flight_params)
-                    .await
+            let request = KillQueryRequest {
+                plan: self.plan.clone(),
+                access: access.clone(),
             };
-
-            match result {
-                Ok(res) if res.values().any(|found| *found) => {
-                    return Ok(PipelineBuildResult::create());
-                }
-                // During rolling upgrades an old node cannot authorize this request. Never
-                // fall back to the legacy action. Continue looking on other (upgraded) nodes.
-                Err(cause) if !access.is_super && cause.code() == ErrorCode::UNIMPLEMENTED => {}
-                Err(cause) => return Err(cause),
-                Ok(_) => {}
+            let message = HashMap::from([(node_info.id.clone(), request)]);
+            let res = warehouse
+                .do_action::<_, bool>(KILL_QUERY, message, flight_params)
+                .await?;
+            if res.values().any(|found| *found) {
+                return Ok(PipelineBuildResult::create());
             }
         }
 

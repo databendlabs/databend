@@ -176,11 +176,39 @@ statement ok
 INSERT INTO news_replace VALUES (99, 'old table')
 
 statement ok
+DROP ROLE IF EXISTS ii_userdict_old_role
+
+statement ok
+CREATE ROLE ii_userdict_old_role
+
+statement ok
+GRANT OWNERSHIP ON news_replace TO ROLE ii_userdict_old_role
+
+query I
+SELECT count(*) FROM show_grants('role', 'ii_userdict_old_role') WHERE privileges = 'OWNERSHIP'
+----
+1
+
+statement ok
 CREATE OR REPLACE TABLE news_replace (
     id INT,
     content STRING,
     INVERTED INDEX idx (content) tokenizer = 'japanese' filters = 'japanese_stop,japanese_stemmer' user_dictionary = '@data/csv/japanese/userdict.csv'
 )
+
+# The replaced table's owner is revoked when the staged table is published.
+query I
+SELECT count(*) FROM show_grants('role', 'ii_userdict_old_role') WHERE privileges = 'OWNERSHIP'
+----
+0
+
+query I
+SELECT count(*) FROM system.tables WHERE database = 'test_ii_userdict' AND name = 'news_replace' AND owner = current_role()
+----
+1
+
+statement ok
+DROP ROLE ii_userdict_old_role
 
 query TT
 SHOW CREATE TABLE news_replace

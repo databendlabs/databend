@@ -21,8 +21,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_channel::Receiver;
-use backoff::ExponentialBackoff;
-use backoff::backoff::Backoff;
 use databend_common_base::runtime::JoinHandle;
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::plan::PartitionsShuffleKind;
@@ -72,6 +70,7 @@ use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::io::BlockReader;
 use crate::io::SegmentsIO;
+use crate::operations::ExponentialBackoff;
 use crate::operations::analyze::AnalyzeAccumulator;
 use crate::operations::analyze::AnalyzeCollectSource;
 use crate::operations::analyze::AnalyzeSegmentProgress;
@@ -79,7 +78,7 @@ use crate::operations::analyze::SegmentAnalyzeStepper;
 use crate::operations::analyze::SegmentAnalyzer;
 use crate::operations::analyze::TransformAnalyzeBlock;
 use crate::operations::common::ConflictResolveContext;
-use crate::operations::util::set_backoff;
+use crate::operations::set_backoff;
 
 /// Which histogram, if any, ANALYZE produces.
 #[derive(Clone)]

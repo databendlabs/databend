@@ -52,7 +52,7 @@ use crate::BindContext;
 use crate::ColumnBinding;
 use crate::ColumnBindingBuilder;
 use crate::Visibility;
-use crate::binder::AliasLookup;
+use crate::binder::SelectItemId;
 use crate::binder::SelectItems;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
@@ -805,30 +805,27 @@ where A: super::TypeCheckAdapter
 /// The state of a type checker that binding a lambda body sets, and restores
 /// after it.
 ///
-/// The body is bound without SELECT aliases, nor the aliases of a WHERE that
-/// uses unmasked values, and not inside an aggregate function or a window
-/// function. Every other field is inherited from the expression around the
-/// lambda: the expression context of its clause, the grouping-key matching
-/// state and its memo, whether masking policies apply and whether virtual
-/// computed columns are forbidden, which are the mode of the whole binding,
-/// and the parameters of enclosing lambdas, whose presence tells that a body
-/// is bound. Whether a masking policy is being bound is
-/// inherited too: a body in a policy is a part of it, and a column it refers
-/// to must not have the policy applied again, which would bind the policy
-/// without end.
-pub(super) struct LambdaBodyState<'a> {
-    aliases: AliasLookup<'a>,
+/// Names in the body were resolved without SELECT aliases, see
+/// `resolve_names.rs`; binding it takes no SELECT item by its pre-aggregate
+/// form, nor the items of a WHERE that uses unmasked values, and is not
+/// inside an aggregate function or a window function. Every other field is
+/// inherited from the expression around the lambda: the expression context
+/// of its clause, the grouping-key matching state and its memo, whether
+/// masking policies apply and whether virtual computed columns are
+/// forbidden, which are the mode of the whole binding, the binding scope, and
+/// the parameters of enclosing lambdas, whose presence tells that a body is
+/// bound.
+struct LambdaBodyState<'a> {
     select_items: Option<SelectItems<'a>>,
     in_aggregate_function: bool,
     in_window_function: bool,
-    masking_where_aliases: Option<(&'a CoreExprArena<'a>, &'a [(String, CoreExprId)])>,
-    resolving_masking_where_aliases: Vec<String>,
+    masking_where_aliases: Option<(&'a CoreExprArena<'a>, &'a [(SelectItemId, CoreExprId)])>,
+    resolving_masking_where_aliases: Vec<SelectItemId>,
 }
 
 impl<'a> LambdaBodyState<'a> {
-    pub(super) fn enter<A: super::TypeCheckAdapter>(checker: &mut TypeChecker<'a, A>) -> Self {
+    fn enter<A: super::TypeCheckAdapter>(checker: &mut TypeChecker<'a, A>) -> Self {
         Self {
-            aliases: std::mem::replace(&mut checker.aliases, AliasLookup::all(&[])),
             select_items: checker.select_items.take(),
             in_aggregate_function: std::mem::take(&mut checker.in_aggregate_function),
             in_window_function: std::mem::take(&mut checker.in_window_function),
@@ -839,8 +836,7 @@ impl<'a> LambdaBodyState<'a> {
         }
     }
 
-    pub(super) fn leave<A: super::TypeCheckAdapter>(self, checker: &mut TypeChecker<'a, A>) {
-        checker.aliases = self.aliases;
+    fn leave<A: super::TypeCheckAdapter>(self, checker: &mut TypeChecker<'a, A>) {
         checker.select_items = self.select_items;
         checker.in_aggregate_function = self.in_aggregate_function;
         checker.in_window_function = self.in_window_function;

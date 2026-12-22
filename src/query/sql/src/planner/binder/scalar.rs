@@ -22,6 +22,7 @@ use databend_common_expression::types::DataType;
 
 use crate::MetadataRef;
 use crate::planner::binder::BindContext;
+use crate::planner::binder::SelectItemId;
 use crate::planner::binder::SelectItems;
 use crate::planner::semantic::CoreExprArena;
 use crate::planner::semantic::CoreExprId;
@@ -34,7 +35,7 @@ use crate::plans::ScalarExpr;
 #[derive(Clone, Copy)]
 struct MaskingWhereAliases<'a> {
     arena: &'a CoreExprArena<'a>,
-    aliases: &'a [(String, CoreExprId)],
+    aliases: &'a [(SelectItemId, CoreExprId)],
 }
 
 /// Helper for binding scalar expressions with explicitly supplied capabilities.
@@ -129,7 +130,7 @@ impl<'a, A: TypeCheckAdapter> ScalarBinder<'a, A> {
     pub(crate) fn set_masking_where_aliases(
         &mut self,
         arena: &'a CoreExprArena<'a>,
-        aliases: &'a [(String, CoreExprId)],
+        aliases: &'a [(SelectItemId, CoreExprId)],
     ) {
         self.masking_where_aliases = Some(MaskingWhereAliases { arena, aliases });
     }

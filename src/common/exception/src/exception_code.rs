@@ -699,13 +699,11 @@ build_exceptions! {
     /// Storage other error
     StorageOther(4000, "58000"),
 
-    // Dictionary Errors [3113-3115]
+    // Dictionary Errors [3113-3114]
     /// Dictionary already exists
     DictionaryAlreadyExists(3113, "42000"),
     /// Unknown dictionary
     UnknownDictionary(3114, "42704"),
-    /// Dictionary source error
-    DictionarySourceError(3115, "HV000"),
 
     // Workload Management Errors [3140-3143]
     /// Invalid workload

@@ -286,6 +286,22 @@ where A: TypeCheckAdapter
         result
     }
 
+    /// Run `f`, which binds the arguments of an aggregate function or a UDAF
+    /// script. In a clause that prefers aliases, they are bound in
+    /// `ExprContext::InAggregateFunction`: the arguments are evaluated before
+    /// the aggregate, where the clause's own checks do not apply, e.g. a
+    /// set-returning function in `HAVING sum(unnest(...))`.
+    pub(super) fn in_aggregate_arguments<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let context = self.bind_context.expr_context;
+        if !context.name_order().prefers_aliases() {
+            return f(self);
+        }
+        self.bind_context.expr_context = ExprContext::InAggregateFunction;
+        let result = f(self);
+        self.bind_context.expr_context = context;
+        result
+    }
+
     /// Ordered child traversal only. Keep widening before WITHIN GROUP keys,
     /// and preserve the existing argument alias/context transitions on errors.
     fn resolve_aggregate_arguments(
@@ -319,21 +335,11 @@ where A: TypeCheckAdapter
             }
         }
 
-        // Only force aggregate arguments to skip alias resolution in contexts
-        // that would otherwise prefer aliases over input columns, such as
-        // HAVING or ORDER BY. In the SELECT list we still want the existing
-        // column-first fallback so `sum(c1)` can bind a same-select alias when
-        // there is no real `c1` column.
+        // Which aliases the arguments see is decided where their names are
+        // resolved, see `NameOrder::in_aggregate_arguments`.
         self.in_aggregate_function = true;
-        let original_context = self.bind_context.expr_context;
-        let disallow_alias_resolution = original_context.prefer_resolve_alias();
-        if disallow_alias_resolution {
-            self.bind_context.expr_context = ExprContext::InAggregateFunction;
-        }
-        let arguments_result = self.resolve_expr_args(arena, args);
-        if disallow_alias_resolution {
-            self.bind_context.expr_context = original_context;
-        }
+        let arguments_result =
+            self.in_aggregate_arguments(|this| this.resolve_expr_args(arena, args));
         self.in_aggregate_function = false;
         let (mut arguments, mut arg_types) = arguments_result?;
         if self.can_rewrite_stored_columns() {
@@ -347,14 +353,8 @@ where A: TypeCheckAdapter
         let sort_descs = order_by
             .iter()
             .map(|order_by| {
-                if disallow_alias_resolution {
-                    self.bind_context.expr_context = ExprContext::InAggregateFunction;
-                }
-                let result = self.resolve_core(arena, order_by.expr);
-                if disallow_alias_resolution {
-                    self.bind_context.expr_context = original_context;
-                }
-                let deref!((mut scalar_expr, _)) = result?;
+                let deref!((mut scalar_expr, _)) =
+                    self.in_aggregate_arguments(|this| this.resolve_core(arena, order_by.expr))?;
                 self.try_rewrite_stored_columns(&mut scalar_expr, false)?;
 
                 Ok(AggregateFunctionScalarSortDesc {

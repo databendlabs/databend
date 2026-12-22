@@ -5,13 +5,6 @@ status: ok
 scalar: nextval(seq)
 type: UInt64
 
-=== dict_get_uses_dictionary_adapter ===
-description: dict_get should resolve dictionary metadata through the type-check adapter.
-sql: dict_get(dict, 'field', number)
-status: ok
-scalar: dict_get(default.dict, 'field', number)
-type: String
-
 === read_file_uses_stage_adapter ===
 description: Two-argument read_file should resolve the stage through the type-check adapter.
 sql: read_file('@stage', 'file.txt')
@@ -53,17 +46,3 @@ sql: nextval(db.seq)
 status: error
 code: 1065
 message: nextval function argument identifier should only contain one part
-
-=== dict_get_requires_dictionary_identifier ===
-description: dict_get should reject a non-identifier dictionary argument before catalog resolution.
-sql: dict_get('dict', 'field', number)
-status: error
-code: 1065
-message: async function can only used as column
-
-=== dict_get_rejects_three_part_identifier ===
-description: dict_get should accept only one-or-two-part dictionary identifiers.
-sql: dict_get(catalog.db.dict, 'field', number)
-status: error
-code: 1065
-message: dict_get function argument identifier should contain one or two parts

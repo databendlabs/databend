@@ -200,14 +200,7 @@ impl Session {
     ) -> Result<Arc<QueryContext>> {
         self.reload_authed_user().await?;
         let config = GlobalConfig::instance();
-        let cluster = if databend_common_config::GlobalConfig::is_embedded_mode() {
-            // Use single node cluster for embedded/local mode
-            ClusterDiscovery::instance()
-                .single_node_cluster(&config)
-                .await?
-        } else {
-            ClusterDiscovery::instance().discover(&config).await?
-        };
+        let cluster = ClusterDiscovery::instance().discover(&config).await?;
         self.create_query_context_with_cluster(cluster, version, None)
     }
 
@@ -313,12 +306,11 @@ impl Session {
         let config = GlobalConfig::instance();
         let configured_tenant = &config.query.tenant_id;
         let allow_tenant_override = config.query.common.management_mode
-            || config.query.common.internal_enable_sandbox_tenant
-            || matches!(self.get_type(), SessionType::Local);
+            || config.query.common.internal_enable_sandbox_tenant;
 
-        // Runtime tenant override is only valid for management, sandbox tenant,
-        // and local sessions. In normal mode, callers may still pass the
-        // configured tenant in tests or setup paths.
+        // Runtime tenant override is only valid in management or sandbox tenant
+        // mode. In normal mode, callers may still pass the configured tenant in
+        // tests or setup paths.
         if !allow_tenant_override && &tenant != configured_tenant {
             return Err(ErrorCode::BadArguments(format!(
                 "tenant override is not allowed: requested tenant `{}`, configured tenant `{}`",
@@ -480,9 +472,6 @@ impl Session {
         privilege: UserPrivilegeType,
         check_current_role_only: bool,
     ) -> Result<bool> {
-        if matches!(self.get_type(), SessionType::Local) {
-            return Ok(true);
-        }
         self.privilege_mgr()
             .has_privilege(object, privilege, check_current_role_only)
             .await
@@ -494,9 +483,6 @@ impl Session {
         object: &OwnershipObject,
         check_current_role_only: bool,
     ) -> Result<bool> {
-        if matches!(self.get_type(), SessionType::Local) {
-            return Ok(true);
-        }
         self.privilege_mgr()
             .has_ownership(object, check_current_role_only)
             .await

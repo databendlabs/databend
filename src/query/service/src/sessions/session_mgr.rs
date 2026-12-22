@@ -174,7 +174,7 @@ impl SessionManager {
             _ => None,
         };
 
-        let session_ctx = SessionContext::try_create(settings, typ.clone(), user)?;
+        let session_ctx = SessionContext::try_create(settings, user)?;
         let session = Session::try_create(id, typ, Box::new(session_ctx), mysql_conn_id)?;
 
         Ok(session)

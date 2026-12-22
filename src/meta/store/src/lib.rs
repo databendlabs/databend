@@ -234,24 +234,19 @@ impl MetaStoreProvider {
 
     pub async fn create_meta_store<RT: RuntimeApi>(&self) -> Result<MetaStore, CreationError> {
         if self.rpc_conf.local_mode() {
-            let local = match &self.rpc_conf.embedded_dir {
-                Some(dir) => {
-                    info!(conf :? =(&self.rpc_conf), path = dir; "use persistent embedded meta");
-                    LocalMetaService::new_with_fixed_dir::<RT>(
-                        dir.clone(),
-                        "MetaStoreProvider-created",
-                    )
-                    .await
-                }
-                None => {
-                    info!(
-                        conf :? =(&self.rpc_conf);
-                        "use temporary embedded meta; data will be removed when the service exits"
-                    );
-                    LocalMetaService::new_testing::<RT>("MetaStoreProvider-created").await
-                }
-            };
-            Ok(MetaStore::L(Arc::new(local.unwrap())))
+            if self.rpc_conf.embedded_dir.is_some() {
+                return Err(CreationError::new_config_error(
+                    "Embedded meta is a deployment method and will not be supported since March 2023.",
+                ));
+            }
+            info!(
+                conf :? =(&self.rpc_conf);
+                "use temporary embedded meta; data will be removed when the service exits"
+            );
+            let local = LocalMetaService::new_testing::<RT>("MetaStoreProvider-created")
+                .await
+                .map_err(|e| CreationError::new_runtime_error(e.to_string()))?;
+            Ok(MetaStore::L(Arc::new(local)))
         } else {
             info!(conf :? =(&self.rpc_conf); "use remote meta");
             let client = MetaGrpcClient::try_new(&self.rpc_conf)?;

@@ -637,4 +637,50 @@ mod tests {
         assert_eq!(replacement_ids[2], replacement_ids[3]);
         assert_ne!(replacement_ids[0], replacement_ids[2]);
     }
+
+    #[test]
+    fn test_cse_distinguishes_distinct_stored_constants() {
+        let float_ty = DataType::Number(NumberDataType::Float64);
+        let call = |val: f64| RawExpr::FunctionCall {
+            span: None,
+            name: "same_stored_value".to_string(),
+            params: vec![],
+            args: vec![
+                RawExpr::ColumnRef {
+                    span: None,
+                    id: 0,
+                    data_type: float_ty.clone(),
+                    display_name: "flt".to_string(),
+                },
+                RawExpr::Constant {
+                    span: None,
+                    scalar: Scalar::Number(NumberScalar::Float64(val.into())),
+                    data_type: Some(float_ty.clone()),
+                },
+            ],
+        };
+
+        let exprs = [call(-0.0), call(0.0)]
+            .into_iter()
+            .map(|expr| check(expr, &BUILTIN_FUNCTIONS).unwrap())
+            .collect();
+        let operators = apply_cse(
+            vec![BlockOperator::Map {
+                exprs,
+                projections: None,
+            }],
+            1,
+        );
+
+        let BlockOperator::Map { exprs, .. } = &operators[0] else {
+            unreachable!()
+        };
+        // Neither expression should be merged into a shared CSE temp column.
+        assert_eq!(exprs.len(), 2);
+        assert!(
+            exprs
+                .iter()
+                .all(|expr| matches!(expr, Expr::FunctionCall(_)))
+        );
+    }
 }

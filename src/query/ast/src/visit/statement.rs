@@ -167,11 +167,6 @@ impl Walk for Statement {
             Statement::VacuumTemporaryFiles(_) => {}
             Statement::VacuumVirtualColumn(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::ShowStatistics(stmt) => try_walk!(stmt.walk(visitor)),
-            Statement::CreateDictionary(stmt) => try_walk!(stmt.walk(visitor)),
-            Statement::DropDictionary(stmt) => try_walk!(stmt.walk(visitor)),
-            Statement::ShowCreateDictionary(stmt) => try_walk!(stmt.walk(visitor)),
-            Statement::ShowDictionaries(stmt) => try_walk!(stmt.walk(visitor)),
-            Statement::RenameDictionary(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::ShowColumns(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::CreateView(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::AlterView(stmt) => try_walk!(stmt.walk(visitor)),
@@ -399,11 +394,6 @@ impl WalkMut for Statement {
             Statement::VacuumTemporaryFiles(_) => {}
             Statement::VacuumVirtualColumn(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::ShowStatistics(stmt) => try_walk!(stmt.walk_mut(visitor)),
-            Statement::CreateDictionary(stmt) => try_walk!(stmt.walk_mut(visitor)),
-            Statement::DropDictionary(stmt) => try_walk!(stmt.walk_mut(visitor)),
-            Statement::ShowCreateDictionary(stmt) => try_walk!(stmt.walk_mut(visitor)),
-            Statement::ShowDictionaries(stmt) => try_walk!(stmt.walk_mut(visitor)),
-            Statement::RenameDictionary(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::ShowColumns(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::CreateView(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::AlterView(stmt) => try_walk!(stmt.walk_mut(visitor)),
