@@ -64,6 +64,7 @@ pub struct CrossJoin {
     squash_blocks: SquashBlocks,
     filter_executor: Option<FilterExecutor>,
     max_block_size: usize,
+    max_block_bytes: usize,
 
     memory_settings: MemorySettings,
     /// Build bytes this processor added to memory, in this round once the join spills.
@@ -114,6 +115,7 @@ impl CrossJoin {
             squash_blocks: SquashBlocks::new(max_block_size, max_block_bytes),
             filter_executor,
             max_block_size,
+            max_block_bytes,
             memory_settings: MemorySettings::from_join_settings(&ctx)?,
             build_bytes: 0,
             // The setting covers all partitions of a hash join spill, this is the share of one.
@@ -221,6 +223,7 @@ impl CrossJoin {
             chunk_columns: &self.chunk_columns,
             filter_executor: &mut self.filter_executor,
             max_block_size: self.max_block_size,
+            max_block_bytes: self.max_block_bytes,
             cursor: None,
         }
     }
@@ -332,12 +335,17 @@ struct CrossJoinStream<'a> {
     chunk_columns: &'a BTreeSet<usize>,
     filter_executor: &'a mut Option<FilterExecutor>,
     max_block_size: usize,
+    max_block_bytes: usize,
     cursor: Option<CrossJoinProbe>,
 }
 
 impl CrossJoinStream<'_> {
     fn start(&mut self, probe: DataBlock) {
-        self.cursor = Some(CrossJoinProbe::new(probe, *self.basic_state.build_rows));
+        self.cursor = Some(CrossJoinProbe::new(
+            probe,
+            *self.basic_state.build_rows,
+            self.max_block_bytes,
+        ));
     }
 }
 
