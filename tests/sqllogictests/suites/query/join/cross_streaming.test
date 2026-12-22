@@ -222,7 +222,7 @@ order by l.number, r.d;
 1 NULL [0,NULL] (0,"s") 0.00 {"k":1}
 1 NULL [1,NULL] (1,"s") 1.00 {"k":1}
 
-# The build side of a correlated subquery is also read by a cache scan.
+# A lateral subquery with a non-equi correlation.
 query II
 select l.k, t.k from cross_streaming_l l, lateral(select r.k from cross_streaming_r r where r.k <> l.k) t
 order by 1, 2;
