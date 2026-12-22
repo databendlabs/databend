@@ -519,6 +519,26 @@ $$;
 ----
 1
 
+# A twice-read CTE is materialized and its JSON paths rewritten to hidden
+# columns, which must not hide a script name that names a CTE column too.
+statement ok
+CREATE OR REPLACE TABLE t_script_variant(v VARIANT);
+
+statement ok
+INSERT INTO t_script_variant SELECT parse_json('{"message": {"a": 1}}');
+
+query error `message` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET message := 'x';
+    LET y := (WITH c AS (SELECT v['message'] AS message FROM t_script_variant) SELECT message['a'] FROM c WHERE EXISTS (SELECT 1 FROM c));
+    RETURN y;
+END;
+$$;
+
+statement ok
+DROP TABLE t_script_variant;
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

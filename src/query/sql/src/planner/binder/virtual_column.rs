@@ -49,6 +49,7 @@ use crate::CteResolution;
 use crate::NameResolutionContext;
 use crate::SelectBuilder;
 use crate::binder::Binder;
+use crate::binder::DefinitionScope;
 use crate::normalize_identifier;
 use crate::plans::Plan;
 use crate::plans::RefreshSelection;
@@ -324,6 +325,7 @@ impl Binder {
             next_id: 0,
             name_resolution_ctx: self.name_resolution_ctx.clone(),
             cte_resolution: self.definition_scope.cte_resolution(),
+            definition_scope: self.definition_scope.clone(),
         };
 
         for (consumer_index, consumer_cte) in with.ctes.iter_mut().enumerate() {
@@ -632,6 +634,9 @@ struct MaterializedCteVirtualColumnRewriter {
     next_id: usize,
     name_resolution_ctx: NameResolutionContext,
     cte_resolution: CteResolution,
+    /// Where the statement was written, whose script names stay as written,
+    /// see `ScriptName`.
+    definition_scope: DefinitionScope,
 }
 
 impl VisitorMut for MaterializedCteVirtualColumnRewriter {
@@ -646,6 +651,17 @@ impl VisitorMut for MaterializedCteVirtualColumnRewriter {
         let Some((column, accessors)) = extract_static_column_map_access(expr) else {
             return Ok(VisitControl::Continue);
         };
+        // A script name is left for name resolution, which decides whether it
+        // is the column or ambiguous.
+        if let ColumnID::Name(name) = &column.column
+            && column.database.is_none()
+            && self
+                .definition_scope
+                .script_name(column.table.as_ref(), name)
+                .is_some()
+        {
+            return Ok(VisitControl::Continue);
+        }
 
         let column_name = normalize_column_id(&column.column, &self.name_resolution_ctx);
         let Some(cte_name) = self.resolve_cte_name(&column, &column_name) else {
