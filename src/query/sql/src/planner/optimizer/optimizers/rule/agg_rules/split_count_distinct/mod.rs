@@ -17,8 +17,7 @@
 //! binder-lowered `AVG`) into distributed, spillable two-stage `GROUP BY` plans.
 
 mod classify;
-mod multi_set;
+mod rewrite;
 mod rule;
-mod single_set;
 
 pub use rule::RuleSplitGroupedCountDistinct;

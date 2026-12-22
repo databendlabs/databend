@@ -188,10 +188,10 @@ EvalScalar
 optimized_plan:
 Aggregate(Final)
 ├── group items: []
-├── aggregate functions: [sum0(__split_distinct_valid_5 (#7)) AS (#5), sum(__split_distinct_sum_6 (#8)) AS (#6)]
+├── aggregate functions: [sum0(__split_distinct_hit_5 (#7)) AS (#5), sum(__split_distinct_sum_6 (#8)) AS (#6)]
 └── Aggregate(Partial)
     ├── group items: []
-    ├── aggregate functions: [sum0(__split_distinct_valid_5 (#7)) AS (#5), sum(__split_distinct_sum_6 (#8)) AS (#6)]
+    ├── aggregate functions: [sum0(__split_distinct_hit_5 (#7)) AS (#5), sum(__split_distinct_sum_6 (#8)) AS (#6)]
     └── EvalScalar
         ├── scalars: [if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#7), __split_distinct_sum_6 (#8) AS (#8)]
         └── Aggregate(Final)
@@ -372,10 +372,10 @@ EvalScalar
 optimized_plan:
 Aggregate(Final)
 ├── group items: [t.g (#0) AS (#0)]
-├── aggregate functions: [sum0(__split_distinct_valid_5 (#8)) AS (#5), sum0(__split_distinct_valid_6 (#9)) AS (#6), sum0(__split_distinct_valid_7 (#10)) AS (#7)]
+├── aggregate functions: [sum0(__split_distinct_hit_5 (#8)) AS (#5), sum0(__split_distinct_hit_6 (#9)) AS (#6), sum0(__split_distinct_hit_7 (#10)) AS (#7)]
 └── Aggregate(Partial)
     ├── group items: [t.g (#0) AS (#0)]
-    ├── aggregate functions: [sum0(__split_distinct_valid_5 (#8)) AS (#5), sum0(__split_distinct_valid_6 (#9)) AS (#6), sum0(__split_distinct_valid_7 (#10)) AS (#7)]
+    ├── aggregate functions: [sum0(__split_distinct_hit_5 (#8)) AS (#5), sum0(__split_distinct_hit_6 (#9)) AS (#6), sum0(__split_distinct_hit_7 (#10)) AS (#7)]
     └── EvalScalar
         ├── scalars: [t.g (#0) AS (#0), if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#8), if(and(is_not_null(t.y (#3)), is_not_null(t.x (#2))), 1, 0) AS (#9), if(and(is_not_null(t.x (#2)), is_not_null(t.y (#3))), 1, 0) AS (#10)]
         └── Aggregate(Final)
@@ -389,4 +389,234 @@ Aggregate(Final)
                     ├── filters: []
                     ├── order by: []
                     └── limit: NONE
+
+=== global_companions ===
+description: Ungrouped count(*), sum0-backed count, sum, min and max all roll up over the deduplicated x.
+sql: SELECT count(*), count(DISTINCT x), count(x), sum(x), min(x), max(x) FROM t
+raw_plan:
+EvalScalar
+├── scalars: [COUNT(*) (#5) AS (#5), count(DISTINCT x) (#6) AS (#6), count(x) (#7) AS (#7), sum(x) (#8) AS (#8), min(x) (#9) AS (#9), max(x) (#10) AS (#10)]
+└── Aggregate(Initial)
+    ├── group items: []
+    ├── aggregate functions: [count() AS (#5), count_distinct(t.x (#2)) AS (#6), count(t.x (#2)) AS (#7), sum(t.x (#2)) AS (#8), min(t.x (#2)) AS (#9), max(t.x (#2)) AS (#10)]
+    └── EvalScalar
+        ├── scalars: [t.x (#2) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: []
+├── aggregate functions: [sum0(__split_distinct_count_5 (#11)) AS (#5), count(t.x (#2)) AS (#6), sum0(__split_distinct_count_7 (#12)) AS (#7), sum(__split_distinct_sum_8 (#13)) AS (#8), min(__split_distinct_min_9 (#14)) AS (#9), max(__split_distinct_max_10 (#15)) AS (#10)]
+└── Aggregate(Partial)
+    ├── group items: []
+    ├── aggregate functions: [sum0(__split_distinct_count_5 (#11)) AS (#5), count(t.x (#2)) AS (#6), sum0(__split_distinct_count_7 (#12)) AS (#7), sum(__split_distinct_sum_8 (#13)) AS (#8), min(__split_distinct_min_9 (#14)) AS (#9), max(__split_distinct_max_10 (#15)) AS (#10)]
+    └── Aggregate(Final)
+        ├── group items: [t.x (#2) AS (#2)]
+        ├── aggregate functions: [count() AS (#11), count(t.x (#2)) AS (#12), sum(t.x (#2)) AS (#13), min(t.x (#2)) AS (#14), max(t.x (#2)) AS (#15)]
+        └── Aggregate(Partial)
+            ├── group items: [t.x (#2) AS (#2)]
+            ├── aggregate functions: [count() AS (#11), count(t.x (#2)) AS (#12), sum(t.x (#2)) AS (#13), min(t.x (#2)) AS (#14), max(t.x (#2)) AS (#15)]
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+=== composite_non_nullable_distinct ===
+description: Composite COUNT(DISTINCT g, h) without nullable keys counts the deduplicated rows: count().
+sql: SELECT count(DISTINCT g, h) FROM t
+raw_plan:
+EvalScalar
+├── scalars: [count(DISTINCT g, h) (#5) AS (#5)]
+└── Aggregate(Initial)
+    ├── group items: []
+    ├── aggregate functions: [count_distinct(t.g (#0), t.h (#1)) AS (#5)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), t.h (#1) AS (#1)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: []
+├── aggregate functions: [count() AS (#5)]
+└── Aggregate(Partial)
+    ├── group items: []
+    ├── aggregate functions: [count() AS (#5)]
+    └── Aggregate(Final)
+        ├── group items: [t.g (#0) AS (#0), t.h (#1) AS (#1)]
+        ├── aggregate functions: []
+        └── Aggregate(Partial)
+            ├── group items: [t.g (#0) AS (#0), t.h (#1) AS (#1)]
+            ├── aggregate functions: []
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+=== composite_one_nullable_distinct ===
+description: Composite COUNT(DISTINCT x, h) with one nullable key counts that key, which skips NULL.
+sql: SELECT count(DISTINCT x, h) FROM t
+raw_plan:
+EvalScalar
+├── scalars: [count(DISTINCT x, h) (#5) AS (#5)]
+└── Aggregate(Initial)
+    ├── group items: []
+    ├── aggregate functions: [count_distinct(t.x (#2), t.h (#1)) AS (#5)]
+    └── EvalScalar
+        ├── scalars: [t.h (#1) AS (#1), t.x (#2) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: []
+├── aggregate functions: [count(t.x (#2)) AS (#5)]
+└── Aggregate(Partial)
+    ├── group items: []
+    ├── aggregate functions: [count(t.x (#2)) AS (#5)]
+    └── Aggregate(Final)
+        ├── group items: [t.x (#2) AS (#2), t.h (#1) AS (#1)]
+        ├── aggregate functions: []
+        └── Aggregate(Partial)
+            ├── group items: [t.x (#2) AS (#2), t.h (#1) AS (#1)]
+            ├── aggregate functions: []
+            └── Scan
+                ├── table: default.t (#0)
+                ├── filters: []
+                ├── order by: []
+                └── limit: NONE
+
+=== group_key_only_distinct ===
+description: COUNT(DISTINCT g) over GROUP BY g has no extra key to split; normalization folds it to 1.
+sql: SELECT g, count(DISTINCT g) FROM t GROUP BY g
+raw_plan:
+EvalScalar
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT g) (#5) AS (#5)]
+└── Aggregate(Initial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [count_distinct(t.g (#0)) AS (#5)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+EvalScalar
+├── scalars: [t.g (#0) AS (#0), 1 AS (#5)]
+└── Aggregate(Final)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: []
+    └── Aggregate(Partial)
+        ├── group items: [t.g (#0) AS (#0)]
+        ├── aggregate functions: []
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+=== unsupported_companion ===
+description: A companion that does not decompose (stddev_pop) keeps the aggregate unchanged.
+sql: SELECT g, count(DISTINCT x), stddev_pop(x) FROM t GROUP BY g
+raw_plan:
+EvalScalar
+├── scalars: [t.g (#0) AS (#0), count(DISTINCT x) (#5) AS (#5), stddev_pop(x) (#6) AS (#6)]
+└── Aggregate(Initial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), stddev_pop(t.x (#2)) AS (#6)]
+    └── EvalScalar
+        ├── scalars: [t.g (#0) AS (#0), t.x (#2) AS (#2)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: [t.g (#0) AS (#0)]
+├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), stddev_pop(t.x (#2)) AS (#6)]
+└── Aggregate(Partial)
+    ├── group items: [t.g (#0) AS (#0)]
+    ├── aggregate functions: [count_distinct(t.x (#2)) AS (#5), stddev_pop(t.x (#2)) AS (#6)]
+    └── Scan
+        ├── table: default.t (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+=== small_table ===
+description: An ungrouped aggregate over fewer than 100 rows: unchanged.
+sql: SELECT count(DISTINCT x) FROM small
+raw_plan:
+EvalScalar
+├── scalars: [count(DISTINCT x) (#1) AS (#1)]
+└── Aggregate(Initial)
+    ├── group items: []
+    ├── aggregate functions: [count_distinct(small.x (#0)) AS (#1)]
+    └── EvalScalar
+        ├── scalars: [small.x (#0) AS (#0)]
+        └── Scan
+            ├── table: default.small (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: []
+├── aggregate functions: [count_distinct(small.x (#0)) AS (#1)]
+└── Aggregate(Partial)
+    ├── group items: []
+    ├── aggregate functions: [count_distinct(small.x (#0)) AS (#1)]
+    └── Scan
+        ├── table: default.small (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+=== too_many_grouping_keys ===
+description: 33 distinct key sets exceed MAX_GROUPING_KEYS (32): unchanged.
+sql: SELECT count(DISTINCT c0), count(DISTINCT c1), count(DISTINCT c2), count(DISTINCT c3), count(DISTINCT c4), count(DISTINCT c5), count(DISTINCT c6), count(DISTINCT c7), count(DISTINCT c8), count(DISTINCT c9), count(DISTINCT c10), count(DISTINCT c11), count(DISTINCT c12), count(DISTINCT c13), count(DISTINCT c14), count(DISTINCT c15), count(DISTINCT c16), count(DISTINCT c17), count(DISTINCT c18), count(DISTINCT c19), count(DISTINCT c20), count(DISTINCT c21), count(DISTINCT c22), count(DISTINCT c23), count(DISTINCT c24), count(DISTINCT c25), count(DISTINCT c26), count(DISTINCT c27), count(DISTINCT c28), count(DISTINCT c29), count(DISTINCT c30), count(DISTINCT c31), count(DISTINCT c32) FROM wide
+raw_plan:
+EvalScalar
+├── scalars: [count(DISTINCT c0) (#33) AS (#33), count(DISTINCT c1) (#34) AS (#34), count(DISTINCT c2) (#35) AS (#35), count(DISTINCT c3) (#36) AS (#36), count(DISTINCT c4) (#37) AS (#37), count(DISTINCT c5) (#38) AS (#38), count(DISTINCT c6) (#39) AS (#39), count(DISTINCT c7) (#40) AS (#40), count(DISTINCT c8) (#41) AS (#41), count(DISTINCT c9) (#42) AS (#42), count(DISTINCT c10) (#43) AS (#43), count(DISTINCT c11) (#44) AS (#44), count(DISTINCT c12) (#45) AS (#45), count(DISTINCT c13) (#46) AS (#46), count(DISTINCT c14) (#47) AS (#47), count(DISTINCT c15) (#48) AS (#48), count(DISTINCT c16) (#49) AS (#49), count(DISTINCT c17) (#50) AS (#50), count(DISTINCT c18) (#51) AS (#51), count(DISTINCT c19) (#52) AS (#52), count(DISTINCT c20) (#53) AS (#53), count(DISTINCT c21) (#54) AS (#54), count(DISTINCT c22) (#55) AS (#55), count(DISTINCT c23) (#56) AS (#56), count(DISTINCT c24) (#57) AS (#57), count(DISTINCT c25) (#58) AS (#58), count(DISTINCT c26) (#59) AS (#59), count(DISTINCT c27) (#60) AS (#60), count(DISTINCT c28) (#61) AS (#61), count(DISTINCT c29) (#62) AS (#62), count(DISTINCT c30) (#63) AS (#63), count(DISTINCT c31) (#64) AS (#64), count(DISTINCT c32) (#65) AS (#65)]
+└── Aggregate(Initial)
+    ├── group items: []
+    ├── aggregate functions: [count_distinct(wide.c0 (#0)) AS (#33), count_distinct(wide.c1 (#1)) AS (#34), count_distinct(wide.c2 (#2)) AS (#35), count_distinct(wide.c3 (#3)) AS (#36), count_distinct(wide.c4 (#4)) AS (#37), count_distinct(wide.c5 (#5)) AS (#38), count_distinct(wide.c6 (#6)) AS (#39), count_distinct(wide.c7 (#7)) AS (#40), count_distinct(wide.c8 (#8)) AS (#41), count_distinct(wide.c9 (#9)) AS (#42), count_distinct(wide.c10 (#10)) AS (#43), count_distinct(wide.c11 (#11)) AS (#44), count_distinct(wide.c12 (#12)) AS (#45), count_distinct(wide.c13 (#13)) AS (#46), count_distinct(wide.c14 (#14)) AS (#47), count_distinct(wide.c15 (#15)) AS (#48), count_distinct(wide.c16 (#16)) AS (#49), count_distinct(wide.c17 (#17)) AS (#50), count_distinct(wide.c18 (#18)) AS (#51), count_distinct(wide.c19 (#19)) AS (#52), count_distinct(wide.c20 (#20)) AS (#53), count_distinct(wide.c21 (#21)) AS (#54), count_distinct(wide.c22 (#22)) AS (#55), count_distinct(wide.c23 (#23)) AS (#56), count_distinct(wide.c24 (#24)) AS (#57), count_distinct(wide.c25 (#25)) AS (#58), count_distinct(wide.c26 (#26)) AS (#59), count_distinct(wide.c27 (#27)) AS (#60), count_distinct(wide.c28 (#28)) AS (#61), count_distinct(wide.c29 (#29)) AS (#62), count_distinct(wide.c30 (#30)) AS (#63), count_distinct(wide.c31 (#31)) AS (#64), count_distinct(wide.c32 (#32)) AS (#65)]
+    └── EvalScalar
+        ├── scalars: [wide.c0 (#0) AS (#0), wide.c1 (#1) AS (#1), wide.c2 (#2) AS (#2), wide.c3 (#3) AS (#3), wide.c4 (#4) AS (#4), wide.c5 (#5) AS (#5), wide.c6 (#6) AS (#6), wide.c7 (#7) AS (#7), wide.c8 (#8) AS (#8), wide.c9 (#9) AS (#9), wide.c10 (#10) AS (#10), wide.c11 (#11) AS (#11), wide.c12 (#12) AS (#12), wide.c13 (#13) AS (#13), wide.c14 (#14) AS (#14), wide.c15 (#15) AS (#15), wide.c16 (#16) AS (#16), wide.c17 (#17) AS (#17), wide.c18 (#18) AS (#18), wide.c19 (#19) AS (#19), wide.c20 (#20) AS (#20), wide.c21 (#21) AS (#21), wide.c22 (#22) AS (#22), wide.c23 (#23) AS (#23), wide.c24 (#24) AS (#24), wide.c25 (#25) AS (#25), wide.c26 (#26) AS (#26), wide.c27 (#27) AS (#27), wide.c28 (#28) AS (#28), wide.c29 (#29) AS (#29), wide.c30 (#30) AS (#30), wide.c31 (#31) AS (#31), wide.c32 (#32) AS (#32)]
+        └── Scan
+            ├── table: default.wide (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+optimized_plan:
+Aggregate(Final)
+├── group items: []
+├── aggregate functions: [count_distinct(wide.c0 (#0)) AS (#33), count_distinct(wide.c1 (#1)) AS (#34), count_distinct(wide.c2 (#2)) AS (#35), count_distinct(wide.c3 (#3)) AS (#36), count_distinct(wide.c4 (#4)) AS (#37), count_distinct(wide.c5 (#5)) AS (#38), count_distinct(wide.c6 (#6)) AS (#39), count_distinct(wide.c7 (#7)) AS (#40), count_distinct(wide.c8 (#8)) AS (#41), count_distinct(wide.c9 (#9)) AS (#42), count_distinct(wide.c10 (#10)) AS (#43), count_distinct(wide.c11 (#11)) AS (#44), count_distinct(wide.c12 (#12)) AS (#45), count_distinct(wide.c13 (#13)) AS (#46), count_distinct(wide.c14 (#14)) AS (#47), count_distinct(wide.c15 (#15)) AS (#48), count_distinct(wide.c16 (#16)) AS (#49), count_distinct(wide.c17 (#17)) AS (#50), count_distinct(wide.c18 (#18)) AS (#51), count_distinct(wide.c19 (#19)) AS (#52), count_distinct(wide.c20 (#20)) AS (#53), count_distinct(wide.c21 (#21)) AS (#54), count_distinct(wide.c22 (#22)) AS (#55), count_distinct(wide.c23 (#23)) AS (#56), count_distinct(wide.c24 (#24)) AS (#57), count_distinct(wide.c25 (#25)) AS (#58), count_distinct(wide.c26 (#26)) AS (#59), count_distinct(wide.c27 (#27)) AS (#60), count_distinct(wide.c28 (#28)) AS (#61), count_distinct(wide.c29 (#29)) AS (#62), count_distinct(wide.c30 (#30)) AS (#63), count_distinct(wide.c31 (#31)) AS (#64), count_distinct(wide.c32 (#32)) AS (#65)]
+└── Aggregate(Partial)
+    ├── group items: []
+    ├── aggregate functions: [count_distinct(wide.c0 (#0)) AS (#33), count_distinct(wide.c1 (#1)) AS (#34), count_distinct(wide.c2 (#2)) AS (#35), count_distinct(wide.c3 (#3)) AS (#36), count_distinct(wide.c4 (#4)) AS (#37), count_distinct(wide.c5 (#5)) AS (#38), count_distinct(wide.c6 (#6)) AS (#39), count_distinct(wide.c7 (#7)) AS (#40), count_distinct(wide.c8 (#8)) AS (#41), count_distinct(wide.c9 (#9)) AS (#42), count_distinct(wide.c10 (#10)) AS (#43), count_distinct(wide.c11 (#11)) AS (#44), count_distinct(wide.c12 (#12)) AS (#45), count_distinct(wide.c13 (#13)) AS (#46), count_distinct(wide.c14 (#14)) AS (#47), count_distinct(wide.c15 (#15)) AS (#48), count_distinct(wide.c16 (#16)) AS (#49), count_distinct(wide.c17 (#17)) AS (#50), count_distinct(wide.c18 (#18)) AS (#51), count_distinct(wide.c19 (#19)) AS (#52), count_distinct(wide.c20 (#20)) AS (#53), count_distinct(wide.c21 (#21)) AS (#54), count_distinct(wide.c22 (#22)) AS (#55), count_distinct(wide.c23 (#23)) AS (#56), count_distinct(wide.c24 (#24)) AS (#57), count_distinct(wide.c25 (#25)) AS (#58), count_distinct(wide.c26 (#26)) AS (#59), count_distinct(wide.c27 (#27)) AS (#60), count_distinct(wide.c28 (#28)) AS (#61), count_distinct(wide.c29 (#29)) AS (#62), count_distinct(wide.c30 (#30)) AS (#63), count_distinct(wide.c31 (#31)) AS (#64), count_distinct(wide.c32 (#32)) AS (#65)]
+    └── Scan
+        ├── table: default.wide (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
 

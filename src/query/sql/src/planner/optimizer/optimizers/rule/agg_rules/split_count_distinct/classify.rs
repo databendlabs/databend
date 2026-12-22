@@ -163,22 +163,6 @@ pub(super) fn classify_aggregate_plan(agg: &Aggregate) -> Option<ClassifiedAggre
         return None;
     }
 
-    // Multi-set expansion inserts a bottom EvalScalar for dedicated nullable grouping-set keys,
-    // so any companion argument must be a BoundColumnRef that can be passed through.
-    if distinct_sets.len() >= 2 {
-        let valid_companion_args = items.iter().all(|it| match it {
-            SplitItem::Companion(comp) => comp
-                .func
-                .args
-                .iter()
-                .all(|arg| matches!(arg, ScalarExpr::BoundColumnRef(_))),
-            SplitItem::Distinct(_) => true,
-        });
-        if !valid_companion_args {
-            return None;
-        }
-    }
-
     Some(ClassifiedAggregate {
         items,
         distinct_sets,
