@@ -43,7 +43,7 @@ fn test_decode_v57_hdfs_storage() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "obs://bucket/to/stage/files".to_string(),
         stage_type: mt::principal::StageType::External,
-        user_stage_id: None,
+        user_stage: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Hdfs(StorageHdfsConfig {
                 root: "/path/to/stage/files".to_string(),

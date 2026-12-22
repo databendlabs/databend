@@ -246,7 +246,11 @@ impl TypeCheckAdapter for TestTypeCheckAdapter {
     }
 
     fn resolve_read_file_stage_info(&self, _span: Span, stage_name: &str) -> Result<StageInfo> {
-        Ok(StageInfo::new_user_stage(stage_name, None))
+        Ok(StageInfo::new_user_stage(
+            &Tenant::new_literal("test"),
+            stage_name,
+            None,
+        ))
     }
 
     fn resolve_namespace_function(&self, function: NamespaceFunction) -> Result<Scalar> {
