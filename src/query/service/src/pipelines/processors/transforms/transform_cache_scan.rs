@@ -14,21 +14,27 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline::sources::AsyncSource;
-use databend_common_pipeline::sources::AsyncSourcer;
+use databend_common_pipeline::core::check_interrupt;
+use databend_common_pipeline::sources::SyncSource;
+use databend_common_pipeline::sources::SyncSourcer;
 use databend_common_sql::IndexType;
 use databend_common_sql::Symbol;
+use databend_common_storages_parquet::ReadSettings;
 
+use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::HashJoinState;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
+use crate::pipelines::processors::transforms::HybridLevelStates;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
+use crate::spillers::SpillsDataReader;
 
 #[derive(Clone)]
 pub enum CacheSourceState {
@@ -37,9 +43,9 @@ pub enum CacheSourceState {
 }
 
 impl CacheSourceState {
-    fn next_data_block(&mut self) -> Option<DataBlock> {
+    fn next_data_block(&mut self) -> Result<Option<DataBlock>> {
         match self {
-            CacheSourceState::OldHashJoinCacheState(state) => state.next_data_block(),
+            CacheSourceState::OldHashJoinCacheState(state) => Ok(state.next_data_block()),
             CacheSourceState::NewHashJoinCacheState(state) => state.next_data_block(),
         }
     }
@@ -110,39 +116,89 @@ impl HashJoinCacheState {
     }
 }
 
-#[derive(Clone)]
 pub struct NewHashJoinCacheState {
-    idx: usize,
-    memory_state: Arc<BasicHashJoinState>,
-    column_offsets: Vec<usize>,
+    states: HybridLevelStates,
+    desc: Arc<HashJoinDesc>,
+    /// Offsets of the output columns in the spill files, which hold every build column.
+    file_offsets: Vec<usize>,
+    /// Offsets of the output columns in the memory chunks, which are stored projected.
+    chunk_offsets: Vec<usize>,
+    /// The next chunk or spill file to read, shared by the sources of one scan.
+    next: Arc<AtomicUsize>,
+    read_settings: ReadSettings,
+    reader: Option<SpillsDataReader>,
+}
+
+impl Clone for NewHashJoinCacheState {
+    fn clone(&self) -> Self {
+        NewHashJoinCacheState {
+            states: self.states.clone(),
+            desc: self.desc.clone(),
+            file_offsets: self.file_offsets.clone(),
+            chunk_offsets: self.chunk_offsets.clone(),
+            next: self.next.clone(),
+            read_settings: self.read_settings,
+            // Every source reads its own files.
+            reader: None,
+        }
+    }
 }
 
 impl NewHashJoinCacheState {
+    /// `column_indexes` are the indexes of the output columns in the build schema.
     pub fn new(
-        column_offsets: Vec<IndexType>,
-        memory_state: Arc<BasicHashJoinState>,
+        column_indexes: Vec<IndexType>,
+        states: HybridLevelStates,
+        desc: Arc<HashJoinDesc>,
+        read_settings: ReadSettings,
     ) -> NewHashJoinCacheState {
+        let chunk_offsets = column_indexes
+            .iter()
+            .map(|index| desc.build_projection.range(..index).count())
+            .collect();
         NewHashJoinCacheState {
-            idx: 0,
-            memory_state,
-            column_offsets,
+            states,
+            desc,
+            file_offsets: column_indexes,
+            chunk_offsets,
+            next: Arc::new(AtomicUsize::new(0)),
+            read_settings,
+            reader: None,
         }
     }
-    fn next_data_block(&mut self) -> Option<DataBlock> {
-        if self.idx >= self.memory_state.chunks.len() {
-            return None;
+
+    fn next_data_block(&mut self) -> Result<Option<DataBlock>> {
+        if !self.states.hybrid.check_spilled() {
+            let index = self.next.fetch_add(1, Ordering::Relaxed);
+            let chunk = self.states.basic.chunks.get(index);
+            return Ok(chunk.map(|chunk| select_columns(chunk, &self.chunk_offsets)));
         }
 
-        let mut columns = Vec::with_capacity(self.column_offsets.len());
-        let num_rows = self.memory_state.chunks[self.idx].num_rows();
-        for offset in self.column_offsets.iter() {
-            let column = self.memory_state.chunks[self.idx].get_by_offset(*offset);
-            columns.push(column.clone());
-        }
+        // The join restores the files only after its probe input, which this scan feeds, ends.
+        loop {
+            check_interrupt()?;
+            if let Some(reader) = &mut self.reader {
+                if let Some(block) = reader.read()? {
+                    return Ok(Some(select_columns(&block, &self.file_offsets)));
+                }
+                self.reader = None;
+            }
 
-        self.idx += 1;
-        Some(DataBlock::new(columns, num_rows))
+            let index = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = self.states.hybrid.spilled_build_file(index) else {
+                return Ok(None);
+            };
+            self.reader = Some(file.reader(self.desc.build_schema.clone(), self.read_settings)?);
+        }
     }
+}
+
+fn select_columns(block: &DataBlock, offsets: &[usize]) -> DataBlock {
+    let columns = offsets
+        .iter()
+        .map(|offset| block.get_by_offset(*offset).clone())
+        .collect();
+    DataBlock::new(columns, block.num_rows())
 }
 
 pub struct TransformCacheScan {
@@ -155,19 +211,16 @@ impl TransformCacheScan {
         output_port: Arc<OutputPort>,
         cache_source_state: CacheSourceState,
     ) -> Result<ProcessorPtr> {
-        AsyncSourcer::create(ctx.get_scan_progress(), output_port, TransformCacheScan {
+        SyncSourcer::create(ctx.get_scan_progress(), output_port, TransformCacheScan {
             cache_source_state,
         })
     }
 }
 
-#[async_trait::async_trait]
-impl AsyncSource for TransformCacheScan {
+impl SyncSource for TransformCacheScan {
     const NAME: &'static str = "TransformCacheScan";
 
-    #[async_backtrace::framed]
-    async fn generate(&mut self) -> Result<Option<DataBlock>> {
-        let data_block = self.cache_source_state.next_data_block();
-        Ok(data_block)
+    fn generate(&mut self) -> Result<Option<DataBlock>> {
+        self.cache_source_state.next_data_block()
     }
 }

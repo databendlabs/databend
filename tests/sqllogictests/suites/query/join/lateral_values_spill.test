@@ -1,0 +1,116 @@
+# VALUES that reference the left side of a LATERAL join read the build rows of that join a second
+# time. The rows must still be there after the join spilled them.
+statement ok
+create or replace table lateral_values_t(a int, b int, c int);
+
+statement ok
+insert into lateral_values_t select number, number % 10, number % 7 from numbers(200);
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t join lateral (values (t.b), (t.c)) v(x) on t.b = v.x;
+----
+221 21433 963
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t left join lateral (values (t.b), (t.c)) v(x) on t.b < v.x;
+----
+200 19900 258
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t cross join lateral (values (t.b), (t.c)) v(x);
+----
+400 39800 1494
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t join lateral (values (t.b), (t.c)) v(x) on t.b < v.x;
+----
+60 6222 258
+
+# The key `t.a` is neither output nor read by the VALUES, so the join does not keep it.
+query III
+select count(*), sum(t.b), sum(v.x) from lateral_values_t t join lateral (values (t.c)) v(x) on t.a = v.x;
+----
+7 21 21
+
+# Two joins, each with its own rows to read back.
+query III
+select count(*), sum(v.x), sum(w.y) from lateral_values_t t cross join lateral (values (t.b), (t.c)) v(x) cross join lateral (values (t.a), (v.x)) w(y);
+----
+800 2988 41294
+
+# The same joins with the build side spilled.
+statement ok
+set force_join_data_spill = 1;
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t join lateral (values (t.b), (t.c)) v(x) on t.b = v.x;
+----
+221 21433 963
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t left join lateral (values (t.b), (t.c)) v(x) on t.b < v.x;
+----
+200 19900 258
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t cross join lateral (values (t.b), (t.c)) v(x);
+----
+400 39800 1494
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t join lateral (values (t.b), (t.c)) v(x) on t.b < v.x;
+----
+60 6222 258
+
+query III
+select count(*), sum(t.b), sum(v.x) from lateral_values_t t join lateral (values (t.c)) v(x) on t.a = v.x;
+----
+7 21 21
+
+query III
+select count(*), sum(v.x), sum(w.y) from lateral_values_t t cross join lateral (values (t.b), (t.c)) v(x) cross join lateral (values (t.a), (v.x)) w(y);
+----
+800 2988 41294
+
+# Several workers share the spill files, one row group holds few rows.
+statement ok
+set max_threads = 8;
+
+statement ok
+set max_block_size = 7;
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t join lateral (values (t.b), (t.c)) v(x) on t.b = v.x;
+----
+221 21433 963
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t left join lateral (values (t.b), (t.c)) v(x) on t.b < v.x;
+----
+200 19900 258
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t cross join lateral (values (t.b), (t.c)) v(x);
+----
+400 39800 1494
+
+query III
+select count(*), sum(t.a), sum(v.x) from lateral_values_t t join lateral (values (t.b), (t.c)) v(x) on t.b < v.x;
+----
+60 6222 258
+
+query III
+select count(*), sum(t.b), sum(v.x) from lateral_values_t t join lateral (values (t.c)) v(x) on t.a = v.x;
+----
+7 21 21
+
+query III
+select count(*), sum(v.x), sum(w.y) from lateral_values_t t cross join lateral (values (t.b), (t.c)) v(x) cross join lateral (values (t.a), (v.x)) w(y);
+----
+800 2988 41294
+
+statement ok
+unset (force_join_data_spill, max_threads, max_block_size);
+
+statement ok
+drop table lateral_values_t;
