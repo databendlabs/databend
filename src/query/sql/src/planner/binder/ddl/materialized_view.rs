@@ -312,17 +312,18 @@ impl Binder {
                 let mut candidate_context = bind_context.new_view_scope(view_ident.clone())?;
                 candidate_context.planning_materialized_view_rewrite = true;
                 // A definition that no longer binds does not match the source: skip it.
-                let (definition, definition_context) =
-                    match self.bind_query(&mut candidate_context, &logical_query) {
-                        Ok(bound) => bound,
-                        Err(error) => {
-                            debug!(
-                                "skip materialized view candidate {}.{}: {}",
-                                mv_database, mv_name, error
-                            );
-                            continue;
-                        }
-                    };
+                let (definition, definition_context) = match self
+                    .bind_query_without_script_names(&mut candidate_context, &logical_query)
+                {
+                    Ok(bound) => bound,
+                    Err(error) => {
+                        debug!(
+                            "skip materialized view candidate {}.{}: {}",
+                            mv_database, mv_name, error
+                        );
+                        continue;
+                    }
+                };
 
                 let mut read_context = bind_context.new_view_scope(view_ident)?;
                 read_context.planning_materialized_view_rewrite = true;
