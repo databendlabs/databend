@@ -47,7 +47,7 @@ fn test_decode_v51_obs_stage() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "obs://bucket/to/stage/files".to_string(),
         stage_type: mt::principal::StageType::External,
-        user_stage_id: None,
+        user_stage: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Obs(StorageObsConfig {
                 endpoint_url: "https://obs.example.com".to_string(),
@@ -99,7 +99,7 @@ fn test_decode_v51_cos_stage() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "cos://bucket/to/stage/files".to_string(),
         stage_type: mt::principal::StageType::External,
-        user_stage_id: None,
+        user_stage: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Cos(StorageCosConfig {
                 endpoint_url: "https://cos.example.com".to_string(),

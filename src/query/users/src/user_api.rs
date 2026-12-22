@@ -34,10 +34,13 @@ use databend_common_management::SettingMgr;
 use databend_common_management::StageApi;
 use databend_common_management::StageMgr;
 use databend_common_management::UserMgr;
+use databend_common_management::errors::meta_service_error;
 use databend_common_management::task::TaskMgr;
 use databend_common_management::udf::UdfMgr;
 use databend_common_meta_api::crud::CrudMgr;
+use databend_common_meta_api::fetch_id;
 use databend_common_meta_app::KeyWithTenant;
+use databend_common_meta_app::id_generator::IdGenerator;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::UserDefinedFunction;
@@ -278,6 +281,12 @@ impl UserApiProvider {
     /// Whether the users of `tenant` are watched, see `UserMgr::get_watched_user`.
     pub(crate) fn watches_users(&self, tenant: &Tenant) -> bool {
         self.watched(tenant).is_some_and(|w| w.users.is_some())
+    }
+
+    pub(crate) async fn allocate_stage_id(&self) -> Result<u64> {
+        fetch_id(self.client.as_ref(), IdGenerator::stage_id())
+            .await
+            .map_err(meta_service_error)
     }
 
     pub fn udf_api(&self, tenant: &Tenant) -> UdfMgr {

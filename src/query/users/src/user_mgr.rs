@@ -31,7 +31,6 @@ use databend_common_meta_app::principal::UserPrivilegeSet;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::tenant::Tenant;
 use databend_meta_client::types::SeqV;
-use uuid::Uuid;
 
 use crate::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use crate::UserApiProvider;
@@ -276,10 +275,11 @@ impl UserApiProvider {
                 user_info.name
             )));
         }
-        user_info.stage_id = self
-            .user_stage_instance_id_enabled(tenant)
-            .await?
-            .then(Uuid::new_v4);
+        user_info.stage_id = if self.user_stage_instance_id_enabled(tenant).await? {
+            Some(self.allocate_stage_id().await?)
+        } else {
+            None
+        };
         let client = self.user_api(tenant);
         let overriding = create_option.is_overriding();
         let res = client
