@@ -831,7 +831,6 @@ struct Route<K: RouteKey> {
     budget: usize,
     recent: Vec<K>,
     null_groups: Vec<u64>,
-    rows: Vec<u64>,
     /// The groups of NULL keys kept before the repeated ones are dropped.
     null_groups_budget: usize,
     key_hashes: Vec<K::Hash>,
@@ -858,7 +857,6 @@ impl<K: RouteKey> Route<K> {
             .spill
             .as_ref()
             .map_or(usize::MAX, |spill| spill.min_bytes);
-        let rows = vec![0; state.outputs.len()];
         Route {
             state,
             stream,
@@ -872,7 +870,6 @@ impl<K: RouteKey> Route<K> {
             budget: INITIAL_BUFFER_BUDGET,
             recent: vec![K::EMPTY; RECENT_KEYS],
             null_groups: vec![],
-            rows,
             null_groups_budget: MIN_NULL_GROUPS_BUDGET,
             key_hashes: vec![],
             packed_groups: vec![],
@@ -1019,19 +1016,16 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
     const NAME: &'static str = "CountDistinctRoute";
 
     fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
-        for (rows, output) in self.rows.iter_mut().zip(&self.state.outputs) {
-            *rows += match output {
-                CountDistinctOutput::Distinct => 0,
-                CountDistinctOutput::Rows(None) => data.num_rows(),
-                CountDistinctOutput::Rows(Some(column)) => {
-                    let nulls = match data.get_by_offset(*column).to_column() {
-                        Column::Nullable(column) => column.validity().null_count(),
-                        Column::Null { len } => len,
-                        _ => 0,
-                    };
-                    data.num_rows() - nulls
-                }
-            } as u64;
+        for (output, rows) in self.state.outputs.iter().zip(self.state.rows.iter()) {
+            let CountDistinctOutput::Rows(column) = output else {
+                continue;
+            };
+            let nulls = match column.map(|column| data.get_by_offset(column).to_column()) {
+                Some(Column::Nullable(column)) => column.validity().null_count(),
+                Some(Column::Null { len }) => len,
+                _ => 0,
+            };
+            rows.fetch_add((data.num_rows() - nulls) as u64, Ordering::Release);
         }
         let column = data.get_by_offset(self.key).to_column().decode_owned();
         let (column, validity) = split_nullable(&column);
@@ -1087,9 +1081,6 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
             *self.state.buffers[bucket * streams + self.stream].lock() = std::mem::take(buffer);
         }
         self.state.null_groups.lock().append(&mut self.null_groups);
-        for (rows, total) in self.rows.iter().zip(&self.state.rows) {
-            total.fetch_add(*rows, Ordering::AcqRel);
-        }
         Ok(vec![])
     }
 }
