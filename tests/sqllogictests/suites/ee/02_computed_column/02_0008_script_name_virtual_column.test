@@ -31,35 +31,35 @@ query I
 EXECUTE IMMEDIATE $$
 BEGIN
     LET id := 100;
-    LET y := (SELECT sum(w) FROM t);
+    LET y := (SELECT sum(w) FROM t) + (SELECT id);
     RETURN y;
 END;
 $$;
 ----
-33
+133
 
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
     LET id := 100;
-    LET y := (SELECT count(*) FROM t WHERE w > 15);
+    LET y := (SELECT count(*) FROM t WHERE w > 15) + (SELECT id);
     RETURN y;
 END;
 $$;
 ----
-1
+101
 
 # `*` expands to the virtual computed column too.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
     LET id := 100;
-    LET y := (SELECT max(w) FROM (SELECT * FROM t));
+    LET y := (SELECT max(w) FROM (SELECT * FROM t)) + (SELECT id);
     RETURN y;
 END;
 $$;
 ----
-22
+122
 
 statement ok
 DROP DATABASE test_script_name_virtual_column

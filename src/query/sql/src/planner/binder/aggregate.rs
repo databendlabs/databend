@@ -166,26 +166,30 @@ impl GroupItem {
             Expr::Literal {
                 span,
                 value: Literal::UInt64(position),
-            } => {
-                if *position < 1 {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "GROUP BY position {position} is illegal"
-                    ))
-                    .set_span(*span));
-                }
-                if *position > select_len as u64 {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "GROUP BY position {position} is not in select list"
-                    ))
-                    .set_span(*span));
-                }
-                Self::Position(*position as usize - 1)
-            }
+            } => Self::position(*span, *position, select_len)?,
             expr => Self::Expr {
                 root: arena.lower_ast_expr(expr)?,
                 name: format!("{:#}", expr),
             },
         })
+    }
+
+    /// The item at the one-based `position` in a SELECT with `select_len`
+    /// items, written at `span`.
+    fn position(span: Span, position: u64, select_len: usize) -> Result<Self> {
+        if position < 1 {
+            return Err(ErrorCode::SemanticError(format!(
+                "GROUP BY position {position} is illegal"
+            ))
+            .set_span(span));
+        }
+        if position > select_len as u64 {
+            return Err(ErrorCode::SemanticError(format!(
+                "GROUP BY position {position} is not in select list"
+            ))
+            .set_span(span));
+        }
+        Ok(Self::Position(position as usize - 1))
     }
 }
 
@@ -208,6 +212,29 @@ impl ExpandedGroup {
             .into_iter()
             .flatten()
             .chain(sets.into_iter().flatten().flatten())
+    }
+
+    /// Make an item that a script name stands for an integer at, see
+    /// `ScriptName`, the position in the SELECT list that the integer written
+    /// there is. Read once names of `arena` are resolved, after the items were
+    /// lowered; an integer written as such is a position from the start.
+    pub(crate) fn resolve_positions(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        select_len: usize,
+    ) -> Result<()> {
+        let sets = match self {
+            ExpandedGroup::Normal(items) => std::slice::from_mut(items),
+            ExpandedGroup::GroupingSets(sets) => sets.as_mut_slice(),
+        };
+        for item in sets.iter_mut().flatten() {
+            if let GroupItem::Expr { root, .. } = item
+                && let Some((span, position)) = arena.position_literal(*root)
+            {
+                *item = GroupItem::position(span, position, select_len)?;
+            }
+        }
+        Ok(())
     }
 }
 

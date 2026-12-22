@@ -85,6 +85,25 @@ impl Visitor for CTERefCounter {
 }
 
 impl Binder {
+    /// Bind `query`, which is no text of the statement although it binds in
+    /// it, such as the stored definition of a materialized view or the query
+    /// that reads the changes of a stream: it writes no script name, see
+    /// `ScriptName`. The scope of `bind_context` is the caller's on return.
+    pub(crate) fn bind_query_without_script_names(
+        &mut self,
+        bind_context: &mut BindContext,
+        query: &Query,
+    ) -> Result<(SExpr, BindContext)> {
+        let scope = self.definition_scope.without_script_names();
+        let previous_scope = std::mem::replace(&mut self.definition_scope, scope);
+        let result = self.bind_query(bind_context, query);
+        bind_context.definition_scope = previous_scope.clone();
+        self.definition_scope = previous_scope;
+        let (s_expr, mut query_context) = result?;
+        query_context.definition_scope = self.definition_scope.clone();
+        Ok((s_expr, query_context))
+    }
+
     #[recursive::recursive]
     pub(crate) fn bind_query(
         &mut self,

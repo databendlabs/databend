@@ -38,23 +38,23 @@ query I
 EXECUTE IMMEDIATE $$
 BEGIN
     LET a := 100;
-    LET y := (SELECT sum(b) FROM s_standard);
+    LET y := (SELECT sum(b) FROM s_standard) + (SELECT a);
     RETURN y;
 END;
 $$;
 ----
-30
+130
 
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
     LET a := 100;
-    LET y := (SELECT sum(b) FROM s_append);
+    LET y := (SELECT sum(b) FROM s_append) + (SELECT a);
     RETURN y;
 END;
 $$;
 ----
-30
+130
 
 statement ok
 DROP DATABASE test_stream_script_names

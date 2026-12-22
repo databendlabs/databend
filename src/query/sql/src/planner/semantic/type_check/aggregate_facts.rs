@@ -24,9 +24,12 @@
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
+use databend_common_ast::Span;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Identifier;
+use databend_common_expression::Scalar;
+use databend_common_expression::types::NumberScalar;
 use smallvec::SmallVec;
 
 use super::CoreExpr;
@@ -140,6 +143,20 @@ impl<'a> CoreExprArena<'a> {
                     },
                 ..
             } => Some(ident),
+            _ => None,
+        }
+    }
+
+    /// The span and value of the node if it is an unsigned integer literal,
+    /// which a clause such as ORDER BY reads as a position in the SELECT list.
+    /// Read after names are resolved, it is also the value a script name that
+    /// SQL names nothing by stands for, see `ScriptName`.
+    pub(crate) fn position_literal(&self, id: CoreExprId) -> Option<(Span, u64)> {
+        match self.get(id) {
+            CoreExpr::Literal {
+                span,
+                value: Scalar::Number(NumberScalar::UInt64(value)),
+            } => Some((*span, *value)),
             _ => None,
         }
     }

@@ -443,6 +443,48 @@ $$;
 ----
 9
 
+# A script name that stands for an integer in ORDER BY or GROUP BY is a
+# position in the SELECT list, as the integer written there is.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT number FROM numbers(3) ORDER BY k DESC LIMIT 1);
+    RETURN y;
+END;
+$$;
+----
+2
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT count(*) FROM (SELECT number % 2 AS a, count(*) FROM numbers(4) GROUP BY k));
+    RETURN y;
+END;
+$$;
+----
+2
+
+query error ORDER BY position 5 is not in select list
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 5;
+    LET y := (SELECT number FROM numbers(3) ORDER BY k LIMIT 1);
+    RETURN y;
+END;
+$$;
+
+query error GROUP BY position 5 is not in select list
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 5;
+    LET y := (SELECT count(*) FROM (SELECT number % 2 AS a, count(*) FROM numbers(4) GROUP BY k));
+    RETURN y;
+END;
+$$;
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$
@@ -469,21 +511,22 @@ query I
 EXECUTE IMMEDIATE $$
 BEGIN
     LET id := 100;
-    LET y := (SELECT count(*) FROM v_script_names);
+    LET y := (SELECT count(*) FROM v_script_names) + (SELECT id);
     RETURN y;
 END;
 $$;
 ----
-2
+102
 
 statement ok
 ALTER TABLE t_script_names DROP COLUMN id;
 
+# The view does not read the script variable in place of the dropped column.
 query error doesn't exist
 EXECUTE IMMEDIATE $$
 BEGIN
     LET id := 100;
-    LET y := (SELECT count(*) FROM v_script_names);
+    LET y := (SELECT count(*) FROM v_script_names) + (SELECT id);
     RETURN y;
 END;
 $$;

@@ -371,7 +371,7 @@ impl Binder {
             select_list,
             ..Default::default()
         })?;
-        self.resolve_select_names(input_context, &mut clauses, &HashSet::new(), false);
+        self.resolve_select_names(input_context, &mut clauses, &HashSet::new(), false)?;
         let mut forms = SelectItemForms::new(&clauses);
         self.bind_select_list(input_context, &clauses, &mut forms)
     }

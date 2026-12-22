@@ -177,7 +177,8 @@ impl Binder {
 
         // Bind with the current binder so the source table enters this query's metadata.
         let mut definition_context = BindContext::with_parent(bind_context.clone())?;
-        let (s_expr, mut logical_context) = self.bind_query(&mut definition_context, &query)?;
+        let (s_expr, mut logical_context) =
+            self.bind_query_without_script_names(&mut definition_context, &query)?;
         if logical_context.columns.len() != mv_definition.logical_schema.num_fields() {
             return Err(ErrorCode::Internal(format!(
                 "materialized view logical query has {} columns, expected {}",
@@ -623,7 +624,8 @@ impl Binder {
         )?;
         Self::apply_materialized_view_changes_query(&mut delta_query, changes_query)?;
         let mut delta_context = BindContext::with_parent(bind_context.clone())?;
-        let (delta_expr, delta_context) = self.bind_query(&mut delta_context, &delta_query)?;
+        let (delta_expr, delta_context) =
+            self.bind_query_without_script_names(&mut delta_context, &delta_query)?;
 
         let table_index = self.metadata.write().add_table(
             catalog_name.to_string(),

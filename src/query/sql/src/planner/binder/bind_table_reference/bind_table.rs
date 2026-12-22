@@ -277,15 +277,8 @@ impl Binder {
             let Statement::Query(query) = &stmt else {
                 unreachable!()
             };
-            // The generated query is no text of the statement: it writes no
-            // script name.
-            let scope = self.definition_scope.without_script_names();
-            let previous_scope = std::mem::replace(&mut self.definition_scope, scope.clone());
-            new_bind_context.definition_scope = scope;
-            let result = self.bind_query(&mut new_bind_context, query);
-            self.definition_scope = previous_scope;
-            let (s_expr, mut new_bind_context) = result?;
-            new_bind_context.definition_scope = bind_context.definition_scope.clone();
+            let (s_expr, mut new_bind_context) =
+                self.bind_query_without_script_names(&mut new_bind_context, query)?;
             bind_context
                 .cte_context
                 .set_cte_context(new_bind_context.cte_context.clone());

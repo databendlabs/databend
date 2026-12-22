@@ -168,14 +168,16 @@ impl<'a> SelectClauseExprs<'a> {
     /// to, and its names resolved there.
     /// `grouped` is whether the SELECT is grouped, where the arguments of
     /// `grouping()` see the aliases that GROUP BY sees, and `udaf_scripts` are
-    /// the UDAF scripts that the clauses call by normalized name.
+    /// the UDAF scripts that the clauses call by normalized name. A GROUP BY
+    /// item that resolves to an integer is a position, see
+    /// `ExpandedGroup::resolve_positions`.
     pub(crate) fn resolve_names(
         &mut self,
         input_context: &BindContext,
         name_resolution_ctx: &NameResolutionContext,
         udaf_scripts: &HashSet<String>,
         grouped: bool,
-    ) {
+    ) -> Result<()> {
         let Self {
             arena,
             items,
@@ -227,6 +229,7 @@ impl<'a> SelectClauseExprs<'a> {
                     arena.resolve_names(*root, &scope(ExprContext::GroupClaue, group_by_aliases));
                 }
             }
+            group.resolve_positions(arena, items.len())?;
         }
         for (root, context) in having
             .iter()
@@ -244,6 +247,7 @@ impl<'a> SelectClauseExprs<'a> {
         {
             arena.resolve_names(root, &scope(context, all));
         }
+        Ok(())
     }
 
     /// The expression roots of the SELECT items.
@@ -517,14 +521,14 @@ impl Binder {
         clauses: &mut SelectClauseExprs<'_>,
         udaf_names: &HashSet<String>,
         grouped: bool,
-    ) {
+    ) -> Result<()> {
         let udaf_scripts = Self::udaf_scripts(input_context, udaf_names);
         clauses.resolve_names(
             input_context,
             &self.name_resolution_ctx,
             &udaf_scripts,
             grouped,
-        );
+        )
     }
 
     /// The names in `udaf_names` of UDAF scripts, loaded into the UDF cache of
