@@ -52,6 +52,7 @@ use crate::BindContext;
 use crate::ColumnBinding;
 use crate::ColumnBindingBuilder;
 use crate::Visibility;
+use crate::binder::LambdaParamId;
 use crate::binder::SelectItemId;
 use crate::binder::SelectItems;
 use crate::plans::BoundColumnRef;
@@ -183,14 +184,11 @@ impl<'a> CoreExprArena<'a> {
 impl<'a, A> TypeChecker<'a, A>
 where A: super::TypeCheckAdapter
 {
-    /// The parameter named `name` of the innermost lambda whose body is being
-    /// bound that has one. An unqualified name is a parameter before it is a
-    /// column, so a parameter shadows columns, and those of enclosing lambdas.
-    pub(super) fn lambda_param(&self, name: &str) -> Option<&ColumnBinding> {
-        self.lambda_params
-            .iter()
-            .rev()
-            .find_map(|params| params.iter().find(|param| param.column_name == name))
+    /// The parameter `param` of a lambda whose body is being bound, counted
+    /// out from the innermost, see `LambdaParamId`.
+    pub(super) fn lambda_param(&self, param: LambdaParamId) -> Option<&ColumnBinding> {
+        let frame = self.lambda_params.len().checked_sub(param.depth + 1)?;
+        self.lambda_params[frame].get(param.index)
     }
 
     /// Bind the body of a lambda with `lambda_columns` as its parameters.

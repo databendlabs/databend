@@ -72,9 +72,9 @@ pub(super) struct GroupingKeyState {
     /// Whether the pre-aggregate form of a SELECT item is being bound, which
     /// keeps a long IN list as a list, see `in_list.rs`.
     binding_item_form: bool,
-    /// The parameters of the lambdas around the node whose identity is
-    /// computed, innermost last, see `identity.rs`.
-    identity_lambda_params: Vec<Vec<String>>,
+    /// How many lambdas around the node whose identity is computed are in
+    /// the node, see `identity.rs`.
+    identity_lambda_depth: usize,
 }
 
 #[derive(Default)]
@@ -203,16 +203,11 @@ where A: TypeCheckAdapter
         let eligible = match arena.get(id) {
             _ if is_lambda_param(arena, id) => false,
             CoreExpr::LambdaFunction {
-                args,
-                lambda_params,
-                lambda_expr,
-                ..
+                args, lambda_expr, ..
             } => {
                 args.iter()
                     .all(|arg| self.is_grouping_key_eligible(arena, *arg))
-                    && self.is_lambda_body_eligible(arena, *lambda_expr, &mut vec![
-                        lambda_params.clone(),
-                    ])
+                    && self.is_lambda_body_eligible(arena, *lambda_expr, 1)
             }
             expr => grouping_key_children(expr).is_some_and(|children| {
                 children
@@ -226,45 +221,34 @@ where A: TypeCheckAdapter
         eligible
     }
 
-    /// The parameters `params` are allowed in the body. Not memoized: in the
-    /// body, eligibility differs from that of the same nodes tried alone.
+    /// The parameters of the `depth` lambdas of the subtree around the node
+    /// are allowed in it. Not memoized: in the body, eligibility differs from
+    /// that of the same nodes tried alone.
     #[recursive::recursive]
     fn is_lambda_body_eligible(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
-        params: &mut Vec<Vec<String>>,
+        depth: usize,
     ) -> bool {
         match arena.get(id) {
             CoreExpr::ColumnRef { .. } => match arena.resolved_ref(id) {
                 // A parameter of a lambda in the subtree, not of one being
                 // bound.
-                Some(Ok(ResolvedRef::LambdaParam(name))) => {
-                    params.iter().flatten().any(|param| param == name)
-                }
+                Some(Ok(ResolvedRef::LambdaParam(param))) => param.depth < depth,
                 _ => true,
             },
             CoreExpr::LambdaFunction {
-                args,
-                lambda_params,
-                lambda_expr,
-                ..
+                args, lambda_expr, ..
             } => {
-                if !args
-                    .iter()
-                    .all(|arg| self.is_lambda_body_eligible(arena, *arg, params))
-                {
-                    return false;
-                }
-                params.push(lambda_params.clone());
-                let body = self.is_lambda_body_eligible(arena, *lambda_expr, params);
-                params.pop();
-                body
+                args.iter()
+                    .all(|arg| self.is_lambda_body_eligible(arena, *arg, depth))
+                    && self.is_lambda_body_eligible(arena, *lambda_expr, depth + 1)
             }
             expr => grouping_key_children(expr).is_some_and(|children| {
                 children
                     .iter()
-                    .all(|child| self.is_lambda_body_eligible(arena, *child, params))
+                    .all(|child| self.is_lambda_body_eligible(arena, *child, depth))
             }),
         }
     }
