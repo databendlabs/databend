@@ -203,7 +203,6 @@ impl StorageParams {
                 s1.external_id = s2.external_id;
                 s1.master_key = s2.master_key;
                 s1.network_config = s2.network_config;
-                s1.disable_credential_loader = s2.disable_credential_loader;
                 s1.allow_credential_chain = s2.allow_credential_chain;
                 Ok(Self::S3(s1))
             }
@@ -401,7 +400,6 @@ impl StorageParams {
                 cfg.master_key.clear();
                 cfg.role_arn.clear();
                 cfg.external_id.clear();
-                cfg.disable_credential_loader = false;
                 cfg.allow_credential_chain = None;
             }
             StorageParams::Webhdfs(cfg) => cfg.delegation.clear(),
@@ -766,13 +764,6 @@ pub struct StorageS3Config {
     pub security_token: String,
     pub master_key: String,
     pub root: String,
-    /// This flag is used internally to control whether databend load
-    /// credentials from environment like env, profile and web token.
-    ///
-    /// Deprecated: prefer the runtime `allow_credential_chain` policy plus global
-    /// `storage.disable_config_load` / `storage.disable_instance_profile`.
-    #[serde(skip)]
-    pub disable_credential_loader: bool,
     /// Runtime-only override for whether ambient credential chains are allowed.
     ///
     /// This value is never serialized/persisted and is only used when building
@@ -803,7 +794,6 @@ impl Default for StorageS3Config {
             security_token: "".to_string(),
             master_key: "".to_string(),
             root: "".to_string(),
-            disable_credential_loader: false,
             allow_credential_chain: None,
             enable_virtual_host_style: false,
             role_arn: "".to_string(),
@@ -822,7 +812,6 @@ impl Debug for StorageS3Config {
             .field("bucket", &self.bucket)
             .field("storage_class", &self.storage_class)
             .field("root", &self.root)
-            .field("disable_credential_loader", &self.disable_credential_loader)
             .field("allow_credential_chain", &self.allow_credential_chain)
             .field("enable_virtual_host_style", &self.enable_virtual_host_style)
             .field("role_arn", &self.role_arn)
@@ -1112,7 +1101,6 @@ mod tests {
             master_key: "provider-master-key".to_string(),
             role_arn: "provider-role".to_string(),
             external_id: "provider-external-id".to_string(),
-            disable_credential_loader: true,
             allow_credential_chain: Some(true),
             ..Default::default()
         });
@@ -1131,7 +1119,6 @@ mod tests {
         assert!(location.master_key.is_empty());
         assert!(location.role_arn.is_empty());
         assert!(location.external_id.is_empty());
-        assert!(!location.disable_credential_loader);
         assert_eq!(None, location.allow_credential_chain);
     }
 }

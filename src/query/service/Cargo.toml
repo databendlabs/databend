@@ -9,12 +9,10 @@ edition = { workspace = true }
 
 [features]
 default = [
-    "simd",
     "script-udf",
     "task-support",
     "storage-stage",
 ]
-simd = ["databend-common-column/simd"]
 script-udf = ["databend-query-script-udf-support/script-udf"]
 python-udf = ["script-udf", "databend-query-script-udf-support/python-udf"]
 task-support = [
@@ -26,11 +24,6 @@ storage-stage = [
 mock-s3 = ["dep:s3s", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/http1"]
 jemalloc = ["databend-common-storages-system/jemalloc"]
 memory-profiling = ["databend-common-base/memory-profiling", "databend-common-http/memory-profiling"]
-storage-hdfs = [
-    "opendal/services-hdfs",
-    "databend-common-storage/storage-hdfs",
-    "databend-common-storages-paimon/storage-hdfs",
-]
 test-util = ["mock-s3"]
 
 [dependencies]

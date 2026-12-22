@@ -114,13 +114,6 @@ impl IcebergCatalogOption {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ShareCatalogOption {
-    pub provider: String,
-    pub share_name: String,
-    pub share_endpoint: String,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct IcebergRestCatalogOption {
     pub uri: String,
     pub warehouse: String,

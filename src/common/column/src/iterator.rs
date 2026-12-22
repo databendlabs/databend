@@ -14,9 +14,6 @@
 
 use std::iter::TrustedLen;
 
-use crate::bitmap::Bitmap;
-use crate::bitmap::TrueIdxIter;
-
 /// Sealed trait representing assess to a value of an array.
 /// # Safety
 /// Implementers of this trait guarantee that
@@ -93,35 +90,3 @@ impl<'a, A: ColumnAccessor<'a>> DoubleEndedIterator for ColumnValuesIter<'a, A> 
 
 unsafe impl<'a, A: ColumnAccessor<'a>> TrustedLen for ColumnValuesIter<'a, A> {}
 impl<'a, A: ColumnAccessor<'a>> ExactSizeIterator for ColumnValuesIter<'a, A> {}
-
-pub struct NonNullValuesIter<'a, A: ?Sized> {
-    accessor: &'a A,
-    idxs: TrueIdxIter<'a>,
-}
-
-impl<'a, A: ColumnAccessor<'a> + ?Sized> NonNullValuesIter<'a, A> {
-    pub fn new(accessor: &'a A, validity: Option<&'a Bitmap>) -> Self {
-        Self {
-            idxs: TrueIdxIter::new(accessor.len(), validity),
-            accessor,
-        }
-    }
-}
-
-impl<'a, A: ColumnAccessor<'a> + ?Sized> Iterator for NonNullValuesIter<'a, A> {
-    type Item = A::Item;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(i) = self.idxs.next() {
-            return Some(unsafe { self.accessor.value_unchecked(i) });
-        }
-        None
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.idxs.size_hint()
-    }
-}
-
-unsafe impl<'a, A: ColumnAccessor<'a> + ?Sized> TrustedLen for NonNullValuesIter<'a, A> {}

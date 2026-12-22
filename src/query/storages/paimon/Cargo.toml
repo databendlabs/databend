@@ -31,9 +31,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 typetag = { workspace = true }
 
-[features]
-storage-hdfs = ["paimon/storage-hdfs"]
-
 [dev-dependencies]
 # The tests keep their warehouses in local temp dirs.
 paimon = { workspace = true, features = ["storage-fs", "storage-memory"] }

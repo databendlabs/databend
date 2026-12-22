@@ -43,16 +43,17 @@ use databend_storages_common_table_meta::table::OPT_KEY_SOURCE_DATABASE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_SOURCE_SHARED_DATABASE_ID;
 use futures::TryStreamExt;
 
+// Statement futures are large in debug builds. Box them so that a test awaiting many statements
+// fits in the default test thread stack.
 pub(super) async fn command(session: &Arc<Session>, sql: &str) -> Result<()> {
-    execute_command(session.create_query_context(&BUILD_INFO).await?, sql).await
+    let ctx = session.create_query_context(&BUILD_INFO).await?;
+    Box::pin(execute_command(ctx, sql)).await
 }
 
 pub(super) async fn rows(session: &Arc<Session>, sql: &str) -> Result<usize> {
+    let ctx = session.create_query_context(&BUILD_INFO).await?;
     let blocks: Vec<DataBlock> =
-        execute_query(session.create_query_context(&BUILD_INFO).await?, sql)
-            .await?
-            .try_collect()
-            .await?;
+        Box::pin(async move { execute_query(ctx, sql).await?.try_collect().await }).await?;
     Ok(blocks.iter().map(DataBlock::num_rows).sum())
 }
 

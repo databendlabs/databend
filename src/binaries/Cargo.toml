@@ -8,13 +8,12 @@ publish = { workspace = true }
 edition = { workspace = true }
 
 [features]
-default = ["simd", "jemalloc"]
+default = ["jemalloc"]
 memory-profiling = [
     "databend-query/memory-profiling",
     "databend-common-base/memory-profiling",
 ]
 python-udf = ["databend-query/python-udf"]
-simd = ["databend-query/simd"]
 jemalloc = ["databend-common-base/jemalloc", "databend-query/jemalloc"]
 
 [dependencies]
@@ -45,12 +44,6 @@ tempfile = { workspace = true }
 [[bin]]
 name = "databend-query"
 path = "query/ee_main.rs"
-doctest = false
-test = false
-
-[[bin]]
-name = "databend-query-oss"
-path = "query/oss_main.rs"
 doctest = false
 test = false
 

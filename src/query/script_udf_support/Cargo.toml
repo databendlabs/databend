@@ -12,7 +12,6 @@ default = []
 script-udf = ["dep:arrow-udf-runtime"]
 python-udf = [
     "script-udf",
-    "arrow-udf-runtime/python",
     "dep:arrow-udf-python-worker",
     "dep:databend-common-users",
     "dep:databend-common-grpc",
