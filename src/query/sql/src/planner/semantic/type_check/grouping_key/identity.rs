@@ -64,20 +64,16 @@ use smallvec::smallvec;
 use super::super::CoreExpr;
 use super::super::CoreExprArena;
 use super::super::CoreExprId;
-use super::super::TypeCheckAdapter;
-use super::super::TypeChecker;
 use super::super::async_functions::CoreAsyncFunction;
-use super::super::scalar_fold::BoundScalar;
 use super::super::special_function::SpecialFunction;
-use super::context_chain;
 use crate::IndexType;
+use crate::NameResolutionContext;
 use crate::Symbol;
-use crate::binder::ExprContext;
 use crate::binder::LambdaParamId;
 use crate::binder::ResolvedRef;
+use crate::binder::SelectClauseExprs;
 use crate::binder::SelectItemSource;
 use crate::planner::semantic::normalize_identifier;
-use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -164,8 +160,8 @@ type PartChildren = SmallVec<[PartId; 4]>;
 /// a part.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AccessPath {
-    base: PartId,
-    paths: Vec<String>,
+    pub(super) base: PartId,
+    pub(super) paths: Vec<String>,
 }
 
 impl AccessPath {
@@ -179,7 +175,7 @@ impl AccessPath {
 
 /// By position of the SELECT item.
 #[derive(Default)]
-pub(super) struct ItemMemo {
+struct ItemMemo {
     /// Looked up, see `item_access_path`.
     paths: HashMap<usize, Option<AccessPath>>,
     /// Inserted, see `insert_item_parts`.
@@ -249,7 +245,7 @@ impl GroupingKeyIdentities {
         node
     }
 
-    fn access_part(&self, base: PartId, paths: &[String]) -> Option<PartId> {
+    pub(super) fn access_part(&self, base: PartId, paths: &[String]) -> Option<PartId> {
         self.get(&(NodeTag::MapAccess(paths.to_vec()), smallvec![base]))
     }
 
@@ -264,7 +260,7 @@ impl GroupingKeyIdentities {
         self.keys.entry(part).or_insert(key);
     }
 
-    fn key(&self, part: PartId) -> Option<usize> {
+    pub(super) fn key(&self, part: PartId) -> Option<usize> {
         self.keys.get(&part).copied()
     }
 
@@ -274,6 +270,11 @@ impl GroupingKeyIdentities {
 
     fn item_key(&self, position: usize) -> Option<usize> {
         self.item_keys.get(&position).copied()
+    }
+
+    /// Whether the part has no columns, see the module documentation.
+    pub(super) fn is_column_free(&self, part: PartId) -> bool {
+        self.column_free[part as usize]
     }
 
     pub(crate) fn column_key(&self, column: Symbol) -> Option<usize> {
@@ -369,7 +370,7 @@ fn describe_out_of_domain(expr: &CoreExpr<'_>) -> String {
     }
 }
 
-fn node_span(expr: &CoreExpr<'_>) -> Span {
+pub(super) fn node_span(expr: &CoreExpr<'_>) -> Span {
     match expr {
         CoreExpr::ColumnRef { span, .. }
         | CoreExpr::Literal { span, .. }
@@ -396,9 +397,46 @@ fn node_span(expr: &CoreExpr<'_>) -> Span {
     }
 }
 
-impl<A> TypeChecker<'_, A>
-where A: TypeCheckAdapter
-{
+/// What the identity of a node depends on besides the node, see the module
+/// documentation: the SELECT items whose aliases expand, how the names of
+/// user-defined functions are normalized, and the lambdas entered so far.
+/// Nothing is bound.
+pub(crate) struct IdentityContext<'s, 'e> {
+    items: Option<&'s SelectClauseExprs<'e>>,
+    object_names: &'s NameResolutionContext,
+    memo: &'s mut IdentityMemo,
+    /// How many lambdas around the node whose identity is computed are in
+    /// the node.
+    lambda_depth: usize,
+}
+
+/// Identity work memoized for one arena, see `IdentityContext`.
+#[derive(Default)]
+pub(crate) struct IdentityMemo {
+    /// By node and scope, see `grouping_key_part`.
+    parts: HashMap<(usize, usize), Option<PartId>>,
+    /// The SELECT items that aliases expand to, by position. An item is
+    /// expanded once however often it is named.
+    items: ItemMemo,
+}
+
+impl<'s, 'e> IdentityContext<'s, 'e> {
+    /// `items` are the SELECT items whose aliases expand, the SELECT of the
+    /// keys; `object_names` normalizes the names of user-defined functions,
+    /// as the session does.
+    pub(crate) fn new(
+        items: Option<&'s SelectClauseExprs<'e>>,
+        object_names: &'s NameResolutionContext,
+        memo: &'s mut IdentityMemo,
+    ) -> Self {
+        Self {
+            items,
+            object_names,
+            memo,
+            lambda_depth: 0,
+        }
+    }
+
     /// `None` out of the domain.
     fn identity_node(
         &self,
@@ -476,7 +514,7 @@ where A: TypeCheckAdapter
                 has_window: false,
                 ..
             } => (
-                NodeTag::Udf(normalize_identifier(name, self.object_names()).name),
+                NodeTag::Udf(normalize_identifier(name, self.object_names).name),
                 args.iter().map(|(_, arg)| *arg).collect(),
             ),
             CoreExpr::ScalarFunction {
@@ -516,16 +554,16 @@ where A: TypeCheckAdapter
         ) {
             return f(self);
         }
-        self.grouping_key.identity_lambda_depth += 1;
+        self.lambda_depth += 1;
         let result = f(self);
-        self.grouping_key.identity_lambda_depth -= 1;
+        self.lambda_depth -= 1;
         result
     }
 
     /// The parameter `param` of a lambda around the node whose identity is
     /// computed, `None` for one of a lambda outside it.
     fn identity_lambda_param(&self, param: LambdaParamId) -> Option<NodeTag> {
-        (param.depth < self.grouping_key.identity_lambda_depth).then_some(NodeTag::LambdaParam {
+        (param.depth < self.lambda_depth).then_some(NodeTag::LambdaParam {
             depth: param.depth,
             index: param.index,
         })
@@ -562,7 +600,7 @@ where A: TypeCheckAdapter
     /// not a key `a + 1` of the enclosing SELECT. A cast over the column,
     /// which takes its name, is no column.
     fn item_column(&self, position: usize) -> Option<Symbol> {
-        let items = self.select_items.as_ref()?.exprs();
+        let items = self.items?;
         let item = items.item(position);
         match &item.source {
             SelectItemSource::Star {
@@ -666,10 +704,10 @@ where A: TypeCheckAdapter
         position: usize,
         identities: &mut GroupingKeyIdentities,
     ) -> Result<PartId> {
-        if let Some(part) = self.grouping_key_memo.items.parts.get(&position) {
+        if let Some(part) = self.memo.items.parts.get(&position) {
             return Ok(*part);
         }
-        let Some(items) = self.select_items.as_ref().map(|items| items.exprs()) else {
+        let Some(items) = self.items else {
             return Err(ErrorCode::Internal("SELECT items are not available"));
         };
         let part = match &items.item(position).source {
@@ -680,7 +718,7 @@ where A: TypeCheckAdapter
                 identities.insert((NodeTag::Column(*column), smallvec![]))
             }
         };
-        self.grouping_key_memo.items.parts.insert(position, part);
+        self.memo.items.parts.insert(position, part);
         Ok(part)
     }
 
@@ -746,27 +784,24 @@ where A: TypeCheckAdapter
 
     /// Memoized, as `insert_item_parts`.
     fn item_subqueries_out_of_domain(&mut self, position: usize) -> Option<bool> {
-        if let Some(found) = self.grouping_key_memo.items.subqueries.get(&position) {
+        if let Some(found) = self.memo.items.subqueries.get(&position) {
             return *found;
         }
-        let items = self.select_items.as_ref()?.exprs();
+        let items = self.items?;
         let found = match &items.item(position).source {
             SelectItemSource::Expr { root, .. } => {
                 self.subqueries_out_of_domain(items.arena(), *root)
             }
             SelectItemSource::Star { .. } => Some(false),
         };
-        self.grouping_key_memo
-            .items
-            .subqueries
-            .insert(position, found);
+        self.memo.items.subqueries.insert(position, found);
         found
     }
 
     /// Only aliases at scope 0 expand. Only a node of the arena being bound may
     /// be memoized, as the memo is keyed by node index.
     #[recursive::recursive]
-    fn grouping_key_part(
+    pub(super) fn grouping_key_part(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
@@ -776,8 +811,8 @@ where A: TypeCheckAdapter
     ) -> Option<PartId> {
         // In a lambda body, the identity of a node depends on the lambdas
         // around it.
-        let memo = memo && self.grouping_key.identity_lambda_depth == 0;
-        if memo && let Some(part) = self.grouping_key_memo.parts.get(&(id.index, scope)) {
+        let memo = memo && self.lambda_depth == 0;
+        if memo && let Some(part) = self.memo.parts.get(&(id.index, scope)) {
             return *part;
         }
         let alias = match scope {
@@ -804,7 +839,7 @@ where A: TypeCheckAdapter
             }),
         };
         if memo {
-            self.grouping_key_memo.parts.insert((id.index, scope), part);
+            self.memo.parts.insert((id.index, scope), part);
         }
         part
     }
@@ -812,7 +847,7 @@ where A: TypeCheckAdapter
     /// The base of an access need be a part, but not the access, as lowering
     /// holds no node for a prefix of written paths.
     #[recursive::recursive]
-    fn access_path(
+    pub(super) fn access_path(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
@@ -859,10 +894,10 @@ where A: TypeCheckAdapter
         position: usize,
         identities: &GroupingKeyIdentities,
     ) -> Option<AccessPath> {
-        if let Some(path) = self.grouping_key_memo.items.paths.get(&position) {
+        if let Some(path) = self.memo.items.paths.get(&position) {
             return path.clone();
         }
-        let items = self.select_items.as_ref()?.exprs();
+        let items = self.items?;
         let path = match &items.item(position).source {
             SelectItemSource::Expr { root, .. } => {
                 self.access_path(items.arena(), *root, identities, 0, false)
@@ -871,10 +906,7 @@ where A: TypeCheckAdapter
                 .get(&(NodeTag::Column(*column), smallvec![]))
                 .map(AccessPath::node),
         };
-        self.grouping_key_memo
-            .items
-            .paths
-            .insert(position, path.clone());
+        self.memo.items.paths.insert(position, path.clone());
         path
     }
 
@@ -887,38 +919,9 @@ where A: TypeCheckAdapter
         identities.path_part(&path)
     }
 
-    /// Only grouping sets have keys for `grouping()`; an argument that is no
-    /// key is an error.
-    pub(in super::super) fn grouping_key_positions(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        args: &[CoreExprId],
-    ) -> databend_common_exception::Result<Vec<usize>> {
-        let identities = self
-            .bind_context
-            .grouping_key_scope
-            .as_ref()
-            .and_then(|scope| scope.key_identities.clone())
-            .filter(|_| self.bind_context.aggregate_info.grouping_sets().is_some());
-        args.iter()
-            .map(|arg| {
-                let position = match &identities {
-                    Some(identities) => self.grouping_argument_key(arena, *arg, identities)?,
-                    None => None,
-                };
-                position.ok_or_else(|| {
-                    self.bind_context
-                        .aggregate_info
-                        .grouping_argument_error()
-                        .set_span(node_span(arena.get(*arg)))
-                })
-            })
-            .collect()
-    }
-
     /// A bare alias is the key its items are, which may be an item key with
     /// no parts.
-    fn grouping_argument_key(
+    pub(super) fn grouping_argument_key(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
@@ -971,10 +974,10 @@ where A: TypeCheckAdapter
         if let Some(key) = identities.item_key(position) {
             return Some(key);
         }
-        if let Some(key) = self.grouping_key_memo.items.keys.get(&position) {
+        if let Some(key) = self.memo.items.keys.get(&position) {
             return *key;
         }
-        let items = self.select_items.as_ref()?.exprs();
+        let items = self.items?;
         let alias = match &items.item(position).source {
             SelectItemSource::Expr { root, .. } => self.alias_reference(items.arena(), *root),
             SelectItemSource::Star { .. } => None,
@@ -985,106 +988,7 @@ where A: TypeCheckAdapter
                 .select_item_part(position, identities)
                 .and_then(|part| identities.key(part)),
         };
-        self.grouping_key_memo.items.keys.insert(position, key);
+        self.memo.items.keys.insert(position, key);
         key
-    }
-
-    /// A node without columns refers to no enclosing SELECT, so it is no key
-    /// of one, nor is a set-returning function. A set-returning function in
-    /// a key but no key itself cannot be evaluated again after the aggregate.
-    pub(super) fn grouping_key_output(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        id: CoreExprId,
-        scope: usize,
-        identities: &GroupingKeyIdentities,
-    ) -> Result<Option<BoundScalar>> {
-        let is_srf = matches!(arena.get(id), CoreExpr::SetReturningFunction { .. });
-        // Binding rejects a set-returning function in these clauses, key or
-        // not.
-        let srf_rejected = matches!(
-            self.bind_context.expr_context,
-            ExprContext::WhereClause | ExprContext::HavingClause | ExprContext::QualifyClause
-        );
-        if is_srf && (scope != 0 || srf_rejected) {
-            return Ok(None);
-        }
-        let part = self
-            .grouping_key_part(arena, id, identities, scope, true)
-            .filter(|part| scope == 0 || !identities.column_free[*part as usize]);
-        let key = part.and_then(|part| identities.key(part));
-        if is_srf && part.is_some() && key.is_none() {
-            return Err(ErrorCode::SemanticError(
-                "set-returning function is used inside a GROUP BY expression and cannot be evaluated again after aggregation; reference the group key by alias or position",
-            )
-            .set_span(node_span(arena.get(id))));
-        }
-        let Some(key) = key else {
-            return self.grouping_key_path_output(arena, id, scope, identities);
-        };
-        let Some(column) = context_chain(self.bind_context)
-            .nth(scope)
-            .and_then(|context| context.aggregate_info.grouping_key_output(key))
-        else {
-            return Ok(None);
-        };
-        let data_type = (*column.data_type).clone();
-        let span = node_span(arena.get(id));
-        Ok(Some(self.bind_derived(
-            BoundColumnRef { span, column }.into(),
-            data_type,
-        )))
-    }
-
-    /// `j['x']['y']` over the key `j['x']`, see the module documentation. The
-    /// longest key wins, as the outermost node does. Over the key `j`, the
-    /// base itself matches, so this is not reached. Only the keys that end in
-    /// the paths of this node are tried: binding `expr`, which may be an alias
-    /// of an access, reads the others.
-    fn grouping_key_path_output(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        id: CoreExprId,
-        scope: usize,
-        identities: &GroupingKeyIdentities,
-    ) -> Result<Option<BoundScalar>> {
-        let CoreExpr::MapAccess {
-            span,
-            expr_span,
-            paths,
-            ..
-        } = arena.get(id)
-        else {
-            return Ok(None);
-        };
-        let Some(path) = self.access_path(arena, id, identities, scope, true) else {
-            return Ok(None);
-        };
-        let inner = path.paths.len() - paths.len();
-        let key = (inner + 1..path.paths.len()).rev().find_map(|len| {
-            let part = identities.access_part(path.base, &path.paths[..len])?;
-            let key = identities
-                .key(part)
-                .filter(|_| scope == 0 || !identities.column_free[part as usize])?;
-            Some((len, key))
-        });
-        let Some((len, key)) = key else {
-            return Ok(None);
-        };
-        let Some(column) = context_chain(self.bind_context)
-            .nth(scope)
-            .and_then(|context| context.aggregate_info.grouping_key_output(key))
-        else {
-            return Ok(None);
-        };
-        let data_type = (*column.data_type).clone();
-        let output = BoundColumnRef {
-            span: *expr_span,
-            column,
-        };
-        let rest = paths.iter().skip(len - inner).cloned().collect();
-        let scalar =
-            self.resolve_map_access_from_scalar(*span, *expr_span, output.into(), data_type, rest)?;
-        Ok(Some(self.bind_derived_pair(scalar)))
     }
 }
