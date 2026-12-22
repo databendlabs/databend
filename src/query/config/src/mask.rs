@@ -113,12 +113,6 @@ impl MetaConfig {
         // Mask MetaStore backend user password
         masked_config.password = mask_sensitive_field(&self.password);
 
-        // Mask deprecated password field
-        masked_config.meta_password = self
-            .meta_password
-            .as_ref()
-            .map(|password| mask_sensitive_field(password));
-
         masked_config
     }
 }
@@ -251,8 +245,6 @@ impl SpillConfig {
             spill_local_disk_max_bytes,
             ref storage,
             sort_spilling_disk_quota_ratio,
-            materialized_cte_spilling_disk_quota_ratio,
-            window_partition_spilling_disk_quota_ratio,
             result_set_spilling_disk_quota_ratio,
             spill_buffer_pool_workers,
         } = *self;
@@ -263,8 +255,6 @@ impl SpillConfig {
             spill_local_disk_max_bytes,
             storage: storage.as_ref().map(|storage| storage.mask_display()),
             sort_spilling_disk_quota_ratio,
-            materialized_cte_spilling_disk_quota_ratio,
-            window_partition_spilling_disk_quota_ratio,
             result_set_spilling_disk_quota_ratio,
             spill_buffer_pool_workers,
         }
@@ -313,13 +303,11 @@ mod tests {
     fn test_meta_config_mask_display() {
         let config = MetaConfig {
             password: "password".to_string(),
-            meta_password: Some("meta_password".to_string()),
             ..MetaConfig::default()
         };
 
         let masked_config = config.mask_display();
         assert_eq!(masked_config.password, "******rd");
-        assert_eq!(masked_config.meta_password.unwrap(), "**********ord");
     }
 
     #[test]
@@ -472,8 +460,6 @@ mod tests {
             spill_local_disk_reserved_space_percentage: 30.0.into(),
             spill_local_disk_max_bytes: 10,
             sort_spilling_disk_quota_ratio: 60,
-            materialized_cte_spilling_disk_quota_ratio: 60,
-            window_partition_spilling_disk_quota_ratio: 30,
             result_set_spilling_disk_quota_ratio: 0,
             spill_buffer_pool_workers: 2,
             storage: Some(StorageConfig {
