@@ -45,10 +45,6 @@ const MAX_GROUPS: f64 = 2_000_000.0;
 /// builds the pipeline of [`build_count_distinct_pipeline`] instead, over the input of the inner
 /// `GROUP BY`: the plan stays the same, the pairs are routed by hash to buckets whose hash sets
 /// stay in the CPU cache, and only counts are added up.
-///
-/// Without `GROUP BY`, `COUNT(*)` and `COUNT(x)` next to `COUNT(DISTINCT key)` are planned as a
-/// count of the rows of each key and the `sum0` of those counts: the streams count those rows
-/// as they route the keys instead.
 pub struct CountDistinct {
     input: PhysicalPlan,
     group_by: Vec<Symbol>,
@@ -60,13 +56,11 @@ pub struct CountDistinct {
     count_null: bool,
     /// The estimated pairs of group and key, or keys, to choose the number of buckets.
     estimated_keys: f64,
-    /// What each output column counts, in the order of the aggregate functions of the count.
-    outputs: Vec<CountDistinctOutput<Symbol>>,
+    outputs: Vec<CountDistinctOutput>,
 }
 
-/// Whether `func` is the plain `COUNT` that returns a `UInt64`.
-fn is_count(func: &AggregateFunctionDesc) -> bool {
-    func.sig.name.eq_ignore_ascii_case("count")
+fn is_plain(func: &AggregateFunctionDesc, name: &str) -> bool {
+    func.sig.name.eq_ignore_ascii_case(name)
         && func.sig.udaf.is_none()
         && func.sig.params.is_empty()
         && func.sig.order_by.is_empty()
@@ -101,7 +95,10 @@ impl CountDistinct {
             return None;
         };
         if group_final.group_by.len() != group_by.len() + 1
-            || !group_final.agg_funcs.iter().all(is_count)
+            || !group_final
+                .agg_funcs
+                .iter()
+                .all(|func| is_plain(func, "count"))
             || group_final.top_n.is_some()
             || group_final.global_shuffled
             || group_final.allow_duplicate_groups
@@ -126,44 +123,35 @@ impl CountDistinct {
         }
         let group_types = group_by.iter().map(data_type).collect::<Option<Vec<_>>>()?;
         GroupLayout::try_create(group_types)?;
-        // Each function of the count is a count of the pairs, or with `count(DISTINCT key)`
-        // next to `count(*)` or `count(x)`, see `RuleSplitGroupedCountDistinct`, a count of the
-        // keys or the `sum0` of the rows that the inner `GROUP BY` counted per pair.
+        // `sum0` of an inner `count`: see `RuleSplitGroupedCountDistinct`.
         let mut count_null = false;
         let mut outputs = Vec::with_capacity(count_final.agg_funcs.len());
         for func in &count_final.agg_funcs {
-            let rows = group_final.agg_funcs.iter().find(|rows| {
-                func.sig.name.eq_ignore_ascii_case("sum0")
-                    && func.sig.udaf.is_none()
-                    && func.sig.params.is_empty()
-                    && func.sig.order_by.is_empty()
-                    && func.sig.return_type == DataType::Number(NumberDataType::UInt64)
-                    && func.arg_indices == [rows.output_column]
-            });
-            outputs.push(match (rows, func.arg_indices.as_slice()) {
-                (Some(rows), _) => match rows.arg_indices.as_slice() {
-                    [] => CountDistinctOutput::Rows(None),
-                    [arg] => CountDistinctOutput::Rows(Some(*arg)),
-                    _ => return None,
-                },
-                (None, []) if is_count(func) && group_final.agg_funcs.is_empty() => {
+            outputs.push(match func.arg_indices.as_slice() {
+                [arg] if is_plain(func, "sum0") => {
+                    let rows = group_final.agg_funcs.iter();
+                    let rows = rows.find(|rows| rows.output_column == *arg)?;
+                    match rows.arg_indices.as_slice() {
+                        [] => CountDistinctOutput::Rows(None),
+                        [x] => {
+                            CountDistinctOutput::Rows(Some(schema.index_of(&x.to_string()).ok()?))
+                        }
+                        _ => return None,
+                    }
+                }
+                [arg] if is_plain(func, "count") && arg == key => CountDistinctOutput::Distinct,
+                [] if is_plain(func, "count") && group_final.agg_funcs.is_empty() => {
                     count_null = key_type.is_nullable();
                     CountDistinctOutput::Distinct
                 }
-                (None, [arg]) if is_count(func) && arg == key => CountDistinctOutput::Distinct,
                 _ => return None,
             });
         }
-        // A pair of a group and a NULL key would need one more bit, and the rows of each group
-        // a table of the groups in each stream.
-        let counts_rows = outputs
-            .iter()
-            .any(|output| *output != CountDistinctOutput::Distinct);
-        if (count_null || counts_rows || outputs.len() != 1) && !group_by.is_empty() {
+        // A pair of a group and a NULL key would need one more bit.
+        if count_null && !group_by.is_empty() {
             return None;
         }
-        // The counts of the keys are all the same: with or without NULL.
-        if count_null && outputs.len() != 1 {
+        if outputs != [CountDistinctOutput::Distinct] && (count_null || !group_by.is_empty()) {
             return None;
         }
         // Each thread keeps a table of the groups it met. With more groups than this, those
@@ -208,19 +196,6 @@ impl CountDistinct {
                 "CountDistinct group keys exceed 64 bits",
             )
         })?;
-        let outputs = self
-            .outputs
-            .iter()
-            .map(|output| {
-                Ok(match output {
-                    CountDistinctOutput::Distinct => CountDistinctOutput::Distinct,
-                    CountDistinctOutput::Rows(None) => CountDistinctOutput::Rows(None),
-                    CountDistinctOutput::Rows(Some(column)) => {
-                        CountDistinctOutput::Rows(Some(schema.index_of(&column.to_string())?))
-                    }
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         let max_threads = builder.settings.get_max_threads()?.max(1) as usize;
         let max_block_rows = builder.settings.get_max_block_size()? as usize;
 
@@ -231,7 +206,7 @@ impl CountDistinct {
             groups,
             layout,
             count_null: self.count_null,
-            outputs,
+            outputs: self.outputs.clone(),
             estimated_keys: self.estimated_keys,
             max_threads,
             max_block_rows,
