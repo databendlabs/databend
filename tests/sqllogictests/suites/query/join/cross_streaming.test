@@ -71,6 +71,22 @@ one-again two
 one-again zero
 zero two
 
+# Equal constants of several build workers keep what they store, here the offset.
+statement ok
+set max_threads = 8;
+
+query TI
+select concat(r.ts::string, l.payload) as t, count(*)
+from (select * from cross_streaming_l where k = 0) l cross join (
+    select '2025-01-01 00:00:00 +0000'::timestamp_tz as ts from numbers(22)
+    union all
+    select '2025-01-01 08:00:00 +0800'::timestamp_tz as ts from numbers(22)
+) r
+group by t order by t;
+----
+2025-01-01 00:00:00.000000 +0000zero 22
+2025-01-01 08:00:00.000000 +0800zero 22
+
 statement ok
 set join_spilling_buffer_threshold_per_proc_mb = 0;
 

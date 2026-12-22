@@ -231,7 +231,7 @@ impl CrossJoin {
 
 impl Join for CrossJoin {
     fn add_block(&mut self, data: Option<DataBlock>) -> Result<()> {
-        let chunk = match data {
+        let mut chunk = match data {
             Some(data) => {
                 let block = data.project(&self.desc.build_projection);
                 self.build_bytes += block.memory_size();
@@ -239,8 +239,9 @@ impl Join for CrossJoin {
             }
             None => self.squash_blocks.finalize()?,
         };
-        if let Some(chunk) = chunk {
-            self.basic_state.push_chunk(chunk);
+        while let Some(ready) = chunk {
+            self.basic_state.push_chunk(ready);
+            chunk = self.squash_blocks.take_ready()?;
         }
 
         if !self.replay_state.is_spilled() && self.need_spill() {
@@ -279,8 +280,12 @@ impl Join for CrossJoin {
 
         if probe.num_columns() == 0 {
             self.probe_rows += probe.num_rows();
-        } else if let Some(block) = self.squash_blocks.add_block(probe)? {
-            self.write(block)?;
+        } else {
+            let mut block = self.squash_blocks.add_block(probe)?;
+            while let Some(ready) = block {
+                self.write(ready)?;
+                block = self.squash_blocks.take_ready()?;
+            }
         }
         Ok(Box::new(EmptyJoinStream))
     }
