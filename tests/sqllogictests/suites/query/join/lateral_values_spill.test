@@ -38,6 +38,21 @@ select count(*), sum(v.x), sum(w.y) from lateral_values_t t cross join lateral (
 ----
 800 2988 41294
 
+# The VALUES of a row whose join key is NULL must remain in an outer join.
+statement ok
+create or replace table lateral_values_null(a int null, b int null, c int);
+
+statement ok
+insert into lateral_values_null values (null, 7, 1), (null, null, 2), (2, 2, 3), (5, 6, 4);
+
+query III
+select t.a, t.c, v.x from lateral_values_null t right join lateral (values (t.b)) v(x) on t.a = v.x order by v.x;
+----
+2 3 2
+NULL NULL 6
+NULL NULL 7
+NULL NULL NULL
+
 # The same joins with the build side spilled.
 statement ok
 set force_join_data_spill = 1;
@@ -71,6 +86,14 @@ query III
 select count(*), sum(v.x), sum(w.y) from lateral_values_t t cross join lateral (values (t.b), (t.c)) v(x) cross join lateral (values (t.a), (v.x)) w(y);
 ----
 800 2988 41294
+
+query III
+select t.a, t.c, v.x from lateral_values_null t right join lateral (values (t.b)) v(x) on t.a = v.x order by v.x;
+----
+2 3 2
+NULL NULL 6
+NULL NULL 7
+NULL NULL NULL
 
 # Several workers share the spill files, one row group holds few rows.
 statement ok
@@ -114,3 +137,6 @@ unset (force_join_data_spill, max_threads, max_block_size);
 
 statement ok
 drop table lateral_values_t;
+
+statement ok
+drop table lateral_values_null;
