@@ -1,0 +1,209 @@
+statement ok
+DROP DATABASE IF EXISTS test_secondary_index
+
+statement ok
+CREATE DATABASE test_secondary_index
+
+statement ok
+USE test_secondary_index
+
+statement ok
+CREATE TABLE t (a INT, b INT, payload STRING)
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y')
+
+statement ok
+CREATE INDEX idx_b ON t (b)
+
+query TTTTTTT
+SELECT name, type, database, table, original, definition, updated_on FROM system.indexes WHERE database = 'test_secondary_index'
+----
+idx_b SECONDARY test_secondary_index t (empty) t(b) NULL
+
+# Index names are unique per table. IF NOT EXISTS keeps the existing definition.
+statement error 1601
+CREATE INDEX idx_b ON t (a)
+
+statement ok
+CREATE INDEX IF NOT EXISTS idx_b ON t (a)
+
+# One index per column, but each column may have its own index.
+statement error 1601
+CREATE INDEX idx_b2 ON t (b)
+
+statement error 1601
+CREATE INDEX idx_c ON t (c)
+
+# Unquoted column names follow the identifier case rules.
+statement ok
+CREATE INDEX idx_a ON t (A)
+
+# IF NOT EXISTS keeps idx_a even though idx_b already indexes b.
+statement ok
+CREATE INDEX IF NOT EXISTS idx_a ON t (b)
+
+statement ok
+CREATE NGRAM INDEX idx_p ON t (payload)
+
+statement ok
+CREATE INDEX idx_q ON default.test_secondary_index.t (payload)
+
+query TTT
+SELECT name, type, definition FROM system.indexes WHERE database = 'test_secondary_index' ORDER BY name
+----
+idx_a SECONDARY t(a)
+idx_b SECONDARY t(b)
+idx_p NGRAM t(payload)
+idx_q SECONDARY t(payload)
+
+statement ok
+DROP INDEX idx_q ON test_secondary_index.t
+
+# Only a single existing column, without a type keyword, options or other clauses.
+statement error 1005
+CREATE INDEX idx_ab ON t (a, b)
+
+statement error 1005
+CREATE INDEX idx_expr ON t (a + 1)
+
+statement error 1005
+CREATE OR REPLACE INDEX idx_b ON t (b)
+
+statement error 1005
+CREATE ASYNC INDEX idx_async ON t (a)
+
+statement error 1005
+CREATE SECONDARY INDEX idx_kw ON t (a)
+
+statement error 1005
+CREATE INDEX idx_opt ON t (a) gram_size = 3
+
+statement error 1005
+CREATE INDEX idx_inc ON t (a) INCLUDE (payload)
+
+statement error 1005
+REFRESH INDEX idx_b ON t
+
+statement error 1005
+CREATE TABLE t2 (a INT, INDEX idx (a))
+
+statement ok
+CREATE TABLE t_memory (a INT) ENGINE = Memory
+
+statement error 1601
+CREATE INDEX idx_m ON t_memory (a)
+
+query TT
+SHOW CREATE TABLE t
+----
+t CREATE TABLE t ( a INT NULL, b INT NULL, payload VARCHAR NULL, SYNC NGRAM INDEX idx_p (payload) ) ENGINE=FUSE
+
+# DROP and REFRESH of another index type fail without touching any index.
+statement error 2722
+DROP INVERTED INDEX idx_b ON t
+
+statement error 2722
+DROP INDEX idx_p ON t
+
+statement error 1602
+REFRESH NGRAM INDEX idx_b ON t
+
+query TT
+SELECT name, type FROM system.indexes WHERE database = 'test_secondary_index' ORDER BY name
+----
+idx_a SECONDARY
+idx_b SECONDARY
+idx_p NGRAM
+
+# Writes and maintenance of other indexes are unaffected.
+statement ok
+INSERT INTO t VALUES (3, 30, 'z')
+
+statement ok
+UPDATE t SET b = b + 1 WHERE a = 1
+
+statement ok
+DELETE FROM t WHERE a = 2
+
+statement ok
+OPTIMIZE TABLE t COMPACT
+
+statement ok
+REFRESH NGRAM INDEX idx_p ON t
+
+query IIT
+SELECT a, b, payload FROM t ORDER BY a
+----
+1 11 x
+3 30 z
+
+statement error 1111
+ALTER TABLE t DROP COLUMN b
+
+statement ok
+DROP INDEX idx_b ON t
+
+statement error 2722
+DROP INDEX idx_b ON t
+
+statement ok
+DROP INDEX IF EXISTS idx_b ON t
+
+query TT
+SELECT name, type FROM system.indexes WHERE database = 'test_secondary_index' ORDER BY name
+----
+idx_a SECONDARY
+idx_p NGRAM
+
+query IIT
+SELECT a, b, payload FROM t ORDER BY a
+----
+1 11 x
+3 30 z
+
+statement ok
+ALTER TABLE t DROP COLUMN b
+
+# Key columns take the types of an ordinary cluster key, nullable or not.
+statement ok
+CREATE TABLE t_types (f DOUBLE, d DECIMAL(10, 2), bo BOOLEAN NOT NULL, dt DATE, ts TIMESTAMP, v VARIANT, e VECTOR(3), arr ARRAY(INT))
+
+statement ok
+CREATE INDEX idx_f ON t_types (f)
+
+statement ok
+CREATE INDEX idx_d ON t_types (d)
+
+statement ok
+CREATE INDEX idx_bo ON t_types (bo)
+
+statement ok
+CREATE INDEX idx_dt ON t_types (dt)
+
+statement ok
+CREATE INDEX idx_ts ON t_types (ts)
+
+statement error 1601
+CREATE INDEX idx_v ON t_types (v)
+
+statement error 1601
+CREATE INDEX idx_e ON t_types (e)
+
+statement error 1601
+CREATE INDEX idx_arr ON t_types (arr)
+
+query TT
+SELECT name, definition FROM system.indexes WHERE database = 'test_secondary_index' AND table = 't_types' ORDER BY name
+----
+idx_bo t_types(bo)
+idx_d t_types(d)
+idx_dt t_types(dt)
+idx_f t_types(f)
+idx_ts t_types(ts)
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_secondary_index

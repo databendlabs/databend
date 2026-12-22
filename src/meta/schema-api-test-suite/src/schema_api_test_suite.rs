@@ -9281,6 +9281,74 @@ impl SchemaApiTestSuite {
             }
         }
 
+        {
+            info!("--- secondary index: no index data to mark, no version reuse across types");
+            let index_name_4 = "idx4".to_string();
+            let create = |create_option, index_type| CreateTableIndexReq {
+                create_option,
+                table_id,
+                tenant: tenant.clone(),
+                name: index_name_4.clone(),
+                column_ids: vec![0],
+                sync_creation: true,
+                options: BTreeMap::new(),
+                index_type,
+            };
+            let version = |meta: &TableMeta| meta.indexes[&index_name_4].version.clone();
+
+            mt.create_table_index(create(CreateOption::Create, TableIndexType::Secondary))
+                .await?;
+            let secondary_version = version(&mt.get_table_by_id(table_id).await?.unwrap().data);
+
+            // Same columns and options, but another type: a new version, and the
+            // replaced SECONDARY index leaves nothing to vacuum.
+            mt.create_table_index(create(CreateOption::CreateOrReplace, TableIndexType::Ngram))
+                .await?;
+            let ngram_version = version(&mt.get_table_by_id(table_id).await?.unwrap().data);
+            assert_ne!(ngram_version, secondary_version);
+            let res = mt
+                .list_marked_deleted_table_indexes(&tenant, Some(table_id))
+                .await?;
+            assert_eq!(res.table_indexes.len(), 0);
+
+            // Replacing the NGRAM index marks its data with its own type.
+            mt.create_table_index(create(
+                CreateOption::CreateOrReplace,
+                TableIndexType::Secondary,
+            ))
+            .await?;
+            let res = mt
+                .list_marked_deleted_table_indexes(&tenant, Some(table_id))
+                .await?;
+            let marked = &res.table_indexes[&table_id];
+            assert_eq!(marked.len(), 1);
+            assert_eq!(marked[0].1, ngram_version);
+            assert!(matches!(
+                marked[0].2.index_type,
+                MarkedDeletedIndexType::NGRAM
+            ));
+            mt.remove_marked_deleted_table_indexes(&tenant, table_id, &[(
+                index_name_4.clone(),
+                ngram_version,
+            )])
+            .await?;
+
+            mt.drop_table_index(DropTableIndexReq {
+                index_type: TableIndexType::Secondary,
+                tenant: tenant.clone(),
+                if_exists: false,
+                table_id,
+                name: index_name_4.clone(),
+            })
+            .await?;
+            let seqv = mt.get_table_by_id(table_id).await?.unwrap();
+            assert!(!seqv.data.indexes.contains_key(&index_name_4));
+            let res = mt
+                .list_marked_deleted_table_indexes(&tenant, Some(table_id))
+                .await?;
+            assert_eq!(res.table_indexes.len(), 0);
+        }
+
         Ok(())
     }
 

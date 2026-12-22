@@ -29,6 +29,7 @@ use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchemaRef;
+use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::MATERIALIZED_VIEW_SOURCE_ROW_ID_COLUMN;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
@@ -265,10 +266,26 @@ impl Binder {
                 let index_options = Self::validate_spatial_index_options(index_options)?;
                 (column_ids, index_options, TableIndexType::Spatial)
             }
+            AstTableIndexType::Secondary => {
+                let columns = columns
+                    .iter()
+                    .map(|column| {
+                        Identifier::from_name(column.span, self.normalize_object_identifier(column))
+                    })
+                    .collect::<Vec<_>>();
+                let column_ids =
+                    Self::validate_secondary_index_columns(table_schema.clone(), &columns)?;
+                (column_ids, BTreeMap::new(), TableIndexType::Secondary)
+            }
         };
 
         let table_info = table.get_table_info();
         let column_ids_set = column_ids.iter().copied().collect::<HashSet<_>>();
+        // CREATE INDEX IF NOT EXISTS keeps an existing SECONDARY index of that name,
+        // so the columns of other indexes do not matter.
+        let keeps_existing = meta_index_type == TableIndexType::Secondary
+            && matches!(create_option, CreateOption::CreateIfNotExists)
+            && table_info.meta.indexes.contains_key(&index_name);
         for table_index in table_info.meta.indexes.values() {
             if index_name == table_index.name {
                 if matches!(
@@ -282,7 +299,7 @@ impl Binder {
                     index_name
                 )));
             }
-            if meta_index_type != table_index.index_type {
+            if keeps_existing || meta_index_type != table_index.index_type {
                 continue;
             }
             let old_column_ids_set = table_index
@@ -684,6 +701,31 @@ impl Binder {
         Ok(options)
     }
 
+    /// Accepts the column types of an ordinary cluster key. VECTOR columns have
+    /// their own distance and index requirements and are rejected.
+    pub(in crate::planner::binder) fn validate_secondary_index_columns(
+        table_schema: TableSchemaRef,
+        columns: &[Identifier],
+    ) -> Result<Vec<ColumnId>> {
+        columns
+            .iter()
+            .map(|column| {
+                let field = table_schema.field_with_name(&column.name).map_err(|_| {
+                    ErrorCode::UnsupportedIndex(format!("Table does not have column {}", column))
+                })?;
+                let (is_valid_type, is_vector_type) =
+                    Binder::valid_cluster_key_type(&DataType::from(field.data_type()));
+                if !is_valid_type || is_vector_type {
+                    return Err(ErrorCode::UnsupportedIndex(format!(
+                        "Secondary index does not support column {} of type {}",
+                        column, field.data_type
+                    )));
+                }
+                Ok(field.column_id)
+            })
+            .collect()
+    }
+
     pub(in crate::planner::binder) fn validate_spatial_index_columns(
         table_schema: TableSchemaRef,
         columns: &[Identifier],
@@ -865,6 +907,9 @@ pub fn validate_table_indexes_by_schema(
             TableIndexType::Bloom => Err(ErrorCode::UnsupportedIndex(
                 "BLOOM index is not supported by this release",
             )),
+            TableIndexType::Secondary => {
+                Binder::validate_secondary_index_columns(schema.clone(), &columns).map(|_| ())
+            }
         };
 
         result.map_err(|err| {

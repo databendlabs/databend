@@ -1963,6 +1963,107 @@ CreateTableIndex(
 
 
 ---------- Input ----------
+CREATE INDEX IF NOT EXISTS idx_b ON ctl.db.t1 (b);
+---------- Output ---------
+CREATE INDEX IF NOT EXISTS idx_b ON ctl.db.t1 (b)
+---------- AST ------------
+CreateTableIndex(
+    CreateTableIndexStmt {
+        create_option: CreateIfNotExists,
+        index_name: Identifier {
+            span: Some(
+                27..32,
+            ),
+            name: "idx_b",
+            quote: None,
+            ident_type: None,
+        },
+        index_type: Secondary,
+        catalog: Some(
+            Identifier {
+                span: Some(
+                    36..39,
+                ),
+                name: "ctl",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        database: Some(
+            Identifier {
+                span: Some(
+                    40..42,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                43..45,
+            ),
+            name: "t1",
+            quote: None,
+            ident_type: None,
+        },
+        columns: [
+            Identifier {
+                span: Some(
+                    47..48,
+                ),
+                name: "b",
+                quote: None,
+                ident_type: None,
+            },
+        ],
+        sync_creation: true,
+        index_options: {},
+    },
+)
+
+
+---------- Input ----------
+DROP INDEX IF EXISTS idx_b ON db.t1;
+---------- Output ---------
+DROP INDEX IF EXISTS idx_b ON db.t1
+---------- AST ------------
+DropTableIndex(
+    DropTableIndexStmt {
+        if_exists: true,
+        index_name: Identifier {
+            span: Some(
+                21..26,
+            ),
+            name: "idx_b",
+            quote: None,
+            ident_type: None,
+        },
+        index_type: Secondary,
+        catalog: None,
+        database: Some(
+            Identifier {
+                span: Some(
+                    30..32,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                33..35,
+            ),
+            name: "t1",
+            quote: None,
+            ident_type: None,
+        },
+    },
+)
+
+
+---------- Input ----------
 create table a (c decimal(38, 0))
 ---------- Output ---------
 CREATE TABLE a (c Decimal(38, 0))

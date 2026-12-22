@@ -94,7 +94,7 @@ impl ActiveIndexSet {
                 }
                 self.spatial_versions.insert(index.version.clone());
             }
-            TableIndexType::Ngram | TableIndexType::Bloom => {}
+            TableIndexType::Ngram | TableIndexType::Bloom | TableIndexType::Secondary => {}
         }
     }
 

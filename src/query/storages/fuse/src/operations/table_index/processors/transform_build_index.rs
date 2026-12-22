@@ -194,6 +194,12 @@ impl BlockMetaTransform<TableIndexRefreshInput> for BuildTableIndexTransform {
                         spec.index.name
                     )));
                 }
+                TableIndexType::Secondary => {
+                    return Err(ErrorCode::RefreshIndexError(format!(
+                        "SECONDARY index {} has no index data to refresh",
+                        spec.index.name
+                    )));
+                }
             };
             artifacts.push(artifact);
         }

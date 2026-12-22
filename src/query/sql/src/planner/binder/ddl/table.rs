@@ -2840,6 +2840,11 @@ impl Binder {
                         Self::validate_spatial_index_options(&table_index_def.index_options)?;
                     (TableIndexType::Spatial, column_ids, options)
                 }
+                AstTableIndexType::Secondary => {
+                    return Err(ErrorCode::UnsupportedIndex(
+                        "SECONDARY index cannot be defined in CREATE TABLE, use CREATE INDEX",
+                    ));
+                }
             };
 
             let table_index = TableIndex {

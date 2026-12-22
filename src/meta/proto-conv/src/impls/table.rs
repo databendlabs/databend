@@ -184,6 +184,7 @@ impl FromToProto for mt::TableMeta {
         let indexes = p
             .indexes
             .into_iter()
+            .chain(p.secondary_indexes)
             .map(|(name, index)| Ok((name, mt::TableIndex::from_pb(index)?)))
             .collect::<Result<BTreeMap<_, _>, _>>()?;
 
@@ -253,11 +254,15 @@ impl FromToProto for mt::TableMeta {
     }
 
     fn to_pb(&self) -> pb::TableMeta {
-        let indexes = self
+        // Readers that predate SECONDARY reject unknown index types in `indexes`,
+        // so SECONDARY indexes go to a field such readers skip.
+        let (secondary_indexes, indexes) = self
             .indexes
             .iter()
             .map(|(name, index)| (name.clone(), index.to_pb()))
-            .collect::<BTreeMap<_, _>>();
+            .partition::<BTreeMap<_, _>, _>(|(_, index)| {
+                index.index_type == pb::table_index::IndexType::Secondary as i32
+            });
         let constraints = self
             .constraints
             .iter()
@@ -320,6 +325,7 @@ impl FromToProto for mt::TableMeta {
                 .copied()
                 .collect(),
             indexes,
+            secondary_indexes,
             virtual_schema: self.virtual_schema.to_pb_opt(),
             constraints,
         }

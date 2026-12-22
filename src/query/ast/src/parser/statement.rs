@@ -1868,12 +1868,17 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
+    // Plain `DROP INDEX` drops a SECONDARY index.
+    let drop_index_type = alt((
+        map(rule! { #index_type ~ ^INDEX }, |(index_type, _)| index_type),
+        value(TableIndexType::Secondary, rule! { INDEX }),
+    ));
     let drop_table_index = map(
         rule! {
-            DROP ~ #index_type ~ ^INDEX ~ ( IF ~ ^EXISTS )? ~ #ident
+            DROP ~ #drop_index_type ~ ( IF ~ ^EXISTS )? ~ #ident
             ~ ON ~ #dot_separated_idents_1_to_3
         },
-        |(_, index_type, _, opt_if_exists, index_name, _, (catalog, database, table))| {
+        |(_, index_type, opt_if_exists, index_name, _, (catalog, database, table))| {
             Statement::DropTableIndex(DropTableIndexStmt {
                 if_exists: opt_if_exists.is_some(),
                 index_name,
@@ -1881,6 +1886,32 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 catalog,
                 database,
                 table,
+            })
+        },
+    );
+
+    // Secondary indexes have no type keyword and take exactly one column.
+    let create_secondary_index = map(
+        rule! {
+            CREATE ~ INDEX ~ ( IF ~ ^NOT ~ ^EXISTS )? ~ #ident
+            ~ ^ON ~ ^#dot_separated_idents_1_to_3
+            ~ ^"(" ~ ^#ident ~ ^")"
+        },
+        |(_, _, opt_if_not_exists, index_name, _, (catalog, database, table), _, column, _)| {
+            Statement::CreateTableIndex(CreateTableIndexStmt {
+                create_option: if opt_if_not_exists.is_some() {
+                    CreateOption::CreateIfNotExists
+                } else {
+                    CreateOption::Create
+                },
+                index_name,
+                index_type: TableIndexType::Secondary,
+                catalog,
+                database,
+                table,
+                columns: vec![column],
+                sync_creation: true,
+                index_options: BTreeMap::new(),
             })
         },
     );
@@ -3331,6 +3362,7 @@ AS
                 | #create_view : "`CREATE [OR REPLACE] VIEW [IF NOT EXISTS] [<database>.]<view> [(<column>, ...)] AS SELECT ...`"
                 | #create_materialized_view : "`CREATE [OR REPLACE] MATERIALIZED VIEW [IF NOT EXISTS] [<database>.]<view> [(<column>, ...)] [CLUSTER BY [LINEAR] (...)] [COMMENT = '<string_literal>'] AS SELECT ...`"
                 | #create_table_index: "`CREATE [OR REPLACE] <index_type> INDEX [IF NOT EXISTS] <index> ON [<database>.]<table>(<column>, ...)`"
+                | #create_secondary_index: "`CREATE INDEX [IF NOT EXISTS] <index> ON [<database>.]<table>(<column>)`"
             )
             | (
                 #create_stage: "`CREATE [OR REPLACE] STAGE [ IF NOT EXISTS ] <stage_name>
@@ -3380,7 +3412,7 @@ AS
                 | #drop_table : "`DROP TABLE [IF EXISTS] [<database>.]<table>`"
                 | #drop_view : "`DROP VIEW [IF EXISTS] [<database>.]<view>`"
                 | #drop_materialized_view : "`DROP MATERIALIZED VIEW [IF EXISTS] [<database>.]<view>`"
-                | #drop_table_index: "`DROP <index_type> INDEX [IF EXISTS] <index> ON [<database>.]<table>`"
+                | #drop_table_index: "`DROP [<index_type>] INDEX [IF EXISTS] <index> ON [<database>.]<table>`"
             )
             | (
                 #drop_stage: "`DROP STAGE <stage_name>`"

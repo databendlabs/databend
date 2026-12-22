@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_ast::ast;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -77,12 +76,7 @@ impl Interpreter for RefreshTableIndexInterpreter {
                     self.plan.index_type, index_name
                 )));
             };
-            let expected_type = match self.plan.index_type {
-                ast::TableIndexType::Inverted => TableIndexType::Inverted,
-                ast::TableIndexType::Ngram => TableIndexType::Ngram,
-                ast::TableIndexType::Vector => TableIndexType::Vector,
-                ast::TableIndexType::Spatial => TableIndexType::Spatial,
-            };
+            let expected_type = TableIndexType::from(self.plan.index_type);
             if index.index_type != expected_type {
                 return Err(ErrorCode::RefreshIndexError(format!(
                     "Index {index_name} is not a {expected_type} index"

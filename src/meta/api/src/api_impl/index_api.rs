@@ -323,22 +323,25 @@ where
                 }
             }
 
-            // If the column ids and options do not change,
+            // If the index type, column ids and options do not change,
             // use the old index version, otherwise create a new index version.
             let mut old_version = None;
             let mut mark_delete_op = None;
             if let Some(old_index) = indexes.get(&req.name) {
-                if old_index.column_ids == req.column_ids && old_index.options == req.options {
+                if old_index.index_type == req.index_type
+                    && old_index.column_ids == req.column_ids
+                    && old_index.options == req.options
+                {
                     old_version = Some(old_index.version.clone());
                 } else {
-                    let (m_key, m_value) = mark_table_index_as_deleted(
+                    mark_delete_op = mark_table_index_as_deleted(
                         &req.tenant,
                         req.table_id,
                         &req.name,
-                        &req.index_type,
+                        &old_index.index_type,
                         &old_index.version,
-                    )?;
-                    mark_delete_op = Some(TxnOp::put(m_key, m_value));
+                    )?
+                    .map(|(m_key, m_value)| TxnOp::put(m_key, m_value));
                 }
             }
             let version = old_version.unwrap_or(Uuid::new_v4().simple().to_string());
@@ -428,23 +431,23 @@ where
                 )));
             }
 
-            let (m_key, m_value) = mark_table_index_as_deleted(
+            let mut if_then = vec![txn_put_pb(&tbid, &table_meta)]; // tb_id -> tb_meta
+            if let Some((m_key, m_value)) = mark_table_index_as_deleted(
                 &req.tenant,
                 req.table_id,
                 &req.name,
                 &req.index_type,
                 &index.version,
-            )?;
+            )? {
+                if_then.push(TxnOp::put(m_key, m_value));
+            }
 
             let txn_req = TxnRequest::new(
                 vec![
                     // table is not changed
                     txn_cond_seq(&tbid, Eq, seq_meta.seq),
                 ],
-                vec![
-                    txn_put_pb(&tbid, &table_meta), // tb_id -> tb_meta
-                    TxnOp::put(m_key, m_value),
-                ],
+                if_then,
             );
 
             let (succ, _responses) = send_txn(self, txn_req).await?;

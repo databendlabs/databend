@@ -168,6 +168,10 @@ message TableMeta {
 
   // Masked source columns authorized to use original values in SELECT WHERE.
   repeated uint32 masking_where_use_unmasked_value = 43;
+
+  // SECONDARY indexes, kept out of `indexes` (31): a reader that does not know
+  // IndexType SECONDARY skips this field instead of rejecting the table.
+  map<string, TableIndex> secondary_indexes = 44;
 }
 
 message RowAccessPolicyColumnMap {
@@ -186,6 +190,9 @@ message TableIndex {
     INVERTED = 0;
     NGRAM = 1;
     VECTOR = 2;
+    SPATIAL = 3;
+    BLOOM = 4;
+    SECONDARY = 5;
   }
 
   string name = 1;

@@ -295,6 +295,9 @@ pub enum TableIndexType {
     /// This release only decodes the variant so table metadata that carries it
     /// remains readable; creating or refreshing such an index is rejected.
     Bloom = 4,
+    /// Table-level index on one column. Only the definition is stored: no
+    /// index data is built or read, and dropping it leaves nothing to vacuum.
+    Secondary = 5,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
@@ -498,6 +501,22 @@ impl Display for TableIndexType {
             TableIndexType::Bloom => {
                 write!(f, "BLOOM")
             }
+            TableIndexType::Secondary => {
+                write!(f, "SECONDARY")
+            }
+        }
+    }
+}
+
+impl From<databend_common_ast::ast::TableIndexType> for TableIndexType {
+    fn from(index_type: databend_common_ast::ast::TableIndexType) -> Self {
+        use databend_common_ast::ast::TableIndexType as Ast;
+        match index_type {
+            Ast::Inverted => TableIndexType::Inverted,
+            Ast::Ngram => TableIndexType::Ngram,
+            Ast::Vector => TableIndexType::Vector,
+            Ast::Spatial => TableIndexType::Spatial,
+            Ast::Secondary => TableIndexType::Secondary,
         }
     }
 }

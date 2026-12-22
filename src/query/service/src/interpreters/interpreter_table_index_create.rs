@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_ast::ast;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
@@ -63,12 +62,7 @@ impl Interpreter for CreateTableIndexInterpreter {
             if let Some(table_meta) = catalog.get_table_meta_by_id(table_id).await? {
                 check_materialized_view_license(&self.ctx, &table_meta.data.engine)?;
             }
-            let index_type = match self.plan.index_type {
-                ast::TableIndexType::Inverted => TableIndexType::Inverted,
-                ast::TableIndexType::Ngram => TableIndexType::Ngram,
-                ast::TableIndexType::Vector => TableIndexType::Vector,
-                ast::TableIndexType::Spatial => TableIndexType::Spatial,
-            };
+            let index_type = TableIndexType::from(self.plan.index_type);
 
             // The dictionary is written to the table storage before the index is registered.
             let mut options = self.plan.index_options.clone();

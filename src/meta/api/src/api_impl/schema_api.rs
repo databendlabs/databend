@@ -786,13 +786,15 @@ pub fn mark_index_as_deleted(
 }
 
 /// add __fd_marked_deleted_table_index/<table_id>/<index_name>/<index_version> -> marked_deleted_table_index_meta
+///
+/// Returns `None` for an index type without index data, which leaves nothing to vacuum.
 pub fn mark_table_index_as_deleted(
     tenant: &Tenant,
     table_id: u64,
     index_name: &str,
     index_type: &TableIndexType,
     index_version: &str,
-) -> Result<(String, Vec<u8>), MetaError> {
+) -> Result<Option<(String, Vec<u8>)>, MetaError> {
     let marked_deleted_table_index_id_ident = MarkedDeletedTableIndexIdIdent::new_generic(
         tenant,
         MarkedDeletedTableIndexId::new(table_id, index_name.to_owned(), index_version.to_owned()),
@@ -803,14 +805,15 @@ pub fn mark_table_index_as_deleted(
         TableIndexType::Vector => MarkedDeletedIndexType::VECTOR,
         TableIndexType::Spatial => MarkedDeletedIndexType::SPATIAL,
         TableIndexType::Bloom => MarkedDeletedIndexType::BLOOM,
+        TableIndexType::Secondary => return Ok(None),
     };
     let marked_deleted_table_index_meta = MarkedDeletedIndexMeta {
         dropped_on: Utc::now(),
         index_type: deleted_index_type,
     };
 
-    Ok((
+    Ok(Some((
         marked_deleted_table_index_id_ident.to_string_key(),
         serialize_struct(&marked_deleted_table_index_meta),
-    ))
+    )))
 }
