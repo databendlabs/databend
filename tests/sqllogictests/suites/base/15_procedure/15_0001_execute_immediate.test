@@ -398,6 +398,19 @@ $$;
 ----
 3
 
+# The columns of an UNPIVOT are no script names, though a script variable of
+# the same name is read elsewhere in the expression.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET a := 100;
+    LET y := (SELECT sum(v) FROM (SELECT 1 AS a, 2 AS b) UNPIVOT(v FOR k IN (a, b))) + (SELECT a);
+    RETURN y;
+END;
+$$;
+----
+103
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

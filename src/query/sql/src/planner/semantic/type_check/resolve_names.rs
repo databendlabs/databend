@@ -279,10 +279,17 @@ impl<'a> CoreExprArena<'a> {
         };
         match self.get(id) {
             CoreExpr::ColumnRef {
-                column, resolved, ..
+                span,
+                column,
+                resolved,
             } => {
                 let column = *column;
-                if let Some(name) = resolver.script_name(column) {
+                // Only a reference with a span is written in the statement: a
+                // binder writes those it builds, such as the columns of an
+                // UNPIVOT or the arguments of a row access policy, without one.
+                if span.is_some()
+                    && let Some(name) = resolver.script_name(column)
+                {
                     // A node may be a child of several nodes of one expression;
                     // it resolves once.
                     if resolved.is_none() {
