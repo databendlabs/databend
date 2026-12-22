@@ -329,7 +329,7 @@ struct Hash128 {
 impl Hash128 {
     #[inline(always)]
     fn of(bytes: &[u8]) -> Self {
-        let hash = twox_hash_v2::XxHash3_128::oneshot(bytes);
+        let hash = twox_hash::XxHash3_128::oneshot(bytes);
         Hash128 {
             low: hash as u64,
             high: (hash >> 64) as u64,

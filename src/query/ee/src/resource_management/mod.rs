@@ -25,7 +25,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_management::WarehouseMgr;
 use databend_common_meta_store::MetaStoreProvider;
-use databend_enterprise_resources_management::ResourcesManagement;
+use databend_query::ee_features::ResourcesManagement;
 use databend_query::sessions::BuildInfoRef;
 pub use resources_management_kubernetes::KubernetesResourcesManagement;
 pub use resources_management_self_managed::SelfManagedResourcesManagement;

@@ -114,24 +114,13 @@ databend-common-storages-parquet = { path = "src/query/storages/parquet" }
 databend-common-storages-stage = { path = "src/query/storages/stage" }
 databend-common-storages-stream = { path = "src/query/storages/stream" }
 databend-common-storages-system = { path = "src/query/storages/system" }
-databend-common-telemetry = { path = "src/common/telemetry" }
 databend-common-timezone = { path = "src/common/timezone" }
 databend-common-tracing = { path = "src/common/tracing" }
 databend-common-users = { path = "src/query/users" }
 databend-common-vector = { path = "src/common/vector" }
 databend-common-version = { path = "src/common/version" }
-databend-enterprise-attach-table = { path = "src/query/ee_features/attach_table" }
-databend-enterprise-data-mask-feature = { path = "src/query/ee_features/data_mask" }
-databend-enterprise-data-sharing = { path = "src/query/ee_features/data_sharing" }
-databend-enterprise-fail-safe = { path = "src/query/ee_features/fail_safe" }
-databend-enterprise-materialized-view = { path = "src/query/ee_features/materialized_view" }
+databend-enterprise-features = { path = "src/query/ee_features" }
 databend-enterprise-query = { path = "src/query/ee" }
-databend-enterprise-resources-management = { path = "src/query/ee_features/resources_management" }
-databend-enterprise-row-access-policy-feature = { path = "src/query/ee_features/row_access_policy" }
-databend-enterprise-storage-encryption = { path = "src/query/ee_features/storage_encryption" }
-databend-enterprise-stream-handler = { path = "src/query/ee_features/stream_handler" }
-databend-enterprise-table-ref-handler = { path = "src/query/ee_features/table_ref_handler" }
-databend-enterprise-vacuum-handler = { path = "src/query/ee_features/vacuum_handler" }
 databend-functions-scalar-arithmetic = { path = "src/query/functions/src/scalars/arithmetic" }
 databend-functions-scalar-datetime = { path = "src/query/functions/src/scalars/timestamp" }
 databend-functions-scalar-decimal = { path = "src/query/functions/src/scalars/decimal" }
@@ -197,7 +186,6 @@ async-compression = { version = "0.4.39", features = ["futures-io", "gzip", "zli
 async-recursion = "1.1.1"
 async-stream = "0.3.3"
 async-trait = { version = "0.1.89" }
-backoff = { version = "0.4", features = ["futures", "tokio"] } # FIXME: use backon to replace this.
 backon = "1"
 backtrace = { version = "0.3.73", features = [
     "std",
@@ -475,9 +463,8 @@ tonic-prost = { version = "0.14.5" }
 tonic-prost-build = { version = "0.14.5" }
 tower = { version = "0.5.1", features = ["util"] }
 tower-service = "0.3.3"
-twox-hash = "1.6.3"
 # XXH3 that matches the reference implementation; 1.x does not.
-twox-hash-v2 = { package = "twox-hash", version = "2.1.0", default-features = false, features = ["std", "xxhash3_128"] }
+twox-hash = { version = "2.1.0", default-features = false, features = ["std", "xxhash32", "xxhash64", "xxhash3_128"] }
 typetag = "0.2.3"
 unicase = "2.8.0"
 unicode-segmentation = "1.10.1"

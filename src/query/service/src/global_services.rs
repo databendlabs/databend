@@ -42,7 +42,6 @@ use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
 use databend_common_users::builtin::BuiltIn;
 use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
-use databend_enterprise_resources_management::DummyResourcesManagement;
 use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::TempDirManager;
 
@@ -53,6 +52,7 @@ use crate::catalogs::DatabaseCatalog;
 use crate::catalogs::IcebergCreator;
 use crate::catalogs::PaimonCreator;
 use crate::clusters::ClusterDiscovery;
+use crate::ee_features::DummyResourcesManagement;
 use crate::history_tables::GlobalHistoryLog;
 use crate::interpreters::TableHookScheduler;
 use crate::locks::CoordinationManager;

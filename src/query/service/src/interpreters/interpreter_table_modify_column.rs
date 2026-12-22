@@ -63,7 +63,7 @@ use databend_common_storages_fuse::io::read_segment_stats;
 use databend_common_storages_fuse::operations::count_unmaterialized_blocks;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_data_mask_feature::get_datamask_handler;
+use databend_enterprise_features::data_mask::get_datamask_handler;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::RangeIndex;

@@ -58,7 +58,7 @@ use databend_common_storages_fuse::operations::VectorReclusterBlock;
 use databend_common_storages_fuse::operations::is_auto_vacuum_enabled;
 use databend_common_storages_fuse::operations::vector_final_plan;
 use databend_common_storages_fuse::segment_zone_map::RefreshOutcome;
-use databend_enterprise_vacuum_handler::get_vacuum_handler;
+use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_index::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use log::error;
@@ -474,7 +474,7 @@ impl ReclusterTableInterpreter {
             }
             if is_auto_vacuum_enabled(self.ctx.as_ref(), fuse_table)? {
                 fuse_table
-                    .vacuum_table(self.ctx.clone(), &get_vacuum_handler(), true)
+                    .vacuum_table(self.ctx.clone(), get_vacuum_handler().as_ref(), true)
                     .await;
             }
             Ok::<_, ErrorCode>(())

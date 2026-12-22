@@ -20,7 +20,7 @@ use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storages_fuse::FuseTable;
-use databend_enterprise_vacuum_handler::get_vacuum_handler;
+use databend_enterprise_features::vacuum::get_vacuum_handler;
 use log::info;
 use log::warn;
 
@@ -136,13 +136,12 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use databend_common_base::base::GlobalInstance;
     use databend_common_catalog::table_context::AbortChecker;
     use databend_common_meta_app::schema::TableInfo;
-    use databend_enterprise_vacuum_handler::VacuumHandler;
-    use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
-    use databend_enterprise_vacuum_handler::vacuum_handler::VacuumDropTablesResult;
-    use databend_enterprise_vacuum_handler::vacuum_handler::VacuumTempOptions;
+    use databend_enterprise_features::vacuum::VacuumDropTablesResult;
+    use databend_enterprise_features::vacuum::VacuumHandler;
+    use databend_enterprise_features::vacuum::VacuumTempOptions;
+    use databend_enterprise_features::vacuum::set_vacuum_handler;
     use tokio::sync::Notify;
     use tokio::sync::mpsc;
 
@@ -221,13 +220,11 @@ mod tests {
         let (first_table_tx, mut first_table_rx) = mpsc::channel(1);
         let resume = Arc::new(Notify::new());
         let snapshots = Arc::new(Mutex::new(Vec::new()));
-        GlobalInstance::set(Arc::new(VacuumHandlerWrapper::new(Box::new(
-            SnapshotRecordingVacuumHandler {
-                first_table: first_table_tx,
-                resume: resume.clone(),
-                snapshots: snapshots.clone(),
-            },
-        ))));
+        set_vacuum_handler(Arc::new(SnapshotRecordingVacuumHandler {
+            first_table: first_table_tx,
+            resume: resume.clone(),
+            snapshots: snapshots.clone(),
+        }));
 
         let update_waiting_table = async {
             // The first handler call proves that vacuum has already listed the

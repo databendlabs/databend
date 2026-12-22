@@ -128,6 +128,11 @@ pub use stage::init_stage_operator;
 pub use stage::internal_stage_storage_params;
 pub use stage::is_stage_path_traversal;
 
+mod storage_encryption;
+pub use storage_encryption::StorageEncryptionHandler;
+pub use storage_encryption::get_storage_encryption_handler;
+pub use storage_encryption::set_storage_encryption_handler;
+
 mod copy;
 mod merge;
 mod meta_hll;
