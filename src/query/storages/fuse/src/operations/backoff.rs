@@ -40,7 +40,8 @@ impl Default for ExponentialBackoff {
 
 impl ExponentialBackoff {
     pub fn next_backoff(&mut self) -> Option<Duration> {
-        if self.start_time.elapsed() > self.max_elapsed_time {
+        let elapsed = self.start_time.elapsed();
+        if elapsed > self.max_elapsed_time {
             return None;
         }
 
@@ -53,12 +54,17 @@ impl ExponentialBackoff {
         } else {
             min_secs
         };
+        let randomized = Duration::from_secs_f64(jittered_secs);
 
         let next_secs = current_secs * OCC_BACKOFF_MULTIPLIER;
         self.current_interval =
             Duration::from_secs_f64(next_secs.min(self.max_interval.as_secs_f64()));
 
-        Some(Duration::from_secs_f64(jittered_secs))
+        if elapsed.saturating_add(randomized) > self.max_elapsed_time {
+            return None;
+        }
+
+        Some(randomized)
     }
 }
 
@@ -112,6 +118,18 @@ mod tests {
             d3 >= Duration::from_micros(12_499) && d3 <= Duration::from_micros(37_501),
             "capped jittered delay {d3:?} outside [12.5ms, 37.5ms]"
         );
+    }
+
+    #[test]
+    fn exponential_backoff_stops_when_next_delay_would_exceed_deadline() {
+        // Elapsed is < 15ms, but minimum jittered delay is 20ms (0.5 * 40ms),
+        // so sleeping would overshoot max_elapsed_time (15ms).
+        let mut b = set_backoff(
+            Some(Duration::from_millis(40)),
+            Some(Duration::from_millis(40)),
+            Some(Duration::from_millis(15)),
+        );
+        assert_eq!(b.next_backoff(), None);
     }
 
     #[test]

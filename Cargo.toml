@@ -160,16 +160,9 @@ ahash = { version = "0.8", features = ["no-rng"] }
 aho-corasick = { version = "1.0.1" }
 anyerror = { version = "=0.1.13" }
 anyhow = { version = "1.0.65" }
-apache-avro = { version = "0.21.0", features = [
-    "snappy",
-    "zstandard",
-    "xz",
-    "bzip",
-] }
+apache-avro = { version = "0.21.0", features = ["snappy", "zstandard", "xz", "bzip"] }
 approx = "0.5.1"
-argminmax = { version = "0.7.1", default-features = false, features = [
-    "float",
-] }
+argminmax = { version = "0.7.1", default-features = false, features = ["float"] }
 arrow = { version = "58.4.0" }
 arrow-array = { version = "58.4.0" }
 arrow-buffer = { version = "58.4.0" }
@@ -185,23 +178,19 @@ arrow-select = { version = "58.4.0" }
 # which requires reqwest (with native-tls by default) for a `fetch()` API we never enable —
 # `Runtime::enable_fetch()` is not called anywhere.
 arrow-udf-python-worker = { git = "https://github.com/datafuse-extras/arrow-udf.git", rev = "6a49de9d03e85722313f32b202edddb2456ca865" }
-arrow-udf-runtime = { version = "0.8.0", default-features = false, features = [
-    "javascript-runtime",
-    "wasm",
-] }
+arrow-udf-runtime = { version = "0.8.0", default-features = false, features = ["javascript-runtime", "wasm"] }
 async-backtrace = "0.2"
 async-channel = "2.3.1"
 async-compat = { version = "0.2" }
-async-compression = { version = "0.4.39", features = [
-    "futures-io",
-    "gzip",
-    "zlib",
-] }
+async-compression = { version = "0.4.39", features = ["futures-io", "gzip", "zlib"] }
 async-recursion = "1.1.1"
 async-stream = "0.3.3"
 async-trait = { version = "0.1.89" }
 backon = "1"
-backtrace = { version = "0.3.73", features = ["std", "serialize-serde"] }
+backtrace = { version = "0.3.73", features = [
+    "std",
+    "serialize-serde",
+] }
 base2histogram = "0.2.3"
 base64 = "0.22"
 bincode = { version = "2.0.0-rc.3", features = ["serde", "std", "alloc"] }
@@ -213,12 +202,7 @@ borsh = { version = "1.2.1", features = ["derive"] }
 bstr = "1"
 buf-list = "1.0.3"
 bumpalo = "3.12.0"
-bytemuck = { version = "1", features = [
-    "derive",
-    "extern_crate_alloc",
-    "must_cast",
-    "transparentwrapper_extra",
-] }
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc", "must_cast", "transparentwrapper_extra"] }
 bytes = "1.5.0"
 bytesize = "2"
 cbordata = { version = "0.6.0" }
@@ -256,10 +240,7 @@ display-more = { version = "0.2.1" }
 divan = "0.1.21"
 dtparse = { git = "https://github.com/datafuse-extras/dtparse.git", rev = "7a9e40f" }
 dyn-clone = "1.0.9"
-educe = { version = "1.0.0", features = [
-    "default",
-    "full",
-], package = "databend_educe" }
+educe = { version = "1.0.0", features = ["default", "full"], package = "databend_educe" }
 either = "1.9"
 encoding_rs = "0.8.35"
 enquote = "1.1.0"
@@ -298,12 +279,7 @@ http = "1"
 http-body-util = "0.1"
 humantime = "2.1.0"
 hyper = "1"
-hyper-util = { version = "0.1.9", features = [
-    "client",
-    "client-legacy",
-    "tokio",
-    "service",
-] }
+hyper-util = { version = "0.1.9", features = ["client", "client-legacy", "tokio", "service"] }
 lru = "0.12"
 lz4_flex = { version = "0.13", default-features = false, features = ["std"] }
 perf-event2 = "0.7.4"
@@ -320,11 +296,7 @@ iceberg-catalog-glue = { version = "0.8.0", git = "https://github.com/databendla
 iceberg-catalog-hms = { version = "0.8.0", git = "https://github.com/databendlabs/iceberg-rust", branch = "dev" }
 iceberg-catalog-rest = { version = "0.8.0", git = "https://github.com/databendlabs/iceberg-rust", branch = "dev" }
 iceberg-catalog-s3tables = { version = "0.8.0", git = "https://github.com/databendlabs/iceberg-rust", branch = "dev" }
-paimon = { version = "=0.2.0", default-features = false, features = [
-    "storage-fs",
-    "storage-s3",
-    "storage-oss",
-] }
+paimon = { version = "=0.2.0", default-features = false, features = ["storage-fs", "storage-s3", "storage-oss"] }
 
 indexmap = "2.0.0"
 inferno = { version = "0.12.8", default-features = false }
@@ -335,9 +307,7 @@ jaq-std = "3.0.1"
 jiff = { version = "0.2.16", features = ["serde", "tzdb-bundle-always"] }
 jsonb = "0.6.0"
 jsonwebtoken = "9.3.1"
-jwt-simple = { version = "0.12.12", default-features = false, features = [
-    "pure-rust",
-] }
+jwt-simple = { version = "0.12.12", default-features = false, features = ["pure-rust"] }
 lenient_semver = "0.4.2"
 lexical-core = "1"
 libc = { version = "0.2.158" }
@@ -357,12 +327,7 @@ match-template = "0.0.1"
 md-5 = "0.10.5"
 memchr = { version = "2", default-features = false }
 micromarshal = "0.7.0"
-mlua = { version = "0.11", features = [
-    "lua54",
-    "vendored",
-    "async",
-    "serialize",
-] }
+mlua = { version = "0.11", features = ["lua54", "vendored", "async", "serialize"] }
 mysql_async = { version = "0.37.1", default-features = false, features = [
     "minimal-rust",
     "rustls-tls",
@@ -407,12 +372,7 @@ percent-encoding = "2.3.1"
 petgraph = { version = "0.8.3", features = ["serde-1"] }
 pin-project = "1"
 pin-project-lite = "0.2.9"
-poem = { version = "3.0", features = [
-    "server",
-    "multipart",
-    "compression",
-    "cookie",
-] }
+poem = { version = "3.0", features = ["server", "multipart", "compression", "cookie"] }
 pprof = { git = "https://github.com/datafuse-extras/pprof-rs", rev = "edecd74", features = [
     "protobuf-codec",
     "protobuf",
@@ -431,9 +391,7 @@ rayon = "1.9.0"
 recursive = "0.1.1"
 regex = "1.8.1"
 regex-syntax = "0.8"
-reqsign = { version = "0.16.5", default-features = false, features = [
-    "services-aws",
-] }
+reqsign = { version = "0.16.5", default-features = false, features = ["services-aws"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "http2",
@@ -446,26 +404,16 @@ roaring = { version = "^0.10", features = ["serde"] }
 rust_decimal = "1.26"
 rustc-hash = "2.1.0"
 rustix = { version = "0.38.37", features = ["fs"] }
-rustls = { version = "0.23.27", features = [
-    "ring",
-    "tls12",
-], default-features = false }
+rustls = { version = "0.23.27", features = ["ring", "tls12"], default-features = false }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
 self_cell = "1.2.0"
 semver = "1.0.14"
-seq-marked = { version = "0.3.5", features = [
-    "seq-marked-serde",
-    "seq-marked-bincode",
-    "seqv-serde",
-] }
+seq-marked = { version = "0.3.5", features = ["seq-marked-serde", "seq-marked-bincode", "seqv-serde"] }
 serde = { version = "1.0.164", features = ["derive", "rc"] }
 serde_bytes = "0.11.19"
 serde_ignored = "0.1.10"
-serde_json = { version = "1.0.85", default-features = false, features = [
-    "preserve_order",
-    "unbounded_depth",
-] }
+serde_json = { version = "1.0.85", default-features = false, features = ["preserve_order", "unbounded_depth"] }
 serde_repr = "0.1.9"
 serde_stacker = "0.1"
 serde_test = "1.0"
@@ -506,30 +454,17 @@ thiserror = { version = "1" }
 tikv-jemalloc-ctl = { version = "0.6.0", features = ["use_std", "stats"] }
 tikv-jemalloc-sys = "0.6.0"
 tokio = { version = "1.54.1", features = ["full"] }
-tokio-rustls = { version = "0.26", default-features = false, features = [
-    "logging",
-    "ring",
-    "tls12",
-] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1.11", features = ["net"] }
 tokio-util = { version = "0.7.13" }
 toml = { version = "0.8", features = ["parse"] }
-tonic = { version = "0.14.5", features = [
-    "transport",
-    "codegen",
-    "tls-native-roots",
-] }
+tonic = { version = "0.14.5", features = ["transport", "codegen", "tls-native-roots"] }
 tonic-prost = { version = "0.14.5" }
 tonic-prost-build = { version = "0.14.5" }
 tower = { version = "0.5.1", features = ["util"] }
 tower-service = "0.3.3"
 # XXH3 that matches the reference implementation; 1.x does not.
-twox-hash = { version = "2.1.0", default-features = false, features = [
-    "std",
-    "xxhash32",
-    "xxhash64",
-    "xxhash3_128",
-] }
+twox-hash = { version = "2.1.0", default-features = false, features = ["std", "xxhash32", "xxhash64", "xxhash3_128"] }
 typetag = "0.2.3"
 unicase = "2.8.0"
 unicode-segmentation = "1.10.1"
@@ -574,11 +509,7 @@ vergen-gitcl = { version = "1.0.8", features = ["build", "cargo", "rustc"] }
 env_logger = "0.11"
 fastrace = { version = "0.7.14", features = ["enable"] }
 fastrace-opentelemetry = "0.14"
-log = { version = "0.4.27", features = [
-    "serde",
-    "kv_serde",
-    "kv_unstable_std",
-] }
+log = { version = "0.4.27", features = ["serde", "kv_serde", "kv_unstable_std"] }
 logcall = "0.1.9"
 opentelemetry = { version = "0.31", features = ["trace", "logs"] }
 opentelemetry-otlp = { version = "0.31", default-features = false, features = [
@@ -596,11 +527,7 @@ opentelemetry-otlp = { version = "0.31", default-features = false, features = [
     "reqwest-blocking-client",
     "reqwest-rustls",
 ] }
-opentelemetry_sdk = { version = "0.31", features = [
-    "trace",
-    "logs",
-    "rt-tokio",
-] }
+opentelemetry_sdk = { version = "0.31", features = ["trace", "logs", "rt-tokio"] }
 prometheus-client = "0.22"
 prometheus-parse = "0.2.3"
 

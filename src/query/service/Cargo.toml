@@ -8,17 +8,23 @@ publish = { workspace = true }
 edition = { workspace = true }
 
 [features]
-default = ["simd", "script-udf", "task-support", "storage-stage"]
+default = [
+    "simd",
+    "script-udf",
+    "task-support",
+    "storage-stage",
+]
 simd = ["databend-common-column/simd"]
 script-udf = ["databend-query-script-udf-support/script-udf"]
 python-udf = ["script-udf", "databend-query-script-udf-support/python-udf"]
-task-support = ["dep:databend-query-task-support"]
-storage-stage = ["databend-query-storage-stage-support/storage-stage"]
-jemalloc = ["databend-common-storages-system/jemalloc"]
-memory-profiling = [
-    "databend-common-base/memory-profiling",
-    "databend-common-http/memory-profiling",
+task-support = [
+    "dep:databend-query-task-support",
 ]
+storage-stage = [
+    "databend-query-storage-stage-support/storage-stage",
+]
+jemalloc = ["databend-common-storages-system/jemalloc"]
+memory-profiling = ["databend-common-base/memory-profiling", "databend-common-http/memory-profiling"]
 storage-hdfs = [
     "opendal/services-hdfs",
     "databend-common-storage/storage-hdfs",

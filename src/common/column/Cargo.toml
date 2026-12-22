@@ -11,7 +11,10 @@ default = ["column-default"]
 serde_types = ["serde"]
 simd = []
 
-column-default = ["serde_types", "simd"]
+column-default = [
+    "serde_types",
+    "simd",
+]
 
 [dependencies]
 borsh = { workspace = true }
