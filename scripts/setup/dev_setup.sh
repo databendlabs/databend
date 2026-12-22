@@ -689,7 +689,6 @@ function usage {
         -d Install development tools
         -p Install profile
         -s Install codegen tools
-        -t Install tpch data set
         -v Verbose mode
 EOF
 }
@@ -749,12 +748,6 @@ Moreover, ~/.profile will be updated (since -p was provided).
 EOF
 	fi
 
-	if [[ "$INSTALL_TPCH_DATA" == "true" ]]; then
-		cat <<EOF
-Tpch dataset (since -t was provided):
-EOF
-	fi
-
 	cat <<EOF
 If you'd prefer to install these dependencies yourself, please exit this script
 now with Ctrl-C.
@@ -768,11 +761,9 @@ INSTALL_CHECK_TOOLS=false
 INSTALL_DEV_TOOLS=false
 INSTALL_PROFILE=false
 INSTALL_CODEGEN=false
-INSTALL_TPCH_DATA=false
-TPCH_SCALE_FACTOR=$2
 
 # parse args
-while getopts "ybcdpstv" arg; do
+while getopts "ybcdpsv" arg; do
 	case "$arg" in
 	y)
 		AUTO_APPROVE="true"
@@ -795,9 +786,6 @@ while getopts "ybcdpstv" arg; do
 	v)
 		VERBOSE="true"
 		;;
-	t)
-		INSTALL_TPCH_DATA="true"
-		;;
 
 	*)
 		usage
@@ -814,7 +802,6 @@ if [[ "$INSTALL_BUILD_TOOLS" == "false" ]] &&
 	[[ "$INSTALL_CHECK_TOOLS" == "false" ]] &&
 	[[ "$INSTALL_DEV_TOOLS" == "false" ]] &&
 	[[ "$INSTALL_PROFILE" == "false" ]] &&
-	[[ "$INSTALL_TPCH_DATA" == "false" ]] &&
 	[[ "$INSTALL_CODEGEN" == "false" ]]; then
 	INSTALL_BUILD_TOOLS="true"
 fi
@@ -939,24 +926,6 @@ if [[ "$INSTALL_CODEGEN" == "true" ]]; then
 	ensure_clang_toolchain "$PACKAGE_MANAGER"
 	install_python3 "$PACKAGE_MANAGER"
 	"${PRE_COMMAND[@]}" python3 -m pip install --quiet coscmd PyYAML
-fi
-
-if [[ "$INSTALL_TPCH_DATA" == "true" ]]; then
-	# Construct a docker imagine to generate tpch-data
-	if [[ -z ${TPCH_SCALE_FACTOR} ]]; then
-		docker build -f scripts/setup/tpchdata.dockerfile -t databend:latest .
-	else
-		docker build -f scripts/setup/tpchdata.dockerfile -t databend:latest \
-			--build-arg scale_factor="${TPCH_SCALE_FACTOR}" .
-	fi
-	# Generate data into the ./data directory if it does not already exist
-	FILE=benchmark/tpch/data/customer.tbl
-	if test -f "$FILE"; then
-		echo "$FILE exists."
-	else
-		mkdir "$(pwd)/benchmark/tpch/data" 2>/dev/null
-		docker run -v "$(pwd)/benchmark/tpch/data:/data" --rm databend:latest
-	fi
 fi
 
 if [[ "${AUTO_APPROVE}" == "false" ]]; then

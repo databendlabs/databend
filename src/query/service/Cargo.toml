@@ -31,6 +31,7 @@ storage-hdfs = [
     "databend-common-storage/storage-hdfs",
     "databend-common-storages-paimon/storage-hdfs",
 ]
+test-util = ["mock-s3"]
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -46,7 +47,6 @@ async-compat = { workspace = true }
 async-recursion = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
-backoff = { workspace = true }
 backon = { workspace = true }
 base64 = { workspace = true }
 buf-list = { workspace = true }
@@ -100,19 +100,10 @@ databend-common-storages-paimon = { workspace = true }
 databend-common-storages-parquet = { workspace = true }
 databend-common-storages-stream = { workspace = true }
 databend-common-storages-system = { workspace = true }
-databend-common-telemetry = { workspace = true }
 databend-common-tracing = { workspace = true }
 databend-common-users = { workspace = true }
 databend-common-version = { workspace = true }
-databend-enterprise-attach-table = { workspace = true }
-databend-enterprise-data-mask-feature = { workspace = true }
-databend-enterprise-data-sharing = { workspace = true }
-databend-enterprise-materialized-view = { workspace = true }
-databend-enterprise-resources-management = { workspace = true }
-databend-enterprise-row-access-policy-feature = { workspace = true }
-databend-enterprise-stream-handler = { workspace = true }
-databend-enterprise-table-ref-handler = { workspace = true }
-databend-enterprise-vacuum-handler = { workspace = true }
+databend-enterprise-features = { workspace = true }
 databend-meta-client = { workspace = true }
 databend-meta-plugin-semaphore = { workspace = true }
 databend-meta-runtime = { workspace = true }
@@ -142,7 +133,6 @@ humantime = { workspace = true }
 hyper-util = { workspace = true, optional = true }
 itertools = { workspace = true }
 jsonb = { workspace = true }
-jwt-simple = { workspace = true }
 log = { workspace = true }
 lz4_flex = { workspace = true }
 match-template = { workspace = true }
@@ -160,7 +150,6 @@ poem = { workspace = true }
 prometheus-client = { workspace = true }
 rand = { workspace = true }
 recursive = { workspace = true }
-redis = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
@@ -172,7 +161,6 @@ serde_json = { workspace = true }
 serde_stacker = { workspace = true }
 sha2 = { workspace = true }
 socket2 = { workspace = true }
-sqlx = { workspace = true }
 subtle = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
@@ -180,7 +168,7 @@ tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
-twox-hash-v2 = { workspace = true }
+twox-hash = { workspace = true }
 typetag = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
@@ -190,10 +178,11 @@ zstd = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 databend-common-sql-test-support = { workspace = true }
-databend-enterprise-query = { workspace = true }
-databend-query = { workspace = true, features = ["mock-s3"] }
+databend-enterprise-query = { workspace = true, features = ["test-util"] }
+databend-query = { workspace = true, features = ["test-util", "mock-s3"] }
 databend-storages-common-pruner = { workspace = true }
 goldenfile = { workspace = true }
+jwt-simple = { workspace = true }
 maplit = { workspace = true }
 mysql_async = { workspace = true }
 p256 = { workspace = true }
@@ -202,8 +191,6 @@ pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 temp-env = { workspace = true }
 wiremock = { workspace = true }
-
-[build-dependencies]
 
 [lints]
 workspace = true

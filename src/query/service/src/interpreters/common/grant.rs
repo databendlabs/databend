@@ -24,8 +24,8 @@ use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::SequenceIdent;
 use databend_common_sql::binder::StageResolver;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_resources_management::ResourcesManagement;
 
+use crate::ee_features::ResourcesManagement;
 use crate::meta_service_error;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextTableAccess;

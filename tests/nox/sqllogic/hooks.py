@@ -82,10 +82,6 @@ class DatabendConnection:
         self.connection.close()
 
 
-def run(command: list[str]) -> None:
-    subprocess.run(command, cwd=ROOT, check=True)
-
-
 # The S3 server of the test deployments, see scripts/ci/ci-setup-minio.sh. The
 # query server has no local filesystem storage, so local data is uploaded to
 # `testbucket` before it is loaded.
@@ -111,8 +107,6 @@ def upload_to_s3(local: Path, prefix: str) -> str:
         check=True,
     )
     return url
-
-
 def data_is_loaded(connection: DatabendConnection, database: str, table: str) -> bool:
     if os.environ.get("DATABEND_SQLLOGICTEST_FORCE_LOAD", "0") != "0":
         return False
@@ -253,97 +247,9 @@ def prepare_stage(connection: DatabendConnection) -> None:
     )
 
 
-def dictionary_prepare() -> None:
-    dictionary_cleanup()
-    try:
-        run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--detach",
-                "--name",
-                "databend-sqllogic-redis",
-                "--network",
-                "host",
-                "redis:5.0",
-            ]
-        )
-        run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--detach",
-                "--name",
-                "databend-sqllogic-mysql",
-                "--network",
-                "host",
-                "-e",
-                "MYSQL_DATABASE=test",
-                "-e",
-                "MYSQL_ALLOW_EMPTY_PASSWORD=yes",
-                "mysql:8.1",
-            ]
-        )
-        run(
-            [
-                "docker",
-                "exec",
-                "databend-sqllogic-mysql",
-                "sh",
-                "-c",
-                "for _ in $(seq 1 60); do "
-                "mysqladmin ping -h 127.0.0.1 --silent && break; sleep 1; done; "
-                "mysqladmin ping -h 127.0.0.1 --silent || exit 1; "
-                "mysql -uroot test <<'SQL'\n"
-                "CREATE TABLE user(id INT, name VARCHAR(100), age SMALLINT UNSIGNED, "
-                "salary DOUBLE, active BOOL);\n"
-                "INSERT INTO user VALUES (1, 'Alice', 24, 100, true), "
-                "(2, 'Bob', 35, 200.1, false), (3, 'Lily', 41, 1000.2, true), "
-                "(4, 'Tom', 55, 3000.55, false), (5, NULL, NULL, NULL, NULL);\n"
-                "SQL",
-            ]
-        )
-        run(
-            [
-                "docker",
-                "exec",
-                "databend-sqllogic-redis",
-                "sh",
-                "-c",
-                "for _ in $(seq 1 60); do redis-cli ping >/dev/null && break; "
-                "sleep 1; done; redis-cli ping >/dev/null || exit 1; "
-                "redis-cli MSET a a_value b b_value c c_value 1 1_value 2 2_value",
-            ]
-        )
-    except Exception:
-        dictionary_cleanup()
-        raise
-
-
-def dictionary_cleanup() -> None:
-    for name in ("databend-sqllogic-mysql", "databend-sqllogic-redis"):
-        subprocess.run(
-            ["docker", "rm", "--force", name],
-            cwd=ROOT,
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-
 def run_hook(phase: str, name: str) -> None:
-    if phase == "cleanup":
-        if name != "dictionaries":
-            raise ValueError(f"hook does not define cleanup: {name}")
-        dictionary_cleanup()
-        return
     if phase != "prepare":
         raise ValueError(f"unknown hook phase: {phase}")
-    if name == "dictionaries":
-        dictionary_prepare()
-        return
 
     connection = DatabendConnection()
     try:

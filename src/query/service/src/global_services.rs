@@ -36,14 +36,12 @@ use databend_common_meta_api::kv_pb_api::compress;
 use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_store::MetaStoreProvider;
 use databend_common_storage::DataOperator;
-use databend_common_storage::ShareTableConfig;
 use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_tracing::GlobalLogger;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
 use databend_common_users::builtin::BuiltIn;
 use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
-use databend_enterprise_resources_management::DummyResourcesManagement;
 use databend_storages_common_cache::CacheManager;
 use databend_storages_common_cache::TempDirManager;
 
@@ -54,6 +52,7 @@ use crate::catalogs::DatabaseCatalog;
 use crate::catalogs::IcebergCreator;
 use crate::catalogs::PaimonCreator;
 use crate::clusters::ClusterDiscovery;
+use crate::ee_features::DummyResourcesManagement;
 use crate::history_tables::GlobalHistoryLog;
 use crate::interpreters::TableHookScheduler;
 use crate::locks::CoordinationManager;
@@ -204,11 +203,6 @@ impl GlobalServices {
         SecurityPolicyCacheManager::init()?;
 
         DataOperator::init(&config.storage, config.spill.storage_params.clone()).await?;
-        ShareTableConfig::init(
-            &config.query.common.share_endpoint_address,
-            &config.query.common.share_endpoint_auth_token_file,
-            config.query.tenant_id.tenant_name().to_string(),
-        )?;
         // The shared pools are a share of the server memory limit. They are reclaimed when it
         // is reached, so only while `max_memory_limit_enabled` enforces it.
         CacheManager::init(

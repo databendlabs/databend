@@ -27,7 +27,6 @@ pub mod top_n;
 mod transform_async_function;
 mod transform_branched_async_function;
 mod transform_cache_scan;
-mod transform_dictionary;
 mod transform_expression_scan;
 mod transform_multi_insert_route;
 mod transform_recursive_cte_scan;

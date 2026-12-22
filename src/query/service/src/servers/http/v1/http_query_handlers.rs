@@ -87,7 +87,6 @@ use super::query::execute_state::LEGACY_ARROW_RESULT_VERSION;
 use super::query::execute_state::SERVER_MAX_ARROW_RESULT_VERSION;
 use super::query::execute_state::legacy_bendsql_python_arrow_result_version;
 use crate::clusters::ClusterDiscovery;
-use crate::servers::HttpHandlerKind;
 use crate::servers::http::error::HttpErrorCode;
 use crate::servers::http::error::QueryError;
 use crate::servers::http::middleware::EndpointKind;
@@ -1327,7 +1326,7 @@ pub fn query_route() -> Route {
             path,
             endpoint
                 .with(MetricsMiddleware::new(path))
-                .with(HTTPSessionMiddleware::create(HttpHandlerKind::Query, kind))
+                .with(HTTPSessionMiddleware::create(kind))
                 .with(CookieJarManager::new()),
         );
     }
@@ -1703,10 +1702,7 @@ mod tests {
                     *slot.lock() = req.extensions().get::<HttpQueryContext>().cloned();
                     async move { Ok(req) }
                 })
-                .with(HTTPSessionMiddleware::create(
-                    HttpHandlerKind::Query,
-                    EndpointKind::StartQuery,
-                ))
+                .with(HTTPSessionMiddleware::create(EndpointKind::StartQuery))
                 .with(CookieJarManager::new()),
         );
         let response = ep
@@ -1862,10 +1858,7 @@ mod tests {
                     *slot.lock() = req.extensions().get::<HttpQueryContext>().cloned();
                     StatusCode::OK
                 })
-                .with(HTTPSessionMiddleware::create(
-                    HttpHandlerKind::Query,
-                    EndpointKind::PollQuery,
-                ))
+                .with(HTTPSessionMiddleware::create(EndpointKind::PollQuery))
                 .with(CookieJarManager::new()),
             );
             let req = Request::builder()

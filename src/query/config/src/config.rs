@@ -23,7 +23,6 @@ use std::str::FromStr;
 use clap::ArgAction;
 use clap::Args;
 use clap::Parser;
-use clap::Subcommand;
 use clap::ValueEnum;
 use databend_common_base::base::OrderedFloat;
 use databend_common_base::base::mask_string;
@@ -192,20 +191,6 @@ pub struct Config {
     pub catalogs: HashMap<String, inner::CatalogConfig>,
 }
 
-#[derive(Subcommand, Default, Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
-pub enum Commands {
-    #[default]
-    Ver,
-    Local {
-        #[clap(long, short = 'q', default_value_t)]
-        query: String,
-        #[clap(long, default_value_t)]
-        output_format: String,
-        #[clap(long, short = 'c')]
-        config: String,
-    },
-}
-
 impl Default for Config {
     fn default() -> Self {
         let mut config = InnerConfig::default().into_config();
@@ -255,11 +240,7 @@ impl Config {
         // Finally, load from args.
         builder = builder.collect(from_self(self));
 
-        // Check obsoleted.
-        let conf = builder.build()?;
-        conf.check_obsoleted()?;
-
-        Ok(conf)
+        Ok(builder.build()?)
     }
 
     pub fn load_with_config_file(config_file: &str) -> Result<Self> {
@@ -288,11 +269,7 @@ impl Config {
             .collect(from_env())
             .collect(Self::from_env_aliases());
 
-        // Check obsoleted.
-        let conf = builder.build()?;
-        conf.check_obsoleted()?;
-
-        Ok(conf)
+        Ok(builder.build()?)
     }
 
     /// Collector for env aliases of config items, right after `from_env()`.
@@ -332,51 +309,6 @@ impl Config {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, Args)]
-#[serde(default)]
-pub struct StorageNetworkConfig {
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub storage_retry_timeout: u64,
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub storage_retry_io_timeout: u64,
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub storage_pool_max_idle_per_host: usize,
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub storage_connect_timeout: u64,
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub storage_tcp_keepalive: u64,
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub storage_max_concurrent_io_requests: usize,
-}
-
-impl From<StorageNetworkParams> for StorageNetworkConfig {
-    fn from(value: StorageNetworkParams) -> Self {
-        StorageNetworkConfig {
-            storage_retry_timeout: value.retry_timeout,
-            storage_retry_io_timeout: value.retry_io_timeout,
-            storage_pool_max_idle_per_host: value.pool_max_idle_per_host,
-            storage_connect_timeout: value.connect_timeout,
-            storage_tcp_keepalive: value.tcp_keepalive,
-            storage_max_concurrent_io_requests: value.max_concurrent_io_requests,
-        }
-    }
-}
-
-impl TryInto<StorageNetworkParams> for StorageNetworkConfig {
-    type Error = ErrorCode;
-
-    fn try_into(self) -> std::result::Result<StorageNetworkParams, Self::Error> {
-        Ok(StorageNetworkParams {
-            retry_timeout: self.storage_retry_timeout,
-            retry_io_timeout: self.storage_retry_io_timeout,
-            tcp_keepalive: self.storage_tcp_keepalive,
-            connect_timeout: self.storage_connect_timeout,
-            pool_max_idle_per_host: self.storage_pool_max_idle_per_host,
-            max_concurrent_io_requests: self.storage_max_concurrent_io_requests,
-        })
-    }
-}
-
 /// Storage config group.
 ///
 /// # TODO(xuanwo)
@@ -399,18 +331,9 @@ pub struct StorageConfig {
     #[serde(rename = "type")]
     pub typ: String,
 
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub storage_type: Option<String>,
-
     #[clap(long, value_name = "VALUE", default_value_t)]
     #[serde(rename = "num_cpus")]
     pub storage_num_cpus: u64,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    #[serde(rename = "storage_num_cpus")]
-    pub deprecated_storage_num_cpus: Option<u64>,
 
     #[clap(long = "storage-allow-insecure")]
     pub allow_insecure: bool,
@@ -596,10 +519,6 @@ impl From<InnerStorageConfig> for StorageConfig {
             storage_connect_timeout: 0,
             storage_tcp_keepalive: 0,
             storage_max_concurrent_io_requests: 0,
-
-            // Deprecated fields
-            storage_type: None,
-            deprecated_storage_num_cpus: None,
         };
 
         match inner.params {
@@ -730,17 +649,6 @@ impl TryInto<InnerStorageConfig> for StorageConfig {
     type Error = ErrorCode;
 
     fn try_into(self) -> Result<InnerStorageConfig> {
-        if self.storage_type.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`storage_type` is deprecated, please use `type` instead",
-            ));
-        }
-        if self.deprecated_storage_num_cpus.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`storage_num_cpus` is deprecated, please use `num_cpus` instead",
-            ));
-        }
-
         let storage_network_params = self.create_storage_network_params();
         let stage_path_traversal_policy =
             StagePathTraversalPolicy::from_str(&self.stage_path_traversal_policy)?;
@@ -824,10 +732,6 @@ pub struct HiveCatalogConfig {
     )]
     pub address: String,
 
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub meta_store_address: Option<String>,
-
     #[clap(long = "hive-thrift-protocol", value_name = "VALUE", default_value_t)]
     pub protocol: String,
 }
@@ -837,7 +741,6 @@ impl TryInto<InnerCatalogHiveConfig> for HiveCatalogConfig {
     fn try_into(self) -> std::result::Result<InnerCatalogHiveConfig, Self::Error> {
         let cfg = InnerCatalogHiveConfig {
             metastore_address: self.address,
-            meta_store_address: self.meta_store_address,
             protocol: self.protocol,
         };
 
@@ -852,9 +755,6 @@ impl From<InnerCatalogHiveConfig> for HiveCatalogConfig {
         Self {
             address: inner.metastore_address,
             protocol: inner.protocol,
-
-            // Deprecated fields
-            meta_store_address: None,
         }
     }
 }
@@ -1894,12 +1794,6 @@ pub struct QueryConfig {
     #[clap(skip)]
     users: Vec<UserConfig>,
 
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub share_endpoint_address: String,
-
-    #[clap(long, value_name = "VALUE", default_value_t)]
-    pub share_endpoint_auth_token_file: String,
-
     #[clap(skip)]
     udfs: Vec<UDFConfig>,
 
@@ -1913,72 +1807,11 @@ pub struct QueryConfig {
     #[clap(long, value_name = "VALUE")]
     pub enable_meta_data_upgrade_json_to_pb_from_v307: bool,
 
-    /// Experiment config options, DO NOT USE IT IN PRODUCTION ENV
-    #[clap(long, value_name = "VALUE")]
-    pub internal_merge_on_read_mutation: bool,
-
     /// Max retention time in days for data, default is 90 days.
     #[clap(long, value_name = "VALUE", default_value = "90")]
     pub data_retention_time_in_days_max: u64,
 
-    // ----- the following options/args are all deprecated               ----
-    // ----- and turned into Option<T>, to help user migrate the configs ----
-    /// OBSOLETED: Table disk cache size (mb).
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_disk_cache_mb_size: Option<u64>,
-
-    /// OBSOLETED: Table Meta Cached enabled
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_meta_cache_enabled: Option<bool>,
-
-    /// OBSOLETED: Max number of cached table block meta
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_cache_block_meta_count: Option<u64>,
-
-    /// OBSOLETED: Table memory cache size (mb)
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_memory_cache_mb_size: Option<u64>,
-
-    /// OBSOLETED: Table disk cache folder root
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_disk_cache_root: Option<String>,
-
-    /// OBSOLETED: Max number of cached table snapshot
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_cache_snapshot_count: Option<u64>,
-
-    /// OBSOLETED: Max number of cached table snapshot statistics
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_cache_statistic_count: Option<u64>,
-
-    /// OBSOLETED: Max number of cached table segment
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_cache_segment_count: Option<u64>,
-
-    /// OBSOLETED: Max number of cached bloom index meta objects
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_cache_bloom_index_meta_count: Option<u64>,
-
-    /// OBSOLETED:
-    /// Max number of cached bloom index filters, default value is 1024 * 1024 items.
-    /// One bloom index filter per column of data block being indexed will be generated if necessary.
-    ///
-    /// For example, a table of 1024 columns, with 800 data blocks, a query that triggers a full
-    /// table filter on 2 columns, might populate 2 * 800 bloom index filter cache items (at most)
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub table_cache_bloom_index_filter_count: Option<u64>,
-
-    /// OBSOLETED: (cache of raw bloom filter data is no longer supported)
-    /// Max bytes of cached bloom filter bytes.
-    #[clap(long, value_name = "VALUE", hide = true)]
-    pub(crate) table_cache_bloom_index_data_bytes: Option<u64>,
-
     /// OBSOLETED: use settings['parquet_fast_read_bytes'] instead
-    /// Parquet file with smaller size will be read as a whole file, instead of column by column.
-    /// For example:
-    /// parquet_fast_read_bytes = 52428800
-    /// will let databend read whole file for parquet file less than 50MB and read column by column
-    /// if file size is greater than 50MB
     #[clap(long, value_name = "VALUE", hide = true)]
     pub parquet_fast_read_bytes: Option<u64>,
 
@@ -2071,9 +1904,6 @@ pub struct QueryConfig {
 
     #[clap(long, value_name = "VALUE", default_value = "0")]
     pub cloud_control_grpc_timeout: u64,
-
-    #[clap(long, value_name = "VALUE", default_value = "50")]
-    pub max_cached_queries_profiles: usize,
 
     /// A list of network that not to be checked by network policy.
     #[clap(long, value_name = "VALUE")]
@@ -2168,21 +1998,7 @@ impl From<InnerQueryConfig> for QueryConfig {
         common.quota = tenant_quota;
         common.enable_meta_data_upgrade_json_to_pb_from_v307 = upgrade_to_pb;
 
-        // obsoleted config entries
-        common.table_disk_cache_mb_size = None;
-        common.table_meta_cache_enabled = None;
-        common.table_cache_block_meta_count = None;
-        common.table_memory_cache_mb_size = None;
-        common.table_disk_cache_root = None;
-        common.table_cache_snapshot_count = None;
-        common.table_cache_statistic_count = None;
-        common.table_cache_segment_count = None;
-        common.table_cache_bloom_index_meta_count = None;
-        common.table_cache_bloom_index_filter_count = None;
-        common.table_cache_bloom_index_data_bytes = None;
-
         // Keep the same behavior as before: these fields should not be visible in external config.
-        common.internal_merge_on_read_mutation = false;
         common.data_retention_time_in_days_max = 90;
         common.resources_management = None;
         common.settings = HashMap::new();
@@ -2198,10 +2014,6 @@ pub struct LogConfig {
     #[clap(long = "log-level", value_name = "VALUE", default_value = CONFIG_DEFAULT_LOG_LEVEL)]
     pub level: String,
 
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub log_level: Option<String>,
-
     /// Log file dir
     #[clap(
         long = "log-dir",
@@ -2209,18 +2021,6 @@ pub struct LogConfig {
         default_value = "./.databend/logs"
     )]
     pub dir: String,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub log_dir: Option<String>,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub query_enabled: Option<bool>,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub log_query_enabled: Option<bool>,
 
     #[clap(flatten)]
     pub file: FileLogConfig,
@@ -2257,27 +2057,6 @@ impl TryInto<InnerLogConfig> for LogConfig {
     type Error = ErrorCode;
 
     fn try_into(self) -> Result<InnerLogConfig> {
-        if self.log_dir.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`log_dir` is deprecated, use `dir` instead".to_string(),
-            ));
-        }
-        if self.log_level.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`log_level` is deprecated, use `level` instead".to_string(),
-            ));
-        }
-        if self.query_enabled.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`query_enabled` is deprecated, use `query.on` instead".to_string(),
-            ));
-        }
-        if self.log_query_enabled.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`log_query_enabled` is deprecated, use `query.on` instead".to_string(),
-            ));
-        }
-
         let mut file: InnerFileLogConfig = self.file.try_into()?;
         if self.level != CONFIG_DEFAULT_LOG_LEVEL {
             file.level = self.level.to_string();
@@ -2360,12 +2139,6 @@ impl From<InnerLogConfig> for LogConfig {
             structlog: inner.structlog.into(),
             tracing: inner.tracing.into(),
             history: inner.history.into(),
-
-            // Deprecated fields
-            log_dir: None,
-            log_level: None,
-            query_enabled: None,
-            log_query_enabled: None,
         }
     }
 }
@@ -2442,11 +2215,6 @@ pub struct FileLogConfig {
     )]
     #[serde(rename = "max_size")]
     pub file_max_size: usize,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    #[serde(rename = "prefix_filter")]
-    pub file_prefix_filter: Option<String>,
 }
 
 impl Default for FileLogConfig {
@@ -2459,12 +2227,6 @@ impl TryInto<InnerFileLogConfig> for FileLogConfig {
     type Error = ErrorCode;
 
     fn try_into(self) -> Result<InnerFileLogConfig> {
-        if self.file_prefix_filter.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`prefix_filter` is deprecated, use `level` with the syntax of env_logger instead."
-                    .to_string(),
-            ));
-        }
         let format = self
             .file_format
             .parse::<LogFormat>()
@@ -2489,9 +2251,6 @@ impl From<InnerFileLogConfig> for FileLogConfig {
             file_format: inner.format.to_string(),
             file_limit: inner.limit,
             file_max_size: inner.max_size,
-
-            // Deprecated Fields
-            file_prefix_filter: None,
         }
     }
 }
@@ -3025,10 +2784,6 @@ pub struct MetaConfig {
     #[clap(long = "meta-embedded-dir", value_name = "VALUE", default_value_t)]
     pub embedded_dir: String,
 
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub meta_embedded_dir: Option<String>,
-
     /// MetaStore backend endpoints
     #[clap(
         long = "meta-endpoints",
@@ -3041,17 +2796,9 @@ pub struct MetaConfig {
     #[clap(long = "meta-username", value_name = "VALUE", default_value = "root")]
     pub username: String,
 
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub meta_username: Option<String>,
-
     /// MetaStore backend user password
     #[clap(long = "meta-password", value_name = "VALUE", default_value_t)]
     pub password: String,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub meta_password: Option<String>,
 
     /// Timeout for each client request, in seconds
     #[clap(
@@ -3060,10 +2807,6 @@ pub struct MetaConfig {
         default_value = "4"
     )]
     pub client_timeout_in_second: u64,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    pub meta_client_timeout_in_second: Option<u64>,
 
     /// AutoSyncInterval is the interval to update endpoints with its latest members.
     /// 0 disables auto-sync. By default auto-sync is disabled.
@@ -3107,18 +2850,10 @@ impl Default for MetaConfig {
     fn default() -> Self {
         Self {
             embedded_dir: "".to_string(),
-            meta_embedded_dir: None,
-
             endpoints: vec![],
             username: "root".to_string(),
-            meta_username: None,
-
             password: "".to_string(),
-            meta_password: None,
-
             client_timeout_in_second: 4,
-            meta_client_timeout_in_second: None,
-
             auto_sync_interval: 0,
             unhealth_endpoint_evict_time: 120,
             rpc_tls_meta_server_root_ca_cert: "".to_string(),
@@ -3130,32 +2865,6 @@ impl Default for MetaConfig {
 }
 
 impl MetaConfig {
-    pub fn check_deprecated(&self) -> Result<()> {
-        if self.meta_embedded_dir.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`meta_embedded_dir` is deprecated, use `embedded_dir` instead".to_string(),
-            ));
-        }
-        if self.meta_username.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`meta_username` is deprecated, use `username` instead".to_string(),
-            ));
-        }
-        if self.meta_password.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`meta_password` is deprecated, use `password` instead".to_string(),
-            ));
-        }
-        if self.meta_client_timeout_in_second.is_some() {
-            return Err(ErrorCode::InvalidConfig(
-                "`meta_client_timeout_in_second` is deprecated, use `client_timeout_in_second` instead"
-                    .to_string(),
-            ));
-        }
-
-        Ok(())
-    }
-
     pub fn compress_values(&self) -> bool {
         self.compress_values.unwrap_or(false)
     }
@@ -3184,27 +2893,6 @@ impl Debug for MetaConfig {
             )
             .field("compress_values", &self.compress_values)
             .finish()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Args)]
-#[serde(default)]
-pub struct LocalConfig {
-    // sql to run
-    #[clap(long, value_name = "VALUE", default_value = "SELECT 1")]
-    pub sql: String,
-
-    // name1=filepath1,name2=filepath2
-    #[clap(long, value_name = "VALUE", default_value = "")]
-    pub table: String,
-}
-
-impl Default for LocalConfig {
-    fn default() -> Self {
-        Self {
-            sql: "SELECT 1".to_string(),
-            table: "".to_string(),
-        }
     }
 }
 
@@ -3260,14 +2948,6 @@ pub struct CacheConfig {
     )]
     pub table_meta_segment_bytes: u64,
 
-    /// Max number of cached table block meta
-    #[clap(
-        long = "cache-block-meta-count",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub block_meta_count: u64,
-
     /// Max number of **segment** which all of its block meta will be cached.
     /// Note that a segment may contain multiple block metadata entries.
     #[clap(
@@ -3293,15 +2973,6 @@ pub struct CacheConfig {
     )]
     pub segment_statistics_bytes: u64,
 
-    /// Enable bloom index cache. Default is enabled. Set it to false to disable all the bloom index caches
-    #[clap(
-        long = "cache-enable-table-bloom-index-cache",
-        value_name = "VALUE",
-        default_value = "true"
-    )]
-    #[serde(rename = "enable_table_bloom_index_cache", default = "bool_true")]
-    pub enable_table_index_bloom: bool,
-
     /// Max number of cached bloom index meta objects. Set it to 0 to disable it.
     #[clap(
         long = "cache-table-bloom-index-meta-count",
@@ -3309,29 +2980,6 @@ pub struct CacheConfig {
         default_value = "3000"
     )]
     pub table_bloom_index_meta_count: u64,
-
-    /// Max bytes of cached bloom index metadata on disk. The Default value is 0.
-    // Set it to 0 to disable it.
-    #[clap(
-        long = "disk-cache-table-bloom-index-meta-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_table_bloom_index_meta_size: u64,
-
-    /// DEPRECATING, will be deprecated in the next production release.
-    ///
-    /// Max number of cached bloom index filters. Set it to 0 to disable it.
-    // One bloom index filter per column of data block being indexed will be generated if necessary.
-    //
-    // For example, a table of 1024 columns, with 800 data blocks, a query that triggers a full
-    // table filter on 2 columns, might populate 2 * 800 bloom index filter cache items (at most)
-    #[clap(
-        long = "cache-table-bloom-index-filter-count",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub table_bloom_index_filter_count: u64,
 
     /// Max bytes of cached bloom index filters used. Set it to 0 to disable it.
     // One bloom index filter per column of data block being indexed will be generated if necessary.
@@ -3342,14 +2990,6 @@ pub struct CacheConfig {
     )]
     pub table_bloom_index_filter_size: u64,
 
-    /// Max on-disk bytes of cached bloom index filters used. The default value of it is 0.
-    #[clap(
-        long = "disk-cache-table-bloom-index-data-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_table_bloom_index_data_size: u64,
-
     /// Max number of cached inverted index meta objects. Set it to 0 to disable it.
     #[clap(
         long = "cache-inverted-index-meta-count",
@@ -3357,14 +2997,6 @@ pub struct CacheConfig {
         default_value = "30000"
     )]
     pub inverted_index_meta_count: u64,
-
-    /// Max bytes of cached inverted index metadata on disk. Set it to 0 to disable it.
-    #[clap(
-        long = "disk-cache-inverted-index-meta-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_inverted_index_meta_size: u64,
 
     /// Max bytes of cached inverted-index term dictionaries and small fieldnorm/fast components
     /// in memory.
@@ -3375,16 +3007,6 @@ pub struct CacheConfig {
     )]
     pub inverted_index_lookup_size: u64,
 
-    /// Max bytes of cached inverted-index term dictionaries and small fieldnorm/fast components
-    /// on disk.
-    /// Set it to 0 to disable it.
-    #[clap(
-        long = "disk-cache-inverted-index-lookup-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_inverted_index_lookup_size: u64,
-
     /// Total memory budget for inverted-index payload caches: 75% for pages and 25% for
     /// complete postings/positions components.
     #[clap(
@@ -3394,14 +3016,6 @@ pub struct CacheConfig {
     )]
     pub inverted_index_payload_size: u64,
 
-    /// Max bytes of cached inverted-index payload pages on disk. Set it to 0 to disable it.
-    #[clap(
-        long = "disk-cache-inverted-index-payload-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_inverted_index_payload_size: u64,
-
     /// Max number of cached vector index meta objects. Set it to 0 to disable it.
     #[clap(
         long = "cache-vector-index-meta-count",
@@ -3409,14 +3023,6 @@ pub struct CacheConfig {
         default_value = "30000"
     )]
     pub vector_index_meta_count: u64,
-
-    /// Max bytes of cached vector index metadata on disk. Set it to 0 to disable it.
-    #[clap(
-        long = "disk-cache-vector-index-meta-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_vector_index_meta_size: u64,
 
     /// Max bytes of decoded vector indexes cached in memory, including retained search workspaces.
     /// Set it to 0 to disable retention when vector_index_filter_memory_ratio is also 0.
@@ -3437,14 +3043,6 @@ pub struct CacheConfig {
     )]
     pub vector_index_refine_size: u64,
 
-    /// Max bytes of cached vector index filters on disk. Set it to 0 to disable it.
-    #[clap(
-        long = "disk-cache-vector-index-data-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_vector_index_data_size: u64,
-
     /// Max percentage of memory for decoded vector indexes. A nonzero value overrides
     /// vector_index_filter_size; 0 uses the byte limit instead.
     #[clap(
@@ -3462,14 +3060,6 @@ pub struct CacheConfig {
     )]
     pub spatial_index_meta_count: u64,
 
-    /// Max bytes of cached spatial index metadata on disk. Set it to 0 to disable it.
-    #[clap(
-        long = "disk-cache-spatial-index-meta-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_spatial_index_meta_size: u64,
-
     /// Max bytes of cached spatial index filters used. Set it to 0 to disable it.
     #[clap(
         long = "cache-spatial-index-filter-size",
@@ -3477,14 +3067,6 @@ pub struct CacheConfig {
         default_value = "64424509440"
     )]
     pub spatial_index_filter_size: u64,
-
-    /// Max bytes of cached spatial index filters on disk. Set it to 0 to disable it.
-    #[clap(
-        long = "disk-cache-spatial-index-data-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_spatial_index_data_size: u64,
 
     /// Max percentage of in memory spatial index filter cache relative to whole memory. By default it is 0 (disabled).
     #[clap(
@@ -3501,14 +3083,6 @@ pub struct CacheConfig {
         default_value = "30000"
     )]
     pub virtual_column_meta_count: u64,
-
-    /// Max bytes of cached virtual column metadata on disk. Set it to 0 to disable it.
-    #[clap(
-        long = "disk-cache-virtual-column-meta-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub disk_cache_virtual_column_meta_size: u64,
 
     #[clap(
         long = "cache-table-prune-partitions-count",
@@ -3534,35 +3108,6 @@ pub struct CacheConfig {
         default_value_t
     )]
     pub data_cache_key_reload_policy: DiskCacheKeyReloadPolicy,
-
-    /// Max size of external cache population queue length
-    ///
-    /// the items being queued reference table column raw data, which are
-    /// un-deserialized and usually compressed (depends on table compression options).
-    ///
-    /// - please monitor the 'table_data_cache_population_pending_count' metric
-    ///   if it is too high, and takes too much memory, please consider decrease this value
-    ///
-    /// - please monitor the 'population_overflow_count' metric
-    ///   if it keeps increasing, and disk cache hits rate is not as expected. please consider
-    ///   increase this value.
-    ///
-    /// default value is 0, which means queue size will be adjusted automatically based on
-    /// number of CPU cores.
-    #[clap(
-        long = "cache-data-cache-population-queue-size",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub table_data_cache_population_queue_size: u32,
-
-    /// Bytes of data cache in-memory
-    #[clap(
-        long = "cache-data-cache-in-memory-bytes",
-        value_name = "VALUE",
-        default_value = "0"
-    )]
-    pub data_cache_in_memory_bytes: u64,
 
     /// Storage that hold the data caches
     #[clap(flatten)]
@@ -3659,11 +3204,6 @@ pub struct CacheConfig {
     /// `memory_cache_segment_block_metas`, off. Config file only: `[cache.kind_max_bytes]`.
     #[clap(skip)]
     pub kind_max_bytes: BTreeMap<String, u64>,
-
-    // ----- the following options/args are all deprecated               ----
-    /// Max number of cached table segment
-    #[clap(long = "cache-table-meta-segment-count", value_name = "VALUE")]
-    pub table_meta_segment_count: Option<u64>,
 }
 
 impl Default for CacheConfig {
@@ -3674,39 +3214,24 @@ impl Default for CacheConfig {
             enable_table_meta_cache: true,
             table_meta_snapshot_count: 256,
             table_meta_segment_bytes: 1073741824,
-            block_meta_count: 0,
             segment_block_metas_count: 0,
             table_meta_statistic_count: 256,
             segment_statistics_bytes: 1073741824,
-            enable_table_index_bloom: true,
             table_bloom_index_meta_count: 3000,
-            disk_cache_table_bloom_index_meta_size: 0,
             table_prune_partitions_count: 256,
-            table_bloom_index_filter_count: 0,
             table_bloom_index_filter_size: 2147483648,
-            disk_cache_table_bloom_index_data_size: 0,
             inverted_index_meta_count: 30000,
-            disk_cache_inverted_index_meta_size: 0,
             inverted_index_lookup_size: 8589934592,
-            disk_cache_inverted_index_lookup_size: 0,
             inverted_index_payload_size: 17179869184,
-            disk_cache_inverted_index_payload_size: 0,
             vector_index_meta_count: 30000,
-            disk_cache_vector_index_meta_size: 0,
             vector_index_filter_size: 64424509440,
             vector_index_refine_size: 34359738368,
-            disk_cache_vector_index_data_size: 0,
             vector_index_filter_memory_ratio: 0,
             spatial_index_meta_count: 30000,
-            disk_cache_spatial_index_meta_size: 0,
             spatial_index_filter_size: 64424509440,
-            disk_cache_spatial_index_data_size: 0,
             spatial_index_filter_memory_ratio: 0,
             virtual_column_meta_count: 30000,
-            disk_cache_virtual_column_meta_size: 0,
             data_cache_storage: CacheStorageTypeConfig::None,
-            table_data_cache_population_queue_size: 0,
-            data_cache_in_memory_bytes: 0,
             disk_cache_config: DiskCacheConfig::default(),
             data_cache_key_reload_policy: DiskCacheKeyReloadPolicy::Reset,
             table_data_deserialized_data_bytes: 0,
@@ -3718,9 +3243,6 @@ impl Default for CacheConfig {
             index_max_ratio: 40,
             data_max_ratio: 0,
             kind_max_bytes: BTreeMap::new(),
-
-            // ----- the following options/args are all deprecated               ----
-            table_meta_segment_count: None,
         }
     }
 }
@@ -3976,16 +3498,6 @@ pub struct SpillConfig {
     #[clap(long, value_name = "PERCENT", default_value = "60")]
     pub sort_spilling_disk_quota_ratio: u64,
 
-    /// Maximum percentage of the global local spill quota that materialized
-    /// CTE execution may use for one query.
-    #[clap(long, value_name = "PERCENT", default_value = "60")]
-    pub materialized_cte_spilling_disk_quota_ratio: u64,
-
-    /// Maximum percentage of the global local spill quota that window
-    /// partitioners may use for one query.
-    #[clap(long, value_name = "PERCENT", default_value = "60")]
-    pub window_partition_spilling_disk_quota_ratio: u64,
-
     /// Maximum percentage of the global local spill quota that HTTP
     /// result-set spilling may use for one query.
     /// TODO: keep 0 to avoid deleting local result-set spill dir before HTTP pagination finishes.
@@ -4057,8 +3569,6 @@ mod config_converters {
                 ..
             } = self;
 
-            meta.check_deprecated()?;
-
             let mut catalogs = input_catalogs;
             for catalog in catalogs.values() {
                 catalog.validate()?;
@@ -4129,16 +3639,11 @@ mod config_converters {
             .transpose()?;
 
         Ok(inner::SpillConfig {
-            local_writable_root: None,
             path: spill.spill_local_disk_path,
             reserved_disk_ratio: spill.spill_local_disk_reserved_space_percentage / 100.0,
             global_bytes_limit: spill.spill_local_disk_max_bytes,
             storage_params,
             sort_spilling_disk_quota_ratio: spill.sort_spilling_disk_quota_ratio,
-            materialized_cte_spilling_disk_quota_ratio: spill
-                .materialized_cte_spilling_disk_quota_ratio,
-            window_partition_spilling_disk_quota_ratio: spill
-                .window_partition_spilling_disk_quota_ratio,
             result_set_spilling_disk_quota_ratio: spill.result_set_spilling_disk_quota_ratio,
             buffer_pool_workers: spill.spill_buffer_pool_workers,
         })
@@ -4160,10 +3665,6 @@ mod config_converters {
                 spill_local_disk_max_bytes: value.global_bytes_limit,
                 storage,
                 sort_spilling_disk_quota_ratio: value.sort_spilling_disk_quota_ratio,
-                materialized_cte_spilling_disk_quota_ratio: value
-                    .materialized_cte_spilling_disk_quota_ratio,
-                window_partition_spilling_disk_quota_ratio: value
-                    .window_partition_spilling_disk_quota_ratio,
                 result_set_spilling_disk_quota_ratio: value.result_set_spilling_disk_quota_ratio,
                 spill_buffer_pool_workers: value.buffer_pool_workers,
             }
@@ -4511,20 +4012,6 @@ role_arn = "{FILE_ROLE_ARN}"
                 assert_eq!(cfg.storage.oss.oss_role_arn, "");
                 assert_eq!(cfg.storage.oss.oss_access_key_id, "");
                 assert_eq!(cfg.storage.oss.oss_access_key_secret, "");
-            },
-        );
-    }
-
-    #[test]
-    fn test_env_cache_enable_table_bloom_index_cache_compat() {
-        with_vars(
-            vec![
-                ("CACHE_ENABLE_TABLE_BLOOM_INDEX_CACHE", Some("false")),
-                ("CONFIG_FILE", None),
-            ],
-            || {
-                let cfg = Config::load_with_config_file("").unwrap();
-                assert!(!cfg.cache.enable_table_index_bloom);
             },
         );
     }

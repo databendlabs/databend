@@ -23,7 +23,7 @@ use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_version::BUILD_INFO;
-use databend_enterprise_fail_safe::FailSafeHandler;
+use databend_enterprise_features::fail_safe::FailSafeHandler;
 use databend_enterprise_query::fail_safe::RealFailSafeHandler;
 use databend_query::sessions::Session;
 use databend_query::sessions::TableContextTableAccess;

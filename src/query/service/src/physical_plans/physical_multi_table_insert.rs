@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -648,7 +647,6 @@ impl IPhysicalPlan for ChunkFillAndReorder {
                             let transform = TransformAsyncFunction::new(
                                 ctx.clone(),
                                 async_funcs.clone(),
-                                BTreeMap::new(),
                                 async_func_states.clone(),
                             )?;
                             Ok(ProcessorPtr::create(AsyncTransformer::create(

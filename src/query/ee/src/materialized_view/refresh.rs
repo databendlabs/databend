@@ -57,7 +57,7 @@ use databend_common_sql::record_materialized_view_schema_changed;
 use databend_common_sql::validate_materialized_view_source;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::ChangesDesc;
-use databend_enterprise_materialized_view::get_materialized_view_handler;
+use databend_enterprise_features::materialized_view::get_materialized_view_handler;
 use databend_meta_client::types::MatchSeq;
 use databend_query::interpreters::InsertInterpreter;
 use databend_query::interpreters::MutationInterpreter;

@@ -36,10 +36,6 @@
 // OpenDAL layers produce deeply nested async future types.
 #![recursion_limit = "256"]
 
-mod auth;
-pub use auth::RefreshableToken;
-pub use auth::TokenFile;
-
 mod azblob_presign;
 pub use azblob_presign::AzblobPresignOp;
 pub use azblob_presign::azblob_user_delegation_presign;
@@ -51,7 +47,6 @@ pub use config::EndpointPolicyScope;
 pub use config::EndpointUrlPolicy;
 pub use config::EndpointUrlPolicyConfig;
 pub use config::HistoryLogStorage;
-pub use config::ShareTableConfig;
 pub use config::StagePathTraversalPolicy;
 pub use config::StorageConfig;
 pub use config::StorageSecurityRegistry;
@@ -137,6 +132,11 @@ pub use unsupported_fs::init_unsupported_fs_operator;
 
 mod subdir_layer;
 pub use subdir_layer::SubdirLayer;
+
+mod storage_encryption;
+pub use storage_encryption::StorageEncryptionHandler;
+pub use storage_encryption::get_storage_encryption_handler;
+pub use storage_encryption::set_storage_encryption_handler;
 
 mod copy;
 mod merge;

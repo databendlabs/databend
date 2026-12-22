@@ -18,11 +18,11 @@ use std::fmt::Formatter;
 
 use databend_common_exception::ErrorCode;
 use http::StatusCode;
-use jwt_simple::prelude::Deserialize;
 use poem::IntoResponse;
 use poem::Response;
 use poem::error::ResponseError;
 use poem::web::Json;
+use serde::Deserialize;
 use serde::Serialize;
 use serde::de::StdError;
 

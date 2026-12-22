@@ -119,17 +119,6 @@ async fn test_lambda_udf_executes_nested_body_parameters() -> anyhow::Result<()>
     Ok(())
 }
 
-#[test]
-pub fn test_format_field_name() {
-    use databend_query::sql::executor::decode_field_name;
-    use databend_query::sql::executor::format_field_name;
-    let display_name = "column_name123名字".to_string();
-    let index = 12321;
-    let field_name = format_field_name(display_name.as_str(), index);
-    let (decoded_name, decoded_index) = decode_field_name(field_name.as_str()).unwrap();
-    assert!(decoded_name == display_name && decoded_index == index);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 pub async fn test_snapshot_consistency() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;

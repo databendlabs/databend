@@ -32,9 +32,9 @@ use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_resources_management::ResourcesManagement;
 use log::debug;
 
+use crate::ee_features::ResourcesManagement;
 use crate::meta_service_error;
 use crate::sessions::SessionContext;
 

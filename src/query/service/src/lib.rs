@@ -49,6 +49,7 @@ pub mod builtin;
 pub mod catalogs;
 pub mod clusters;
 pub mod databases;
+pub mod ee_features;
 pub mod history_tables;
 pub mod interpreters;
 pub mod locks;
@@ -60,6 +61,7 @@ pub mod share;
 pub mod spillers;
 pub mod stream;
 pub mod table_functions;
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_kits;
 
 mod global_services;

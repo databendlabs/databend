@@ -459,9 +459,6 @@ impl DefaultExprBinder {
                     AsyncFunctionArgument::AutoIncrement { .. } => {
                         unreachable!("expect AsyncFunctionArgument::SequenceFunction")
                     }
-                    AsyncFunctionArgument::DictGetFunction(_) => {
-                        unreachable!("expect AsyncFunctionArgument::SequenceFunction")
-                    }
                     AsyncFunctionArgument::Sleep | AsyncFunctionArgument::ReadFile(_) => {
                         unreachable!("expect AsyncFunctionArgument::SequenceFunction")
                     }

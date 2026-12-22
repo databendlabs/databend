@@ -1,7 +1,4 @@
 statement ok
-set enable_materialized_cte=1;
-
-statement ok
 set enable_auto_materialize_cte=1;
 
 statement ok

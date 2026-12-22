@@ -273,6 +273,9 @@ impl SharedStore {
         let mut steps = RECLAIM_STEPS;
         for pool in Pool::RECLAIM_ORDER {
             let store = self.pool(pool);
+            if store.usage().resident() == 0 {
+                continue;
+            }
             while steps > 0 {
                 let victims = store.reclaim_batch(store.next_cursor(), &mut steps);
                 // These entries were unheld when removed under their shard locks. Count only
@@ -412,16 +415,21 @@ impl KindStore for SharedStore {
     }
 
     fn shrink_for_pressure(&self, relieved: &dyn Fn() -> bool) -> ShrinkReport {
+        if self.pools.iter().all(|p| p.usage().resident() == 0) {
+            return ShrinkReport::default();
+        }
         let started = Instant::now();
         let report = self.reclaim(relieved);
-        let reclaims = &self.reclaims;
-        reclaims.count.fetch_add(1, Ordering::Relaxed);
-        reclaims
-            .freed_bytes
-            .fetch_add(report.freed as u64, Ordering::Relaxed);
-        reclaims
-            .millis
-            .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if report.evicted > 0 {
+            let reclaims = &self.reclaims;
+            reclaims.count.fetch_add(1, Ordering::Relaxed);
+            reclaims
+                .freed_bytes
+                .fetch_add(report.freed as u64, Ordering::Relaxed);
+            reclaims
+                .millis
+                .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
         report
     }
 

@@ -404,6 +404,42 @@ SELECT a FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY a + 1 NULLS FIRST
 NULL
 NULL
 
+# Another alias of the column stands for its item, which expands for the
+# keys of its SELECT: `k + 1` with `SELECT a AS k` is the key `a + 1` too.
+query II rowsort
+SELECT a AS k, count(*) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING k + 1 IS NOT NULL
+----
+NULL 1
+NULL 1
+
+query I
+SELECT a AS k FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY k + 1 NULLS FIRST, k
+----
+1
+2
+NULL
+NULL
+
+# Only the aliases of the SELECT of the keys expand. In a subquery, `a + 1`
+# over the item `t.a AS a` is the key `a + 1` of the enclosing SELECT, as `a`
+# is the column; `k + 1` over the item `t.a AS k` is `k` plus one, the key
+# `a` plus one.
+query III
+SELECT a, a + 1, (SELECT t.a AS a FROM u GROUP BY n HAVING a + 1 IS NOT NULL ORDER BY n LIMIT 1) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY 1, 2
+----
+1 NULL NULL
+2 NULL NULL
+NULL 2 NULL
+NULL 3 NULL
+
+query III
+SELECT a, a + 1, (SELECT t.a AS k FROM u GROUP BY n HAVING k + 1 IS NOT NULL ORDER BY n LIMIT 1) FROM t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY 1, 2
+----
+1 NULL 1
+2 NULL 2
+NULL 2 NULL
+NULL 3 NULL
+
 # A cast of the column, though named after it, or another item named like the
 # column, stands for the value of its item.
 query I rowsort

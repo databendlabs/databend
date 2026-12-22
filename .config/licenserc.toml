@@ -6,7 +6,6 @@ excludes = [
     "scripts",
     "docker",
     "tests",
-    "tools",
     "benchmark",
     "src/common/compress/tests",
     "src/meta/compat.py",
@@ -16,7 +15,6 @@ excludes = [
     "src/meta/binaries/meta/ee_main.rs",
     "src/meta/control/lua/lua_util.lua",
     "src/meta/control/lua/zipf_load_generator.lua",
-    "src/meta/ee",
     "src/query/ee",
     "src/bendsave",
     # hidden files
@@ -27,7 +25,6 @@ excludes = [
     ".github",
     ".venv",
     "target",
-    ".dockerignore",
     ".gitignore",
     ".gitattributes",
     ".editorconfig",

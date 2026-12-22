@@ -35,6 +35,7 @@ use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_expression::types::*;
 use databend_common_expression::with_column_view_iter;
+use databend_common_expression::with_decimal_mapped_type;
 use databend_common_expression::with_narrow_buffer;
 use databend_common_expression::with_number_mapped_type;
 use databend_common_hashtable::HashSet as TypedHashSet;
@@ -127,6 +128,10 @@ impl UniqBuilder {
             DataType::Date => Self::create_set::<TypedUniqSet<DateType>>(build),
             DataType::Timestamp => Self::create_set::<TypedUniqSet<TimestampType>>(build),
             DataType::String => Self::create_set::<StringUniqSet>(build),
+            DataType::Decimal(size) =>
+                with_decimal_mapped_type!(|DECIMAL| match size.data_kind() {
+                    DecimalDataKind::DECIMAL => Self::create_set::<DecimalUniqSet<DECIMAL>>(build),
+                }),
             _ => Self::create_set::<ScalarUniqSet>(build),
         })
     }
@@ -136,6 +141,7 @@ impl UniqBuilder {
     fn create_set<S: UniqSet>(
         build: DirectBuildContext<'_, impl Combinator>,
     ) -> Result<AggregateCallRef> {
+        let arg_type = build.args_type()[0].remove_nullable();
         let state =
             AggregateStateDescription::new(vec![AggrStateType::Custom(Layout::new::<S>())], vec![
                 S::serde_item(),
@@ -144,7 +150,7 @@ impl UniqBuilder {
         build.create(
             UInt64Type::data_type(),
             state,
-            MultiArgSkipNullEval::new(UniqEval::<S>(PhantomData)),
+            MultiArgSkipNullEval::new(UniqEval::<S>(arg_type, PhantomData)),
         )
     }
 }
@@ -156,7 +162,7 @@ pub(super) trait UniqSet: Send + Sync + 'static {
     fn len(&self) -> usize;
     fn serde_item() -> StateSerdeItem;
     fn merge(&mut self, rhs: &Self) -> bool;
-    fn serialize(&self, builder: &mut ColumnBuilder) -> Result<()>;
+    fn serialize(&self, data_type: &DataType, builder: &mut ColumnBuilder) -> Result<()>;
     fn merge_serialized(&mut self, value: ScalarRef<'_>) -> Result<bool>;
 
     type Type: AccessType;
@@ -236,7 +242,7 @@ where
         }
         changed
     }
-    fn serialize(&self, builder: &mut ColumnBuilder) -> Result<()> {
+    fn serialize(&self, _: &DataType, builder: &mut ColumnBuilder) -> Result<()> {
         let mut builder = ArrayType::<T>::downcast_builder(builder);
         for key in self.keys.iter() {
             builder.put_item(T::to_scalar_ref(key.key()));
@@ -289,7 +295,7 @@ impl UniqSet for StringUniqSet {
         }
         changed
     }
-    fn serialize(&self, builder: &mut ColumnBuilder) -> Result<()> {
+    fn serialize(&self, _: &DataType, builder: &mut ColumnBuilder) -> Result<()> {
         let builder = builder.as_binary_mut().unwrap();
         builder.data.write_uvarint(self.keys.len() as u64)?;
         for key in self.keys.iter() {
@@ -344,7 +350,7 @@ impl UniqSet for ScalarUniqSet {
         }
         changed
     }
-    fn serialize(&self, builder: &mut ColumnBuilder) -> Result<()> {
+    fn serialize(&self, _: &DataType, builder: &mut ColumnBuilder) -> Result<()> {
         let mut builder = ArrayType::<BinaryType>::downcast_builder(builder);
         for key in &self.keys {
             builder.put_item(&borsh::to_vec(std::slice::from_ref(key))?);
@@ -426,7 +432,7 @@ impl UniqSet for StringDistinctSet {
         }
         changed
     }
-    fn serialize(&self, builder: &mut ColumnBuilder) -> Result<()> {
+    fn serialize(&self, _: &DataType, builder: &mut ColumnBuilder) -> Result<()> {
         let mut builder = ArrayType::<BinaryType>::downcast_builder(builder);
         for key in self.keys.iter() {
             builder.put_item(key.key());
@@ -456,7 +462,117 @@ impl DistinctSet for StringDistinctSet {
     }
 }
 
-struct UniqEval<S>(PhantomData<fn() -> S>);
+pub(super) struct DecimalUniqSet<T: Decimal + HashtableKeyable> {
+    keys: TypedHashSet<T>,
+}
+
+fn decode_decimal_scalar<T: Decimal>(scalar: Scalar) -> Result<T> {
+    let Scalar::Decimal(dec) = scalar else {
+        return Err(ErrorCode::BadDataValueType(format!(
+            "Expected Decimal scalar in serialized uniq state, got {scalar:?}"
+        )));
+    };
+    if let Some(val) = T::try_downcast_scalar(&dec) {
+        return Ok(val);
+    }
+    let widened = match dec {
+        DecimalScalar::Decimal64(v, _) => Some(T::from_i64(v)),
+        DecimalScalar::Decimal128(v, _) => T::from_i128(v),
+        DecimalScalar::Decimal256(v, _) => i128::try_from(v.0).ok().and_then(T::from_i128),
+    };
+    widened
+        .filter(|&val| val >= T::DECIMAL_MIN && val <= T::DECIMAL_MAX)
+        .ok_or_else(|| {
+            ErrorCode::BadDataValueType(format!(
+                "Serialized Decimal scalar {dec:?} overflows target Decimal storage"
+            ))
+        })
+}
+
+impl<T> UniqSet for DecimalUniqSet<T>
+where T: Decimal + HashtableKeyable
+{
+    type Type = DecimalType<T>;
+
+    fn insert(&mut self, value: T) -> Result<bool> {
+        Ok(self.keys.set_insert(value).is_ok())
+    }
+
+    fn new() -> Self {
+        Self {
+            keys: TypedHashSet::with_capacity(4),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn serde_item() -> StateSerdeItem {
+        StateSerdeItem::DataType(ArrayType::<BinaryType>::data_type())
+    }
+
+    fn merge(&mut self, rhs: &Self) -> bool {
+        let mut changed = false;
+        for key in rhs.keys.iter() {
+            changed |= self.keys.set_insert(*key.key()).is_ok();
+        }
+        changed
+    }
+
+    fn serialize(&self, data_type: &DataType, builder: &mut ColumnBuilder) -> Result<()> {
+        let DataType::Decimal(size) = data_type.remove_nullable() else {
+            unreachable!()
+        };
+        let mut builder = ArrayType::<BinaryType>::downcast_builder(builder);
+        let mut buf = Vec::new();
+        for key in self.keys.iter() {
+            buf.clear();
+            let scalar = T::upcast_scalar(*key.key(), size);
+            <[Scalar] as BorshSerialize>::serialize(std::slice::from_ref(&scalar), &mut buf)?;
+            builder.put_item(&buf);
+        }
+        builder.commit_row();
+        Ok(())
+    }
+
+    fn merge_serialized(&mut self, value: ScalarRef<'_>) -> Result<bool> {
+        let mut changed = false;
+        let ScalarRef::Array(values) = value else {
+            unreachable!()
+        };
+        let values = BinaryType::try_downcast_column(&values).unwrap();
+        for mut bytes in BinaryType::iter_column(&values) {
+            let len = <u32 as BorshDeserialize>::deserialize_reader(&mut bytes)?;
+            if len != 1 {
+                return Err(ErrorCode::BadDataValueType(format!(
+                    "Expected single-element serialized Decimal uniq item, got length {len}"
+                )));
+            }
+            let scalar = <Scalar as BorshDeserialize>::deserialize_reader(&mut bytes)?;
+            let val = decode_decimal_scalar::<T>(scalar)?;
+            changed |= self.keys.set_insert(val).is_ok();
+        }
+        Ok(changed)
+    }
+}
+
+impl<T> DistinctSet for DecimalUniqSet<T>
+where T: Decimal + HashtableKeyable
+{
+    fn build_column(&self, data_type: &DataType) -> Result<Column> {
+        let DataType::Decimal(size) = data_type.remove_nullable() else {
+            unreachable!()
+        };
+        let mut values = Vec::with_capacity(self.keys.len());
+        for key in self.keys.iter() {
+            values.push(*key.key());
+        }
+        Ok(T::upcast_column(values.into(), size))
+    }
+}
+
+struct UniqEval<S>(DataType, PhantomData<fn() -> S>);
 impl<S: UniqSet> AggregateEval for UniqEval<S> {
     fn init_state(&self, state: AggrState<'_>) {
         state.write(S::new);
@@ -490,9 +606,9 @@ impl<S: UniqSet> AggregateEval for UniqEval<S> {
     }
 
     fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
-        input
-            .states
-            .try_for_each_state::<S>(None, |state| state.serialize(&mut input.builders[0]))
+        input.states.try_for_each_state::<S>(None, |state| {
+            state.serialize(&self.0, &mut input.builders[0])
+        })
     }
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
         input.try_for_each_state::<S>(|state, row| {
@@ -535,10 +651,10 @@ mod tests {
         assert_eq!(set.len(), expected);
         let field = match S::serde_item() {
             StateSerdeItem::DataType(ty) => ty,
-            _ => unreachable!(),
+            StateSerdeItem::Binary(_) => DataType::Binary,
         };
         let mut builder = ColumnBuilder::with_capacity(&field, 1);
-        set.serialize(&mut builder)?;
+        set.serialize(&data_type, &mut builder)?;
         let mut restored = S::new();
         let serialized = builder.build_scalar();
         assert!(restored.merge_serialized(serialized.as_ref())?);
@@ -613,5 +729,103 @@ mod tests {
             ]),
             2,
         )
+    }
+
+    #[test]
+    fn decimal_distinct_and_persisted_state_round_trip() -> Result<()> {
+        use databend_common_expression::types::decimal::Decimal;
+        use databend_common_expression::types::i256;
+
+        let s64 = DecimalSize::new_unchecked(18, 2);
+        let col64 = <i64 as Decimal>::upcast_column(
+            vec![0i64, -100, 100, -100, i64::MAX, i64::MIN].into(),
+            s64,
+        );
+        round_trip::<DecimalUniqSet<i64>>(col64.clone(), 5)?;
+
+        let s128 = DecimalSize::new_unchecked(38, 0);
+        let col128 = <i128 as Decimal>::upcast_column(
+            vec![
+                0i128,
+                -42,
+                42,
+                42,
+                <i128 as Decimal>::DECIMAL_MAX,
+                <i128 as Decimal>::DECIMAL_MIN,
+            ]
+            .into(),
+            s128,
+        );
+        round_trip::<DecimalUniqSet<i128>>(col128.clone(), 5)?;
+
+        let s256 = DecimalSize::new_unchecked(76, 4);
+        let col256 = <i256 as Decimal>::upcast_column(
+            vec![
+                i256::ZERO,
+                i256::MINUS_ONE,
+                i256::ONE,
+                i256::MINUS_ONE,
+                <i256 as Decimal>::DECIMAL_MAX,
+                <i256 as Decimal>::DECIMAL_MIN,
+            ]
+            .into(),
+            s256,
+        );
+        round_trip::<DecimalUniqSet<i256>>(col256.clone(), 5)?;
+
+        // Validity bitmap filtering skips masked-out elements.
+        let validity: Bitmap = vec![true, false, true, true, false, false].into();
+        let mut masked_set = DecimalUniqSet::<i128>::new();
+        assert!(masked_set.add_batch(&BlockEntry::from(col128.clone()), Some(&validity))?);
+        assert_eq!(masked_set.len(), 2); // {0, 42}
+
+        // Wire format stays bidirectionally compatible with `ScalarUniqSet` across all routes
+        // (`uniq`, `uniq_state`, `uniq_merge`, `count(distinct)`, `sum(distinct)`, compaction).
+        fn assert_persisted_compat<T>(
+            col: Column,
+            size: DecimalSize,
+            expected: usize,
+        ) -> Result<()>
+        where
+            T: Decimal + HashtableKeyable,
+        {
+            let data_type = DataType::Decimal(size);
+            let entry = BlockEntry::from(col);
+            let mut legacy = ScalarUniqSet::new();
+            legacy.add_batch(&entry, None)?;
+            let field = match ScalarUniqSet::serde_item() {
+                StateSerdeItem::DataType(ty) => ty,
+                _ => unreachable!(),
+            };
+            let mut legacy_builder = ColumnBuilder::with_capacity(&field, 1);
+            legacy.serialize(&data_type, &mut legacy_builder)?;
+            let legacy_wire = legacy_builder.build_scalar();
+
+            let mut compact = DecimalUniqSet::<T>::new();
+            assert!(compact.merge_serialized(legacy_wire.as_ref())?);
+            assert!(!compact.merge_serialized(legacy_wire.as_ref())?);
+            assert_eq!(compact.len(), expected);
+
+            let mut compact_builder = ColumnBuilder::with_capacity(&field, 1);
+            compact.serialize(&data_type, &mut compact_builder)?;
+            let compact_wire = compact_builder.build_scalar();
+            let mut restored_legacy = ScalarUniqSet::new();
+            assert!(restored_legacy.merge_serialized(compact_wire.as_ref())?);
+            assert_eq!(restored_legacy.len(), expected);
+            Ok(())
+        }
+
+        assert_persisted_compat::<i64>(col64, s64, 5)?;
+        assert_persisted_compat::<i128>(col128, s128, 5)?;
+        assert_persisted_compat::<i256>(col256, s256, 5)?;
+
+        // Legacy cross-variant Decimal128 scalar persisted for precision <= 18 merges into DecimalUniqSet<i64>.
+        let cross_variant = Scalar::Decimal(DecimalScalar::Decimal128(12345, s64));
+        let cross_variant_bytes = borsh::to_vec(std::slice::from_ref(&cross_variant))?;
+        let cross_variant_wire = Scalar::Array(BinaryType::from_data(vec![cross_variant_bytes]));
+        let mut set64 = DecimalUniqSet::<i64>::new();
+        assert!(set64.merge_serialized(cross_variant_wire.as_ref())?);
+        assert_eq!(set64.len(), 1);
+        Ok(())
     }
 }

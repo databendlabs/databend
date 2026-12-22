@@ -833,10 +833,6 @@ SELECT * from s;"#,
         r#"VACUUM DROPPED OBJECTS FROM db;"#,
         r#"VACUUM TEMPORARY FILES RETAIN 7 DAYS LIMIT 10;"#,
         r#"ATTACH TABLE db.attached (c1, c2) 's3://testbucket/data/' CONNECTION=(aws_key_id='minioadmin' aws_secret_key='minioadmin' endpoint_url='http://127.0.0.1:9900');"#,
-        r#"CREATE DICTIONARY IF NOT EXISTS db.dict1 (id int, name string) PRIMARY KEY id SOURCE(mysql(host='127.0.0.1' port='3306')) COMMENT 'test dictionary';"#,
-        r#"SHOW CREATE DICTIONARY db.dict1;"#,
-        r#"DROP DICTIONARY IF EXISTS db.dict1;"#,
-        r#"RENAME DICTIONARY IF EXISTS db.dict1 TO db.dict2;"#,
         r#"REFRESH INVERTED INDEX idx2 ON db.t LIMIT 5;"#,
         r#"REFRESH VIRTUAL COLUMN FOR db.t WHERE c1 > 0 LIMIT 5 OVERWRITE;"#,
         r#"REFRESH LINEAGE FOR ALL VIEWS;"#,
@@ -1405,7 +1401,6 @@ SELECT * from s;"#,
         r#"SHOW CONNECTIONS;"#,
         r#"SHOW LOCKS IN ACCOUNT"#,
         r#"SHOW STATISTICS FROM TABLE test_db.test"#,
-        r#"SHOW DICTIONARIES FROM db LIKE 'dict%'"#,
         r#"DROP INVERTED INDEX IF EXISTS idx2 ON test_db.test"#,
         r#"SHOW VIRTUAL COLUMNS FROM test FROM test_db LIKE 'v%'"#,
         // pipes
@@ -1514,15 +1509,6 @@ SELECT * from s;"#,
             )
             select * from abc;
         "#,
-        // dictionary
-        r#"CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary
-            (
-                user_name String,
-                age Int16
-            )
-            PRIMARY KEY username
-            SOURCE (mysql(host='localhost' username='root' password='1234'))
-            COMMENT 'This is a comment';"#,
         // Stored Procedure
         r#"describe PROCEDURE p1()"#,
         r#"describe PROCEDURE p1(string, timestamp)"#,
@@ -1745,20 +1731,6 @@ fn test_statement_error() {
         r#"drop table IDENTIFIER(a)"#,
         r#"drop table IDENTIFIER(:a)"#,
         r#"SHOW GRANTS ON task t1;"#,
-        // dictionary
-        r#"CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary
-            (
-                user_name String,
-                age Int16
-            );"#,
-        r#"CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary
-        (
-            user_name tuple(),
-            age Int16
-        )
-        PRIMARY KEY username
-        SOURCE ()
-        COMMENT 'This is a comment';"#,
         // Stored Procedure
         r#"desc procedure p1"#,
         r#"desc procedure p1(array, c int)"#,

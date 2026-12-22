@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod block_format;
 pub mod condition_cache;
 mod fuse_rows_fetcher;
 pub mod fuse_source;
