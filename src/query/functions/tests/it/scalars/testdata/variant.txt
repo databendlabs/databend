@@ -148,6 +148,24 @@ output domain  : Undefined
 output         : 'null'
 
 
+ast            : parse_json('undefined')
+raw expr       : parse_json('undefined')
+checked expr   : CAST<String>("undefined" AS Variant)
+optimized expr : 0x2000000000000000
+output type    : Variant
+output domain  : Undefined
+output         : 'null'
+
+
+ast            : parse_json('inf')
+raw expr       : parse_json('inf')
+checked expr   : CAST<String>("inf" AS Variant)
+optimized expr : 0x200000002000000120
+output type    : Variant
+output domain  : Undefined
+output         : 'null'
+
+
 ast            : parse_json('+10')
 raw expr       : parse_json('+10')
 checked expr   : CAST<String>("+10" AS Variant)
@@ -227,6 +245,15 @@ optimized expr : 0x8000000420000002200000020000000020000002500150025004
 output type    : Variant
 output domain  : Undefined
 output         : '[1,2,null,4]'
+
+
+ast            : parse_json('{"a":1,}')
+raw expr       : parse_json('{"a":1,}')
+checked expr   : CAST<String>("{\"a\":1,}" AS Variant)
+optimized expr : 0x400000011000000120000002615001
+output type    : Variant
+output domain  : Undefined
+output         : '{"a":1}'
 
 
 ast            : parse_json('{ key :"val", key123_$测试 :"val" }')
