@@ -24,6 +24,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -781,6 +782,8 @@ struct RouteState<K: RouteKey> {
     null_seen: Arc<AtomicBool>,
     /// The groups of rows of a NULL key: they count 0 if they have no other key.
     null_groups: Mutex<Vec<u64>>,
+    outputs: Vec<CountDistinctOutput>,
+    rows: Arc<[AtomicU64]>,
     /// `None` if the streams do not spill.
     spill: Option<SpillContext>,
     /// The files of the streams that spilled, stored once they end.
@@ -1013,6 +1016,17 @@ impl<K: RouteKey> AccumulatingTransform for Route<K> {
     const NAME: &'static str = "CountDistinctRoute";
 
     fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
+        for (output, rows) in self.state.outputs.iter().zip(self.state.rows.iter()) {
+            let CountDistinctOutput::Rows(column) = output else {
+                continue;
+            };
+            let nulls = match column.map(|column| data.get_by_offset(column).to_column()) {
+                Some(Column::Nullable(column)) => column.validity().null_count(),
+                Some(Column::Null { len }) => len,
+                _ => 0,
+            };
+            rows.fetch_add((data.num_rows() - nulls) as u64, Ordering::Release);
+        }
         let column = data.get_by_offset(self.key).to_column().decode_owned();
         let (column, validity) = split_nullable(&column);
         let validity = validity.filter(|validity| validity.null_count() > 0);
@@ -1271,6 +1285,13 @@ impl<K: RouteKey> AccumulatingTransform for Build<K> {
     }
 }
 
+/// `Rows` is `count(*)`, or `count(x)` of the column `x`. Only without group keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountDistinctOutput {
+    Distinct,
+    Rows(Option<usize>),
+}
+
 /// How [`build_count_distinct_pipeline`] counts.
 pub struct CountDistinctPipeline {
     /// The offset of the counted key in the input.
@@ -1283,6 +1304,7 @@ pub struct CountDistinctPipeline {
     pub layout: GroupLayout,
     /// Whether a NULL key counts as one value. Only without group keys.
     pub count_null: bool,
+    pub outputs: Vec<CountDistinctOutput>,
     /// The estimated keys, or pairs of group and key, to choose the number of buckets.
     pub estimated_keys: f64,
     pub max_threads: usize,
@@ -1332,6 +1354,8 @@ fn build<K: RouteKey>(pipeline: &mut Pipeline, plan: CountDistinctPipeline) -> R
         next_bucket: AtomicUsize::new(0),
         null_seen: Arc::new(AtomicBool::new(false)),
         null_groups: Mutex::new(vec![]),
+        rows: plan.outputs.iter().map(|_| AtomicU64::new(0)).collect(),
+        outputs: plan.outputs.clone(),
         spill: SpillContext::try_create::<K>(plan.ctx.clone(), streams)?,
         spilled: Mutex::new(vec![]),
     });
@@ -1396,7 +1420,11 @@ fn build<K: RouteKey>(pipeline: &mut Pipeline, plan: CountDistinctPipeline) -> R
         Ok(ProcessorPtr::create(AccumulatingTransformer::create(
             input,
             output,
-            CountDistinctSum::create(plan.count_null.then(|| state.null_seen.clone())),
+            CountDistinctSum::create(
+                plan.count_null.then(|| state.null_seen.clone()),
+                plan.outputs.clone(),
+                state.rows.clone(),
+            ),
         )))
     })
 }
@@ -1484,13 +1512,21 @@ impl AccumulatingTransform for CountDistinctCombine {
 pub struct CountDistinctSum {
     count: u64,
     null_seen: Option<Arc<AtomicBool>>,
+    outputs: Vec<CountDistinctOutput>,
+    rows: Arc<[AtomicU64]>,
 }
 
 impl CountDistinctSum {
-    pub fn create(null_seen: Option<Arc<AtomicBool>>) -> Self {
+    pub fn create(
+        null_seen: Option<Arc<AtomicBool>>,
+        outputs: Vec<CountDistinctOutput>,
+        rows: Arc<[AtomicU64]>,
+    ) -> Self {
         CountDistinctSum {
             count: 0,
             null_seen,
+            outputs,
+            rows,
         }
     }
 }
@@ -1512,9 +1548,15 @@ impl AccumulatingTransform for CountDistinctSum {
             .null_seen
             .as_ref()
             .is_some_and(|null_seen| null_seen.load(Ordering::Acquire));
-        Ok(vec![DataBlock::new_from_columns(vec![
-            UInt64Type::from_data(vec![self.count + null as u64]),
-        ])])
+        let distinct = self.count + null as u64;
+        let columns = self.outputs.iter().zip(self.rows.iter());
+        let columns = columns.map(|(output, rows)| {
+            UInt64Type::from_data(vec![match output {
+                CountDistinctOutput::Distinct => distinct,
+                CountDistinctOutput::Rows(_) => rows.load(Ordering::Acquire),
+            }])
+        });
+        Ok(vec![DataBlock::new_from_columns(columns.collect())])
     }
 }
 
