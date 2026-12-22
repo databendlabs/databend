@@ -51,6 +51,40 @@ $$;
 ----
 24
 
+# A name in the stored policy body, such as a lambda parameter, is no script
+# name either.
+statement ok
+CREATE TABLE t_lambda(id INT, region STRING)
+
+statement ok
+INSERT INTO t_lambda VALUES (1, 'APAC'), (2, 'EMEA'), (3, 'APAC')
+
+statement ok
+DROP ROW ACCESS POLICY IF EXISTS p_script_names_lambda
+
+statement ok
+CREATE ROW ACCESS POLICY p_script_names_lambda AS (region STRING) RETURNS BOOLEAN -> array_to_string(array_transform([region], x -> x), ',') = 'APAC'
+
+statement ok
+ALTER TABLE t_lambda ADD ROW ACCESS POLICY p_script_names_lambda ON (region)
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT count(*) FROM t_lambda) * 10 + (SELECT x);
+    RETURN y;
+END;
+$$;
+----
+120
+
+statement ok
+ALTER TABLE t_lambda DROP ROW ACCESS POLICY p_script_names_lambda
+
+statement ok
+DROP ROW ACCESS POLICY p_script_names_lambda
+
 statement ok
 ALTER TABLE t DROP ROW ACCESS POLICY p_script_names
 
