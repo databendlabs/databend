@@ -291,7 +291,7 @@ impl MaterializedViewRewriter {
                 // unquoted one is normalized like any other unquoted identifier.
                 SelectTarget::AliasedExpr {
                     alias: Some(alias), ..
-                } => Ok(normalize_identifier(alias, &self.name_resolution_ctx).name),
+                } => Ok(normalize_identifier(alias, self.name_resolution_ctx).name),
                 SelectTarget::AliasedExpr { expr, alias: None } => match expr.as_ref() {
                     Expr::ColumnRef {
                         column:
@@ -300,7 +300,7 @@ impl MaterializedViewRewriter {
                                 ..
                             },
                         ..
-                    } => Ok(normalize_identifier(column, &self.name_resolution_ctx).name),
+                    } => Ok(normalize_identifier(column, self.name_resolution_ctx).name),
                     Expr::ColumnRef { column, .. } => Ok(column.column.name().to_string()),
                     _ => Err(ErrorCode::SemanticError(
                         "materialized view SELECT expressions must have aliases when no column list is specified"

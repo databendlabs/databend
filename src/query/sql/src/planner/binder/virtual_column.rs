@@ -110,7 +110,7 @@ impl Binder {
         let catalog_name = match catalog {
             None => self.ctx.get_current_catalog(),
             Some(ident) => {
-                let catalog = normalize_identifier(ident, &self.name_resolution_ctx).name;
+                let catalog = normalize_identifier(ident, self.name_resolution_ctx).name;
                 self.ctx.get_catalog(&catalog).await?;
                 catalog
             }
@@ -119,7 +119,7 @@ impl Binder {
         let database = match database {
             None => self.ctx.get_current_database(),
             Some(ident) => {
-                let database = normalize_identifier(ident, &self.name_resolution_ctx).name;
+                let database = normalize_identifier(ident, self.name_resolution_ctx).name;
                 catalog
                     .get_database(&self.ctx.get_tenant(), &database)
                     .await?;
@@ -137,7 +137,7 @@ impl Binder {
 
         select_builder.with_filter(format!("database = {}", QuotedString(&database, '\'')));
         if let Some(table) = table {
-            let table = normalize_identifier(table, &self.name_resolution_ctx).name;
+            let table = normalize_identifier(table, self.name_resolution_ctx).name;
             select_builder.with_filter(format!("table = {}", QuotedString(table, '\'')));
         }
 
@@ -225,7 +225,7 @@ impl Binder {
                         column: ColumnID::Name(ident),
                     },
                 ..
-            } => normalize_identifier(ident, &self.name_resolution_ctx).name,
+            } => normalize_identifier(ident, self.name_resolution_ctx).name,
             _ => {
                 return Ok(None);
             }
@@ -322,7 +322,7 @@ impl Binder {
             unqualified_cte_name: None,
             requirements: HashMap::new(),
             next_id: 0,
-            name_resolution_ctx: self.name_resolution_ctx.clone(),
+            name_resolution_ctx: self.name_resolution_ctx,
             cte_resolution: self.definition_scope.cte_resolution(),
         };
 
@@ -335,7 +335,7 @@ impl Binder {
                 &materialized_ctes[..visible_materialized_cte_count],
                 &mut rewriter,
                 &mut consumer_cte.query.body,
-                self.name_resolution_ctx.clone(),
+                self.name_resolution_ctx,
             );
         }
 
@@ -343,7 +343,7 @@ impl Binder {
             &materialized_ctes,
             &mut rewriter,
             body,
-            self.name_resolution_ctx.clone(),
+            self.name_resolution_ctx,
         );
 
         if rewriter.requirements.is_empty() {
@@ -352,7 +352,7 @@ impl Binder {
 
         let mut virtual_column_outputs = HashMap::new();
         for cte in &mut with.ctes {
-            let cte_name = normalize_identifier(&cte.alias.name, &self.name_resolution_ctx).name;
+            let cte_name = normalize_identifier(&cte.alias.name, self.name_resolution_ctx).name;
             let Some(requirements) = rewriter.requirements.remove(&cte_name) else {
                 continue;
             };
@@ -479,7 +479,7 @@ impl Binder {
                     rewriter,
                     cte_names,
                     &mut set_op.left,
-                    name_resolution_ctx.clone(),
+                    name_resolution_ctx,
                 );
                 let right = Self::rewrite_materialized_cte_set_expr(
                     rewriter,
@@ -546,7 +546,7 @@ impl Visitor for MaterializedCteAliasCollector<'_> {
         match table_ref {
             TableReference::Table { table, alias, .. } => {
                 self.source_count += 1;
-                let table_name = normalize_identifier(&table.table, &self.name_resolution_ctx).name;
+                let table_name = normalize_identifier(&table.table, self.name_resolution_ctx).name;
                 if self
                     .cte_resolution
                     .may_reference_cte(table.database.is_some())
@@ -555,7 +555,7 @@ impl Visitor for MaterializedCteAliasCollector<'_> {
                     let alias_name = alias
                         .as_ref()
                         .map(|alias| {
-                            normalize_identifier(&alias.name, &self.name_resolution_ctx).name
+                            normalize_identifier(&alias.name, self.name_resolution_ctx).name
                         })
                         .unwrap_or_else(|| table_name.clone());
                     self.aliases.insert(alias_name, table_name);
@@ -653,7 +653,7 @@ impl VisitorMut for MaterializedCteVirtualColumnRewriter {
             return Ok(VisitControl::Continue);
         }
 
-        let column_name = normalize_column_id(&column.column, &self.name_resolution_ctx);
+        let column_name = normalize_column_id(&column.column, self.name_resolution_ctx);
         let Some(cte_name) = self.resolve_cte_name(&column, &column_name) else {
             return Ok(VisitControl::Continue);
         };
@@ -744,7 +744,7 @@ impl MaterializedCteVirtualColumnRewriter {
 
     fn resolve_cte_name(&self, column: &ColumnRef, column_name: &str) -> Option<String> {
         if let Some(table) = &column.table {
-            let table_name = normalize_identifier(table, &self.name_resolution_ctx).name;
+            let table_name = normalize_identifier(table, self.name_resolution_ctx).name;
             return self.table_aliases.get(&table_name).cloned();
         }
 
@@ -754,10 +754,7 @@ impl MaterializedCteVirtualColumnRewriter {
     }
 }
 
-fn normalize_column_id(
-    column_id: &ColumnID,
-    name_resolution_ctx: &NameResolutionContext,
-) -> String {
+fn normalize_column_id(column_id: &ColumnID, name_resolution_ctx: NameResolutionContext) -> String {
     match column_id {
         ColumnID::Name(ident) => normalize_identifier(ident, name_resolution_ctx).name,
         ColumnID::Position(pos) => pos.name(),

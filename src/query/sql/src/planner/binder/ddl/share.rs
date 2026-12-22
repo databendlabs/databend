@@ -55,7 +55,7 @@ impl Binder {
             connection: stmt
                 .connection
                 .as_ref()
-                .map(|connection| normalize_identifier(connection, &self.name_resolution_ctx).name),
+                .map(|connection| normalize_identifier(connection, self.name_resolution_ctx).name),
             comment: stmt.comment.clone(),
         })))
     }
@@ -97,7 +97,7 @@ impl Binder {
                         .as_ref()
                         .map(|accounts| self.normalize_account_names(accounts)),
                     connection: connection.as_ref().map(|connection| {
-                        normalize_identifier(connection, &self.name_resolution_ctx).name
+                        normalize_identifier(connection, self.name_resolution_ctx).name
                     }),
                     comment: comment.clone(),
                 }
@@ -173,19 +173,19 @@ impl Binder {
                 .name
                 .tenant
                 .as_ref()
-                .map(|tenant| normalize_identifier(tenant, &self.name_resolution_ctx).name),
+                .map(|tenant| normalize_identifier(tenant, self.name_resolution_ctx).name),
             share: self.normalize_share_name(&stmt.name.share),
         })))
     }
 
     fn normalize_share_name(&self, name: &Identifier) -> String {
-        normalize_identifier(name, &self.name_resolution_ctx).name
+        normalize_identifier(name, self.name_resolution_ctx).name
     }
 
     fn normalize_account_names(&self, names: &[Identifier]) -> Vec<String> {
         names
             .iter()
-            .map(|name| normalize_identifier(name, &self.name_resolution_ctx).name)
+            .map(|name| normalize_identifier(name, self.name_resolution_ctx).name)
             .collect()
     }
 
@@ -210,13 +210,13 @@ impl Binder {
     fn bind_share_object(&self, object: &ShareGrantObjectName) -> ShareGrantObject {
         match object {
             ShareGrantObjectName::Database(database) => ShareGrantObject::Database {
-                database: normalize_identifier(database, &self.name_resolution_ctx).name,
+                database: normalize_identifier(database, self.name_resolution_ctx).name,
             },
             ShareGrantObjectName::Table(database, table) => ShareGrantObject::Table {
                 database: database
                     .as_ref()
-                    .map(|database| normalize_identifier(database, &self.name_resolution_ctx).name),
-                table: normalize_identifier(table, &self.name_resolution_ctx).name,
+                    .map(|database| normalize_identifier(database, self.name_resolution_ctx).name),
+                table: normalize_identifier(table, self.name_resolution_ctx).name,
             },
         }
     }

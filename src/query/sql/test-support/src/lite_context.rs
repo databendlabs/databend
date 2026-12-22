@@ -1412,7 +1412,7 @@ impl LiteTableContext {
             } => {
                 let name_resolution_ctx =
                     NameResolutionContext::try_from(self.get_settings().as_ref())?;
-                let udf_name = normalize_identifier(udf_name, &name_resolution_ctx).to_string();
+                let udf_name = normalize_identifier(udf_name, name_resolution_ctx).to_string();
                 UserApiProvider::instance()
                     .drop_udf(&self.tenant, &udf_name, *if_exists)
                     .await??;
@@ -1438,9 +1438,9 @@ impl LiteTableContext {
                 let database = stmt
                     .database
                     .as_ref()
-                    .map(|ident| normalize_identifier(ident, &name_resolution_ctx).name)
+                    .map(|ident| normalize_identifier(ident, name_resolution_ctx).name)
                     .unwrap_or_else(|| self.current_database.clone());
-                let table_name = normalize_identifier(&stmt.table, &name_resolution_ctx).name;
+                let table_name = normalize_identifier(&stmt.table, name_resolution_ctx).name;
                 let not_null = !self.get_settings().get_ddl_column_type_nullable()?;
                 let mut table_stats = table_stats;
                 let mut column_stats = column_stats;
@@ -1449,8 +1449,7 @@ impl LiteTableContext {
                     Some(CreateTableSource::Columns { columns, .. }) => columns
                         .into_iter()
                         .map(|column| {
-                            let name =
-                                normalize_identifier(&column.name, &name_resolution_ctx).name;
+                            let name = normalize_identifier(&column.name, name_resolution_ctx).name;
                             let data_type = resolve_type_name(&column.data_type, not_null)?;
                             let mut field = TableField::new(&name, data_type);
                             match column.expr {

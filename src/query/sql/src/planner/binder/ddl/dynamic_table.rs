@@ -163,7 +163,7 @@ impl Binder {
         let mut canonical_query: Query = as_query.as_ref().clone();
         canonical_query.walk_mut(&mut ViewRewriter::new(
             self.ctx.get_current_database(),
-            self.name_resolution_ctx.clone(),
+            self.name_resolution_ctx,
         ))?;
         let select_plan = self.as_query_plan(&canonical_query).await?;
         let bind_context = select_plan.bind_context().unwrap();

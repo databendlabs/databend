@@ -74,7 +74,7 @@ impl<'a> CoreExprArena<'a> {
     pub(super) fn new(
         ast_pool: &'a AstPool,
         week_start: u64,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Self {
         Self::with_aggregate_function_registry(
             ast_pool,
@@ -89,7 +89,7 @@ impl<'a> CoreExprArena<'a> {
     pub(crate) fn for_adapter<A: TypeCheckAdapter>(
         ast_pool: &'a AstPool,
         adapter: &A,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Result<Self> {
         Ok(Self::with_aggregate_function_registry(
             ast_pool,
@@ -103,7 +103,7 @@ impl<'a> CoreExprArena<'a> {
         ast_pool: &'a AstPool,
         week_start: u64,
         aggregate_function_registry: &'static AggregateRegistry,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Self {
         Self {
             ast_pool,
@@ -114,7 +114,7 @@ impl<'a> CoreExprArena<'a> {
             reads_session_context: false,
             context_deps: ContextDeps::EMPTY,
             aggregate_function_registry,
-            name_resolution_ctx: name_resolution_ctx.clone(),
+            name_resolution_ctx,
             script_var_ref_calls: Vec::new(),
             script_var_values: HashMap::new(),
         }
@@ -973,14 +973,14 @@ mod tests {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
         let ast_pool = AstPool::new();
-        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
+        let mut arena = CoreExprArena::new(&ast_pool, 0, NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
         check(&arena, root);
     }
 
     fn assert_expr_lowers_to(expr: &Expr, check: impl FnOnce(&CoreExprArena<'_>, CoreExprId)) {
         let ast_pool = AstPool::new();
-        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
+        let mut arena = CoreExprArena::new(&ast_pool, 0, NameResolutionContext::default());
         let root = arena.lower_ast_expr(expr).unwrap();
         check(&arena, root);
     }
@@ -989,7 +989,7 @@ mod tests {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
         let ast_pool = AstPool::new();
-        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
+        let mut arena = CoreExprArena::new(&ast_pool, 0, NameResolutionContext::default());
         let err = match arena.lower_ast_expr(&expr) {
             Ok(_) => panic!("expected lower to fail for `{sql}`"),
             Err(err) => err,

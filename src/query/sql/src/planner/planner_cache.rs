@@ -135,13 +135,13 @@ impl Planner {
         }
 
         let visitor =
-            self.visit_table_refs(stmt, &DefinitionScope::session(), &name_resolution_ctx)?;
+            self.visit_table_refs(stmt, &DefinitionScope::session(), name_resolution_ctx)?;
         if visitor.cache_miss {
             return Ok(None);
         }
         let has_cte = !visitor.cte_names.is_empty();
         let Some(read_tables) = self
-            .resolve_read_tables(visitor.table_names, &name_resolution_ctx)
+            .resolve_read_tables(visitor.table_names, name_resolution_ctx)
             .await
         else {
             return Ok(None);
@@ -165,7 +165,7 @@ impl Planner {
         let params = if has_cte || !matches!(stmt, Statement::Query(_)) {
             None
         } else {
-            LiteralParams::extract(stmt, self.ctx.clone(), &name_resolution_ctx, &func_ctx)
+            LiteralParams::extract(stmt, self.ctx.clone(), name_resolution_ctx, &func_ctx)
         };
         let key_of = |stmt: &dyn Display| {
             self.planner_cache_key_for_stmt(
@@ -204,7 +204,7 @@ impl Planner {
         &self,
         stmt: &Statement,
         scope: &DefinitionScope,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Result<TableRefVisitor> {
         let mut visitor = TableRefVisitor {
             default_namespace: scope.namespace().cloned().unwrap_or_else(|| {
@@ -215,7 +215,7 @@ impl Planner {
             }),
             cte_resolution: scope.cte_resolution(),
             dialect: self.ctx.get_settings().get_sql_dialect()?,
-            name_resolution_ctx: name_resolution_ctx.clone(),
+            name_resolution_ctx,
             table_names: vec![],
             cte_names: HashSet::new(),
             cache_miss: false,
@@ -230,7 +230,7 @@ impl Planner {
     async fn resolve_read_tables(
         &self,
         table_names: Vec<TableName>,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Option<ReadTables> {
         let mut read_tables = ReadTables {
             table_snapshots: Vec::with_capacity(table_names.len()),
@@ -284,7 +284,7 @@ impl Planner {
     fn visit_view(
         &self,
         view: &dyn Table,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Option<TableRefVisitor> {
         let tokens = tokenize_sql(view.options().get(QUERY)?).ok()?;
         let dialect = self.ctx.get_settings().get_sql_dialect().ok()?;
@@ -740,7 +740,7 @@ impl From<&TableMeta> for SecurityPolicySnapshot {
 impl TableRefVisitor {
     fn enter_with(&mut self, with: &With) {
         for cte in &with.ctes {
-            let name = normalize_identifier(&cte.alias.name, &self.name_resolution_ctx).name;
+            let name = normalize_identifier(&cte.alias.name, self.name_resolution_ctx).name;
             self.cte_names.insert(name);
         }
     }
@@ -780,7 +780,7 @@ impl TableRefVisitor {
             // from its definition in meta, and other table functions are resolved from their
             // arguments and the session.
             TableReference::TableFunction { name, .. } => {
-                let func_name = normalize_identifier(name, &self.name_resolution_ctx).name;
+                let func_name = normalize_identifier(name, self.name_resolution_ctx).name;
                 if !BUILTIN_FUNCTIONS
                     .get_property(&func_name)
                     .is_some_and(|p| p.kind == FunctionKind::SRF)
@@ -805,7 +805,7 @@ impl TableRefVisitor {
                 .cte_resolution
                 .may_reference_cte(table.database.is_some());
             let table = TableIdentifier::new_in_namespace(
-                &self.name_resolution_ctx,
+                self.name_resolution_ctx,
                 self.dialect,
                 self.default_namespace.clone(),
                 &table.catalog,

@@ -478,7 +478,7 @@ async fn collect_tag_references(
             let udf_ident = parse_udf_ref(trimmed, dialect).map_err(|e| {
                 ErrorCode::BadArguments(format!("Invalid UDF name '{}': {}", object_name, e.1))
             })?;
-            let udf_name = normalize_identifier(&udf_ident, &name_resolution_ctx).name;
+            let udf_name = normalize_identifier(&udf_ident, name_resolution_ctx).name;
             let _udf = UserApiProvider::instance()
                 .get_udf(&tenant, &udf_name)
                 .await
@@ -631,9 +631,9 @@ fn parse_database_name(ctx: &Arc<dyn TableContext>, name: &str) -> Result<(Strin
 
     let catalog = db_ref
         .catalog
-        .map(|i| normalize_identifier(&i, &name_resolution_ctx).name)
+        .map(|i| normalize_identifier(&i, name_resolution_ctx).name)
         .unwrap_or_else(|| ctx.get_current_catalog());
-    let database = normalize_identifier(&db_ref.database, &name_resolution_ctx).name;
+    let database = normalize_identifier(&db_ref.database, name_resolution_ctx).name;
 
     Ok((catalog, database))
 }
@@ -656,13 +656,13 @@ fn parse_table_name(ctx: &Arc<dyn TableContext>, name: &str) -> Result<(String, 
 
     let catalog = table_ref
         .catalog
-        .map(|i| normalize_identifier(&i, &name_resolution_ctx).name)
+        .map(|i| normalize_identifier(&i, name_resolution_ctx).name)
         .unwrap_or_else(|| ctx.get_current_catalog());
     let database = table_ref
         .database
-        .map(|i| normalize_identifier(&i, &name_resolution_ctx).name)
+        .map(|i| normalize_identifier(&i, name_resolution_ctx).name)
         .unwrap_or_else(|| ctx.get_current_database());
-    let table = normalize_identifier(&table_ref.table, &name_resolution_ctx).name;
+    let table = normalize_identifier(&table_ref.table, name_resolution_ctx).name;
 
     Ok((catalog, database, table))
 }

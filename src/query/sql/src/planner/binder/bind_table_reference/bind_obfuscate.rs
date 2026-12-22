@@ -68,7 +68,7 @@ impl Binder {
         let mut scalar_binder = ScalarBinder::new(
             bind_context,
             self.ctx.clone(),
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             &[],
         );

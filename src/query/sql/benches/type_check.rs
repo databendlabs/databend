@@ -85,7 +85,7 @@ impl TypeCheckCase {
             let mut type_checker = TypeChecker::try_create(
                 bind_context,
                 self.ctx.clone(),
-                &self.name_resolution_ctx,
+                self.name_resolution_ctx,
                 self.metadata.clone(),
                 &[],
                 true,
@@ -107,7 +107,7 @@ impl TypeCheckCase {
             let mut type_checker = TypeChecker::try_create(
                 &mut bind_context,
                 self.ctx.clone(),
-                &self.name_resolution_ctx,
+                self.name_resolution_ctx,
                 self.metadata.clone(),
                 &[],
                 true,

@@ -266,7 +266,7 @@ impl ClusteringInformationImpl<'_> {
                 // User-supplied key: resolve names with this session's settings.
                 let names = NameResolutionContext::try_from(self.ctx.get_settings().as_ref())?;
                 let (normalized_key, custom_exprs) =
-                    analyze_cluster_keys(self.ctx.clone(), table.clone(), custom_key, &names)?;
+                    analyze_cluster_keys(self.ctx.clone(), table.clone(), custom_key, names)?;
                 if default_key == Some(normalized_key.as_str()) {
                     return self.resolve_default_cluster_key(table, normalized_key);
                 }

@@ -75,7 +75,7 @@ impl MaintenanceTtl {
         // As MATERIALIZE TTL does: keep the case of the stored names, and judge the
         // stored values, not the masked ones.
         let names = NameResolutionContext::preserve_identifier_case();
-        let mut binder = ScalarBinder::new(&mut bind_context, ctx.clone(), &names, metadata, &[]);
+        let mut binder = ScalarBinder::new(&mut bind_context, ctx.clone(), names, metadata, &[]);
         binder.without_masking_policy();
         let (scalar, _) = binder.bind(&predicate)?;
         let func_ctx = ctx.get_function_context()?;

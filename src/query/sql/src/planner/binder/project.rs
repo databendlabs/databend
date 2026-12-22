@@ -427,7 +427,7 @@ impl Binder {
                         let mut type_checker = TypeChecker::try_create_with_aliases(
                             input_context,
                             self.ctx.clone(),
-                            &self.name_resolution_ctx,
+                            self.name_resolution_ctx,
                             self.metadata.clone(),
                             AliasLookup::new(
                                 AliasTable::Bound(&prev_items),
@@ -464,7 +464,7 @@ impl Binder {
                 let mut scalar_binder = ScalarBinder::new(
                     &mut input_context,
                     self.ctx.clone(),
-                    &self.name_resolution_ctx,
+                    self.name_resolution_ctx,
                     self.metadata.clone(),
                     &[],
                 );
@@ -494,7 +494,7 @@ impl Binder {
                     let mut type_checker = TypeChecker::try_create(
                         &mut input_context,
                         self.ctx.clone(),
-                        &self.name_resolution_ctx,
+                        self.name_resolution_ctx,
                         self.metadata.clone(),
                         &[],
                         false,
@@ -528,7 +528,7 @@ impl Binder {
         let mut to_exclude_columns = HashSet::new();
         if let Some(excludes) = excludes {
             for ex in excludes.iter() {
-                let exclude = normalize_identifier(ex, &self.name_resolution_ctx).name;
+                let exclude = normalize_identifier(ex, self.name_resolution_ctx).name;
                 if to_exclude_columns.contains(&exclude) {
                     return Err(ErrorCode::SemanticError(format!(
                         "Duplicate entry `{exclude}` in EXCLUDE list"
@@ -546,14 +546,14 @@ impl Binder {
         let mut table = None;
         if names.len() == 2 {
             if let Indirection::Identifier(ident) = &names[0] {
-                table = Some(normalize_identifier(ident, &self.name_resolution_ctx).name);
+                table = Some(normalize_identifier(ident, self.name_resolution_ctx).name);
             }
         } else if names.len() == 3 {
             if let Indirection::Identifier(ident) = &names[0] {
-                database = Some(normalize_identifier(ident, &self.name_resolution_ctx).name);
+                database = Some(normalize_identifier(ident, self.name_resolution_ctx).name);
             }
             if let Indirection::Identifier(ident) = &names[1] {
-                table = Some(normalize_identifier(ident, &self.name_resolution_ctx).name);
+                table = Some(normalize_identifier(ident, self.name_resolution_ctx).name);
             }
         }
 
@@ -581,7 +581,7 @@ impl Binder {
             match_database = true;
 
             match (&table, &column_binding.table_name) {
-                (Some(t1), Some(t2)) if !compare_table_name(t1, t2, &self.name_resolution_ctx) => {
+                (Some(t1), Some(t2)) if !compare_table_name(t1, t2, self.name_resolution_ctx) => {
                     continue;
                 }
                 (Some(_), None) => continue,
@@ -676,7 +676,7 @@ impl Binder {
             let mut type_checker = TypeChecker::try_create(
                 &mut temp_ctx,
                 self.ctx.clone(),
-                &self.name_resolution_ctx,
+                self.name_resolution_ctx,
                 self.metadata.clone(),
                 &[],
                 true,
@@ -727,7 +727,7 @@ impl Binder {
 pub(super) fn select_item_name(
     expr: &Expr,
     alias: &Option<Identifier>,
-    name_resolution_ctx: &NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
 ) -> String {
     match (expr, alias) {
         (

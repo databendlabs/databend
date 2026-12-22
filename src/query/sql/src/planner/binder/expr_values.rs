@@ -123,7 +123,7 @@ impl BindContext {
         exprs: &[AExpr],
         schema: &DataSchemaRef,
         ctx: Arc<dyn TableContext>,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
     ) -> Result<Vec<Scalar>> {
         let schema_fields_len = schema.fields().len();

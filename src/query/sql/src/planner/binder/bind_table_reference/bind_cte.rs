@@ -143,14 +143,14 @@ impl Binder {
 
         let (table_alias, column_alias) = match alias {
             Some(alias) => {
-                let table_alias = normalize_identifier(&alias.name, &self.name_resolution_ctx).name;
+                let table_alias = normalize_identifier(&alias.name, self.name_resolution_ctx).name;
                 let column_alias = if alias.columns.is_empty() {
                     cte_info.columns_alias.clone()
                 } else {
                     alias
                         .columns
                         .iter()
-                        .map(|column| normalize_identifier(column, &self.name_resolution_ctx).name)
+                        .map(|column| normalize_identifier(column, self.name_resolution_ctx).name)
                         .collect()
                 };
                 (table_alias, column_alias)

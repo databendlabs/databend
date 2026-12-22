@@ -167,7 +167,7 @@ fn resolve_settings(
     let mut type_checker = TypeChecker::try_create(
         &mut bind_context,
         ctx.clone(),
-        &name_resolution_ctx,
+        name_resolution_ctx,
         metadata,
         &[],
         false,
@@ -203,7 +203,7 @@ fn resolve_hint(
     let mut type_checker = TypeChecker::try_create(
         &mut bind_context,
         ctx.clone(),
-        &name_resolution_ctx,
+        name_resolution_ctx,
         metadata,
         &[],
         false,

@@ -389,7 +389,7 @@ impl ModifyTableColumnInterpreter {
                     // Preserve stored names instead of folding them with this session.
                     let names = NameResolutionContext::preserve_identifier_case();
                     if let Err(e) =
-                        analyze_cluster_keys(self.ctx.clone(), tmp_table, &cluster_key, &names)
+                        analyze_cluster_keys(self.ctx.clone(), tmp_table, &cluster_key, names)
                     {
                         return Err(ErrorCode::AlterTableError(format!(
                             "Cannot modify column data type, because it is referenced by cluster key '{}': {}",

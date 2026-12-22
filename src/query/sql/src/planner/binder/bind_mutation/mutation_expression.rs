@@ -587,7 +587,7 @@ impl Binder {
             !bypass_row_access_policy,
         )?;
         if let Some(alias) = alias {
-            target_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+            target_context.apply_table_alias(alias, self.name_resolution_ctx)?;
         }
         Ok((s_expr, target_context))
     }
@@ -643,11 +643,10 @@ impl Binder {
         ttl_maintenance: bool,
     ) -> Result<(MutationStrategy, Vec<ScalarExpr>)> {
         if let Some(expr) = filter {
-            let stored_names = NameResolutionContext::preserve_identifier_case();
             let names = if ttl_maintenance {
-                &stored_names
+                NameResolutionContext::preserve_identifier_case()
             } else {
-                &self.name_resolution_ctx
+                self.name_resolution_ctx
             };
             let mut scalar_binder = ScalarBinder::new(
                 bind_context,

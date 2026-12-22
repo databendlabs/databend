@@ -187,7 +187,7 @@ impl Binder {
     ) -> Result<(SExpr, BindContext)> {
         bind_values(
             self.ctx.clone(),
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             bind_context,
             span,
@@ -398,7 +398,7 @@ impl Binder {
 
 pub fn bind_values(
     ctx: Arc<dyn TableContext>,
-    name_resolution_ctx: &NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
     metadata: MetadataRef,
     bind_context: &mut BindContext,
     span: Span,

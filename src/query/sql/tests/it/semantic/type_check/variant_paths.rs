@@ -42,7 +42,7 @@ async fn variant_paths_through_conditionals_bind_untyped_virtual_columns() -> Re
         let mut checker = TypeChecker::try_create_with_adapter(
             &mut context,
             adapter,
-            &names,
+            names,
             metadata.clone(),
             &[],
         )?;

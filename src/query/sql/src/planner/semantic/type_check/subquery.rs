@@ -153,14 +153,14 @@ impl FullTypeCheckAdapter {
         &self,
         ast_pool: &AstPool,
         parent_context: &BindContext,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
         subquery: &Query,
     ) -> Result<TypeCheckSubqueryPlan> {
         let mut binder = Binder::new(
             self.ctx.clone(),
             self.dependencies.catalog_manager.clone(),
-            name_resolution_ctx.clone(),
+            name_resolution_ctx,
             metadata,
         )
         .with_ast_pool(ast_pool.share())

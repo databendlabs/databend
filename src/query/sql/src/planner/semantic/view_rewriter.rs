@@ -60,7 +60,7 @@ impl VisitorMut for ViewRewriter {
         if self.cte_names.is_none() {
             let mut collector = CteNameCollector {
                 names: HashSet::new(),
-                name_resolution_ctx: &self.name_resolution_ctx,
+                name_resolution_ctx: self.name_resolution_ctx,
             };
             let Ok(_) = query.walk(&mut collector);
             self.cte_names = Some(collector.names);
@@ -75,7 +75,7 @@ impl VisitorMut for ViewRewriter {
         if let TableReference::Table { span, table, .. } = table_ref
             && table.database.is_none()
         {
-            let name = normalize_identifier(&table.table, &self.name_resolution_ctx).name;
+            let name = normalize_identifier(&table.table, self.name_resolution_ctx).name;
             if !self
                 .cte_names
                 .as_ref()
@@ -92,12 +92,12 @@ impl VisitorMut for ViewRewriter {
     }
 }
 
-struct CteNameCollector<'a> {
+struct CteNameCollector {
     names: HashSet<String>,
-    name_resolution_ctx: &'a NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
 }
 
-impl Visitor for CteNameCollector<'_> {
+impl Visitor for CteNameCollector {
     type Error = !;
     type Break = ();
 

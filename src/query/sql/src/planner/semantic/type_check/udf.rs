@@ -1020,12 +1020,12 @@ where A: super::TypeCheckAdapter
 
         let name_resolution_ctx = NameResolutionContext {
             deny_column_reference: false,
-            ..self.object_names().clone()
+            ..self.object_names()
         };
         let mut type_checker = TypeChecker::try_create_with_adapter(
             &mut bind_context,
             self.adapter.clone(),
-            &name_resolution_ctx,
+            name_resolution_ctx,
             RwLock::new(metadata).into(),
             &[],
         )?;
@@ -1486,7 +1486,7 @@ const MAX_SQL_UDF_DEPTH: usize = 16;
 /// than [`MAX_SQL_UDF_DEPTH`] are an error.
 pub(crate) fn sql_udf_aggregates(
     body: &Expr,
-    name_resolution_ctx: &NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
     dialect: Dialect,
     load: &mut dyn FnMut(&str) -> Result<Option<UserDefinedFunction>>,
     depth: usize,
@@ -1527,7 +1527,7 @@ pub(crate) fn sql_udf_aggregates(
 /// subqueries, every other name must be one.
 struct SqlUdfParameterSubstitution<'a> {
     arguments: &'a HashMap<String, Expr>,
-    name_resolution_ctx: &'a NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
     lambda_params: Vec<String>,
     subquery_depth: usize,
     /// Leave other names, in an expression that may not be the one bound.
@@ -1699,7 +1699,7 @@ impl AstVisitorMut for ScriptVarSubstitutions<'_, '_> {
 /// one of `shadowing`, outside subqueries, which a lambda body cannot hold.
 struct FreeNames<'a> {
     shadowing: &'a [String],
-    name_resolution_ctx: &'a NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
     /// The parameters of the lambdas of the expression, which bind names in
     /// their bodies.
     lambda_params: Vec<Vec<String>>,
@@ -1847,7 +1847,7 @@ mod tests {
         let mut load = |name: &str| Ok(udfs.iter().find(|udf| udf.name == name).cloned());
         sql_udf_aggregates(
             &body,
-            &NameResolutionContext::default(),
+            NameResolutionContext::default(),
             Dialect::PostgreSQL,
             &mut load,
             0,

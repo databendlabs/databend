@@ -72,7 +72,7 @@ pub(crate) struct DefinitionSignature {
     /// What kind of definition it is, such as `masking policy`, for errors.
     kind: &'static str,
     params: Arc<[String]>,
-    names: &'static NameResolutionContext,
+    names: NameResolutionContext,
     /// For a compatible definition, how the names of its body that are no
     /// parameter are normalized, which stand for the columns of the table it
     /// is applied to, see `ImplicitParams`.
@@ -83,7 +83,7 @@ impl DefinitionSignature {
     pub(crate) fn new(
         kind: &'static str,
         params: Arc<[String]>,
-        names: &'static NameResolutionContext,
+        names: NameResolutionContext,
     ) -> Self {
         Self {
             kind,
@@ -102,15 +102,15 @@ impl DefinitionSignature {
         }
     }
 
-    pub(super) fn implicit_names(&self) -> Option<&NameResolutionContext> {
-        self.implicit_names.as_ref()
+    pub(super) fn implicit_names(&self) -> Option<NameResolutionContext> {
+        self.implicit_names
     }
 
     pub(super) fn params(&self) -> &[String] {
         &self.params
     }
 
-    pub(super) fn names(&self) -> &'static NameResolutionContext {
+    pub(super) fn names(&self) -> NameResolutionContext {
         self.names
     }
 }

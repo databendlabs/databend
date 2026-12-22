@@ -28,7 +28,7 @@ impl Binder {
     ) -> Result<Plan> {
         let (catalog, database, table) =
             self.normalize_object_identifier_triple(&stmt.catalog, &stmt.database, &stmt.table);
-        let ctx = &self.name_resolution_ctx;
+        let ctx = self.name_resolution_ctx;
         let columns = stmt
             .columns
             .iter()

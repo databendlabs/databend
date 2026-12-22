@@ -169,7 +169,7 @@ impl ReplayCheck {
         }];
         while let Some(Pending { query, scope, view }) = pending.pop() {
             let mut syntax = SyntaxCheck {
-                name_resolution_ctx: &self.name_resolution_ctx,
+                name_resolution_ctx: self.name_resolution_ctx,
                 cte_resolution: scope.cte_resolution(),
                 ctes: vec![],
                 tables: vec![],
@@ -186,7 +186,7 @@ impl ReplayCheck {
                 let binder = Binder::new(
                     self.ctx.clone(),
                     CatalogManager::instance(),
-                    self.name_resolution_ctx.clone(),
+                    self.name_resolution_ctx,
                     Metadata::default_ref(),
                 )
                 .with_definition_scope(scope);
@@ -282,8 +282,8 @@ impl ReplayCheck {
 
 /// Rejects syntax that may have side effects or run SQL while binding, and
 /// collects the table names to resolve. Its error is the reason.
-struct SyntaxCheck<'a> {
-    name_resolution_ctx: &'a NameResolutionContext,
+struct SyntaxCheck {
+    name_resolution_ctx: NameResolutionContext,
     cte_resolution: CteResolution,
     /// The CTE names of the enclosing queries.
     ctes: Vec<Vec<String>>,
@@ -293,7 +293,7 @@ struct SyntaxCheck<'a> {
 
 type SyntaxResult<T> = std::result::Result<T, String>;
 
-impl Visitor for SyntaxCheck<'_> {
+impl Visitor for SyntaxCheck {
     type Error = String;
     type Break = ();
 

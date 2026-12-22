@@ -176,7 +176,7 @@ pub fn rename_column_in_comma_separated_ident(
 
     let mut changed = false;
     for ident in idents.iter_mut() {
-        let normalized = normalize_identifier(ident, &name_resolution_ctx);
+        let normalized = normalize_identifier(ident, name_resolution_ctx);
         if normalized.name == old_column {
             ident.name = new_column.to_string();
             ident.quote = new_quote;

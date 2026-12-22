@@ -80,7 +80,7 @@ impl Planner {
     ) -> Result<Plan> {
         let info = source.get_table_info();
         let (mut binder, metadata) = self.maintenance_binder();
-        let names = binder.name_resolution_ctx.clone();
+        let names = binder.name_resolution_ctx;
         let index = metadata.write().add_table(
             info.catalog().to_string(),
             database.to_string(),
@@ -125,7 +125,7 @@ impl Planner {
                     let mut scalar_binder = ScalarBinder::new(
                         &mut input,
                         self.ctx.clone(),
-                        &names,
+                        names,
                         metadata.clone(),
                         &[],
                     );

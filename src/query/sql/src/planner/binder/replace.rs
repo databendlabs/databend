@@ -78,7 +78,7 @@ impl Binder {
             let field_indexes = columns
                 .iter()
                 .map(|ident| {
-                    schema.index_of(&normalize_identifier(ident, &self.name_resolution_ctx).name)
+                    schema.index_of(&normalize_identifier(ident, self.name_resolution_ctx).name)
                 })
                 .collect::<Result<Vec<_>>>()?;
             Arc::new(schema.project(&field_indexes))
@@ -88,7 +88,7 @@ impl Binder {
             .iter()
             .map(|ident| {
                 required_values_schema
-                    .field_with_name(&normalize_identifier(ident, &self.name_resolution_ctx).name)
+                    .field_with_name(&normalize_identifier(ident, self.name_resolution_ctx).name)
                     .cloned()
             })
             .collect::<Result<Vec<_>>>()?;
@@ -102,7 +102,7 @@ impl Binder {
                             &row,
                             &Arc::new(required_values_schema.clone().into()),
                             self.ctx.clone(),
-                            &self.name_resolution_ctx,
+                            self.name_resolution_ctx,
                             self.metadata.clone(),
                         )
                         .await?;

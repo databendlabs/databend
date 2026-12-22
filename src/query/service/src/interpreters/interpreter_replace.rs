@@ -235,7 +235,7 @@ impl ReplaceInterpreter {
             let mut scalar_binder = ScalarBinder::new(
                 &mut bind_context,
                 self.ctx.clone(),
-                &name_resolution_ctx,
+                name_resolution_ctx,
                 metadata,
                 &[],
             );

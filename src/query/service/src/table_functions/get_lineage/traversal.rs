@@ -563,7 +563,7 @@ pub(super) fn normalize_column_name(ctx: &Arc<dyn TableContext>, value: &str) ->
             "invalid column name '{value}'"
         )));
     }
-    Ok(normalize_identifier(&column_ref.table, &resolution).name)
+    Ok(normalize_identifier(&column_ref.table, resolution).name)
 }
 
 fn last_unquoted_dot(input: &str) -> Option<usize> {

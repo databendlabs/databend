@@ -193,7 +193,7 @@ impl<'a> CoreExprArena<'a> {
     pub(crate) fn lower_window_references(
         &mut self,
         definitions: &DashMap<String, WindowSpec>,
-        names: &NameResolutionContext,
+        names: NameResolutionContext,
     ) {
         let mut index = 0;
         while index < self.nodes.len() {

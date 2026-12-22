@@ -94,7 +94,7 @@ impl Binder {
             let mut scalar_binder = ScalarBinder::new(
                 &mut source_bind_context,
                 self.ctx.clone(),
-                &self.name_resolution_ctx,
+                self.name_resolution_ctx,
                 self.metadata.clone(),
                 &[],
             );
@@ -224,7 +224,7 @@ impl Binder {
                     .iter()
                     .map(|ident| {
                         let field_name =
-                            &normalize_identifier(ident, &self.name_resolution_ctx).name;
+                            &normalize_identifier(ident, self.name_resolution_ctx).name;
                         let (_, field) = Self::try_resolve_field_in_schema(
                             &target_schema,
                             field_name,
@@ -270,7 +270,7 @@ impl Binder {
                 let mut scalar_binder = ScalarBinder::new(
                     source_bind_context,
                     self.ctx.clone(),
-                    &self.name_resolution_ctx,
+                    self.name_resolution_ctx,
                     self.metadata.clone(),
                     &[],
                 );

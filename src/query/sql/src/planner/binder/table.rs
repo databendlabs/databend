@@ -148,7 +148,7 @@ impl Binder {
             .await?;
 
         let table_alias_name = if let Some(table_alias) = alias {
-            Some(normalize_identifier(&table_alias.name, &self.name_resolution_ctx).name)
+            Some(normalize_identifier(&table_alias.name, self.name_resolution_ctx).name)
         } else {
             None
         };
@@ -166,7 +166,7 @@ impl Binder {
         let (s_expr, mut bind_context) =
             self.bind_base_table(bind_context, "system", table_index, None, &None, false)?;
         if let Some(alias) = alias {
-            bind_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+            bind_context.apply_table_alias(alias, self.name_resolution_ctx)?;
         }
 
         debug!("bind_stage_table cost: {:?}", start.elapsed());
@@ -238,7 +238,7 @@ impl Binder {
         }
         let alias_table_name = alias
             .as_ref()
-            .map(|alias| normalize_identifier(&alias.name, &self.name_resolution_ctx).name)
+            .map(|alias| normalize_identifier(&alias.name, self.name_resolution_ctx).name)
             .unwrap_or_else(|| table_name.to_string());
         for column in res_bind_context.columns.iter_mut() {
             column.database_name = None;
@@ -318,7 +318,7 @@ impl Binder {
                 cte_info.columns = new_bind_ctx.columns.clone();
             });
         if let Some(alias) = alias {
-            new_bind_ctx.apply_table_alias(alias, &self.name_resolution_ctx)?;
+            new_bind_ctx.apply_table_alias(alias, self.name_resolution_ctx)?;
         }
 
         let table_alias_name = alias
@@ -368,7 +368,7 @@ impl Binder {
                     .map(|alias| !alias.columns.is_empty())
                     .unwrap_or(false);
                 if let Some(alias) = alias {
-                    new_bind_ctx.apply_table_alias(alias, &self.name_resolution_ctx)?;
+                    new_bind_ctx.apply_table_alias(alias, self.name_resolution_ctx)?;
                 }
                 if !has_column_alias {
                     for (index, column_name) in cte_info.columns_alias.iter().enumerate() {
@@ -654,7 +654,7 @@ impl Binder {
         let mut scalar_binder = ScalarBinder::new(
             bind_context,
             self.ctx.clone(),
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             aliases,
         );
@@ -763,7 +763,7 @@ impl Binder {
         let mut type_checker = TypeChecker::try_create(
             bind_context,
             self.ctx.clone(),
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             &[],
             false,

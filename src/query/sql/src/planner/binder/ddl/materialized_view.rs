@@ -801,7 +801,7 @@ impl Binder {
         let mut original_query = query.as_ref().clone();
         original_query.walk_mut(&mut ViewRewriter::new(
             source_database.clone(),
-            self.name_resolution_ctx.clone(),
+            self.name_resolution_ctx,
         ))?;
         // Expand each star target by binding it alone against the same source, which applies
         // its qualification and EXCLUDE/COLUMNS filter exactly as an ordinary query does.
@@ -846,13 +846,13 @@ impl Binder {
         let mut physical_query = original_query.clone();
         let specified_columns = columns
             .iter()
-            .map(|column| normalize_identifier(column, &self.name_resolution_ctx).name)
+            .map(|column| normalize_identifier(column, self.name_resolution_ctx).name)
             .collect();
         let mut physical_rewriter = MaterializedViewRewriter::new(
             checker.is_aggregating(),
             &source_database,
             specified_columns,
-            self.name_resolution_ctx.clone(),
+            self.name_resolution_ctx,
         );
         physical_rewriter.rewrite_query(&mut physical_query)?;
         // Storage rows keep the same order keys as physical columns. Reads and refreshes then order
@@ -883,7 +883,7 @@ impl Binder {
         let mut physical_binder = Binder::new(
             self.ctx.clone(),
             self.catalogs.clone(),
-            self.name_resolution_ctx.clone(),
+            self.name_resolution_ctx,
             crate::Metadata::default_ref(),
         )
         .with_subquery_executor(self.subquery_executor.clone())
@@ -1239,7 +1239,7 @@ impl Binder {
 
         let catalog_name = match catalog {
             None => self.ctx.get_current_catalog(),
-            Some(ident) => normalize_identifier(ident, &self.name_resolution_ctx).name,
+            Some(ident) => normalize_identifier(ident, self.name_resolution_ctx).name,
         };
 
         let database_name = self.check_database_exist(catalog, database).await?;

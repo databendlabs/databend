@@ -202,7 +202,7 @@ impl DefaultExprBinder {
         let mut type_checker = TypeChecker::try_create_with_adapter(
             &mut self.bind_context,
             adapter,
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             &[],
         )?;

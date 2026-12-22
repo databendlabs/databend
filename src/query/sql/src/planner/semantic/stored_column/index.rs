@@ -772,7 +772,7 @@ fn build_table_template(
     let Ok(mut type_checker) = TypeChecker::try_create_with_adapter(
         &mut bind_context,
         base_adapter.clone().with_dialect(Dialect::default()),
-        &names,
+        names,
         temp_metadata.clone(),
         &[],
     ) else {
@@ -781,7 +781,7 @@ fn build_table_template(
     let Ok(mut hive_type_checker) = TypeChecker::try_create_with_adapter(
         &mut hive_bind_context,
         base_adapter.with_dialect(Dialect::Hive),
-        &names,
+        names,
         temp_metadata.clone(),
         &[],
     ) else {

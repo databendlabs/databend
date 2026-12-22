@@ -99,7 +99,7 @@ impl ConstraintExprBinder {
         let mut type_checker = TypeChecker::try_create(
             &mut self.bind_context,
             self.ctx.clone(),
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             &[],
             true,

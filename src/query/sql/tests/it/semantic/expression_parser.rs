@@ -114,7 +114,7 @@ async fn test_persisted_adapter_snapshot_and_cached_udf() -> Result<()> {
     let mut checker = TypeChecker::try_create_with_adapter(
         &mut bind_context,
         adapter.clone(),
-        &names,
+        names,
         Arc::new(RwLock::new(Metadata::default())),
         &[],
     )?;

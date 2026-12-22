@@ -385,7 +385,7 @@ impl Binder {
             Statement::CreateCatalog(stmt) => self.bind_create_catalog(stmt).await?,
             Statement::DropCatalog(stmt) => self.bind_drop_catalog(stmt).await?,
             Statement::UseCatalog { catalog } => {
-                let catalog = normalize_identifier(catalog, &self.name_resolution_ctx).name;
+                let catalog = normalize_identifier(catalog, self.name_resolution_ctx).name;
                 Plan::UseCatalog(Box::new(UseCatalogPlan { catalog }))
             }
 
@@ -407,7 +407,7 @@ impl Binder {
             Statement::ShowShares(stmt) => self.bind_show_shares(stmt).await?,
             Statement::DescShare(stmt) => self.bind_desc_share(stmt).await?,
             Statement::UseDatabase { database } => {
-                let database = normalize_identifier(database, &self.name_resolution_ctx).name;
+                let database = normalize_identifier(database, self.name_resolution_ctx).name;
                 Plan::UseDatabase(Box::new(UseDatabasePlan { database }))
             }
             // Columns
@@ -1019,7 +1019,7 @@ impl Binder {
         let mut type_checker = TypeChecker::try_create(
             &mut temp_ctx,
             self.ctx.clone(),
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             &[],
             false,
@@ -1080,7 +1080,7 @@ impl Binder {
         object: &Identifier,
     ) -> (String, String, String) {
         let (catalog_name, database_name) =
-            normalize_mysql_catalog_database_pair(&self.name_resolution_ctx, catalog, database);
+            normalize_mysql_catalog_database_pair(self.name_resolution_ctx, catalog, database);
 
         let catalog_name = catalog_name.unwrap_or_else(|| self.ctx.get_current_catalog());
         let database_name = database_name.unwrap_or_else(|| self.ctx.get_current_database());
@@ -1090,7 +1090,7 @@ impl Binder {
 
     /// Normalize <identifier>
     pub fn normalize_object_identifier(&self, ident: &Identifier) -> String {
-        normalize_identifier(ident, &self.name_resolution_ctx).name
+        normalize_identifier(ident, self.name_resolution_ctx).name
     }
 
     pub(crate) fn check_allowed_scalar_expr_with_udf(&self, scalar: &ScalarExpr) -> Result<bool> {

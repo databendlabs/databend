@@ -46,11 +46,11 @@ impl Binder {
             definition,
         } = stmt;
 
-        struct PolicyVisitor<'a> {
-            name_resolution_ctx: &'a NameResolutionContext,
+        struct PolicyVisitor {
+            name_resolution_ctx: NameResolutionContext,
         }
 
-        impl Visitor for PolicyVisitor<'_> {
+        impl Visitor for PolicyVisitor {
             type Error = ErrorCode;
             type Break = ();
 
@@ -87,7 +87,7 @@ impl Binder {
         }
 
         let mut visitor = PolicyVisitor {
-            name_resolution_ctx: &self.name_resolution_ctx,
+            name_resolution_ctx: self.name_resolution_ctx,
         };
         definition.definition.walk(&mut visitor)?;
 
@@ -95,7 +95,7 @@ impl Binder {
         let plan = CreateRowAccessPolicyPlan {
             if_not_exists: *if_not_exists,
             tenant,
-            name: normalize_identifier(name, &self.name_resolution_ctx).to_string(),
+            name: normalize_identifier(name, self.name_resolution_ctx).to_string(),
             row_access: definition.clone(),
             description: description.clone(),
         };

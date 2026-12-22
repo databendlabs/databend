@@ -81,7 +81,7 @@ impl Binder {
                     ctl, err
                 )));
             }
-            normalize_identifier(ctl, &self.name_resolution_ctx).name
+            normalize_identifier(ctl, self.name_resolution_ctx).name
         } else {
             self.ctx.get_current_catalog().to_string()
         };
@@ -135,7 +135,7 @@ impl Binder {
         ));
 
         let ctl = if let Some(ctl) = catalog {
-            normalize_identifier(ctl, &self.name_resolution_ctx).name
+            normalize_identifier(ctl, self.name_resolution_ctx).name
         } else {
             self.ctx.get_current_catalog().to_string()
         };
@@ -175,9 +175,9 @@ impl Binder {
 
         let catalog = catalog
             .as_ref()
-            .map(|catalog| normalize_identifier(catalog, &self.name_resolution_ctx).name)
+            .map(|catalog| normalize_identifier(catalog, self.name_resolution_ctx).name)
             .unwrap_or_else(|| self.ctx.get_current_catalog());
-        let database = normalize_identifier(database, &self.name_resolution_ctx).name;
+        let database = normalize_identifier(database, self.name_resolution_ctx).name;
         let schema = DataSchemaRefExt::create(vec![
             DataField::new("Database", DataType::String),
             DataField::new("Create Database", DataType::String),
@@ -205,9 +205,9 @@ impl Binder {
         let tenant = self.ctx.get_tenant();
         let catalog = catalog
             .as_ref()
-            .map(|catalog| normalize_identifier(catalog, &self.name_resolution_ctx).name)
+            .map(|catalog| normalize_identifier(catalog, self.name_resolution_ctx).name)
             .unwrap_or_else(|| self.ctx.get_current_catalog());
-        let database = normalize_identifier(database, &self.name_resolution_ctx).name;
+        let database = normalize_identifier(database, self.name_resolution_ctx).name;
 
         match &action {
             AlterDatabaseAction::RenameDatabase { new_db } => {
@@ -294,9 +294,9 @@ impl Binder {
         let tenant = self.ctx.get_tenant();
         let catalog = catalog
             .as_ref()
-            .map(|catalog| normalize_identifier(catalog, &self.name_resolution_ctx).name)
+            .map(|catalog| normalize_identifier(catalog, self.name_resolution_ctx).name)
             .unwrap_or_else(|| self.ctx.get_current_catalog());
-        let database = normalize_identifier(database, &self.name_resolution_ctx).name;
+        let database = normalize_identifier(database, self.name_resolution_ctx).name;
 
         Ok(Plan::DropDatabase(Box::new(DropDatabasePlan {
             if_exists: *if_exists,
@@ -316,9 +316,9 @@ impl Binder {
         let tenant = self.ctx.get_tenant();
         let catalog = catalog
             .as_ref()
-            .map(|catalog| normalize_identifier(catalog, &self.name_resolution_ctx).name)
+            .map(|catalog| normalize_identifier(catalog, self.name_resolution_ctx).name)
             .unwrap_or_else(|| self.ctx.get_current_catalog());
-        let database = normalize_identifier(database, &self.name_resolution_ctx).name;
+        let database = normalize_identifier(database, self.name_resolution_ctx).name;
 
         Ok(Plan::UndropDatabase(Box::new(UndropDatabasePlan {
             tenant,
@@ -343,9 +343,9 @@ impl Binder {
         let tenant = self.ctx.get_tenant();
         let catalog = catalog
             .as_ref()
-            .map(|catalog| normalize_identifier(catalog, &self.name_resolution_ctx).name)
+            .map(|catalog| normalize_identifier(catalog, self.name_resolution_ctx).name)
             .unwrap_or_else(|| self.ctx.get_current_catalog());
-        let database = normalize_identifier(database, &self.name_resolution_ctx).name;
+        let database = normalize_identifier(database, self.name_resolution_ctx).name;
 
         if let Some(from_share) = from_share {
             let default_catalog = self.ctx.get_default_catalog()?.name();
@@ -375,10 +375,10 @@ impl Binder {
                     database,
                     provider_tenant: normalize_identifier(
                         provider_tenant,
-                        &self.name_resolution_ctx,
+                        self.name_resolution_ctx,
                     )
                     .name,
-                    share: normalize_identifier(&from_share.share, &self.name_resolution_ctx).name,
+                    share: normalize_identifier(&from_share.share, self.name_resolution_ctx).name,
                 },
             )));
         }

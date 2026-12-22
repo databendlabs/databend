@@ -403,7 +403,7 @@ pub(super) fn node_span(expr: &CoreExpr<'_>) -> Span {
 /// Nothing is bound.
 pub(crate) struct IdentityContext<'s, 'e> {
     items: Option<&'s SelectClauseExprs<'e>>,
-    object_names: &'s NameResolutionContext,
+    object_names: NameResolutionContext,
     memo: &'s mut IdentityMemo,
     /// How many lambdas around the node whose identity is computed are in
     /// the node.
@@ -426,7 +426,7 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
     /// as the session does.
     pub(crate) fn new(
         items: Option<&'s SelectClauseExprs<'e>>,
-        object_names: &'s NameResolutionContext,
+        object_names: NameResolutionContext,
         memo: &'s mut IdentityMemo,
     ) -> Self {
         Self {

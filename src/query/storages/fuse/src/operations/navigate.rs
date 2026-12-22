@@ -906,7 +906,7 @@ impl FuseTable {
                 // Persisted cluster keys are already normalized; resolve them with the session's
                 // name resolution settings like other stored key re-analysis paths.
                 let names = NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
-                analyze_cluster_keys(ctx.clone(), target.clone(), cluster_key, &names).map_err(|err| {
+                analyze_cluster_keys(ctx.clone(), target.clone(), cluster_key, names).map_err(|err| {
                     ErrorCode::InvalidClusterKeys(format!(
                         "Cannot {operation} the selected snapshot: cluster key is incompatible with its schema: {}",
                         err.message()

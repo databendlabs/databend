@@ -60,7 +60,7 @@ struct Region {
 /// name, and how to normalize the names of calls.
 pub(crate) struct UdafNames<'a> {
     pub(crate) names: &'a HashSet<String>,
-    pub(crate) name_resolution_ctx: &'a NameResolutionContext,
+    pub(crate) name_resolution_ctx: NameResolutionContext,
 }
 
 impl UdafNames<'_> {
@@ -357,13 +357,13 @@ mod tests {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
         let ast_pool = AstPool::new();
-        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
+        let mut arena = CoreExprArena::new(&ast_pool, 0, NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
         let names = HashSet::from(["my_udaf".to_string()]);
         let name_resolution_ctx = NameResolutionContext::default();
         let udafs = UdafNames {
             names: &names,
-            name_resolution_ctx: &name_resolution_ctx,
+            name_resolution_ctx,
         };
         (
             arena.contains_grouping_aggregate(root, &udafs),
@@ -415,7 +415,7 @@ mod tests {
         .unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
         let ast_pool = AstPool::new();
-        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
+        let mut arena = CoreExprArena::new(&ast_pool, 0, NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
         let mut udfs = arena
             .udf_call_names(root)

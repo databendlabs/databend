@@ -131,7 +131,7 @@ where A: TypeCheckAdapter
     pub(crate) fn resolve_pre_aggregate_form(
         bind_context: &mut BindContext,
         adapter: &A,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: &MetadataRef,
         mut items: SelectItems<'_>,
         position: usize,

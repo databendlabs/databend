@@ -77,7 +77,7 @@ impl Binder {
         alias: &Option<TableAlias>,
         sample: &Option<SampleConfig>,
     ) -> Result<(SExpr, BindContext)> {
-        let func_name = normalize_identifier(name, &self.name_resolution_ctx);
+        let func_name = normalize_identifier(name, self.name_resolution_ctx);
 
         if BUILTIN_FUNCTIONS
             .get_property(&func_name.name)
@@ -137,7 +137,7 @@ impl Binder {
         let mut scalar_binder = ScalarBinder::new(
             bind_context,
             self.ctx.clone(),
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             &[],
         );
@@ -185,7 +185,7 @@ impl Binder {
                     let binder = Binder::new(
                         self.ctx.clone(),
                         CatalogManager::instance(),
-                        self.name_resolution_ctx.clone(),
+                        self.name_resolution_ctx,
                         self.metadata.clone(),
                     )
                     .with_subquery_executor(self.subquery_executor.clone())
@@ -307,7 +307,7 @@ impl Binder {
         table: Arc<dyn TableFunction>,
     ) -> Result<(SExpr, BindContext)> {
         let table_alias_name = if let Some(table_alias) = alias {
-            Some(normalize_identifier(&table_alias.name, &self.name_resolution_ctx).name)
+            Some(normalize_identifier(&table_alias.name, self.name_resolution_ctx).name)
         } else {
             None
         };
@@ -323,7 +323,7 @@ impl Binder {
         let (s_expr, mut bind_context) =
             self.bind_base_table(bind_context, "system", table_index, None, sample, true)?;
         if let Some(alias) = alias {
-            bind_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+            bind_context.apply_table_alias(alias, self.name_resolution_ctx)?;
         }
         Ok((s_expr, bind_context))
     }
@@ -370,7 +370,7 @@ impl Binder {
             let table = ResultScan::try_create(query_id, location).await?;
 
             let table_alias_name = if let Some(table_alias) = alias {
-                Some(normalize_identifier(&table_alias.name, &self.name_resolution_ctx).name)
+                Some(normalize_identifier(&table_alias.name, self.name_resolution_ctx).name)
             } else {
                 None
             };
@@ -388,7 +388,7 @@ impl Binder {
             let (s_expr, mut bind_context) =
                 self.bind_base_table(bind_context, "system", table_index, None, &None, true)?;
             if let Some(alias) = alias {
-                bind_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+                bind_context.apply_table_alias(alias, self.name_resolution_ctx)?;
             }
             Ok((s_expr, bind_context))
         })
@@ -475,7 +475,7 @@ impl Binder {
                     SExpr::create_unary(Arc::new(eval_scalar.into()), srf_expr.children[0].clone());
 
                 if let Some(alias) = alias {
-                    bind_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+                    bind_context.apply_table_alias(alias, self.name_resolution_ctx)?;
                 }
                 return Ok((new_expr, bind_context.clone()));
             } else {
@@ -488,14 +488,14 @@ impl Binder {
         if func_name.name.eq_ignore_ascii_case("generate_series") {
             bind_context.columns[0].column_name = func_name.name.clone();
             if let Some(alias) = alias {
-                bind_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+                bind_context.apply_table_alias(alias, self.name_resolution_ctx)?;
             }
             return Ok((srf_expr, bind_context.clone()));
         }
         // Set name for srf result column
         bind_context.columns[0].column_name = "value".to_string();
         if let Some(alias) = alias {
-            bind_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+            bind_context.apply_table_alias(alias, self.name_resolution_ctx)?;
         }
         Ok((srf_expr, bind_context.clone()))
     }
@@ -521,7 +521,7 @@ impl Binder {
                 // an earlier lateral function, are added to the scans only from the
                 // final FROM context: carry them over, and reuse them for equal paths.
                 bind_context.bound_virtual_columns = parent_context.bound_virtual_columns.clone();
-                let func_name = normalize_identifier(name, &self.name_resolution_ctx);
+                let func_name = normalize_identifier(name, self.name_resolution_ctx);
 
                 if BUILTIN_FUNCTIONS
                     .get_property(&func_name.name)

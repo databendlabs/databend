@@ -90,7 +90,7 @@ async fn run_refresh_stored_column(
             {
                 matches!(
                     &column.column,
-                    ColumnID::Name(id) if table.schema().column_with_name(&sql::normalize_identifier(id, &nc).name).is_some()
+                    ColumnID::Name(id) if table.schema().column_with_name(&sql::normalize_identifier(id, nc).name).is_some()
                 )
             }
             _ => false,
@@ -101,7 +101,7 @@ async fn run_refresh_stored_column(
         && let Some(expr) = &p.selection
     {
         let (mut bctx, meta) = sql::bind_table(table.clone())?;
-        let mut tc = sql::TypeChecker::try_create(&mut bctx, ctx.clone(), &nc, meta, &[], true)?;
+        let mut tc = sql::TypeChecker::try_create(&mut bctx, ctx.clone(), nc, meta, &[], true)?;
         let (scalar, _) = *tc.resolve(expr)?;
         let e = scalar.as_expr_with(&|c| c.column_name.clone())?;
         let f = sql::executor::cast_expr_to_non_null_boolean(e)?;
