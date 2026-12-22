@@ -151,6 +151,12 @@ impl IPhysicalPlan for AggregatePartial {
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        if builder.settings.get_enable_partitioned_count_distinct()?
+            && let Some(count_distinct) = super::CountDistinct::try_create_distributed(self)
+        {
+            return count_distinct.build_pipeline(builder);
+        }
+
         let runtime_top_n_filter = self.rank_limit.as_ref().and_then(|(order_by, limit)| {
             // The scans prune by the first sort key, see `TransformRankLimitSort`.
             let desc = order_by.first()?;

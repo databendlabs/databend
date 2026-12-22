@@ -42,9 +42,12 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FromData;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::DecimalDataKind;
 use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::UInt64Type;
+use databend_common_expression::types::decimal::DecimalColumn;
+use databend_common_expression::types::i256;
 use databend_common_expression::types::number::Number;
 use databend_common_expression::with_integer_mapped_type;
 use databend_common_hashtable::PrehashedKey;
@@ -78,23 +81,29 @@ use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataWriter;
 
 /// The bits of a key of this type, mapped one to one to the low bits of a `u64` by
-/// [`read_bits`]: integers, Date and Timestamp, also inside `Nullable`. `None` for other types.
+/// [`read_bits`]: integers, Date, Timestamp and Decimal64, also inside `Nullable`. `None` for
+/// other types.
 pub fn count_distinct_key_bits(data_type: &DataType) -> Option<u32> {
     match data_type.remove_nullable() {
         DataType::Number(ty) if ty.is_integer() => Some(ty.bit_width().into()),
         DataType::Date => Some(32),
         DataType::Timestamp => Some(64),
+        DataType::Decimal(size) if size.data_kind() == DecimalDataKind::Decimal64 => Some(64),
         _ => None,
     }
 }
 
-/// Whether the distinct values of a key of this type are counted by their 128-bit hash: strings
-/// and binaries, also inside `Nullable`.
+/// Whether the distinct values of a key of this type are counted by their 128-bit hash: strings,
+/// binaries, Decimal128 (bijective) and Decimal256, also inside `Nullable`.
 pub fn count_distinct_hashes_key(data_type: &DataType) -> bool {
-    matches!(
-        data_type.remove_nullable(),
-        DataType::String | DataType::Binary
-    )
+    match data_type.remove_nullable() {
+        DataType::String | DataType::Binary => true,
+        DataType::Decimal(size) => matches!(
+            size.data_kind(),
+            DecimalDataKind::Decimal128 | DecimalDataKind::Decimal256
+        ),
+        _ => false,
+    }
 }
 
 /// Appends the bits of the values of `column`, zero-extended to `u64`. NULL rows are read as
@@ -116,6 +125,9 @@ fn read_bits(column: &Column, bits: &mut Vec<u64>) -> Result<()> {
         }
         Column::Date(v) => bits.extend(v.iter().map(|v| *v as u32 as u64)),
         Column::Timestamp(v) => bits.extend(v.iter().map(|v| *v as u64)),
+        Column::Decimal(DecimalColumn::Decimal64(v, _)) => {
+            bits.extend(v.iter().map(|v| *v as u64));
+        }
         column => {
             return Err(ErrorCode::Internal(format!(
                 "CountDistinct cannot read keys of type {}",
@@ -134,6 +146,12 @@ fn column_from_bits(data_type: &DataType, bits: impl Iterator<Item = u64>) -> Re
         }
         DataType::Date => Column::Date(bits.map(|b| b as i32).collect()),
         DataType::Timestamp => Column::Timestamp(bits.map(|b| b as i64).collect()),
+        DataType::Decimal(size) if size.data_kind() == DecimalDataKind::Decimal64 => {
+            Column::Decimal(DecimalColumn::Decimal64(
+                bits.map(|b| b as i64).collect(),
+                *size,
+            ))
+        }
         data_type => {
             return Err(ErrorCode::Internal(format!(
                 "CountDistinct cannot build group keys of type {data_type}"
@@ -335,6 +353,17 @@ impl Hash128 {
             high: (hash >> 64) as u64,
         }
     }
+
+    /// Invertible 128-bit Feistel mix: distinct 128-bit values map to strictly distinct
+    /// [`Hash128`] values, and `low` mixes both halves for bucket routing and slot probing.
+    #[inline(always)]
+    fn from_u128(value: u128) -> Self {
+        let mut a = value as u64;
+        let mut b = (value >> 64) as u64;
+        a = hash_key(a ^ hash_key(b).rotate_left(17));
+        b ^= hash_key(a);
+        Hash128 { low: a, high: b }
+    }
 }
 
 impl KeyHash for Hash128 {
@@ -377,6 +406,20 @@ impl KeyHash for Hash128 {
         match column {
             Column::String(column) => hash_all(column.iter().map(str::as_bytes), hashes),
             Column::Binary(column) => hash_all(column.iter(), hashes),
+            Column::Decimal(DecimalColumn::Decimal128(values, _)) => {
+                hashes.extend(values.iter().map(|&v| Hash128::from_u128(v as u128)));
+            }
+            Column::Decimal(DecimalColumn::Decimal256(values, _)) => {
+                let mut previous: Option<(i256, Hash128)> = None;
+                hashes.extend(values.iter().map(|&v| match previous {
+                    Some((prev, hash)) if prev == v => hash,
+                    _ => {
+                        let hash = Hash128::of(&v.to_le_bytes());
+                        previous = Some((v, hash));
+                        hash
+                    }
+                }));
+            }
             column => {
                 return Err(ErrorCode::Internal(format!(
                     "CountDistinct cannot hash keys of type {}",
@@ -1759,5 +1802,67 @@ mod tests {
             .unwrap();
         assert_eq!(groups.iter().collect::<StdHashSet<_>>().len(), 4);
         assert_eq!(layout.decode(&groups).unwrap(), vec![tiny, date, small]);
+    }
+
+    #[test]
+    fn test_decimal_keys_and_hashes_round_trip() {
+        use databend_common_expression::types::DecimalSize;
+        use databend_common_expression::types::decimal::DecimalColumn;
+        use databend_common_expression::types::i256;
+
+        let s64 = DecimalSize::new_unchecked(18, 2);
+        let ty64 = DataType::Decimal(s64);
+        assert_eq!(super::count_distinct_key_bits(&ty64), Some(64));
+        let col64 = Column::Decimal(DecimalColumn::Decimal64(
+            vec![i64::MIN, -1, 0, 1, i64::MAX].into(),
+            s64,
+        ));
+        let mut bits = Vec::new();
+        super::read_bits(&col64, &mut bits).unwrap();
+        assert_eq!(
+            super::column_from_bits(&ty64, bits.into_iter()).unwrap(),
+            col64
+        );
+
+        let s128 = DecimalSize::new_unchecked(38, 0);
+        assert!(super::count_distinct_hashes_key(&DataType::Decimal(s128)));
+        let col128 = Column::Decimal(DecimalColumn::Decimal128(
+            vec![i128::MIN, -1, 0, 1, 1 << 64, (1 << 64) + 1, i128::MAX].into(),
+            s128,
+        ));
+        let mut hashes128 = Vec::new();
+        Hash128::hash_column(&col128, &mut hashes128).unwrap();
+        assert_eq!(
+            hashes128
+                .iter()
+                .map(|h| (h.low, h.high))
+                .collect::<StdHashSet<_>>()
+                .len(),
+            7
+        );
+
+        let s256 = DecimalSize::new_unchecked(76, 4);
+        assert!(super::count_distinct_hashes_key(&DataType::Decimal(s256)));
+        let col256 = Column::Decimal(DecimalColumn::Decimal256(
+            vec![
+                <i256 as databend_common_expression::types::decimal::Decimal>::DECIMAL_MIN,
+                i256::MINUS_ONE,
+                i256::ZERO,
+                i256::ONE,
+                <i256 as databend_common_expression::types::decimal::Decimal>::DECIMAL_MAX,
+            ]
+            .into(),
+            s256,
+        ));
+        let mut hashes256 = Vec::new();
+        Hash128::hash_column(&col256, &mut hashes256).unwrap();
+        assert_eq!(
+            hashes256
+                .iter()
+                .map(|h| (h.low, h.high))
+                .collect::<StdHashSet<_>>()
+                .len(),
+            5
+        );
     }
 }
