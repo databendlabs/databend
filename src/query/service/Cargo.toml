@@ -9,12 +9,10 @@ edition = { workspace = true }
 
 [features]
 default = [
-    "simd",
     "script-udf",
     "task-support",
     "storage-stage",
 ]
-simd = ["databend-common-column/simd"]
 script-udf = ["databend-query-script-udf-support/script-udf"]
 python-udf = ["script-udf", "databend-query-script-udf-support/python-udf"]
 task-support = [
@@ -25,12 +23,7 @@ storage-stage = [
 ]
 jemalloc = ["databend-common-storages-system/jemalloc"]
 memory-profiling = ["databend-common-base/memory-profiling", "databend-common-http/memory-profiling"]
-storage-hdfs = [
-    "opendal/services-hdfs",
-    "databend-common-storage/storage-hdfs",
-    "databend-common-storages-paimon/storage-hdfs",
-]
-test-util = []
+test-util = ["dep:tempfile", "dep:walkdir"]
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -160,7 +153,7 @@ sha2 = { workspace = true }
 socket2 = { workspace = true }
 subtle = { workspace = true }
 sysinfo = { workspace = true }
-tempfile = { workspace = true }
+tempfile = { workspace = true, optional = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
@@ -169,12 +162,14 @@ twox-hash = { workspace = true }
 typetag = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
-walkdir = { workspace = true }
+walkdir = { workspace = true, optional = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+databend-common-cloud-control = { workspace = true, features = ["test-util"] }
 databend-common-sql-test-support = { workspace = true }
+databend-common-storage = { workspace = true, features = ["test-util"] }
 databend-enterprise-query = { workspace = true, features = ["test-util"] }
 databend-storages-common-pruner = { workspace = true }
 goldenfile = { workspace = true }
@@ -186,6 +181,8 @@ paimon = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 temp-env = { workspace = true }
+tempfile = { workspace = true }
+walkdir = { workspace = true }
 wiremock = { workspace = true }
 
 [lints]

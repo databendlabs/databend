@@ -9,7 +9,7 @@ version = { workspace = true }
 
 [features]
 default = []
-test-util = ["databend-query/test-util"]
+test-util = ["databend-query/test-util", "dep:tempfile"]
 
 [dependencies]
 async-backtrace = { workspace = true }
@@ -37,11 +37,9 @@ databend-common-users = { workspace = true }
 databend-common-version = { workspace = true }
 databend-enterprise-features = { workspace = true }
 databend-meta-client = { workspace = true }
-databend-meta-runtime = { workspace = true }
 databend-query = { workspace = true }
 databend-storages-common-cache = { workspace = true }
 databend-storages-common-index = { workspace = true }
-databend-storages-common-io = { workspace = true }
 databend-storages-common-table-meta = { workspace = true }
 fastrace = { workspace = true }
 futures = { workspace = true }
@@ -51,18 +49,22 @@ jwt-simple = { workspace = true }
 log = { workspace = true }
 opendal = { workspace = true }
 siphasher = { workspace = true }
-tempfile = { workspace = true }
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
 databend-common-settings = { workspace = true }
+databend-common-storage = { workspace = true, features = ["test-util"] }
 databend-enterprise-query = { workspace = true, features = ["test-util"] }
+databend-meta-runtime = { workspace = true }
 databend-query = { workspace = true, features = ["test-util"] }
+databend-storages-common-io = { workspace = true }
 http = { workspace = true }
 parking_lot = { workspace = true }
 reqsign = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 walkdir = { workspace = true }
 

@@ -73,12 +73,19 @@ pub use adaptive_deleter::RemoveFilesReport;
 mod concurrent_limit_layer;
 pub use concurrent_limit_layer::ConcurrentLimitLayer;
 
+#[cfg(any(test, feature = "test-util"))]
 mod fault_injection_layer;
+#[cfg(any(test, feature = "test-util"))]
 pub use fault_injection_layer::FaultHandle;
+#[cfg(any(test, feature = "test-util"))]
 pub use fault_injection_layer::FaultInjection;
+#[cfg(any(test, feature = "test-util"))]
 pub use fault_injection_layer::FaultInjectionLayer;
+#[cfg(any(test, feature = "test-util"))]
 pub use fault_injection_layer::FaultKind;
+#[cfg(any(test, feature = "test-util"))]
 pub use fault_injection_layer::FaultOp;
+#[cfg(any(test, feature = "test-util"))]
 pub use fault_injection_layer::FaultRule;
 
 mod http_client;
@@ -117,7 +124,6 @@ pub use parquet::read_metadata_async;
 pub use parquet::read_parquet_schema_async_rs;
 
 mod stage;
-pub use stage::STDIN_FD;
 pub use stage::StageFileInfo;
 pub use stage::StageFileInfoStream;
 pub use stage::StageFileStatus;

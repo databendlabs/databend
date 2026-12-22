@@ -18,7 +18,6 @@ use crate::config::AzblobStorageConfig;
 use crate::config::CosStorageConfig;
 use crate::config::FsStorageConfig;
 use crate::config::GcsStorageConfig;
-use crate::config::HdfsConfig;
 use crate::config::LogConfig;
 use crate::config::MetaConfig;
 use crate::config::OTLPEndpointConfig;
@@ -49,11 +48,9 @@ impl Config {
             task: self.task,
             meta: self.meta.mask_display(),
             storage: self.storage.mask_display(),
-            catalog: self.catalog,
             cache: self.cache,
             spill: self.spill.mask_display(),
             telemetry: self.telemetry,
-            catalogs: self.catalogs,
         }
     }
 }
@@ -150,12 +147,6 @@ impl AzblobStorageConfig {
     }
 }
 
-impl HdfsConfig {
-    fn mask_display(&self) -> Self {
-        self.clone()
-    }
-}
-
 impl ObsStorageConfig {
     fn mask_display(&self) -> Self {
         let mut masked_config = self.clone();
@@ -210,10 +201,6 @@ impl StorageConfig {
             },
             "azblob" => Self {
                 azblob: self.azblob.mask_display(),
-                ..self.clone()
-            },
-            "hdfs" => Self {
-                hdfs: self.hdfs.mask_display(),
                 ..self.clone()
             },
             "obs" => Self {

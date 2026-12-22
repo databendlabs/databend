@@ -209,7 +209,6 @@ impl From<databend_common_ast::ast::UserPrivilegeType> for UserPrivilegeType {
             databend_common_ast::ast::UserPrivilegeType::AccessProcedure => {
                 UserPrivilegeType::AccessProcedure
             }
-            databend_common_ast::ast::UserPrivilegeType::Set => UserPrivilegeType::Set,
         }
     }
 }
@@ -248,7 +247,7 @@ impl UserPrivilegeSet {
         let procedure_privs_without_ownership = Self::available_privileges_on_procedure(false);
         let mask_privs = Self::available_privileges_on_masking_policy(false);
         let row_access_privs = Self::available_privileges_on_row_access_policy(false);
-        let privs = make_bitflags!(UserPrivilegeType::{ Usage | Super | CreateUser | DropUser | CreateRole | DropRole | CreateDatabase | Grant | CreateDataMask | CreateMaskingPolicy | CreateRowAccessPolicy | CreateWarehouse | CreateConnection | CreateSequence | CreateProcedure });
+        let privs = make_bitflags!(UserPrivilegeType::{ Usage | Super | CreateUser | DropUser | CreateRole | DropRole | CreateDatabase | Grant | CreateMaskingPolicy | CreateRowAccessPolicy | CreateWarehouse | CreateConnection | CreateSequence | CreateProcedure });
         (database_privs.privileges
             | privs
             | stage_privs_without_ownership.privileges

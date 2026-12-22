@@ -178,8 +178,6 @@ pub enum UserPrivilegeType {
     AccessProcedure,
     // Privilege to Create Procedure
     CreateProcedure,
-    // Discard Privilege Type
-    Set,
 }
 
 impl Display for UserPrivilegeType {
@@ -201,7 +199,6 @@ impl Display for UserPrivilegeType {
             UserPrivilegeType::DropRole => "DROP ROLE",
             UserPrivilegeType::CreateStage => "CREATE STAGE",
             UserPrivilegeType::Grant => "GRANT",
-            UserPrivilegeType::Set => "SET",
             UserPrivilegeType::CreateMaskingPolicy => "CREATE MASKING POLICY",
             UserPrivilegeType::ApplyMaskingPolicy => "APPLY MASKING POLICY",
             UserPrivilegeType::CreateRowAccessPolicy => "CREATE ROW ACCESS POLICY",

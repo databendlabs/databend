@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg(feature = "lua")]
+
 use databend_common_meta_control::admin_client_config::AdminClientConfig;
 use databend_common_meta_control::grpc_client_config::GrpcClientConfig;
 use databend_common_meta_control::lua_support::run_lua_script;

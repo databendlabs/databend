@@ -25,12 +25,11 @@ use crate::principal::UserPrivilegeType;
 // some statements like `SELECT 1`, `SHOW USERS`, `SHOW ROLES`, `SHOW TABLES` will be
 // rewritten to the queries on the system tables, we need to skip the privilege check on
 // these tables.
-pub const SYSTEM_TABLES_ALLOW_LIST: [&str; 25] = [
+pub const SYSTEM_TABLES_ALLOW_LIST: [&str; 24] = [
     "catalogs",
     "columns",
     "databases",
     "databases_with_history",
-    "dictionaries",
     "tables",
     "views",
     "tables_with_history",

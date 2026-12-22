@@ -12,17 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::env::temp_dir;
 use std::fs;
 use std::io::Write;
 
 use databend_common_config::CacheConfig;
 use databend_common_config::CacheStorageTypeConfig;
-use databend_common_config::CatalogConfig;
-use databend_common_config::CatalogHiveConfig;
 use databend_common_config::InnerConfig;
-use databend_common_config::ThriftProtocol;
 use pretty_assertions::assert_eq;
 
 // From env, defaulting.
@@ -138,7 +134,6 @@ fn test_env_config_s3() -> anyhow::Result<()> {
                 2 * 1024 * 1024 * 1024,
                 configured.cache.table_bloom_index_filter_size
             );
-            assert_eq!(HashMap::new(), configured.catalogs);
         },
     );
 
@@ -800,66 +795,6 @@ path = "_cache"
                 CacheStorageTypeConfig::Disk
             );
             assert_eq!(cache_config.disk_cache_config.path, "_cache");
-
-            // NOTE:
-            //
-            // after the config conversion procedure:
-            // Outer -> Inner -> Outer
-            //
-            // config in `catalog` field will be moved to `catalogs` field
-            assert!(cfg.catalog.address.is_empty());
-            assert!(cfg.catalog.protocol.is_empty());
-            // config in `catalog` field, with name of "hive"
-            assert!(cfg.catalogs.contains_key("hive"), "catalogs is none!");
-            // config in `catalogs` field, with name of "my_hive"
-            assert!(cfg.catalogs.contains_key("my_hive"), "catalogs is none!");
-
-            let inner: CatalogConfig = cfg.catalogs["my_hive"].clone();
-            assert_eq!("hive", inner.ty);
-            assert_eq!(
-                "127.0.0.1:9083", inner.hive.metastore_address,
-                "address incorrect"
-            );
-            assert_eq!("binary", inner.hive.protocol, "protocol incorrect");
-        },
-    );
-
-    // remove temp file
-    fs::remove_file(file_path)?;
-
-    Ok(())
-}
-
-/// Test old hive catalog
-#[test]
-fn test_override_config_old_hive_catalog() -> anyhow::Result<()> {
-    let file_path = temp_dir().join("databend_test_override_config_old_hive_catalog.toml");
-
-    let mut f = fs::File::create(&file_path)?;
-    f.write_all(
-        r#"
-[catalog]
-address = "1.1.1.1:10000"
-protocol = "binary"
-"#
-        .as_bytes(),
-    )?;
-
-    // Make sure all data flushed.
-    f.flush()?;
-
-    temp_env::with_vars(
-        vec![("CONFIG_FILE", Some(file_path.to_string_lossy().as_ref()))],
-        || {
-            let cfg = InnerConfig::load_for_test().expect("config load success");
-
-            assert_eq!(cfg.catalogs["hive"], CatalogConfig {
-                ty: "hive".to_string(),
-                hive: CatalogHiveConfig {
-                    metastore_address: "1.1.1.1:10000".to_string(),
-                    protocol: ThriftProtocol::Binary.to_string(),
-                },
-            });
         },
     );
 
@@ -901,46 +836,6 @@ spill_local_disk_path = "/data/spill"
     Ok(())
 }
 
-/// Test new hive catalog
-#[test]
-fn test_override_config_new_hive_catalog() -> anyhow::Result<()> {
-    let file_path = temp_dir().join("databend_test_override_config_new_hive_catalog.toml");
-
-    let mut f = fs::File::create(&file_path)?;
-    f.write_all(
-        r#"
-[catalogs.my_hive]
-type = "hive"
-address = "1.1.1.1:12000"
-protocol = "binary"
-"#
-        .as_bytes(),
-    )?;
-
-    // Make sure all data flushed.
-    f.flush()?;
-
-    temp_env::with_vars(
-        vec![("CONFIG_FILE", Some(file_path.to_string_lossy().as_ref()))],
-        || {
-            let cfg = InnerConfig::load_for_test().expect("config load success");
-
-            assert_eq!(cfg.catalogs["my_hive"], CatalogConfig {
-                ty: "hive".to_string(),
-                hive: CatalogHiveConfig {
-                    metastore_address: "1.1.1.1:12000".to_string(),
-                    protocol: ThriftProtocol::Binary.to_string(),
-                },
-            });
-        },
-    );
-
-    // remove temp file
-    fs::remove_file(file_path)?;
-
-    Ok(())
-}
-
 #[test]
 fn test_env_config_obsoleted_silently_ignored() -> anyhow::Result<()> {
     let obsoleted = vec![
@@ -959,6 +854,15 @@ fn test_env_config_obsoleted_silently_ignored() -> anyhow::Result<()> {
             "QUERY_SHARE_ENDPOINT_ADDRESS",
             Some("http://127.0.0.1:8080"),
         ),
+        (
+            "QUERY_HTTP_HANDLER_TLS_SERVER_ROOT_CA_CERT",
+            Some("/tmp/ca.pem"),
+        ),
+        ("QUERY_API_TLS_SERVER_ROOT_CA_CERT", Some("/tmp/ca.pem")),
+        ("STORAGE_HDFS_NAME_NODE", Some("hdfs://127.0.0.1:9000")),
+        ("STORAGE_HDFS_ROOT", Some("/data")),
+        ("CATALOG_ADDRESS", Some("127.0.0.1:9083")),
+        ("CATALOG_PROTOCOL", Some("binary")),
         ("QUERY_MAX_CACHED_QUERIES_PROFILES", Some("50")),
         ("CACHE_ENABLE_TABLE_BLOOM_INDEX_CACHE", Some("false")),
         ("CACHE_TABLE_META_SEGMENT_COUNT", Some("100")),

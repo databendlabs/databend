@@ -33,8 +33,6 @@ use databend_common_meta_app::storage::StorageAzblobConfig;
 use databend_common_meta_app::storage::StorageCosConfig;
 use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageGcsConfig;
-#[cfg(feature = "storage-hdfs")]
-use databend_common_meta_app::storage::StorageHdfsConfig;
 use databend_common_meta_app::storage::StorageHttpConfig;
 use databend_common_meta_app::storage::StorageHuggingfaceConfig;
 use databend_common_meta_app::storage::StorageIpfsConfig;
@@ -64,6 +62,7 @@ use crate::StorageHttpClient;
 use crate::concurrent_limit_layer::ConcurrentLimitLayer;
 use crate::config::CredentialChainConfig;
 use crate::config::EndpointPolicyScope;
+#[cfg(any(test, feature = "test-util"))]
 use crate::fault_injection_layer::FaultInjectionLayer;
 use crate::get_storage_encryption_handler;
 use crate::http_client::get_storage_http_client;
@@ -132,13 +131,12 @@ fn init_operator_uncached_with(
             endpoint_policy_scope,
             retry_stats,
         )?,
-        #[cfg(feature = "storage-hdfs")]
-        StorageParams::Hdfs(cfg) => build_operator(
-            init_hdfs_operator(cfg)?,
-            cfg.network_config.as_ref(),
-            endpoint_policy_scope,
-            retry_stats.clone(),
-        )?,
+        StorageParams::Hdfs(_) => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                anyhow!("HDFS storage backend is not supported"),
+            ));
+        }
         StorageParams::Http(cfg) => {
             let (builder, layer) = init_http_operator(cfg)?;
             build_operator(
@@ -280,11 +278,12 @@ fn build_operator<B: Builder>(
         // Magic happens here. We will add a layer upon original
         // storage operator so that all underlying storage operations
         // will send to storage runtime.
-        .layer(RuntimeLayer::new(GlobalIORuntime::instance()))
-        // Test-only fault injection; inert unless a test installs a rule. Below the retry
-        // layer so that injected temporary errors are retried like real ones.
-        .layer(FaultInjectionLayer)
-        .finish();
+        .layer(RuntimeLayer::new(GlobalIORuntime::instance()));
+    // Test-only fault injection; inert unless a test installs a rule. Below the retry
+    // layer so that injected temporary errors are retried like real ones.
+    #[cfg(any(test, feature = "test-util"))]
+    let ob = ob.layer(FaultInjectionLayer);
+    let ob = ob.finish();
 
     // Make sure the http client has been updated.
     // HTTP-based storage backends built through this path, including S3,
@@ -525,18 +524,6 @@ fn sanitize_gcs_service_account(credential: &str) -> Result<String> {
         "private_key": field("private_key")?,
     });
     Ok(BASE64_STANDARD.encode(sanitized.to_string()))
-}
-
-/// init_hdfs_operator will init an opendal hdfs operator.
-#[cfg(feature = "storage-hdfs")]
-fn init_hdfs_operator(cfg: &StorageHdfsConfig) -> Result<impl Builder> {
-    let builder = services::Hdfs::default()
-        // Endpoint.
-        .name_node(&cfg.name_node)
-        // Root
-        .root(&cfg.root);
-
-    Ok(builder)
 }
 
 fn init_ipfs_operator(cfg: &StorageIpfsConfig) -> Result<impl Builder> {

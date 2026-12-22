@@ -21,7 +21,7 @@ databend-common-base = { workspace = true }
 databend-common-expression = { workspace = true }
 databend-common-meta-api = { workspace = true }
 databend-common-meta-app = { workspace = true }
-databend-common-meta-control = { workspace = true }
+databend-common-meta-control = { workspace = true, features = ["lua"] }
 databend-common-meta-store = { workspace = true }
 databend-common-storage = { workspace = true }
 databend-common-tracing = { workspace = true }
@@ -53,12 +53,6 @@ tokio = { workspace = true }
 [[bin]]
 name = "databend-meta"
 path = "meta/ee_main.rs"
-doctest = false
-test = false
-
-[[bin]]
-name = "databend-meta-oss"
-path = "meta/oss_main.rs"
 doctest = false
 test = false
 

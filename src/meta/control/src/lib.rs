@@ -27,6 +27,7 @@ pub mod grpc_client_config;
 pub mod import;
 mod import_v004;
 pub mod keys_layout_from_grpc;
+#[cfg(feature = "lua")]
 pub mod lua_support;
 pub(crate) mod reading;
 mod upgrade;

@@ -4454,7 +4454,6 @@ pub fn priv_type(i: Input) -> IResult<UserPrivilegeType> {
     let drop_role = value(UserPrivilegeType::DropRole, rule! { DROP ~ ROLE });
     let grant = value(UserPrivilegeType::Grant, rule! { GRANT });
     let create_stage = value(UserPrivilegeType::CreateStage, rule! { CREATE ~ STAGE });
-    let set = value(UserPrivilegeType::Set, rule! { SET });
     let drop = value(UserPrivilegeType::Drop, rule! { DROP });
     let create = value(UserPrivilegeType::Create, rule! { CREATE });
     let create_masking_policy = value(
@@ -4500,7 +4499,6 @@ pub fn priv_type(i: Input) -> IResult<UserPrivilegeType> {
             | #drop_role
             | #grant
             | #create_stage
-            | #set
             | #drop
             | #create_masking_policy
             | #apply_masking_policy

@@ -140,7 +140,7 @@ async fn test_user_manager() -> anyhow::Result<()> {
         assert_eq!(old_user.grants, UserGrantSet::empty());
 
         let mut add_priv = UserPrivilegeSet::empty();
-        add_priv.set_privilege(UserPrivilegeType::Set);
+        add_priv.set_privilege(UserPrivilegeType::Select);
         user_mgr
             .grant_privileges_to_user(&tenant, user_info.identity(), GrantObject::Global, add_priv)
             .await?;
@@ -148,7 +148,7 @@ async fn test_user_manager() -> anyhow::Result<()> {
         assert!(
             new_user
                 .grants
-                .verify_privilege(&GrantObject::Global, UserPrivilegeType::Set)
+                .verify_privilege(&GrantObject::Global, UserPrivilegeType::Select)
         );
         assert!(
             !new_user

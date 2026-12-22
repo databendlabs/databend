@@ -7,6 +7,10 @@ license = { workspace = true }
 publish = { workspace = true }
 edition = { workspace = true }
 
+[features]
+default = []
+lua = ["dep:mlua"]
+
 [dependencies]
 databend-common-meta-process = { workspace = true }
 databend-common-tracing = { workspace = true }
@@ -20,7 +24,7 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 display-more = { workspace = true }
 futures = { workspace = true }
-mlua = { workspace = true }
+mlua = { workspace = true, optional = true }
 raft-log = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -32,6 +36,7 @@ url = { workspace = true }
 [dev-dependencies]
 chrono = { workspace = true }
 databend-common-meta-app = { workspace = true }
+databend-common-meta-control = { path = ".", features = ["lua"] }
 databend-common-proto-conv = { workspace = true }
 databend-meta-test-harness = { workspace = true }
 poem = { workspace = true }
