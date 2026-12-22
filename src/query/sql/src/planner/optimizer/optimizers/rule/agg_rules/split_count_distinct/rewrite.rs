@@ -28,8 +28,6 @@
 //! distinct calls count only rows of their own branch, `MIN`/`MAX` roll up all branches by
 //! idempotence, and `COUNT`/`SUM0`/`SUM` roll up only the first branch.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
@@ -43,7 +41,6 @@ use super::classify::CompanionOp;
 use super::classify::SplitItem;
 use crate::ColumnBindingBuilder;
 use crate::MetadataRef;
-use crate::Symbol;
 use crate::Visibility;
 use crate::optimizer::ir::SExpr;
 use crate::plans::Aggregate;
@@ -63,8 +60,8 @@ struct Branches {
     grouping_id: BoundColumnRef,
     /// `_grouping_id` of each distinct key set.
     set_ids: Vec<u32>,
-    /// Dedicated nullable symbol of each rolled-up key, by original symbol.
-    keys: HashMap<Symbol, BoundColumnRef>,
+    /// Dedicated nullable symbol of each key, aligned with `extra_cols`.
+    keys: Vec<BoundColumnRef>,
 }
 
 impl Branches {
@@ -87,7 +84,7 @@ pub(super) fn build_split_plan(
     let mut grouping_sets = None;
     let mut branches = None;
     if classified.distinct_sets.len() == 1 {
-        inner_group_items.extend(classified.distinct_sets[0].iter().map(|col| item_of(col)));
+        inner_group_items.extend(classified.extra_cols.iter().map(|col| item_of(col)));
     } else {
         let Some(expansion) = expand_keys(agg, &classified, metadata)? else {
             return Ok(None);
@@ -130,9 +127,13 @@ pub(super) fn build_split_plan(
                         }
                         for col in &nullable {
                             // Only an originally nullable key can be NULL on its own branch.
-                            let key = branches
-                                .as_ref()
-                                .and_then(|b| b.keys.get(&col.column.index));
+                            let key = branches.as_ref().and_then(|b| {
+                                classified
+                                    .extra_cols
+                                    .iter()
+                                    .position(|c| c.column.index == col.column.index)
+                                    .map(|i| &b.keys[i])
+                            });
                             conds.push(call("is_not_null", vec![column(key.unwrap_or(*col))])?);
                         }
                         let hit = derive(
@@ -259,14 +260,7 @@ fn expand_keys(
     classified: &ClassifiedAggregate<'_>,
     metadata: &MetadataRef,
 ) -> Result<Option<Expansion>> {
-    let mut seen = HashSet::new();
-    let extra_cols: Vec<&BoundColumnRef> = classified
-        .distinct_sets
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|col| seen.insert(col.column.index))
-        .collect();
+    let extra_cols = &classified.extra_cols;
     if agg.group_items.len() + extra_cols.len() > MAX_GROUPING_KEYS {
         return Ok(None);
     }
@@ -284,7 +278,7 @@ fn expand_keys(
     }
 
     let mut group_items = agg.group_items.clone();
-    let mut keys = HashMap::with_capacity(extra_cols.len());
+    let mut keys = Vec::with_capacity(extra_cols.len());
     for col in extra_cols {
         let ty = col.column.data_type.wrap_nullable();
         let key = derive(
@@ -297,7 +291,7 @@ fn expand_keys(
         );
         bottom.compute(key.clone(), to_nullable(column(col), &col.column.data_type));
         group_items.push(item_of(&key));
-        keys.insert(col.column.index, key);
+        keys.push(key);
     }
     let grouping_id = derive(
         metadata,
@@ -309,8 +303,10 @@ fn expand_keys(
     let sets = classified
         .distinct_sets
         .iter()
-        .map(|set| {
-            let set_keys = set.iter().map(|col| keys[&col.column.index].column.index);
+        .map(|&set| {
+            let set_keys = (0..keys.len())
+                .filter(|i| set & (1 << i) != 0)
+                .map(|i| keys[i].column.index);
             agg.group_items
                 .iter()
                 .map(|g| g.index)
@@ -340,7 +336,6 @@ fn expand_keys(
 /// Items of an `EvalScalar` that passes columns through and computes derived ones.
 struct MidEval {
     items: Vec<ScalarItem>,
-    seen: HashSet<Symbol>,
     /// Whether any item computes a derived column, so the `EvalScalar` is needed.
     computes: bool,
 }
@@ -348,33 +343,33 @@ struct MidEval {
 impl MidEval {
     fn new(group_items: &[ScalarItem]) -> Self {
         let mut eval = MidEval {
-            items: Vec::new(),
-            seen: HashSet::new(),
+            items: Vec::with_capacity(group_items.len()),
             computes: false,
         };
         for item in group_items {
-            if eval.seen.insert(item.index) {
-                eval.items.push(item.clone());
-            }
+            eval.push_once(item.clone());
         }
         eval
     }
 
     fn pass(&mut self, col: &BoundColumnRef) -> ScalarExpr {
-        if self.seen.insert(col.column.index) {
-            self.items.push(item_of(col));
-        }
+        self.push_once(item_of(col));
         column(col)
     }
 
     fn compute(&mut self, col: BoundColumnRef, scalar: ScalarExpr) -> ScalarExpr {
-        self.seen.insert(col.column.index);
         self.items.push(ScalarItem {
             index: col.column.index,
             scalar,
         });
         self.computes = true;
         ScalarExpr::BoundColumnRef(col)
+    }
+
+    fn push_once(&mut self, item: ScalarItem) {
+        if !self.items.iter().any(|i| i.index == item.index) {
+            self.items.push(item);
+        }
     }
 }
 

@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
-
 use databend_common_expression::types::DataType;
 
 use crate::Symbol;
@@ -67,8 +64,11 @@ pub(super) enum SplitItem<'a> {
 
 pub(super) struct ClassifiedAggregate<'a> {
     pub items: Vec<SplitItem<'a>>,
-    /// Canonical sets of extra non-group columns (`D_s \ G`), in first-seen order.
-    pub distinct_sets: Vec<Vec<&'a BoundColumnRef>>,
+    /// Distinct arguments outside `GROUP BY` over all calls, in first-seen order.
+    pub extra_cols: Vec<&'a BoundColumnRef>,
+    /// Distinct key sets (`D_s \ G`) as masks over `extra_cols`, in first-seen order. Equal masks
+    /// share one set, so permuted or repeated arguments deduplicate once.
+    pub distinct_sets: Vec<u32>,
 }
 
 pub(super) fn classify_aggregate_plan(agg: &Aggregate) -> Option<ClassifiedAggregate<'_>> {
@@ -83,9 +83,8 @@ pub(super) fn classify_aggregate_plan(agg: &Aggregate) -> Option<ClassifiedAggre
         return None;
     }
 
-    let group_key_set: HashSet<Symbol> = agg.group_items.iter().map(|g| g.index).collect();
-    let mut distinct_sets: Vec<Vec<&BoundColumnRef>> = Vec::new();
-    let mut set_index_by_key: HashMap<Vec<Symbol>, usize> = HashMap::new();
+    let mut extra_cols: Vec<&BoundColumnRef> = Vec::new();
+    let mut distinct_sets: Vec<u32> = Vec::new();
     let mut items = Vec::with_capacity(agg.aggregate_functions.len());
 
     for item in &agg.aggregate_functions {
@@ -102,8 +101,7 @@ pub(super) fn classify_aggregate_plan(agg: &Aggregate) -> Option<ClassifiedAggre
             if func.args.is_empty() {
                 return None;
             }
-            let mut seen_in_call = HashSet::with_capacity(func.args.len());
-            let mut args = Vec::with_capacity(func.args.len());
+            let mut args: Vec<&BoundColumnRef> = Vec::with_capacity(func.args.len());
             for arg in &func.args {
                 let ScalarExpr::BoundColumnRef(col) = arg else {
                     return None;
@@ -114,30 +112,38 @@ pub(super) fn classify_aggregate_plan(agg: &Aggregate) -> Option<ClassifiedAggre
                 ) {
                     return None;
                 }
-                if seen_in_call.insert(col.column.index) {
+                if !args.iter().any(|a| a.column.index == col.column.index) {
                     args.push(col);
                 }
             }
 
-            let extra_cols: Vec<&BoundColumnRef> = args
-                .iter()
-                .copied()
-                .filter(|col| !group_key_set.contains(&col.column.index))
-                .collect();
-            if extra_cols.is_empty() {
+            let mut set = 0u32;
+            for col in &args {
+                if agg.group_items.iter().any(|g| g.index == col.column.index) {
+                    continue;
+                }
+                let pos = match extra_cols
+                    .iter()
+                    .position(|c: &&BoundColumnRef| c.column.index == col.column.index)
+                {
+                    Some(pos) => pos,
+                    // A set is a `u32` mask over `extra_cols`.
+                    None if extra_cols.len() == u32::BITS as usize => return None,
+                    None => {
+                        extra_cols.push(*col);
+                        extra_cols.len() - 1
+                    }
+                };
+                set |= 1 << pos;
+            }
+            if set == 0 {
                 return None;
             }
-
-            let mut canonical_key: Vec<Symbol> =
-                extra_cols.iter().map(|col| col.column.index).collect();
-            canonical_key.sort();
-            let set_idx = match set_index_by_key.get(&canonical_key) {
-                Some(&idx) => idx,
+            let set_idx = match distinct_sets.iter().position(|&s| s == set) {
+                Some(idx) => idx,
                 None => {
-                    let idx = distinct_sets.len();
-                    distinct_sets.push(extra_cols);
-                    set_index_by_key.insert(canonical_key, idx);
-                    idx
+                    distinct_sets.push(set);
+                    distinct_sets.len() - 1
                 }
             };
 
@@ -165,6 +171,7 @@ pub(super) fn classify_aggregate_plan(agg: &Aggregate) -> Option<ClassifiedAggre
 
     Some(ClassifiedAggregate {
         items,
+        extra_cols,
         distinct_sets,
     })
 }
