@@ -559,6 +559,14 @@ pub trait TableExt: Table {
 }
 impl<T: ?Sized> TableExt for T where T: Table {}
 
+/// A table ID together with the ID of the database that holds it, as grants and ownership by ID
+/// identify a table.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct QualifiedTableId {
+    pub db_id: u64,
+    pub table_id: u64,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum TimeNavigation {
     TimeTravel {
