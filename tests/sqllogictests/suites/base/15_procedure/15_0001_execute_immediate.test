@@ -422,6 +422,27 @@ BEGIN
 END;
 $$;
 
+# The lambda of COLUMNS(...) sees script names too.
+query error `c` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET c := 'b';
+    LET y := (SELECT COLUMNS(c -> c = 'a') FROM (SELECT 7 AS a, 9 AS b));
+    RETURN y;
+END;
+$$;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 'b';
+    LET y := (SELECT COLUMNS(c -> c = x) FROM (SELECT 7 AS a, 9 AS b));
+    RETURN y;
+END;
+$$;
+----
+9
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

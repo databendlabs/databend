@@ -672,6 +672,9 @@ impl Binder {
             };
 
             let mut temp_ctx = BindContext::new();
+            // The lambda is text of the statement: it may name script names,
+            // see `ScriptName`, though it sees no column of the input.
+            temp_ctx.definition_scope = input_context.definition_scope.clone();
             let mut type_checker = TypeChecker::try_create(
                 &mut temp_ctx,
                 self.ctx.clone(),
