@@ -51,8 +51,10 @@ fn test_from_arrow_rs() {
 
     let array_dict = Arc::new(DictionaryArray::new(array_k, array_v)) as _;
 
+    // Strings of an import, plain and as a dictionary.
     for arr in [array, array_dict] {
-        let column = Column::from_arrow_rs(arr.clone(), &DataType::String.wrap_nullable()).unwrap();
+        let column =
+            Column::from_foreign_arrow(arr.clone(), &DataType::String.wrap_nullable()).unwrap();
         let c = column.into_arrow_rs();
         assert_eq!(c.len(), arr.len());
     }
@@ -107,12 +109,12 @@ fn test_from_arrow_rs_rejects_other_type() {
         );
     }
 
-    // All NULL reads back as a constant NULL only for a nullable type.
+    // All NULL reads back as a constant NULL only for a nullable type; a type that is not
+    // nullable has no NULL.
     let all_null = Arc::new(Int8Array::from(vec![None, None])) as ArrayRef;
     assert!(Value::from_arrow_rs(all_null.clone(), &int64).is_err());
     let int8_type = DataType::Number(NumberDataType::Int8);
-    let value = Value::from_arrow_rs(all_null.clone(), &int8_type).unwrap();
-    assert!(value.as_column().is_some());
+    assert!(Value::from_arrow_rs(all_null.clone(), &int8_type).is_err());
     let value = Value::from_arrow_rs(all_null, &int8_type.wrap_nullable()).unwrap();
     assert_eq!(value.as_scalar(), Some(&Scalar::Null));
 
@@ -221,4 +223,60 @@ fn test_timestamp_ntz_arrow_field_keeps_type() -> Result<()> {
         TableDataType::Timestamp
     );
     Ok(())
+}
+
+#[test]
+fn test_foreign_arrow_cannot_name_opaque() {
+    use std::collections::HashMap;
+
+    use arrow_schema::DataType as ArrowDataType;
+    use arrow_schema::Field;
+    use arrow_schema::Schema;
+    use databend_common_exception::ErrorCode;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchema;
+    use databend_common_expression::converts::arrow::ARROW_EXT_TYPE_OPAQUE;
+    use databend_common_expression::converts::arrow::EXTENSION_KEY;
+
+    // The layout Databend writes for OPAQUE(2), which is internal to the engine.
+    let opaque = Field::new(
+        "o",
+        ArrowDataType::FixedSizeList(
+            Arc::new(Field::new_list_field(ArrowDataType::UInt64, false)),
+            2,
+        ),
+        false,
+    )
+    .with_metadata(HashMap::from([(
+        EXTENSION_KEY.to_string(),
+        ARROW_EXT_TYPE_OPAQUE.to_string(),
+    )]));
+    assert_eq!(
+        TableField::try_from(&opaque).unwrap().data_type,
+        TableDataType::Opaque(2)
+    );
+
+    let nested = [
+        opaque.clone(),
+        Field::new_list("l", opaque.clone(), false),
+        Field::new_struct(
+            "s",
+            vec![Field::new("i", ArrowDataType::Int32, false), opaque],
+            false,
+        ),
+    ];
+    for field in nested {
+        let err = TableField::from_foreign_arrow(&field).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::BAD_DATA_VALUE_TYPE, "{err}");
+        let err = TableSchema::from_foreign_arrow(&Schema::new(vec![field])).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::BAD_DATA_VALUE_TYPE, "{err}");
+    }
+
+    // Other types are inferred as before.
+    let int = Field::new("i", ArrowDataType::Int32, true);
+    assert_eq!(
+        TableField::from_foreign_arrow(&int).unwrap(),
+        TableField::try_from(&int).unwrap()
+    );
 }

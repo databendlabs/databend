@@ -26,6 +26,7 @@ extern crate core;
 mod aggregate;
 mod aggregate_group_keys;
 mod arrow;
+mod arrow_conversion;
 mod block;
 mod block_thresholds;
 mod block_vec;

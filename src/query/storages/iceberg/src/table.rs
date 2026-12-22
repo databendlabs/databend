@@ -186,7 +186,7 @@ impl IcebergTable {
                 .map(|s| s.parse::<ColumnId>())
                 .transpose()?
                 .unwrap_or(0);
-            let mut field = TableField::try_from(arrow_f.as_ref())?;
+            let mut field = TableField::from_foreign_arrow(arrow_f.as_ref())?;
             field.column_id = field_id;
             fields.push(field);
         }

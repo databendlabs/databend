@@ -250,7 +250,7 @@ impl UDFFlightClient {
                     "Decode UDF schema failed on UDF function {func_name}: {err}"
                 ))
             })
-            .and_then(|schema| DataSchema::try_from(&schema))?;
+            .and_then(|schema| DataSchema::from_foreign_arrow(&schema))?;
 
         let fields_num = schema.fields().len();
         if fields_num == 0 {
@@ -343,34 +343,31 @@ impl UDFFlightClient {
         record_request_external_duration(func_name, request_duration);
 
         let result_batch = result_batch?;
-        let schema = DataSchema::try_from(&(*result_batch.schema()))?;
+        let schema = DataSchema::from_foreign_arrow(&result_batch.schema())?;
+        let result_fields = schema.fields();
+        let result_rows = result_batch.num_rows();
+        if result_fields.is_empty() || result_rows == 0 {
+            return Err(ErrorCode::EmptyDataFromServer(
+                "Get empty data from UDF Server",
+            ));
+        }
+        if let Some(expected_rows) = num_rows {
+            if result_rows != expected_rows {
+                return Err(ErrorCode::UDFDataError(format!(
+                    "UDF server should return {expected_rows} rows, but it returned {result_rows} rows"
+                )));
+            }
+        }
+        record_request_external_batch_rows(func_name, result_rows);
+        // Only a table function is called without knowing the number of rows.
+        check_result_types(return_type, num_rows.is_none(), result_fields)?;
+
         let mut result_block =
             DataBlock::from_record_batch(&schema, &result_batch).map_err(|err| {
                 ErrorCode::UDFDataError(format!(
                     "Cannot convert arrow record batch to data block: {err}"
                 ))
             })?;
-
-        let result_fields = schema.fields();
-        if result_fields.is_empty() || result_block.is_empty() {
-            return Err(ErrorCode::EmptyDataFromServer(
-                "Get empty data from UDF Server",
-            ));
-        }
-
-        if let Some(expected_rows) = num_rows {
-            if result_block.num_rows() != expected_rows {
-                return Err(ErrorCode::UDFDataError(format!(
-                    "UDF server should return {} rows, but it returned {} rows",
-                    expected_rows,
-                    result_block.num_rows()
-                )));
-            }
-        }
-        record_request_external_batch_rows(func_name, result_block.num_rows());
-
-        // Only a table function is called without knowing the number of rows.
-        check_result_types(return_type, num_rows.is_none(), result_fields)?;
         for (entry, field) in result_block
             .columns_mut()
             .iter_mut()

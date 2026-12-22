@@ -245,7 +245,7 @@ impl Processor for PaimonTableSource {
                 let mut block = if batch.num_columns() == 0 {
                     DataBlock::new(vec![], batch.num_rows())
                 } else {
-                    DataBlock::from_record_batch(self.output_schema.as_ref(), &batch)?
+                    DataBlock::from_foreign_record_batch(self.output_schema.as_ref(), &batch)?
                 };
                 block = self.apply_remaining_limit(block);
                 if block.is_empty() && matches!(self.remaining_limit, Some(Some(0))) {
