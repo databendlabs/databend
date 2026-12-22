@@ -49,5 +49,17 @@ $$;
 ----
 1
 
+# `*` expands to the virtual computed column too.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT max(w) FROM (SELECT * FROM t));
+    RETURN y;
+END;
+$$;
+----
+22
+
 statement ok
 DROP DATABASE test_script_name_virtual_column

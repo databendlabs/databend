@@ -282,11 +282,11 @@ impl<'a> CoreExprArena<'a> {
                 column, resolved, ..
             } => {
                 let column = *column;
-                if let Some(value) = resolver.script_name(column) {
+                if let Some(name) = resolver.script_name(column) {
                     // A node may be a child of several nodes of one expression;
                     // it resolves once.
                     if resolved.is_none() {
-                        self.resolve_script_name(resolver, id, column, value);
+                        self.resolve_script_name(resolver, id, name);
                     }
                     return;
                 }
@@ -446,19 +446,18 @@ impl<'a> CoreExprArena<'a> {
         self.resolve_window(resolver, id);
     }
 
-    /// Resolve the column reference `column` at `id`, a name that the
-    /// statement of a script may write for `value`, see `ScriptName`: if SQL
-    /// names nothing by it, the reference is the value, as if the statement
-    /// wrote `:var`; if SQL names something too, it is ambiguous.
-    fn resolve_script_name(
+    /// Resolve the column reference at `id`, which the statement of a script
+    /// writes for the script name `name`, see `ScriptName`: if SQL names
+    /// nothing by it, the reference is the value, as if the statement wrote
+    /// `:var`; if SQL names something too, it is ambiguous.
+    fn resolve_script_name<'s>(
         &mut self,
-        resolver: &mut Resolver<'_>,
+        resolver: &mut Resolver<'s>,
         id: CoreExprId,
-        column: &'a ColumnRef,
-        value: Expr,
+        name: ScriptNameRef<'s, '_>,
     ) {
-        let result = match resolver.try_resolve_reference(column) {
-            Ok(None) => match self.lower_ast_expr(self.ast_pool().alloc(value)) {
+        let result = match resolver.try_resolve_script_name(&name) {
+            Ok(None) => match self.lower_ast_expr(self.ast_pool().alloc(name.value)) {
                 Ok(value) => {
                     // Later passes see the value where the name was written.
                     self.nodes.swap(id.index, value.index);
@@ -467,7 +466,7 @@ impl<'a> CoreExprArena<'a> {
                 }
                 Err(err) => Err(err),
             },
-            Ok(Some(_)) => Err(ambiguous_script_name(column)),
+            Ok(Some(_)) => Err(ambiguous_script_name(&name)),
             Err(err) => Err(err),
         };
         self.record_name_env(resolver, id);
@@ -517,24 +516,33 @@ fn undefined_name(column: &ColumnRef, span: databend_common_ast::Span) -> ErrorC
     ErrorCode::SemanticError(format!("column {column} doesn't exist")).set_span(span)
 }
 
-/// The error for the script name `column` that SQL names something by too,
-/// see `ScriptName`.
-fn ambiguous_script_name(column: &ColumnRef) -> ErrorCode {
-    let ColumnID::Name(ident) = &column.column else {
-        return ErrorCode::Internal(format!("{column} is no script name"));
-    };
-    match &column.table {
+/// The error for the script name `name` that SQL names something by too, see
+/// `ScriptName`.
+fn ambiguous_script_name(name: &ScriptNameRef<'_, '_>) -> ErrorCode {
+    let column = name.column;
+    match name.table {
         None => ErrorCode::SemanticError(format!(
-            "`{ident}` is ambiguous in a subquery: use `:{ident}` for the script variable, \
+            "`{column}` is ambiguous in a subquery: use `:{column}` for the script variable, \
              or qualify the column with its table name"
         ))
-        .set_span(ident.span),
+        .set_span(column.span),
         Some(table) => ErrorCode::SemanticError(format!(
-            "`{table}.{ident}` is ambiguous in a subquery: assign `{table}.{ident}` to a \
+            "`{table}.{column}` is ambiguous in a subquery: assign `{table}.{column}` to a \
              variable and use it as `:var`, or use a table alias other than `{table}`"
         ))
-        .set_span(merge_span(table.span, ident.span)),
+        .set_span(merge_span(table.span, column.span)),
     }
+}
+
+/// A column reference that the statement of a script writes for a script
+/// name, see `ScriptName`, in the clause `scope` where it is resolved.
+struct ScriptNameRef<'s, 'c> {
+    scope: &'s ClauseScope<'s>,
+    /// The row variable of `r.col`, or `None` for a bare name.
+    table: Option<&'c Identifier>,
+    column: &'c Identifier,
+    /// The value it stands for if SQL names nothing by it.
+    value: Expr,
 }
 
 /// The expressions of a window specification written in place.
@@ -552,10 +560,10 @@ fn window_exprs(window: &CoreWindow<'_>) -> SmallVec<[CoreExprId; 4]> {
 }
 
 impl<'s> Resolver<'s> {
-    /// The value that the column reference `column` stands for if SQL names
-    /// nothing by it, where the statement of a script writes it, see
-    /// `ScriptName`. The body of a definition is no text of the statement.
-    fn script_name(&self, column: &ColumnRef) -> Option<Expr> {
+    /// The script name that the column reference `column` is where the
+    /// statement of a script writes it, see `ScriptName`. The body of a
+    /// definition is no text of the statement.
+    fn script_name<'c>(&self, column: &'c ColumnRef) -> Option<ScriptNameRef<'s, 'c>> {
         let Namespace::Query(scope) = self.namespace else {
             return None;
         };
@@ -567,41 +575,41 @@ impl<'s> Resolver<'s> {
         else {
             return None;
         };
-        scope
+        let value = scope
             .input
             .definition_scope
-            .script_name(table.as_ref(), ident)
-            .cloned()
+            .script_name(table.as_ref(), ident)?
+            .clone();
+        Some(ScriptNameRef {
+            scope,
+            table: table.as_ref(),
+            column: ident,
+            value,
+        })
     }
 
-    /// What the script name `column` refers to in SQL where the resolver is,
+    /// What the script name `name` refers to in SQL where the resolver is,
     /// as `resolve_reference` resolves it, or `None` if it refers to nothing.
-    fn try_resolve_reference(&mut self, column: &ColumnRef) -> Result<Option<ResolvedRef>> {
-        let (Namespace::Query(scope), ColumnID::Name(ident)) = (self.namespace, &column.column)
-        else {
-            return self.resolve_reference(column).map(Some);
-        };
+    fn try_resolve_script_name(&self, name: &ScriptNameRef<'s, '_>) -> Result<Option<ResolvedRef>> {
         let names = self.name_resolution_ctx;
-        let database = column
-            .database
-            .as_ref()
-            .map(|ident| normalize_identifier(ident, names).name);
-        let table = column
+        let table = name
             .table
-            .as_ref()
-            .map(|ident| normalize_identifier(ident, names).name);
-        let name = normalize_identifier(ident, names);
-        if database.is_none()
-            && table.is_none()
-            && self.lambda_params.iter().flatten().any(|p| *p == name.name)
+            .map(|table| normalize_identifier(table, names).name);
+        let column = normalize_identifier(name.column, names);
+        if table.is_none()
+            && self
+                .lambda_params
+                .iter()
+                .flatten()
+                .any(|p| *p == column.name)
         {
-            return Ok(Some(ResolvedRef::LambdaParam(name.name)));
+            return Ok(Some(ResolvedRef::LambdaParam(column.name)));
         }
-        scope.input.try_resolve_name_in(
+        name.scope.input.try_resolve_name_in(
             self.order,
-            database.as_deref(),
+            None,
             table.as_deref(),
-            &name,
+            &column,
             self.aliases,
             names,
         )
