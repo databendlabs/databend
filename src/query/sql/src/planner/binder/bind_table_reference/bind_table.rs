@@ -215,6 +215,21 @@ impl Binder {
             }
         };
 
+        // A stored definition, e.g. a view, keeps SQL text, so its table names
+        // are resolved again each time it is read. The session catalog looks up
+        // the session's temporary tables before persistent ones, so without this
+        // check a session could stand in its own temporary table for a table the
+        // definition reads, such as the table a view filters rows by. Reject it
+        // instead of resolving either table. The scratch table of a materialized
+        // CTE is created by this query and stays allowed.
+        if table_meta.is_temp() && cte_suffix_name.is_none() && !self.definition_scope.is_session()
+        {
+            return Err(ErrorCode::TableEngineNotSupported(format!(
+                "Table '{database}'.'{table_name}' resolves to a temporary table, which a view or other stored definition cannot reference"
+            ))
+            .set_span(*span));
+        }
+
         if consume && !table_meta.is_stream() {
             return Err(ErrorCode::StorageUnsupported(
                 "WITH CONSUME only support in STREAM",
