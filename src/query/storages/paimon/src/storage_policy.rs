@@ -42,7 +42,8 @@ const ALLOWED_SCHEMES: [&str; 3] = ["s3", "s3a", "oss"];
 /// Option prefixes paimon-rust reads S3 options from, as paimon-java does.
 const S3_PREFIXES: [&str; 3] = ["fs.s3a.", "s3a.", "s3."];
 
-/// The ECS metadata service paimon-rust's DLF token loader uses by default.
+/// Matches paimon-rust's `api/auth/dlf_provider.rs` default (not exported).
+/// Only this exact HTTP URL is trusted for Alibaba Cloud's instance metadata.
 const ECS_METADATA_URL: &str = "http://100.100.100.200/latest/meta-data/Ram/security-credentials/";
 
 /// Endpoint options other than the S3 ones.
@@ -52,13 +53,7 @@ const ENDPOINT_OPTIONS: [&str; 2] = ["fs.oss.endpoint", "dlf.oss-endpoint"];
 /// takes default options from the catalog server; they are checked before the
 /// catalog is used.
 pub(crate) async fn create_catalog(options: &HashMap<String, String>) -> Result<Arc<dyn Catalog>> {
-    create_catalog_with(options, StorageSecurityRegistry::allow_insecure()).await
-}
-
-async fn create_catalog_with(
-    options: &HashMap<String, String>,
-    allow_insecure: bool,
-) -> Result<Arc<dyn Catalog>> {
+    let allow_insecure = StorageSecurityRegistry::allow_insecure();
     ensure_secure_catalog_options(options, allow_insecure)?;
     let paimon_options = options_from_map(options)?;
     if paimon_options
@@ -460,7 +455,7 @@ mod tests {
             ("token.provider", "bear"),
             ("token", "t"),
         ]);
-        create_catalog_with(&options, false).await
+        create_catalog(&options).await
     }
 
     #[tokio::test]

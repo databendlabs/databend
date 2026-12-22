@@ -62,6 +62,10 @@ name = "security"
 path = "tests/security.rs"
 
 [[test]]
+name = "storage_policy"
+path = "tests/storage_policy.rs"
+
+[[test]]
 name = "system_tables"
 path = "tests/system_tables.rs"
 

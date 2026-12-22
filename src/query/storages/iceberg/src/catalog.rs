@@ -388,10 +388,7 @@ impl IcebergMutableCatalog {
     /// create a new iceberg catalog from the endpoint_address
     #[fastrace::trace]
     pub fn try_create(info: Arc<CatalogInfo>) -> Result<Self> {
-        Self::try_create_with(info, StorageSecurityRegistry::allow_insecure())
-    }
-
-    fn try_create_with(info: Arc<CatalogInfo>, allow_insecure: bool) -> Result<Self> {
+        let allow_insecure = StorageSecurityRegistry::allow_insecure();
         let opt = match &info.meta.catalog_option {
             CatalogOption::Iceberg(opt) => opt,
             _ => unreachable!(
@@ -1198,7 +1195,7 @@ mod tests {
         let tenant = Tenant::new_literal("test");
         for opt in [hms("fs://x/warehouse", &[]), rest("fs://x/warehouse")] {
             // Building the catalog succeeds, so listing catalogs keeps working.
-            let ctl = IcebergMutableCatalog::try_create_with(catalog_info(opt), false).unwrap();
+            let ctl = IcebergMutableCatalog::try_create(catalog_info(opt)).unwrap();
             let err = ctl.iceberg_catalog().unwrap_err();
             assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
             assert!(
@@ -1218,7 +1215,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn catalog_wraps_inner_catalog_with_storage_policy() {
         let opt = hms("s3://bucket/warehouse", &[]);
-        let ctl = IcebergMutableCatalog::try_create_with(catalog_info(opt), false).unwrap();
+        let ctl = IcebergMutableCatalog::try_create(catalog_info(opt)).unwrap();
         let inner = format!("{:?}", ctl.iceberg_catalog().unwrap());
         assert!(inner.starts_with("StoragePolicyCatalog"), "{inner}");
     }
