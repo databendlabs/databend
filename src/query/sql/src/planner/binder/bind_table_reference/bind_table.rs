@@ -220,9 +220,12 @@ impl Binder {
         // the session's temporary tables before persistent ones, so without this
         // check a session could stand in its own temporary table for a table the
         // definition reads, such as the table a view filters rows by. Reject it
-        // instead of resolving either table. The scratch table of a materialized
-        // CTE is created by this query and stays allowed.
-        if table_meta.is_temp() && cte_suffix_name.is_none() && !self.definition_scope.is_session()
+        // instead of resolving either table. The scratch table a materialized
+        // CTE of this query created stays allowed, including where a later
+        // producer of a legacy definition reads it by its generated name.
+        if table_meta.is_temp()
+            && !self.definition_scope.is_session()
+            && !self.ctx.is_m_cte_temp_table(&database, table_meta.name())
         {
             return Err(ErrorCode::TableEngineNotSupported(format!(
                 "Table '{database}'.'{table_name}' resolves to a temporary table, which a view or other stored definition cannot reference"
