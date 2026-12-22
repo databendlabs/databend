@@ -859,10 +859,6 @@ impl Settings {
         self.try_get_u64("recluster_block_size")
     }
 
-    pub fn set_compact_max_block_selection(&self, val: u64) -> Result<()> {
-        self.try_set_u64("compact_max_block_selection", val)
-    }
-
     pub fn get_compact_max_block_selection(&self) -> Result<u64> {
         self.try_get_u64("compact_max_block_selection")
     }
@@ -1084,17 +1080,8 @@ impl Settings {
         self.try_get_u64("grouping_sets_channel_size")
     }
 
-    // Set grouping_sets_channel_size.
-    pub fn set_grouping_sets_channel_size(&self, val: u64) -> Result<()> {
-        self.try_set_u64("grouping_sets_channel_size", val)
-    }
-
     pub fn get_short_sql_max_length(&self) -> Result<u64> {
         self.try_get_u64("short_sql_max_length")
-    }
-
-    pub fn set_short_sql_max_length(&self, val: u64) -> Result<()> {
-        self.try_set_u64("short_sql_max_length", val)
     }
 
     pub fn get_enable_prune_pipeline(&self) -> Result<bool> {
@@ -1219,10 +1206,6 @@ impl Settings {
         self.try_get_u64("max_query_memory_usage")
     }
 
-    pub fn set_max_query_memory_usage(&self, max_memory_usage: u64) -> Result<()> {
-        self.try_set_u64("max_query_memory_usage", max_memory_usage)
-    }
-
     pub fn get_allow_query_exceeded_limit(&self) -> Result<bool> {
         Ok(self.try_get_u64("allow_query_exceeded_limit")? == 1)
     }
@@ -1304,10 +1287,6 @@ impl Settings {
 
     pub fn get_enable_stored_column_rewrite(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_stored_column_rewrite")? != 0)
-    }
-
-    pub fn set_enable_stored_column_rewrite(&self, val: u64) -> Result<()> {
-        self.try_set_u64("enable_stored_column_rewrite", val)
     }
 
     pub fn get_enable_parallel_union_all(&self) -> Result<bool> {

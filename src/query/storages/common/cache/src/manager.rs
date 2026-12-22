@@ -24,7 +24,6 @@ use databend_common_metrics::cache::CacheLookupCounters;
 use databend_common_metrics::cache::get_cache_access_count;
 use databend_common_metrics::cache::get_cache_hit_count;
 use databend_common_metrics::cache::get_cache_miss_count;
-use log::info;
 use log::warn;
 
 use crate::CacheDef;
@@ -112,13 +111,6 @@ impl CacheManager {
         tenant_id: impl Into<String>,
         ee_mode: bool,
     ) -> Result<Self> {
-        let ignored = ignored_disk_options(config);
-        if !ignored.is_empty() {
-            info!(
-                "[CacheManager] The disk cache no longer reads: {}",
-                ignored.join(", ")
-            );
-        }
         let disk = DiskCache::from_config(config, &tenant_id.into(), ee_mode)?;
         let store: Arc<dyn KindStore> = if config.shared_memory_enabled {
             let ignored = LegacyKinds::global().ignored_options(config, *max_server_memory_usage);
@@ -411,66 +403,6 @@ fn parse_u64(value: &str, arg: &str) -> Result<u64> {
             "cache capacity must be a number of bytes, '<n>%' or 'default', got '{arg}'"
         ))
     })
-}
-
-/// Options of the pre-refactor disk tiers the disk cache no longer reads, when set: the disk
-/// pools replace the per-kind sizes, column chunks are no longer kept in memory as raw bytes,
-/// and the queue is bounded in bytes, by `cache.disk.queue_bytes`. They are still accepted, so configs written for older versions start.
-fn ignored_disk_options(config: &CacheConfig) -> Vec<&'static str> {
-    let sizes = [
-        (
-            "disk_cache_table_bloom_index_meta_size",
-            config.disk_cache_table_bloom_index_meta_size,
-        ),
-        (
-            "disk_cache_table_bloom_index_data_size",
-            config.disk_cache_table_bloom_index_data_size,
-        ),
-        (
-            "disk_cache_inverted_index_meta_size",
-            config.disk_cache_inverted_index_meta_size,
-        ),
-        (
-            "disk_cache_inverted_index_lookup_size",
-            config.disk_cache_inverted_index_lookup_size,
-        ),
-        (
-            "disk_cache_inverted_index_payload_size",
-            config.disk_cache_inverted_index_payload_size,
-        ),
-        (
-            "disk_cache_vector_index_meta_size",
-            config.disk_cache_vector_index_meta_size,
-        ),
-        (
-            "disk_cache_vector_index_data_size",
-            config.disk_cache_vector_index_data_size,
-        ),
-        (
-            "disk_cache_spatial_index_meta_size",
-            config.disk_cache_spatial_index_meta_size,
-        ),
-        (
-            "disk_cache_spatial_index_data_size",
-            config.disk_cache_spatial_index_data_size,
-        ),
-        (
-            "disk_cache_virtual_column_meta_size",
-            config.disk_cache_virtual_column_meta_size,
-        ),
-    ];
-    let mut ignored: Vec<&'static str> = sizes
-        .into_iter()
-        .filter(|(_, size)| *size > 0)
-        .map(|(name, _)| name)
-        .collect();
-    if config.data_cache_in_memory_bytes > 0 {
-        ignored.push("data_cache_in_memory_bytes");
-    }
-    if config.table_data_cache_population_queue_size > 0 {
-        ignored.push("table_data_cache_population_queue_size");
-    }
-    ignored
 }
 
 fn adjustable_kind(name: &str) -> Result<CacheKind> {

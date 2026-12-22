@@ -42,8 +42,6 @@ fn configured() -> CacheConfig {
         inverted_index_lookup_size: 16,
         inverted_index_payload_size: 400,
         spatial_index_filter_size: 17,
-        // No longer read: column chunks are kept only on disk.
-        data_cache_in_memory_bytes: 18,
         table_data_deserialized_data_bytes: 19,
         ..CacheConfig::default()
     }
