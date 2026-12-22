@@ -17,16 +17,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use parquet::file::metadata::RowGroupMetaData;
-
 use crate::pipelines::processors::transforms::new_hash_join::common::CStyleCell;
+use crate::pipelines::processors::transforms::new_hash_join::common::SpillMetadata;
 use crate::sessions::QueryContext;
-
-#[derive(Debug)]
-pub struct SpillMetadata {
-    pub path: String,
-    pub row_groups: Vec<RowGroupMetaData>,
-}
 
 pub struct GraceHashJoinState {
     pub mutex: Mutex<()>,

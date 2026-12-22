@@ -191,7 +191,7 @@ impl Processor for TransformHashJoin {
 
                 if let Some(mut stream) = state.stream.take() {
                     if let Some(joined_data) = stream.next()? {
-                        self.joined_data = Some(joined_data);
+                        self.joined_data = (!joined_data.is_empty()).then_some(joined_data);
                         state.stream = Some(stream);
                     }
                 }
@@ -215,7 +215,7 @@ impl Processor for TransformHashJoin {
 
                 if let Some(mut stream) = state.stream.take() {
                     if let Some(joined_data) = stream.next()? {
-                        self.joined_data = Some(joined_data);
+                        self.joined_data = (!joined_data.is_empty()).then_some(joined_data);
                         state.stream = Some(stream);
                     } else {
                         state.initialize = false;

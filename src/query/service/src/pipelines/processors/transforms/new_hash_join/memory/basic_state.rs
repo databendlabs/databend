@@ -148,7 +148,7 @@ impl BasicHashJoinState {
         Ok(())
     }
 
-    pub(super) fn push_chunk(&self, chunk: DataBlock) {
+    pub(crate) fn push_chunk(&self, chunk: DataBlock) {
         let locked = self.mutex.lock();
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
@@ -160,6 +160,21 @@ impl BasicHashJoinState {
         self.mark_nulls.as_mut().push(vec![]);
         self.scan_queue.as_mut().push_back(chunk_index);
         self.broadcast_row_ids.as_mut().push(Buffer::default());
+    }
+
+    /// Takes back the last chunk added by `push_chunk`.
+    pub(crate) fn pop_chunk(&self) -> Option<DataBlock> {
+        let locked = self.mutex.lock();
+        let _locked = locked.unwrap_or_else(PoisonError::into_inner);
+
+        let chunk = self.chunks.as_mut().pop()?;
+        *self.build_rows.as_mut() -= chunk.num_rows();
+        self.build_queue.as_mut().pop_back();
+        self.scan_map.as_mut().pop();
+        self.mark_nulls.as_mut().pop();
+        self.scan_queue.as_mut().pop_back();
+        self.broadcast_row_ids.as_mut().pop();
+        Some(chunk)
     }
 
     pub fn steal_scan_chunk_index(&self) -> Option<(usize, usize)> {

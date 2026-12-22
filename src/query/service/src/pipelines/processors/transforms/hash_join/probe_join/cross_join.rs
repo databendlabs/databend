@@ -42,7 +42,7 @@ pub(crate) struct CrossJoinProbe {
 }
 
 impl CrossJoinProbe {
-    fn new(probe: DataBlock, build_rows: usize) -> Self {
+    pub(crate) fn new(probe: DataBlock, build_rows: usize) -> Self {
         Self {
             probe,
             build_block_index: 0,
@@ -53,7 +53,7 @@ impl CrossJoinProbe {
         }
     }
 
-    fn is_finished(&self, build_blocks: &[DataBlock]) -> bool {
+    pub(crate) fn is_finished(&self, build_blocks: &[DataBlock]) -> bool {
         self.probe.is_empty()
             || (self.window.is_none() && self.build_block_index >= build_blocks.len())
     }
@@ -192,7 +192,7 @@ impl CrossJoinProbe {
     /// Each call evaluates at most one candidate batch of `max_block_size`
     /// pairs, so even a predicate rejecting every pair returns control to the
     /// processor between batches.
-    fn next(
+    pub(crate) fn next(
         &mut self,
         build_blocks: &[DataBlock],
         build_projection: &BTreeSet<usize>,

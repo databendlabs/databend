@@ -1,6 +1,8 @@
-# Cross joins, and Inner joins without equi keys, stream all pairs through the
-# legacy executor's Cross cursor. Exercise bounded batches and replay with
-# duplicate/NULL rows, predicate-only columns, and completely pruned inputs.
+# run-with-settings: enable_experimental_new_join=0
+
+# Cross joins, and Inner joins without equi keys, stream all pairs through a
+# bounded cursor. Exercise bounded batches and replay with duplicate/NULL rows,
+# predicate-only columns, and completely pruned inputs.
 
 statement ok
 set max_block_size = 3;
@@ -185,6 +187,51 @@ select count(*), sum(a.number), sum(b.number)
 from numbers(31) a join numbers(37) b on a.number <> b.number;
 ----
 1116 16740 20181
+
+# Several workers share the build rounds and the probe files of each round.
+statement ok
+set max_threads = 8;
+
+statement ok
+set max_block_size = 40;
+
+query III
+select count(*), sum(a.number), sum(b.number)
+from numbers(3100) a cross join numbers(370) b;
+----
+1147000 1777276500 211621500
+
+query III
+select count(*), sum(a.number), sum(b.number)
+from numbers(3100) a join numbers(370) b on a.number <> b.number;
+----
+1146630 1777208235 211553235
+
+# The columns of both sides survive the spill files, whatever their type.
+query I???R?
+select l.number, r.n, r.a, r.t, r.d, r.v
+from numbers(2) l cross join (
+    select null as n, [number, null] as a, (number, 's') as t, number::decimal(20, 2) as d,
+           parse_json('{"k":1}') as v
+    from numbers(2)
+) r
+order by l.number, r.d;
+----
+0 NULL [0,NULL] (0,"s") 0.00 {"k":1}
+0 NULL [1,NULL] (1,"s") 1.00 {"k":1}
+1 NULL [0,NULL] (0,"s") 0.00 {"k":1}
+1 NULL [1,NULL] (1,"s") 1.00 {"k":1}
+
+# The build side of a correlated subquery is also read by a cache scan.
+query II
+select l.k, t.k from cross_streaming_l l, lateral(select r.k from cross_streaming_r r where r.k <> l.k) t
+order by 1, 2;
+----
+0 2
+1 0
+1 0
+1 2
+1 2
 
 statement ok
 unset (force_join_data_spill, join_spilling_buffer_threshold_per_proc_mb, max_block_size, max_threads, disable_join_reorder);

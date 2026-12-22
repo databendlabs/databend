@@ -75,6 +75,8 @@ pub struct HashJoinDesc {
     pub(crate) probe_schema: DataSchemaRef,
     pub(crate) broadcast_row_id_offset: Option<usize>,
     pub(crate) broadcast_right_sync_id: Option<u32>,
+    /// Whether a cache scan reads the build side from memory.
+    pub(crate) build_side_cached: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +197,7 @@ impl HashJoinDesc {
             probe_schema: join.probe.output_schema()?,
             broadcast_row_id_offset: join.broadcast_row_id_offset,
             broadcast_right_sync_id: join.broadcast_right_sync_id,
+            build_side_cached: join.build_side_cache_info.is_some(),
         })
     }
 
