@@ -411,6 +411,17 @@ $$;
 ----
 103
 
+# A set operation orders by a column only, and a script name that SQL names
+# nothing by is a value.
+query error can only order by column
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 1;
+    LET y := (SELECT count(*) FROM (SELECT number FROM numbers(3) UNION ALL SELECT number FROM numbers(2) ORDER BY n));
+    RETURN y;
+END;
+$$;
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

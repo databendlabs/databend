@@ -216,34 +216,29 @@ impl Binder {
         let default_nulls_first = settings.get_nulls_first();
 
         for order in query.order_by.iter() {
-            match order.expr {
-                Expr::ColumnRef { .. } => {
-                    let scalar = scalar_binder.bind(&order.expr)?.0;
-                    match scalar {
-                        ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) => {
-                            let asc = order.asc.unwrap_or(true);
-                            let order_by_item = SortItem {
-                                index: column.index,
-                                asc,
-                                nulls_first: order
-                                    .nulls_first
-                                    .unwrap_or_else(|| default_nulls_first(asc)),
-                            };
-                            order_by_items.push(order_by_item);
-                        }
-                        _ => {
-                            return Err(ErrorCode::Internal("scalar should be BoundColumnRef")
-                                .set_span(order.expr.span()));
-                        }
-                    }
-                }
-                _ => {
-                    return Err(
-                        ErrorCode::SemanticError("can only order by column".to_string())
-                            .set_span(order.expr.span()),
-                    );
-                }
-            }
+            // A name may bind to a value, as a script name that SQL names
+            // nothing by does, which is no column either.
+            let column = match &order.expr {
+                Expr::ColumnRef { .. } => match scalar_binder.bind(&order.expr)?.0 {
+                    ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) => Some(column),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(column) = column else {
+                return Err(
+                    ErrorCode::SemanticError("can only order by column".to_string())
+                        .set_span(order.expr.span()),
+                );
+            };
+            let asc = order.asc.unwrap_or(true);
+            order_by_items.push(SortItem {
+                index: column.index,
+                asc,
+                nulls_first: order
+                    .nulls_first
+                    .unwrap_or_else(|| default_nulls_first(asc)),
+            });
         }
         let sort_plan = Sort {
             items: order_by_items,

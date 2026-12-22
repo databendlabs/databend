@@ -238,7 +238,8 @@ where A: super::TypeCheckAdapter
                             )),
                         },
                     };
-                    let deref!((field_scalar, _)) = self.resolve(&column_expr)?;
+                    let deref!((field_scalar, _)) =
+                        self.resolve_without_script_names(&column_expr)?;
                     let Ok(column_ref) = BoundColumnRef::try_from(field_scalar) else {
                         return Err(ErrorCode::SemanticError(
                             "invalid arguments for search function, field must be a column"
@@ -419,7 +420,7 @@ where A: super::TypeCheckAdapter
                     column: ColumnID::Name(Identifier::from_name(query_scalar.span(), field)),
                 },
             };
-            let deref!((field_scalar, _)) = self.resolve(&column_expr)?;
+            let deref!((field_scalar, _)) = self.resolve_without_script_names(&column_expr)?;
             let Ok(column_ref) = BoundColumnRef::try_from(field_scalar) else {
                 return Err(ErrorCode::SemanticError(
                     "invalid arguments for search function, field must be a column".to_string(),

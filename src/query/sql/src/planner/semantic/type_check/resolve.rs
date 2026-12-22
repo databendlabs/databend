@@ -275,6 +275,21 @@ where A: TypeCheckAdapter
         self.resolve_checked_core(&arena, root)
     }
 
+    /// Bind `expr`, which the binder builds from text that is no text of the
+    /// statement, such as the expression of a virtual computed column or the
+    /// fields a search function names in a string: it writes no script name,
+    /// see `ScriptName`.
+    pub(super) fn resolve_without_script_names(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
+        let scope = self.bind_context.definition_scope.without_script_names();
+        let scope = std::mem::replace(&mut self.bind_context.definition_scope, scope);
+        let result = self.resolve(expr);
+        self.bind_context.definition_scope = scope;
+        result
+    }
+
     /// How the names of columns, SELECT aliases and lambda parameters in
     /// what is being bound are normalized: as the session does for a query,
     /// as the definition does for its body, see `BindingScope`. A definition

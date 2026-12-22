@@ -1,0 +1,54 @@
+## Copyright 2023 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+## The fields that a search function names in a string are no text of a script
+## statement, though a script variable of the same name is read elsewhere in
+## the expression.
+
+statement ok
+CREATE OR REPLACE DATABASE test_search_script_names
+
+statement ok
+USE test_search_script_names
+
+statement ok
+CREATE TABLE docs(id INT, content STRING, INVERTED INDEX docs_idx(content)) storage_format = 'parquet'
+
+statement ok
+INSERT INTO docs VALUES (1, 'needle document'), (2, 'ordinary message'), (3, 'another needle')
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET content := 'x';
+    LET y := (SELECT count(*) FROM docs WHERE match('content', 'needle')) * 10 + (SELECT length(content));
+    RETURN y;
+END;
+$$;
+----
+21
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET content := 'x';
+    LET y := (SELECT count(*) FROM docs WHERE query('content:needle')) * 10 + (SELECT length(content));
+    RETURN y;
+END;
+$$;
+----
+21
+
+statement ok
+DROP DATABASE test_search_script_names

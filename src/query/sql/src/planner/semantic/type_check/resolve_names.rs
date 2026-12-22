@@ -284,9 +284,11 @@ impl<'a> CoreExprArena<'a> {
                 resolved,
             } => {
                 let column = *column;
-                // Only a reference with a span is written in the statement: a
-                // binder writes those it builds, such as the columns of an
-                // UNPIVOT or the arguments of a row access policy, without one.
+                // A reference that the binder builds without a span, such as a
+                // column of an UNPIVOT or an argument of a row access policy, is
+                // no text of the statement. One it builds with a span, from text
+                // that is no text of the statement either, binds without script
+                // names, see `TypeChecker::resolve_without_script_names`.
                 if span.is_some()
                     && let Some(name) = resolver.script_name(column)
                 {
