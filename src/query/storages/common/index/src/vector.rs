@@ -52,6 +52,17 @@ pub fn normalize_vector(vector: &mut [f32]) {
     }
 }
 
+/// Decodes one row of FP16 refine data, little-endian halves, into `out`.
+pub fn decode_fp16_row(bytes: &[u8], out: &mut [f32]) -> Result<()> {
+    if bytes.len() != out.len() * 2 {
+        return Err(ErrorCode::StorageOther("FP16 row size mismatch"));
+    }
+    for (value, bytes) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *value = f16::from_bits(u16::from_le_bytes(*bytes)).to_f32();
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub struct VectorDistanceKernel {
     implementation: VectorDistanceKernelImpl,

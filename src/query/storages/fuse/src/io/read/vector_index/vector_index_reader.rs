@@ -402,4 +402,61 @@ mod tests {
         assert_ne!(small, refine.page_request(0)?.0);
         Ok(())
     }
+
+    /// The layout sample takes evenly spaced rows of the pages, skips the NULL rows,
+    /// and has nothing to take from a legacy index.
+    #[tokio::test]
+    async fn test_sample_fp16_rows() -> Result<()> {
+        crate::test_utils::init_test_globals()?;
+        let operator = Operator::new(Memory::default())?.finish();
+        let location = write_bundle(&operator, "sample").await?;
+        let identity = VectorIndexIdentity {
+            name: "vi".to_owned(),
+            version: "v1".to_owned(),
+            column_id: COLUMN_ID,
+        };
+        let settings = ReadSettings {
+            max_gap_size: 0,
+            max_range_size: 1024 * 1024,
+            parquet_fast_read_bytes: 0,
+        };
+        let sample = |rows_per_page| {
+            crate::io::read::sample_fp16_rows(
+                &operator,
+                &settings,
+                &location,
+                &identity,
+                ROWS,
+                CachePolicy::DEFAULT,
+                4,
+                rows_per_page,
+            )
+        };
+        // All 100 rows are one page: rows 5, 15, ..., 95, none of them NULL.
+        let rows = sample(10).await?.unwrap();
+        assert_eq!(rows.len(), 10 * DIM);
+        for (i, row) in rows.chunks_exact(DIM).enumerate() {
+            let expected = (10 * i + 5) as f32 * 0.01;
+            assert!(row.iter().all(|value| (value - expected).abs() < 1e-3));
+        }
+        // Every row: the 10 NULL rows are left out.
+        assert_eq!(sample(1000).await?.unwrap().len(), 90 * DIM);
+
+        let legacy = IndexFileLocation::Legacy {
+            path: "legacy.index".to_owned(),
+        };
+        let none = crate::io::read::sample_fp16_rows(
+            &operator,
+            &settings,
+            &legacy,
+            &identity,
+            ROWS,
+            CachePolicy::DEFAULT,
+            4,
+            10,
+        )
+        .await?;
+        assert!(none.is_none());
+        Ok(())
+    }
 }

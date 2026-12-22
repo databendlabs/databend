@@ -77,6 +77,7 @@ pub use vector_index::VectorIndexReader;
 pub use vector_index::load_bundle_reads;
 pub use vector_index::load_vector_index_files;
 pub use vector_index::load_vector_index_meta;
+pub use vector_index::sample_fp16_rows;
 pub use virtual_column::VirtualBlockReadResult;
 pub use virtual_column::VirtualColumnReader;
 pub use virtual_column::VirtualParquetSchemaCache;

@@ -22,4 +22,5 @@ pub use vector_index_bundle_loader::load_bundle_reads;
 pub use vector_index_loader::VectorIndexIdentity;
 pub use vector_index_loader::load_vector_index_files;
 pub use vector_index_loader::load_vector_index_meta;
+pub use vector_index_loader::sample_fp16_rows;
 pub use vector_index_reader::VectorIndexReader;

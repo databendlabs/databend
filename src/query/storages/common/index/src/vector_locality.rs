@@ -15,6 +15,10 @@
 //! Immutable hierarchical layout model. All batches sorted together must use the
 //! same model: independently trained leaf ordinals are not comparable.
 
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
@@ -31,6 +35,92 @@ const MAX_DEPTH: usize = 24;
 
 /// All null/non-finite/undefined-cosine values sort after the model's valid leaves.
 pub const INVALID_VECTOR_LAYOUT_KEY: u64 = u64::MAX;
+
+/// Version, distance, dimension, leaf count and node count of `to_bytes`.
+const MODEL_HEADER_BYTES: usize = 1 + 1 + 4 + 4 + 4;
+const MODEL_FORMAT_VERSION: u8 = 1;
+
+fn distance_code(distance: VectorDistanceType) -> u8 {
+    match distance {
+        VectorDistanceType::L1 => 0,
+        VectorDistanceType::L2 => 1,
+        VectorDistanceType::Dot => 2,
+    }
+}
+
+fn distance_from_code(code: u8) -> Option<VectorDistanceType> {
+    match code {
+        0 => Some(VectorDistanceType::L1),
+        1 => Some(VectorDistanceType::L2),
+        2 => Some(VectorDistanceType::Dot),
+        _ => None,
+    }
+}
+
+struct ModelReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl ModelReader<'_> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let bytes = self
+            .bytes
+            .get(self.offset..self.offset + N)
+            .ok_or_else(|| ErrorCode::InvalidClusterKeys("Truncated vector layout model"))?;
+        self.offset += N;
+        Ok(bytes.try_into().unwrap())
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        self.take::<4>().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        self.take::<8>().map(u64::from_le_bytes)
+    }
+}
+
+/// A [`VectorLayoutModel`] as the bytes of `to_bytes`, carried by a recluster plan
+/// to every node that runs its tasks. Serialized as base64, which keeps the JSON of
+/// a distributed plan near the size of the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedVectorLayoutModel(pub Arc<Vec<u8>>);
+
+impl EncodedVectorLayoutModel {
+    pub fn encode(model: &VectorLayoutModel) -> Self {
+        Self(Arc::new(model.to_bytes()))
+    }
+
+    pub fn decode(&self) -> Result<VectorLayoutModel> {
+        VectorLayoutModel::from_bytes(&self.0)
+    }
+}
+
+impl serde::Serialize for EncodedVectorLayoutModel {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64_STANDARD.encode(self.0.as_slice()))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EncodedVectorLayoutModel {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        BASE64_STANDARD
+            .decode(text)
+            .map(|bytes| Self(Arc::new(bytes)))
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 /// Whether a vector gets a model leaf: finite, and nonzero for cosine (`Dot`).
 /// Other vectors get `INVALID_VECTOR_LAYOUT_KEY` and are not used for training.
@@ -85,7 +175,7 @@ enum LayoutNode {
 }
 
 impl VectorLayoutModel {
-    /// Train once on a bounded prefix sample. Rows are indices into a working copy;
+    /// Train once on a bounded sample. Rows are indices into a working copy;
     /// only those training indices are partitioned, never the complete input records.
     pub fn train(
         mut samples: Vec<f32>,
@@ -130,6 +220,108 @@ impl VectorLayoutModel {
 
     pub fn leaf_count(&self) -> usize {
         self.leaf_count
+    }
+
+    pub fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    pub fn distance_type(&self) -> VectorDistanceType {
+        self.distance
+    }
+
+    /// The model as bytes, so that every task of a recluster, on any node, assigns
+    /// the same keys; see [`Self::from_bytes`].
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let split_bytes = 1 + 8 + 4 + 4 + 2 * self.dimension * 4;
+        let mut out = Vec::with_capacity(MODEL_HEADER_BYTES + self.nodes.len() * split_bytes);
+        out.push(MODEL_FORMAT_VERSION);
+        out.push(distance_code(self.distance));
+        out.extend_from_slice(&(self.dimension as u32).to_le_bytes());
+        out.extend_from_slice(&(self.leaf_count as u32).to_le_bytes());
+        out.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
+        for node in &self.nodes {
+            match node {
+                LayoutNode::Leaf(ordinal) => {
+                    out.push(0);
+                    out.extend_from_slice(&ordinal.to_le_bytes());
+                }
+                LayoutNode::Split {
+                    centers,
+                    threshold,
+                    left,
+                    right,
+                } => {
+                    out.push(1);
+                    out.extend_from_slice(&threshold.to_le_bytes());
+                    out.extend_from_slice(&(*left as u32).to_le_bytes());
+                    out.extend_from_slice(&(*right as u32).to_le_bytes());
+                    for value in centers {
+                        out.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The model of [`Self::to_bytes`]. Rejects bytes that do not make a tree whose
+    /// splits point to later nodes and whose leaves are numbered below the leaf count.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let invalid = || ErrorCode::InvalidClusterKeys("Invalid vector layout model");
+        let mut reader = ModelReader { bytes, offset: 0 };
+        if reader.u8()? != MODEL_FORMAT_VERSION {
+            return Err(ErrorCode::InvalidClusterKeys(
+                "Unsupported vector layout model version",
+            ));
+        }
+        let distance = distance_from_code(reader.u8()?).ok_or_else(invalid)?;
+        let dimension = reader.u32()? as usize;
+        let leaf_count = reader.u32()? as usize;
+        let node_count = reader.u32()? as usize;
+        if dimension == 0 || node_count == 0 || leaf_count == 0 || leaf_count > node_count {
+            return Err(invalid());
+        }
+        let mut nodes = Vec::with_capacity(node_count.min(bytes.len()));
+        for node in 0..node_count {
+            nodes.push(match reader.u8()? {
+                0 => {
+                    let ordinal = reader.u64()?;
+                    if ordinal >= leaf_count as u64 {
+                        return Err(invalid());
+                    }
+                    LayoutNode::Leaf(ordinal)
+                }
+                1 => {
+                    let threshold = f64::from_le_bytes(reader.take::<8>()?);
+                    let left = reader.u32()? as usize;
+                    let right = reader.u32()? as usize;
+                    if left <= node || right <= node || left >= node_count || right >= node_count {
+                        return Err(invalid());
+                    }
+                    let centers = (0..2 * dimension)
+                        .map(|_| reader.take::<4>().map(f32::from_le_bytes))
+                        .collect::<Result<Vec<_>>>()?;
+                    LayoutNode::Split {
+                        centers,
+                        threshold,
+                        left,
+                        right,
+                    }
+                }
+                _ => return Err(invalid()),
+            });
+        }
+        if reader.offset != bytes.len() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            dimension,
+            distance,
+            kernel: VectorDistanceKernel::new(dimension),
+            nodes,
+            leaf_count,
+        })
     }
 
     /// Identical vectors always get identical keys, regardless of input batch or
@@ -386,6 +578,45 @@ mod tests {
             let col = col.wrap_nullable(Some(vec![false, true, true].into_iter().collect()));
             assert_eq!(model.layout_keys(&col)?[0], INVALID_VECTOR_LAYOUT_KEY);
             assert!(model.layout_keys(&column(vec![1.0, 0.0, 0.0], 3)).is_err());
+        }
+        Ok(())
+    }
+
+    /// A model read back from its bytes, also through the JSON of a plan, assigns the
+    /// same keys; bytes that are not a model are rejected.
+    #[test]
+    fn model_bytes_round_trip() -> Result<()> {
+        let data: Vec<_> = (0..256)
+            .flat_map(|i| {
+                let angle = i as f32 * 0.1;
+                [angle.cos(), angle.sin(), (i % 7) as f32]
+            })
+            .collect();
+        let probe = column(data[..60].to_vec(), 3);
+        for distance in [
+            VectorDistanceType::Dot,
+            VectorDistanceType::L1,
+            VectorDistanceType::L2,
+        ] {
+            let model = VectorLayoutModel::train(data.clone(), 3, distance, 32)?;
+            assert!(model.leaf_count() > 1);
+            let encoded = EncodedVectorLayoutModel::encode(&model);
+            let json = serde_json::to_string(&encoded).unwrap();
+            let decoded: EncodedVectorLayoutModel = serde_json::from_str(&json).unwrap();
+            let restored = decoded.decode()?;
+            assert_eq!(restored.dimension(), 3);
+            assert_eq!(restored.distance_type(), distance);
+            assert_eq!(restored.leaf_count(), model.leaf_count());
+            assert_eq!(restored.layout_keys(&probe)?, model.layout_keys(&probe)?);
+
+            let bytes = model.to_bytes();
+            assert!(VectorLayoutModel::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(VectorLayoutModel::from_bytes(&trailing).is_err());
+            let mut version = bytes.clone();
+            version[0] = 0;
+            assert!(VectorLayoutModel::from_bytes(&version).is_err());
         }
         Ok(())
     }

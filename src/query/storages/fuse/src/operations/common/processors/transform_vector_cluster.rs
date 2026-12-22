@@ -41,8 +41,10 @@ const LAYOUT_BLOCK_BUDGET: usize = 64;
 /// gets its model leaf as sort key, so rows of all lanes and batches sort together:
 /// nearby vectors share a leaf and nearby leaves have close keys.
 ///
-/// Trained once on a sample of the first rows of any lane; a full sample, buffering
-/// pressure or the end of input freezes it, so no lane waits for another.
+/// A recluster gives every task the model it trained on a sample of all its input
+/// blocks, see `with_model`. Otherwise, the model is trained once on a sample of the
+/// first rows of any lane; a full sample, buffering pressure or the end of input
+/// freezes it, so no lane waits for another.
 pub struct SharedVectorLayout {
     dimension: usize,
     distance: VectorDistanceType,
@@ -63,20 +65,39 @@ impl SharedVectorLayout {
         distance: VectorDistanceType,
         rows_per_block: usize,
     ) -> Arc<Self> {
-        // Leaves of about an FP16 page, so a query's candidates share pages; capped by the model.
-        let leaf_budget = rows_per_block
-            .max(1)
-            .saturating_mul(LAYOUT_BLOCK_BUDGET)
-            .div_ceil(VECTOR_REFINE_PAGE_ROWS);
         let training_rows = (TRAINING_BYTES / dimension.max(1) / std::mem::size_of::<f32>())
             .clamp(1, MAX_TRAINING_ROWS);
         Arc::new(Self {
             dimension,
             distance,
             training_rows,
-            leaf_budget,
+            leaf_budget: Self::leaf_budget(rows_per_block),
             state: Mutex::new(LayoutState::default()),
         })
+    }
+
+    /// A layout that assigns keys with `model` from the first row, without sampling.
+    pub fn with_model(model: Arc<VectorLayoutModel>) -> Arc<Self> {
+        Arc::new(Self {
+            dimension: model.dimension(),
+            distance: model.distance_type(),
+            training_rows: 0,
+            leaf_budget: model.leaf_count(),
+            state: Mutex::new(LayoutState {
+                samples: Vec::new(),
+                model: Some(model),
+            }),
+        })
+    }
+
+    /// Leaves for blocks of `rows_per_block` rows: about one FP16 page of rows each
+    /// over `LAYOUT_BLOCK_BUDGET` blocks, so a query's candidates share pages; the
+    /// model caps it.
+    pub fn leaf_budget(rows_per_block: usize) -> usize {
+        rows_per_block
+            .max(1)
+            .saturating_mul(LAYOUT_BLOCK_BUDGET)
+            .div_ceil(VECTOR_REFINE_PAGE_ROWS)
     }
 
     /// Adds the vectors of `block` to the sample; returns whether the model is trained.
@@ -389,6 +410,36 @@ mod tests {
         let output = b.transform(rows(0, 8))?;
         assert_eq!(output.iter().map(DataBlock::num_rows).sum::<usize>(), 8);
         assert!(layout.state.lock().model.is_some());
+        Ok(())
+    }
+
+    /// A layout made with a trained model outputs every batch at once, with the
+    /// keys of that model.
+    #[test]
+    fn a_given_model_needs_no_sample() -> Result<()> {
+        let samples: Vec<f32> = rows(0, 16)
+            .get_by_offset(1)
+            .to_column()
+            .as_vector()
+            .and_then(|vector| vector.as_float32())
+            .map(|(values, _)| values.iter().map(|v| v.0).collect())
+            .unwrap();
+        let model = Arc::new(VectorLayoutModel::train(
+            samples,
+            2,
+            VectorDistanceType::Dot,
+            16,
+        )?);
+        let layout = SharedVectorLayout::with_model(model.clone());
+        let mut lane = TransformVectorCluster::new(1, layout.clone());
+        let output = lane.transform(rows(0, 4))?;
+        assert_eq!(output.iter().map(DataBlock::num_rows).sum::<usize>(), 4);
+        assert!(lane.on_finish(true)?.is_empty());
+        assert!(Arc::ptr_eq(
+            &model,
+            layout.state.lock().model.as_ref().unwrap()
+        ));
+        assert_two_leaves(&keys(&output));
         Ok(())
     }
 

@@ -274,6 +274,10 @@ pub(crate) const VECTOR_LEVEL_NEW: i32 = 0;
 pub(crate) const VECTOR_LEVEL_MIXED: i32 = 2;
 
 impl ReclusterStrategy for VectorReclusterStrategy {
+    fn vector_cluster_info(&self) -> Option<&VectorClusterInfo> {
+        Some(&self.info)
+    }
+
     fn select_segments(
         &self,
         properties: &ReclusterProperties,

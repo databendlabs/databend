@@ -21,6 +21,7 @@ mod recluster_mutator;
 mod recluster_strategy;
 mod recluster_table;
 mod recluster_task_budget;
+mod vector_layout_sample;
 mod vector_recluster;
 
 pub(crate) use hilbert_recluster::HilbertReclusterStrategy;

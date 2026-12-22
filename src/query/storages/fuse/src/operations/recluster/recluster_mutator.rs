@@ -295,6 +295,9 @@ pub struct ReclusterFinalCarry {
     // data is mixed with older clustered blocks. Blocks written by this pass are not
     // in the set, which ends it.
     pub(crate) vector_full_pass: Option<Arc<HashSet<String>>>,
+    // The layout model of the vector full pass, encoded: trained in its first round on
+    // all its blocks, so every round lays rows out alike.
+    pub(crate) vector_full_pass_layout: Option<Arc<Vec<u8>>>,
 }
 
 impl ReclusterFinalCarry {
@@ -303,17 +306,20 @@ impl ReclusterFinalCarry {
     pub fn start_vector_full_pass(&mut self, blocks: HashSet<String>) {
         self.reset();
         self.vector_full_pass = Some(Arc::new(blocks));
+        self.vector_full_pass_layout = None;
     }
 
     /// Forgets the scan state, keeping a started vector full pass and fallback state.
     pub fn reset(&mut self) {
-        let (vector_full_pass, lineage_disabled, index_merge_disabled) = (
+        let (vector_full_pass, vector_full_pass_layout, lineage_disabled, index_merge_disabled) = (
             self.vector_full_pass.take(),
+            self.vector_full_pass_layout.take(),
             self.lineage_disabled,
             self.index_merge_disabled,
         );
         *self = Self::default();
         self.vector_full_pass = vector_full_pass;
+        self.vector_full_pass_layout = vector_full_pass_layout;
         self.lineage_disabled = lineage_disabled;
         self.index_merge_disabled = index_merge_disabled;
     }
@@ -1212,9 +1218,9 @@ impl ReclusterMutator {
         &self,
         live_segments: &HashMap<&Location, usize>,
         selected: Vec<(ReclusterCandidateWindow, Vec<usize>)>,
-    ) -> Result<(u64, ReclusterParts)> {
+    ) -> Result<(u64, ReclusterParts, Vec<Arc<BlockMeta>>)> {
         if selected.is_empty() {
-            return Ok((0, ReclusterParts::default()));
+            return Ok((0, ReclusterParts::default(), Vec::new()));
         }
 
         let arrow_schema = self.schema.as_ref().into();
@@ -1222,6 +1228,7 @@ impl ReclusterMutator {
         let mut selected_block_keys = HashSet::new();
         let mut removed_segment_infos: HashMap<usize, Arc<SegmentInfo>> = HashMap::new();
         let mut tasks = Vec::new();
+        let mut task_blocks = Vec::new();
         let mut selected_block_count = 0u64;
 
         for (window, task_indices) in selected {
@@ -1322,11 +1329,12 @@ impl ReclusterMutator {
                     },
                 });
                 selected_block_count += block_metas.len() as u64;
+                task_blocks.extend(block_metas.into_iter().map(|(_, meta)| meta));
             }
         }
 
         if removed_segment_infos.is_empty() {
-            return Ok((0, ReclusterParts::default()));
+            return Ok((0, ReclusterParts::default(), Vec::new()));
         }
 
         let mut removed_segment_indexes = removed_segment_infos.keys().copied().collect::<Vec<_>>();
@@ -1375,14 +1383,19 @@ impl ReclusterMutator {
             })
             .transpose()?;
 
-        Ok((selected_block_count, ReclusterParts {
-            tasks,
-            task_batches,
-            remained_blocks,
-            virtual_schemas,
-            removed_segment_indexes,
-            removed_segment_summary,
-        }))
+        Ok((
+            selected_block_count,
+            ReclusterParts {
+                tasks,
+                task_batches,
+                remained_blocks,
+                virtual_schemas,
+                removed_segment_indexes,
+                removed_segment_summary,
+                vector_layout_model: None,
+            },
+            task_blocks,
+        ))
     }
 
     // Capture group selection time in tracing without duplicating strategy summaries.

@@ -37,6 +37,7 @@ use databend_storages_common_index::VectorBundleEntry;
 use databend_storages_common_index::VectorBundleFooter;
 use databend_storages_common_index::VectorBundlePageRead;
 use databend_storages_common_index::VectorIndexMeta;
+use databend_storages_common_index::decode_fp16_row;
 use databend_storages_common_index::vector_fp16_data_name;
 use databend_storages_common_index::vector_validity_name;
 use databend_storages_common_io::ReadSettings;
@@ -355,4 +356,102 @@ async fn load_footer(
         ));
     }
     Ok(footer)
+}
+
+/// Evenly spaced valid rows of a block, as f32, from `pages` evenly spaced pages of its
+/// FP16 data, `rows_per_page` of each: the training sample of a vector layout model.
+/// The rows of a block are sorted by layout leaf, so spreading the sample over the
+/// pages covers every region of the block. NULL rows, which hold placeholders, are
+/// skipped. `None` when the block has no FP16 data.
+///
+/// The pages bypass the memory cache, which keeps the pages queries refine.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_fp16_rows(
+    operator: &Operator,
+    settings: &ReadSettings,
+    location: &IndexFileLocation,
+    identity: &VectorIndexIdentity,
+    row_count: usize,
+    policy: CachePolicy,
+    pages: usize,
+    rows_per_page: usize,
+) -> Result<Option<Vec<f32>>> {
+    let IndexFileLocation::Bundle { path, size } = location else {
+        return Ok(None);
+    };
+    if row_count == 0 || pages == 0 || rows_per_page == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let footer = load_footer(operator, path, *size, identity, row_count, policy).await?;
+    if !footer
+        .components
+        .contains_key(&vector_fp16_data_name(identity.column_id))
+    {
+        return Ok(None);
+    }
+    let validity_name = vector_validity_name(identity.column_id);
+    let validity = if footer.components.contains_key(&validity_name) {
+        let mut data = load_bundle_components(
+            operator.clone(),
+            settings,
+            path,
+            &footer,
+            &[validity_name],
+            policy,
+        )
+        .await?;
+        let validity = data
+            .pop()
+            .filter(|bytes| bytes.len() == row_count.div_ceil(8));
+        Some(validity.ok_or_else(|| {
+            ErrorCode::StorageOther("Vector validity size does not match the block")
+        })?)
+    } else {
+        None
+    };
+    let refine = RefineData::open(operator, location, identity, row_count, policy).await?;
+    let total_pages = row_count.div_ceil(refine.rows_per_page);
+    let pages = pages.min(total_pages);
+    let ordinals: Vec<usize> = (0..pages)
+        .map(|i| (2 * i + 1) * total_pages / (2 * pages))
+        .collect();
+    let requests = ordinals
+        .iter()
+        .map(|&page| refine.page_request(page))
+        .collect::<Result<Vec<_>>>()?;
+    let mut settings = *settings;
+    settings.max_gap_size = 0;
+    let cache = BundleReadCache {
+        kind: CacheKind::of::<vector::Refine>(),
+        disk: policy.disk,
+        memory: None,
+    };
+    let storage = DiskCachedStorage::new(operator.clone());
+    let data = load_bundle_reads(storage, &settings, path, requests, cache).await?;
+
+    let dimension = refine.dimension;
+    let row_bytes = dimension * 2;
+    let mut samples = Vec::with_capacity(pages * rows_per_page * dimension);
+    let mut row = vec![0.0f32; dimension];
+    for (&page, bytes) in ordinals.iter().zip(data) {
+        let rows = refine.page_row_range(page)?;
+        let page_rows = (rows.end - rows.start) as usize;
+        if bytes.len() != page_rows * row_bytes {
+            return Err(ErrorCode::StorageOther("Invalid FP16 page"));
+        }
+        let take = rows_per_page.min(page_rows);
+        for i in 0..take {
+            let local = (2 * i + 1) * page_rows / (2 * take);
+            let block_row = rows.start as usize + local;
+            if validity
+                .as_ref()
+                .is_some_and(|bits| bits[block_row / 8] & (1 << (block_row % 8)) == 0)
+            {
+                continue;
+            }
+            decode_fp16_row(&bytes[local * row_bytes..(local + 1) * row_bytes], &mut row)?;
+            samples.extend_from_slice(&row);
+        }
+    }
+    Ok(Some(samples))
 }

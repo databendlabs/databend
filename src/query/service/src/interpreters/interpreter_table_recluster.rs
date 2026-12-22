@@ -59,6 +59,7 @@ use databend_common_storages_fuse::operations::is_auto_vacuum_enabled;
 use databend_common_storages_fuse::operations::vector_final_plan;
 use databend_common_storages_fuse::segment_zone_map::RefreshOutcome;
 use databend_enterprise_features::vacuum::get_vacuum_handler;
+use databend_storages_common_index::EncodedVectorLayoutModel;
 use databend_storages_common_index::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use log::error;
@@ -854,6 +855,7 @@ impl ReclusterTableInterpreter {
                     table_meta_timestamps,
                     table_info: table_info.clone(),
                     meta: PhysicalPlanMeta::new("Recluster"),
+                    vector_layout: parts.vector_layout_model.map(EncodedVectorLayoutModel),
                 });
                 (
                     plan,

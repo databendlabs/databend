@@ -76,6 +76,7 @@ use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::operations::index_merge_writer_budget;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
+use databend_storages_common_index::EncodedVectorLayoutModel;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::physical_plans::physical_plan::IPhysicalPlan;
@@ -102,6 +103,11 @@ pub struct Recluster {
     pub task_batches: Option<Vec<Vec<usize>>>,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// The layout model every task of a vector recluster lays its rows out with,
+    /// trained on a sample of all their input blocks; `None` for other tables, or to
+    /// let each task train on the first rows it reads.
+    #[serde(default)]
+    pub vector_layout: Option<EncodedVectorLayoutModel>,
 }
 
 #[typetag::serde]
@@ -125,6 +131,7 @@ impl IPhysicalPlan for Recluster {
             task_batches: self.task_batches.clone(),
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
+            vector_layout: self.vector_layout.clone(),
         })
     }
 
@@ -568,6 +575,7 @@ impl Recluster {
                 builder,
                 task,
                 &cluster_stats_gen,
+                self.vector_layout.as_ref(),
                 rows_per_block,
                 compact_thresholds,
                 max_threads,
@@ -762,6 +770,7 @@ impl Recluster {
         builder: &mut PipelineBuilder,
         task: &ReclusterTask,
         cluster_stats_gen: &ClusterStatsGenerator,
+        vector_layout: Option<&EncodedVectorLayoutModel>,
         rows_per_block: usize,
         compact_thresholds: BlockThresholds,
         max_threads: usize,
@@ -771,7 +780,20 @@ impl Recluster {
             let vector_column_input_offset = vector_operator.vector_column_input_offset;
             let dimension = vector_operator.info.dimension;
             let distance_type = vector_operator.info.distance_type;
-            let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
+            // The model of the recluster, trained on a sample of all its blocks; else
+            // the task trains one on the first rows it reads.
+            let layout = match vector_layout {
+                Some(encoded) => {
+                    let model = encoded.decode()?;
+                    if model.dimension() != dimension || model.distance_type() != distance_type {
+                        return Err(ErrorCode::Internal(
+                            "Vector recluster layout model does not match the cluster key",
+                        ));
+                    }
+                    SharedVectorLayout::with_model(Arc::new(model))
+                }
+                None => SharedVectorLayout::create(dimension, distance_type, rows_per_block),
+            };
             builder.main_pipeline.try_resize(1)?;
             builder.main_pipeline.add_accumulating_transformer(move || {
                 TransformVectorCluster::new(vector_column_input_offset, layout.clone())
@@ -1032,6 +1054,7 @@ mod tests {
                 task_batches: Some(vec![(0..task_count).rev().collect()]),
                 table_info: table.get_table_info().clone(),
                 table_meta_timestamps,
+                vector_layout: None,
             };
 
             // Placement already checked the coordinator's input bound. A smaller

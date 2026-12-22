@@ -373,7 +373,7 @@ impl FuseTable {
         let mut recluster_segment_pruner = None;
         let mut decode_semaphore = None;
 
-        let parts = loop {
+        let (mut parts, task_blocks) = loop {
             // Step 1: validate carried windows against the fresh snapshot.
             let carry_in = carry.pending.len();
             let valid_carry = std::mem::take(&mut carry.pending)
@@ -606,8 +606,8 @@ impl FuseTable {
                 }
             }
 
-            let (_, parts) = if pending_windows.is_empty() {
-                (0, ReclusterParts::default())
+            let (_, parts, task_blocks) = if pending_windows.is_empty() {
+                (0, ReclusterParts::default(), Vec::new())
             } else {
                 // Step 3: choose task candidates. Reaching the early-accept
                 // probe target prioritizes deep candidates, but does not reserve shared
@@ -686,7 +686,7 @@ impl FuseTable {
                 // whole range once against the latest snapshot before declaring it stable.
                 carry.pending = pending_windows;
                 carry.scan_cursor = scan_start;
-                break parts;
+                break (parts, task_blocks);
             }
 
             if has_cached_stable_windows {
@@ -708,9 +708,32 @@ impl FuseTable {
             );
             // LIMIT stops after the first non-pruned scan range.
             if scan_end >= number_segments || (limit.is_some() && scan_had_compact_segments) {
-                break parts;
+                break (parts, task_blocks);
             }
         };
+
+        // Every task of a vector recluster lays its rows out with one model, trained
+        // on a sample of all their blocks, not each on the first rows it reads. If the
+        // sample cannot be read, each task trains on its first rows, as before. The
+        // info is cloned: a borrow of the strategy object held across `await` makes
+        // the future fail the `Send` check (rust-lang/rust#100013).
+        let vector_info = mutator.strategy.vector_cluster_info().cloned();
+        if !parts.tasks.is_empty()
+            && let Some(info) = &vector_info
+        {
+            parts.vector_layout_model = match self
+                .vector_recluster_layout(ctx.clone(), info, carry, &snapshot, &task_blocks)
+                .await
+            {
+                Ok(model) => model,
+                Err(error) => {
+                    warn!(
+                        "recluster: vector layout sample failed, tasks train on their first rows: {error}"
+                    );
+                    None
+                }
+            };
+        }
 
         if mode != ReclusterMode::Aggressive {
             // Keeps a started vector full pass.
