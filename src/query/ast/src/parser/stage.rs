@@ -190,6 +190,33 @@ pub fn format_options(i: Input) -> IResult<FileFormatOptions> {
         |(_, _, _, values, _)| ("null_if".to_string(), FileFormatValue::StringList(values)),
     );
 
+    // Snowflake spellings of existing options, stored under the Databend names.
+    let field_optionally_enclosed_by = alt((
+        map(
+            rule! { FIELD_OPTIONALLY_ENCLOSED_BY ~ ^"=" ~ NONE },
+            |(_, _, v)| {
+                (
+                    "quote".to_string(),
+                    FileFormatValue::Keyword(v.text().to_string()),
+                )
+            },
+        ),
+        map(
+            rule! { FIELD_OPTIONALLY_ENCLOSED_BY ~ ^"=" ~ ^#literal_string },
+            |(_, _, v)| ("quote".to_string(), FileFormatValue::String(v)),
+        ),
+    ));
+    let empty_field_as_null = map(
+        rule! { EMPTY_FIELD_AS_NULL ~ ^"=" ~ ^#literal_bool },
+        |(_, _, v)| {
+            let empty_field_as = if v { "NULL" } else { "STRING" };
+            (
+                "empty_field_as".to_string(),
+                FileFormatValue::Keyword(empty_field_as.to_string()),
+            )
+        },
+    );
+
     map(
         rule! { ((
         #option_type
@@ -200,6 +227,8 @@ pub fn format_options(i: Input) -> IResult<FileFormatOptions> {
         | #bool_options
         | #none_options
         | #null_if
+        | #field_optionally_enclosed_by
+        | #empty_field_as_null
         ) ~ ","?)* },
         |opts| FileFormatOptions {
             options: opts
