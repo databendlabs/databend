@@ -1253,10 +1253,6 @@ impl Binder {
             options.insert(OPT_KEY_DATABASE_ID.to_owned(), db_id.to_string());
 
             let config = GlobalConfig::instance();
-            let is_blocking_fs = matches!(
-                storage_params.as_ref().unwrap_or(&config.storage.params),
-                StorageParams::Fs(_)
-            );
 
             // we should persist the storage format and compression type instead of using the default value in fuse table
             if !options.contains_key(OPT_KEY_STORAGE_FORMAT) {
@@ -1273,13 +1269,7 @@ impl Binder {
 
             if !options.contains_key(OPT_KEY_TABLE_COMPRESSION) {
                 let default_compression = match config.query.common.default_compression.as_str() {
-                    "" | "auto" => {
-                        if is_blocking_fs {
-                            "lz4"
-                        } else {
-                            "zstd"
-                        }
-                    }
+                    "" | "auto" => "zstd",
                     _ => config.query.common.default_compression.as_str(),
                 };
                 options.insert(

@@ -19,7 +19,7 @@ statement ok
 use vaccum_transient;
 
 statement ok
-create or replace transient table t (c int) 'fs:///tmp/vaccum_transient/';
+create or replace transient table t (c int) 's3://testbucket/vaccum_transient/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 # prepare data
 statement ok
@@ -32,7 +32,7 @@ statement ok
 insert into t values(3);
 
 statement ok
-create or replace stage stage_vacuum_transient url = 'fs:///tmp/vaccum_transient/';
+create or replace stage stage_vacuum_transient url = 's3://testbucket/vaccum_transient/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 # expect there are 3 segments/blocks/snapshots
 query I

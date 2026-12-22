@@ -19,6 +19,22 @@ import urllib.request
 from pathlib import Path
 
 
+# Every version keeps its data on the test S3 server, see scripts/ci/ci-setup-minio.sh.
+# Configs of old versions use local filesystem storage, which the current version cannot
+# read, so the storage of all versions is set by env, which overrides the config file.
+S3_ENDPOINT = "http://127.0.0.1:9900"
+S3_DATA_URL = "s3://testbucket/admin/"
+STORAGE_ENV = {
+    "STORAGE_TYPE": "s3",
+    "STORAGE_ALLOW_INSECURE": "true",
+    "STORAGE_S3_BUCKET": "testbucket",
+    "STORAGE_S3_ROOT": "admin",
+    "STORAGE_S3_ENDPOINT_URL": S3_ENDPOINT,
+    "STORAGE_S3_ACCESS_KEY_ID": "minioadmin",
+    "STORAGE_S3_SECRET_ACCESS_KEY": "minioadmin",
+}
+
+
 def load_test_cases(path: Path) -> list[dict | list[dict]]:
     """Load standalone cases and shared-data case groups from YAML."""
     import yaml
@@ -246,6 +262,7 @@ class TestContext:
                 ],
                 stdout=f,
                 stderr=f,
+                env={**os.environ, **STORAGE_ENV},
             )
         self.processes.append(proc)
 
@@ -334,11 +351,30 @@ class TestContext:
             print("        (--cmd ver not supported by this build)")
 
     def clean_data_dir(self) -> None:
-        """Remove and recreate the .databend data directory."""
+        """Remove the table data on S3 and recreate the .databend data directory."""
         print(" === Clean data dir")
         if self.data_dir.exists():
             shutil.rmtree(self.data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                "aws",
+                "--endpoint-url",
+                S3_ENDPOINT,
+                "s3",
+                "rm",
+                "--recursive",
+                "--only-show-errors",
+                S3_DATA_URL,
+            ],
+            env={
+                **os.environ,
+                "AWS_ACCESS_KEY_ID": STORAGE_ENV["STORAGE_S3_ACCESS_KEY_ID"],
+                "AWS_SECRET_ACCESS_KEY": STORAGE_ENV["STORAGE_S3_SECRET_ACCESS_KEY"],
+                "AWS_EC2_METADATA_DISABLED": "true",
+            },
+            check=True,
+        )
 
     def check_versions(self, query_versions: list[str]) -> None:
         """Print all binaries used by a compatibility scenario."""

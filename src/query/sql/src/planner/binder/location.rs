@@ -31,7 +31,6 @@ use databend_common_meta_app::storage::STORAGE_IPFS_DEFAULT_ENDPOINT;
 use databend_common_meta_app::storage::STORAGE_S3_DEFAULT_ENDPOINT;
 use databend_common_meta_app::storage::StorageAzblobConfig;
 use databend_common_meta_app::storage::StorageCosConfig;
-use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageGcsConfig;
 use databend_common_meta_app::storage::StorageHttpConfig;
 use databend_common_meta_app::storage::StorageHuggingfaceConfig;
@@ -635,7 +634,14 @@ fn build_uri_storage_params(
             // HTTP is special that we don't support dir, always return / instead.
             return Ok((StorageParams::Http(cfg), "/".to_string()));
         }
-        Scheme::Fs => StorageParams::Fs(StorageFsConfig { root }),
+        Scheme::Fs => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                anyhow!(
+                    "local filesystem locations are not supported, use an object storage location such as s3://bucket/path/"
+                ),
+            ));
+        }
         Scheme::Webhdfs => parse_webhdfs_params(l, root)?,
         Scheme::Huggingface => parse_huggingface_params(l, root)?,
         v => {

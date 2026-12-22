@@ -1,13 +1,8 @@
 import pytest
 
-
-def _quote_sql_string(value):
-    value = str(value)
-    return value.replace("'", "''")
+from ..utils import S3Dir
 
 
-def _stage_fs_url(path):
-    return f"fs://{_quote_sql_string(path)}/"
 
 
 def _expected_unload_bytes(format_name, delimiter):
@@ -24,14 +19,14 @@ def test_stage_read_with_non_utf8_encoding(copy_env, tmp_path, format_name, deli
     conn = copy_env.conn
     stage_name = copy_env.uniq_name
     table_name = f"{stage_name}_t"
-    stage_dir = tmp_path / stage_name
-    stage_dir.mkdir()
-    path = stage_dir / f"{format_name}_gbk.data"
+    stage_dir = S3Dir(tmp_path / stage_name, stage_name)
+    path = stage_dir.local / f"{format_name}_gbk.data"
     path.write_bytes(f"张三{delimiter}1\n".encode("gbk"))
 
+    stage_dir.upload()
     conn.exec(
         f"create or replace stage {stage_name} "
-        f"url='{_stage_fs_url(stage_dir)}' "
+        f"url={stage_dir.location()} "
         f"file_format=(type={format_name} encoding='gbk')"
     )
 
@@ -54,14 +49,14 @@ def test_stage_read_utf8_encoding_error_modes(copy_env, tmp_path, format_name, d
     replace_stage = f"{name}_replace"
     strict_table = f"{strict_stage}_t"
     replace_table = f"{replace_stage}_t"
-    strict_dir = tmp_path / strict_stage
-    strict_dir.mkdir()
-    path = strict_dir / f"{format_name}_mixed_utf8.data"
+    strict_dir = S3Dir(tmp_path / strict_stage, strict_stage)
+    path = strict_dir.local / f"{format_name}_mixed_utf8.data"
     path.write_bytes(b"ab\xffcd" + delimiter.encode() + b"1\n")
 
+    strict_dir.upload()
     conn.exec(
         f"create or replace stage {strict_stage} "
-        f"url='{_stage_fs_url(strict_dir)}' "
+        f"url={strict_dir.location()} "
         f"file_format=(type={format_name} encoding='utf8' encoding_error_mode='strict')"
     )
     conn.exec(f"create or replace table {strict_table} (name string, id int)")
@@ -71,9 +66,10 @@ def test_stage_read_utf8_encoding_error_modes(copy_env, tmp_path, format_name, d
     with pytest.raises(Exception):
         conn.query_row(f"copy into {strict_table} from @{strict_stage}")
 
+    strict_dir.upload()
     conn.exec(
         f"create or replace stage {replace_stage} "
-        f"url='{_stage_fs_url(strict_dir)}' "
+        f"url={strict_dir.location()} "
         f"file_format=(type={format_name} encoding='utf8' encoding_error_mode='replace')"
     )
     conn.exec(f"create or replace table {replace_table} (name string, id int)")
@@ -96,16 +92,20 @@ def test_copy_into_location_with_non_utf8_encoding(
     copy_env, tmp_path, format_name, delimiter
 ):
     conn = copy_env.conn
-    output_path = tmp_path / f"{copy_env.uniq_name}_{format_name}_gbk.data"
+    output = S3Dir(tmp_path / "out", copy_env.uniq_name)
+    file_name = f"{format_name}_gbk.data"
 
     conn.exec(
-        f"copy into 'fs://{_quote_sql_string(output_path)}' "
+        f"copy into {output.location(file_name)} "
         "from (select '张三', 1) "
         f"file_format=(type={format_name} encoding='gbk') "
         "single=true use_raw_path=true overwrite=true"
     )
 
-    assert output_path.read_bytes() == _expected_unload_bytes(format_name, delimiter)
+    output.download()
+    assert (output.local / file_name).read_bytes() == _expected_unload_bytes(
+        format_name, delimiter
+    )
 
 
 @pytest.mark.parametrize(
@@ -114,14 +114,16 @@ def test_copy_into_location_with_non_utf8_encoding(
 )
 def test_copy_into_location_with_unmappable_encoding(copy_env, tmp_path, format_name):
     conn = copy_env.conn
-    output_path = tmp_path / f"{copy_env.uniq_name}_{format_name}_emoji.data"
+    output = S3Dir(tmp_path / "out", copy_env.uniq_name)
+    file_name = f"{format_name}_emoji.data"
 
     with pytest.raises(Exception):
         conn.exec(
-            f"copy into 'fs://{_quote_sql_string(output_path)}' "
+            f"copy into {output.location(file_name)} "
             "from (select '😀', 1) "
             f"file_format=(type={format_name} encoding='gbk') "
             "single=true use_raw_path=true overwrite=true"
         )
 
-    assert not output_path.exists()
+    output.download()
+    assert not (output.local / file_name).exists()

@@ -4,14 +4,9 @@ import pyarrow as pa
 import pyarrow.ipc as ipc
 import pytest
 
-
-def _quote_sql_string(value):
-    value = str(value)
-    return value.replace("'", "''")
+from ..utils import S3Dir
 
 
-def _stage_fs_url(path):
-    return f"fs://{_quote_sql_string(path)}/"
 
 
 def _write_arrow(path, stream):
@@ -182,13 +177,13 @@ def test_copy_into_table_from_arrow(copy_env, tmp_path, format_name, stream):
     conn = copy_env.conn
     stage_name = f"{copy_env.uniq_name}_{format_name}"
     table_name = f"{stage_name}_t"
-    stage_dir = tmp_path / stage_name
-    stage_dir.mkdir()
-    _write_arrow(stage_dir / f"data.{format_name}", stream)
+    stage_dir = S3Dir(tmp_path / stage_name, stage_name)
+    _write_arrow(stage_dir.local / f"data.{format_name}", stream)
 
+    stage_dir.upload()
     conn.exec(
         f"create or replace stage {stage_name} "
-        f"url='{_stage_fs_url(stage_dir)}' "
+        f"url={stage_dir.location()} "
         f"file_format=(type={format_name} missing_field_as=field_default)"
     )
     conn.exec(
@@ -216,12 +211,12 @@ def test_copy_into_stage_as_arrow(copy_env, tmp_path, format_name):
     conn = copy_env.conn
     stage_name = f"{copy_env.uniq_name}_{format_name}"
     table_name = f"{stage_name}_unload_t"
-    stage_dir = tmp_path / stage_name
-    stage_dir.mkdir()
+    stage_dir = S3Dir(tmp_path / stage_name, stage_name)
 
+    stage_dir.upload()
     conn.exec(
         f"create or replace stage {stage_name} "
-        f"url='{_stage_fs_url(stage_dir)}' "
+        f"url={stage_dir.location()} "
         f"file_format=(type={format_name} missing_field_as=field_default)"
     )
     conn.exec(
@@ -255,13 +250,13 @@ def test_copy_into_stage_as_arrow(copy_env, tmp_path, format_name):
 def test_empty_arrow_stage_count(copy_env, tmp_path, format_name):
     conn = copy_env.conn
     stage_name = f"{copy_env.uniq_name}_{format_name}"
-    stage_dir = tmp_path / stage_name
-    stage_dir.mkdir()
-    (stage_dir / "empty.arrow").touch()
+    stage_dir = S3Dir(tmp_path / stage_name, stage_name)
+    (stage_dir.local / "empty.arrow").touch()
 
+    stage_dir.upload()
     conn.exec(
         f"create or replace stage {stage_name} "
-        f"url='{_stage_fs_url(stage_dir)}' "
+        f"url={stage_dir.location()} "
         f"file_format=(type={format_name} missing_field_as=field_default)"
     )
 
@@ -281,15 +276,15 @@ def test_copy_arrow_on_error_continue(copy_env, tmp_path, format_name, stream):
     conn = copy_env.conn
     stage_name = f"{copy_env.uniq_name}_{format_name}"
     table_name = f"{stage_name}_on_error_t"
-    stage_dir = tmp_path / stage_name
-    stage_dir.mkdir()
-    _write_arrow(stage_dir / f"valid.{format_name}", stream)
-    _write_arrow_string_ids(stage_dir / f"bad_cast.{format_name}", stream)
-    (stage_dir / f"corrupt.{format_name}").write_bytes(b"not an arrow ipc file")
+    stage_dir = S3Dir(tmp_path / stage_name, stage_name)
+    _write_arrow(stage_dir.local / f"valid.{format_name}", stream)
+    _write_arrow_string_ids(stage_dir.local / f"bad_cast.{format_name}", stream)
+    (stage_dir.local / f"corrupt.{format_name}").write_bytes(b"not an arrow ipc file")
 
+    stage_dir.upload()
     conn.exec(
         f"create or replace stage {stage_name} "
-        f"url='{_stage_fs_url(stage_dir)}' "
+        f"url={stage_dir.location()} "
         f"file_format=(type={format_name} missing_field_as=field_default)"
     )
     conn.exec(f"create or replace table {table_name} (id int, name string)")
@@ -318,13 +313,13 @@ def test_copy_nested_arrow_batches(copy_env, tmp_path, format_name, stream):
     stage_name = f"{copy_env.uniq_name}_{format_name}"
     table_name = f"{stage_name}_nested_t"
     select_table_name = f"{stage_name}_nested_select_t"
-    stage_dir = tmp_path / stage_name
-    stage_dir.mkdir()
-    _write_arrow_batches(stage_dir / f"nested.{format_name}", stream, _nested_batches())
+    stage_dir = S3Dir(tmp_path / stage_name, stage_name)
+    _write_arrow_batches(stage_dir.local / f"nested.{format_name}", stream, _nested_batches())
 
+    stage_dir.upload()
     conn.exec(
         f"create or replace stage {stage_name} "
-        f"url='{_stage_fs_url(stage_dir)}' "
+        f"url={stage_dir.location()} "
         f"file_format=(type={format_name} missing_field_as=field_default)"
     )
     conn.exec(
@@ -397,17 +392,17 @@ def test_copy_arrow_extension_field_metadata(copy_env, tmp_path, format_name, st
     stage_name = f"{copy_env.uniq_name}_{format_name}"
     table_name = f"{stage_name}_extension_t"
     select_table_name = f"{stage_name}_extension_select_t"
-    stage_dir = tmp_path / stage_name
-    stage_dir.mkdir()
+    stage_dir = S3Dir(tmp_path / stage_name, stage_name)
     _write_arrow_batches(
-        stage_dir / f"extension.{format_name}",
+        stage_dir.local / f"extension.{format_name}",
         stream,
         _extension_batches(),
     )
 
+    stage_dir.upload()
     conn.exec(
         f"create or replace stage {stage_name} "
-        f"url='{_stage_fs_url(stage_dir)}' "
+        f"url={stage_dir.location()} "
         f"file_format=(type={format_name} missing_field_as=field_default)"
     )
     conn.exec(

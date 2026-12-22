@@ -1,5 +1,5 @@
 # Cross-tenant shared-table streams. The provider owns tracking/storage; each consumer owns
-# its local stream offset. Uses the same fs connection and sandbox tenants as sharing tests.
+# its local stream offset. Uses the same S3 connection and sandbox tenants as sharing tests.
 statement ok
 set sandbox_tenant = 'share_stream_provider_e2e'
 
@@ -19,7 +19,7 @@ statement ok
 CREATE TABLE stream_provider.t(id INT, value INT)
 
 statement ok
-CREATE CONNECTION stream_conn STORAGE_TYPE = 'fs'
+CREATE CONNECTION stream_conn STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE SHARE stream_share CONNECTION = stream_conn

@@ -22,16 +22,19 @@ use serde::Deserialize;
 use serde::Serialize;
 
 /// Storage params which contains the detailed storage info.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum StorageParams {
     Azblob(StorageAzblobConfig),
+    /// A local directory. Only `[spill.storage]` may use it; every other storage, including
+    /// stages and tables in old meta that still hold it, fails on `init_operator`.
     Fs(StorageFsConfig),
     Ftp(StorageFtpConfig),
     Gcs(StorageGcsConfig),
     Hdfs(StorageHdfsConfig),
     Http(StorageHttpConfig),
     Ipfs(StorageIpfsConfig),
+    #[default]
     Memory,
     Obs(StorageObsConfig),
     Oss(StorageOssConfig),
@@ -39,12 +42,6 @@ pub enum StorageParams {
     Webhdfs(StorageWebhdfsConfig),
     Cos(StorageCosConfig),
     Huggingface(StorageHuggingfaceConfig),
-}
-
-impl Default for StorageParams {
-    fn default() -> Self {
-        StorageParams::Fs(StorageFsConfig::default())
-    }
 }
 
 impl StorageParams {
@@ -168,10 +165,6 @@ impl StorageParams {
         };
 
         self
-    }
-
-    pub fn is_fs(&self) -> bool {
-        matches!(self, StorageParams::Fs(_))
     }
 
     /// Whether this storage params need encryption feature to start.

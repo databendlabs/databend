@@ -39,6 +39,7 @@ serfig = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+databend-query = { workspace = true, features = ["test-util", "mock-s3"] }
 tempfile = { workspace = true }
 
 [[bin]]
