@@ -24,6 +24,7 @@ use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
@@ -36,6 +37,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::VirtualColumnBuilder;
 use databend_common_storages_fuse::operations::BuildVirtualColumnTransform;
 use databend_common_storages_fuse::operations::IndexRefreshPartSource;
+use databend_common_storages_fuse::operations::MutationLogEntry;
 use databend_common_storages_fuse::operations::VirtualColumnRefreshPartInfo;
 use databend_common_storages_fuse::operations::VirtualColumnRefreshSource;
 use databend_common_storages_fuse::operations::WriteVirtualColumnTransform;
@@ -71,6 +73,9 @@ pub enum RefreshKind {
         index_names: Vec<String>,
         table_meta_timestamps: TableMetaTimestamps,
     },
+    StoredColumn {
+        table_meta_timestamps: TableMetaTimestamps,
+    },
 }
 
 /// Unified distributed source for block-level Fuse refresh operations
@@ -98,22 +103,31 @@ fn should_distribute_refresh(
     !has_in_place_ngram && cluster_non_empty && part_count > 1
 }
 
+/// Coordinator-side commit metadata carried into [`CommitType::Refresh`].
+#[derive(Clone, Debug, Default)]
+pub struct RefreshCommitSpec {
+    pub expected_indexes: Vec<TableIndex>,
+    pub expected_stored_columns: Vec<(ColumnId, String)>,
+    pub pre_resolved_mutations: Vec<MutationLogEntry>,
+}
+
 /// Builds the shared local/distributed `RefreshSource -> [Exchange(Merge)] -> CommitSink`
-/// physical plan used by both `REFRESH VIRTUAL COLUMN` and `REFRESH <type> INDEX`.
+/// physical plan used by `REFRESH VIRTUAL COLUMN`, `REFRESH <type> INDEX`, and
+/// `REFRESH STORED COLUMN`.
 pub fn build_refresh_physical_plan(
     ctx: &Arc<QueryContext>,
     fuse_table: &FuseTable,
     snapshot: Arc<TableSnapshot>,
     parts: Partitions,
     kind: RefreshKind,
-    expected_indexes: Vec<TableIndex>,
+    commit_spec: RefreshCommitSpec,
     table_meta_timestamps: TableMetaTimestamps,
 ) -> Result<PhysicalPlan> {
     let table_info = fuse_table.get_table_info().clone();
     let is_distributed = should_distribute_refresh(
         !ctx.get_cluster().is_empty(),
         parts.len(),
-        &expected_indexes,
+        &commit_spec.expected_indexes,
     );
 
     let mut root = PhysicalPlan::new(RefreshSource {
@@ -136,7 +150,11 @@ pub fn build_refresh_physical_plan(
         input: root,
         table_info,
         snapshot: Some(snapshot),
-        commit_type: CommitType::Refresh { expected_indexes },
+        commit_type: CommitType::Refresh {
+            expected_indexes: commit_spec.expected_indexes,
+            expected_stored_columns: commit_spec.expected_stored_columns,
+            pre_resolved_mutations: commit_spec.pre_resolved_mutations,
+        },
         update_stream_meta: vec![],
         recluster_info: None,
         table_meta_timestamps,
@@ -163,6 +181,11 @@ impl std::fmt::Debug for RefreshSource {
                 .field("kind", &"TableIndex")
                 .field("parts", &self.parts.len())
                 .field("indexes", index_names)
+                .finish(),
+            RefreshKind::StoredColumn { .. } => f
+                .debug_struct("RefreshSource")
+                .field("kind", &"StoredColumn")
+                .field("parts", &self.parts.len())
                 .finish(),
         }
     }
@@ -283,6 +306,16 @@ impl IPhysicalPlan for RefreshSource {
                     index_names,
                     *table_meta_timestamps,
                     IndexRefreshPartSource::CtxPartitions(builder.ctx.clone()),
+                    total_blocks,
+                    &mut builder.main_pipeline,
+                )?;
+            }
+            RefreshKind::StoredColumn {
+                table_meta_timestamps,
+            } => {
+                fuse_table.build_stored_column_refresh_pipeline(
+                    builder.ctx.clone(),
+                    *table_meta_timestamps,
                     total_blocks,
                     &mut builder.main_pipeline,
                 )?;
@@ -491,7 +524,7 @@ mod tests {
                 assert!(presampled_blocks.lock().is_empty());
                 assert!(table_meta_timestamps.is_some());
             }
-            RefreshKind::TableIndex { .. } => panic!("expected VirtualColumn kind"),
+            _ => panic!("expected VirtualColumn kind"),
         }
     }
 
@@ -539,12 +572,63 @@ mod tests {
                     timestamps.snapshot_timestamp
                 );
             }
-            RefreshKind::VirtualColumn { .. } => panic!("expected TableIndex kind"),
+            _ => panic!("expected TableIndex kind"),
         }
         for part in &remote.parts.partitions {
             let info = IndexRefreshPartInfo::from_part(part).unwrap();
             assert!(!info.missing.is_empty());
         }
+    }
+
+    #[test]
+    fn test_stored_column_refresh_source_flight_serde_roundtrip_and_reshuffle() {
+        use databend_common_storages_fuse::operations::StoredColumnRefreshPartInfo;
+        let mk = |b,
+                  target_column_ids,
+                  coalesce_column_ids,
+                  flag|
+         -> databend_common_catalog::plan::PartInfoPtr {
+            Arc::new(Box::new(StoredColumnRefreshPartInfo {
+                index: BlockMetaIndex {
+                    segment_idx: 0,
+                    block_idx: b,
+                },
+                block_meta: mk_block_meta(&format!("1/b/b{b}.parquet")),
+                target_column_ids,
+                coalesce_column_ids,
+                materialize_stream_origin: flag,
+            }))
+        };
+        let parts = Partitions::create(PartitionsShuffleKind::Mod, vec![
+            mk(0, vec![10, 11], vec![], false),
+            mk(1, vec![10], vec![9], true),
+        ])
+        .reshuffle(vec![mk_node("node-1"), mk_node("node-2")])
+        .unwrap();
+        assert_eq!((parts["node-1"].len(), parts["node-2"].len()), (1, 1));
+        let ts = TableMetaTimestamps::new(None, chrono::Duration::zero());
+        let plan = PhysicalPlan::new(RefreshSource {
+            meta: PhysicalPlanMeta::new("RefreshSource"),
+            parts: parts["node-2"].clone(),
+            table_info: TableInfo::default(),
+            kind: RefreshKind::StoredColumn {
+                table_meta_timestamps: ts,
+            },
+        });
+        let wire = serde_json::to_vec(&plan).unwrap();
+        let remote_plan: PhysicalPlan = serde_json::from_slice(&wire).unwrap();
+        let remote = RefreshSource::from_physical_plan(&remote_plan).unwrap();
+        assert!(matches!(
+            remote.kind,
+            RefreshKind::StoredColumn { table_meta_timestamps: t }
+                if t.segment_block_timestamp == ts.segment_block_timestamp
+        ));
+        let info = StoredColumnRefreshPartInfo::from_part(&remote.parts.partitions[0]).unwrap();
+        assert_eq!(
+            (&info.target_column_ids, &info.coalesce_column_ids),
+            (&vec![10], &vec![9])
+        );
+        assert!(info.materialize_stream_origin);
     }
 
     #[test]

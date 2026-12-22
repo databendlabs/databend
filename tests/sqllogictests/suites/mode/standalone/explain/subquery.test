@@ -763,7 +763,7 @@ explain select t.number from numbers(10) as t where t.number in (select * from u
 Filter
 ├── output columns: [t.number (#0)]
 ├── filters: [contains([1, 2, 3, 4, 5], t.number (#0))]
-├── estimated rows: 2.00
+├── estimated rows: 5.00
 └── TableScan
     ├── table: default.system.numbers
     ├── scan id: 0

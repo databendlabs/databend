@@ -78,9 +78,6 @@ impl BloomBlockFilterReader for Location {
         let (path, ver) = &self;
         let index_version = BlockBloomFilterIndexVersion::try_from(*ver)?;
         match index_version {
-            BlockBloomFilterIndexVersion::V0(_) => Err(ErrorCode::DeprecatedIndexFormat(
-                "bloom filter index version(v0) is deprecated",
-            )),
             BlockBloomFilterIndexVersion::V2(_)
             | BlockBloomFilterIndexVersion::V3(_)
             | BlockBloomFilterIndexVersion::V4(_) => {

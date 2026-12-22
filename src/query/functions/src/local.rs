@@ -198,15 +198,9 @@ impl LocalFunction {
                 .get(canonical_name)
                 .into_iter()
                 .flatten()
-                .filter(|(function, _)| function.signature.name == canonical_name)
-                .sorted_by_key(|(function, id)| (function.signature.args_type.len(), *id))
-                .map(|(function, id)| {
-                    let id = FunctionID::Builtin {
-                        name: canonical_name.to_string(),
-                        id: *id,
-                    };
-                    (id, function.clone())
-                })
+                .filter(|(_, function)| function.signature.name == canonical_name)
+                .sorted_by_key(|(id, function)| (function.signature.args_type.len(), id.id()))
+                .cloned()
                 .collect::<Vec<_>>();
             let factories = registry
                 .factories
@@ -364,7 +358,7 @@ fn without_cast<I: ColumnIndex>(
             .all(|(arg, ty)| arg.data_type() == ty);
         return same.then(|| (vec![], signature.return_type.clone()));
     }
-    let checked = try_check_function(args, signature, &[], &[], &BUILTIN_FUNCTIONS).ok()?;
+    let checked = try_check_function(args, signature, &[], &[], &BUILTIN_FUNCTIONS)?;
     let as_is = checked
         .arg_casts
         .iter()

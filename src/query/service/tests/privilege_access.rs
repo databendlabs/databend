@@ -206,20 +206,6 @@ async fn test_has_privilege_and_validate_privilege() -> anyhow::Result<()> {
         }
     }
 
-    // Local sessions preserve their authorization bypass even for users without grants.
-    let local = fixture.new_session_with_type(SessionType::Local).await?;
-    local
-        .set_authed_user(UserInfo::new_no_auth("local_user", "%"), None)
-        .await?;
-    assert!(
-        local
-            .has_privilege(&object, UserPrivilegeType::Select, false)
-            .await?
-    );
-    local
-        .validate_privilege(&object, UserPrivilegeType::Select, false)
-        .await?;
-
     // Neither API may turn a role-loading failure into an ordinary grant miss.
     let key = RoleIdent::new(tenant.clone(), "reader").to_string_key();
     api.get_meta_store_client()

@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_exception::Result;
-use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
@@ -28,17 +27,13 @@ use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::PipeItem;
 use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 
-use crate::operations::BlockMetaIndex;
 use crate::operations::merge_into::mutator::MutationSplitMutator;
-use crate::operations::merge_into::mutator::eval_predicate;
+use crate::operations::merge_into::mutator::eval_predicate_bitmap;
+use crate::operations::merge_into::mutator::prepare_filter_expr;
 
-// There are two kinds of usage for this processor:
-// 1. we will receive a probed datablock from join, and split it by rowid into matched block and unmatched block
-// 2. we will receive a unmatched datablock, but this is an optimization for target table as build side. The unmatched
-// datablock is a physical block's partial unmodified block. And its meta is a prefix(segment_id_block_id).
-// we use the meta to distinct 1 and 2.
+/// Splits the output of a mutation join by the target `_row_id`: the rows that have one are
+/// matched, the others are not. With a matched guard, the matched rows it rejects are dropped.
 pub struct MutationSplitProcessor {
     input_port: Arc<InputPort>,
     output_port_matched: Arc<OutputPort>,
@@ -70,7 +65,7 @@ impl MutationSplitProcessor {
     }
 
     pub fn with_matched_guard(mut self, guard: Expr, func_ctx: FunctionContext) -> Result<Self> {
-        self.matched_guard = Some((cast_expr_to_non_null_boolean(guard)?, func_ctx));
+        self.matched_guard = Some((prepare_filter_expr(guard)?, func_ctx));
         Ok(self)
     }
 
@@ -152,23 +147,6 @@ impl Processor for MutationSplitProcessor {
 
     fn process(&mut self) -> Result<()> {
         if let Some(data_block) = self.input_data.take() {
-            //  we receive a partial unmodified block data. please see details at the top of this file.
-            if data_block.get_meta().is_some() {
-                let meta_index = BlockMetaIndex::downcast_ref_from(data_block.get_meta().unwrap());
-                if meta_index.is_some() {
-                    // we reserve the meta in data_block to avoid adding insert `mutation_status` in `merge_into_not_matched` by mistake.
-                    // if `is_empty`, it's a whole block matched, we need to delete.
-                    if !data_block.is_empty() {
-                        self.output_data_not_matched_data = Some(data_block.clone());
-                    }
-                    // if the downstream receive this, it should just treat this as a DeletedLog.
-                    self.output_data_matched_data = Some(DataBlock::empty_with_meta(Box::new(
-                        meta_index.unwrap().clone(),
-                    )));
-                    return Ok(());
-                }
-            }
-
             let start = Instant::now();
             let (mut matched_block, not_matched_block) = self
                 .merge_into_split_mutator
@@ -176,8 +154,8 @@ impl Processor for MutationSplitProcessor {
             if !matched_block.is_empty()
                 && let Some((guard, fctx)) = &self.matched_guard
             {
-                let pred = eval_predicate(&matched_block, guard, fctx)?;
-                matched_block = matched_block.filter_boolean_value(&pred)?;
+                let mask = eval_predicate_bitmap(&matched_block, guard, fctx)?;
+                matched_block = matched_block.filter_with_bitmap(&mask)?;
             }
             let elapsed_time = start.elapsed().as_millis() as u64;
             metrics_inc_merge_into_split_milliseconds(elapsed_time);

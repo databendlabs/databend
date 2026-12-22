@@ -20,6 +20,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use databend_common_base::base::Progress;
+use databend_common_base::base::ProgressValues;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
@@ -27,7 +29,6 @@ use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
 use databend_common_metrics::storage::*;
-use databend_common_sql::StreamContext;
 use databend_common_storage::ConcurrentLimitLayer;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use opendal::Operator;
@@ -52,12 +53,44 @@ pub(super) fn limit_matched_io_operator(op: Operator, max_io_requests: usize) ->
     op.layer(ConcurrentLimitLayer::new(max_io_requests.max(1)))
 }
 
+pub fn is_remote_object_storage(op: &Operator) -> bool {
+    !matches!(op.info().scheme(), "fs" | "memory" | "moka")
+}
+
 pub fn compute_matched_prefetch_width(max_threads: usize, max_io_requests: usize) -> usize {
     matched_io_width(max_threads, max_io_requests, 2, 32)
 }
 
 pub fn compute_matched_upload_width(max_threads: usize, max_io_requests: usize) -> usize {
     matched_io_width(max_threads, max_io_requests, 4, 64)
+}
+
+/// Prefetch pipeline width for in-place block patching. On remote object storage, scale smoothly
+/// with `max_threads` and `max_io_requests` (up to `96`) to hide object-store TTFB.
+pub fn compute_in_place_prefetch_width(
+    max_threads: usize,
+    max_io_requests: usize,
+    is_remote: bool,
+) -> usize {
+    if is_remote {
+        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 6, 96)
+    } else {
+        compute_matched_prefetch_width(max_threads, max_io_requests)
+    }
+}
+
+/// Upload pipeline width for in-place block patching. On remote object storage, scale smoothly
+/// with `max_threads` and `max_io_requests` (up to `128`) alongside separate GET/PUT limiters.
+pub fn compute_in_place_upload_width(
+    max_threads: usize,
+    max_io_requests: usize,
+    is_remote: bool,
+) -> usize {
+    if is_remote {
+        matched_io_width(max_threads, max_io_requests.saturating_mul(2), 8, 128)
+    } else {
+        compute_matched_upload_width(max_threads, max_io_requests)
+    }
 }
 
 #[derive(Clone)]
@@ -112,24 +145,18 @@ impl MatchedMutationBatch {
     }
 }
 
-pub(super) enum MatchedBlockMutationKind {
-    Apply {
-        index: BlockMetaIndex,
-        block_meta: Arc<BlockMeta>,
-        modified_offsets: HashSet<usize>,
-        logical_updated_rows: u64,
-        logical_deleted_rows: u64,
-    },
-    Log {
-        entry: MutationLogEntry,
-        logical_updated_rows: u64,
-        logical_deleted_rows: u64,
-    },
+/// The rows of one target block that the matched clauses update or delete.
+pub(super) struct MatchedBlockMutation {
+    pub(super) index: BlockMetaIndex,
+    pub(super) block_meta: Arc<BlockMeta>,
+    pub(super) modified_offsets: HashSet<usize>,
+    pub(super) logical_updated_rows: u64,
+    pub(super) logical_deleted_rows: u64,
 }
 
 pub(crate) struct MatchedBlockMutationTask {
     pub(super) context: Arc<AggregationContext>,
-    pub(super) kind: MatchedBlockMutationKind,
+    pub(super) mutation: MatchedBlockMutation,
     pub(super) batch: Arc<MatchedMutationBatch>,
 }
 
@@ -180,6 +207,8 @@ pub(crate) type UploadPayload = (
     (u64, u64),
     Option<ByteBudgetPermit>,
     bool,
+    Option<Arc<Progress>>,
+    bool,
 );
 
 pub(crate) enum MatchedBlockUploadTask {
@@ -188,13 +217,11 @@ pub(crate) enum MatchedBlockUploadTask {
 }
 impl_stage_meta!(MatchedBlockUploadTask, "matched_block_upload_task");
 
-fn is_full_block_deleted(
-    stream_ctx: &Option<StreamContext>,
-    meta: &BlockMeta,
-    modified: &HashSet<usize>,
-) -> bool {
-    stream_ctx.is_none()
-        && meta.row_count > 0
+/// Whether every row of the block is modified, so that the block is removed without reading
+/// it. Reading it would give the same result, a block without rows, with or without stream
+/// columns.
+fn is_full_block_deleted(meta: &BlockMeta, modified: &HashSet<usize>) -> bool {
+    meta.row_count > 0
         && modified.len() as u64 == meta.row_count
         && modified.iter().all(|&r| (r as u64) < meta.row_count)
 }
@@ -209,43 +236,29 @@ impl MatchedBlockMutationTask {
         })
     }
 
+    /// The task as already prefetched if its block needs no read: every row of the block is
+    /// deleted or updated, so the block is removed.
     pub(crate) fn try_take_without_io(
         self,
     ) -> std::result::Result<MatchedBlockPrefetchedTask, Self> {
-        let (entry, upd, del) = match self.kind {
-            MatchedBlockMutationKind::Log {
-                entry,
-                logical_updated_rows: u,
-                logical_deleted_rows: d,
-            } => (entry, u, d),
-            MatchedBlockMutationKind::Apply {
-                index,
-                block_meta,
-                modified_offsets,
-                logical_updated_rows: u,
-                logical_deleted_rows: d,
-            } if is_full_block_deleted(
-                &self.context.stream_ctx,
-                &block_meta,
-                &modified_offsets,
-            ) =>
-            {
-                metrics_inc_merge_into_deleted_blocks_counter(1);
-                metrics_inc_merge_into_deleted_blocks_rows_counter(block_meta.row_count as u32);
-                (MutationLogEntry::DeletedBlock { index }, u, d)
-            }
-            kind => {
-                return Err(Self {
-                    context: self.context,
-                    kind,
-                    batch: self.batch,
-                });
-            }
-        };
+        let MatchedBlockMutation {
+            index,
+            block_meta,
+            modified_offsets,
+            logical_updated_rows,
+            logical_deleted_rows,
+        } = &self.mutation;
+        if !is_full_block_deleted(block_meta, modified_offsets) {
+            return Err(self);
+        }
+        metrics_inc_merge_into_deleted_blocks_counter(1);
+        metrics_inc_merge_into_deleted_blocks_rows_counter(block_meta.row_count as u32);
         let logs = MutationLogs {
-            entries: vec![entry],
-            logical_updated_rows: upd,
-            logical_deleted_rows: del,
+            entries: vec![MutationLogEntry::DeletedBlock {
+                index: index.clone(),
+            }],
+            logical_updated_rows: *logical_updated_rows,
+            logical_deleted_rows: *logical_deleted_rows,
         };
         Ok(MatchedBlockPrefetchedTask::Log(
             logs,
@@ -259,9 +272,7 @@ impl MatchedBlockMutationTask {
             Ok(ready) => return Ok(ready),
             Err(task) => task,
         };
-        let MatchedBlockMutationKind::Apply { ref block_meta, .. } = task.kind else {
-            unreachable!()
-        };
+        let block_meta = &task.mutation.block_meta;
         let ctx = &task.context;
         let permit = ctx.prefetch_budget.acquire(block_meta.file_size).await?;
         let read = ctx
@@ -284,9 +295,8 @@ impl BatchCompletion {
 
 impl MatchedBlockPrefetchedTask {
     pub(crate) fn upload_budget_req(&self) -> Option<(ByteBudget, u64)> {
-        if let Self::Apply(t, ..) = self
-            && let MatchedBlockMutationKind::Apply { block_meta: m, .. } = &t.kind
-        {
+        if let Self::Apply(t, ..) = self {
+            let m = &t.mutation.block_meta;
             return Some((
                 t.context.upload_budget.clone(),
                 m.file_size.saturating_add(m.bloom_filter_index_size),
@@ -302,7 +312,7 @@ impl MatchedBlockPrefetchedTask {
         match self {
             Self::Log(logs, c) => Ok(MatchedBlockUploadTask::Log(logs, c)),
             Self::Apply(t, read, p_permit) => t.context.apply_update_and_deletion_to_data_block(
-                t.kind,
+                t.mutation,
                 read,
                 p_permit,
                 upload_permit,
@@ -318,19 +328,56 @@ impl MatchedBlockUploadTask {
         match self {
             Self::Log(logs, c) => Ok((logs, c)),
             Self::Upload(u, completion) => {
-                let (dal, index, serialized, origin_num_rows, (upd, del), permit, concurrent) = *u;
+                let (
+                    dal,
+                    index,
+                    serialized,
+                    origin_num_rows,
+                    (upd, del),
+                    permit,
+                    concurrent,
+                    write_progress,
+                    partial_hll,
+                ) = *u;
                 let meta = if concurrent {
                     BlockWriter::write_down_serialized_block_concurrent(&dal, serialized).await?
                 } else {
                     BlockWriter::write_down(&dal, serialized).await?
                 };
                 drop(permit);
+                if let Some(write_progress) = write_progress
+                    && upd > 0
+                {
+                    let bytes =
+                        if let Some(draft_virtual_block_meta) = &meta.draft_virtual_block_meta {
+                            (meta.block_meta.block_size
+                                + draft_virtual_block_meta
+                                    .virtual_columns
+                                    .as_ref()
+                                    .map(|vc| vc.virtual_column_size)
+                                    .unwrap_or_default()) as usize
+                        } else {
+                            meta.block_meta.block_size as usize
+                        };
+                    write_progress.incr(&ProgressValues {
+                        rows: upd as usize,
+                        bytes,
+                    });
+                }
                 metrics_inc_merge_into_replace_blocks_counter(1);
                 metrics_inc_merge_into_replace_blocks_rows_counter(origin_num_rows as u32);
-                let entries = vec![MutationLogEntry::ReplacedBlock {
-                    index,
-                    block_meta: Arc::new(meta),
-                }];
+                let entry = if partial_hll {
+                    MutationLogEntry::ReplacedBlockPartialHll {
+                        index,
+                        block_meta: Arc::new(meta),
+                    }
+                } else {
+                    MutationLogEntry::ReplacedBlock {
+                        index,
+                        block_meta: Arc::new(meta),
+                    }
+                };
+                let entries = vec![entry];
                 Ok((
                     MutationLogs {
                         entries,
@@ -357,7 +404,7 @@ impl MatchedBlockUploadTask {
         };
         let ser = tests::make_test_serialized(bp, b"pq", fp, b"bf");
         Self::Upload(
-            Box::new((dal, idx, ser, 8, (3, 1), permit, true)),
+            Box::new((dal, idx, ser, 8, (3, 1), permit, true, None, false)),
             BatchCompletion(Some(batch)),
         )
     }
@@ -432,8 +479,8 @@ mod tests {
         assert_eq!(compute_matched_upload_width(16, 4), 4);
 
         let meta = make_test_serialized("b.pq", b"x", "b.bf", b"y").block_meta;
-        assert!(is_full_block_deleted(&None, &meta, &(0..8).collect()));
-        assert!(!is_full_block_deleted(&None, &meta, &(0..7).collect()));
+        assert!(is_full_block_deleted(&meta, &(0..8).collect()));
+        assert!(!is_full_block_deleted(&meta, &(0..7).collect()));
 
         let b = ByteBudget::new(4 * 1024);
         let p1 = b.try_acquire(3 * 1024).unwrap();
@@ -657,7 +704,7 @@ mod tests {
                         b"bf",
                     );
                     let task = MatchedBlockUploadTask::Upload(
-                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1)),
+                        Box::new((uop, idx, ser, 8, (1, 0), None, max_io > 1, None, false)),
                         BatchCompletion(Some(b)),
                     );
                     let (_, c) = task.write_down().await.unwrap();

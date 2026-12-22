@@ -59,6 +59,7 @@ use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
+use log::debug;
 use log::info;
 use parquet::file::metadata::KeyValue;
 use parquet::file::metadata::ParquetMetaData;
@@ -606,7 +607,7 @@ impl VirtualColumnBuilder {
             .sum();
 
         if total_rows == 0 || extracted_value_count == 0 {
-            info!(
+            debug!(
                 "No virtual column data generated for block {}: rows={}, variant_fields={}, extracted_paths={}",
                 location.0,
                 total_rows,
@@ -625,7 +626,7 @@ impl VirtualColumnBuilder {
                 data: opendal::Buffer::new(),
                 draft_virtual_block_meta: DraftVirtualBlockMeta {
                     virtual_columns: None,
-                    path_statistics: (!path_statistics.is_empty()).then_some(path_statistics),
+                    path_statistics: Some(path_statistics),
                 },
             });
         }

@@ -106,7 +106,6 @@ impl AsyncTransform for TransformBranchedAsyncFunction {
                     )
                     .await?;
                 }
-                AsyncFunctionArgument::DictGetFunction(_) => unreachable!(),
                 AsyncFunctionArgument::Sleep => {
                     let AsyncFunctionState::Sleep(sleep_state) = &async_func_states[i] else {
                         return Err(ErrorCode::Internal(

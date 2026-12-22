@@ -325,6 +325,7 @@ pub async fn plan_refresh_table_index(
             }
         }
 
+        let table_schema = table.schema();
         // 4. Emit selected blocks in deterministic snapshot order, honoring `LIMIT`.
         for ((index, meta), mut missing) in blocks.into_iter().zip(per_block_missing) {
             if missing.is_empty() {
@@ -332,6 +333,25 @@ pub async fn plan_refresh_table_index(
             }
             missing.sort_unstable();
             missing.dedup();
+            for &spec_idx in &missing {
+                let spec = &specs[spec_idx as usize];
+                for &col_id in &spec.index.column_ids {
+                    if let Some(f) = table_schema
+                        .fields()
+                        .iter()
+                        .find(|f| f.column_id() == col_id)
+                        && crate::operations::has_unmaterialized_stored_column_in_block(&meta, f)
+                    {
+                        return Err(ErrorCode::BadArguments(format!(
+                            "Cannot refresh index '{}' on unmaterialized STORED column '{}'; run `REFRESH STORED COLUMN {} ON {}` first",
+                            spec.index.name,
+                            f.name(),
+                            f.name(),
+                            table.name()
+                        )));
+                    }
+                }
+            }
             part_infos.push(IndexRefreshPartInfo::create(index, meta, missing));
             if user_limit.is_some_and(|lim| part_infos.len() >= lim) {
                 break;

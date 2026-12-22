@@ -89,6 +89,7 @@ pub struct Statistics {
     /// `ColumnStatisticsProvider::approx_top_n`.
     pub approx_top_n: HashMap<Symbol, (ColumnTopN, u64)>,
     pub column_data_types: HashMap<Symbol, DataType>,
+    pub virtual_columns: ColumnSet,
     pub total_table_columns: usize,
 }
 
@@ -184,6 +185,12 @@ impl Scan {
             .filter(|(col, _)| columns.contains(*col))
             .map(|(col, data_type)| (*col, data_type.clone()))
             .collect();
+        let virtual_columns = self
+            .statistics
+            .virtual_columns
+            .intersection(&columns)
+            .copied()
+            .collect();
 
         Scan {
             table_index: self.table_index,
@@ -200,6 +207,7 @@ impl Scan {
                 count_min_sketch,
                 approx_top_n,
                 column_data_types,
+                virtual_columns,
                 total_table_columns: self.statistics.total_table_columns,
             }),
             prewhere,

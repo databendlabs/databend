@@ -19,7 +19,6 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_storages_common_io::ReadSettings;
 
-use super::block_format::FuseParquetBlockFormat;
 use super::parquet_data_source::ParquetDataSource;
 use crate::FuseBlockPartInfo;
 use crate::FuseStorageFormat;
@@ -31,7 +30,6 @@ pub struct ReadBlockContext {
     read_settings: ReadSettings,
     storage_format: FuseStorageFormat,
     block_read_ctx: BlockReadContext,
-    block_format: FuseParquetBlockFormat,
     virtual_reader: Arc<Option<VirtualColumnReader>>,
 }
 
@@ -40,14 +38,12 @@ impl ReadBlockContext {
         ctx: Arc<dyn TableContext>,
         storage_format: FuseStorageFormat,
         block_read_ctx: BlockReadContext,
-        block_format: FuseParquetBlockFormat,
         virtual_reader: Arc<Option<VirtualColumnReader>>,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             read_settings: ReadSettings::from_ctx(&ctx)?,
             storage_format,
             block_read_ctx,
-            block_format,
             virtual_reader,
         }))
     }
@@ -57,24 +53,77 @@ impl ReadBlockContext {
         self.read_settings
     }
 
+    #[inline]
+    pub fn storage_format(&self) -> FuseStorageFormat {
+        self.storage_format
+    }
+
+    #[inline]
+    pub fn has_virtual_reader(&self) -> bool {
+        self.virtual_reader.as_ref().is_some()
+    }
+
+    #[inline]
+    pub fn virtual_reader(&self) -> Arc<Option<VirtualColumnReader>> {
+        self.virtual_reader.clone()
+    }
+
+    #[async_backtrace::framed]
+    pub async fn read_base_only(
+        &self,
+        fuse_part: &FuseBlockPartInfo,
+    ) -> Result<crate::io::BlockReadResult> {
+        self.block_read_ctx
+            .read_files_by_merge_io(&self.read_settings, &fuse_part.data_files(), &None)
+            .await
+    }
+
     #[async_backtrace::framed]
     pub async fn read_data(&self, part: PartInfoPtr) -> Result<ParquetDataSource> {
         let fuse_part = FuseBlockPartInfo::from_part(&part)?;
+        let data_files = fuse_part.data_files();
 
-        let virtual_source = self.read_virtual_data(fuse_part).await;
-        let ignore_column_ids = virtual_source
+        let Some(virtual_reader) = self.virtual_reader.as_ref().as_ref() else {
+            let data = self
+                .block_read_ctx
+                .read_files_by_merge_io(&self.read_settings, &data_files, &None)
+                .await?;
+            return Ok(ParquetDataSource {
+                data,
+                virtual_data: None,
+                condition: None,
+                io_skipped: false,
+            });
+        };
+
+        let virtual_block_meta = fuse_part
+            .block_meta_index
             .as_ref()
-            .and_then(|source| source.ignore_column_ids.clone());
+            .and_then(|block_meta| block_meta.virtual_block_meta.as_ref());
+        let planned_ignore = if matches!(self.storage_format, FuseStorageFormat::Parquet) {
+            virtual_reader.planned_ignore_column_ids(virtual_block_meta)
+        } else {
+            None
+        };
 
-        let data = self
-            .block_format
-            .read_data_by_merge_io(
-                &self.block_read_ctx,
+        let (virtual_source, base_res) = tokio::join!(
+            self.read_virtual_data(fuse_part),
+            self.block_read_ctx.read_files_by_merge_io(
                 &self.read_settings,
-                &fuse_part.data_files(),
-                &ignore_column_ids,
-            )
-            .await?;
+                &data_files,
+                &planned_ignore,
+            ),
+        );
+
+        let data = if virtual_source.is_none() && planned_ignore.is_some() {
+            // Virtual sidecar read failed after skipping ignored source columns;
+            // re-read the base block with all projected source columns intact.
+            self.block_read_ctx
+                .read_files_by_merge_io(&self.read_settings, &data_files, &None)
+                .await?
+        } else {
+            base_res?
+        };
 
         Ok(ParquetDataSource {
             data,

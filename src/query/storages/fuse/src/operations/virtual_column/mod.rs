@@ -18,13 +18,10 @@
 //! - `processors`: 3-stage distributed pipeline processors (`VirtualColumnRefreshSource`
 //!   -> `BuildVirtualColumnTransform` -> `WriteVirtualColumnTransform`) and shared
 //!   build/upload helpers.
-//! - `refresh`: standalone `prepare_refresh_virtual_column` / `commit_refresh_virtual_column`
-//!   helpers and shared `MutationKind::Refresh` commit pipeline wiring.
 //! - `vacuum`: legacy virtual column metadata cleanup and unreferenced sidecar GC.
 
 mod plan;
 mod processors;
-mod refresh;
 mod vacuum;
 
 pub use plan::PlannedVirtualColumnRefresh;
@@ -34,8 +31,6 @@ pub use plan::virtual_column_source_fields;
 pub use processors::BuildVirtualColumnTransform;
 pub use processors::VirtualColumnRefreshSource;
 pub use processors::WriteVirtualColumnTransform;
-pub use refresh::commit_refresh_virtual_column;
-pub use refresh::prepare_refresh_virtual_column;
 pub use vacuum::VirtualColumnVacuumResult;
 pub use vacuum::cleanup_vacuum_virtual_column_files;
 pub use vacuum::do_vacuum_virtual_column;

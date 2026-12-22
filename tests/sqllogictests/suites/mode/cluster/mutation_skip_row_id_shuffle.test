@@ -1,0 +1,474 @@
+# Distributed UPDATE/DELETE plans whose target rows stay on the node that scanned their
+# target block skip the post-input `_row_id` (block-id) shuffle on both `MutationInPlace`
+# and copy-on-write `DataMutation`. Plan shapes are asserted in planner golden tests
+# (`src/query/sql/tests/it/optimizer/mutation_locality.txt`); this cluster suite verifies
+# end-to-end execution results across multi-segment, multi-block tables.
+
+query I
+SELECT if(count(*) >= 2, 1, 0) FROM system.clusters
+----
+1
+
+statement ok
+CREATE OR REPLACE DATABASE mutation_skip_row_id_shuffle
+
+statement ok
+USE mutation_skip_row_id_shuffle
+
+# 4 segments of several blocks each, so that every node scans and rewrites blocks.
+# The INSERTs run single-threaded, so the block layout does not depend on `max_threads`
+# (`numbers()` splits into one part per thread, and another file in this directory sets
+# `max_threads` globally).
+statement ok
+CREATE OR REPLACE TABLE t(a INT NOT NULL, s STRING NOT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t SELECT number, to_string(number) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t SELECT number + 100, to_string(number + 100) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t SELECT number + 200, to_string(number + 200) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t SELECT number + 300, to_string(number + 300) FROM numbers(100)
+
+query I
+SELECT count(*) FROM t
+----
+400
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t GROUP BY _segment_name)
+----
+4 1
+
+# Some rows of every block (internal column forces CoW scan path without join).
+statement ok
+DELETE FROM t WHERE _block_name != '' AND a % 7 = 0
+
+query II
+SELECT count(*), sum(a) FROM t
+----
+342 68229
+
+# Whole blocks of one segment.
+statement ok
+DELETE FROM t WHERE _segment_name != '' AND a >= 100 AND a < 200
+
+query II
+SELECT count(*), sum(a) FROM t
+----
+256 55386
+
+# UPDATE fetches the lazy column `s` by `_row_id`.
+statement ok
+UPDATE t SET s = concat(s, '_u') WHERE _block_name != '' AND a % 5 = 0
+
+query III
+SELECT count(*), sum(a), count_if(s = concat(to_string(a), '_u')) FROM t
+----
+256 55386 51
+
+query I
+SELECT count(*) FROM t WHERE s != to_string(a) AND s != concat(to_string(a), '_u')
+----
+0
+
+# Every row of the last segment.
+statement ok
+UPDATE t SET a = a + 1000 WHERE _segment_name != '' AND a >= 300
+
+query IIII
+SELECT count(*), sum(a), count_if(a >= 1000), count_if(a >= 1000 AND s = concat(to_string(a - 1000), '_u')) FROM t
+----
+256 140386 85 17
+
+# UDF filter on in-place DELETE (Filter -> Udf -> EvalScalar -> TableScan).
+statement ok
+CREATE OR REPLACE FUNCTION mutation_skip_row_id_shuffle_inc(INT) RETURNS INT LANGUAGE javascript HANDLER = 'inc' AS $$ export function inc(x) { return x + 1; } $$
+
+statement ok
+DELETE FROM t WHERE mutation_skip_row_id_shuffle_inc(a) = 3
+
+query II
+SELECT count(*), count_if(a = 2) FROM t
+----
+255 0
+
+statement ok
+DROP FUNCTION mutation_skip_row_id_shuffle_inc
+
+statement ok
+DROP TABLE t
+
+# Distributed in-place and CoW subquery / join UPDATE and DELETE across 4 segments:
+# covers LeftSemi (`IN`), LeftAnti (`NOT IN`), RightMark (nullable `NOT IN`),
+# LeftSingle (correlated scalar subquery), correlated non-equi `IN` (decorrelated outer
+# scan copy sharing `table_index`), broadcast `UPDATE ... FROM` (`Inner`), folded-constant
+# `UPDATE ... FROM`, and shuffle-join / commuted-build fallback.
+statement ok
+CREATE OR REPLACE TABLE t_subq_keys(k INT NOT NULL, v INT NOT NULL, nk INT NULL)
+
+statement ok
+INSERT INTO t_subq_keys SELECT number * 10, number * 10 + 5, if(number = 39, NULL, number * 10) FROM numbers(40)
+
+statement ok
+CREATE OR REPLACE TABLE t_nullable_keys(nk INT NULL)
+
+statement ok
+INSERT INTO t_nullable_keys SELECT number * 20 FROM numbers(20) UNION ALL SELECT 390
+
+# 1. In-place mode (`enable_mutation_in_place_update = 1`)
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE OR REPLACE TABLE t_subq(a INT NOT NULL, s STRING NOT NULL, na INT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number, to_string(number), if(number % 50 = 0, NULL, number) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number + 100, to_string(number + 100), if((number + 100) % 50 = 0, NULL, number + 100) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number + 200, to_string(number + 200), if((number + 200) % 50 = 0, NULL, number + 200) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_subq SELECT number + 300, to_string(number + 300), if((number + 300) % 50 = 0, NULL, number + 300) FROM numbers(100)
+
+statement ok
+UPDATE t_subq SET s = concat(s, '_sq') WHERE a IN (SELECT k FROM t_subq_keys)
+
+query III
+SELECT count(*), sum(a), count_if(s = concat(to_string(a), '_sq')) FROM t_subq
+----
+400 79800 40
+
+# Folded-constant UPDATE ... FROM (no remaining join).
+statement ok
+UPDATE t_subq SET s = src.tag FROM (SELECT 'const' AS tag) AS src WHERE t_subq.a = 399
+
+query II
+SELECT count(*), count_if(s = 'const') FROM t_subq
+----
+400 1
+
+# Nullable NOT IN (`Filter(marker) -> RightMark` join; `a = 350` has `na IS NULL` and is kept).
+statement ok
+DELETE FROM t_subq WHERE na NOT IN (SELECT nk FROM t_nullable_keys) AND (a >= 390 OR a = 350)
+
+query II
+SELECT count(*), sum(a) FROM t_subq WHERE a >= 390 OR a = 350
+----
+2 740
+
+statement ok
+DELETE FROM t_subq WHERE a IN (SELECT k FROM t_subq_keys)
+
+query II
+SELECT count(*), count_if(a % 10 = 0) FROM t_subq
+----
+351 0
+
+statement ok
+DROP TABLE t_subq
+
+# 2. Copy-on-write mode (`enable_mutation_in_place_update = 0`)
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+CREATE OR REPLACE TABLE t_cow(a INT NOT NULL, v INT NOT NULL, s STRING NOT NULL, na INT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_cow SELECT number, number, to_string(number), if(number % 50 = 0, NULL, number) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_cow SELECT number + 100, number + 100, to_string(number + 100), if((number + 100) % 50 = 0, NULL, number + 100) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_cow SELECT number + 200, number + 200, to_string(number + 200), if((number + 200) % 50 = 0, NULL, number + 200) FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_cow SELECT number + 300, number + 300, to_string(number + 300), if((number + 300) % 50 = 0, NULL, number + 300) FROM numbers(100)
+
+# CoW LeftSemi (`IN`) UPDATE with lazy column `s`.
+statement ok
+UPDATE t_cow SET s = concat(s, '_cow') WHERE a IN (SELECT k FROM t_subq_keys)
+
+query III
+SELECT count(*), sum(a), count_if(s = concat(to_string(a), '_cow')) FROM t_cow
+----
+400 79800 40
+
+# CoW broadcast Inner (`UPDATE ... FROM`).
+statement ok
+UPDATE t_cow SET v = src.v FROM t_subq_keys AS src WHERE t_cow.a = src.k
+
+query II
+SELECT count_if(v = a + 5), count_if(v = a) FROM t_cow
+----
+40 360
+
+# CoW correlated scalar subquery (`LeftSingle` preserved across `OR`).
+statement ok
+UPDATE t_cow SET v = v + 100 WHERE t_cow.a IN (10, 11, 12) AND (t_cow.a = 11 OR t_cow.v = (SELECT src.v FROM t_subq_keys AS src WHERE src.k = t_cow.a))
+
+query II
+SELECT a, v FROM t_cow WHERE a IN (10, 11, 12) ORDER BY a
+----
+10 115
+11 111
+12 12
+
+# CoW correlated non-equi `IN` UPDATE (`derive_decorrelated_scan` outer copy shares `table_index`).
+statement ok
+UPDATE t_cow SET v = v + 1000 WHERE a < 30 AND a IN (SELECT src.k FROM t_subq_keys AS src WHERE src.k <= t_cow.a)
+
+query II
+SELECT count_if(v >= 1000), sum(if(v >= 1000, a, 0)) FROM t_cow
+----
+3 30
+
+# CoW folded-constant `UPDATE ... FROM`.
+statement ok
+UPDATE t_cow SET s = src.tag FROM (SELECT 'folded_cow' AS tag) AS src WHERE t_cow.a = 399
+
+query I
+SELECT count_if(s = 'folded_cow') FROM t_cow
+----
+1
+
+# CoW nullable `NOT IN` (`Filter(marker) -> RightMark`; `a = 350` has `na IS NULL` and is kept) DELETE.
+statement ok
+DELETE FROM t_cow WHERE na NOT IN (SELECT nk FROM t_nullable_keys) AND (a >= 390 OR a = 350)
+
+query II
+SELECT count(*), sum(a) FROM t_cow WHERE a >= 390 OR a = 350
+----
+2 740
+
+# CoW `LeftAnti` (`NOT IN`) DELETE.
+statement ok
+DELETE FROM t_cow WHERE a >= 380 AND a NOT IN (SELECT k FROM t_subq_keys)
+
+query II
+SELECT count(*), sum(a) FROM t_cow WHERE a >= 380
+----
+2 770
+
+# CoW shuffle-join fallback (`enforce_shuffle_join = 1`) must still produce exact results.
+statement ok
+SET enforce_shuffle_join = 1
+
+statement ok
+DELETE FROM t_cow WHERE a IN (SELECT k FROM t_subq_keys WHERE k < 100)
+
+query II
+SELECT count(*), count_if(a < 100 AND a % 10 = 0) FROM t_cow
+----
+372 0
+
+statement ok
+UNSET enforce_shuffle_join
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+statement ok
+DROP TABLE t_cow
+
+statement ok
+DROP TABLE t_subq_keys
+
+statement ok
+DROP TABLE t_nullable_keys
+
+# Change tracking: the scan also produces the stream columns that the rewrite keeps.
+statement ok
+CREATE OR REPLACE TABLE ct(a INT NOT NULL, s STRING NOT NULL) row_per_block = 10 change_tracking = true
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO ct SELECT number, to_string(number) FROM numbers(50)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO ct SELECT number + 50, to_string(number + 50) FROM numbers(50)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO ct SELECT number + 100, to_string(number + 100) FROM numbers(50)
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM ct GROUP BY _segment_name)
+----
+3 1
+
+statement ok
+CREATE OR REPLACE TABLE ct_row_id AS SELECT a, change$row_id AS rid FROM ct
+
+statement ok
+UPDATE ct SET s = 'u' WHERE _block_name != '' AND a % 4 = 0
+
+query II
+SELECT count(*), count_if(s = 'u') FROM ct
+----
+150 38
+
+query I
+SELECT count(*) FROM ct AS c JOIN ct_row_id AS r ON c.a = r.a WHERE c.change$row_id = r.rid
+----
+150
+
+statement ok
+DELETE FROM ct WHERE _segment_name != '' AND a >= 50 AND a < 100
+
+query III
+SELECT count(*), sum(a), count(DISTINCT change$row_id) FROM ct
+----
+100 7450 100
+
+query I
+SELECT count_if(change$row_id != if(is_not_null(_origin_block_id), concat(to_uuid(_origin_block_id), lpad(to_hex(_origin_block_row_num), 6, '0')), _base_row_id)) FROM ct
+----
+0
+
+statement ok
+DROP TABLE ct
+
+statement ok
+DROP TABLE ct_row_id
+
+# The DELETE above under the other ways of assigning scan partitions to nodes. Above, each node
+# prunes some segments and the pruned blocks are sent to nodes by block hash.
+
+# The coordinator prunes and gives each node an even slice of the blocks.
+statement ok
+SET enable_distributed_pruning = 0
+
+statement ok
+CREATE OR REPLACE TABLE t_dist(a INT NOT NULL, v INT NOT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number, number FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t_dist GROUP BY _segment_name)
+----
+4 1
+
+statement ok
+DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
+
+query II
+SELECT count(*), sum(v) FROM t_dist
+----
+266 53067
+
+statement ok
+UNSET enable_distributed_pruning
+
+# Without the prune pipeline, each node reads the blocks of the segments assigned to it.
+statement ok
+SET enable_prune_pipeline = 0
+
+statement ok
+CREATE OR REPLACE TABLE t_dist(a INT NOT NULL, v INT NOT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number, number FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t_dist GROUP BY _segment_name)
+----
+4 1
+
+statement ok
+DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
+
+query II
+SELECT count(*), sum(v) FROM t_dist
+----
+266 53067
+
+statement ok
+UNSET enable_prune_pipeline
+
+# Coordinator pruning with cache affinity: `affinity_positions` assigns the blocks.
+statement ok
+SET enable_distributed_pruning = 0
+
+statement ok
+SET enable_partition_cache_affinity = 1
+
+statement ok
+CREATE OR REPLACE TABLE t_dist(a INT NOT NULL, v INT NOT NULL) row_per_block = 10
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number, number FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 100, number + 100 FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 200, number + 200 FROM numbers(100)
+
+statement ok
+SETTINGS (max_threads = 1) INSERT INTO t_dist SELECT number + 300, number + 300 FROM numbers(100)
+
+# Every segment holds several blocks.
+query IB
+SELECT count(*), min(n) >= 4 FROM (SELECT count(DISTINCT _block_name) AS n FROM t_dist GROUP BY _segment_name)
+----
+4 1
+
+statement ok
+DELETE FROM t_dist WHERE _block_name != '' AND a % 3 = 0
+
+query II
+SELECT count(*), sum(v) FROM t_dist
+----
+266 53067
+
+statement ok
+DELETE FROM t_dist WHERE _segment_name != '' AND a >= 100 AND a < 200
+
+query II
+SELECT count(*), sum(v) FROM t_dist
+----
+199 43067
+
+statement ok
+UNSET enable_partition_cache_affinity
+
+statement ok
+UNSET enable_distributed_pruning
+
+statement ok
+DROP TABLE t_dist
+
+statement ok
+DROP DATABASE mutation_skip_row_id_shuffle

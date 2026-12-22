@@ -37,45 +37,8 @@ use databend_common_storage::MutationStatus;
 
 use super::direct_update::DirectUpdatePlan;
 use super::direct_update::cast_blk;
-use crate::operations::BlockMetaIndex;
-use crate::operations::common::MutationLogs;
 use crate::operations::merge_into::mutator::MatchedOps;
 use crate::operations::merge_into::mutator::MatchedOpsResult;
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-pub struct SourceFullMatched;
-
-#[typetag::serde(name = "source_full_matched")]
-impl BlockMetaInfo for SourceFullMatched {
-    fn equals(&self, info: &Box<dyn BlockMetaInfo>) -> bool {
-        SourceFullMatched::downcast_ref_from(info).is_some_and(|other| self == other)
-    }
-
-    fn clone_self(&self) -> Box<dyn BlockMetaInfo> {
-        Box::new(self.clone())
-    }
-}
-
-// if we use hash shuffle join strategy, the enum
-// type can't be parser when transform data between nodes.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-pub struct MixRowIdKindAndLog {
-    pub log: Option<MutationLogs>,
-    // kind's range is [0,1,2], 0 stands for log
-    // 1 stands for row_id_update, 2 stands for row_id_delete,
-    pub kind: usize,
-}
-
-#[typetag::serde(name = "mix_row_id_kind_and_log")]
-impl BlockMetaInfo for MixRowIdKindAndLog {
-    fn equals(&self, info: &Box<dyn BlockMetaInfo>) -> bool {
-        MixRowIdKindAndLog::downcast_ref_from(info).is_some_and(|other| self == other)
-    }
-
-    fn clone_self(&self) -> Box<dyn BlockMetaInfo> {
-        Box::new(self.clone())
-    }
-}
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum RowIdKind {
@@ -108,19 +71,15 @@ pub struct MatchedSplitProcessor {
     output_data_row_id_data: Vec<DataBlock>,
     output_data_updated_data: Option<DataBlock>,
     target_table_schema: DataSchemaRef,
-    target_build_optimization: bool,
 }
 
 impl MatchedSplitProcessor {
-    #[allow(clippy::too_many_arguments)]
     pub fn create(
         ctx: Arc<dyn TableContext>,
         row_id_idx: usize,
         matched: MatchExpr,
         field_index_of_input_schema: HashMap<FieldIndex, usize>,
-        input_schema: DataSchemaRef,
         target_table_schema: DataSchemaRef,
-        target_build_optimization: bool,
         direct_update_without_predicate: bool,
     ) -> Result<Self> {
         let (out_indices, out_fields): (Vec<_>, Vec<_>) = target_table_schema
@@ -156,9 +115,7 @@ impl MatchedSplitProcessor {
                 row_id_idx,
                 &matched,
                 field_index_of_input_schema.clone(),
-                input_schema.num_fields(),
-                target_build_optimization,
-            ));
+            )?);
             if matched.iter().any(|(_, update_list)| update_list.is_some()) {
                 for &idx in &out_indices {
                     update_projections.push(*field_index_of_input_schema.get(&idx).unwrap());
@@ -182,7 +139,6 @@ impl MatchedSplitProcessor {
             update_projections,
             direct_update,
             target_table_schema: output_target_schema,
-            target_build_optimization,
         })
     }
 
@@ -263,16 +219,6 @@ impl Processor for MatchedSplitProcessor {
 
     fn process(&mut self) -> Result<()> {
         if let Some(data_block) = self.input_data.take() {
-            //  we receive a partial unmodified block data meta.
-            if data_block.get_meta().is_some() && data_block.is_empty() {
-                assert!(self.target_build_optimization);
-                let meta_index = BlockMetaIndex::downcast_ref_from(data_block.get_meta().unwrap());
-                if meta_index.is_some() {
-                    self.output_data_row_id_data.push(data_block);
-                    return Ok(());
-                }
-            }
-
             if data_block.is_empty() {
                 return Ok(());
             }
@@ -304,23 +250,11 @@ impl Processor for MatchedSplitProcessor {
                         deleted_rows: 0,
                     });
 
-                // for target build optimization, there is only one matched clause without condition. we won't read rowid.
-                if !self.target_build_optimization {
-                    self.output_data_row_id_data.push(DataBlock::new_with_meta(
-                        vec![current_block.get_by_offset(self.row_id_idx).clone()],
-                        current_block.num_rows(),
-                        Some(Box::new(RowIdKind::Update)),
-                    ));
-                } else {
-                    // Local plans consume this in MatchedAggregator. Distributed
-                    // plans route it as a mutation log to the final aggregator.
-                    self.output_data_row_id_data
-                        .push(DataBlock::empty_with_meta(Box::new(MutationLogs {
-                            entries: vec![],
-                            logical_updated_rows: current_block.num_rows() as u64,
-                            logical_deleted_rows: 0,
-                        })));
-                }
+                self.output_data_row_id_data.push(DataBlock::new_with_meta(
+                    vec![current_block.get_by_offset(self.row_id_idx).clone()],
+                    current_block.num_rows(),
+                    Some(Box::new(RowIdKind::Update)),
+                ));
 
                 let fctx = self.ctx.get_function_context()?;
                 current_block = if let Some(d) = &self.direct_update {

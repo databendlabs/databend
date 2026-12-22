@@ -1,0 +1,930 @@
+# Standalone: these layouts depend on one writer per INSERT.
+statement ok
+create or replace database db_09_0076
+
+statement ok
+use db_09_0076
+
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+set max_threads = 1
+
+# Fill: 3 + 3 + 3 reaches a full block (8 rows of row_per_block 10); the last row joins it.
+statement ok
+create table t(a int) row_per_block = 10
+
+statement ok
+insert into t values (1), (2), (3)
+
+statement ok
+insert into t values (4), (5), (6)
+
+statement ok
+insert into t values (7), (8), (9)
+
+statement ok
+insert into t values (10)
+
+statement ok
+optimize table t compact
+
+query II
+select segment_count, block_count from fuse_snapshot('db_09_0076', 't') limit 1
+----
+1 1
+
+query III
+select count(), min(a), max(a) from t
+----
+10 1 10
+
+# Absorb into the smaller full neighbor, preserving write order.
+statement ok
+truncate table t
+
+statement ok
+insert into t select number from numbers(12)
+
+statement ok
+insert into t select number + 12 from numbers(2)
+
+statement ok
+insert into t select number + 14 from numbers(9)
+
+statement ok
+optimize table t compact
+
+query III
+select count(), min(a), max(a) from t group by _block_name order by min(a)
+----
+12 0 11
+11 12 22
+
+# Break ties in favor of the older neighbor and split the 18 rows evenly.
+statement ok
+truncate table t
+
+statement ok
+insert into t select number from numbers(15)
+
+statement ok
+insert into t select number + 15 from numbers(3)
+
+statement ok
+insert into t select number + 18 from numbers(15)
+
+statement ok
+optimize table t compact
+
+query III
+select count(), min(a), max(a) from t group by _block_name order by min(a)
+----
+9 0 8
+9 9 17
+15 18 32
+
+# With 15, 1, 9, 1, 10 rows, both singletons prefer the 9-row block.
+# Only the first can take it, so the second joins the 10-row block.
+statement ok
+truncate table t
+
+statement ok
+insert into t select number from numbers(15)
+
+statement ok
+insert into t values (15)
+
+statement ok
+insert into t select number + 16 from numbers(9)
+
+statement ok
+insert into t values (25)
+
+statement ok
+insert into t select number + 26 from numbers(10)
+
+statement ok
+optimize table t compact
+
+query III
+select count(), min(a), max(a) from t group by _block_name order by min(a)
+----
+15 0 14
+10 15 24
+11 25 35
+
+# The last 7 rows join the task that already took the 10-row block. A task writes two
+# blocks at most.
+statement ok
+truncate table t
+
+statement ok
+set compact_newest_data_wait_secs = 0
+
+statement ok
+insert into t select number from numbers(7)
+
+statement ok
+insert into t select number + 7 from numbers(10)
+
+statement ok
+insert into t select number + 17 from numbers(7)
+
+statement ok
+optimize table t compact
+
+query III
+select count(), min(a), max(a) from t group by _block_name order by min(a)
+----
+12 0 11
+12 12 23
+
+statement ok
+unset compact_newest_data_wait_secs
+
+# Automatic compaction preserves write order and keeps the recent tail separate.
+statement ok
+truncate table t
+
+statement ok
+set enable_compact_after_write = 1
+
+statement ok
+set auto_compaction_imperfect_blocks_threshold = 3
+
+query I
+execute immediate $$
+begin
+    for i in 0 to 24 do
+        insert into t values (:i);
+    end for;
+    return 25;
+end;
+$$
+----
+25
+
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+unset auto_compaction_imperfect_blocks_threshold
+
+query III
+select count(), min(a), max(a) from t group by _block_name order by min(a)
+----
+9 0 8
+9 9 17
+7 18 24
+
+# Leave blocks written before PARTITION BY alone: they may span partitions.
+statement ok
+create table t_part(p int, a int) row_per_block = 10
+
+statement ok
+insert into t_part values (0, 1), (1, 2), (0, 3)
+
+statement ok
+insert into t_part values (0, 4), (1, 5), (0, 6)
+
+statement ok
+insert into t_part values (1, 7), (0, 8), (1, 9)
+
+statement ok
+insert into t_part values (0, 10), (0, 11), (0, 12)
+
+statement ok
+optimize table t_part compact segment
+
+statement ok
+alter table t_part partition by (p)
+
+statement ok
+optimize table t_part compact
+
+query II
+select segment_count, block_count from fuse_snapshot('db_09_0076', 't_part') limit 1
+----
+1 4
+
+# DELETE records the surviving partition on rewritten blocks. Only those can merge.
+statement ok
+delete from t_part where p = 1
+
+query I
+select row_count from fuse_block('db_09_0076', 't_part')
+----
+2
+2
+1
+3
+
+statement ok
+optimize table t_part compact
+
+query I
+select row_count from fuse_block('db_09_0076', 't_part')
+----
+5
+3
+
+query II
+select count(), sum(a) from t_part
+----
+8 55
+
+# Interleaved writes compact within each partition.
+statement ok
+truncate table t_part
+
+statement ok
+alter table t_part set options(block_per_segment = 2)
+
+statement ok
+insert into t_part values (0, 1), (0, 2)
+
+statement ok
+insert into t_part values (1, 1), (1, 2)
+
+statement ok
+insert into t_part values (0, 3), (0, 4)
+
+statement ok
+insert into t_part values (1, 3), (1, 4)
+
+statement ok
+optimize table t_part compact
+
+query III
+select p, count(), count(distinct _block_name) from t_part group by p order by p
+----
+0 4 1
+1 4 1
+
+# The two partitions must not share a physical block.
+query I
+select count(distinct _block_name) from t_part
+----
+2
+
+# Recent tails merge within each partition, not into a full block.
+# Disabling the wait lets each partition absorb its tail in one pass.
+statement ok
+truncate table t_part
+
+statement ok
+insert into t_part select 0, number from numbers(12)
+
+statement ok
+insert into t_part select 1, number from numbers(12)
+
+statement ok
+insert into t_part select 2, number from numbers(12)
+
+statement ok
+insert into t_part select 0, number + 12 from numbers(2)
+
+statement ok
+insert into t_part select 1, number + 12 from numbers(2)
+
+statement ok
+insert into t_part select 2, number + 12 from numbers(2)
+
+statement ok
+optimize table t_part compact
+
+query II
+select segment_count, block_count from fuse_snapshot('db_09_0076', 't_part') limit 1
+----
+3 6
+
+statement ok
+insert into t_part select 0, number + 14 from numbers(1)
+
+statement ok
+optimize table t_part compact
+
+query II
+select p, count() from t_part group by p, _block_name order by p, count()
+----
+0 3
+0 12
+1 2
+1 12
+2 2
+2 12
+
+statement ok
+set compact_newest_data_wait_secs = 0
+
+statement ok
+optimize table t_part compact
+
+query II
+select p, count() from t_part group by p, _block_name order by p, count()
+----
+0 15
+1 14
+2 14
+
+statement ok
+unset compact_newest_data_wait_secs
+
+# While other partitions get writes, the last blocks of a partition join its stable
+# segment once they are older than the wait, here 2 seconds: a small block merges into a
+# full block (p = 0), and a segment of a full block joins the stable segment (p = 2).
+statement ok
+truncate table t_part
+
+statement ok
+set compact_newest_data_wait_secs = 2
+
+statement ok
+insert into t_part select 0, number from numbers(20)
+
+statement ok
+insert into t_part select 0, number + 20 from numbers(3)
+
+statement ok
+insert into t_part select 2, number from numbers(20)
+
+statement ok
+insert into t_part select 2, number + 20 from numbers(12)
+
+statement ok
+select sleep(3)
+
+statement ok
+insert into t_part select 1, number from numbers(3)
+
+statement ok
+optimize table t_part compact
+
+query II
+select p, count() from t_part group by p, _block_name order by p, count()
+----
+0 10
+0 13
+1 3
+2 10
+2 10
+2 12
+
+query I
+select segment_count from fuse_snapshot('db_09_0076', 't_part') limit 1
+----
+3
+
+statement ok
+unset compact_newest_data_wait_secs
+
+# Merge the new level-0 blocks without rewriting the reclustered blocks.
+statement ok
+create table t_cluster(a int) cluster by (a) row_per_block = 10
+
+statement ok
+insert into t_cluster select number * 2 from numbers(9)
+
+statement ok
+insert into t_cluster select number * 2 + 1 from numbers(9)
+
+statement ok
+alter table t_cluster recluster final
+
+query I
+select count() from clustering_statistics('db_09_0076', 't_cluster') where level > 0
+----
+2
+
+statement ok
+insert into t_cluster values (100)
+
+statement ok
+insert into t_cluster values (101)
+
+statement ok
+set variable before_snap = (select snapshot_id from fuse_snapshot('db_09_0076', 't_cluster') limit 1)
+
+statement ok
+optimize table t_cluster compact
+
+query II
+select count(), sum(row_count) from fuse_block('db_09_0076', 't_cluster')
+where block_location in (select block_location from fuse_block('db_09_0076', 't_cluster', $before_snap))
+----
+2 18
+
+query II
+select level, count() from clustering_statistics('db_09_0076', 't_cluster') group by level order by level
+----
+0 1
+1 2
+
+query II
+select count(), sum(a) from t_cluster where a >= 100
+----
+2 201
+
+# DELETE demotes the partial block to level 0. Compaction skips the intervening level-1 block.
+statement ok
+delete from t_cluster where a > 1 and a < 9
+
+query II
+select level, count() from clustering_statistics('db_09_0076', 't_cluster') group by level order by level
+----
+0 2
+1 1
+
+statement ok
+optimize table t_cluster compact
+
+query II
+select level, count() from clustering_statistics('db_09_0076', 't_cluster') group by level order by level
+----
+0 1
+1 1
+
+query III
+select count(), min(a), max(a) from t_cluster group by _block_name order by min(a)
+----
+4 0 101
+9 9 17
+
+# RECLUSTER leaves a partial level-0 run to compaction.
+statement ok
+truncate table t_cluster
+
+statement ok
+insert into t_cluster values (1), (2)
+
+statement ok
+insert into t_cluster values (3), (4)
+
+statement ok
+insert into t_cluster values (5), (6)
+
+statement ok
+alter table t_cluster recluster
+
+query I
+select block_count from fuse_snapshot('db_09_0076', 't_cluster') limit 1
+----
+3
+
+statement ok
+optimize table t_cluster compact
+
+query I
+select block_count from fuse_snapshot('db_09_0076', 't_cluster') limit 1
+----
+1
+
+# Sorting before splitting keeps the output key ranges disjoint.
+statement ok
+truncate table t_cluster
+
+statement ok
+insert into t_cluster select number * 2 from numbers(15)
+
+statement ok
+insert into t_cluster select number * 2 + 1 from numbers(3)
+
+statement ok
+insert into t_cluster select number * 2 + 100 from numbers(15)
+
+statement ok
+optimize table t_cluster compact
+
+query III
+select count(), min(a), max(a) from t_cluster group by _block_name order by min(a)
+----
+9 0 10
+9 12 28
+15 100 128
+
+# The newest writes form the newest unit in write order, even when a stable segment has
+# higher keys: their recent blocks merge among themselves, not into a full block.
+statement ok
+truncate table t_cluster
+
+statement ok
+alter table t_cluster set options(block_per_segment = 2)
+
+statement ok
+insert into t_cluster select number + 100 from numbers(20)
+
+statement ok
+insert into t_cluster values (50), (51)
+
+statement ok
+insert into t_cluster values (150), (151)
+
+statement ok
+optimize table t_cluster compact
+
+query I
+select row_count from fuse_block('db_09_0076', 't_cluster') order by row_count
+----
+4
+10
+10
+
+# Statistics of an older cluster key count as level 0: the small block takes the full
+# block of one key value, of level -1 under the older key. It is written first, so that
+# it is not the newest data, which would wait.
+statement ok
+truncate table t_cluster
+
+statement ok
+insert into t_cluster values (1), (2)
+
+statement ok
+insert into t_cluster select 5 from numbers(8)
+
+query II
+select level, count() from clustering_statistics('db_09_0076', 't_cluster') group by level order by level
+----
+-1 1
+0 1
+
+statement ok
+alter table t_cluster cluster by (-a)
+
+statement ok
+optimize table t_cluster compact
+
+query II
+select count(), count(distinct _block_name) from t_cluster
+----
+10 1
+
+# At about 74 KiB per source, the inverted indexes exceed the 64 KiB merge threshold.
+statement ok
+create table t_index_merge(id int, body string, inverted index idx(body)) row_per_block = 100000
+
+statement ok
+insert into t_index_merge select number, concat('w', (number % 1000)::string, ' x', (number * 7 % 997)::string, ' y', number::string) from numbers(4000)
+
+statement ok
+insert into t_index_merge select number + 4000, concat('w', (number % 991)::string, ' z', (number * 3 % 101)::string, ' y', (number + 4000)::string) from numbers(4000)
+
+statement ok
+insert into t_index_merge select number + 8000, concat('w', (number % 1000)::string, ' x', (number * 11 % 997)::string, ' y', (number + 8000)::string) from numbers(4000)
+
+statement ok
+optimize table t_index_merge compact
+
+query II
+select count(), count(distinct _block_name) from t_index_merge
+----
+12000 1
+
+query II
+select count(), sum(id) from t_index_merge where match(body, 'w3')
+----
+13 73949
+
+query II
+select count(), sum(id) from t_index_merge where match(body, 'x2 z1')
+----
+48 288560
+
+query II
+select count(), sum(id) from t_index_merge where match(body, 'y4321')
+----
+1 4321
+
+query II
+select count(), sum(id) from t_index_merge where match(body, 'w990 y17')
+----
+13 77843
+
+# A column rename changes the index schema and forces a rebuild.
+statement ok
+alter table t_index_merge rename column body to text
+
+statement ok
+insert into t_index_merge select number + 12000, concat('w', (number % 1000)::string, ' x', (number * 13 % 997)::string, ' y', (number + 12000)::string) from numbers(4000)
+
+statement ok
+optimize table t_index_merge compact
+
+query II
+select count(), count(distinct _block_name) from t_index_merge
+----
+16000 1
+
+query II
+select count(), sum(id) from t_index_merge where match(text, 'w3')
+----
+17 127961
+
+query II
+select count(), sum(id) from t_index_merge where match(text, 'y13000')
+----
+1 13000
+
+# A schema mismatch on the second index must also trigger a rebuild.
+statement ok
+create table t_index_merge2(id int, a string, b string, inverted index idx_a(a), inverted index idx_b(b)) row_per_block = 100000
+
+statement ok
+insert into t_index_merge2 select number, concat('w', (number % 1000)::string, ' x', (number * 7 % 997)::string, ' y', number::string), concat('v', (number % 500)::string, ' u', (number * 3 % 101)::string, ' t', number::string) from numbers(4000)
+
+statement ok
+alter table t_index_merge2 rename column b to c
+
+statement ok
+insert into t_index_merge2 select number + 4000, concat('w', (number % 1000)::string, ' x', (number * 13 % 997)::string, ' y', (number + 4000)::string), concat('v', (number % 500)::string, ' u', (number * 11 % 101)::string, ' t', (number + 4000)::string) from numbers(4000)
+
+statement ok
+optimize table t_index_merge2 compact
+
+query II
+select count(), count(distinct _block_name) from t_index_merge2
+----
+8000 1
+
+query II
+select count(), sum(id) from t_index_merge2 where match(a, 'w3')
+----
+8 28024
+
+query II
+select count(), sum(id) from t_index_merge2 where match(c, 'v7 u3')
+----
+96 379192
+
+# Merged indexes must follow the cluster sort and the split into two blocks.
+statement ok
+create table t_index_ckey_merge(id int, k int, body string, inverted index idx(body)) cluster by (k) row_per_block = 7000
+
+statement ok
+insert into t_index_ckey_merge select number, (number * 7) % 5, concat('w', (number % 1000)::string, ' x', (number * 7 % 997)::string, ' y', number::string) from numbers(4000)
+
+statement ok
+insert into t_index_ckey_merge select number + 4000, (number * 3) % 5, concat('w', (number % 991)::string, ' z', (number * 3 % 101)::string, ' y', (number + 4000)::string) from numbers(4000)
+
+statement ok
+insert into t_index_ckey_merge select number + 8000, (number * 11) % 5, concat('w', (number % 1000)::string, ' x', (number * 11 % 997)::string, ' y', (number + 8000)::string) from numbers(4000)
+
+statement ok
+optimize table t_index_ckey_merge compact
+
+query III
+select count(), min(k), max(k) from t_index_ckey_merge group by _block_name order by min(k), max(k)
+----
+6000 0 2
+6000 2 4
+
+query II
+select count(), sum(id) from t_index_ckey_merge where match(body, 'w3')
+----
+13 73949
+
+query II
+select count(), sum(id) from t_index_ckey_merge where match(body, 'x2 z1')
+----
+48 288560
+
+query II
+select count(), sum(id) from t_index_ckey_merge where match(body, 'y4321')
+----
+1 4321
+
+query II
+select count(), sum(id) from t_index_ckey_merge where match(body, 'w990 y17')
+----
+13 77843
+
+query II
+select count(), sum(id) from t_index_ckey_merge where match(body, 'z100')
+----
+39 233454
+
+# A small block takes a full block that fits one block, or joins the task that took one,
+# before an oversized block. A merge with an oversized block halves it; an oversized
+# block without a small neighbor stays as it is.
+statement ok
+truncate table t
+
+statement ok
+alter table t set options(row_per_block = 100)
+
+statement ok
+insert into t select number from numbers(3)
+
+statement ok
+insert into t select number + 3 from numbers(10)
+
+statement ok
+insert into t select number + 13 from numbers(3)
+
+statement ok
+insert into t select number + 16 from numbers(100)
+
+statement ok
+insert into t select number + 116 from numbers(2)
+
+statement ok
+insert into t select number + 118 from numbers(100)
+
+statement ok
+alter table t set options(row_per_block = 10)
+
+statement ok
+set variable before_snap = (select snapshot_id from fuse_snapshot('db_09_0076', 't') limit 1)
+
+statement ok
+optimize table t compact
+
+query III
+select count(), min(a), max(a) from t group by _block_name order by min(a)
+----
+8 0 7
+8 8 15
+51 16 66
+51 67 117
+100 118 217
+
+query I
+select count() from fuse_block('db_09_0076', 't')
+where block_location not in (select block_location from fuse_block('db_09_0076', 't', $before_snap))
+----
+4
+
+statement ok
+set variable before_snap = (select snapshot_id from fuse_snapshot('db_09_0076', 't') limit 1)
+
+statement ok
+optimize table t compact
+
+query B
+select snapshot_id = $before_snap from fuse_snapshot('db_09_0076', 't') limit 1
+----
+1
+
+# Splitting by bytes leaves no partial block for the next compaction.
+statement ok
+create table t_wide(s string) block_size_threshold = 1000000
+
+statement ok
+insert into t_wide select repeat(to_string(number % 10), 9584) from numbers(100)
+
+statement ok
+insert into t_wide select repeat(to_string(number % 10), 23984) from numbers(30)
+
+statement ok
+insert into t_wide select repeat(to_string(number % 10), 9584) from numbers(100)
+
+statement ok
+optimize table t_wide compact
+
+query I
+select count() from fuse_block('db_09_0076', 't_wide') where block_size < 800000
+----
+0
+
+statement ok
+set variable before_snap = (select snapshot_id from fuse_snapshot('db_09_0076', 't_wide') limit 1)
+
+statement ok
+optimize table t_wide compact
+
+query B
+select snapshot_id = $before_snap from fuse_snapshot('db_09_0076', 't_wide') limit 1
+----
+1
+
+# No row boundary splits 67 rows of 24,000 bytes into two full blocks.
+statement ok
+truncate table t_wide
+
+statement ok
+insert into t_wide select repeat(to_string(number % 10), 23984) from numbers(34)
+
+statement ok
+insert into t_wide select repeat(to_string(number % 10), 23984) from numbers(33)
+
+statement ok
+insert into t_wide select repeat(to_string(number % 10), 23984) from numbers(40)
+
+statement ok
+optimize table t_wide compact
+
+query I
+select row_count from fuse_block('db_09_0076', 't_wide') order by row_count
+----
+40
+67
+
+statement ok
+set variable before_snap = (select snapshot_id from fuse_snapshot('db_09_0076', 't_wide') limit 1)
+
+statement ok
+optimize table t_wide compact
+
+query B
+select snapshot_id = $before_snap from fuse_snapshot('db_09_0076', 't_wide') limit 1
+----
+1
+
+# The older small block borrows the stable segment immediately.
+# The recent tail borrows it only after compact_newest_data_wait_secs is set to 0.
+statement ok
+truncate table t
+
+statement ok
+alter table t set options(block_per_segment = 2)
+
+statement ok
+insert into t select number from numbers(3)
+
+statement ok
+insert into t select number + 3 from numbers(20)
+
+statement ok
+insert into t select number + 23 from numbers(3)
+
+statement ok
+optimize table t compact
+
+query III
+select count(), min(a), max(a) from t group by _block_name order by min(a)
+----
+13 0 12
+10 13 22
+3 23 25
+
+query I
+select block_count from fuse_segment('db_09_0076', 't')
+----
+1
+2
+
+statement ok
+set variable before_snap = (select snapshot_id from fuse_snapshot('db_09_0076', 't') limit 1)
+
+statement ok
+optimize table t compact
+
+query B
+select snapshot_id = $before_snap from fuse_snapshot('db_09_0076', 't') limit 1
+----
+1
+
+statement ok
+set compact_newest_data_wait_secs = 0
+
+statement ok
+optimize table t compact
+
+query III
+select count(), min(a), max(a) from t group by _block_name order by min(a)
+----
+13 0 12
+13 13 25
+
+query I
+select block_count from fuse_segment('db_09_0076', 't')
+----
+2
+
+statement ok
+unset compact_newest_data_wait_secs
+
+# Between two stable segments, the single full block joins the older one without a rewrite.
+statement ok
+insert into t select number + 26 from numbers(10)
+
+statement ok
+insert into t select number + 36 from numbers(20)
+
+statement ok
+set variable before_snap = (select snapshot_id from fuse_snapshot('db_09_0076', 't') limit 1)
+
+statement ok
+optimize table t compact
+
+query I
+select block_count from fuse_segment('db_09_0076', 't')
+----
+2
+3
+
+query I
+select count() from fuse_block('db_09_0076', 't')
+where block_location not in (select block_location from fuse_block('db_09_0076', 't', $before_snap))
+----
+0
+
+statement ok
+unset variable before_snap
+
+statement ok
+unset (max_threads, enable_compact_after_write)
+
+statement ok
+drop database db_09_0076

@@ -17,11 +17,8 @@ use std::sync::Arc;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::type_check::common_super_type;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::ColumnSet;
-use crate::binder::wrap_cast;
 use crate::optimizer::ir::PExpr;
 use crate::optimizer::ir::property::Distribution;
 use crate::optimizer::ir::property::PhysicalProperty;
@@ -29,7 +26,6 @@ use crate::optimizer::ir::property::RelExpr;
 use crate::optimizer::ir::property::RequiredProperty;
 use crate::plans::Exchange;
 use crate::plans::PhysicalRelOperator;
-use crate::plans::ScalarExpr;
 
 /// Enforcer is a trait that can enforce the physical property
 pub trait Enforcer: std::fmt::Debug + Send + Sync {
@@ -161,63 +157,6 @@ impl PropertyEnforcer {
             };
             required_properties.push(child_prop);
             physical_properties.push(rel_expr.derive_physical_prop_child(index)?);
-        }
-
-        if let PhysicalRelOperator::Join(_) = s_expr.plan() {
-            let (probe_required_property, build_required_property) =
-                required_properties.split_at_mut(1);
-
-            let keys: Option<(&mut Vec<ScalarExpr>, &mut Vec<ScalarExpr>)> = match (
-                &mut probe_required_property[0].distribution,
-                &mut build_required_property[0].distribution,
-            ) {
-                (
-                    Distribution::NodeToNodeHash(probe_keys),
-                    Distribution::NodeToNodeHash(build_keys),
-                )
-                | (Distribution::GlobalHash(probe_keys), Distribution::GlobalHash(build_keys)) => {
-                    Some((probe_keys, build_keys))
-                }
-                _ => None,
-            };
-
-            if let Some((probe_keys, build_keys)) = keys {
-                let cast_rules = BUILTIN_FUNCTIONS.comparison_cast_rules();
-                for (probe_key, build_key) in probe_keys.iter_mut().zip(build_keys.iter_mut()) {
-                    let probe_key_data_type = probe_key.data_type().into_owned();
-                    let build_key_data_type = build_key.data_type().into_owned();
-                    let common_data_type = common_super_type(
-                        probe_key_data_type.clone(),
-                        build_key_data_type.clone(),
-                        cast_rules,
-                    )
-                    .or_else(|| {
-                        (probe_key_data_type.is_nullable() != build_key_data_type.is_nullable())
-                            .then(|| {
-                                common_super_type(
-                                    probe_key_data_type.wrap_nullable(),
-                                    build_key_data_type.wrap_nullable(),
-                                    cast_rules,
-                                )
-                            })
-                            .flatten()
-                    })
-                    .ok_or_else(|| {
-                        ErrorCode::IllegalDataType(format!(
-                            "Cannot find common type for probe key {:?} and build key {:?}",
-                            probe_key, build_key
-                        ))
-                    })?;
-                    for (key, data_type) in [
-                        (probe_key, probe_key_data_type),
-                        (build_key, build_key_data_type),
-                    ] {
-                        if data_type != common_data_type {
-                            *key = wrap_cast(key, &common_data_type);
-                        }
-                    }
-                }
-            }
         }
 
         // Enforce properties on children if needed

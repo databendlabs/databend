@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +44,7 @@ use databend_common_meta_app::principal::Status;
 use databend_common_meta_app::principal::task::EMPTY_TASK_ID;
 use databend_common_settings::DefaultSettings;
 use databend_common_settings::SettingScope;
+use databend_common_settings::is_retired_setting;
 use databend_common_sql::plans::AlterTaskPlan;
 use databend_common_sql::plans::CreateTaskPlan;
 use databend_common_sql::plans::DescribeTaskPlan;
@@ -147,6 +149,9 @@ struct CloudTaskInterpreter;
 impl CloudTaskInterpreter {
     fn validate_create_session_parameters(plan: &CreateTaskPlan) -> Result<()> {
         for key in plan.session_parameters.keys() {
+            if is_retired_setting(key) {
+                continue;
+            }
             DefaultSettings::check_setting_scope(key, SettingScope::Session)?;
         }
 
@@ -160,6 +165,9 @@ impl CloudTaskInterpreter {
         } = &plan.alter_options
         {
             for key in session_parameters.keys() {
+                if is_retired_setting(key) {
+                    continue;
+                }
                 DefaultSettings::check_setting_scope(key, SettingScope::Session)?;
             }
         }
@@ -183,7 +191,7 @@ impl CloudTaskInterpreter {
             if_not_exist: plan.create_option.if_not_exist(),
             after: plan.after,
             when_condition: plan.when_condition,
-            session_parameters: plan.session_parameters,
+            session_parameters: filter_active_session_parameters(plan.session_parameters),
             script_sql: None,
         };
 
@@ -248,7 +256,7 @@ impl CloudTaskInterpreter {
                     suspend_task_after_num_failures.map(|i| i as i32);
                 if let Some(session_parameters) = session_parameters {
                     req.set_session_parameters = true;
-                    req.session_parameters = session_parameters;
+                    req.session_parameters = filter_active_session_parameters(session_parameters);
                 }
             }
             AlterTaskOptions::Unset { .. } => todo!(),
@@ -433,7 +441,7 @@ impl<C: TaskContext> TaskInterpreter<C> for PrivateTaskInterpreter {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             last_suspended_at: None,
-            session_params: plan.session_parameters.clone(),
+            session_params: filter_active_session_parameters(plan.session_parameters.clone()),
         };
 
         UserApiProvider::instance()
@@ -460,8 +468,18 @@ impl<C: TaskContext> TaskInterpreter<C> for PrivateTaskInterpreter {
 
         validate_alter_warehouse(ctx, plan).await?;
 
+        let mut alter_options = plan.alter_options.clone();
+        if let AlterTaskOptions::Set {
+            session_parameters: Some(session_parameters),
+            ..
+        } = &mut alter_options
+        {
+            *session_parameters =
+                filter_active_session_parameters(std::mem::take(session_parameters));
+        }
+
         task_api
-            .alter_task(&plan.task_name, &plan.alter_options)
+            .alter_task(&plan.task_name, &alter_options)
             .await??;
         Ok(())
     }
@@ -559,6 +577,13 @@ fn build_task_client_config<C: TaskContext>(ctx: &C, timeout: Duration) -> Resul
     );
     cfg.add_task_version_info();
     Ok(cfg)
+}
+
+fn filter_active_session_parameters(params: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    params
+        .into_iter()
+        .filter(|(key, _)| !is_retired_setting(key))
+        .collect()
 }
 
 fn ensure_cloud_control_enabled(op: &str) -> Result<()> {

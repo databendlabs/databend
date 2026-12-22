@@ -35,10 +35,10 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::SourcePipeBuilder;
 use log::info;
 
-use super::block_format::FuseParquetBlockFormat;
 use super::condition_cache;
 use super::read_block_context::ReadBlockContext;
 use super::read_data_transform::ReadDataTransform;
+use super::two_phase_rf::TwoPhaseRfGate;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::fuse_part::FuseBlockPartInfo;
@@ -147,18 +147,14 @@ pub(crate) fn build_fuse_read_transform_pipeline(
 ) -> Result<()> {
     pipeline.try_resize(max_io_requests)?;
 
-    let block_format = match storage_format {
-        FuseStorageFormat::Parquet => FuseParquetBlockFormat::create(),
-        FuseStorageFormat::Unsupported => {
-            return Err(crate::unsupported_storage_format_error());
-        }
-    };
+    if matches!(storage_format, FuseStorageFormat::Unsupported) {
+        return Err(crate::unsupported_storage_format_error());
+    }
 
     let read_block_context = ReadBlockContext::create(
         ctx.clone(),
         storage_format,
         block_reader.read_context(),
-        block_format,
         virtual_reader.clone(),
     )?;
     // Freeze the bound once: lookup, evaluation and insertion must agree even
@@ -182,7 +178,6 @@ pub(crate) fn build_fuse_read_transform_pipeline(
                 block_reader
                     .change_projection(prewhere_info.output_columns.clone())?
                     .read_context(),
-                FuseParquetBlockFormat::create(),
                 virtual_reader.clone(),
             )?)
         }
@@ -209,6 +204,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
     } else {
         None
     };
+    let two_phase_rf_gate = Arc::new(TwoPhaseRfGate::default());
     pipeline.add_transform(|input, output| {
         ReadDataTransform::create(
             plan.scan_id,
@@ -218,6 +214,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
             block_reader.clone(),
             read_block_context.clone(),
             all_true_read_block_context.clone(),
+            two_phase_rf_gate.clone(),
             record_partitions,
             prewhere_info,
             condition_cache,

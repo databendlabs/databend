@@ -259,33 +259,147 @@ SELECT count(*) FROM (SELECT * FROM tz_on EXCEPT SELECT * FROM tz_off)
 statement ok
 UNSET timezone
 
-## Virtual computed columns with CLUSTER BY or PARTITION BY stay in place for matched-only
-## MERGE and fall back to copy-on-write for mixed MERGE (with NOT MATCHED INSERT).
+## Virtual computed columns with CLUSTER BY or PARTITION BY (both when the key references a
+## stored column alongside a virtual column, and when the key itself references a virtual
+## computed column): non-partition-changing updates and deletes stay in place, changed virtual
+## cluster keys re-sort in place with updated statistics, and virtual partition key changes
+## relocate rows via copy-on-write.
+statement ok
+SET enable_compact_after_write = 0
+
 statement ok
 SET enable_mutation_in_place_update = 1
 
 statement ok
 CREATE TABLE pv(id INT, v BIGINT AS (id * 2) VIRTUAL, k INT, x INT) PARTITION BY (k)
 
-query T
-EXPLAIN MERGE INTO t3 USING (SELECT 1 AS id, 5 AS x) src ON t3.id = src.id WHEN MATCHED THEN UPDATE SET t3.id = src.x
-----
-<slt:ignore>MutationInPlace<slt:ignore>
+statement ok
+INSERT INTO pv (id, k, x) VALUES (1, 10, 100), (2, 10, 200)
 
-query T
-EXPLAIN MERGE INTO t3 USING (SELECT 1 AS id, 5 AS x) src ON t3.id = src.id WHEN MATCHED THEN UPDATE SET t3.id = src.x WHEN NOT MATCHED THEN INSERT (id, k) VALUES (src.id, src.x)
+query II
+MERGE INTO pv USING (SELECT 1 AS id, 5 AS x UNION ALL SELECT 3, 9) src ON pv.id = src.id
+WHEN MATCHED THEN UPDATE SET pv.x = src.x
+WHEN NOT MATCHED THEN INSERT (id, k, x) VALUES (src.id, 10, src.x)
 ----
-<slt:ignore>DataMutation<slt:ignore>
+1 1
 
-query T
-EXPLAIN MERGE INTO pv USING (SELECT 1 AS id, 5 AS x) src ON pv.id = src.id WHEN MATCHED THEN UPDATE SET pv.x = src.x
+query IIII
+SELECT id, v, k, x FROM pv ORDER BY id
 ----
-<slt:ignore>MutationInPlace<slt:ignore>
+1 2 10 5
+2 4 10 200
+3 6 10 9
 
-query T
-EXPLAIN MERGE INTO pv USING (SELECT 1 AS id, 5 AS x) src ON pv.id = src.id WHEN MATCHED THEN UPDATE SET pv.x = src.x WHEN NOT MATCHED THEN INSERT (id, k, x) VALUES (src.id, src.id, src.x)
+## CLUSTER BY directly over a VIRTUAL computed column: updating an unrelated column or changing
+## the underlying column of the virtual cluster key stays in place and updates cluster stats.
+statement ok
+CREATE TABLE vc_ck(id INT, a INT, b INT, v BIGINT AS (a * 10) VIRTUAL) CLUSTER BY (v)
+
+statement ok
+INSERT INTO vc_ck (id, a, b) VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)
+
+query I
+UPDATE vc_ck SET b = 200 WHERE id IN (SELECT 2)
 ----
-<slt:ignore>DataMutation<slt:ignore>
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM vc_ck
+----
+1
+
+query I
+MERGE INTO vc_ck USING (SELECT 1 AS id, 9 AS new_a) s ON vc_ck.id = s.id
+WHEN MATCHED THEN UPDATE SET vc_ck.a = s.new_a
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM vc_ck
+----
+1
+
+query IIII
+SELECT id, a, b, v FROM vc_ck ORDER BY _row_id
+----
+2 2 200 20
+3 3 30 30
+1 9 10 90
+
+query TT
+SELECT min, max FROM clustering_statistics('test_computed_in_place_update', 'vc_ck')
+----
+[20] [90]
+
+## PARTITION BY directly over a VIRTUAL computed column: updating a non-key column or deleting
+## rows via subquery stays in place; updating the virtual key's underlying column falls back to
+## copy-on-write and relocates the row to a new partition block.
+statement ok
+CREATE TABLE vc_part(id INT, a INT, b INT, p SMALLINT AS (a % 2) VIRTUAL) PARTITION BY (p)
+
+statement ok
+INSERT INTO vc_part (id, a, b) VALUES (1, 2, 10), (2, 4, 20), (3, 6, 30)
+
+query I
+UPDATE vc_part SET b = 99 WHERE id IN (SELECT 1)
+----
+1
+
+query I
+DELETE FROM vc_part WHERE id IN (SELECT 3)
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM vc_part
+----
+1
+
+query I
+MERGE INTO vc_part USING (SELECT 2 AS id) s ON vc_part.id = s.id
+WHEN MATCHED THEN UPDATE SET vc_part.a = 5
+----
+1
+
+query I
+SELECT count(DISTINCT _block_name) FROM vc_part
+----
+2
+
+query IIII
+SELECT id, a, b, p FROM vc_part ORDER BY id
+----
+1 2 99 0
+2 5 20 1
+
+## Turbo fallback after evaluating a non-deterministic UPDATE expression and a STORED computed
+## column (cluster-key change forces full-block re-sort fallback in Step 7) must reuse the
+## evaluated delta so `tag` stays consistent with `tok` (`tag = concat('p:', tok)`).
+statement ok
+CREATE TABLE turbo_fb_computed (
+    id INT NOT NULL,
+    ck INT NOT NULL,
+    tok STRING NOT NULL,
+    tag STRING NOT NULL AS (concat('p:', tok)) STORED
+) CLUSTER BY (ck)
+
+statement ok
+INSERT INTO turbo_fb_computed (id, ck, tok) VALUES (1, 10, 'old1'), (2, 20, 'old2'), (3, 30, 'old3')
+
+query I
+MERGE INTO turbo_fb_computed t
+USING (SELECT 1::INT AS id, 99::INT AS new_ck) s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET t.ck = s.new_ck, t.tok = uuid()
+----
+1
+
+query IIBB
+SELECT id, ck, length(tok) = 36, tag = concat('p:', tok) FROM turbo_fb_computed ORDER BY ck
+----
+2 20 0 1
+3 30 0 1
+1 99 1 1
 
 statement ok
 DROP DATABASE test_computed_in_place_update

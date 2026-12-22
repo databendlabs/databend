@@ -43,6 +43,7 @@ use databend_common_meta_app::schema::MVInfo;
 use databend_storages_common_table_meta::table::is_stream_name;
 
 use super::Any;
+use crate::AstPool;
 use crate::BindContext;
 use crate::ColumnBinding;
 use crate::DefinitionScope;
@@ -92,6 +93,9 @@ pub(crate) type MVSourceBindings = HashMap<(String, u64), Arc<Vec<MVInfo>>>;
 /// - Build `Metadata`
 #[derive(Clone)]
 pub struct Binder {
+    /// The pool of the statement, which owns the ASTs built while binding it.
+    /// The binders of a statement share it, see `with_ast_pool`.
+    pub(crate) ast_pool: AstPool,
     pub ctx: Arc<dyn TableContext>,
     pub dialect: Dialect,
     pub catalogs: Arc<CatalogManager>,
@@ -114,6 +118,12 @@ pub struct Binder {
     pub enable_result_cache: bool,
 
     pub enable_materialized_view_rewrite: bool,
+
+    /// The statement maintains the stored data for another statement that holds the table
+    /// lock, such as the UPDATE that fills the existing rows after ADD COLUMN: a mutation
+    /// reads every stored row, not only those a row access policy shows, and acquires no
+    /// table lock of its own.
+    pub(crate) maintains_stored_data: bool,
 
     pub subquery_executor: Option<Arc<dyn QueryExecutor>>,
 }
@@ -176,6 +186,7 @@ impl Binder {
             .get_enable_materialized_view_rewrite()
             .unwrap_or(true);
         Binder {
+            ast_pool: AstPool::new(),
             ctx,
             dialect,
             catalogs,
@@ -188,8 +199,16 @@ impl Binder {
             definition_scope: DefinitionScope::session(),
             enable_result_cache,
             enable_materialized_view_rewrite,
+            maintains_stored_data: false,
             subquery_executor: None,
         }
+    }
+
+    /// Share `ast_pool`, the pool of the statement that this binder binds a
+    /// part of, such as a subquery.
+    pub(crate) fn with_ast_pool(mut self, ast_pool: AstPool) -> Self {
+        self.ast_pool = ast_pool;
+        self
     }
 
     pub fn with_definition_scope(mut self, scope: DefinitionScope) -> Self {
@@ -210,6 +229,11 @@ impl Binder {
 
     pub fn with_materialized_view_rewrite(mut self, enable: bool) -> Self {
         self.enable_materialized_view_rewrite = enable;
+        self
+    }
+
+    pub(crate) fn maintaining_stored_data(mut self) -> Self {
+        self.maintains_stored_data = true;
         self
     }
 
@@ -420,14 +444,6 @@ impl Binder {
             }
             Statement::AnalyzeTable(stmt) => self.bind_analyze_table(stmt).await?,
             Statement::ExistsTable(stmt) => self.bind_exists_table(stmt).await?,
-            // Dictionaries
-            Statement::CreateDictionary(stmt) => self.bind_create_dictionary(stmt).await?,
-            Statement::DropDictionary(stmt) => self.bind_drop_dictionary(stmt).await?,
-            Statement::ShowCreateDictionary(stmt) => self.bind_show_create_dictionary(stmt).await?,
-            Statement::ShowDictionaries(stmt) => {
-                self.bind_show_dictionaries(bind_context, stmt).await?
-            }
-            Statement::RenameDictionary(stmt) => self.bind_rename_dictionary(stmt).await?,
             // Views
             Statement::CreateView(stmt) => self.bind_create_view(stmt).await?,
             Statement::AlterView(stmt) => self.bind_alter_view(stmt).await?,
@@ -471,6 +487,9 @@ impl Binder {
             Statement::ShowVirtualColumns(stmt) => {
                 self.bind_show_virtual_columns(bind_context, stmt).await?
             }
+
+            // Stored Columns
+            Statement::RefreshStoredColumn(stmt) => self.bind_refresh_stored_column(stmt).await?,
 
             // Users
             Statement::CreateUser(stmt) => self.bind_create_user(stmt).await?,

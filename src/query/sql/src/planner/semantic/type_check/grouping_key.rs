@@ -37,8 +37,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_ast::Span;
-use databend_common_ast::ast::ColumnID;
-use databend_common_ast::ast::ColumnRef;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use smallvec::SmallVec;
@@ -49,16 +47,16 @@ use super::CoreExprArena;
 use super::CoreExprId;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
+use super::resolve_names::is_lambda_param;
 use super::scalar_fold::BoundScalar;
 use crate::BindContext;
 use crate::ColumnBinding;
 use crate::binder::AggregateRewriter;
-use crate::binder::AliasLookup;
 use crate::binder::ExprContext;
 use crate::binder::GroupingScopeState;
-use crate::binder::NameResolutionResult;
+use crate::binder::ItemValues;
+use crate::binder::ResolvedRef;
 use crate::binder::SetReturningAnalyzer;
-use crate::planner::semantic::normalize_identifier;
 use crate::plans::ScalarExpr;
 use crate::plans::VisitorMut;
 
@@ -102,16 +100,25 @@ pub(super) struct PhaseEffects {
 }
 
 impl CoreExprArena<'_> {
-    pub(super) fn grouping_key_column_refs(&self, id: CoreExprId) -> Vec<&ColumnRef> {
-        let mut column_refs = Vec::new();
+    /// What the column references under `id` refer to, under the nodes that
+    /// `grouping_key_children` walks, as they are walked, so that a caller
+    /// may stop at the first it needs. The SELECT items that aggregate
+    /// facts walk differ, see `CoreExprArena::depends_on_aggregate`: they
+    /// include lambda bodies and window functions.
+    pub(super) fn grouping_key_references(
+        &self,
+        id: CoreExprId,
+    ) -> impl Iterator<Item = Result<&ResolvedRef>> {
         let mut pending = vec![id];
-        while let Some(id) = pending.pop() {
-            if let CoreExpr::ColumnRef { column, .. } = self.get(id) {
-                column_refs.push(*column);
+        std::iter::from_fn(move || {
+            while let Some(id) = pending.pop() {
+                pending.extend(grouping_key_children(self.get(id)).into_iter().flatten());
+                if let Some(reference) = self.resolved_ref(id) {
+                    return Some(reference);
+                }
             }
-            pending.extend(grouping_key_children(self.get(id)).into_iter().flatten());
-        }
-        column_refs
+            None
+        })
     }
 }
 
@@ -194,7 +201,7 @@ where A: TypeCheckAdapter
             return *eligible;
         }
         let eligible = match arena.get(id) {
-            CoreExpr::ColumnRef { column, .. } if self.is_lambda_param_ref(column) => false,
+            _ if is_lambda_param(arena, id) => false,
             CoreExpr::LambdaFunction {
                 args,
                 lambda_params,
@@ -219,22 +226,6 @@ where A: TypeCheckAdapter
         eligible
     }
 
-    fn is_lambda_param_ref(&self, column: &ColumnRef) -> bool {
-        self.unqualified_name(column)
-            .is_some_and(|name| self.lambda_param(&name).is_some())
-    }
-
-    fn unqualified_name(&self, column: &ColumnRef) -> Option<String> {
-        match column {
-            ColumnRef {
-                database: None,
-                table: None,
-                column: ColumnID::Name(ident),
-            } => Some(normalize_identifier(ident, self.name_resolution_ctx).name),
-            _ => None,
-        }
-    }
-
     /// The parameters `params` are allowed in the body. Not memoized: in the
     /// body, eligibility differs from that of the same nodes tried alone.
     #[recursive::recursive]
@@ -245,12 +236,14 @@ where A: TypeCheckAdapter
         params: &mut Vec<Vec<String>>,
     ) -> bool {
         match arena.get(id) {
-            CoreExpr::ColumnRef { column, .. } => {
-                let name = self.unqualified_name(column);
-                name.as_ref()
-                    .is_some_and(|name| params.iter().flatten().any(|param| param == name))
-                    || !self.is_lambda_param_ref(column)
-            }
+            CoreExpr::ColumnRef { .. } => match arena.resolved_ref(id) {
+                // A parameter of a lambda in the subtree, not of one being
+                // bound.
+                Some(Ok(ResolvedRef::LambdaParam(name))) => {
+                    params.iter().flatten().any(|param| param == name)
+                }
+                _ => true,
+            },
             CoreExpr::LambdaFunction {
                 args,
                 lambda_params,
@@ -341,10 +334,19 @@ where A: TypeCheckAdapter
                 // The set-returning functions in the arguments are evaluated
                 // before the aggregate.
                 let suspended = self.suspend_grouping_key_scope();
-                let srfs = SetReturningAnalyzer::new(self.bind_context, self.metadata.clone())
-                    .visit(scalar);
+                let rewrite_res = (|| -> Result<()> {
+                    if let ScalarExpr::UDAFCall(udaf) = scalar
+                        && self.can_rewrite_stored_columns()
+                    {
+                        for arg in &mut udaf.arguments {
+                            self.try_rewrite_stored_columns(arg, false)?;
+                        }
+                    }
+                    SetReturningAnalyzer::new(self.bind_context, self.metadata.clone())
+                        .visit(scalar)
+                })();
                 self.resume_grouping_key_scope(suspended);
-                srfs?;
+                rewrite_res?;
                 AggregateRewriter::rewrite_expr(
                     &mut self.bind_context.aggregate_info,
                     self.metadata.clone(),
@@ -370,8 +372,8 @@ where A: TypeCheckAdapter
         args: &[CoreExprId],
     ) -> Result<BoundScalar> {
         if active_scope(self.bind_context) {
-            let positions =
-                self.with_grouping_argument_names(|this| this.grouping_key_positions(arena, args))?;
+            let positions = self
+                .with_grouping_argument_values(|this| this.grouping_key_positions(arena, args))?;
             let call = self
                 .bind_context
                 .aggregate_info
@@ -379,7 +381,7 @@ where A: TypeCheckAdapter
             let data_type = (*call.return_type).clone();
             return Ok(self.bind_derived(call.into(), data_type));
         }
-        let args = self.with_grouping_argument_names(|this| {
+        let args = self.with_grouping_argument_values(|this| {
             let in_grouping_arguments =
                 std::mem::replace(&mut this.grouping_key.in_grouping_arguments, true);
             let args = args
@@ -393,17 +395,21 @@ where A: TypeCheckAdapter
         Ok(self.bind_derived(result.scalar, result.data_type))
     }
 
-    fn with_grouping_argument_names<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+    /// Run `f`, which binds the arguments of `grouping()`.
+    fn with_grouping_argument_values<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let expr_context = self
             .bind_context
             .replace_expr_context(ExprContext::GroupClaue);
-        let group_by_aliases = match &self.select_items {
-            Some(items) => items.exprs().group_by_aliases(),
-            None => AliasLookup::all(&[]),
+        // The arguments are bound in the context of GROUP BY, whose names
+        // they were resolved as, see `resolve_names.rs`, with the
+        // pre-aggregate forms of the items they refer to.
+        let values = match &self.select_items {
+            Some(_) => ItemValues::PreAggregate,
+            None => ItemValues::empty(),
         };
-        let aliases = std::mem::replace(&mut self.aliases, group_by_aliases);
+        let item_values = std::mem::replace(&mut self.item_values, values);
         let result = f(self);
-        self.aliases = aliases;
+        self.item_values = item_values;
         self.bind_context.expr_context = expr_context;
         result
     }
@@ -435,10 +441,9 @@ where A: TypeCheckAdapter
         };
         innermost == 0
             || arena
-                .grouping_key_column_refs(base)
-                .into_iter()
-                .any(|column| match self.resolve_column_name(column) {
-                    Ok(NameResolutionResult::Column(column)) => self
+                .grouping_key_references(base)
+                .any(|reference| match reference {
+                    Ok(ResolvedRef::Column(column)) => self
                         .bind_context
                         .symbol_owner(column.index)
                         .is_some_and(|(position, _)| position >= innermost),
@@ -530,6 +535,7 @@ mod tests {
     use parking_lot::RwLock;
 
     use super::*;
+    use crate::AstPool;
     use crate::Metadata;
     use crate::NameResolutionContext;
     use crate::Symbol;
@@ -580,8 +586,10 @@ mod tests {
         ] {
             let tokens = tokenize_sql(sql)?;
             let expr = parse_expr(&tokens, Dialect::PostgreSQL)?;
-            let mut arena = checker.core_expr_arena();
+            let ast_pool = AstPool::new();
+            let mut arena = checker.core_expr_arena(&ast_pool);
             let root = arena.lower_ast_expr(&expr)?;
+            checker.resolve_names_here(&mut arena, root);
             let bound = checker
                 .with_own_grouping_key_memo(|checker| checker.resolve_core_bound(&arena, root))?;
             let pair =

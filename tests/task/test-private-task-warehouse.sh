@@ -18,15 +18,7 @@ cat ./tests/task/private_task.toml >> "$CONFIG_FILE"
 echo "Starting Databend Query cluster enable private task"
 ./scripts/ci/deploy/databend-query-system-managed.sh 2
 
-check_response_error() {
-    local response="$1"
-    local error_msg=$(echo "$response" | jq -r 'if .state == "Failed" then .error.message else empty end')
-
-    if [ -n "$error_msg" ]; then
-        echo "[Test Error] $error_msg" >&2
-        exit 1
-    fi
-}
+source ./tests/task/task_test_helpers.sh
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE WAREHOUSE wh1 WITH WAREHOUSE_SIZE = '1'\"}")
 check_response_error "$response"
@@ -59,12 +51,12 @@ response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-
 check_response_error "$response"
 echo "✅ ALTER TASK IF EXISTS ignores unknown warehouse for missing task"
 
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_1 WAREHOUSE = 'wh1' SCHEDULE = 15 SECOND AS insert into t1 values(1)\"}")
+response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_1 WAREHOUSE = 'wh1' SCHEDULE = 5 SECOND AS insert into t1 values(1)\"}")
 check_response_error "$response"
 create_task_1_query_id=$(echo $response | jq -r '.id')
 echo "Create Task 1 Query ID: $create_task_1_query_id"
 
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_2 WAREHOUSE = 'wh2' SCHEDULE = 15 SECOND AS insert into t1 values(2)\"}")
+response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"CREATE TASK my_task_2 WAREHOUSE = 'wh2' SCHEDULE = 5 SECOND AS insert into t1 values(2)\"}")
 check_response_error "$response"
 create_task_2_query_id=$(echo $response | jq -r '.id')
 echo "Create Task 2 ID: $create_task_2_query_id"
@@ -84,8 +76,6 @@ else
     exit 1
 fi
 
-sleep 10
-
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"ALTER TASK my_task_1 RESUME\"}")
 check_response_error "$response"
 resume_task_1_query_id=$(echo $response | jq -r '.id')
@@ -96,44 +86,16 @@ check_response_error "$response"
 resume_task_2_query_id=$(echo $response | jq -r '.id')
 echo "RESUME Task 2 ID: $resume_task_2_query_id"
 
-sleep 25
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM t1 ORDER BY c1\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["1"],["2"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Query result matches expected"
-else
-    echo "❌ Mismatch"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1 FROM t1 ORDER BY c1" '[["1"],["2"]]' 25
+echo "✅ Query result matches expected"
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"SUSPEND WAREHOUSE wh2\"}")
 check_response_error "$response"
 suspend_warehouse_2_query_id=$(echo $response | jq -r '.id')
 echo "Suspend WareHouse 2 Query ID: $suspend_warehouse_2_query_id"
 
-sleep 25
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'X-DATABEND-WAREHOUSE: wh1' -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT c1 FROM t1 ORDER BY c1\"}")
-check_response_error "$response"
-
-actual=$(echo "$response" | jq -c '.data')
-expected='[["1"],["1"],["1"],["2"]]'
-
-if [ "$actual" = "$expected" ]; then
-    echo "✅ Query result matches expected"
-else
-    echo "❌ Mismatch"
-    echo "Expected: $expected"
-    echo "Actual  : $actual"
-    exit 1
-fi
+wait_sql_data "root:" "SELECT c1 FROM t1 ORDER BY c1" '[["1"],["1"],["1"],["2"]]' 25 "X-DATABEND-WAREHOUSE: wh1"
+echo "✅ Query result matches expected"
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"RESUME WAREHOUSE wh2\"}")
 check_response_error "$response"
@@ -149,18 +111,8 @@ check_response_error "$response"
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"ALTER TASK move_wh_task RESUME\"}")
 check_response_error "$response"
 
-sleep 5
-
-response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'X-DATABEND-WAREHOUSE: wh1' -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT count(*) FROM t_move_wh\"}")
-check_response_error "$response"
-count_before_move=$(echo "$response" | jq -r '.data[0][0]')
-if [ "$count_before_move" -ge 1 ]; then
-    echo "✅ Moving warehouse regression task runs on original warehouse"
-else
-    echo "❌ Expected moving warehouse regression task to run before ALTER"
-    echo "Actual  : $count_before_move"
-    exit 1
-fi
+wait_sql_scalar_ge "root:" "SELECT count(*) FROM t_move_wh" 1 15 "X-DATABEND-WAREHOUSE: wh1"
+echo "✅ Moving warehouse regression task runs on original warehouse"
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'Content-Type: application/json' -d "{\"sql\": \"ALTER TASK move_wh_task SET WAREHOUSE = 'missing_wh'\"}")
 state=$(echo "$response" | jq -r '.state')
@@ -242,7 +194,7 @@ response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'X-DATABE
 check_response_error "$response"
 count_after_move=$(echo "$response" | jq -r '.data[0][0]')
 
-sleep 5
+sleep 3
 
 response=$(curl -s -u root: -XPOST "http://localhost:8000/v1/query" -H 'X-DATABEND-WAREHOUSE: wh1' -H 'Content-Type: application/json' -d "{\"sql\": \"SELECT count(*) FROM t_move_wh\"}")
 check_response_error "$response"

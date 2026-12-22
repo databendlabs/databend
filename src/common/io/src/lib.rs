@@ -21,7 +21,6 @@
 
 pub mod constants;
 pub mod datetime;
-pub mod format_diagnostic;
 pub mod number;
 pub mod prelude;
 
@@ -37,7 +36,6 @@ mod escape;
 mod format_settings;
 pub mod geography;
 pub mod geometry;
-mod position;
 mod stat_buffer;
 
 pub mod interval;

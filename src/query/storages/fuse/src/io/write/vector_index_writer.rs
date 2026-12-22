@@ -114,24 +114,37 @@ impl VectorIndexOptions {
 
 /// Query-time search parameters, from the `vector_refine_factor` and
 /// `vector_search_ef` settings (0 disables / uses the default).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VectorIndexSearchOptions {
     /// Candidate multiplier; set only when the index stores FP16 data.
-    pub refine_factor: Option<usize>,
+    pub refine_factor: Option<f64>,
     pub search_ef: Option<usize>,
 }
 
 impl VectorIndexSearchOptions {
     pub fn new(
         index_options: &BTreeMap<String, String>,
-        refine_factor: u64,
+        refine_factor: f64,
         search_ef: u64,
     ) -> Result<Self> {
-        let refine = refine_factor > 0 && VectorIndexOptions::parse(index_options)?.refine;
+        let refine = refine_factor > 0.0 && VectorIndexOptions::parse(index_options)?.refine;
         Ok(Self {
-            refine_factor: refine.then_some(refine_factor as usize),
+            refine_factor: refine.then_some(refine_factor),
             search_ef: (search_ef > 0).then_some(search_ef as usize),
         })
+    }
+
+    /// `limit * refine_factor` rounded up, at least `limit`.
+    pub fn candidates(&self, limit: usize) -> usize {
+        match self.refine_factor {
+            Some(factor) => {
+                // Lowered by a few ulps first: 100 * 1.1 is 110.00000000000001 in
+                // f64, while 3 * 1.0000001 must still round up to 4.
+                let product = limit as f64 * factor * (1.0 - 4.0 * f64::EPSILON);
+                (product.ceil() as usize).max(limit)
+            }
+            None => limit,
+        }
     }
 }
 
@@ -662,6 +675,34 @@ mod tests {
             .map(|(meta, _)| meta.index_name.clone())
             .collect();
         Ok((names, pending.statistics.is_some()))
+    }
+
+    #[test]
+    fn test_search_options_candidates() -> Result<()> {
+        let refine = BTreeMap::from([
+            ("distance".to_string(), "l2".to_string()),
+            ("refine".to_string(), "true".to_string()),
+        ]);
+        let candidates = |factor: f64, limit: usize| -> Result<usize> {
+            Ok(VectorIndexSearchOptions::new(&refine, factor, 0)?.candidates(limit))
+        };
+        assert_eq!(candidates(2.0, 100)?, 200);
+        assert_eq!(candidates(1.5, 100)?, 150);
+        assert_eq!(candidates(1.1, 100)?, 110);
+        assert_eq!(candidates(1.0000001, 3)?, 4);
+        assert_eq!(candidates(1.5, 3)?, 5);
+        assert_eq!(candidates(0.5, 100)?, 100);
+        assert_eq!(
+            VectorIndexSearchOptions::new(&refine, 0.0, 0)?.refine_factor,
+            None
+        );
+        assert_eq!(candidates(16.0, usize::MAX)?, usize::MAX);
+        // Without FP16 data there is no refinement.
+        let plain = BTreeMap::from([("distance".to_string(), "l2".to_string())]);
+        let options = VectorIndexSearchOptions::new(&plain, 2.0, 0)?;
+        assert_eq!(options.refine_factor, None);
+        assert_eq!(options.candidates(100), 100);
+        Ok(())
     }
 
     /// Options set win; otherwise `LARGE_BLOCK_M` from `LARGE_BLOCK_ROWS` rows.

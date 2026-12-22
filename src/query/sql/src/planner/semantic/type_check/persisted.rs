@@ -26,9 +26,9 @@ use super::UdfAdapter;
 /// Capabilities allowed when validating persisted expressions and storage filters.
 ///
 /// Holds only a snapshot of typing/folding inputs, never `TableContext` or any
-/// catalog, authorization, stage, sequence, dictionary, or UDF resolver. New
-/// capabilities on `FullTypeCheckAdapter` cannot leak into these expressions.
-/// Runtime rebinding continues to use Full for compatibility with existing tables.
+/// catalog, authorization, stage, sequence, or UDF resolver. New capabilities
+/// on `FullTypeCheckAdapter` cannot leak into these expressions. Runtime
+/// rebinding continues to use Full for compatibility with existing tables.
 #[derive(Clone)]
 pub struct PersistedTypeCheckAdapter {
     func_ctx: FunctionContext,
@@ -50,6 +50,11 @@ impl PersistedTypeCheckAdapter {
             max_inlist_to_or: settings.get_max_inlist_to_or()?,
             enable_decimal_sum_widening: settings.get_enable_decimal_sum_widening()?,
         })
+    }
+
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
     }
 }
 

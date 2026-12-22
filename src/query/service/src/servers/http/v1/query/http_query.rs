@@ -1356,7 +1356,6 @@ mod tests {
     use super::TimeoutResult;
     use super::TxnState;
     use super::check_timeout_state;
-    use crate::servers::HttpHandlerKind;
     use crate::servers::http::error::HttpErrorCode;
     use crate::servers::http::middleware::EndpointKind;
     use crate::servers::http::middleware::HTTPSessionMiddleware;
@@ -1409,10 +1408,7 @@ mod tests {
 
         let _fixture = TestFixture::setup().await?;
         let endpoint = run
-            .with(HTTPSessionMiddleware::create(
-                HttpHandlerKind::Query,
-                EndpointKind::StartQuery,
-            ))
+            .with(HTTPSessionMiddleware::create(EndpointKind::StartQuery))
             .with(CookieJarManager::new());
         let response = endpoint
             .call(

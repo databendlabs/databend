@@ -279,5 +279,149 @@ SELECT id, v FROM c7_t ORDER BY id
 3 3
 4 4
 
+## Multi-clause WHEN MATCHED short-circuiting and simultaneous before-image assignment on both
+## in-place and copy-on-write paths: rows claimed by an earlier DELETE or UPDATE clause (or
+## rejected by the leading guard of an AND predicate) never evaluate subsequent `100 DIV s.denom`
+## conditions or RHS expressions, and `SET a = b, b = a + ...` reads the immutable before-image.
+statement ok
+CREATE TABLE c8_s(id INT, op STRING, denom INT)
+
+statement ok
+INSERT INTO c8_s VALUES (1, 'del_zero', 0), (2, 'upd_zero', 0), (3, 'guard_zero', 0), (4, 'swap', 10), (5, 'small_quot', 50)
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE c8_t_inplace(id INT, a INT, b INT)
+
+statement ok
+INSERT INTO c8_t_inplace VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300), (4, 40, 400), (5, 50, 500)
+
+query II
+MERGE INTO c8_t_inplace AS t USING c8_s AS s ON t.id = s.id WHEN MATCHED AND s.op = 'del_zero' THEN DELETE WHEN MATCHED AND s.op = 'upd_zero' THEN UPDATE SET t.a = -1 WHEN MATCHED AND s.denom != 0 AND 100 DIV s.denom > 5 THEN UPDATE SET t.a = t.b, t.b = t.a + (100 DIV s.denom)
+----
+2 1
+
+query III
+SELECT id, a, b FROM c8_t_inplace ORDER BY id
+----
+2 -1 200
+3 30 300
+4 400 50
+5 50 500
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+CREATE TABLE c8_t_cow(id INT, a INT, b INT)
+
+statement ok
+INSERT INTO c8_t_cow VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300), (4, 40, 400), (5, 50, 500)
+
+query II
+MERGE INTO c8_t_cow AS t USING c8_s AS s ON t.id = s.id WHEN MATCHED AND s.op = 'del_zero' THEN DELETE WHEN MATCHED AND s.op = 'upd_zero' THEN UPDATE SET t.a = -1 WHEN MATCHED AND s.denom != 0 AND 100 DIV s.denom > 5 THEN UPDATE SET t.a = t.b, t.b = t.a + (100 DIV s.denom)
+----
+2 1
+
+query III
+SELECT id, a, b FROM c8_t_cow ORDER BY id
+----
+2 -1 200
+3 30 300
+4 400 50
+5 50 500
+
+## Multi-clause WHEN MATCHED negated predicate short-circuiting (`NOT (denom = 0 OR 100 DIV denom > 5)`)
+## followed by an unconditional final clause (no pre-filter guard), preserving SQL NULL semantics.
+statement ok
+CREATE TABLE c8_neg_s(id INT, denom INT NULL)
+
+statement ok
+INSERT INTO c8_neg_s VALUES (1, 0), (2, 5), (3, 50), (4, NULL)
+
+statement ok
+SET enable_mutation_in_place_update = 1
+
+statement ok
+CREATE TABLE c8_neg_inplace(id INT, v INT NULL)
+
+statement ok
+INSERT INTO c8_neg_inplace VALUES (1, 10), (2, 20), (3, 30), (4, 40)
+
+query II
+MERGE INTO c8_neg_inplace AS t USING c8_neg_s AS s ON t.id = s.id WHEN MATCHED AND NOT (s.denom = 0 OR 100 DIV s.denom > 5) THEN UPDATE SET t.v = 100 DIV s.denom WHEN MATCHED THEN DELETE
+----
+1 3
+
+query II
+SELECT id, v FROM c8_neg_inplace ORDER BY id
+----
+3 2
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+CREATE TABLE c8_neg_cow(id INT, v INT NULL)
+
+statement ok
+INSERT INTO c8_neg_cow VALUES (1, 10), (2, 20), (3, 30), (4, 40)
+
+query II
+MERGE INTO c8_neg_cow AS t USING c8_neg_s AS s ON t.id = s.id WHEN MATCHED AND NOT (s.denom = 0 OR 100 DIV s.denom > 5) THEN UPDATE SET t.v = 100 DIV s.denom WHEN MATCHED THEN DELETE
+----
+1 3
+
+query II
+SELECT id, v FROM c8_neg_cow ORDER BY id
+----
+3 2
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+## Insert-only MERGE INTO on a table engine without `_row_id` support is still rejected.
+statement ok
+CREATE TABLE c9_mem(id INT, v INT) ENGINE = Memory
+
+statement error does not support MERGE
+MERGE INTO c9_mem AS t USING (SELECT 1 AS id, 10 AS v) AS s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)
+
+## CoW correlated non-equi IN UPDATE marks only the target scan lazy (not the decorrelated copy).
+statement ok
+CREATE TABLE c10_t(id INT, grp INT, v INT, pad STRING)
+
+statement ok
+INSERT INTO c10_t VALUES (1, 5, 10, 'p1'), (2, 1, 20, 'p2'), (3, 10, 30, 'p3')
+
+statement ok
+CREATE TABLE c10_s(id INT)
+
+statement ok
+INSERT INTO c10_s VALUES (1), (2), (3)
+
+statement ok
+SET enable_mutation_in_place_update = 0
+
+query I
+UPDATE c10_t SET v = v + 100 WHERE id IN (SELECT s.id FROM c10_s s WHERE s.id < c10_t.grp)
+----
+2
+
+query IIIT
+SELECT id, grp, v, pad FROM c10_t ORDER BY id
+----
+1 5 110 p1
+2 1 20 p2
+3 10 130 p3
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+statement ok
+UNSET enable_compact_after_write
+
 statement ok
 DROP DATABASE test_mutation_target_reference

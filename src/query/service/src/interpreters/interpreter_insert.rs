@@ -37,6 +37,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::schema::Constraint;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_pipeline::sources::AsyncSourcer;
+use databend_common_pipeline::sources::SyncSourcer;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 #[cfg(feature = "storage-stage")]
 use databend_common_pipeline_transforms::columns::TransformAddConstColumns;
@@ -528,7 +529,7 @@ impl Interpreter for InsertInterpreter {
                     build_res.main_pipeline.add_source(
                         |output| {
                             let inner = ValueSource::new(rows.clone(), self.plan.dest_schema());
-                            AsyncSourcer::create(self.ctx.get_scan_progress(), output, inner)
+                            SyncSourcer::create(self.ctx.get_scan_progress(), output, inner)
                         },
                         1,
                     )?;
@@ -701,15 +702,13 @@ impl Interpreter for InsertInterpreter {
                 }
             };
             if !table_constraints.is_empty() {
-                build_res
-                    .main_pipeline
-                    .try_add_async_accumulating_transformer(|| {
-                        Ok(TransformConstraintVerify::new(
-                            table_constraints.clone(),
-                            self.ctx.get_function_context()?,
-                            table.name().to_string(),
-                        ))
-                    })?;
+                build_res.main_pipeline.try_add_transformer(|| {
+                    Ok(TransformConstraintVerify::new(
+                        table_constraints.clone(),
+                        self.ctx.get_function_context()?,
+                        table.name().to_string(),
+                    ))
+                })?;
             }
 
             PipelineBuilder::build_append2table_with_commit_pipeline(

@@ -536,6 +536,10 @@ impl IPhysicalPlan for ReclusterRangeSink {
             && stats_gen.vector_operator().is_none()
             && let Some(key_fields) = lineage_key_fields(&stats_gen, table.schema().fields().len())
             && let Some(local_tight) = self.tight_blocks_by_node.get(node_idx)
+            && !super::physical_recluster::has_unmaterialized_stored_column(
+                table.schema().as_ref(),
+                &local_tight.parts,
+            )
         {
             if !self.is_local {
                 self.input.build_pipeline(builder)?;

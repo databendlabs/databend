@@ -13,8 +13,5 @@
 // limitations under the License.
 
 mod fixed_heap;
-mod ttlhmap;
 
 pub use fixed_heap::FixedHeap;
-pub use ttlhmap::CleanPolicy;
-pub use ttlhmap::TtlHashMap;

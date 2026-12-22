@@ -26,6 +26,7 @@ use databend_common_storages_fuse::operations::plan_refresh_virtual_column;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::check_expected_table_id;
+use crate::physical_plans::RefreshCommitSpec;
 use crate::physical_plans::RefreshKind;
 use crate::physical_plans::build_refresh_physical_plan;
 use crate::pipelines::PipelineBuildResult;
@@ -115,7 +116,7 @@ impl Interpreter for RefreshVirtualColumnInterpreter {
                 return PipelineBuildResult::from_blocks(vec![result_block]);
             };
 
-            let refreshed_blocks = planned.parts.len() as u64;
+            let refreshed_blocks = planned.refreshed_blocks;
             let table_meta_timestamps = self
                 .ctx
                 .get_table_meta_timestamps(fuse_table, Some(planned.snapshot.clone()))?;
@@ -129,7 +130,10 @@ impl Interpreter for RefreshVirtualColumnInterpreter {
                     presampled_blocks: planned.presampled_blocks,
                     table_meta_timestamps: Some(table_meta_timestamps),
                 },
-                vec![],
+                RefreshCommitSpec {
+                    pre_resolved_mutations: planned.empty_path_mutations,
+                    ..Default::default()
+                },
                 table_meta_timestamps,
             )?;
             let mut commit_res =

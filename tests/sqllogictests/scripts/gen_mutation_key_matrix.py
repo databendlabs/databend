@@ -173,11 +173,9 @@ def generate_cluster() -> str:
         "",
     ]
     statement(out, "SET enable_distributed_replace_into = 1")
-    statement(out, "SET enable_distributed_merge_into = 1")
     out.append("include ../../base/09_fuse_engine/09_0061_mutation_key_matrix.test")
     out.append("")
     statement(out, "UNSET enable_distributed_replace_into")
-    statement(out, "UNSET enable_distributed_merge_into")
     return "\n".join(out).rstrip() + "\n"
 
 

@@ -1,0 +1,196 @@
+# Regression coverage for issue #21322:
+# 1. Direct UPDATE, InPlace UPDATE/MERGE, CoW UPDATE/MERGE, and IF() over TIMESTAMP_TZ must not
+#    panic in `Domain::merge`.
+# 2. Domain constant folding must not collapse distinct representations that compare equal under
+#    SQL `=` (`TIMESTAMP_TZ` timezone offsets and `INTERVAL` `(months, days, microseconds)`).
+
+statement ok
+DROP DATABASE IF EXISTS test_ts_tz_interval_mutations_21322
+
+statement ok
+CREATE DATABASE test_ts_tz_interval_mutations_21322
+
+statement ok
+USE test_ts_tz_interval_mutations_21322
+
+# IF() over equal-instant TIMESTAMP_TZ and equal-duration INTERVAL must preserve each branch's
+# stored representation instead of constant-folding to one branch.
+query TT
+SELECT
+    if(number = 0, '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ, '2024-01-31 08:00:00+08:00'::TIMESTAMP_TZ)::VARCHAR,
+    (DATE '2024-01-31' + if(number = 0, '1 month'::INTERVAL, '30 days'::INTERVAL))::VARCHAR
+FROM numbers(2)
+ORDER BY number
+----
+2024-01-31 00:00:00.000000 +0000 2024-02-29 00:00:00.000000
+2024-01-31 08:00:00.000000 +0800 2024-03-01 00:00:00.000000
+
+statement ok
+CREATE TABLE ts_plans (
+    id INT,
+    ts TIMESTAMP_TZ,
+    n_ts TIMESTAMP_TZ NULL,
+    period INTERVAL
+)
+
+statement ok
+INSERT INTO ts_plans VALUES
+    (1, '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ, '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ, '1 month'::INTERVAL),
+    (2, '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ, NULL,                                      '1 month'::INTERVAL),
+    (3, '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ, '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ, '1 month'::INTERVAL)
+
+# Direct UPDATE (`MutationSource` compiles `if(predicate, rhs, col)` -> `Domain::merge(TimestampTz)`).
+statement ok
+UPDATE ts_plans
+SET ts = '2024-01-31 08:00:00+08:00'::TIMESTAMP_TZ,
+    n_ts = '2024-01-31 08:00:00+08:00'::TIMESTAMP_TZ,
+    period = '30 days'::INTERVAL
+WHERE id = 1
+
+# In-place MERGE INTO updating row 2 to a different offset of the same instant.
+statement ok
+MERGE INTO ts_plans AS t
+USING (
+    SELECT 2 AS id,
+           '2024-01-31 09:00:00+09:00'::TIMESTAMP_TZ AS ts,
+           '2024-01-31 09:00:00+09:00'::TIMESTAMP_TZ AS n_ts,
+           '30 days'::INTERVAL AS period
+) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET ts = s.ts, n_ts = s.n_ts, period = s.period
+
+# Copy-on-write MERGE INTO updating row 3.
+statement ok
+SET enable_mutation_in_place_update = 0
+
+statement ok
+MERGE INTO ts_plans AS t
+USING (
+    SELECT 3 AS id,
+           '2024-01-31 05:30:00+05:30'::TIMESTAMP_TZ AS ts,
+           NULL::TIMESTAMP_TZ AS n_ts,
+           '1 month'::INTERVAL AS period
+) AS s
+ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET ts = s.ts, n_ts = s.n_ts, period = s.period
+
+statement ok
+UNSET enable_mutation_in_place_update
+
+query ITTT
+SELECT id, ts::VARCHAR, coalesce(n_ts::VARCHAR, 'NULL'), (DATE '2024-01-31' + period)::VARCHAR
+FROM ts_plans
+ORDER BY id
+----
+1 2024-01-31 08:00:00.000000 +0800 2024-01-31 08:00:00.000000 +0800 2024-03-01 00:00:00.000000
+2 2024-01-31 09:00:00.000000 +0900 2024-01-31 09:00:00.000000 +0900 2024-03-01 00:00:00.000000
+3 2024-01-31 05:30:00.000000 +0530 NULL 2024-02-29 00:00:00.000000
+
+# Block-level range pruning on a block where min == max under `Ord` (`+00:00` and `+08:00`,
+# `'1 month'` and `'30 days'`) must NOT fold the column to a single representation and prune
+# matching rows.
+query I
+SELECT count(*) FROM ts_plans WHERE (DATE '2024-01-31' + period) = TIMESTAMP '2024-03-01 00:00:00'
+----
+2
+
+query I
+SELECT count(*) FROM ts_plans WHERE ts::VARCHAR LIKE '%+0800'
+----
+1
+
+# Logical equality pushdown (`EquivalentConstantsVisitor`) must not substitute `'1 month'` into
+# `same_stored_value(...)` and discard `'30 days'` rows that compare equal under `=`.
+query I
+SELECT id FROM ts_plans
+WHERE period = '1 month'::INTERVAL AND NOT same_stored_value(period, '1 month'::INTERVAL)
+ORDER BY id
+----
+1
+2
+
+# Block-level range pruning on a block whose float bounds are both zero (`-0.0` and `+0.0`) must
+# not fold the column to one sign bit.
+statement ok
+CREATE TABLE signed_zero_t (id INT, flt DOUBLE)
+
+statement ok
+INSERT INTO signed_zero_t VALUES (1, '-0.0'::DOUBLE), (2, '0.0'::DOUBLE)
+
+query I
+SELECT id FROM signed_zero_t WHERE same_stored_value(flt, '-0.0'::DOUBLE)
+----
+1
+
+query I
+SELECT id FROM signed_zero_t WHERE same_stored_value(flt, '0.0'::DOUBLE)
+----
+2
+
+query IBB
+SELECT id, same_stored_value(flt, '-0.0'::DOUBLE), same_stored_value(flt, '0.0'::DOUBLE)
+FROM signed_zero_t
+ORDER BY id
+----
+1 1 0
+2 0 1
+
+query II
+SELECT a.id, b.id
+FROM signed_zero_t AS a
+JOIN signed_zero_t AS b ON a.flt = b.flt
+WHERE same_stored_value(a.flt, '-0.0'::DOUBLE) AND NOT same_stored_value(b.flt, '-0.0'::DOUBLE)
+----
+1 2
+
+# Standard CHANGES(INFORMATION => DEFAULT) and HashJoin/UNION ALL constant blocks must preserve
+# distinct stored representations (`INTERVAL`, `VARIANT`, `TIMESTAMP_TZ`) while filtering out
+# true no-op updates (row 4).
+statement ok
+CREATE TABLE ct_plans (
+    id INT,
+    period INTERVAL,
+    attrs VARIANT,
+    ts TIMESTAMP_TZ
+) CHANGE_TRACKING = true
+
+statement ok
+INSERT INTO ct_plans VALUES
+    (1, '1 month', parse_json('{"price": 10, "seats": [1, 2]}'), '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ),
+    (2, '1 day',   parse_json('{"price": 25, "seats": [3]}'),    '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ),
+    (4, '5 days',  parse_json('{"price": 9, "seats": [1]}'),     '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ)
+
+statement ok
+SET VARIABLE ct_plans_snap = (SELECT snapshot_id FROM fuse_snapshot('test_ts_tz_interval_mutations_21322', 'ct_plans') ORDER BY timestamp DESC LIMIT 1)
+
+statement ok
+UPDATE ct_plans SET period = '30 days', ts = '2024-01-31 08:00:00+08:00'::TIMESTAMP_TZ WHERE id = 1
+
+statement ok
+MERGE INTO ct_plans
+USING (
+    SELECT 2 AS id,
+           '24 hours'::INTERVAL AS period,
+           parse_json('{"price": 25.00, "seats": [3.0]}') AS attrs,
+           '2024-01-31 08:00:00+08:00'::TIMESTAMP_TZ AS ts
+    UNION ALL
+    SELECT 4 AS id,
+           '5 days'::INTERVAL AS period,
+           parse_json('{"price": 9, "seats": [1]}') AS attrs,
+           '2024-01-31 00:00:00+00:00'::TIMESTAMP_TZ AS ts
+) s
+ON ct_plans.id = s.id
+WHEN MATCHED THEN UPDATE SET period = s.period, attrs = s.attrs, ts = s.ts
+
+query ITTTTB
+SELECT id, period::VARCHAR, attrs::VARCHAR, ts::VARCHAR, change$action, change$is_update
+FROM ct_plans CHANGES(INFORMATION => DEFAULT) AT (SNAPSHOT => $ct_plans_snap)
+ORDER BY id, change$action
+----
+1 1 month {"price":10,"seats":[1,2]} 2024-01-31 00:00:00.000000 +0000 DELETE 1
+1 30 days {"price":10,"seats":[1,2]} 2024-01-31 08:00:00.000000 +0800 INSERT 1
+2 1 day {"price":25,"seats":[3]} 2024-01-31 00:00:00.000000 +0000 DELETE 1
+2 24:00:00 {"price":25.00,"seats":[3.0]} 2024-01-31 08:00:00.000000 +0800 INSERT 1
+
+statement ok
+DROP DATABASE test_ts_tz_interval_mutations_21322

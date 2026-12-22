@@ -212,6 +212,23 @@ pub struct FuseTable {
 type PartInfoReceiver = Option<Receiver<Result<PartInfoPtr>>>;
 
 impl FuseTable {
+    /// Whether the blocks that lack a STORED computed column compute it on read, see
+    /// `StoredColumnFallback`: only the Parquet reader of row-group segments does.
+    pub fn computes_stored_on_read(table_info: &TableInfo) -> Result<bool> {
+        let (storage, segment) = Self::table_formats(table_info)?;
+        Ok(matches!(storage, FuseStorageFormat::Parquet)
+            && !matches!(segment, FuseSegmentFormat::Column))
+    }
+
+    fn table_formats(table_info: &TableInfo) -> Result<(FuseStorageFormat, FuseSegmentFormat)> {
+        let options = table_info.options();
+        let option = |key: &str| options.get(key).map(String::as_str).unwrap_or_default();
+        Ok((
+            FuseStorageFormat::from_table_option(option(OPT_KEY_STORAGE_FORMAT)),
+            FuseSegmentFormat::from_str(option(OPT_KEY_SEGMENT_FORMAT))?,
+        ))
+    }
+
     fn check_data_sharing_license(&self, ctx: &dyn TableContext) -> Result<()> {
         if self.table_info.is_shared() {
             LicenseManagerSwitch::instance()
@@ -255,17 +272,7 @@ impl FuseTable {
         let data_metrics = Arc::new(StorageMetrics::default());
         operator = operator.layer(StorageMetricsLayer::new(data_metrics.clone()));
 
-        let storage_format = table_info
-            .options()
-            .get(OPT_KEY_STORAGE_FORMAT)
-            .cloned()
-            .unwrap_or_default();
-
-        let segment_format = table_info
-            .options()
-            .get(OPT_KEY_SEGMENT_FORMAT)
-            .cloned()
-            .unwrap_or_default();
+        let (storage_format, segment_format) = Self::table_formats(&table_info)?;
 
         let table_compression = table_info
             .options()
@@ -296,8 +303,8 @@ impl FuseTable {
             approx_distinct_cols,
             operator,
             data_metrics,
-            storage_format: FuseStorageFormat::from_table_option(storage_format.as_str()),
-            segment_format: FuseSegmentFormat::from_str(segment_format.as_str())?,
+            storage_format,
+            segment_format,
             table_compression: table_compression.as_str().try_into()?,
             table_type,
             changes_desc: None,

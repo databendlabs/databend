@@ -23,13 +23,18 @@ use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::DataBlock;
 use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline::sources::OneBlockSource;
+use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
+use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Table;
 use databend_storages_common_table_meta::meta::BlockHLLState;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::VACUUM2_OBJECT_KEY_PREFIX;
 use databend_storages_common_table_meta::meta::try_extract_uuid_v7_timestamp_from_path;
@@ -39,7 +44,6 @@ use log::warn;
 use opendal::ErrorKind;
 use opendal::Operator;
 
-use super::refresh::add_refresh_commit_pipeline;
 use crate::FuseTable;
 use crate::RetentionPolicy;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1;
@@ -51,7 +55,11 @@ use crate::io::TableMetaLocationGenerator;
 use crate::io::read::read_segment_stats;
 use crate::operations::ASSUMPTION_MAX_TXN_DURATION;
 use crate::operations::BlockMetaIndex;
+use crate::operations::CommitSink;
+use crate::operations::MutationGenerator;
 use crate::operations::MutationLogEntry;
+use crate::operations::MutationLogs;
+use crate::operations::TableMutationAggregator;
 
 const VIRTUAL_COLUMN_SEGMENT_READ_CHUNK_SIZE: usize = 1000;
 const VIRTUAL_COLUMN_DELETE_CHUNK_SIZE: usize = 1000;
@@ -87,14 +95,7 @@ pub async fn do_vacuum_virtual_column(
     let removed_files = mutation_entries.len() as u64;
     let need_commit = !mutation_entries.is_empty();
     if need_commit {
-        add_refresh_commit_pipeline(
-            ctx,
-            fuse_table,
-            pipeline,
-            latest_snapshot,
-            mutation_entries,
-            true,
-        )?;
+        add_vacuum_commit_pipeline(ctx, fuse_table, pipeline, latest_snapshot, mutation_entries)?;
     }
 
     info!(
@@ -439,6 +440,53 @@ async fn collect_virtual_locations(
         files.push(entry.path().to_string());
     }
     Ok(())
+}
+
+fn add_vacuum_commit_pipeline(
+    ctx: Arc<dyn TableContext>,
+    fuse_table: &FuseTable,
+    pipeline: &mut Pipeline,
+    latest_snapshot: Arc<TableSnapshot>,
+    mutation_entries: Vec<MutationLogEntry>,
+) -> Result<()> {
+    let block = DataBlock::from(MutationLogs {
+        entries: mutation_entries,
+        ..Default::default()
+    });
+    pipeline.add_source(move |out| OneBlockSource::create(out, block.clone()), 1)?;
+
+    let table_meta_timestamps =
+        ctx.get_table_meta_timestamps(fuse_table, Some(latest_snapshot.clone()))?;
+    pipeline.add_async_accumulating_transformer(|| {
+        TableMutationAggregator::create(
+            fuse_table,
+            ctx.clone(),
+            latest_snapshot.segments.clone(),
+            Default::default(),
+            vec![],
+            Statistics::default(),
+            MutationKind::Refresh,
+            table_meta_timestamps,
+        )
+    });
+
+    let prev_snapshot_id = Some(latest_snapshot.snapshot_id);
+    let snapshot_gen = MutationGenerator::new(Some(latest_snapshot), MutationKind::Refresh);
+    pipeline.add_sink(|input| {
+        CommitSink::try_create(
+            fuse_table,
+            ctx.clone(),
+            None,
+            Default::default(),
+            snapshot_gen.clone(),
+            input,
+            None,
+            prev_snapshot_id,
+            table_meta_timestamps,
+            false,
+            None,
+        )
+    })
 }
 
 #[cfg(test)]

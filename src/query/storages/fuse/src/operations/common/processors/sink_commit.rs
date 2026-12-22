@@ -21,9 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use backoff::ExponentialBackoff;
-use backoff::backoff::Backoff;
-use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
@@ -46,7 +43,8 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::TruncateMode;
-use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
+use databend_enterprise_features::vacuum::VacuumHandler;
+use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_table_meta::meta::BlockHLL;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
@@ -55,7 +53,6 @@ use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::TableSnapshotStatistics;
-use databend_storages_common_table_meta::meta::Versioned;
 use log::debug;
 use log::error;
 use log::info;
@@ -69,8 +66,10 @@ use crate::io::TableMetaLocationGenerator;
 use crate::operations::AppendGenerator;
 use crate::operations::CommitMeta;
 use crate::operations::ConflictResolveContext;
+use crate::operations::ExponentialBackoff;
 use crate::operations::MutationGenerator;
 use crate::operations::SnapshotGenerator;
+use crate::operations::StoredSnapshotReconciler;
 use crate::operations::TruncateGenerator;
 use crate::operations::set_backoff;
 use crate::operations::set_compaction_num_block_hint;
@@ -86,6 +85,15 @@ enum State {
         table_stats_gen: TableStatsGenerator,
         cluster_key_info: Option<ClusterKeyInfo>,
         table_info: TableInfo,
+    },
+    ReconcileStored {
+        logical_delta: (u64, u64),
+        snapshot: TableSnapshot,
+        table_info: TableInfo,
+        table_statistics: Option<TableSnapshotStatistics>,
+        lvt_check: Option<TableLvtCheck>,
+        reconciler: Box<StoredSnapshotReconciler>,
+        need_read: bool,
     },
     TryCommit {
         logical_delta: (u64, u64),
@@ -128,7 +136,7 @@ pub struct CommitSink<F: SnapshotGenerator> {
     change_tracking: bool,
     update_stream_meta: Vec<UpdateStreamMetaReq>,
     table_meta_timestamps: TableMetaTimestamps,
-    vacuum_handler: Option<Arc<VacuumHandlerWrapper>>,
+    vacuum_handler: Option<Arc<dyn VacuumHandler>>,
     // Tracks whether the ongoing mutation produced no physical changes.
     // We still need to read the previous snapshot before deciding to skip the commit,
     // because new tables must record their first snapshot even for empty writes.
@@ -168,8 +176,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
             .check_enterprise_enabled(ctx.get_license_key(), Vacuum)
             .is_ok()
         {
-            let handler: Arc<VacuumHandlerWrapper> = GlobalInstance::get();
-            Some(handler)
+            Some(get_vacuum_handler())
         } else {
             None
         };
@@ -425,8 +432,12 @@ where F: SnapshotGenerator + Send + Sync + 'static
 
         if let Some(vacuum_handler) = &self.vacuum_handler {
             let respect_flash_back = true;
-            tbl.vacuum_table(self.ctx.clone(), vacuum_handler, respect_flash_back)
-                .await;
+            tbl.vacuum_table(
+                self.ctx.clone(),
+                vacuum_handler.as_ref(),
+                respect_flash_back,
+            )
+            .await;
         } else {
             info!("No vacuum handler available for auto vacuuming, please verify your license");
         }
@@ -481,14 +492,25 @@ where F: SnapshotGenerator + Send + Sync + 'static
     fn event(&mut self) -> Result<Event> {
         if matches!(
             &self.state,
-            State::GenerateSnapshot { .. } | State::Abort(_)
+            State::GenerateSnapshot { .. }
+                | State::ReconcileStored {
+                    need_read: false,
+                    ..
+                }
+                | State::Abort(_)
         ) {
             return Ok(Event::Sync);
         }
 
         if matches!(
             &self.state,
-            State::FillDefault | State::TryCommit { .. } | State::RefreshTable
+            State::FillDefault
+                | State::ReconcileStored {
+                    need_read: true,
+                    ..
+                }
+                | State::TryCommit { .. }
+                | State::RefreshTable
         ) {
             return Ok(Event::Async);
         }
@@ -576,18 +598,79 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             &mut table_statistics,
                             &snapshot,
                         );
-                        self.state = State::TryCommit {
-                            logical_delta,
-                            data: snapshot.to_bytes()?,
-                            snapshot,
-                            table_info,
-                            table_statistics,
-                            lvt_check,
+                        let reconciler = if self
+                            .snapshot_gen
+                            .as_any()
+                            .downcast_ref::<MutationGenerator>()
+                            .is_some_and(|g| {
+                                !matches!(
+                                    g.mutation_kind,
+                                    MutationKind::Insert | MutationKind::Replace
+                                )
+                            }) {
+                            StoredSnapshotReconciler::try_new(
+                                self.ctx.clone(),
+                                &self.dal,
+                                &snapshot,
+                            )?
+                        } else {
+                            None
                         };
+                        if let Some(reconciler) = reconciler {
+                            self.state = State::ReconcileStored {
+                                logical_delta,
+                                snapshot,
+                                table_info,
+                                table_statistics,
+                                lvt_check,
+                                reconciler: Box::new(reconciler),
+                                need_read: true,
+                            };
+                        } else {
+                            self.state = State::TryCommit {
+                                logical_delta,
+                                data: snapshot.to_bytes()?,
+                                snapshot,
+                                table_info,
+                                table_statistics,
+                                lvt_check,
+                            };
+                        }
                     }
                     Err(e) => {
                         self.state = State::Abort(e);
                     }
+                }
+            }
+            State::ReconcileStored {
+                logical_delta,
+                snapshot,
+                table_info,
+                table_statistics,
+                lvt_check,
+                mut reconciler,
+                ..
+            } => {
+                if reconciler.process_chunk(&snapshot)? {
+                    let snapshot = reconciler.into_reconciled(snapshot);
+                    self.state = State::TryCommit {
+                        logical_delta,
+                        data: snapshot.to_bytes()?,
+                        snapshot,
+                        table_info,
+                        table_statistics,
+                        lvt_check,
+                    };
+                } else {
+                    self.state = State::ReconcileStored {
+                        logical_delta,
+                        snapshot,
+                        table_info,
+                        table_statistics,
+                        lvt_check,
+                        reconciler,
+                        need_read: true,
+                    };
                 }
             }
             State::Abort(e) => {
@@ -689,6 +772,26 @@ where F: SnapshotGenerator + Send + Sync + 'static
                     };
                 }
             }
+            State::ReconcileStored {
+                logical_delta,
+                snapshot,
+                table_info,
+                table_statistics,
+                lvt_check,
+                mut reconciler,
+                ..
+            } => {
+                reconciler.read_next_chunk(&snapshot).await?;
+                self.state = State::ReconcileStored {
+                    logical_delta,
+                    snapshot,
+                    table_info,
+                    table_statistics,
+                    lvt_check,
+                    reconciler,
+                    need_read: false,
+                };
+            }
             State::TryCommit {
                 logical_delta,
                 data,
@@ -700,7 +803,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 snapshot.ensure_segments_unique()?;
                 let location = self
                     .location_gen
-                    .gen_snapshot_location(&snapshot.snapshot_id, TableSnapshot::VERSION)?;
+                    .gen_snapshot_location(&snapshot.snapshot_id, snapshot.format_version)?;
                 self.dal.write(&location, data).await?;
                 let table_statistics_location = snapshot.table_statistics_location();
                 if let (Some(table_statistics), Some(table_statistics_location)) =

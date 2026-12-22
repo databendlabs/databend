@@ -25,6 +25,7 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::ReclusterTask;
 use databend_common_catalog::plan::ReclusterTaskKind;
 use databend_common_catalog::table::Table;
@@ -38,6 +39,7 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::LimitType;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::TableDataType;
+use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::schema::TableInfo;
@@ -72,6 +74,7 @@ use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
+use databend_common_storages_fuse::operations::index_merge_writer_budget;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
@@ -268,6 +271,9 @@ impl Recluster {
                     && matches!(table.get_storage_format(), FuseStorageFormat::Parquet)
                     && !table.schema().fields().iter().any(|field| {
                         matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                    })
+                    && !self.tasks.iter().any(|task| {
+                        has_unmaterialized_stored_column(table.schema().as_ref(), &task.parts)
                     });
             if !multiway_merge {
                 // Only concurrent, non-streaming tasks without spill need a joint
@@ -311,7 +317,8 @@ impl Recluster {
                 .schema()
                 .fields()
                 .iter()
-                .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))));
+                .any(|field| matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))))
+            && !has_unmaterialized_stored_column(table.schema().as_ref(), &task.parts);
         let block_thresholds = table.get_block_thresholds();
         let schema = table.schema_with_stream();
         let mut cluster_stats_gen = table.get_cluster_stats_gen(
@@ -422,21 +429,10 @@ impl Recluster {
             _ => None,
         };
         let index_merge = index_merge.map(|inputs| {
-            let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
-            let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
-            let query_mem = settings.get_max_memory_usage().unwrap_or(0) as usize;
-            let avail_mem = match (max_mem > 0, query_mem > 0) {
-                (true, true) => max_mem.saturating_sub(used_mem).min(query_mem),
-                (true, false) => max_mem.saturating_sub(used_mem),
-                (false, true) => query_mem,
-                (false, false) => 0,
-            };
-            let task_budget = (avail_mem / 2) / self.tasks.len().max(1);
-            let max_live_writer_bytes = if task_budget > 0 {
-                (task_budget / 2).max(256 << 20)
-            } else {
-                usize::MAX
-            };
+            let max_live_writer_bytes = index_merge_writer_budget(
+                settings.get_max_memory_usage().unwrap_or(0) as usize,
+                self.tasks.len(),
+            );
             ReclusterIndexMergeState::create(
                 builder.ctx.clone(),
                 table,
@@ -645,6 +641,20 @@ impl Recluster {
         }
         Ok(())
     }
+}
+
+/// Returns true if any input block in `parts` lacks a `STORED` column's physical data.
+pub(super) fn has_unmaterialized_stored_column(schema: &TableSchema, parts: &Partitions) -> bool {
+    let leaves = databend_common_storages_fuse::operations::stored_leaf_column_ids(schema);
+    !leaves.is_empty()
+        && parts.partitions.iter().any(|p| {
+            FuseBlockPartInfo::from_part(p).is_ok_and(|p| {
+                let files = p.data_files();
+                leaves
+                    .iter()
+                    .any(|id| !files.iter().any(|f| f.col_metas.contains_key(id)))
+            })
+        })
 }
 
 impl Recluster {

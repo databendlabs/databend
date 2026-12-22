@@ -66,6 +66,12 @@ pub enum MutationLogEntry {
         index: BlockMetaIndex,
         block_meta: Arc<ExtendedBlockMeta>,
     },
+    /// In-place replacement whose `column_hlls` only carries the columns whose values changed;
+    /// unchanged columns inherit their HLLs from the existing block in the segment.
+    ReplacedBlockPartialHll {
+        index: BlockMetaIndex,
+        block_meta: Arc<ExtendedBlockMeta>,
+    },
     /// New values of some columns of the block at `index`, in a new column group file.
     AppendColumnGroup {
         index: BlockMetaIndex,

@@ -110,7 +110,8 @@ impl IPhysicalPlan for ReplaceDeduplicate {
         let table = FuseTable::try_from_table(tbl.as_ref())?;
 
         let mut delete_column_idx = 0;
-        let mut modified_schema = DataSchema::from(self.target_schema.clone()).into();
+        let mut modified_schema: Arc<DataSchema> =
+            Arc::new(DataSchema::from(self.target_schema.clone()));
         if let Some(ReplaceSelectCtx {
             select_column_bindings,
             select_schema,
@@ -157,23 +158,23 @@ impl IPhysicalPlan for ReplaceDeduplicate {
             Arc::new(self.target_schema.clone().into()),
         )?;
 
+        // Defaults and stored computed columns have already been filled. The layout must
+        // describe these physical columns, not the statement's target columns.
+        let mut write_schema = DataSchema::from(&tbl.schema().remove_virtual_computed_fields());
+        if self.delete_when.is_some() {
+            write_schema.fields.insert(
+                delete_column_idx,
+                modified_schema.field(delete_column_idx).clone(),
+            );
+        }
         // Only the node that writes new rows needs the layout. In distributed REPLACE the other
         // nodes receive the same broadcast source but only mutate existing blocks.
         if self.need_insert {
-            // Defaults and stored computed columns have already been filled. The layout
-            // must describe these physical columns, not the statement's target columns.
-            let mut write_schema = DataSchema::from(&tbl.schema().remove_virtual_computed_fields());
-            if self.delete_when.is_some() {
-                write_schema.fields.insert(
-                    delete_column_idx,
-                    modified_schema.field(delete_column_idx).clone(),
-                );
-            }
             PipelineBuilder::build_table_write_layout_with_schema(
                 builder.ctx.clone(),
                 &mut builder.main_pipeline,
                 tbl.as_ref(),
-                write_schema,
+                write_schema.clone(),
             )?;
         }
 
@@ -184,7 +185,7 @@ impl IPhysicalPlan for ReplaceDeduplicate {
             builder.ctx.clone(),
             &mut builder.main_pipeline,
             block_thresholds,
-            Some(modified_schema),
+            Some(Arc::new(write_schema)),
         )?;
         // 1. resize input to 1, since the UpsertTransform need to de-duplicate inputs "globally"
         builder.main_pipeline.try_resize(1)?;
@@ -228,7 +229,7 @@ impl IPhysicalPlan for ReplaceDeduplicate {
                 .add_pipe(replace_into_processor.into_pipe());
         } else {
             let replace_into_processor = UnbranchedReplaceIntoProcessor::create(
-                builder.ctx.as_ref(),
+                builder.ctx.clone(),
                 self.on_conflicts.clone(),
                 cluster_keys,
                 self.bloom_filter_column_indexes.clone(),

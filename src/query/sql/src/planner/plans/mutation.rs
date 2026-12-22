@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
@@ -26,6 +27,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
+use crate::ColumnBinding;
 use crate::ColumnEntry;
 use crate::ColumnSet;
 use crate::MetadataRef;
@@ -145,7 +147,6 @@ pub struct Mutation {
     pub catalog_name: String,
     pub database_name: String,
     pub table_name: String,
-    pub table_name_alias: Option<String>,
     pub bind_context: Box<BindContext>,
     pub required_columns: Box<ColumnSet>,
     pub metadata: MetadataRef,
@@ -153,7 +154,8 @@ pub struct Mutation {
     pub matched_evaluators: Vec<MatchedEvaluator>,
     pub unmatched_evaluators: Vec<UnmatchedEvaluator>,
     pub target_table_index: usize,
-    pub field_index_map: HashMap<FieldIndex, String>,
+    pub target_scan_id: usize,
+    pub target_field_symbols: BTreeMap<FieldIndex, Symbol>,
     pub strategy: MutationStrategy,
     pub distributed: bool,
     pub row_id_shuffle: bool,
@@ -164,12 +166,6 @@ pub struct Mutation {
     /// after the join (and matched guard filter), keeping only `_row_id` and join/guard columns
     /// through the join build and shuffle.
     pub source_lazy_tables: Vec<SourceLazyTable>,
-    // an optimization:
-    // if it's full_operation/mactehd only and we have only one update without condition here, we shouldn't run
-    // evaluator, we can just do projection to get the right columns.But the limitation is below:
-    // `update *`` or `update set t1.a = t2.a ...`, the right expr on the `=` must be only a column,
-    // we don't support complex expressions.
-    pub can_try_update_column_only: bool,
     pub lock_guard: Option<SharedLockGuard>,
     // When the filter is always false, do nothing.
     pub no_effect: bool,
@@ -192,10 +188,6 @@ impl std::fmt::Debug for Mutation {
             .field("matched", &self.matched_evaluators)
             .field("unmatched", &self.unmatched_evaluators)
             .field("distributed", &self.distributed)
-            .field(
-                "can_try_update_column_only",
-                &self.can_try_update_column_only,
-            )
             .field("in_place", &self.in_place)
             .finish()
     }
@@ -268,11 +260,27 @@ impl Mutation {
         self.mutation_table_schema().unwrap()
     }
 
+    /// Finds the `ColumnBinding` of top-level target column `field_name` (from `table.schema()` or
+    /// `schema_with_stream()`), matching its physical `Metadata` entry so a table column-alias list
+    /// such as `t AS d(b, a)` cannot confuse or hide the stored column.
+    pub fn target_column_binding(&self, field_name: &str) -> Option<&ColumnBinding> {
+        let meta = self.metadata.read();
+        self.bind_context.columns.iter().find(|binding| {
+            matches!(
+                meta.column(binding.index),
+                ColumnEntry::BaseTableColumn(col)
+                    if col.table_index == self.target_table_index
+                        && col.path_indices.is_none()
+                        && col.column_name == field_name
+            )
+        })
+    }
+
     /// Replaces non-target columns in `required_columns` with those referenced by the
-    /// current MERGE clauses, preserving target table columns already required and
+    /// current mutation clauses, preserving target table columns already required and
     /// deferring `source_lazy_tables` payload columns in favor of their `_row_id`.
-    pub fn refresh_merge_required_columns(&mut self) {
-        debug_assert_eq!(self.mutation_type, MutationType::Merge);
+    pub fn refresh_clause_required_columns(&mut self) {
+        debug_assert_ne!(self.strategy, MutationStrategy::Direct);
         let metadata = self.metadata.read();
         let is_target_col =
             |col| metadata.column(col).table_index() == Some(self.target_table_index);
@@ -329,7 +337,6 @@ impl PartialEq for Mutation {
             && self.matched_evaluators == other.matched_evaluators
             && self.unmatched_evaluators == other.unmatched_evaluators
             && self.distributed == other.distributed
-            && self.can_try_update_column_only == other.can_try_update_column_only
             && self.in_place == other.in_place
     }
 }

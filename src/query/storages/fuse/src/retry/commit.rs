@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use backoff::backoff::Backoff;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -31,7 +30,6 @@ use databend_storages_common_cache::TableSnapshot;
 use databend_storages_common_session::TxnTableDelta;
 use databend_storages_common_table_meta::meta::BlockHLL;
 use databend_storages_common_table_meta::meta::BlockTopN;
-use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
 use databend_storages_common_table_meta::table::is_fuse_backed_engine;
 use log::info;
@@ -40,6 +38,7 @@ use tokio::time::sleep;
 
 use super::diff::SegmentsDiff;
 use crate::FuseTable;
+use crate::operations::is_write_schema_compatible;
 use crate::operations::set_backoff;
 use crate::statistics::merge_statistics;
 use crate::statistics::reducers::deduct_statistics;
@@ -260,6 +259,19 @@ async fn try_rebuild_req(
             .read_table_snapshot_with_location(base_snapshot_location.clone())
             .await?;
 
+        // Transaction retries merge segment deltas directly, bypassing AppendGenerator.
+        if let Some(Some(original)) = table_original_snapshots.get(&tid)
+            && !is_write_schema_compatible(
+                &original.schema,
+                &latest_table.schema(),
+                FuseTable::computes_stored_on_read(latest_table.get_table_info())?,
+            )
+        {
+            return Err(ErrorCode::UnresolvableConflict(format!(
+                "Physical schema changed during transaction for table {tid}"
+            )));
+        }
+
         // Get the pre-computed segments diff for this table (computed before retry loop)
         let segments_diff = table_segments_diffs.get(&tid).ok_or_else(|| {
             ErrorCode::Internal(format!("Missing segments diff for table {}", tid))
@@ -389,12 +401,30 @@ async fn try_rebuild_req(
             None => merged_snapshot.invalidate_logical_change_counters(),
         }
         merged_snapshot.ensure_segments_unique()?;
+        let has_unmaterialized_stored = new_snapshot.as_ref().is_some_and(|txn_snap| {
+            txn_snap.summary.block_count > 0
+                && latest_table.schema().fields().iter().any(|f| {
+                    matches!(
+                        f.computed_expr(),
+                        Some(databend_common_expression::ComputedExpr::Stored(_))
+                    ) && txn_snap
+                        .schema
+                        .fields()
+                        .iter()
+                        .all(|tf| tf.column_id != f.column_id)
+                })
+        });
+        let merged_snapshot = if has_unmaterialized_stored {
+            merged_snapshot.with_format_version(TableSnapshot::UNMATERIALIZED_STORED_VERSION)
+        } else {
+            merged_snapshot
+        };
 
         // write snapshot
         let dal = latest_table.get_operator();
         let location_generator = &latest_table.meta_location_generator;
         let location = location_generator
-            .gen_snapshot_location(&merged_snapshot.snapshot_id, TableSnapshot::VERSION)?;
+            .gen_snapshot_location(&merged_snapshot.snapshot_id, merged_snapshot.format_version)?;
         dal.write(&location, merged_snapshot.to_bytes()?).await?;
 
         // build new table meta

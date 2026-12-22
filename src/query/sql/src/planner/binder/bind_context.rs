@@ -45,6 +45,7 @@ use enum_as_inner::EnumAsInner;
 use indexmap::IndexMap;
 use jsonb::keypath::OwnedKeyPaths;
 use parking_lot::RwLock;
+use smallvec::SmallVec;
 
 use super::AggregateInfo;
 use super::INTERNAL_COLUMN_FACTORY;
@@ -60,6 +61,7 @@ use crate::binder::ColumnBindingBuilder;
 use crate::binder::column_binding::ColumnBinding;
 use crate::binder::project_set::SetReturningInfo;
 use crate::binder::select_clauses::SelectItemExpr;
+use crate::binder::select_clauses::SelectItemId;
 use crate::binder::window::WindowInfo;
 use crate::normalize_identifier;
 use crate::optimizer::ir::SExpr;
@@ -69,7 +71,35 @@ use crate::plans::ScalarExpr;
 #[derive(Clone, Copy)]
 pub struct AliasLookup<'a> {
     table: AliasTable<'a>,
-    indices: Option<&'a [usize]>,
+    /// The items whose aliases are seen, or all of `table` if `None`.
+    items: Option<ItemPrefix<'a>>,
+}
+
+/// The first `end` of `positions`, a list of SELECT items by position that
+/// the lookups seeing a prefix of it share, so that a name records the
+/// aliases it sees without copying them, see `AliasLookup::visible`.
+#[derive(Clone, Copy)]
+pub(crate) struct ItemPrefix<'a> {
+    positions: &'a Arc<[usize]>,
+    end: usize,
+}
+
+impl<'a> ItemPrefix<'a> {
+    pub(crate) fn all(positions: &'a Arc<[usize]>) -> Self {
+        Self {
+            positions,
+            end: positions.len(),
+        }
+    }
+
+    /// The items of `positions`, which is sorted, before the item at
+    /// `position`.
+    pub(crate) fn before(positions: &'a Arc<[usize]>, position: usize) -> Self {
+        Self {
+            positions,
+            end: positions.partition_point(|p| *p < position),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -102,13 +132,50 @@ impl<'a> AliasLookup<'a> {
         Self::new(AliasTable::Bound(aliases), None)
     }
 
-    pub(crate) fn new(table: AliasTable<'a>, indices: Option<&'a [usize]>) -> Self {
-        Self { table, indices }
+    /// The values of the SELECT items, by position, that this lookup gives the
+    /// names it has, see `ItemValues`.
+    pub(crate) fn values(self) -> ItemValues<'a> {
+        match self.table {
+            AliasTable::Bound(aliases) => ItemValues::Bound(aliases),
+            AliasTable::PreAggregate(_) => ItemValues::PreAggregate,
+        }
+    }
+
+    pub(crate) fn new(table: AliasTable<'a>, items: Option<ItemPrefix<'a>>) -> Self {
+        Self { table, items }
+    }
+
+    /// The SELECT items whose aliases this lookup has.
+    pub(crate) fn visible(self) -> VisibleAliases {
+        match self.items {
+            Some(ItemPrefix { positions, end }) => VisibleAliases::Items {
+                positions: positions.clone(),
+                end,
+            },
+            None if self.table.len() == 0 => VisibleAliases::None,
+            None => VisibleAliases::All,
+        }
+    }
+
+    /// The lookup of the aliases of `visible` in the table of this one.
+    pub(crate) fn restrict<'b>(self, visible: &'b VisibleAliases) -> AliasLookup<'b>
+    where 'a: 'b {
+        match visible {
+            VisibleAliases::None => AliasLookup::all(&[]),
+            VisibleAliases::All => AliasLookup::new(self.table, None),
+            VisibleAliases::Items { positions, end } => AliasLookup::new(
+                self.table,
+                Some(ItemPrefix {
+                    positions,
+                    end: *end,
+                }),
+            ),
+        }
     }
 
     fn indices(self) -> impl Iterator<Item = usize> + 'a {
-        let len = self.indices.map_or(self.table.len(), <[usize]>::len);
-        (0..len).map(move |index| self.indices.map_or(index, |indices| indices[index]))
+        let len = self.items.map_or(self.table.len(), |items| items.end);
+        (0..len).map(move |index| self.items.map_or(index, |items| items.positions[index]))
     }
 
     fn push_candidates(self, name: &str, result: &mut NameResolutionCandidates) {
@@ -116,15 +183,41 @@ impl<'a> AliasLookup<'a> {
             if self.table.name(index) != name {
                 continue;
             }
-            match self.table {
-                AliasTable::Bound(aliases) => result.push(NameResolutionResult::Alias {
-                    alias: name.to_string(),
-                    scalar: aliases[index].1.clone(),
-                    index,
-                }),
-                AliasTable::PreAggregate(_) => result.select_items.push(index),
-            }
+            result.select_items.push(SelectItemId::new(index));
         }
+    }
+}
+
+/// The SELECT items, by position, whose aliases a name sees, see
+/// `AliasLookup::visible`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VisibleAliases {
+    None,
+    All,
+    /// The first `end` items of `positions`, shared with the lookup it is
+    /// of, see `ItemPrefix`.
+    Items {
+        positions: Arc<[usize]>,
+        end: usize,
+    },
+}
+
+/// Where the value of a SELECT item that a resolved name refers to comes
+/// from, by the position of the item. The name is resolved before; the item
+/// is not looked up by name.
+#[derive(Clone, Copy)]
+pub(crate) enum ItemValues<'a> {
+    /// The items as bound, by position.
+    Bound(&'a [(String, ScalarExpr)]),
+    /// The pre-aggregate forms of the items, which the type checker binds
+    /// from its SELECT items, see `grouped_select.rs`.
+    PreAggregate,
+}
+
+impl ItemValues<'_> {
+    /// No item, where no name refers to one.
+    pub(crate) fn empty() -> Self {
+        ItemValues::Bound(&[])
     }
 }
 
@@ -139,7 +232,8 @@ pub enum NameSource {
 }
 
 /// Context of current expression, this is used to check if
-/// the expression is valid in current context.
+/// the expression is valid in current context. How names resolve in it is
+/// `NameOrder`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, EnumAsInner)]
 pub enum ExprContext {
     SelectClause,
@@ -150,43 +244,75 @@ pub enum ExprContext {
     OrderByClause,
     LimitClause,
 
-    /// The arguments of a set-returning function, which resolve names as
-    /// the clause of the call does: `alias_first` if that clause prefers
-    /// aliases.
-    InSetReturningFunction {
-        alias_first: bool,
-    },
+    /// The arguments of a set-returning function.
+    InSetReturningFunction,
+    /// The arguments of an async function.
+    InAsyncFunction,
+    /// The arguments of an aggregate function, or of a UDAF script, in a
+    /// clause that prefers aliases. They are evaluated before the aggregate,
+    /// so the checks of the clause, such as that HAVING has no set-returning
+    /// function, do not apply to them, see `TypeChecker::in_aggregate_arguments`.
     InAggregateFunction,
-    /// The arguments of an async function, which resolve names as the
-    /// clause of the call does, see `InSetReturningFunction`.
-    InAsyncFunction {
-        alias_first: bool,
-    },
 
     #[default]
     Unknown,
 }
 
 impl ExprContext {
-    /// Whether a name resolves to a SELECT alias before an input column. In
-    /// SELECT, WHERE and GROUP BY, which includes the arguments of
-    /// `grouping()`, a name is an input column first; in the other clauses,
-    /// e.g. ORDER BY and QUALIFY, an alias. The arguments of set-returning
-    /// and async functions resolve names as their clause does. Whether
-    /// HAVING should resolve input columns first is not settled; it prefers
-    /// aliases for now. See `name_sources` for the columns of enclosing
-    /// query blocks.
-    pub fn prefer_resolve_alias(&self) -> bool {
+    /// How names resolve in the clause. In SELECT, WHERE and GROUP BY, which
+    /// includes the arguments of `grouping()`, a name is an input column
+    /// first; in the other clauses, e.g. ORDER BY and QUALIFY, an alias.
+    /// Whether HAVING should resolve input columns first is not settled; it
+    /// prefers aliases for now. Function arguments resolve names as their
+    /// clause does, see `NameOrder`.
+    pub(crate) fn name_order(&self) -> NameOrder {
         match self {
-            ExprContext::SelectClause | ExprContext::WhereClause | ExprContext::GroupClaue => false,
-            ExprContext::InSetReturningFunction { alias_first }
-            | ExprContext::InAsyncFunction { alias_first } => *alias_first,
-            _ => true,
+            ExprContext::SelectClause | ExprContext::WhereClause | ExprContext::GroupClaue => {
+                NameOrder::ColumnsFirst
+            }
+            ExprContext::InAggregateFunction => NameOrder::ColumnsOnly,
+            _ => NameOrder::AliasesFirst,
+        }
+    }
+}
+
+/// Whether an unqualified name is an input column or a SELECT alias first,
+/// where it is written, see `ExprContext::name_order`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NameOrder {
+    ColumnsFirst,
+    AliasesFirst,
+    /// No alias: the arguments of an aggregate function where the clause
+    /// prefers aliases. In the SELECT list an argument is a column first,
+    /// then an alias, so that `sum(c1)` can bind an alias when no `c1` is a
+    /// column.
+    ColumnsOnly,
+}
+
+impl NameOrder {
+    /// Whether an alias comes before a column, or none comes.
+    pub(crate) fn prefers_aliases(self) -> bool {
+        !matches!(self, NameOrder::ColumnsFirst)
+    }
+
+    /// The order in the arguments of an aggregate function.
+    pub(crate) fn in_aggregate_arguments(self) -> Self {
+        if self.prefers_aliases() {
+            NameOrder::ColumnsOnly
+        } else {
+            self
         }
     }
 
-    pub fn allow_resolve_alias(&self) -> bool {
-        !matches!(self, ExprContext::InAggregateFunction)
+    /// The order in the arguments of a set-returning or async function,
+    /// which see aliases as their clause does, also in the arguments of an
+    /// aggregate function.
+    pub(crate) fn in_function_arguments(self) -> Self {
+        if self.prefers_aliases() {
+            NameOrder::AliasesFirst
+        } else {
+            NameOrder::ColumnsFirst
+        }
     }
 
     /// The sources of an unqualified name, in the order they are searched;
@@ -195,14 +321,12 @@ impl ExprContext {
     /// so where names are columns first, a name is a column of the block,
     /// then an alias of it, and only then an outer column, as in PostgreSQL
     /// for GROUP BY. A qualified name is only searched in columns.
-    pub fn name_sources(&self) -> &'static [NameSource] {
+    fn sources(self) -> &'static [NameSource] {
         use NameSource::*;
-        if !self.allow_resolve_alias() {
-            &[Columns, OuterColumns]
-        } else if self.prefer_resolve_alias() {
-            &[Aliases, Columns, OuterColumns]
-        } else {
-            &[Columns, Aliases, OuterColumns]
+        match self {
+            NameOrder::ColumnsOnly => &[Columns, OuterColumns],
+            NameOrder::AliasesFirst => &[Aliases, Columns, OuterColumns],
+            NameOrder::ColumnsFirst => &[Columns, Aliases, OuterColumns],
         }
     }
 }
@@ -229,56 +353,66 @@ pub struct InternalColumnBinding {
     pub internal_column: InternalColumn,
 }
 
+/// What a name refers to. A name of a SELECT alias refers to the items, not
+/// to their values, which the binder takes by item where it binds the name.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub enum NameResolutionResult {
+pub(crate) enum ResolvedRef {
     Column(ColumnBinding),
-    InternalColumn(InternalColumnBinding),
-    Alias {
-        alias: String,
-        scalar: ScalarExpr,
-        /// The position of the alias in its table.
-        index: usize,
+    /// An internal column of a table of the query, identified by the table
+    /// and the column whatever symbol binding gives it: binding adds it to
+    /// the query where it is first bound.
+    InternalColumn {
+        table_index: IndexType,
+        column: InternalColumn,
     },
-    /// The pre-aggregate SELECT items of a grouped query named by the
-    /// alias. The name is ambiguous unless their forms are equal, which the
-    /// caller checks once it has bound them.
-    SelectItems {
-        alias: String,
-        positions: Vec<usize>,
-    },
+    /// The SELECT items whose alias the name is. Several items are one if
+    /// their values are equal where the name is bound, and ambiguous
+    /// otherwise.
+    Items(SmallVec<[SelectItemId; 2]>),
+    /// The parameter, by normalized name, of a lambda around the name.
+    LambdaParam(String),
+    /// The parameter of the definition whose body the name is in, such as a
+    /// masking policy. What it stands for is given where the definition is
+    /// applied.
+    Parameter(ParamId),
+}
+
+/// A parameter of a definition, by its position in the parameter list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ParamId(usize);
+
+impl ParamId {
+    pub(crate) fn new(position: usize) -> Self {
+        Self(position)
+    }
+
+    pub(crate) fn position(self) -> usize {
+        self.0
+    }
 }
 
 #[derive(Default)]
 struct NameResolutionCandidates {
-    first: Option<NameResolutionResult>,
+    first: Option<ResolvedRef>,
     ambiguous: bool,
-    select_items: Vec<usize>,
+    select_items: SmallVec<[SelectItemId; 2]>,
+    /// The internal column of the name, if no column has it, or the error
+    /// finding its table.
+    internal: Option<Result<ResolvedRef>>,
 }
 
 impl NameResolutionCandidates {
-    fn push(&mut self, candidate: NameResolutionResult) {
-        // Aliases of equal expressions are not ambiguous.
-        let same = |first: &NameResolutionResult| match (first, &candidate) {
-            (
-                NameResolutionResult::Alias { alias, scalar, .. },
-                NameResolutionResult::Alias {
-                    alias: other_alias,
-                    scalar: other_scalar,
-                    ..
-                },
-            ) => alias == other_alias && scalar == other_scalar,
-            (first, candidate) => first == candidate,
-        };
+    fn push(&mut self, candidate: ResolvedRef) {
         match &self.first {
-            Some(first) if !same(first) => self.ambiguous = true,
+            Some(first) if first != &candidate => self.ambiguous = true,
             Some(_) => {}
             None => self.first = Some(candidate),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.first.is_none() && self.select_items.is_empty()
+        self.first.is_none() && self.select_items.is_empty() && self.internal.is_none()
     }
 }
 
@@ -484,6 +618,9 @@ pub struct BindContext {
     /// Whether allow rewrite as virtual column and pushdown.
     pub allow_virtual_column: bool,
 
+    /// Base-table `table_index`es that may be NULL-padded by an enclosing outer join.
+    pub null_padded_tables: HashSet<IndexType>,
+
     pub expr_context: ExprContext,
 
     /// If true, the query is binding materialized-view rewrite candidates.
@@ -633,6 +770,7 @@ impl BindContext {
             inverted_index_map: Box::default(),
             vector_index_map: Box::default(),
             allow_virtual_column: false,
+            null_padded_tables: HashSet::new(),
             expr_context: ExprContext::default(),
             planning_materialized_view_rewrite: false,
             window_definitions: DashMap::new(),
@@ -685,6 +823,7 @@ impl BindContext {
             inverted_index_map: Box::default(),
             vector_index_map: Box::default(),
             allow_virtual_column: parent.allow_virtual_column,
+            null_padded_tables: parent.null_padded_tables.clone(),
             expr_context: ExprContext::default(),
             planning_materialized_view_rewrite: parent.planning_materialized_view_rewrite,
             window_definitions: DashMap::new(),
@@ -701,6 +840,7 @@ impl BindContext {
         bind_context.definition_scope = self.definition_scope.clone();
         bind_context.udf_cache = self.udf_cache.clone();
         bind_context.binding_views = self.binding_views.clone();
+        bind_context.null_padded_tables = self.null_padded_tables.clone();
         bind_context
     }
 
@@ -755,6 +895,11 @@ impl BindContext {
             .find(|(_, context)| context.owns_symbol(index))
     }
 
+    pub fn is_table_null_padded(&self, table_index: IndexType) -> bool {
+        std::iter::successors(Some(self), |context| context.parent.as_deref())
+            .any(|context| context.null_padded_tables.contains(&table_index))
+    }
+
     pub fn next_column_index(&self) -> Symbol {
         self.columns
             .iter()
@@ -786,17 +931,21 @@ impl BindContext {
         apply_alias_for_columns(&mut self.columns, alias, name_resolution_ctx)
     }
 
-    /// Try to find a column binding with given table name and column name.
-    /// This method will return error if the given names are ambiguous or invalid.
-    pub fn resolve_name(
+    /// What the name `column`, normalized, of `table` of `database` if given,
+    /// refers to where names are resolved in `order` with the SELECT aliases
+    /// `available_aliases`. This method returns an error if the name is
+    /// ambiguous or refers to nothing.
+    pub(crate) fn resolve_name_in(
         &self,
+        order: NameOrder,
         database: Option<&str>,
         table: Option<&str>,
         column: &Identifier,
         available_aliases: AliasLookup<'_>,
         name_resolution_ctx: &NameResolutionContext,
-    ) -> Result<NameResolutionResult> {
+    ) -> Result<ResolvedRef> {
         let result = self.resolve_name_candidates(
+            order,
             database,
             table,
             column,
@@ -808,6 +957,7 @@ impl BindContext {
 
     fn resolve_name_candidates(
         &self,
+        order: NameOrder,
         database: Option<&str>,
         table: Option<&str>,
         column: &Identifier,
@@ -828,7 +978,7 @@ impl BindContext {
         }
 
         let mut result = NameResolutionCandidates::default();
-        for source in self.expr_context.name_sources() {
+        for source in order.sources() {
             match source {
                 NameSource::Columns => Self::search_bound_columns_in_context(
                     self,
@@ -863,31 +1013,32 @@ impl BindContext {
         Ok(result)
     }
 
-    /// Whether the unqualified `column`, normalized, resolves to a column of
-    /// this context, as a name that is resolved column first does before it
-    /// can be an alias. A column of an enclosing context comes after the
-    /// aliases, see `ExprContext::name_sources`.
-    pub(crate) fn resolves_to_column(
+    /// The column `column`, normalized, of this context or the nearest
+    /// enclosing one that has it, never an alias: a column that binding
+    /// derives from another, such as an inner column of a tuple, which no
+    /// SELECT alias may stand for.
+    pub(crate) fn find_column(
         &self,
+        database: Option<&str>,
+        table: Option<&str>,
         column: &Identifier,
         name_resolution_ctx: &NameResolutionContext,
-    ) -> bool {
+    ) -> Result<ResolvedRef> {
         let mut result = NameResolutionCandidates::default();
-        Self::search_bound_columns_in_context(
-            self,
-            None,
-            None,
+        self.search_bound_columns_recursively(
+            database,
+            table,
             column,
             name_resolution_ctx.is_case_sensitive(column),
             &mut result,
         );
-        !result.is_empty()
+        Self::finish_resolve_name(column, result)
     }
 
     fn finish_resolve_name(
         column: &Identifier,
         result: NameResolutionCandidates,
-    ) -> Result<NameResolutionResult> {
+    ) -> Result<ResolvedRef> {
         let name = &column.name;
         if result.ambiguous {
             return Err(ErrorCode::SemanticError(format!(
@@ -899,10 +1050,9 @@ impl BindContext {
         if let Some(result) = result.first {
             Ok(result)
         } else if !result.select_items.is_empty() {
-            Ok(NameResolutionResult::SelectItems {
-                alias: name.clone(),
-                positions: result.select_items,
-            })
+            Ok(ResolvedRef::Items(result.select_items))
+        } else if let Some(internal) = result.internal {
+            internal
         } else {
             let err = if column.is_quoted() {
                 ErrorCode::SemanticError(format!(
@@ -915,13 +1065,13 @@ impl BindContext {
         }
     }
 
-    pub fn search_column_position(
+    pub(crate) fn search_column_position(
         &self,
         span: Span,
         database: Option<&str>,
         table: Option<&str>,
         column: usize,
-    ) -> Result<NameResolutionResult> {
+    ) -> Result<ResolvedRef> {
         let mut result = vec![];
 
         for column_binding in self.columns.iter() {
@@ -929,7 +1079,7 @@ impl BindContext {
                 if column == position
                     && Self::match_column_binding_by_position(database, table, column_binding)
                 {
-                    result.push(NameResolutionResult::Column(column_binding.clone()));
+                    result.push(ResolvedRef::Column(column_binding.clone()));
                 }
             }
         }
@@ -993,12 +1143,12 @@ impl BindContext {
                 {
                     let mut binding = column_binding.clone();
                     binding.column_name = lower.clone();
-                    result.push(NameResolutionResult::Column(binding));
+                    result.push(ResolvedRef::Column(binding));
                     continue;
                 }
             }
             if Self::match_column_binding(database, table, &column.name, column_binding) {
-                result.push(NameResolutionResult::Column(column_binding.clone()));
+                result.push(ResolvedRef::Column(column_binding.clone()));
             }
         }
 
@@ -1013,7 +1163,14 @@ impl BindContext {
                 table_name: table.map(|n| n.to_owned()),
                 internal_column,
             };
-            result.push(NameResolutionResult::InternalColumn(column_binding));
+            result.internal = Some(
+                bind_context
+                    .get_internal_column_table_index(&column_binding)
+                    .map(|table_index| ResolvedRef::InternalColumn {
+                        table_index,
+                        column: column_binding.internal_column,
+                    }),
+            );
         }
     }
 

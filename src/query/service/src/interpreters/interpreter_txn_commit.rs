@@ -15,7 +15,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
@@ -25,7 +24,7 @@ use databend_common_metrics::storage::metrics_inc_copy_purge_files_counter;
 use databend_common_storage::init_stage_operator;
 use databend_common_storages_fuse::commit_with_backoff;
 use databend_common_storages_fuse::operations::vacuum_tables_from_info;
-use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
+use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_io::Files;
 use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_session::TxnTableHook;
@@ -156,7 +155,7 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
                 .check_enterprise_enabled(ctx.get_license_key(), Vacuum)
                 .is_ok()
             {
-                let handler: Arc<VacuumHandlerWrapper> = GlobalInstance::get();
+                let handler = get_vacuum_handler();
                 let num_tables = tables_need_purge.len();
                 info!("Vacuuming {num_tables} tables after transaction commit");
                 if let Err(e) =

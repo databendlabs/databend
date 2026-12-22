@@ -17,6 +17,7 @@ pub use v2::AdditionalStatsMeta;
 pub use v2::BlockDataFile;
 pub use v2::BlockIndexMeta;
 pub use v2::BlockMeta;
+pub use v2::BlockVirtualState;
 pub use v2::ClusterStatistics;
 pub use v2::ColumnChunkRef;
 pub use v2::ColumnGroupBloomMeta;

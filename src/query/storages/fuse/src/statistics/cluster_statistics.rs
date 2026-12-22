@@ -236,6 +236,18 @@ impl ClusterStatsGenerator {
         matches!(self.layout, ClusterStatsLayout::Hilbert)
     }
 
+    pub fn stats_keys(&self) -> &[ClusterStatsKey] {
+        &self.stats_keys
+    }
+
+    pub fn matches_origin_cluster_key(&self, origin_stats: Option<&ClusterStatistics>) -> bool {
+        origin_stats.is_some_and(|s| s.cluster_key_id == self.cluster_key_id)
+    }
+
+    pub fn block_thresholds(&self) -> BlockThresholds {
+        self.block_thresholds
+    }
+
     /// Physical offsets of the two evaluated Hilbert dimensions.
     pub fn hilbert_dimension_offsets(&self) -> Result<[usize; HILBERT_CLUSTER_DIMENSIONS]> {
         if !self.is_hilbert() {
@@ -483,6 +495,18 @@ fn cache_column_min_max(
     cached.0.get_or_insert_with(|| min.clone());
     if can_reuse_max {
         cached.1.get_or_insert_with(|| max.clone());
+    }
+}
+
+/// The recluster level of a block under the current cluster key: statistics of another
+/// cluster key, or none, count as level 0, as recluster normalizes them.
+pub fn effective_cluster_level(
+    stats: Option<&ClusterStatistics>,
+    cluster_key_id: Option<u32>,
+) -> i32 {
+    match (stats, cluster_key_id) {
+        (Some(stats), Some(id)) if stats.cluster_key_id == id => stats.level,
+        _ => 0,
     }
 }
 

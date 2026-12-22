@@ -88,7 +88,13 @@ impl DataBlock {
         debug_assert!(entries.iter().map(|entry| entry.data_type()).all_equal());
 
         let entry0 = entries[0];
-        if entry0.as_scalar().is_some() && entries.iter().all_equal() {
+        if let Some(s0) = entry0.as_scalar()
+            && entries[1..].iter().all(|entry| {
+                entry
+                    .as_scalar()
+                    .is_some_and(|s| s0.as_ref().same_stored_value(&s.as_ref()))
+            })
+        {
             return Ok(entry0.value());
         }
 

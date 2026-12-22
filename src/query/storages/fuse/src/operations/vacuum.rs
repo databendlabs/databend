@@ -38,7 +38,7 @@ use databend_common_meta_app::schema::LeastVisibleTime;
 use databend_common_meta_app::schema::ListTableTagsReq;
 use databend_common_meta_app::schema::LvtUpdate;
 use databend_common_meta_app::schema::TableInfo;
-use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
+use databend_enterprise_features::vacuum::VacuumHandler;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Table;
 use databend_storages_common_cache::TableSnapshot;
@@ -303,7 +303,7 @@ impl FuseTable {
     pub async fn vacuum_table(
         &self,
         ctx: Arc<dyn TableContext>,
-        vacuum_handler: &VacuumHandlerWrapper,
+        vacuum_handler: &dyn VacuumHandler,
         respect_flash_back: bool,
     ) {
         warn!(
@@ -896,9 +896,8 @@ impl FuseTable {
 
         // Process snapshots in chunks
         for chunk in snapshot_files.chunks(max_threads) {
-            // Since we want to get all the snapshot referenced files, so set `ignore_timestamp` true
             let snapshot_lite_extends = snapshots_io
-                .read_snapshot_lite_extends(chunk, root_snapshot_lite.clone(), true)
+                .read_snapshot_lite_extends(chunk, root_snapshot_lite.clone())
                 .await?;
             for snapshot_lite_extend in snapshot_lite_extends.into_iter().flatten() {
                 segments.extend(snapshot_lite_extend.segments);
@@ -946,13 +945,8 @@ impl FuseTable {
             return Ok(None);
         };
 
-        let ver = TableMetaLocationGenerator::snapshot_version(root_snapshot_location.as_str());
         let root_snapshot_lite = Arc::new(SnapshotLiteExtended {
-            format_version: ver,
-            snapshot_id: root_snapshot.snapshot_id,
-            timestamp: root_snapshot.timestamp,
             segments: HashSet::from_iter(root_snapshot.segments.clone()),
-            table_statistics_location: root_snapshot.table_statistics_location(),
         });
 
         let snapshots_io = SnapshotsIO::create(ctx.clone(), self.get_operator());
@@ -1315,7 +1309,7 @@ impl FuseTable {
 pub async fn vacuum_tables_from_info(
     table_infos: Vec<TableInfo>,
     ctx: Arc<dyn TableContext>,
-    vacuum_handler: Arc<VacuumHandlerWrapper>,
+    vacuum_handler: Arc<dyn VacuumHandler>,
 ) -> Result<()> {
     for table_info in table_infos {
         let table = FuseTable::create_without_refresh_table_info(
@@ -1326,7 +1320,7 @@ pub async fn vacuum_tables_from_info(
         .await?;
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
         fuse_table
-            .vacuum_table(ctx.clone(), &vacuum_handler, true)
+            .vacuum_table(ctx.clone(), vacuum_handler.as_ref(), true)
             .await;
     }
 

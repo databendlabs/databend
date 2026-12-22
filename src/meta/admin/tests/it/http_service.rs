@@ -59,6 +59,7 @@ async fn test_http_service_tls_server() -> anyhow::Result<()> {
                 cert: TEST_SERVER_CERT.to_owned(),
                 key: TEST_SERVER_KEY.to_owned(),
             },
+            auth: None,
         },
         config_display: "test config".to_string(),
     };

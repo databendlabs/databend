@@ -8,14 +8,13 @@ and unlocked with a paid license key. Only the following directories and files a
 ```
 src/binaries/query/ee_main.rs
 src/meta/binaries/meta/ee_main.rs
-src/meta/ee/
 src/query/ee/
 src/bendsave/
 ```
 
 Everything else in this repository is Apache-2.0. The `databend-query-oss` and `databend-meta-oss`
 binaries are built without the directories above and are Apache-2.0 only. For details on the
-enterprise features and licensing, see the [Licensing FAQ](https://docs.databend.com/guides/products/dee/license)
+enterprise features and licensing, see the [Licensing FAQ](https://docs.databend.com/guides/self-hosted/editions/enterprise/license)
 or contact us at <https://www.databend.com/contact-us/>.
 
 Third-party components incorporated into this software are licensed under the original license

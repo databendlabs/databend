@@ -48,3 +48,6 @@ DROP TABLE t;
 statement ok
 DROP DATABASE issue_13610
 
+statement ok
+unset auto_compaction_imperfect_blocks_threshold
+

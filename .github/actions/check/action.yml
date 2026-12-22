@@ -51,9 +51,10 @@ runs:
         python3 ./scripts/ci/ci-check-column-id-casts.py
         python3 ./scripts/ci/ci-check-stateless-naming.py
         python3 ./scripts/ci/ci-check-optimizer-rule-patterns.py
-        python3 ./scripts/ci/ci-check-runtime-usage.py
         python3 ./scripts/ci/ci-check-doc-links.py
         python3 ./scripts/ci/test_ci_linters.py
+        rustc --edition=2021 --test -D warnings ./scripts/build/databend_rustc_wrapper.rs -o ./target/databend-rustc-wrapper-test
+        build-tool ./target/databend-rustc-wrapper-test
 
     - name: Clippy
       shell: bash

@@ -46,7 +46,6 @@ use databend_common_users::EnsureUser;
 use databend_common_users::UserApiProvider;
 use databend_common_version::DATABEND_SEMVER;
 use databend_query::servers::HttpHandler;
-use databend_query::servers::HttpHandlerKind;
 use databend_query::servers::admin::v1::instance_status::InstanceStatus;
 use databend_query::servers::admin::v1::instance_status::instance_status_handler;
 use databend_query::servers::http::error::QueryError;
@@ -1847,7 +1846,7 @@ async fn test_http_handler_tls_server() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
 
     let listening = srv.start(address_str.parse()?).await?;
 
@@ -1891,7 +1890,7 @@ async fn test_http_handler_tls_server_failed_case_1() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
 
     let listening = srv.start(address_str.parse()?).await?;
 
@@ -1919,7 +1918,7 @@ async fn test_http_service_tls_server_mutual_tls() -> anyhow::Result<()> {
     let _fixture = TestFixture::setup_with_config(&config).await?;
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
     let listening = srv.start(address_str.parse()?).await?;
 
     // test cert is issued for "localhost"
@@ -1971,7 +1970,7 @@ async fn test_http_service_tls_server_mutual_tls_failed() -> anyhow::Result<()> 
 
     let address_str = format!("127.0.0.1:{}", get_free_tcp_port());
 
-    let mut srv = HttpHandler::create(HttpHandlerKind::Query);
+    let mut srv = HttpHandler::create();
     let listening = srv.start(address_str.parse()?).await?;
 
     // test cert is issued for "localhost"
@@ -2996,7 +2995,10 @@ async fn test_arrow_query_page_rejects_unnegotiated_version_switch() -> anyhow::
         "application/vnd.apache.arrow.stream".parse().unwrap(),
     );
 
+    let final_uri = response.final_uri.unwrap();
     let response = get_uri_with_headers(&ep, &next_uri, headers).await;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response.into_body().into_string().await?;
     assert!(
@@ -3029,7 +3031,10 @@ async fn test_arrow_query_retry_rejects_unnegotiated_version_switch() -> anyhow:
         header::ACCEPT,
         "application/vnd.apache.arrow.stream".parse().unwrap(),
     );
+    let final_uri = response.final_uri.unwrap();
     let response = post_uri(&ep, "/v1/query", &json, start_headers).await?;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response.into_body().into_string().await?;
     assert!(
@@ -3272,7 +3277,10 @@ async fn test_arrow_query_page_keeps_disabled_decimal64_feature() -> anyhow::Res
 
     let ep = create_endpoint()?;
     let next_uri = response.header.next_uri.clone().expect("expected next uri");
+    let final_uri = response.header.final_uri.unwrap();
     let response = get_arrow_uri(&ep, &next_uri, headers).await?;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.0, StatusCode::OK);
     assert_eq!(
         response.1.schema.field(0).data_type(),
@@ -3830,7 +3838,10 @@ async fn test_arrow_query_page_keeps_negotiated_decimal64_feature() -> anyhow::R
 
     let ep = create_endpoint()?;
     let next_uri = response.header.next_uri.clone().expect("expected next uri");
+    let final_uri = response.header.final_uri.unwrap();
     let response = get_arrow_uri(&ep, &next_uri, headers).await?;
+    let (status, _) = get_uri_checked(&ep, &final_uri).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(response.0, StatusCode::OK);
     assert_eq!(
         response

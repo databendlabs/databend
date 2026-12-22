@@ -21,7 +21,6 @@ use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::catalog::CATALOG_DEFAULT;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::plan::DataSourceInfo;
-use databend_common_catalog::session_type::SessionType;
 use databend_common_catalog::table::Table;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
@@ -65,7 +64,6 @@ use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::MGET_OWNERSHIP_BATCH_SIZE;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_resources_management::ResourcesManagement;
 use databend_meta_client::types::SeqV;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_STORAGE_PREFIX;
@@ -74,6 +72,7 @@ use fastrace::Span;
 use fastrace::future::FutureExt;
 use parking_lot::Mutex;
 
+use crate::ee_features::ResourcesManagement;
 use crate::history_tables::session::get_history_log_user;
 use crate::interpreters::access::AccessChecker;
 use crate::meta_service_error;
@@ -924,10 +923,6 @@ impl PrivilegeAccess {
         pending: &[PendingSelectOwnership<'_>],
     ) -> Result<()> {
         let session = self.ctx.get_current_session();
-        // Local sessions bypass ownership checks without reading Meta.
-        if matches!(session.get_type(), SessionType::Local) {
-            return Ok(());
-        }
 
         let mut seen = HashSet::new();
         let mut objects = Vec::new();
@@ -2411,6 +2406,10 @@ impl AccessChecker for PrivilegeAccess {
             Plan::VacuumVirtualColumn(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
             }
+            // Stored Column.
+            Plan::RefreshStoredColumn(plan) => {
+                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Alter, false, false).await?
+            }
 
             // Table.
             Plan::ShowCreateTable(plan) => {
@@ -2694,14 +2693,6 @@ impl AccessChecker for PrivilegeAccess {
             }
             Plan::AnalyzeTable(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
-            }
-            // Dictionary
-            Plan::ShowCreateDictionary(_)
-            | Plan::CreateDictionary(_)
-            | Plan::DropDictionary(_)
-            | Plan::RenameDictionary(_) => {
-                self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, false, false)
-                    .await?;
             }
             // Others.
             Plan::Insert(plan) => {

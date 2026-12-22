@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
@@ -25,6 +27,7 @@ use databend_common_expression::types::DataType;
 use databend_common_functions::aggregates::AGGR_REGISTRY;
 use smallvec::smallvec;
 
+use super::AstPool;
 use super::CoreDisplayExprArg;
 use super::CoreDisplayExprArgs;
 use super::CoreExpr;
@@ -51,17 +54,28 @@ use crate::plans::SubqueryComparisonOp;
 use crate::plans::SubqueryType;
 
 impl<'a> CoreExprArena<'a> {
-    pub(super) fn new(week_start: u64, name_resolution_ctx: &NameResolutionContext) -> Self {
-        Self::with_aggregate_function_registry(week_start, &AGGR_REGISTRY, name_resolution_ctx)
+    pub(super) fn new(
+        ast_pool: &'a AstPool,
+        week_start: u64,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> Self {
+        Self::with_aggregate_function_registry(
+            ast_pool,
+            week_start,
+            &AGGR_REGISTRY,
+            name_resolution_ctx,
+        )
     }
 
     /// An arena for expressions that `adapter` type checks with
-    /// `name_resolution_ctx`.
+    /// `name_resolution_ctx`, in a statement whose pool is `ast_pool`.
     pub(crate) fn for_adapter<A: TypeCheckAdapter>(
+        ast_pool: &'a AstPool,
         adapter: &A,
         name_resolution_ctx: &NameResolutionContext,
     ) -> Result<Self> {
         Ok(Self::with_aggregate_function_registry(
+            ast_pool,
             adapter.function_context()?.week_start as u64,
             adapter.aggregate_function_registry(),
             name_resolution_ctx,
@@ -69,12 +83,16 @@ impl<'a> CoreExprArena<'a> {
     }
 
     pub(super) fn with_aggregate_function_registry(
+        ast_pool: &'a AstPool,
         week_start: u64,
         aggregate_function_registry: &'static AggregateRegistry,
         name_resolution_ctx: &NameResolutionContext,
     ) -> Self {
         Self {
+            ast_pool,
             nodes: Vec::new(),
+            name_envs: Vec::new(),
+            node_envs: HashMap::new(),
             week_start,
             reads_session_context: false,
             context_deps: ContextDeps::EMPTY,
@@ -83,12 +101,19 @@ impl<'a> CoreExprArena<'a> {
         }
     }
 
+    /// The pool that the binders of the subqueries in the nodes move the ASTs
+    /// they build into.
+    pub(crate) fn ast_pool(&self) -> &'a AstPool {
+        self.ast_pool
+    }
+
     #[recursive::recursive]
     pub(crate) fn lower_ast_expr(&mut self, expr: &'a Expr) -> Result<CoreExprId> {
         let id = match expr {
             Expr::ColumnRef { span, column } => self.alloc(CoreExpr::ColumnRef {
                 span: *span,
                 column,
+                resolved: None,
             }),
             Expr::Literal { span, value } => self.literal(*span, value.clone()),
             Expr::IsNull {
@@ -506,6 +531,10 @@ impl<'a> CoreExprArena<'a> {
     pub(super) fn get(&self, id: CoreExprId) -> &CoreExpr<'a> {
         &self.nodes[id.index]
     }
+
+    pub(super) fn get_mut(&mut self, id: CoreExprId) -> &mut CoreExpr<'a> {
+        &mut self.nodes[id.index]
+    }
 }
 
 impl<'a, A> TypeChecker<'a, A>
@@ -643,10 +672,9 @@ where A: TypeCheckAdapter
                 args,
             } => {
                 self.check_set_returning_function(*span)?;
-                let alias_first = self.bind_context.expr_context.prefer_resolve_alias();
                 let original_context = self
                     .bind_context
-                    .replace_expr_context(ExprContext::InSetReturningFunction { alias_first });
+                    .replace_expr_context(ExprContext::InSetReturningFunction);
                 let arguments_result = self.resolve_expr_args(arena, args);
                 self.bind_context.expr_context = original_context;
                 let (arguments, _) = arguments_result?;
@@ -676,7 +704,10 @@ where A: TypeCheckAdapter
                 )?;
                 Ok(Box::new((agg_func.into(), data_type)))
             }
-            CoreExpr::ColumnRef { span, column } => self.resolve_column_ref(*span, column),
+            CoreExpr::ColumnRef { span, column, .. } => self
+                .with_name_env(arena.name_env(id), |checker| {
+                    checker.resolve_column_ref(arena, id, *span, column)
+                }),
             CoreExpr::SpecialFunction { span, function } => function
                 .resolve(self, arena, *span)
                 .map_err(|err| with_semantic_span(err, *span)),
@@ -687,7 +718,9 @@ where A: TypeCheckAdapter
                 ast_args,
                 has_window,
                 filter,
-            } => self.resolve_udf_call(arena, *span, name, args, ast_args, *has_window, *filter),
+            } => self.with_name_env(arena.name_env(id), |checker| {
+                checker.resolve_udf_call(arena, *span, name, args, ast_args, *has_window, *filter)
+            }),
             CoreExpr::LambdaFunction {
                 span,
                 func_name,
@@ -702,9 +735,10 @@ where A: TypeCheckAdapter
                 lambda_params,
                 *lambda_expr,
             ),
-            CoreExpr::SearchFunction { span, function } => {
-                self.resolve_core_search_function(arena, *span, function)
-            }
+            CoreExpr::SearchFunction { span, function } => self
+                .with_name_env(arena.name_env(id), |checker| {
+                    checker.resolve_core_search_function(arena, *span, function)
+                }),
             CoreExpr::AsyncFunction { span, function } => self
                 .resolve_async_function(arena, *span, function)
                 .map_err(|err| with_semantic_span(err, *span)),
@@ -725,8 +759,15 @@ where A: TypeCheckAdapter
                     .map(|child_expr| self.resolve_core(arena, child_expr))
                     .transpose()?
                     .map(|resolved| *resolved);
-                self.resolve_subquery(*span, *typ, subquery, child_expr, compare_op.clone())
-                    .map_err(|err| with_semantic_span(err, *span))
+                self.resolve_subquery(
+                    arena.ast_pool(),
+                    *span,
+                    *typ,
+                    subquery,
+                    child_expr,
+                    compare_op.clone(),
+                )
+                .map_err(|err| with_semantic_span(err, *span))
             }
             CoreExpr::AggregateWindowFunction {
                 display_name,
@@ -837,13 +878,15 @@ mod tests {
     fn assert_sql_lowers_to(sql: &str, check: impl FnOnce(&CoreExprArena<'_>, CoreExprId)) {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(&expr).unwrap();
         check(&arena, root);
     }
 
     fn assert_expr_lowers_to(expr: &Expr, check: impl FnOnce(&CoreExprArena<'_>, CoreExprId)) {
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let root = arena.lower_ast_expr(expr).unwrap();
         check(&arena, root);
     }
@@ -851,7 +894,8 @@ mod tests {
     fn assert_sql_lower_error_contains(sql: &str, expected: &str) {
         let tokens = tokenize_sql(sql).unwrap();
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
-        let mut arena = CoreExprArena::new(0, &NameResolutionContext::default());
+        let ast_pool = AstPool::new();
+        let mut arena = CoreExprArena::new(&ast_pool, 0, &NameResolutionContext::default());
         let err = match arena.lower_ast_expr(&expr) {
             Ok(_) => panic!("expected lower to fail for `{sql}`"),
             Err(err) => err,

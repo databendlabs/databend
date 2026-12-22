@@ -54,6 +54,7 @@ use databend_storages_common_index::DistanceType;
 use databend_storages_common_index::FixedLengthPriorityQueue;
 use databend_storages_common_index::Fp16QueryScorer;
 use databend_storages_common_index::ScoredPointOffset;
+use databend_storages_common_index::default_search_ef;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::IndexMatches;
@@ -405,10 +406,7 @@ impl VectorIndexPruner {
             {
                 // Prepare the budget once for all pruning batches. Saturation treats
                 // an overflowing budget as effectively unlimited.
-                let candidate_limit = match refine_options.refine_factor {
-                    Some(factor) => limit.saturating_mul(factor),
-                    None => limit,
-                };
+                let candidate_limit = refine_options.candidates(limit);
                 TopNStrategy::try_create(
                     &pruning_ctx,
                     &func_ctx,
@@ -941,7 +939,7 @@ impl VectorIndexPruner {
         let ef = self
             .refine_options
             .search_ef
-            .unwrap_or(candidate_limit.saturating_mul(4))
+            .unwrap_or_else(|| default_search_ef(candidate_limit))
             .max(candidate_limit);
         let Some(budgets) = budget.block_budgets(&blocks, candidate_limit, ef) else {
             return Ok(None);

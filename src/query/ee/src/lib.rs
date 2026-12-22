@@ -33,6 +33,7 @@ pub mod storage_encryption;
 pub mod storages;
 pub mod stream;
 pub mod table_ref;
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_kits;
 
 /// Convert a meta service error to an ErrorCode.

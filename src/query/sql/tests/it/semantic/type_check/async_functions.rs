@@ -10,12 +10,6 @@ async fn test_type_check_async_functions() -> Result<()> {
             sql: "nextval(seq)",
         },
         SqlTestCase {
-            name: "dict_get_uses_dictionary_adapter",
-            description: "dict_get should resolve dictionary metadata through the type-check adapter.",
-            setup_sqls: &[],
-            sql: "dict_get(dict, 'field', number)",
-        },
-        SqlTestCase {
             name: "read_file_uses_stage_adapter",
             description: "Two-argument read_file should resolve the stage through the type-check adapter.",
             setup_sqls: &[],
@@ -50,18 +44,6 @@ async fn test_type_check_async_functions() -> Result<()> {
             description: "nextval should accept only a one-part sequence identifier.",
             setup_sqls: &[],
             sql: "nextval(db.seq)",
-        },
-        SqlTestCase {
-            name: "dict_get_requires_dictionary_identifier",
-            description: "dict_get should reject a non-identifier dictionary argument before catalog resolution.",
-            setup_sqls: &[],
-            sql: "dict_get('dict', 'field', number)",
-        },
-        SqlTestCase {
-            name: "dict_get_rejects_three_part_identifier",
-            description: "dict_get should accept only one-or-two-part dictionary identifiers.",
-            setup_sqls: &[],
-            sql: "dict_get(catalog.db.dict, 'field', number)",
         },
     ];
 

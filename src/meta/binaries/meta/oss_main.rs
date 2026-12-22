@@ -30,6 +30,6 @@ async fn main() -> anyhow::Result<()> {
     let conf: MetaConfig = Config::load(true)?
         .try_into()
         .map_err(|e: String| anyhow::anyhow!(e))?;
-    conf.service.validate()?;
+    conf.validate()?;
     entry::entry::<DatabendRuntime>(conf).await
 }

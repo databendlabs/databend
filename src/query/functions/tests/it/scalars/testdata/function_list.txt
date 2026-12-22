@@ -3844,6 +3844,7 @@ Functions overloads:
 5 running_difference(Timestamp NULL) :: Int64 NULL
 6 running_difference(Float64) :: Float64
 7 running_difference(Float64 NULL) :: Float64 NULL
+0 same_stored_value(T0, T0) :: Boolean
 0 sha(String) :: String
 1 sha(String NULL) :: String NULL
 0 sha2(String, UInt64) :: String

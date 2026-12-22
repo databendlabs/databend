@@ -128,6 +128,7 @@ impl FuseTable {
             table_meta_timestamps,
             serialize_hll,
             column_group_file: false,
+            demote_partial_level: true,
         })
     }
 
@@ -136,14 +137,12 @@ impl FuseTable {
         ctx: Arc<dyn TableContext>,
         cluster_stats_gen: ClusterStatsGenerator,
         segment_locations: Vec<(SegmentIndex, Location)>,
-        target_build_optimization: bool,
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<PipeItem> {
         let block_builder =
             self.matched_block_builder(ctx, cluster_stats_gen, table_meta_timestamps, true)?;
         let config = MatchedAggregatorConfig::try_create(self, block_builder)?;
-        let aggregator =
-            MatchedAggregator::create(config, segment_locations, target_build_optimization);
+        let aggregator = MatchedAggregator::create(config, segment_locations);
         Ok(aggregator.into_pipe_item())
     }
 

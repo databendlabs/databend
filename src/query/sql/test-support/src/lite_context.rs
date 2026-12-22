@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::Utc;
+use databend_common_ast::ast::ColumnExpr;
 use databend_common_ast::ast::CreateTableSource;
 use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::Statement;
@@ -67,6 +68,7 @@ use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::QuerySpecificValues;
@@ -360,6 +362,10 @@ impl Table for FakeTable {
 
     fn support_column_projection(&self) -> bool {
         true
+    }
+
+    fn supported_lazy_materialize(&self) -> bool {
+        self.table_info.engine().eq_ignore_ascii_case("FUSE")
     }
 
     fn has_exact_total_row_count(&self) -> bool {
@@ -677,35 +683,6 @@ impl Catalog for DummyCatalog {
         _mv_id: u64,
     ) -> Result<Option<SeqV<MVDefinition>>> {
         unsupported("catalog::get_mv_definition")
-    }
-
-    async fn create_dictionary(&self, _req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
-        unsupported("catalog::create_dictionary")
-    }
-
-    async fn drop_dictionary(
-        &self,
-        _dict_ident: dictionary_name_ident::DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>> {
-        unsupported("catalog::drop_dictionary")
-    }
-
-    async fn get_dictionary(
-        &self,
-        _req: dictionary_name_ident::DictionaryNameIdent,
-    ) -> Result<Option<GetDictionaryReply>> {
-        Ok(None)
-    }
-
-    async fn list_dictionaries(
-        &self,
-        _req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>> {
-        Ok(vec![])
-    }
-
-    async fn rename_dictionary(&self, _req: RenameDictionaryReq) -> Result<()> {
-        unsupported("catalog::rename_dictionary")
     }
 
     async fn get_autoincrement_next_value(
@@ -1299,7 +1276,14 @@ impl LiteTableContext {
                 PolicyType::RowAccessPolicy,
                 &self.tenant,
                 policy.policy_id,
-                || async move { Ok(RawPolicyDef { body, args }) },
+                || async move {
+                    // Only a data mask has a compatible syntax.
+                    Ok(RawPolicyDef {
+                        body,
+                        args,
+                        strict: true,
+                    })
+                },
             )
             .await?;
 
@@ -1395,7 +1379,24 @@ impl LiteTableContext {
                             let name =
                                 normalize_identifier(&column.name, &name_resolution_ctx).name;
                             let data_type = resolve_type_name(&column.data_type, not_null)?;
-                            Ok(TableField::new(&name, data_type))
+                            let mut field = TableField::new(&name, data_type);
+                            match column.expr {
+                                Some(ColumnExpr::Default(expr)) => {
+                                    field = field.with_default_expr(Some(expr.to_string()));
+                                }
+                                Some(ColumnExpr::Virtual(expr)) => {
+                                    field = field.with_computed_expr(Some(ComputedExpr::Virtual(
+                                        expr.to_string(),
+                                    )));
+                                }
+                                Some(ColumnExpr::Stored(expr)) => {
+                                    field = field.with_computed_expr(Some(ComputedExpr::Stored(
+                                        expr.to_string(),
+                                    )));
+                                }
+                                _ => {}
+                            }
+                            Ok(field)
                         })
                         .collect::<Result<Vec<_>>>()?,
                     Some(CreateTableSource::Like { .. }) => {

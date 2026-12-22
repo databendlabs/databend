@@ -16,9 +16,7 @@ use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_management::RoleApi;
 use databend_common_meta_app::principal::DropProcedureReq;
-use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::schema::TaggableObject;
 use databend_common_sql::plans::DropProcedurePlan;
 use databend_common_users::RoleCacheManager;
@@ -63,37 +61,22 @@ impl Interpreter for DropProcedureInterpreter {
 
             let drop_procedure_req: DropProcedureReq = self.plan.clone().into();
 
-            let dropped = UserApiProvider::instance()
-                .procedure_api(&tenant)
+            let procedure_api = UserApiProvider::instance().procedure_api(&tenant);
+            let mut dropped = procedure_api
                 .drop_procedure(&drop_procedure_req.name_ident)
                 .await?;
-            match dropped {
-                Some(d) => {
-                    let role_api = UserApiProvider::instance().role_api(&self.plan.tenant);
-                    let owner_object = OwnershipObject::Procedure {
-                        procedure_id: d.1.seq,
-                    };
-                    role_api.revoke_ownership(&owner_object).await?;
-                    RoleCacheManager::instance().invalidate_cache(&tenant);
-                }
-                None => {
-                    if !self.plan.if_exists {
-                        // try drop old name:
-                        let old_drop_procedure_req = DropProcedureReq {
-                            name_ident: self.plan.old_name.clone(),
-                        };
-                        let dropped = UserApiProvider::instance()
-                            .procedure_api(&tenant)
-                            .drop_procedure(&old_drop_procedure_req.name_ident)
-                            .await?;
-                        if dropped.is_none() {
-                            return Err(ErrorCode::UnknownProcedure(format!(
-                                "Unknown procedure '{}' while drop procedure",
-                                drop_procedure_req.name_ident.procedure_name()
-                            )));
-                        }
-                    }
-                }
+            if dropped.is_none() && !self.plan.if_exists {
+                // Fall back to the legacy procedure signature.
+                dropped = procedure_api.drop_procedure(&self.plan.old_name).await?;
+            }
+
+            if dropped.is_some() {
+                RoleCacheManager::instance().invalidate_cache(&tenant);
+            } else if !self.plan.if_exists {
+                return Err(ErrorCode::UnknownProcedure(format!(
+                    "Unknown procedure '{}' while drop procedure",
+                    drop_procedure_req.name_ident.procedure_name()
+                )));
             }
 
             // Clean up tag references unconditionally (must be after drop for concurrency safety)

@@ -525,6 +525,8 @@ mod tests {
                 has_null: RwLock::new(false),
             },
             from_correlated_subquery: false,
+            mark_nulls_from_key: false,
+            mark_condition: None,
             runtime_filter: RuntimeFiltersDesc { filters: vec![] },
             build_projection: build_projection.clone(),
             probe_projection: BTreeSet::new(),

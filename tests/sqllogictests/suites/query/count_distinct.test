@@ -68,6 +68,33 @@ select count(distinct i64) from t where i64 < 100 or i64 >= 30000
 ----
 111
 
+# Next to COUNT(DISTINCT), COUNT(*) and COUNT(x) count the rows that the streams route.
+query II
+select count(), count(distinct i64) from t
+----
+120000 30011
+
+query IIIII
+select count(distinct i32), count(*), count(i32), count(d), count(k3) from t
+----
+1000 120000 85714 66666 110909
+
+query III
+select count(distinct s), count(), count(distinct s) from t
+----
+300 120000 300
+
+query III
+select count(), count(distinct i64), count(i32) from t where i64 < 0
+----
+0 0 0
+
+# Other aggregates next to COUNT(DISTINCT) keep the aggregation pipeline.
+query III
+select count(distinct i64), min(i64 + 1), count() from t
+----
+30011 1 120000
+
 # A count of all groups counts the NULL group, a count of the keys does not.
 query I
 select count() from (select i32 from t group by i32)
@@ -329,6 +356,11 @@ settings (max_threads = 2) select count() from (select if(n % 5 = 0, null, n) x 
 ----
 800001
 
+query II
+settings (max_threads = 2) select count(), count(distinct n) from spill
+----
+1000000 1000000
+
 # The keys stay in memory when the aggregation does not spill.
 query I
 settings (max_threads = 2, max_aggregate_spill_level = 0) select count(distinct n) from spill
@@ -488,6 +520,11 @@ select k3, count(distinct i32) from t where i32 is null group by k3 order by k3
 1 0
 2 0
 NULL 0
+
+query IIIII
+select count(distinct i32), count(*), count(i32), count(d), count(k3) from t
+----
+1000 120000 85714 66666 110909
 
 statement ok
 unset enable_partitioned_count_distinct

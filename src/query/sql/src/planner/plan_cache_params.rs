@@ -58,6 +58,7 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
 use databend_common_expression::types::VectorScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use derive_visitor::DriveMut;
 use derive_visitor::VisitorMut;
 
@@ -408,16 +409,16 @@ pub(crate) fn replaceable_in(plan: &Plan, params: &[Param], func_ctx: &FunctionC
     };
     {
         let metadata = metadata.read();
-        // The constants of a materialized view or of a policy are bound from another text,
+        // The constants of a view, a materialized view or a policy are bound from another text,
         // whose spans may be those of the parameters; the computed columns too. A materialized
         // view also answers only the values its definition covers. No other text is bound into
-        // a cached plan: a statement that reads a view or calls a user-defined function is not
-        // cached.
+        // a cached plan: a statement that calls a user-defined function is not cached.
         if metadata.has_materialized_view_candidates()
             || !metadata.folded_source_table_indexes().is_empty()
             || metadata.tables().iter().any(|table| {
                 let table = table.table();
-                table.get_table_info().meta.has_security_policy()
+                table.engine() == VIEW_ENGINE
+                    || table.get_table_info().meta.has_security_policy()
                     || table
                         .schema()
                         .fields()
@@ -599,6 +600,7 @@ impl<'a> ParamReplacer<'a> {
                 join_type: _,
                 marker_index: _,
                 from_correlated_subquery: _,
+                mark_nulls_from_key: _,
                 is_lateral: _,
                 single_to_inner: _,
                 build_side_cache_info: _,
