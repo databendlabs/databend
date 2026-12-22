@@ -3600,6 +3600,7 @@ dependencies = [
  "num-derive",
  "num-traits",
  "paste",
+ "percent-encoding",
  "prost 0.14.3",
  "serde",
  "serde_json",
@@ -3607,7 +3608,6 @@ dependencies = [
  "sha2 0.10.9",
  "structkey",
  "thiserror 1.0.69",
- "uuid",
 ]
 
 [[package]]
@@ -3808,7 +3808,6 @@ dependencies = [
  "pretty_assertions",
  "prost 0.14.3",
  "thiserror 1.0.69",
- "uuid",
 ]
 
 [[package]]
@@ -4521,7 +4520,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
- "uuid",
  "wiremock",
 ]
 

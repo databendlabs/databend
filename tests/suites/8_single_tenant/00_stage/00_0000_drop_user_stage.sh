@@ -37,11 +37,11 @@ stage_prefix() {
 	bendsql_connect_user "$1" "$2" --output tsv --quote-style=never \
 		--query="PRESIGN UPLOAD @~/prefix-probe.csv" | cut -f3 | python3 -c '
 import re, sys
-from urllib.parse import urlsplit
-path = urlsplit(sys.stdin.read().strip()).path
-match = re.search(r"/user_stage/[0-9a-f-]{36}/", path)
-assert match, path
-print(match.group(0).lstrip("/"))'
+from urllib.parse import unquote, urlsplit
+path = unquote(urlsplit(sys.stdin.read().strip()).path)
+match = re.search(r"/(user_stage/[^/]+/([^/]+)/([0-9]+)/)prefix-probe\.csv$", path)
+assert match and match[2] == sys.argv[1], path
+print(match[1])' "$1"
 }
 
 count_s3_objects() {
@@ -72,7 +72,10 @@ write_stage_file "$user" "$password"
 write_stage_file "$neighbor" "$password"
 old_prefix=$(stage_prefix "$user" "$password")
 neighbor_prefix=$(stage_prefix "$neighbor" "$password")
-[[ $old_prefix != "$neighbor_prefix" ]]
+# Both users allocate from the same increasing sequence, not per-name counters.
+old_id=${old_prefix%/}
+neighbor_id=${neighbor_prefix%/}
+(( ${old_id##*/} < ${neighbor_id##*/} ))
 
 printf 'Stage files before drop: '
 count_stage_files "$user" "$password"

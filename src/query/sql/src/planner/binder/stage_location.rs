@@ -172,7 +172,7 @@ impl StagePathAccess {
 pub struct StageResolver<A = ()> {
     tenant: Tenant,
     current_user: UserIdentity,
-    user_stage_id: Option<uuid::Uuid>,
+    user_stage_id: Option<u64>,
     user_api_provider: Arc<UserApiProvider>,
     storage_allow_insecure: bool,
     settings: Arc<Settings>,
@@ -383,7 +383,11 @@ impl<A> StageResolver<A> {
         let (stage_name, path) = parse_stage_location(location)?;
 
         let mut stage = if stage_name == "~" {
-            StageInfo::new_user_stage(&self.current_user.username, self.user_stage_id)
+            StageInfo::new_user_stage(
+                &self.tenant,
+                &self.current_user.username,
+                self.user_stage_id,
+            )
         } else {
             self.user_api_provider
                 .get_stage(&self.tenant, &stage_name)

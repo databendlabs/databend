@@ -24,7 +24,6 @@ use databend_common_meta_app as mt;
 use databend_common_protos::pb;
 use enumflags2::BitFlags;
 use num::FromPrimitive;
-use uuid::Uuid;
 
 use crate::FromProtoOptionExt;
 use crate::FromToProto;
@@ -471,12 +470,7 @@ impl FromToProto for mt::principal::UserInfo {
                 .collect::<Result<Vec<DateTime<Utc>>, Incompatible>>()?,
             password_update_on: p.password_update_on.from_pb_opt()?,
             lockout_time: p.lockout_time.from_pb_opt()?,
-            stage_id: p
-                .stage_id
-                .as_deref()
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|e| Incompatible::new(format!("Invalid UserInfo.stage_id: {e}")))?,
+            stage_id: p.stage_id,
             created_on: p
                 .created_on
                 .map(FromToProto::from_pb)
@@ -498,7 +492,7 @@ impl FromToProto for mt::principal::UserInfo {
             } else {
                 MIN_READER_VER
             },
-            stage_id: self.stage_id.map(|id| id.to_string()),
+            stage_id: self.stage_id,
             name: self.name.clone(),
             hostname: self.hostname.clone(),
             auth_info: Some(mt::principal::AuthInfo::to_pb(&self.auth_info)),

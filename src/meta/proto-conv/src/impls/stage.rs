@@ -21,7 +21,6 @@ use databend_common_meta_app as mt;
 use databend_common_protos::pb;
 use mt::principal::FileFormatOptionsReader;
 use num::FromPrimitive;
-use uuid::Uuid;
 
 use crate::FromProtoOptionExt;
 use crate::FromToProto;
@@ -170,12 +169,12 @@ impl FromToProto for mt::principal::StageInfo {
         };
         Ok(mt::principal::StageInfo {
             stage_name: p.stage_name.clone(),
-            user_stage_id: p
-                .user_stage_id
-                .as_deref()
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|e| Incompatible::new(format!("Invalid StageInfo.user_stage_id: {e}")))?,
+            user_stage: p
+                .user_stage
+                .map(|location| mt::principal::UserStageLocation {
+                    tenant: location.tenant,
+                    id: location.id,
+                }),
             stage_type: mt::principal::StageType::from_pb_enum(
                 FromPrimitive::from_i32(p.stage_type).ok_or_else(|| {
                     Incompatible::new(format!("invalid StageType: {}", p.stage_type))
@@ -204,12 +203,17 @@ impl FromToProto for mt::principal::StageInfo {
     fn to_pb(&self) -> pb::StageInfo {
         pb::StageInfo {
             ver: VER,
-            min_reader_ver: if self.user_stage_id.is_some() {
+            min_reader_ver: if self.user_stage.is_some() {
                 USER_STAGE_ID_VER
             } else {
                 MIN_READER_VER
             },
-            user_stage_id: self.user_stage_id.map(|id| id.to_string()),
+            user_stage: self.user_stage.as_ref().map(|location| {
+                pb::stage_info::UserStageLocation {
+                    tenant: location.tenant.clone(),
+                    id: location.id,
+                }
+            }),
             stage_name: self.stage_name.clone(),
             stage_type: mt::principal::StageType::to_pb_enum(&self.stage_type) as i32,
             stage_params: Some(mt::principal::StageParams::to_pb(&self.stage_params)),

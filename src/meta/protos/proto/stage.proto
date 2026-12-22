@@ -76,7 +76,11 @@ message StageInfo {
   FileFormatParams file_format_params = 9;
 
   optional string created_on = 10;
-  optional string user_stage_id = 11;
+  message UserStageLocation {
+    string tenant = 1;
+    uint64 id = 2;
+  }
+  UserStageLocation user_stage = 11;
 }
 
 message StageFile {

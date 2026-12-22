@@ -46,7 +46,7 @@ fn test_decode_v31_copy_max_file() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "webhdfs://path/to/stage/files".to_string(),
         stage_type: mt::principal::StageType::External,
-        user_stage_id: None,
+        user_stage: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Webhdfs(StorageWebhdfsConfig {
                 endpoint_url: "https://webhdfs.example.com".to_string(),

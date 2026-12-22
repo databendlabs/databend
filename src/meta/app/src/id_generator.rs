@@ -16,6 +16,7 @@ use databend_meta_client::kvapi;
 
 pub(crate) const ID_GEN_GENERIC: &str = "generic";
 pub(crate) const ID_GEN_TABLE: &str = "table_id";
+pub(crate) const ID_GEN_STAGE: &str = "stage_id";
 pub(crate) const ID_GEN_DATABASE: &str = "database_id";
 pub(crate) const ID_GEN_TABLE_LOCK: &str = "table_lock_id";
 pub(crate) const ID_GEN_INDEX: &str = "index_id";
@@ -59,6 +60,11 @@ impl IdGenerator {
     /// Create a key for generating table id with kvapi::KVApi
     pub fn table_id() -> Self {
         Self::new(ID_GEN_TABLE)
+    }
+
+    /// Shared ID generator for user stages and managed named stages.
+    pub fn stage_id() -> Self {
+        Self::new(ID_GEN_STAGE)
     }
 
     /// Create a key for generating database id with kvapi::KVApi
@@ -130,6 +136,7 @@ mod t {
     #[test]
     fn test_id_generator() {
         assert_round_trip(IdGenerator::table_id(), "__fd_id_gen/table_id");
+        assert_round_trip(IdGenerator::stage_id(), "__fd_id_gen/stage_id");
         assert_round_trip(IdGenerator::database_id(), "__fd_id_gen/database_id");
         assert_round_trip(IdGenerator::share_id(), "__fd_id_gen/share_id");
         assert_round_trip(IdGenerator::index_id(), "__fd_id_gen/index_id");
