@@ -59,6 +59,8 @@ use crate::planner::semantic::CoreExprArena;
 use crate::planner::semantic::CoreExprId;
 use crate::planner::semantic::FullTypeCheckAdapter;
 use crate::planner::semantic::GroupingKeyIdentities;
+use crate::planner::semantic::IdentityContext;
+use crate::planner::semantic::IdentityMemo;
 use crate::planner::semantic::TypeChecker;
 use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
@@ -1539,14 +1541,9 @@ impl Binder {
                 ordinary_keys.push((written, agg_info.group_items[key].scalar.clone()));
                 continue;
             };
-            if let Err(err) = self.add_key_identities(
-                bind_context,
-                select_items.reborrow(),
-                group_by_aliases,
-                &written,
-                key,
-                &mut build.identities,
-            )? {
+            if let Err(err) =
+                self.add_key_identities(select_items.exprs(), &written, key, &mut build.identities)
+            {
                 out_of_domain.get_or_insert(err);
             }
             build.bound.insert(item.site(), key);
@@ -1615,14 +1612,8 @@ impl Binder {
                 // computed from.
                 continue;
             };
-            let added = self.add_key_identities(
-                bind_context,
-                select_items.reborrow(),
-                group_by_aliases,
-                written,
-                key,
-                &mut identities,
-            )?;
+            let added =
+                self.add_key_identities(select_items.exprs(), written, key, &mut identities);
             if let Err(_out_of_domain) = added {
                 // Out of the domain of `identity.rs`, e.g. a subquery: unlike
                 // a key of grouping sets it is not rejected, but no node is
@@ -1641,41 +1632,31 @@ impl Binder {
     /// `type_check/grouping_key/identity.rs`.
     fn add_key_identities(
         &self,
-        bind_context: &mut BindContext,
-        select_items: SelectItems<'_>,
-        aliases: AliasLookup<'_>,
+        select_items: &SelectClauseExprs<'_>,
         written: &[WrittenKey],
         key: usize,
         identities: &mut GroupingKeyIdentities,
-    ) -> Result<std::result::Result<(), ErrorCode>> {
-        let select_items_exprs = select_items.exprs();
-        let arena = select_items_exprs.arena();
-        // Names resolve as after the aggregate, e.g. to an internal column
-        // that binding the key added.
-        let mut type_checker = TypeChecker::try_create_with_aliases(
-            bind_context,
-            self.ctx.clone(),
-            &self.name_resolution_ctx,
-            self.metadata.clone(),
-            aliases,
-            false,
-        )?;
-        type_checker.set_select_items(select_items);
+    ) -> Result<()> {
+        // The names of the keys are resolved, as GROUP BY binds them; their
+        // identities read nothing that binding adds.
+        let mut memo = IdentityMemo::default();
+        let mut identity =
+            IdentityContext::new(Some(select_items), &self.name_resolution_ctx, &mut memo);
         let mut result = Ok(());
         for written in written {
             let added = match written {
                 WrittenKey::Expr(root) => {
-                    type_checker.add_key_identity(arena, *root, key, identities)
+                    identity.add_key_identity(select_items.arena(), *root, key, identities)
                 }
                 WrittenKey::Item(position) => {
-                    type_checker.add_item_key_identity(*position, key, identities)
+                    identity.add_item_key_identity(*position, key, identities)
                 }
             };
             if result.is_ok() {
                 result = added;
             }
         }
-        Ok(result)
+        result
     }
 
     /// The SELECT items that a GROUP BY item names, and the span of the

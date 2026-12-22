@@ -57,12 +57,16 @@ use crate::binder::GroupingScopeState;
 use crate::binder::ItemValues;
 use crate::binder::ResolvedRef;
 use crate::binder::SetReturningAnalyzer;
+use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
 use crate::plans::VisitorMut;
 
 mod identity;
 
 pub use identity::GroupingKeyIdentities;
+pub(crate) use identity::IdentityContext;
+pub(crate) use identity::IdentityMemo;
+use identity::node_span;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct GroupingKeyState {
@@ -72,20 +76,14 @@ pub(super) struct GroupingKeyState {
     /// Whether the pre-aggregate form of a SELECT item is being bound, which
     /// keeps a long IN list as a list, see `in_list.rs`.
     binding_item_form: bool,
-    /// How many lambdas around the node whose identity is computed are in
-    /// the node, see `identity.rs`.
-    identity_lambda_depth: usize,
 }
 
 #[derive(Default)]
 pub(super) struct GroupingKeyMemo {
     /// Whether a subtree binds without phase-sensitive effects, by node.
     eligibility: HashMap<usize, bool>,
-    /// By node and scope, see `identity.rs`.
-    parts: HashMap<(usize, usize), Option<identity::PartId>>,
-    /// The SELECT items that aliases expand to, by position, see
-    /// `identity.rs`. An item is expanded once however often it is named.
-    items: identity::ItemMemo,
+    /// The identities of nodes, see `identity.rs`.
+    identity: identity::IdentityMemo,
 }
 
 /// Counts of what binding registers, which binding the pre-aggregate form of
@@ -503,6 +501,154 @@ where A: TypeCheckAdapter
             column.column_name
         ))
         .set_span(span))
+    }
+}
+
+impl<'a, A> TypeChecker<'a, A>
+where A: TypeCheckAdapter
+{
+    /// The identities of the nodes of the arena being bound, see
+    /// `IdentityContext`.
+    fn identity(&mut self) -> IdentityContext<'_, 'a> {
+        IdentityContext::new(
+            self.select_items.as_ref().map(|items| items.exprs()),
+            self.session_names,
+            &mut self.grouping_key_memo.identity,
+        )
+    }
+
+    /// Only grouping sets have keys for `grouping()`; an argument that is no
+    /// key is an error.
+    pub(in super::super) fn grouping_key_positions(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        args: &[CoreExprId],
+    ) -> databend_common_exception::Result<Vec<usize>> {
+        let identities = self
+            .bind_context
+            .grouping_key_scope
+            .as_ref()
+            .and_then(|scope| scope.key_identities.clone())
+            .filter(|_| self.bind_context.aggregate_info.grouping_sets().is_some());
+        args.iter()
+            .map(|arg| {
+                let position = match &identities {
+                    Some(identities) => self
+                        .identity()
+                        .grouping_argument_key(arena, *arg, identities)?,
+                    None => None,
+                };
+                position.ok_or_else(|| {
+                    self.bind_context
+                        .aggregate_info
+                        .grouping_argument_error()
+                        .set_span(node_span(arena.get(*arg)))
+                })
+            })
+            .collect()
+    }
+
+    /// A node without columns refers to no enclosing SELECT, so it is no key
+    /// of one, nor is a set-returning function. A set-returning function in
+    /// a key but no key itself cannot be evaluated again after the aggregate.
+    pub(super) fn grouping_key_output(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        scope: usize,
+        identities: &GroupingKeyIdentities,
+    ) -> Result<Option<BoundScalar>> {
+        let is_srf = matches!(arena.get(id), CoreExpr::SetReturningFunction { .. });
+        // Binding rejects a set-returning function in these clauses, key or
+        // not.
+        let srf_rejected = matches!(
+            self.bind_context.expr_context,
+            ExprContext::WhereClause | ExprContext::HavingClause | ExprContext::QualifyClause
+        );
+        if is_srf && (scope != 0 || srf_rejected) {
+            return Ok(None);
+        }
+        let part = self
+            .identity()
+            .grouping_key_part(arena, id, identities, scope, true)
+            .filter(|part| scope == 0 || !identities.is_column_free(*part));
+        let key = part.and_then(|part| identities.key(part));
+        if is_srf && part.is_some() && key.is_none() {
+            return Err(ErrorCode::SemanticError(
+                "set-returning function is used inside a GROUP BY expression and cannot be evaluated again after aggregation; reference the group key by alias or position",
+            )
+            .set_span(node_span(arena.get(id))));
+        }
+        let Some(key) = key else {
+            return self.grouping_key_path_output(arena, id, scope, identities);
+        };
+        let Some(column) = context_chain(self.bind_context)
+            .nth(scope)
+            .and_then(|context| context.aggregate_info.grouping_key_output(key))
+        else {
+            return Ok(None);
+        };
+        let data_type = (*column.data_type).clone();
+        let span = node_span(arena.get(id));
+        Ok(Some(self.bind_derived(
+            BoundColumnRef { span, column }.into(),
+            data_type,
+        )))
+    }
+
+    /// `j['x']['y']` over the key `j['x']`, see the module documentation. The
+    /// longest key wins, as the outermost node does. Over the key `j`, the
+    /// base itself matches, so this is not reached. Only the keys that end in
+    /// the paths of this node are tried: binding `expr`, which may be an alias
+    /// of an access, reads the others.
+    fn grouping_key_path_output(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        scope: usize,
+        identities: &GroupingKeyIdentities,
+    ) -> Result<Option<BoundScalar>> {
+        let CoreExpr::MapAccess {
+            span,
+            expr_span,
+            paths,
+            ..
+        } = arena.get(id)
+        else {
+            return Ok(None);
+        };
+        let Some(path) = self
+            .identity()
+            .access_path(arena, id, identities, scope, true)
+        else {
+            return Ok(None);
+        };
+        let inner = path.paths.len() - paths.len();
+        let key = (inner + 1..path.paths.len()).rev().find_map(|len| {
+            let part = identities.access_part(path.base, &path.paths[..len])?;
+            let key = identities
+                .key(part)
+                .filter(|_| scope == 0 || !identities.is_column_free(part))?;
+            Some((len, key))
+        });
+        let Some((len, key)) = key else {
+            return Ok(None);
+        };
+        let Some(column) = context_chain(self.bind_context)
+            .nth(scope)
+            .and_then(|context| context.aggregate_info.grouping_key_output(key))
+        else {
+            return Ok(None);
+        };
+        let data_type = (*column.data_type).clone();
+        let output = BoundColumnRef {
+            span: *expr_span,
+            column,
+        };
+        let rest = paths.iter().skip(len - inner).cloned().collect();
+        let scalar =
+            self.resolve_map_access_from_scalar(*span, *expr_span, output.into(), data_type, rest)?;
+        Ok(Some(self.bind_derived_pair(scalar)))
     }
 }
 

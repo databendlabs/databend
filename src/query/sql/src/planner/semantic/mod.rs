@@ -63,6 +63,8 @@ pub(crate) use type_check::CoreExprArena;
 pub(crate) use type_check::CoreExprId;
 pub use type_check::FullTypeCheckAdapter;
 pub use type_check::GroupingKeyIdentities;
+pub(crate) use type_check::IdentityContext;
+pub(crate) use type_check::IdentityMemo;
 pub use type_check::NamespaceFunction;
 pub use type_check::PersistedTypeCheckAdapter;
 pub use type_check::SessionFunction;
