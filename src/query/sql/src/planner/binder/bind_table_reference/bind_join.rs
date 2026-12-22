@@ -417,7 +417,7 @@ impl Binder {
         let mut other_conditions: Vec<ScalarExpr> = vec![];
         let mut join_condition_resolver = JoinConditionResolver::new(
             self.ctx.clone(),
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             join_op.clone(),
             left_column_bindings,
@@ -799,7 +799,7 @@ pub fn check_duplicate_join_tables(
 
 struct JoinConditionResolver<'a> {
     ctx: Arc<dyn TableContext>,
-    name_resolution_ctx: &'a NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
     metadata: MetadataRef,
     join_op: JoinOperator,
     left_column_bindings: &'a [ColumnBinding],
@@ -812,7 +812,7 @@ impl<'a> JoinConditionResolver<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: Arc<dyn TableContext>,
-        name_resolution_ctx: &'a NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
         join_op: JoinOperator,
         left_column_bindings: &'a [ColumnBinding],

@@ -127,7 +127,7 @@ impl<'a> SelectClauseExprs<'a> {
     /// see `CoreExprArena::depends_on_aggregate`.
     pub(crate) fn group_by_all(
         &self,
-        names: &NameResolutionContext,
+        names: NameResolutionContext,
         udafs: &HashSet<String>,
     ) -> Vec<usize> {
         let udafs = UdafNames {
@@ -172,7 +172,7 @@ impl<'a> SelectClauseExprs<'a> {
     pub(crate) fn resolve_names(
         &mut self,
         input_context: &BindContext,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         udaf_scripts: &HashSet<String>,
         grouped: bool,
     ) -> Result<()> {
@@ -364,7 +364,7 @@ impl Binder {
             arena: CoreExprArena::for_adapter(
                 ast_pool,
                 &FullTypeCheckAdapter::new(self.ctx.clone())?,
-                &self.name_resolution_ctx,
+                self.name_resolution_ctx,
             )?,
             select_list,
             items: Vec::with_capacity(select_list.len()),
@@ -424,7 +424,7 @@ impl Binder {
                         alias: select_item_name(
                             named.as_ref().unwrap_or(expr),
                             alias,
-                            &self.name_resolution_ctx,
+                            self.name_resolution_ctx,
                         ),
                         source: SelectItemSource::Expr { expr, root },
                         target: target_position,
@@ -456,7 +456,7 @@ impl Binder {
         // called in a named window is one, see `analyze_select_aggregates`.
         clauses
             .arena
-            .lower_window_references(&input_context.window_definitions, &self.name_resolution_ctx);
+            .lower_window_references(&input_context.window_definitions, self.name_resolution_ctx);
         Ok(clauses)
     }
 }
@@ -489,12 +489,12 @@ impl Binder {
         };
         let function_names = roots()
             .flat_map(|root| arena.udf_call_names(root))
-            .map(|name| normalize_identifier(name, &self.name_resolution_ctx).name)
+            .map(|name| normalize_identifier(name, self.name_resolution_ctx).name)
             .collect();
         let udaf_names = self.resolve_udaf_names(bind_context, function_names)?;
         let udafs = UdafNames {
             names: &udaf_names,
-            name_resolution_ctx: &self.name_resolution_ctx,
+            name_resolution_ctx: self.name_resolution_ctx,
         };
 
         if clauses
@@ -530,7 +530,7 @@ impl Binder {
         let udaf_scripts = Self::udaf_scripts(input_context, udaf_names);
         clauses.resolve_names(
             input_context,
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             &udaf_scripts,
             grouped,
         )
@@ -582,7 +582,7 @@ impl Binder {
             let aggregates = if udf.definition.is_aggregate() {
                 true
             } else if let Some(body) = sql_udf_body(&udf, self.dialect)? {
-                sql_udf_aggregates(&body, &self.name_resolution_ctx, self.dialect, &mut load, 0)?
+                sql_udf_aggregates(&body, self.name_resolution_ctx, self.dialect, &mut load, 0)?
             } else {
                 false
             };

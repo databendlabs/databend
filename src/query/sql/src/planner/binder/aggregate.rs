@@ -1109,7 +1109,7 @@ impl Binder {
         match clauses.group_by()? {
             LoweredGroupBy::All => Some(ExpandedGroup::Normal(
                 clauses
-                    .group_by_all(&self.name_resolution_ctx, udaf_names)
+                    .group_by_all(self.name_resolution_ctx, udaf_names)
                     .into_iter()
                     .map(GroupItem::Position)
                     .collect(),
@@ -1514,7 +1514,7 @@ impl Binder {
                         let mut type_checker = TypeChecker::try_create_with_aliases(
                             bind_context,
                             self.ctx.clone(),
-                            &self.name_resolution_ctx,
+                            self.name_resolution_ctx,
                             self.metadata.clone(),
                             group_by_aliases,
                             false,
@@ -1641,7 +1641,7 @@ impl Binder {
         // identities read nothing that binding adds.
         let mut memo = IdentityMemo::default();
         let mut identity =
-            IdentityContext::new(Some(select_items), &self.name_resolution_ctx, &mut memo);
+            IdentityContext::new(Some(select_items), self.name_resolution_ctx, &mut memo);
         let mut result = Ok(());
         for written in written {
             let added = match written {
@@ -1715,7 +1715,7 @@ impl Binder {
         TypeChecker::resolve_pre_aggregate_form(
             bind_context,
             &FullTypeCheckAdapter::new(self.ctx.clone())?,
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             &self.metadata,
             items,
             index,
@@ -1746,7 +1746,7 @@ impl Binder {
             let mut scalar_binder = ScalarBinder::new(
                 bind_context,
                 self.ctx.clone(),
-                &self.name_resolution_ctx,
+                self.name_resolution_ctx,
                 self.metadata.clone(),
                 aliases,
             );

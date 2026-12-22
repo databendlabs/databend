@@ -60,7 +60,7 @@ impl FromStr for BloomIndexColumns {
         let mut cols = Vec::with_capacity(idents.len());
         idents
             .into_iter()
-            .for_each(|ident| cols.push(normalize_identifier(&ident, &name_resolution_ctx).name));
+            .for_each(|ident| cols.push(normalize_identifier(&ident, name_resolution_ctx).name));
 
         Ok(BloomIndexColumns::Specify(cols))
     }
@@ -87,7 +87,7 @@ impl BloomIndexColumns {
         let tokens = tokenize_sql(definition)?;
         let idents = parse_comma_separated_idents(&tokens, sql_dialect)?;
         for ident in idents.iter() {
-            let name = &normalize_identifier(ident, &name_resolution_ctx).name;
+            let name = &normalize_identifier(ident, name_resolution_ctx).name;
             let field = schema.field_with_name(name)?;
 
             if matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))) {

@@ -96,7 +96,7 @@ pub(super) fn is_lambda_param(arena: &CoreExprArena<'_>, id: CoreExprId) -> bool
 /// bound.
 pub(crate) struct ClauseScope<'s> {
     pub(crate) input: &'s BindContext,
-    pub(crate) name_resolution_ctx: &'s NameResolutionContext,
+    pub(crate) name_resolution_ctx: NameResolutionContext,
     /// Whether a name of the clause is a column or an alias first, see
     /// `ExprContext::name_order`.
     pub(crate) order: NameOrder,
@@ -128,19 +128,19 @@ pub(crate) struct ImplicitParam {
 /// columns of the table it is applied to, as before definitions read only
 /// their parameters. They follow the declared parameters, in the order their
 /// names are first written.
-pub(crate) struct ImplicitParams<'s> {
+pub(crate) struct ImplicitParams {
     /// How the names are normalized: as the session does, as they were when
     /// a body was resolved where it was applied.
-    names: &'s NameResolutionContext,
+    names: NameResolutionContext,
     params: Vec<ImplicitParam>,
     /// Whether the parameters are known: in an expression built while the
     /// body is bound, a name that is none of them is an error.
     known: bool,
 }
 
-impl<'s> ImplicitParams<'s> {
+impl ImplicitParams {
     /// The implicit parameters of a body that is resolved.
-    pub(crate) fn collect(names: &'s NameResolutionContext) -> Self {
+    pub(crate) fn collect(names: NameResolutionContext) -> Self {
         Self {
             names,
             params: Vec::new(),
@@ -149,7 +149,7 @@ impl<'s> ImplicitParams<'s> {
     }
 
     /// The implicit parameters `params` of a body being bound.
-    pub(crate) fn known(names: &'s NameResolutionContext, params: Vec<ImplicitParam>) -> Self {
+    pub(crate) fn known(names: NameResolutionContext, params: Vec<ImplicitParam>) -> Self {
         Self {
             names,
             params,
@@ -189,14 +189,14 @@ enum Namespace<'s> {
 
 struct Resolver<'s> {
     namespace: Namespace<'s>,
-    name_resolution_ctx: &'s NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
     order: NameOrder,
     aliases: AliasLookup<'s>,
     lambda_params: Vec<Vec<String>>,
     in_udf_arguments: bool,
     /// The implicit parameters of a compatible definition, see
     /// `ImplicitParams`.
-    implicit: Option<ImplicitParams<'s>>,
+    implicit: Option<ImplicitParams>,
 }
 
 /// Where a node that binds an expression built while binding it was
@@ -248,9 +248,9 @@ impl<'a> CoreExprArena<'a> {
         &mut self,
         root: CoreExprId,
         params: &[String],
-        implicit: Option<ImplicitParams<'_>>,
+        implicit: Option<ImplicitParams>,
         lambda_params: Vec<Vec<String>>,
-        names: &NameResolutionContext,
+        names: NameResolutionContext,
     ) -> Vec<ImplicitParam> {
         // A definition names no window.
         self.lower_window_references(&Default::default(), names);
@@ -817,9 +817,9 @@ mod tests {
         let expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
         let ast_pool = AstPool::new();
         let names = NameResolutionContext::default();
-        let mut arena = CoreExprArena::new(&ast_pool, 0, &names);
+        let mut arena = CoreExprArena::new(&ast_pool, 0, names);
         let root = arena.lower_ast_expr(&expr).unwrap();
-        arena.resolve_definition(root, &["p".to_string()], None, Vec::new(), &names);
+        arena.resolve_definition(root, &["p".to_string()], None, Vec::new(), names);
         let mut refs = arena
             .nodes
             .iter()

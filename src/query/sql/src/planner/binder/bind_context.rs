@@ -944,7 +944,7 @@ impl BindContext {
     pub fn apply_table_alias(
         &mut self,
         alias: &TableAlias,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Result<()> {
         apply_alias_for_columns(&mut self.columns, alias, name_resolution_ctx)
     }
@@ -960,7 +960,7 @@ impl BindContext {
         table: Option<&str>,
         column: &Identifier,
         available_aliases: AliasLookup<'_>,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Result<ResolvedRef> {
         let result = self.resolve_name_candidates(
             order,
@@ -982,7 +982,7 @@ impl BindContext {
         table: Option<&str>,
         column: &Identifier,
         available_aliases: AliasLookup<'_>,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Result<Option<ResolvedRef>> {
         if name_resolution_ctx.deny_column_reference {
             return Ok(None);
@@ -1010,7 +1010,7 @@ impl BindContext {
         table: Option<&str>,
         column: &Identifier,
         available_aliases: AliasLookup<'_>,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         skip_internal_without_table: bool,
     ) -> Result<NameResolutionCandidates> {
         let name = &column.name;
@@ -1074,7 +1074,7 @@ impl BindContext {
         database: Option<&str>,
         table: Option<&str>,
         column: &Identifier,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
     ) -> Result<ResolvedRef> {
         let mut result = NameResolutionCandidates::default();
         self.search_bound_columns_recursively(
@@ -1657,7 +1657,7 @@ impl Default for BindContext {
 pub fn apply_alias_for_columns(
     columns: &mut [ColumnBinding],
     alias: &TableAlias,
-    name_resolution_ctx: &NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
 ) -> Result<()> {
     for column in columns.iter_mut() {
         if !alias.keep_database_name {

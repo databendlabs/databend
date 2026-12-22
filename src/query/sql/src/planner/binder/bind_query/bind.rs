@@ -75,7 +75,7 @@ impl Visitor for CTERefCounter {
                 .cte_resolution
                 .may_reference_cte(table.database.is_some())
         {
-            let table_name = normalize_identifier(&table.table, &self.name_resolution_ctx).name;
+            let table_name = normalize_identifier(&table.table, self.name_resolution_ctx).name;
             if let Some(count) = self.cte_ref_count.get_mut(&table_name) {
                 *count += 1;
             }
@@ -181,7 +181,7 @@ impl Binder {
         // Count the number of times each CTE is referenced in the query
         let mut visitor = CTERefCounter {
             cte_ref_count,
-            name_resolution_ctx: self.name_resolution_ctx.clone(),
+            name_resolution_ctx: self.name_resolution_ctx,
             cte_resolution: self.definition_scope.cte_resolution(),
         };
         query.walk(&mut visitor)?;
@@ -206,7 +206,7 @@ impl Binder {
         let mut scalar_binder = ScalarBinder::new(
             bind_context,
             self.ctx.clone(),
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             self.metadata.clone(),
             &[],
         );
@@ -270,9 +270,9 @@ impl Binder {
         let database = self.ctx.get_current_database();
         let mut table_identifier = cte.alias.name.clone();
         table_identifier.name = format!("{}${}", table_identifier.name, query_id.replace("-", ""));
-        let table_name = normalize_identifier(&table_identifier, &self.name_resolution_ctx).name;
+        let table_name = normalize_identifier(&table_identifier, self.name_resolution_ctx).name;
         self.m_cte_table_name.insert(
-            normalize_identifier(&cte.alias.name, &self.name_resolution_ctx).name,
+            normalize_identifier(&cte.alias.name, self.name_resolution_ctx).name,
             table_name.clone(),
         );
         if self
@@ -289,7 +289,7 @@ impl Binder {
             self.ctx.get_current_catalog(),
             database.clone(),
             self.m_cte_table_name.clone(),
-            self.name_resolution_ctx.clone(),
+            self.name_resolution_ctx,
             self.definition_scope.cte_resolution(),
         );
         let mut as_query = cte.query.clone();
@@ -412,7 +412,7 @@ impl VisitorMut for TableNameReplacer {
                 .cte_resolution
                 .may_reference_cte(table.database.is_some())
         {
-            let name = normalize_identifier(&table.table, &self.name_resolution_ctx).name;
+            let name = normalize_identifier(&table.table, self.name_resolution_ctx).name;
             if let Some(new_name) = self.new_name.get(&name) {
                 // In strict mode, retain the CTE name as a source alias instead of
                 // rewriting column qualifiers by name. A `t.n` elsewhere may refer
@@ -478,7 +478,7 @@ impl TableNameReplacer {
     }
 
     fn replace_identifier(&mut self, identifier: &mut Identifier) -> bool {
-        let name = normalize_identifier(identifier, &self.name_resolution_ctx).name;
+        let name = normalize_identifier(identifier, self.name_resolution_ctx).name;
         let Some(new_name) = self.new_name.get(&name) else {
             return false;
         };

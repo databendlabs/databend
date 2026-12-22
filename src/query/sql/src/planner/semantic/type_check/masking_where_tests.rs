@@ -165,11 +165,11 @@ fn where_uses_original_only_for_authorized_base_columns() -> Result<()> {
     let email_expr = ast("v['secret']")?;
     let ast_pool = AstPool::new();
     let mut arena =
-        CoreExprArena::for_adapter(&ast_pool, &adapter, &NameResolutionContext::default())?;
+        CoreExprArena::for_adapter(&ast_pool, &adapter, NameResolutionContext::default())?;
     let email_root = arena.lower_ast_expr(&email_expr)?;
     arena.resolve_names(email_root, &ClauseScope {
         input: &context,
-        name_resolution_ctx: &names,
+        name_resolution_ctx: names,
         order: ExprContext::SelectClause.name_order(),
         aliases: AliasLookup::all(&[]),
         grouping_aliases: AliasLookup::all(&[]),
@@ -184,7 +184,7 @@ fn where_uses_original_only_for_authorized_base_columns() -> Result<()> {
                    originals: &[(SelectItemId, CoreExprId)]|
      -> Result<ScalarExpr> {
         let mut binder =
-            ScalarBinder::with_adapter(context, adapter.clone(), &names, metadata.clone(), aliases);
+            ScalarBinder::with_adapter(context, adapter.clone(), names, metadata.clone(), aliases);
         if is_where {
             binder.set_masking_where_aliases(&arena, originals);
         }

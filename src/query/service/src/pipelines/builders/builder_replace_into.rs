@@ -177,7 +177,7 @@ impl AsyncSource for RawValueSource {
         let worker = RawValueSource {
             data: std::mem::take(&mut self.data),
             ctx: self.ctx.clone(),
-            name_resolution_ctx: self.name_resolution_ctx.clone(),
+            name_resolution_ctx: self.name_resolution_ctx,
             bind_context: self.bind_context.clone(),
             schema: self.schema.clone(),
             metadata: self.metadata.clone(),
@@ -224,7 +224,7 @@ impl FastValuesDecodeFallback for RawValueSource {
                     &exprs,
                     &self.schema,
                     self.ctx.clone(),
-                    &self.name_resolution_ctx,
+                    self.name_resolution_ctx,
                     metadata,
                 )
                 .await?

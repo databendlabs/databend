@@ -30,7 +30,7 @@ fn write_normalized_identifier(
     file: &mut impl Write,
     label: &str,
     ident: &Identifier,
-    context: &NameResolutionContext,
+    context: NameResolutionContext,
 ) -> Result<()> {
     let normalized = context.normalize_identifier(ident);
     let quote = normalized.quote.unwrap_or('-');
@@ -38,7 +38,7 @@ fn write_normalized_identifier(
     Ok(())
 }
 
-fn write_context(file: &mut impl Write, context: &NameResolutionContext) -> Result<()> {
+fn write_context(file: &mut impl Write, context: NameResolutionContext) -> Result<()> {
     writeln!(
         file,
         "context: unquoted_case_sensitive={} quoted_case_sensitive={} deny_column_reference={}",
@@ -75,7 +75,7 @@ fn test_identifier_semantics() -> Result<()> {
         quoted_ident_case_sensitive: false,
         deny_column_reference: false,
     };
-    write_context(&mut file, &case_insensitive_context)?;
+    write_context(&mut file, case_insensitive_context)?;
     let quoted_ident = Identifier {
         span: Default::default(),
         name: "MixedCase".to_string(),
@@ -88,17 +88,12 @@ fn test_identifier_semantics() -> Result<()> {
         quote: None,
         ident_type: Default::default(),
     };
-    write_normalized_identifier(
-        &mut file,
-        "quoted",
-        &quoted_ident,
-        &case_insensitive_context,
-    )?;
+    write_normalized_identifier(&mut file, "quoted", &quoted_ident, case_insensitive_context)?;
     write_normalized_identifier(
         &mut file,
         "unquoted",
         &unquoted_ident,
-        &case_insensitive_context,
+        case_insensitive_context,
     )?;
     writeln!(file)?;
 
@@ -151,7 +146,7 @@ fn test_identifier_semantics() -> Result<()> {
         quoted_ident_case_sensitive: true,
         deny_column_reference: false,
     };
-    write_context(&mut file, &quoted_case_sensitive_context)?;
+    write_context(&mut file, quoted_case_sensitive_context)?;
     let rendered = display_ident(
         "Ж",
         false,
@@ -169,7 +164,7 @@ fn test_identifier_semantics() -> Result<()> {
         &mut file,
         "reparsed_unquoted",
         &reparsed_unquoted,
-        &quoted_case_sensitive_context,
+        quoted_case_sensitive_context,
     )?;
     writeln!(file)?;
 
@@ -225,7 +220,7 @@ impl IdentifierCollector {
 fn resolved_names(
     sql: &str,
     dialect: Dialect,
-    context: &NameResolutionContext,
+    context: NameResolutionContext,
 ) -> Option<Vec<String>> {
     use derive_visitor::Drive;
 
@@ -273,7 +268,7 @@ fn test_resolved_identifier_resolves_back_with_the_same_settings() -> Result<()>
                 // Whether `written` for the name resolves to the name in every template.
                 let resolves = |written: &str| {
                     templates.iter().all(|template| {
-                        let expected = resolved_names(template, Dialect::PostgreSQL, &context)
+                        let expected = resolved_names(template, Dialect::PostgreSQL, context)
                             .unwrap()
                             .into_iter()
                             .map(|n| if n == "zzph" { name.to_string() } else { n })
@@ -282,7 +277,7 @@ fn test_resolved_identifier_resolves_back_with_the_same_settings() -> Result<()>
                         [Dialect::PostgreSQL, Dialect::MySQL]
                             .into_iter()
                             .all(|dialect| {
-                                resolved_names(&sql, dialect, &context).as_ref() == Some(&expected)
+                                resolved_names(&sql, dialect, context).as_ref() == Some(&expected)
                             })
                     })
                 };

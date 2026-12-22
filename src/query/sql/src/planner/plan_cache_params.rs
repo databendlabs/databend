@@ -123,7 +123,7 @@ impl LiteralParams {
     pub(crate) fn extract(
         stmt: &Statement,
         ctx: Arc<dyn TableContext>,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         func_ctx: &FunctionContext,
     ) -> Option<Self> {
         let mut key_stmt = stmt.clone();

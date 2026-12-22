@@ -95,7 +95,7 @@ fn resolve_expr(query_ctx: &Arc<QueryContext>, text: &str) -> Result<ScalarExpr>
     let mut checker = TypeChecker::try_create(
         &mut bind_context,
         query_ctx.clone(),
-        &name_resolution_ctx,
+        name_resolution_ctx,
         metadata,
         &[],
         true,

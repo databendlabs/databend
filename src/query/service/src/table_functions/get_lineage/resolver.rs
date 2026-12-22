@@ -504,13 +504,13 @@ pub(super) fn parse_object_name(
     })?;
     let catalog = table_ref
         .catalog
-        .map(|ident| normalize_identifier(&ident, &resolution).name)
+        .map(|ident| normalize_identifier(&ident, resolution).name)
         .unwrap_or_else(|| ctx.get_current_catalog());
     let database = table_ref
         .database
-        .map(|ident| normalize_identifier(&ident, &resolution).name)
+        .map(|ident| normalize_identifier(&ident, resolution).name)
         .unwrap_or_else(|| ctx.get_current_database());
-    let table = normalize_identifier(&table_ref.table, &resolution).name;
+    let table = normalize_identifier(&table_ref.table, resolution).name;
     Ok((catalog, database, table))
 }
 

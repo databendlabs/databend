@@ -237,7 +237,7 @@ async fn test_aggregate_window_error_restores_type_checker_state() -> Result<()>
     let mut type_checker = TypeChecker::try_create_with_adapter(
         &mut bind_context,
         adapter,
-        &name_resolution_ctx,
+        name_resolution_ctx,
         metadata,
         &[],
     )?;

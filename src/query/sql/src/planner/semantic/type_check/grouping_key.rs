@@ -702,7 +702,7 @@ mod tests {
         let mut checker = TypeChecker::try_create_with_adapter(
             &mut context,
             adapter,
-            &names,
+            names,
             RwLock::new(Metadata::default()).into(),
             &[],
         )?;

@@ -73,7 +73,7 @@ impl BuiltinUDFs {
                                 arg_names.push(
                                     normalize_identifier(
                                         arg_name,
-                                        &NameResolutionContext::default(),
+                                        NameResolutionContext::default(),
                                     )
                                     .name,
                                 );

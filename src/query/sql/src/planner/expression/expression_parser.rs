@@ -237,7 +237,7 @@ pub fn parse_exprs(
         FullTypeCheckAdapter::new(ctx)?,
         table_meta,
         ast_exprs,
-        &names,
+        names,
     )
 }
 
@@ -256,7 +256,7 @@ fn parse_ast_exprs_with_adapter<A: TypeCheckAdapter>(
     adapter: A,
     table_meta: Arc<dyn Table>,
     ast_exprs: Vec<AExpr>,
-    names: &NameResolutionContext,
+    names: NameResolutionContext,
 ) -> Result<Vec<Expr<ColumnBinding>>> {
     let (mut bind_context, metadata) = bind_table(table_meta)?;
     let mut type_checker =
@@ -284,7 +284,7 @@ pub fn parse_to_filters(
     // Storage-level filters drive pruning, so they must be context independent
     // and deterministic.
     let adapter = PersistedTypeCheckAdapter::new(&ctx.get_settings(), ctx.get_function_context()?)?;
-    let exprs = parse_ast_exprs_with_adapter(adapter, table_meta, ast_exprs, &names)?
+    let exprs = parse_ast_exprs_with_adapter(adapter, table_meta, ast_exprs, names)?
         .into_iter()
         .map(|expr| {
             if !expr.is_deterministic(&BUILTIN_FUNCTIONS) {
@@ -330,20 +330,14 @@ pub fn parse_computed_expr(
     let settings = ctx.get_settings();
     let name_resolution_ctx = NameResolutionContext::try_from(settings.as_ref())?;
     let sql_dialect = settings.get_sql_dialect()?;
-    parse_computed_expr_with_table_schema(
-        ctx,
-        &table_schema,
-        sql,
-        &name_resolution_ctx,
-        sql_dialect,
-    )
+    parse_computed_expr_with_table_schema(ctx, &table_schema, sql, name_resolution_ctx, sql_dialect)
 }
 
 fn parse_computed_expr_with_table_schema(
     ctx: Arc<dyn TableContext>,
     table_schema: &TableSchema,
     sql: &str,
-    name_resolution_ctx: &NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
     sql_dialect: Dialect,
 ) -> Result<Expr<ColumnBinding>> {
     let (mut bind_context, metadata) = bind_base_columns_from_schema(table_schema, true);
@@ -390,7 +384,7 @@ pub fn parse_computed_table_field_index_expr(
         ctx,
         table_schema,
         sql,
-        &NameResolutionContext::preserve_identifier_case(),
+        NameResolutionContext::preserve_identifier_case(),
         Dialect::default(),
     )?
     .project_column_ref(|binding| Ok(binding.index.as_field_index()))
@@ -457,7 +451,7 @@ pub fn parse_computed_expr_to_string(
     let mut type_checker = TypeChecker::try_create_with_adapter(
         &mut bind_context,
         adapter,
-        &name_resolution_ctx,
+        name_resolution_ctx,
         metadata,
         &[],
     )?;
@@ -486,7 +480,7 @@ pub fn parse_computed_expr_to_string(
         )));
     }
     let mut ast = ast.clone();
-    let mut normalizer = IdentifierNormalizer::new(&name_resolution_ctx);
+    let mut normalizer = IdentifierNormalizer::new(name_resolution_ctx);
     ast.drive_mut(&mut normalizer);
     Ok(format!("{:#}", ast))
 }
@@ -567,7 +561,7 @@ fn bind_key_exprs<T>(
     let mut checker = TypeChecker::try_create_with_adapter(
         &mut bind_context,
         FullTypeCheckAdapter::new(ctx)?,
-        &names,
+        names,
         metadata,
         &[],
     )?;
@@ -590,7 +584,7 @@ pub fn analyze_cluster_keys(
     ctx: Arc<dyn TableContext>,
     table_meta: Arc<dyn Table>,
     sql: &str,
-    name_resolution_ctx: &NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
 ) -> Result<(String, Vec<Expr<Symbol>>)> {
     let ast_exprs = parse_cluster_key_exprs(sql)?;
     let (mut bind_context, metadata) = bind_table(table_meta)?;
@@ -713,7 +707,7 @@ pub fn validate_stored_ttl_expr(
         ctx,
         &schema,
         &ast,
-        &NameResolutionContext::preserve_identifier_case(),
+        NameResolutionContext::preserve_identifier_case(),
     )?;
     Ok(())
 }

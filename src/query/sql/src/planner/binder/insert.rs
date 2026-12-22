@@ -76,7 +76,7 @@ impl Binder {
             columns
                 .iter()
                 .map(|ident| {
-                    let field_name = &normalize_identifier(ident, &self.name_resolution_ctx).name;
+                    let field_name = &normalize_identifier(ident, self.name_resolution_ctx).name;
                     let (_, field) =
                         Self::try_resolve_field_in_schema(schema, field_name, entity_name)?;
                     if field.computed_expr().is_some() {
@@ -152,7 +152,7 @@ impl Binder {
                             &row,
                             &Arc::new(required_values_schema.clone().into()),
                             self.ctx.clone(),
-                            &self.name_resolution_ctx,
+                            self.name_resolution_ctx,
                             self.metadata.clone(),
                         )
                         .await?;

@@ -75,9 +75,9 @@ impl Binder {
             self.normalize_object_identifier_triple(catalog, database, view);
         let column_names = columns
             .iter()
-            .map(|ident| normalize_identifier(ident, &self.name_resolution_ctx).name)
+            .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name)
             .collect::<Vec<_>>();
-        let mut visitor = ViewRewriter::new(&database, self.name_resolution_ctx.clone());
+        let mut visitor = ViewRewriter::new(&database, self.name_resolution_ctx);
         query.walk_mut(&mut visitor)?;
         let subquery = format!("{}", query);
         let query_plan = if lineage_enabled() {
@@ -197,7 +197,7 @@ impl Binder {
         let catalog_name = match catalog {
             None => self.ctx.get_current_catalog(),
             Some(ident) => {
-                let catalog = normalize_identifier(ident, &self.name_resolution_ctx).name;
+                let catalog = normalize_identifier(ident, self.name_resolution_ctx).name;
                 self.ctx.get_catalog(&catalog).await?;
                 catalog
             }

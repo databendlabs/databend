@@ -31,7 +31,7 @@ use databend_common_expression::Scalar;
 use databend_common_settings::Settings;
 use derive_visitor::VisitorMut;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct NameResolutionContext {
     pub unquoted_ident_case_sensitive: bool,
     pub quoted_ident_case_sensitive: bool,
@@ -55,7 +55,7 @@ impl NameResolutionContext {
 
     /// The names of the parameters of a lambda, normalized as the names that
     /// refer to them in its body are.
-    pub fn normalize_lambda_params(&self, params: &[Identifier]) -> Vec<String> {
+    pub fn normalize_lambda_params(self, params: &[Identifier]) -> Vec<String> {
         params
             .iter()
             .map(|param| self.normalize_identifier(param).name)
@@ -63,12 +63,12 @@ impl NameResolutionContext {
     }
 
     // Rely on identifier normalization preserving quote information.
-    pub fn is_case_sensitive(&self, ident: &Identifier) -> bool {
+    pub fn is_case_sensitive(self, ident: &Identifier) -> bool {
         (ident.is_quoted() && self.quoted_ident_case_sensitive)
             || (!ident.is_quoted() && self.unquoted_ident_case_sensitive)
     }
 
-    pub fn normalize_identifier(&self, ident: &Identifier) -> Identifier {
+    pub fn normalize_identifier(self, ident: &Identifier) -> Identifier {
         if (ident.is_quoted() && self.quoted_ident_case_sensitive)
             || (!ident.is_quoted() && self.unquoted_ident_case_sensitive)
         {
@@ -87,7 +87,7 @@ impl NameResolutionContext {
     /// session settings. Quote only when needed: quoted and unquoted names can
     /// have different case rules.
     pub fn resolved_identifier(
-        &self,
+        self,
         span: Span,
         name: impl Into<String>,
         position: NamePosition,
@@ -110,7 +110,7 @@ impl NameResolutionContext {
         Ok(Identifier::from_name_with_quoted(span, name, quote))
     }
 
-    pub fn not_found_suggest(&self, ident: &Identifier) -> Option<NameResolutionSuggest> {
+    pub fn not_found_suggest(self, ident: &Identifier) -> Option<NameResolutionSuggest> {
         if !ident.name.chars().any(|c| c.is_uppercase()) {
             return None;
         }
@@ -154,14 +154,14 @@ impl TryFrom<&Settings> for NameResolutionContext {
 }
 
 /// Normalize identifier with given `NameResolutionContext`
-pub fn normalize_identifier(ident: &Identifier, context: &NameResolutionContext) -> Identifier {
+pub fn normalize_identifier(ident: &Identifier, context: NameResolutionContext) -> Identifier {
     context.normalize_identifier(ident)
 }
 
 pub fn compare_table_name(
     table_name1: &str,
     table_name2: &str,
-    context: &NameResolutionContext,
+    context: NameResolutionContext,
 ) -> bool {
     if context.unquoted_ident_case_sensitive || !context.quoted_ident_case_sensitive {
         table_name1 == table_name2
@@ -172,13 +172,13 @@ pub fn compare_table_name(
 
 #[derive(VisitorMut)]
 #[visitor(Identifier(enter), MapAccessor)]
-pub struct IdentifierNormalizer<'a> {
-    ctx: &'a NameResolutionContext,
+pub struct IdentifierNormalizer {
+    ctx: NameResolutionContext,
     in_map_accessor: bool,
 }
 
-impl<'a> IdentifierNormalizer<'a> {
-    pub fn new(ctx: &'a NameResolutionContext) -> Self {
+impl IdentifierNormalizer {
+    pub fn new(ctx: NameResolutionContext) -> Self {
         Self {
             ctx,
             in_map_accessor: false,
@@ -208,14 +208,14 @@ impl<'a> IdentifierNormalizer<'a> {
 
 #[derive(VisitorMut)]
 #[visitor(Identifier(enter), MapAccessor(enter))]
-pub struct VariableNormalizer<'a> {
-    pub ctx: &'a NameResolutionContext,
+pub struct VariableNormalizer {
+    pub ctx: NameResolutionContext,
     pub table_ctx: Arc<dyn TableContext>,
     error: Option<ErrorCode>,
 }
 
-impl<'a> VariableNormalizer<'a> {
-    pub fn new(ctx: &'a NameResolutionContext, table_ctx: Arc<dyn TableContext>) -> Self {
+impl VariableNormalizer {
+    pub fn new(ctx: NameResolutionContext, table_ctx: Arc<dyn TableContext>) -> Self {
         Self {
             ctx,
             table_ctx,
@@ -283,12 +283,12 @@ impl<'a> VariableNormalizer<'a> {
 /// Normalize column identifiers for storage without changing JSON path keys.
 #[derive(VisitorMut)]
 #[visitor(ColumnRef(enter))]
-pub struct StoredKeyNormalizer<'a> {
-    ctx: &'a NameResolutionContext,
+pub struct StoredKeyNormalizer {
+    ctx: NameResolutionContext,
 }
 
-impl<'a> StoredKeyNormalizer<'a> {
-    pub fn new(ctx: &'a NameResolutionContext) -> Self {
+impl StoredKeyNormalizer {
+    pub fn new(ctx: NameResolutionContext) -> Self {
         Self { ctx }
     }
 

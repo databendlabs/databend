@@ -67,7 +67,7 @@ impl Binder {
             allowed_values = Some(normalized);
         }
 
-        let name = normalize_identifier(&stmt.name, &self.name_resolution_ctx).name;
+        let name = normalize_identifier(&stmt.name, self.name_resolution_ctx).name;
         let plan = CreateTagPlan {
             tenant: self.ctx.get_tenant(),
             create_option: stmt.create_option.clone().into(),
@@ -86,7 +86,7 @@ impl Binder {
         let plan = DropTagPlan {
             tenant: self.ctx.get_tenant(),
             if_exists: stmt.if_exists,
-            name: normalize_identifier(&stmt.name, &self.name_resolution_ctx).name,
+            name: normalize_identifier(&stmt.name, self.name_resolution_ctx).name,
         };
         Ok(Plan::DropTag(Box::new(plan)))
     }
@@ -166,7 +166,7 @@ impl Binder {
         let mut normalized = Vec::with_capacity(tags.len());
         for tag in tags {
             normalized.push(TagSetPlanItem {
-                name: normalize_identifier(&tag.tag_name, &self.name_resolution_ctx).name,
+                name: normalize_identifier(&tag.tag_name, self.name_resolution_ctx).name,
                 value: tag.tag_value.clone(),
             });
         }
@@ -178,7 +178,7 @@ impl Binder {
         tags: &[Identifier],
     ) -> Vec<String> {
         tags.iter()
-            .map(|tag| normalize_identifier(tag, &self.name_resolution_ctx).name)
+            .map(|tag| normalize_identifier(tag, self.name_resolution_ctx).name)
             .collect()
     }
 
@@ -191,9 +191,9 @@ impl Binder {
             } => {
                 let catalog = catalog
                     .as_ref()
-                    .map(|ident| normalize_identifier(ident, &self.name_resolution_ctx).name)
+                    .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name)
                     .unwrap_or_else(|| self.ctx.get_current_catalog());
-                let database = normalize_identifier(database, &self.name_resolution_ctx).name;
+                let database = normalize_identifier(database, self.name_resolution_ctx).name;
                 Ok(TagSetObject::Database(DatabaseTagSetTarget {
                     if_exists: *if_exists,
                     catalog,
@@ -240,7 +240,7 @@ impl Binder {
                 connection_name,
             } => Ok(TagSetObject::Connection(ConnectionTagSetTarget {
                 if_exists: *if_exists,
-                connection_name: normalize_identifier(connection_name, &self.name_resolution_ctx)
+                connection_name: normalize_identifier(connection_name, self.name_resolution_ctx)
                     .name,
             })),
             AlterObjectTagTarget::View {
@@ -278,7 +278,7 @@ impl Binder {
                 udf_name,
             } => Ok(TagSetObject::UDF(UDFTagSetTarget {
                 if_exists: *if_exists,
-                udf_name: normalize_identifier(udf_name, &self.name_resolution_ctx).name,
+                udf_name: normalize_identifier(udf_name, self.name_resolution_ctx).name,
             })),
             AlterObjectTagTarget::Procedure {
                 if_exists,

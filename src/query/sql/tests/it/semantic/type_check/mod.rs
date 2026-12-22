@@ -352,7 +352,7 @@ fn resolve_type_check_sql_with_aliases(
     let mut type_checker = TypeChecker::try_create_with_adapter(
         bind_context,
         adapter,
-        &name_resolution_ctx,
+        name_resolution_ctx,
         metadata,
         aliases,
     )?;
