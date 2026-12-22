@@ -70,10 +70,20 @@ impl CrossJoinProbe {
         }
     }
 
+    /// Bytes per row without those of other rows: a filtered chunk may share large buffers.
+    fn row_bytes(chunk: &DataBlock) -> usize {
+        let columns = chunk.columns().iter();
+        let bytes: usize = columns
+            .map(|column| column.memory_size_with_options(true))
+            .sum();
+        bytes.div_ceil(chunk.num_rows()).max(1)
+    }
+
     /// The rows of a chunk that fill a window, by count or by bytes.
     fn full_window_rows(&self, chunk: &DataBlock, max_block_size: usize) -> usize {
-        let row_bytes = chunk.memory_size().div_ceil(chunk.num_rows()).max(1);
-        max_block_size.min(self.max_window_bytes / row_bytes).max(1)
+        max_block_size
+            .min(self.max_window_bytes / Self::row_bytes(chunk))
+            .max(1)
     }
 
     fn skip_empty_chunks(&mut self, build_blocks: &[DataBlock]) -> Result<()> {
@@ -122,7 +132,7 @@ impl CrossJoinProbe {
             let rows = (count - indices.num_rows())
                 .min(build.num_rows() - self.build_row_index)
                 .min(self.full_window_rows(build, max_block_size));
-            bytes += rows * build.memory_size().div_ceil(build.num_rows());
+            bytes += rows * Self::row_bytes(build);
             // Both conversions fit: the window has <= u32::MAX rows and
             // every registered block is a nonempty slice within that window.
             let index = u32::try_from(blocks.block_rows().len()).unwrap();
@@ -427,7 +437,11 @@ mod tests {
             assert!(string_buffers(window).contains(&source));
         }
 
-        let build = (0..100).map(|_| chunk(10)).collect::<Vec<_>>();
+        // These chunks share the buffers of all 1000 rows, as after a filter.
+        let source = chunk(1000);
+        let build = (0..100)
+            .map(|index| source.slice(index * 10..(index + 1) * 10))
+            .collect::<Vec<_>>();
         let windows = windows(&build)?;
         assert_eq!(windows.iter().map(|w| w.num_rows()).sum::<usize>(), 1000);
         assert!(windows.len() < 20);
