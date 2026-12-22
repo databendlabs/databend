@@ -34,6 +34,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_script::Client;
 use databend_common_script::Executor;
+use databend_common_script::NameValue;
 use databend_common_script::compile;
 use databend_common_script::ir::ColumnAccess;
 use goldenfile::Mint;
@@ -386,6 +387,47 @@ fn test_script() {
             RETURN y;
         "#,
     );
+    // Nested SQL names that older versions read as values of the script are
+    // passed to the planner, which reads them as the values only where SQL
+    // names nothing by them.
+    run_script(
+        file,
+        r#"
+            LET id := 1;
+            LET y := (SELECT number FROM numbers(3) WHERE number = id);
+            RETURN y;
+        "#,
+    );
+    run_script(
+        file,
+        r#"
+            LET x RESULTSET := SELECT * FROM numbers(3);
+            FOR r IN x DO
+                LET y := (SELECT number FROM numbers(3) AS t WHERE t.number = r.number + 1);
+                RETURN y;
+            END FOR;
+        "#,
+    );
+    // A row variable whose row has no such column leaves the name to SQL.
+    run_script(
+        file,
+        r#"
+            LET x RESULTSET := SELECT * FROM numbers(3);
+            FOR r IN x DO
+                LET y := (SELECT t.number FROM numbers(3) AS t WHERE t.number = r.missing);
+                RETURN y;
+            END FOR;
+        "#,
+    );
+    // LIMIT and OFFSET read no column: a bare name there is the variable.
+    run_script(
+        file,
+        r#"
+            LET n := 2;
+            LET y := (SELECT count(*) FROM (SELECT number FROM numbers(3) LIMIT n OFFSET n));
+            RETURN y;
+        "#,
+    );
     run_script(
         file,
         r#"
@@ -459,40 +501,6 @@ fn test_script_error() {
         file,
         r#"
             LET x := (SELECT :missing);
-        "#,
-    );
-    // Nested SQL names that older versions resolved to script variables must
-    // not silently resolve to columns.
-    run_script(
-        file,
-        r#"
-            LET id := 1;
-            LET y := (SELECT number FROM numbers(3) WHERE number = id);
-        "#,
-    );
-    run_script(
-        file,
-        r#"
-            LET number := 1;
-            LET y := (SELECT t.number FROM numbers(3) AS t WHERE t.number = number);
-        "#,
-    );
-    run_script(
-        file,
-        r#"
-            LET x RESULTSET := SELECT * FROM numbers(3);
-            FOR r IN x DO
-                LET y := (SELECT r.number FROM numbers(3) AS r WHERE r.number = 1);
-            END FOR;
-        "#,
-    );
-    run_script(
-        file,
-        r#"
-            LET x RESULTSET := SELECT * FROM numbers(3);
-            FOR r IN x DO
-                LET y := (SELECT number FROM numbers(3) AS t WHERE t.number = r.number);
-            END FOR;
         "#,
     );
     run_script(
@@ -611,6 +619,22 @@ fn mock_client() -> MockClient {
         )
         .response_when(
             "SELECT (SELECT t.number FROM numbers(3) AS t WHERE t.number = 1)",
+            MockSet::unnamed(vec![vec![Literal::UInt64(1)]]),
+        )
+        .response_when(
+            "SELECT (SELECT number FROM numbers(3) WHERE number = id) NAMES [id = 1]",
+            MockSet::unnamed(vec![vec![Literal::UInt64(1)]]),
+        )
+        .response_when(
+            "SELECT (SELECT number FROM numbers(3) AS t WHERE t.number = r.number + 1) NAMES [r.number = 0]",
+            MockSet::unnamed(vec![vec![Literal::UInt64(1)]]),
+        )
+        .response_when(
+            "SELECT (SELECT t.number FROM numbers(3) AS t WHERE t.number = r.missing)",
+            MockSet::unnamed(vec![vec![Literal::UInt64(1)]]),
+        )
+        .response_when(
+            "SELECT (SELECT COUNT(*) FROM (SELECT number FROM numbers(3) LIMIT 2 OFFSET 2))",
             MockSet::unnamed(vec![vec![Literal::UInt64(1)]]),
         )
         .response_when(
@@ -793,20 +817,30 @@ impl Client for MockClient {
         Ok(false)
     }
 
-    async fn query(&self, query: &str) -> Result<Self::Set> {
-        if let Some(block) = self.responses.get(query) {
-            self.query_log
-                .lock()
-                .unwrap()
-                .push((query.to_string(), block.clone()));
+    async fn query(&self, query: &str, names: Vec<NameValue>) -> Result<Self::Set> {
+        let logged = if names.is_empty() {
+            query.to_string()
+        } else {
+            let names = names
+                .iter()
+                .map(|name| match &name.table {
+                    Some(table) => format!("{table}.{} = {}", name.column, name.value),
+                    None => format!("{} = {}", name.column, name.value),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{query} NAMES [{names}]")
+        };
+        if let Some(block) = self.responses.get(&logged) {
+            self.query_log.lock().unwrap().push((logged, block.clone()));
             return Ok(block.clone());
         }
 
-        if let Some(err) = self.throw_errors.get(query) {
+        if let Some(err) = self.throw_errors.get(&logged) {
             return Err(err.clone());
         }
 
-        panic!("response to query is not defined: {query}")
+        panic!("response to query is not defined: {logged}")
     }
 
     fn var_to_ast(&self, scalar: &Self::Var) -> Result<Expr> {
@@ -820,7 +854,11 @@ impl Client for MockClient {
         let var = match col {
             ColumnAccess::Position(col) => set.data[row][*col].clone(),
             ColumnAccess::Name(name) => {
-                let col = set.column_names.iter().position(|x| x == name).unwrap();
+                let Some(col) = set.column_names.iter().position(|x| x == name) else {
+                    return Err(ErrorCode::ScriptExecutionError(format!(
+                        "cannot find column with name {name}"
+                    )));
+                };
                 set.data[row][col].clone()
             }
         };

@@ -31,10 +31,13 @@ use databend_common_expression::display::scalar_ref_to_string;
 use databend_common_meta_app::principal::SENSITIVE_SYSTEM_RESOURCE;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_script::Client;
+use databend_common_script::NameValue;
 use databend_common_script::ir::ColumnAccess;
+use databend_common_sql::DefinitionScope;
 use databend_common_sql::Metadata;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Planner;
+use databend_common_sql::ScriptName;
 use databend_common_version::BUILD_INFO;
 use futures_util::TryStreamExt;
 use itertools::Itertools;
@@ -167,7 +170,11 @@ impl Client for ScriptClient {
     type Var = Scalar;
     type Set = QueryResult;
 
-    async fn query(&self, query: &str) -> databend_common_exception::Result<Self::Set> {
+    async fn query(
+        &self,
+        query: &str,
+        names: Vec<NameValue>,
+    ) -> databend_common_exception::Result<Self::Set> {
         // Note: we can't use `QueryContext::create_from`, which does not create a new query.
         // It clones the outer QueryContext and, crucially, shares the same QueryContextShared that the HTTP query engine is already using for the top‑level EXECUTE IMMEDIATE. That shared state contains the running executor and the HTTP PageManager (see HttpQuery::try_create and ExecuteState::pull_and_send). When the RETURN TABLE sub‑query is executed with that shared context, its batches are published straight into the HTTP response queue as if they were the final query result. The HTTP handler drains those pages immediately, so by the time the script engine tries to build the ReturnValue::Set, blocks is empty and the returned table has zero rows. Running the same SELECT outside of the script still works because that query isn’t executed inside an already running HTTP context.
         // Each script statement is a new query, but must plan against the parent's cluster.
@@ -182,7 +189,16 @@ impl Client for ScriptClient {
             ctx.attach_lineage_origin(Self::nested_lineage_origin(&self.ctx));
         }
 
-        let mut planner = Planner::new(ctx.clone());
+        let names = names
+            .into_iter()
+            .map(|name| ScriptName {
+                table: name.table,
+                column: name.column,
+                value: name.value,
+            })
+            .collect();
+        let mut planner =
+            Planner::new(ctx.clone()).with_definition_scope(DefinitionScope::script(names));
         let extras = planner.parse_sql(query)?;
         auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
         let plan = planner.plan_stmt(&extras.statement, false).await?;

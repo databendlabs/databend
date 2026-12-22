@@ -157,7 +157,18 @@ impl Display for ColumnAccess {
 
 impl Display for StatementTemplate {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.stmt)
+        write!(f, "{}", self.stmt)?;
+        if !self.names.is_empty() {
+            write!(f, " NAMES [")?;
+            for (i, name) in self.names.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{name}")?;
+            }
+            write!(f, "]")?;
+        }
+        Ok(())
     }
 }
 
@@ -165,11 +176,60 @@ impl Display for StatementTemplate {
 pub struct StatementTemplate {
     pub span: Span,
     pub stmt: Statement,
+    /// The names that the nested SQL of the statement may write for values of
+    /// the script, see `ScriptName`.
+    pub names: Vec<ScriptName>,
+}
+
+/// A name that nested SQL in an expression of a script may write for a value
+/// of the script, as versions before SQL name resolution applied to nested
+/// SQL read it: a bare name for a variable, or `r.col` for a column of the
+/// current row of the row variable `r`. The planner reads the name as the
+/// value where SQL names nothing by it, and rejects it where SQL names
+/// something too, so no such statement changes its meaning silently.
+#[derive(Debug, Clone)]
+pub struct ScriptName {
+    /// The row variable of `r.col`, or `None` for a bare name.
+    pub table: Option<String>,
+    pub column: String,
+    pub value: ScriptNameValue,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScriptNameValue {
+    Var(VarRef),
+    /// The column of the current row of a row variable.
+    Column {
+        iter: IterRef,
+        column: ColumnAccess,
+    },
+}
+
+impl Display for ScriptName {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(table) = &self.table {
+            write!(f, "{table}.")?;
+        }
+        write!(f, "{} = ", self.column)?;
+        match &self.value {
+            ScriptNameValue::Var(var) => write!(f, "{var}"),
+            ScriptNameValue::Column { iter, column } => write!(f, "{iter}.{column}"),
+        }
+    }
 }
 
 impl StatementTemplate {
     pub fn new(span: Span, stmt: Statement) -> Self {
-        StatementTemplate { span, stmt }
+        StatementTemplate {
+            span,
+            stmt,
+            names: vec![],
+        }
+    }
+
+    pub fn with_names(mut self, names: Vec<ScriptName>) -> Self {
+        self.names = names;
+        self
     }
 
     /// The statement with the values of its variables in place. `unquoted_ident_case_sensitive`

@@ -296,7 +296,9 @@ $$;
 ----
 1
 
-query error `id` is ambiguous in a subquery
+# A bare name of a variable in a subquery that SQL names nothing by is the
+# variable, as before SQL name resolution applied to nested SQL.
+query I
 EXECUTE IMMEDIATE $$
 BEGIN
     LET id := 1;
@@ -304,6 +306,8 @@ BEGIN
     RETURN y;
 END;
 $$;
+----
+1
 
 query error `number` is ambiguous in a subquery
 EXECUTE IMMEDIATE $$
@@ -324,6 +328,126 @@ END;
 $$;
 ----
 2
+
+# `r.col` of a row variable that SQL names nothing by is the column of the
+# current row.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET rs RESULTSET := SELECT number + 1 AS n FROM numbers(3);
+    LET total := 0;
+    FOR r IN rs DO
+        LET c := (SELECT count(*) FROM numbers(10) AS t WHERE t.number < r.n);
+        total := total + c;
+    END FOR;
+    RETURN total;
+END;
+$$;
+----
+6
+
+query error `k` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 2;
+    LET y := (SELECT number AS k FROM numbers(3) ORDER BY k LIMIT 1);
+    RETURN y;
+END;
+$$;
+
+query error `x` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 2;
+    LET y := (SELECT array_transform([1, 2], x -> x + 1));
+    RETURN y;
+END;
+$$;
+
+# A variable in a grouping key is the key a SELECT item writes the same way.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET m := 3;
+    LET y := (SELECT count(*) FROM (SELECT number % m AS g, count(*) FROM numbers(10) GROUP BY number % m));
+    RETURN y;
+END;
+$$;
+----
+3
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET m := 4;
+    LET y := (SELECT count(DISTINCT number % m) FROM numbers(10));
+    RETURN y;
+END;
+$$;
+----
+4
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 3;
+    LET y := (SELECT count(*) FROM numbers(n));
+    RETURN y;
+END;
+$$;
+----
+3
+
+# LIMIT and OFFSET read no column.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 2;
+    LET y := (SELECT sum(number) FROM (SELECT number FROM numbers(10) ORDER BY number LIMIT n OFFSET n));
+    RETURN y;
+END;
+$$;
+----
+5
+
+# The text of a view writes no script name.
+statement ok
+CREATE OR REPLACE TABLE t_script_names(id INT, v INT);
+
+statement ok
+INSERT INTO t_script_names (id, v) VALUES (1, 10), (2, 20);
+
+statement ok
+CREATE OR REPLACE VIEW v_script_names AS SELECT id FROM t_script_names;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT count(*) FROM v_script_names);
+    RETURN y;
+END;
+$$;
+----
+2
+
+statement ok
+ALTER TABLE t_script_names DROP COLUMN id;
+
+query error doesn't exist
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT count(*) FROM v_script_names);
+    RETURN y;
+END;
+$$;
+
+statement ok
+DROP VIEW v_script_names;
+
+statement ok
+DROP TABLE t_script_names;
 
 query error `fallback` is not defined
 EXECUTE IMMEDIATE $$

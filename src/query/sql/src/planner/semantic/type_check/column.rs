@@ -166,7 +166,13 @@ where A: TypeCheckAdapter
                     }
                     let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
                     let expr = parse_expr(&sql_tokens, self.dialect)?;
-                    return self.resolve(&expr);
+                    // The expression is no text of the statement: it writes
+                    // no script name.
+                    let scope = self.bind_context.definition_scope.without_script_names();
+                    let scope = std::mem::replace(&mut self.bind_context.definition_scope, scope);
+                    let result = self.resolve(&expr);
+                    self.bind_context.definition_scope = scope;
+                    return result;
                 } else {
                     // The column is masked if it is a base column of a table
                     // that attaches a policy to it, identified by its symbol,

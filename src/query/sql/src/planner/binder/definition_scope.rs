@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::Identifier;
 use databend_storages_common_table_meta::table::stored_query_namespace;
 
 /// How a table name is matched against the CTEs in scope.
@@ -36,17 +39,46 @@ impl CteResolution {
     }
 }
 
-/// Where the SQL being bound was written: an ordinary statement, or a stored
-/// definition (view, dynamic table, ...) that must bind as it did when created,
-/// independently of the session that reads it.
+/// Where the SQL being bound was written: an ordinary statement, a statement
+/// of a script, or a stored definition (view, dynamic table, ...) that must bind
+/// as it did when created, independently of the session that reads it.
 ///
 /// Constructors only produce the valid combinations: a stored namespace always
-/// comes with [`CteResolution::UnqualifiedOnly`].
+/// comes with [`CteResolution::UnqualifiedOnly`], and only a statement of a
+/// script has script names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefinitionScope {
     namespace: Option<(String, String)>,
     cte_resolution: CteResolution,
+    script_names: Option<ScriptNames>,
 }
+
+/// A name that a statement of a script may write for a value of the script,
+/// as versions before SQL name resolution applied to nested SQL read it: a
+/// bare name for a variable, or `r.col` for a column of the current row of the
+/// row variable `r`. The name stands for the value only where SQL names
+/// nothing by it, and is ambiguous where SQL names something too.
+#[derive(Clone, Debug)]
+pub struct ScriptName {
+    /// The row variable of `r.col`, or `None` for a bare name.
+    pub table: Option<String>,
+    pub column: String,
+    /// The value, as the script writes it for `:var`.
+    pub value: Expr,
+}
+
+/// The script names of a statement. Two are equal if they are those of one
+/// statement, which its scope is cloned with.
+#[derive(Clone, Debug)]
+struct ScriptNames(Arc<[ScriptName]>);
+
+impl PartialEq for ScriptNames {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ScriptNames {}
 
 impl DefinitionScope {
     /// Ordinary SQL: unqualified tables resolve in the session's catalog and database.
@@ -54,11 +86,21 @@ impl DefinitionScope {
         Self::default()
     }
 
+    /// A statement of a script that writes `names`, see [`ScriptName`]. Its
+    /// tables resolve as in the session.
+    pub fn script(names: Vec<ScriptName>) -> Self {
+        DefinitionScope {
+            script_names: (!names.is_empty()).then(|| ScriptNames(names.into())),
+            ..Self::session()
+        }
+    }
+
     /// SQL written in `catalog.database`, e.g. a definition being created.
     pub fn in_namespace(catalog: String, database: String) -> Self {
         DefinitionScope {
             namespace: Some((catalog, database)),
             cte_resolution: CteResolution::UnqualifiedOnly,
+            script_names: None,
         }
     }
 
@@ -74,6 +116,7 @@ impl DefinitionScope {
             None => DefinitionScope {
                 namespace: None,
                 cte_resolution: CteResolution::IgnoreQualifier,
+                script_names: None,
             },
         }
     }
@@ -87,8 +130,38 @@ impl DefinitionScope {
         self.cte_resolution
     }
 
+    /// The value that the column reference `table.column`, or `column` if
+    /// unqualified, stands for if SQL names nothing by it, see [`ScriptName`].
+    /// Names compare as the script wrote them.
+    pub(crate) fn script_name(
+        &self,
+        table: Option<&Identifier>,
+        column: &Identifier,
+    ) -> Option<&Expr> {
+        self.script_names
+            .as_ref()?
+            .0
+            .iter()
+            .find(|name| {
+                name.table.as_deref() == table.map(|table| table.name.as_str())
+                    && name.column == column.name
+            })
+            .map(|name| &name.value)
+    }
+
+    /// The scope of SQL that is no text of the statement although it binds in
+    /// it, such as the expression of a virtual computed column: it writes no
+    /// script name.
+    pub(crate) fn without_script_names(&self) -> Self {
+        DefinitionScope {
+            script_names: None,
+            ..self.clone()
+        }
+    }
+
     /// Whether identical SQL text binds as it would in the session. Caches keyed by
-    /// SQL text and session state are only valid in that case.
+    /// SQL text and session state are only valid in that case: the values of script
+    /// names are no part of the text.
     pub fn is_session(&self) -> bool {
         *self == Self::session()
     }

@@ -38,6 +38,7 @@ pub use binder::CteResolution;
 pub use binder::DefaultExprBinder;
 pub use binder::DefinitionScope;
 pub use binder::ScalarBinder;
+pub use binder::ScriptName;
 pub use binder::SelectBuilder;
 pub use binder::Visibility;
 pub use binder::is_session_independent_default;

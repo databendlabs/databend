@@ -21,4 +21,5 @@ pub use compiler::compile_block;
 mod executor;
 pub use executor::Client;
 pub use executor::Executor;
+pub use executor::NameValue;
 pub use executor::ReturnValue;

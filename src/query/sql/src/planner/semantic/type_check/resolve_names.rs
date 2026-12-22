@@ -38,7 +38,9 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
+use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
+use databend_common_ast::span::merge_span;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use smallvec::SmallVec;
@@ -280,6 +282,14 @@ impl<'a> CoreExprArena<'a> {
                 column, resolved, ..
             } => {
                 let column = *column;
+                if let Some(value) = resolver.script_name(column) {
+                    // A node may be a child of several nodes of one expression;
+                    // it resolves once.
+                    if resolved.is_none() {
+                        self.resolve_script_name(resolver, id, column, value);
+                    }
+                    return;
+                }
                 let result = resolver.resolve_reference(column);
                 // A node may be a child of several nodes of one expression; it
                 // is in one scope, so it resolves once.
@@ -436,6 +446,36 @@ impl<'a> CoreExprArena<'a> {
         self.resolve_window(resolver, id);
     }
 
+    /// Resolve the column reference `column` at `id`, a name that the
+    /// statement of a script may write for `value`, see `ScriptName`: if SQL
+    /// names nothing by it, the reference is the value, as if the statement
+    /// wrote `:var`; if SQL names something too, it is ambiguous.
+    fn resolve_script_name(
+        &mut self,
+        resolver: &mut Resolver<'_>,
+        id: CoreExprId,
+        column: &'a ColumnRef,
+        value: Expr,
+    ) {
+        let result = match resolver.try_resolve_reference(column) {
+            Ok(None) => match self.lower_ast_expr(self.ast_pool().alloc(value)) {
+                Ok(value) => {
+                    // Later passes see the value where the name was written.
+                    self.nodes.swap(id.index, value.index);
+                    self.resolve_node(resolver, id);
+                    return;
+                }
+                Err(err) => Err(err),
+            },
+            Ok(Some(_)) => Err(ambiguous_script_name(column)),
+            Err(err) => Err(err),
+        };
+        self.record_name_env(resolver, id);
+        if let CoreExpr::ColumnRef { resolved, .. } = self.get_mut(id) {
+            *resolved = Some(Box::new(result));
+        }
+    }
+
     /// Record where the node at `id` is written, see `NameEnv`.
     fn record_name_env(&mut self, resolver: &Resolver<'_>, id: CoreExprId) {
         let env = resolver.name_env();
@@ -477,6 +517,26 @@ fn undefined_name(column: &ColumnRef, span: databend_common_ast::Span) -> ErrorC
     ErrorCode::SemanticError(format!("column {column} doesn't exist")).set_span(span)
 }
 
+/// The error for the script name `column` that SQL names something by too,
+/// see `ScriptName`.
+fn ambiguous_script_name(column: &ColumnRef) -> ErrorCode {
+    let ColumnID::Name(ident) = &column.column else {
+        return ErrorCode::Internal(format!("{column} is no script name"));
+    };
+    match &column.table {
+        None => ErrorCode::SemanticError(format!(
+            "`{ident}` is ambiguous in a subquery: use `:{ident}` for the script variable, \
+             or qualify the column with its table name"
+        ))
+        .set_span(ident.span),
+        Some(table) => ErrorCode::SemanticError(format!(
+            "`{table}.{ident}` is ambiguous in a subquery: assign `{table}.{ident}` to a \
+             variable and use it as `:var`, or use a table alias other than `{table}`"
+        ))
+        .set_span(merge_span(table.span, ident.span)),
+    }
+}
+
 /// The expressions of a window specification written in place.
 fn window_exprs(window: &CoreWindow<'_>) -> SmallVec<[CoreExprId; 4]> {
     match window {
@@ -492,6 +552,61 @@ fn window_exprs(window: &CoreWindow<'_>) -> SmallVec<[CoreExprId; 4]> {
 }
 
 impl<'s> Resolver<'s> {
+    /// The value that the column reference `column` stands for if SQL names
+    /// nothing by it, where the statement of a script writes it, see
+    /// `ScriptName`. The body of a definition is no text of the statement.
+    fn script_name(&self, column: &ColumnRef) -> Option<Expr> {
+        let Namespace::Query(scope) = self.namespace else {
+            return None;
+        };
+        let ColumnRef {
+            database: None,
+            table,
+            column: ColumnID::Name(ident),
+        } = column
+        else {
+            return None;
+        };
+        scope
+            .input
+            .definition_scope
+            .script_name(table.as_ref(), ident)
+            .cloned()
+    }
+
+    /// What the script name `column` refers to in SQL where the resolver is,
+    /// as `resolve_reference` resolves it, or `None` if it refers to nothing.
+    fn try_resolve_reference(&mut self, column: &ColumnRef) -> Result<Option<ResolvedRef>> {
+        let (Namespace::Query(scope), ColumnID::Name(ident)) = (self.namespace, &column.column)
+        else {
+            return self.resolve_reference(column).map(Some);
+        };
+        let names = self.name_resolution_ctx;
+        let database = column
+            .database
+            .as_ref()
+            .map(|ident| normalize_identifier(ident, names).name);
+        let table = column
+            .table
+            .as_ref()
+            .map(|ident| normalize_identifier(ident, names).name);
+        let name = normalize_identifier(ident, names);
+        if database.is_none()
+            && table.is_none()
+            && self.lambda_params.iter().flatten().any(|p| *p == name.name)
+        {
+            return Ok(Some(ResolvedRef::LambdaParam(name.name)));
+        }
+        scope.input.try_resolve_name_in(
+            self.order,
+            database.as_deref(),
+            table.as_deref(),
+            &name,
+            self.aliases,
+            names,
+        )
+    }
+
     /// What `column` refers to where the resolver is. An unqualified name
     /// is a lambda parameter before it is anything else; other names come
     /// from the namespace of the resolver.

@@ -955,6 +955,35 @@ impl BindContext {
         Self::finish_resolve_name(column, result)
     }
 
+    /// What the name refers to, as `resolve_name_in` resolves it, or `None`
+    /// if it refers to nothing: there is no column of the name, and where no
+    /// column may be referred to, no name refers to one.
+    pub(crate) fn try_resolve_name_in(
+        &self,
+        order: NameOrder,
+        database: Option<&str>,
+        table: Option<&str>,
+        column: &Identifier,
+        available_aliases: AliasLookup<'_>,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> Result<Option<ResolvedRef>> {
+        if name_resolution_ctx.deny_column_reference {
+            return Ok(None);
+        }
+        let result = self.resolve_name_candidates(
+            order,
+            database,
+            table,
+            column,
+            available_aliases,
+            name_resolution_ctx,
+        )?;
+        if result.is_empty() {
+            return Ok(None);
+        }
+        Self::finish_resolve_name(column, result).map(Some)
+    }
+
     fn resolve_name_candidates(
         &self,
         order: NameOrder,
