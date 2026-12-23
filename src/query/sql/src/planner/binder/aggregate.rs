@@ -218,8 +218,8 @@ impl ExpandedGroup {
             .chain(sets.into_iter().flatten().flatten())
     }
 
-    /// Make an item that a script name stands for an integer at, see
-    /// `ScriptName`, the position in the SELECT list that the integer written
+    /// Make an item that a script variable reference stands for an integer at, see
+    /// `ScriptVarRef`, the position in the SELECT list that the integer written
     /// there is. Read once names of `arena` are resolved, after the items were
     /// lowered; an integer written as such is a position from the start, and
     /// any other expression, `+0` too, is no position.

@@ -50,8 +50,8 @@ use crate::ir::IterRef;
 use crate::ir::LabelRef;
 use crate::ir::Ref;
 use crate::ir::ScriptIR;
-use crate::ir::ScriptName;
-use crate::ir::ScriptNameValue;
+use crate::ir::ScriptVarRef;
+use crate::ir::ScriptVarSource;
 use crate::ir::SetRef;
 use crate::ir::StatementTemplate;
 use crate::ir::VarRef;
@@ -408,7 +408,8 @@ impl Compiler {
             offset: None,
             ignore_result: false,
         }));
-        let stmt = StatementTemplate::new(expr.whole_span(), select_stmt).with_names(names);
+        let stmt =
+            StatementTemplate::new(expr.whole_span(), select_stmt).with_script_var_refs(names);
         let set_ref = SetRef::new_internal(expr.span(), "expr_result", &mut self.ref_allocator);
         output.push(ScriptIR::Query {
             stmt,
@@ -509,7 +510,7 @@ impl Compiler {
             offset: None,
             ignore_result: false,
         }));
-        let stmt = StatementTemplate::new(variable.span, select_stmt).with_names(names);
+        let stmt = StatementTemplate::new(variable.span, select_stmt).with_script_var_refs(names);
         let to_set = SetRef::new_internal(variable.span, "for_index_set", &mut self.ref_allocator);
         output.push(ScriptIR::Query {
             stmt,
@@ -870,10 +871,10 @@ impl Compiler {
     }
 
     /// The name that the column reference `expr` in nested SQL may write for
-    /// a value of the script, see `ScriptName`: a bare name of a scalar
+    /// a value of the script, see `ScriptVarRef`: a bare name of a scalar
     /// variable, or `r.col` of a row variable `r`. A name written as
     /// `IDENTIFIER(:v)` is none.
-    fn script_name(&self, expr: &Expr) -> Option<ScriptName> {
+    fn script_var_ref(&self, expr: &Expr) -> Option<ScriptVarRef> {
         let Expr::ColumnRef {
             column:
                 ColumnRef {
@@ -893,18 +894,18 @@ impl Compiler {
 
         let value = match table {
             None => match self.lookup_ref(column) {
-                Ok(RefItem::Var(var)) => ScriptNameValue::Var(var),
+                Ok(RefItem::Var(var)) => ScriptVarSource::Var(var),
                 _ => return None,
             },
             Some(table) => match self.lookup_ref(table) {
-                Ok(RefItem::Iter(iter)) => ScriptNameValue::Column {
+                Ok(RefItem::Iter(iter)) => ScriptVarSource::Column {
                     iter,
                     column: ColumnAccess::Name(self.normalize_ident(column).0),
                 },
                 _ => return None,
             },
         };
-        Some(ScriptName {
+        Some(ScriptVarRef {
             table: table.as_ref().map(|table| table.name.clone()),
             column: column.name.clone(),
             value,
@@ -1111,13 +1112,13 @@ impl Compiler {
     }
 
     /// Quote `expr` of a script: its names are variables, and those of its
-    /// nested SQL are SQL names, but for the script names it returns too, see
-    /// `ScriptName`.
-    fn quote_expr(&mut self, expr: &Expr) -> Result<(Vec<ScriptIR>, Expr, Vec<ScriptName>)> {
+    /// nested SQL are SQL names, but for the script variable references it returns too, see
+    /// `ScriptVarRef`.
+    fn quote_expr(&mut self, expr: &Expr) -> Result<(Vec<ScriptIR>, Expr, Vec<ScriptVarRef>)> {
         struct QuoteVisitor<'a> {
             compiler: &'a mut Compiler,
             output: Vec<ScriptIR>,
-            names: Vec<ScriptName>,
+            script_var_refs: Vec<ScriptVarRef>,
             query_depth: usize,
         }
 
@@ -1142,15 +1143,15 @@ impl Compiler {
                     // that older versions read as a value of the script is a script
                     // name, which the planner reads as the value if SQL names nothing
                     // by it.
-                    if let Some(name) = self.compiler.script_name(expr) {
+                    if let Some(name) = self.compiler.script_var_ref(expr) {
                         if !self
-                            .names
+                            .script_var_refs
                             .iter()
                             .any(|n| n.table == name.table && n.column == name.column)
                         {
-                            self.names.push(name);
+                            self.script_var_refs.push(name);
                         }
-                        mark_script_name(expr);
+                        mark_script_var_ref(expr);
                     }
                     self.compiler.rewrite_sql_hole_expr(expr)?;
                     return Ok(VisitControl::Continue);
@@ -1234,12 +1235,12 @@ impl Compiler {
         let mut visitor = QuoteVisitor {
             compiler: self,
             output: vec![],
-            names: vec![],
+            script_var_refs: vec![],
             query_depth: 0,
         };
         expr.walk_mut(&mut visitor)?;
 
-        Ok((visitor.output, expr, visitor.names))
+        Ok((visitor.output, expr, visitor.script_var_refs))
     }
 }
 
@@ -1341,10 +1342,10 @@ fn wrap_is_true(expr: Expr) -> Expr {
     }
 }
 
-/// Mark the column reference `expr` as a script name, see `ScriptName`: the
+/// Mark the column reference `expr` as a script variable reference, see `ScriptVarRef`: the
 /// planner reads only a marked name as one, never a name of the same spelling
 /// that the statement writes otherwise, such as with `IDENTIFIER(:v)`.
-fn mark_script_name(expr: &mut Expr) {
+fn mark_script_var_ref(expr: &mut Expr) {
     if let Expr::ColumnRef {
         column: ColumnRef {
             column: ColumnID::Name(column),
@@ -1353,6 +1354,6 @@ fn mark_script_name(expr: &mut Expr) {
         ..
     } = expr
     {
-        column.ident_type = IdentifierType::ScriptName;
+        column.ident_type = IdentifierType::ScriptVarRef;
     }
 }

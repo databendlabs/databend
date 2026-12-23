@@ -143,10 +143,10 @@ pub struct CoreExprArena<'a> {
     pub(super) aggregate_function_registry: &'static AggregateRegistry,
     /// How identifiers are normalized, for the parameters of lambdas.
     name_resolution_ctx: NameResolutionContext,
-    /// The calls that a script name lowered to where a literal lowers to
+    /// The calls that a script variable reference lowered to where a literal lowers to
     /// another node, a LIKE pattern or a key in brackets, see
     /// `CoreExprArena::lower_script_values`.
-    script_name_calls: Vec<CoreExprId>,
+    script_var_ref_calls: Vec<CoreExprId>,
 }
 
 enum CoreExpr<'a> {

@@ -69,8 +69,8 @@ impl Binder {
         let settings = self.ctx.get_settings();
         let default_nulls_first = settings.get_nulls_first();
 
-        // An integer is a position, also where a script name written as the
-        // item stands for one, see `ScriptName`, which the item is once its
+        // An integer is a position, also where a script variable reference written as the
+        // item stands for one, see `ScriptVarRef`, which the item is once its
         // names are resolved. Any other expression, `+1` too, is no position.
         let position_of = |position, order: &OrderByExpr| match &order.expr {
             Expr::Literal {

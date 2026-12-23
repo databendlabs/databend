@@ -40,7 +40,7 @@ use super::CoreExprArena;
 use super::CoreExprArgs;
 use super::CoreExprId;
 use super::TypeChecker;
-use super::core_expr::is_script_name;
+use super::core_expr::is_script_var_ref;
 use crate::BaseTableColumn;
 use crate::ColumnBinding;
 use crate::ColumnEntry;
@@ -85,8 +85,8 @@ impl<'a> CoreExprArena<'a> {
                 MapAccessor::DotNumber { key } => Literal::UInt64(*key),
                 MapAccessor::Bracket { key } => {
                     let expr = self.lower_call_expr(current_span, "get", [expr, key.as_ref()])?;
-                    if is_script_name(key) {
-                        self.script_name_calls.push(expr);
+                    if is_script_var_ref(key) {
+                        self.script_var_ref_calls.push(expr);
                     }
                     return Ok(if paths.is_empty() {
                         expr

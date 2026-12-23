@@ -60,8 +60,8 @@ use crate::plans::SubqueryComparisonOp;
 use crate::plans::SubqueryType;
 
 /// Whether `expr` is a column reference that the statement of a script writes
-/// for a script name, which the script marks, see `ScriptName`.
-pub(super) fn is_script_name(expr: &Expr) -> bool {
+/// for a script variable reference, which the script marks, see `ScriptVarRef`.
+pub(super) fn is_script_var_ref(expr: &Expr) -> bool {
     matches!(expr, Expr::ColumnRef {
         column: ColumnRef {
             database: None,
@@ -69,7 +69,7 @@ pub(super) fn is_script_name(expr: &Expr) -> bool {
             ..
         },
         ..
-    } if ident.is_script_name())
+    } if ident.is_script_var_ref())
 }
 
 impl<'a> CoreExprArena<'a> {
@@ -117,7 +117,7 @@ impl<'a> CoreExprArena<'a> {
             context_deps: ContextDeps::EMPTY,
             aggregate_function_registry,
             name_resolution_ctx: name_resolution_ctx.clone(),
-            script_name_calls: Vec::new(),
+            script_var_ref_calls: Vec::new(),
         }
     }
 
@@ -529,14 +529,14 @@ impl<'a> CoreExprArena<'a> {
         Ok(self.call(span, func_name, args))
     }
 
-    /// Lower again, as their literals lower, the calls that script names
+    /// Lower again, as their literals lower, the calls that script variable references
     /// lowered to where a literal lowers to another node and that resolved to
     /// literal values: a LIKE of a literal pattern lowers to the comparisons
     /// it is, and a key in brackets to the access it is, so that each is the
     /// node that `:var` lowers to.
     /// A call whose name resolves in a clause not resolved yet is kept.
     pub(super) fn lower_script_values(&mut self) {
-        let calls = std::mem::take(&mut self.script_name_calls);
+        let calls = std::mem::take(&mut self.script_var_ref_calls);
         for call in calls {
             let CoreExpr::Call {
                 span,
@@ -553,7 +553,7 @@ impl<'a> CoreExprArena<'a> {
                 _ => continue,
             };
             let CoreExpr::Literal { value, .. } = self.get(key) else {
-                self.script_name_calls.push(call);
+                self.script_var_ref_calls.push(call);
                 continue;
             };
             let escape = match escape.map(|escape| self.get(escape)) {

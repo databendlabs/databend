@@ -53,12 +53,12 @@ impl CteResolution {
 ///
 /// Constructors only produce the valid combinations: a stored namespace always
 /// comes with [`CteResolution::UnqualifiedOnly`], and only a statement of a
-/// script has script names.
+/// script has script variable references.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefinitionScope {
     namespace: Option<(String, String)>,
     cte_resolution: CteResolution,
-    script_names: Option<ScriptNames>,
+    script_var_refs: Option<ScriptVarRefs>,
 }
 
 /// A name that a statement of a script may write for a value of the script,
@@ -67,10 +67,10 @@ pub struct DefinitionScope {
 /// row variable `r`. The name stands for the value only where SQL names
 /// nothing by it, and is ambiguous where SQL names something too. The script
 /// marks each column reference that writes it, as
-/// `IdentifierType::ScriptName`: SQL that the script does not write, such as
+/// `IdentifierType::ScriptVarRef`: SQL that the script does not write, such as
 /// a stored definition or a name that `IDENTIFIER(:v)` holds, writes none.
 #[derive(Clone, Debug)]
-pub struct ScriptName {
+pub struct ScriptVarRef {
     /// The row variable of `r.col`, or `None` for a bare name.
     pub table: Option<String>,
     pub column: String,
@@ -78,18 +78,18 @@ pub struct ScriptName {
     pub value: Expr,
 }
 
-/// The script names of a statement. Two are equal if they are those of one
+/// The script variable references of a statement. Two are equal if they are those of one
 /// statement, which its scope is cloned with.
 #[derive(Clone, Debug)]
-struct ScriptNames(Arc<[ScriptName]>);
+struct ScriptVarRefs(Arc<[ScriptVarRef]>);
 
-impl PartialEq for ScriptNames {
+impl PartialEq for ScriptVarRefs {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl Eq for ScriptNames {}
+impl Eq for ScriptVarRefs {}
 
 impl DefinitionScope {
     /// Ordinary SQL: unqualified tables resolve in the session's catalog and database.
@@ -97,11 +97,11 @@ impl DefinitionScope {
         Self::default()
     }
 
-    /// A statement of a script that writes `names`, see [`ScriptName`]. Its
+    /// A statement of a script that writes `names`, see [`ScriptVarRef`]. Its
     /// tables resolve as in the session.
-    pub fn script(names: Vec<ScriptName>) -> Self {
+    pub fn script(names: Vec<ScriptVarRef>) -> Self {
         DefinitionScope {
-            script_names: (!names.is_empty()).then(|| ScriptNames(names.into())),
+            script_var_refs: (!names.is_empty()).then(|| ScriptVarRefs(names.into())),
             ..Self::session()
         }
     }
@@ -111,7 +111,7 @@ impl DefinitionScope {
         DefinitionScope {
             namespace: Some((catalog, database)),
             cte_resolution: CteResolution::UnqualifiedOnly,
-            script_names: None,
+            script_var_refs: None,
         }
     }
 
@@ -127,7 +127,7 @@ impl DefinitionScope {
             None => DefinitionScope {
                 namespace: None,
                 cte_resolution: CteResolution::IgnoreQualifier,
-                script_names: None,
+                script_var_refs: None,
             },
         }
     }
@@ -142,18 +142,18 @@ impl DefinitionScope {
     }
 
     /// The value that the column reference `table.column`, or `column` if
-    /// unqualified, stands for if SQL names nothing by it, see [`ScriptName`]:
-    /// only a reference that the script marks as a script name stands for one.
+    /// unqualified, stands for if SQL names nothing by it, see [`ScriptVarRef`]:
+    /// only a reference that the script marks as a script variable reference stands for one.
     /// Names compare as the script wrote them.
-    pub(crate) fn script_name(
+    pub(crate) fn script_var_ref(
         &self,
         table: Option<&Identifier>,
         column: &Identifier,
     ) -> Option<&Expr> {
-        if !column.is_script_name() {
+        if !column.is_script_var_ref() {
             return None;
         }
-        self.script_names
+        self.script_var_refs
             .as_ref()?
             .0
             .iter()
@@ -164,11 +164,11 @@ impl DefinitionScope {
             .map(|name| &name.value)
     }
 
-    /// Put the values of the script names of `stmt` in their place where SQL
-    /// reads a literal before names resolve, see [`ScriptName`].
-    pub(crate) fn read_literal_script_names(&self, stmt: &mut Statement) {
-        if self.script_names.is_some() {
-            stmt.drive_mut(&mut LiteralScriptNames { scope: self });
+    /// Put the values of the script variable references of `stmt` in their place where SQL
+    /// reads a literal before names resolve, see [`ScriptVarRef`].
+    pub(crate) fn read_literal_script_var_refs(&self, stmt: &mut Statement) {
+        if self.script_var_refs.is_some() {
+            stmt.drive_mut(&mut LiteralScriptVarRefs { scope: self });
         }
     }
 
@@ -186,15 +186,15 @@ impl DefinitionScope {
     }
 }
 
-/// Reads the script names of a statement where SQL reads a literal, see
-/// `DefinitionScope::read_literal_script_names`.
+/// Reads the script variable references of a statement where SQL reads a literal, see
+/// `DefinitionScope::read_literal_script_var_refs`.
 #[derive(VisitorMut)]
 #[visitor(Query(enter), Pivot(enter))]
-struct LiteralScriptNames<'a> {
+struct LiteralScriptVarRefs<'a> {
     scope: &'a DefinitionScope,
 }
 
-impl LiteralScriptNames<'_> {
+impl LiteralScriptVarRefs<'_> {
     /// LIMIT and OFFSET read no column, so SQL names nothing there: a script
     /// name there is the value.
     fn enter_query(&mut self, query: &mut Query) {
@@ -204,14 +204,14 @@ impl LiteralScriptNames<'_> {
     }
 
     /// The values of a PIVOT are literals, which SQL names nothing by: a
-    /// script name there is the value.
+    /// script variable reference there is the value.
     fn enter_pivot(&mut self, pivot: &mut Pivot) {
         if let PivotValues::ColumnValues(values) = &mut pivot.values {
             values.iter_mut().for_each(|value| self.read_value(value));
         }
     }
 
-    /// Put the value of `expr` in its place if it is a script name.
+    /// Put the value of `expr` in its place if it is a script variable reference.
     fn read_value(&self, expr: &mut Expr) {
         if let Expr::ColumnRef {
             column:
@@ -222,7 +222,7 @@ impl LiteralScriptNames<'_> {
                 },
             ..
         } = expr
-            && let Some(value) = self.scope.script_name(table.as_ref(), ident)
+            && let Some(value) = self.scope.script_var_ref(table.as_ref(), ident)
         {
             *expr = value.clone();
         }
@@ -268,7 +268,7 @@ mod tests {
         assert!(!DefinitionScope::session().is_stored_definition());
         // A statement of a script binds in the session, though its script
         // names keep caches from sharing it.
-        let script = DefinitionScope::script(vec![ScriptName {
+        let script = DefinitionScope::script(vec![ScriptVarRef {
             table: None,
             column: "n".to_string(),
             value: Expr::Literal {

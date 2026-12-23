@@ -45,7 +45,7 @@ pub enum IdentifierType {
     /// The name of a column reference that a statement of a script writes
     /// for a value of the script, a bare name or the column of `r.col`, as
     /// the planner marks it before binding the statement. Written as the name.
-    ScriptName,
+    ScriptVarRef,
 }
 
 impl Identifier {
@@ -61,8 +61,8 @@ impl Identifier {
         self.ident_type == IdentifierType::Variable
     }
 
-    pub fn is_script_name(&self) -> bool {
-        self.ident_type == IdentifierType::ScriptName
+    pub fn is_script_var_ref(&self) -> bool {
+        self.ident_type == IdentifierType::ScriptVarRef
     }
 
     /// The identifier that `IDENTIFIER(..)` stands for once its variable holds `name`,

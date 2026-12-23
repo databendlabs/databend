@@ -26,7 +26,7 @@ use smallvec::smallvec;
 
 use super::CoreExprArena;
 use super::CoreExprId;
-use super::core_expr::is_script_name;
+use super::core_expr::is_script_var_ref;
 use super::scalar_rewrite::binary_op_core_function;
 use super::scalar_rewrite::like_op_core_function;
 
@@ -71,8 +71,8 @@ impl<'a> CoreExprArena<'a> {
                 } else {
                     let like =
                         self.lower_like_escape_expr(span, "like", left, right, escape.as_ref())?;
-                    if is_script_name(right) {
-                        self.script_name_calls.push(like);
+                    if is_script_var_ref(right) {
+                        self.script_var_ref_calls.push(like);
                     }
                     Ok(like)
                 }

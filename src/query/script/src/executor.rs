@@ -24,8 +24,8 @@ use crate::ir::ColumnAccess;
 use crate::ir::IterRef;
 use crate::ir::LabelRef;
 use crate::ir::ScriptIR;
-use crate::ir::ScriptName;
-use crate::ir::ScriptNameValue;
+use crate::ir::ScriptVarRef;
+use crate::ir::ScriptVarSource;
 use crate::ir::SetRef;
 use crate::ir::VarRef;
 
@@ -34,9 +34,9 @@ pub trait Client {
     type Set: Clone;
 
     /// Run `stmt`, whose nested SQL may write `names` for values of the
-    /// script at the column references it marks, see `ScriptName`.
+    /// script at the column references it marks, see `ScriptVarRef`.
     #[allow(async_fn_in_trait)]
-    async fn query(&self, stmt: &Statement, names: Vec<NameValue>) -> Result<Self::Set>;
+    async fn query(&self, stmt: &Statement, names: Vec<ScriptVarValue>) -> Result<Self::Set>;
     fn var_to_ast(&self, scalar: &Self::Var) -> Result<Expr>;
     fn read_from_set(&self, block: &Self::Set, row: usize, col: &ColumnAccess)
     -> Result<Self::Var>;
@@ -53,10 +53,10 @@ pub enum ReturnValue<C: Client> {
     Set(C::Set),
 }
 
-/// A script name of a query with the value it stands for now, see
-/// `ScriptName`.
+/// A script variable reference of a query with the value it stands for now, see
+/// `ScriptVarRef`.
 #[derive(Debug, Clone)]
-pub struct NameValue {
+pub struct ScriptVarValue {
     pub table: Option<String>,
     pub column: String,
     pub value: Expr,
@@ -137,7 +137,7 @@ impl<C: Client> Executor<C> {
                 let query = stmt.subst(self.client.unquoted_ident_case_sensitive()?, |var| {
                     self.client.var_to_ast(self.get_var(&var)?)
                 })?;
-                let names = self.name_values(&stmt.names)?;
+                let names = self.script_var_values(&stmt.script_var_refs)?;
                 let block = self
                     .client
                     .query(&query, names)
@@ -219,12 +219,12 @@ impl<C: Client> Executor<C> {
     /// current row has no such column, or that has no current row, stands for
     /// nothing: the name is left to SQL, which rejects it unless it names
     /// something, as reading the column would have failed.
-    fn name_values(&self, names: &[ScriptName]) -> Result<Vec<NameValue>> {
+    fn script_var_values(&self, names: &[ScriptVarRef]) -> Result<Vec<ScriptVarValue>> {
         let mut values = Vec::with_capacity(names.len());
         for name in names {
             let value = match &name.value {
-                ScriptNameValue::Var(var) => self.client.var_to_ast(self.get_var(var)?)?,
-                ScriptNameValue::Column { iter, column } => {
+                ScriptVarSource::Var(var) => self.client.var_to_ast(self.get_var(var)?)?,
+                ScriptVarSource::Column { iter, column } => {
                     let cursor = self.get_iter(iter)?;
                     if cursor.row >= cursor.len {
                         continue;
@@ -236,7 +236,7 @@ impl<C: Client> Executor<C> {
                     self.client.var_to_ast(&scalar)?
                 }
             };
-            values.push(NameValue {
+            values.push(ScriptVarValue {
                 table: name.table.clone(),
                 column: name.column.clone(),
                 value,

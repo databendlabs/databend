@@ -35,7 +35,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_script::Client;
 use databend_common_script::Executor;
-use databend_common_script::NameValue;
+use databend_common_script::ScriptVarValue;
 use databend_common_script::compile;
 use databend_common_script::ir::ColumnAccess;
 use goldenfile::Mint;
@@ -818,7 +818,7 @@ impl Client for MockClient {
         Ok(false)
     }
 
-    async fn query(&self, query: &Statement, names: Vec<NameValue>) -> Result<Self::Set> {
+    async fn query(&self, query: &Statement, names: Vec<ScriptVarValue>) -> Result<Self::Set> {
         let logged = if names.is_empty() {
             query.to_string()
         } else {

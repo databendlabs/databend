@@ -1585,7 +1585,7 @@ struct SqlUdfParameterSubstitution<'a> {
     arguments: &'a HashMap<String, Expr>,
     name_resolution_ctx: &'a NameResolutionContext,
     /// The value that a column reference of an argument stands for where the
-    /// call is, if it is a script name that SQL names nothing by there, see
+    /// call is, if it is a script variable reference that SQL names nothing by there, see
     /// `TypeChecker::script_value_here`.
     script_value: &'a dyn Fn(&ColumnRef) -> Option<Expr>,
     lambda_params: Vec<String>,
@@ -1609,7 +1609,7 @@ impl SqlUdfParameterSubstitution<'_> {
     /// the body of the lambdas whose parameters are `lambda_params`. A name in
     /// it that a lambda parameter shadows refers to a column of the caller,
     /// but would be bound to the lambda parameter, and change the result
-    /// silently: it is rejected, unless it is a script name that stands for a
+    /// silently: it is rejected, unless it is a script variable reference that stands for a
     /// value where the call is, which is put in its place. The ambiguous
     /// reading of an arrow, which is lenient, is checked in its lambda reading.
     fn captured_argument(&self, parameter: &str, argument: &Expr) -> Result<Expr> {
@@ -1668,7 +1668,7 @@ impl SqlUdfParameterSubstitution<'_> {
 
 /// Finds the first unqualified name of an expression that is free in it and
 /// one of `shadowing`, outside subqueries, which a lambda body cannot hold,
-/// but for a script name that stands for a value, which it puts in its place.
+/// but for a script variable reference that stands for a value, which it puts in its place.
 struct FreeNames<'a> {
     shadowing: &'a [String],
     name_resolution_ctx: &'a NameResolutionContext,

@@ -158,9 +158,9 @@ impl Display for ColumnAccess {
 impl Display for StatementTemplate {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.stmt)?;
-        if !self.names.is_empty() {
+        if !self.script_var_refs.is_empty() {
             write!(f, " NAMES [")?;
-            for (i, name) in self.names.iter().enumerate() {
+            for (i, name) in self.script_var_refs.iter().enumerate() {
                 if i > 0 {
                     write!(f, ", ")?;
                 }
@@ -177,8 +177,8 @@ pub struct StatementTemplate {
     pub span: Span,
     pub stmt: Statement,
     /// The names that the nested SQL of the statement may write for values of
-    /// the script, see `ScriptName`.
-    pub names: Vec<ScriptName>,
+    /// the script, see `ScriptVarRef`.
+    pub script_var_refs: Vec<ScriptVarRef>,
 }
 
 /// A name that nested SQL in an expression of a script may write for a value
@@ -188,15 +188,15 @@ pub struct StatementTemplate {
 /// value where SQL names nothing by it, and rejects it where SQL names
 /// something too, so no such statement changes its meaning silently.
 #[derive(Debug, Clone)]
-pub struct ScriptName {
+pub struct ScriptVarRef {
     /// The row variable of `r.col`, or `None` for a bare name.
     pub table: Option<String>,
     pub column: String,
-    pub value: ScriptNameValue,
+    pub value: ScriptVarSource,
 }
 
 #[derive(Debug, Clone)]
-pub enum ScriptNameValue {
+pub enum ScriptVarSource {
     Var(VarRef),
     /// The column of the current row of a row variable.
     Column {
@@ -205,15 +205,15 @@ pub enum ScriptNameValue {
     },
 }
 
-impl Display for ScriptName {
+impl Display for ScriptVarRef {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if let Some(table) = &self.table {
             write!(f, "{table}.")?;
         }
         write!(f, "{} = ", self.column)?;
         match &self.value {
-            ScriptNameValue::Var(var) => write!(f, "{var}"),
-            ScriptNameValue::Column { iter, column } => write!(f, "{iter}.{column}"),
+            ScriptVarSource::Var(var) => write!(f, "{var}"),
+            ScriptVarSource::Column { iter, column } => write!(f, "{iter}.{column}"),
         }
     }
 }
@@ -223,12 +223,12 @@ impl StatementTemplate {
         StatementTemplate {
             span,
             stmt,
-            names: vec![],
+            script_var_refs: vec![],
         }
     }
 
-    pub fn with_names(mut self, names: Vec<ScriptName>) -> Self {
-        self.names = names;
+    pub fn with_script_var_refs(mut self, names: Vec<ScriptVarRef>) -> Self {
+        self.script_var_refs = names;
         self
     }
 

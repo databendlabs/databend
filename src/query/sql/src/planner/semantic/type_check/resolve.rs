@@ -387,8 +387,8 @@ where A: TypeCheckAdapter
     }
 
     /// The value that `column` stands for where the expression being bound is
-    /// written, if it is a script name that SQL names nothing by there, see
-    /// `ScriptName`.
+    /// written, if it is a script variable reference that SQL names nothing by there, see
+    /// `ScriptVarRef`.
     pub(super) fn script_value_here(&self, column: &ColumnRef) -> Option<Expr> {
         if matches!(self.scope.kind, ScopeKind::Definition(_)) {
             return None;
