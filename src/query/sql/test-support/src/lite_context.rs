@@ -78,6 +78,8 @@ use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::ROW_ID_COLUMN_ID;
+use databend_common_expression::SEGMENT_NAME_COLUMN_ID;
+use databend_common_expression::SNAPSHOT_NAME_COLUMN_ID;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -362,9 +364,15 @@ impl Table for FakeTable {
         }
     }
 
-    // for test MERGE INTO, and DELETE with `_block_name`
+    // for test MERGE INTO, and DELETE with `_block_name`, `_segment_name` or `_snapshot_name`
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
-        column_id == ROW_ID_COLUMN_ID || column_id == BLOCK_NAME_COLUMN_ID
+        matches!(
+            column_id,
+            ROW_ID_COLUMN_ID
+                | BLOCK_NAME_COLUMN_ID
+                | SEGMENT_NAME_COLUMN_ID
+                | SNAPSHOT_NAME_COLUMN_ID
+        )
     }
 
     fn change_tracking_enabled(&self) -> bool {

@@ -96,6 +96,24 @@ async fn test_mutation_preparation() -> Result<()> {
             },
         ),
         (
+            "direct_delete_block_and_segment_name",
+            "DELETE FROM target AS t WHERE (t._segment_name IN ('s1', 's2') OR t._block_name = 'b') AND k > 10",
+            ExpectedMutation {
+                direct: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "row_id_delete",
+            "DELETE FROM target WHERE _row_id > 0 AND _block_name = 'b'",
+            ExpectedMutation::default(),
+        ),
+        (
+            "block_name_update",
+            "UPDATE target SET v = v + 1 WHERE _block_name = 'b'",
+            ExpectedMutation::default(),
+        ),
+        (
             "subquery_update",
             "UPDATE target SET v = v + 1 WHERE k IN (SELECT k FROM source)",
             ExpectedMutation::default(),
@@ -634,7 +652,7 @@ async fn test_cow_delete_target_scan_skips_stream_columns() -> Result<()> {
         .await?;
 
     for (sql, is_delete) in [
-        ("DELETE FROM target_ct WHERE _block_name != ''", true),
+        ("DELETE FROM target_ct WHERE _snapshot_name != ''", true),
         (
             "DELETE FROM target_ct WHERE a IN (SELECT a FROM source_ct) AND _origin_block_id IS NULL",
             true,

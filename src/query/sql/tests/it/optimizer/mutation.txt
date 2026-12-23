@@ -188,6 +188,134 @@ target_table: default.default.target
 
 mutation_state: strategy=Direct, in_place=false, distributed=true, row_id_shuffle=true, no_effect=true, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
 
+=== direct_delete_block_and_segment_name ===
+description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
+sql: DELETE FROM target AS t WHERE (t._segment_name IN ('s1', 's2') OR t._block_name = 'b') AND k > 10
+raw_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: false
+├── matched delete: [condition: None]
+└── Filter
+    ├── filters: [or(or(eq(internal._segment_name (#2), 's1'), eq(internal._segment_name (#2), 's2')), eq(internal._block_name (#3), 'b')), gt(target.k (#0), 10)]
+    └── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1, 2, 3}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [], predicate_column_index: None, read_partition_columns: {} })
+
+requested_distributed: false
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: false
+├── matched delete: [condition: None]
+└── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1, 2, 3}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(91..92), column: ColumnBinding { database_name: None, table_name: Some("t"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(95..97), value: Number(10_i64) })] }), FunctionCall(FunctionCall { span: None, func_name: "or_filters", params: [], arguments: [FunctionCall(FunctionCall { span: Some(47..62), func_name: "eq", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(31..32), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: None, table_index: Some(0), column_name: "_segment_name", column_name_lower: None, index: 2, data_type: String, visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(51..55), value: String("s1") })] }), FunctionCall(FunctionCall { span: Some(47..62), func_name: "eq", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(31..32), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: None, table_index: Some(0), column_name: "_segment_name", column_name_lower: None, index: 2, data_type: String, visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(57..61), value: String("s2") })] }), FunctionCall(FunctionCall { span: Some(80..81), func_name: "eq", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(66..67), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: None, table_index: Some(0), column_name: "_block_name", column_name_lower: None, index: 3, data_type: String, visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(82..85), value: String("b") })] })] })], predicate_column_index: None, read_partition_columns: {0, 2, 3} })
+
+mutation_state: strategy=Direct, in_place=false, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=2, matched_update_count=0
+
+requested_distributed: true
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched delete: [condition: None]
+└── MutationSource(MutationSource { schema: TableSchema { fields: [TableField { name: "k", default_expr: None, data_type: Number(Int64), column_id: 0, computed_expr: None, auto_increment_expr: None }, TableField { name: "v", default_expr: None, data_type: Number(Int64), column_id: 1, computed_expr: None, auto_increment_expr: None }], metadata: {}, next_column_id: 2 }, columns: {0, 1, 2, 3}, table_index: 0, mutation_type: Delete, secure_predicates: [], user_predicates: [FunctionCall(FunctionCall { span: None, func_name: "gt", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(91..92), column: ColumnBinding { database_name: None, table_name: Some("t"), column_position: Some(1), table_index: Some(0), column_name: "k", column_name_lower: None, index: 0, data_type: Number(Int64), visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(95..97), value: Number(10_i64) })] }), FunctionCall(FunctionCall { span: None, func_name: "or_filters", params: [], arguments: [FunctionCall(FunctionCall { span: Some(47..62), func_name: "eq", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(31..32), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: None, table_index: Some(0), column_name: "_segment_name", column_name_lower: None, index: 2, data_type: String, visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(51..55), value: String("s1") })] }), FunctionCall(FunctionCall { span: Some(47..62), func_name: "eq", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(31..32), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: None, table_index: Some(0), column_name: "_segment_name", column_name_lower: None, index: 2, data_type: String, visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(57..61), value: String("s2") })] }), FunctionCall(FunctionCall { span: Some(80..81), func_name: "eq", params: [], arguments: [BoundColumnRef(BoundColumnRef { span: Some(66..67), column: ColumnBinding { database_name: Some("default"), table_name: Some("target"), column_position: None, table_index: Some(0), column_name: "_block_name", column_name_lower: None, index: 3, data_type: String, visibility: Visible, virtual_expr: None, is_srf: false } }), ConstantExpr(ConstantExpr { span: Some(82..85), value: String("b") })] })] })], predicate_column_index: None, read_partition_columns: {0, 2, 3} })
+
+mutation_state: strategy=Direct, in_place=false, distributed=true, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=2, matched_update_count=0
+
+=== row_id_delete ===
+description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
+sql: DELETE FROM target WHERE _row_id > 0 AND _block_name = 'b'
+raw_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: false
+├── matched delete: [condition: None]
+└── Filter
+    ├── filters: [gt(internal._row_id (#2), 0), eq(internal._block_name (#3), 'b')]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+requested_distributed: false
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: false
+├── matched delete: [condition: None]
+└── Filter
+    ├── filters: [gt(internal._row_id (#2), 0), eq(internal._block_name (#3), 'b')]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: [gt(internal._row_id (#2), 0), eq(internal._block_name (#3), 'b')]
+        ├── order by: []
+        └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+
+requested_distributed: true
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched delete: [condition: None]
+└── Filter
+    ├── filters: [gt(internal._row_id (#2), 0), eq(internal._block_name (#3), 'b')]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: [gt(internal._row_id (#2), 0), eq(internal._block_name (#3), 'b')]
+        ├── order by: []
+        └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=0
+
+=== block_name_update ===
+description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
+sql: UPDATE target SET v = v + 1 WHERE _block_name = 'b'
+raw_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: false
+├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
+└── Filter
+    ├── filters: [eq(internal._block_name (#2), 'b')]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: []
+        ├── order by: []
+        └── limit: NONE
+
+requested_distributed: false
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: false
+├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
+└── Filter
+    ├── filters: [eq(internal._block_name (#2), 'b')]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: [eq(internal._block_name (#2), 'b')]
+        ├── order by: []
+        └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=false, row_id_shuffle=true, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+
+requested_distributed: true
+optimized_plan:
+MergeInto:
+target_table: default.default.target
+├── distributed: true
+├── matched update: [condition: None,update set v = plus(target.v (#1), 1)]
+└── Filter
+    ├── filters: [eq(internal._block_name (#2), 'b')]
+    └── Scan
+        ├── table: default.target (#0)
+        ├── filters: [eq(internal._block_name (#2), 'b')]
+        ├── order by: []
+        └── limit: NONE
+
+mutation_state: strategy=MatchedOnly, in_place=false, distributed=true, row_id_shuffle=false, no_effect=false, truncate=false, predicate_column=None, direct_filter_count=0, matched_update_count=1
+
 === subquery_update ===
 description: Mutation logical preparation precedes plan selection; distribution finalization keeps its legacy policy.
 sql: UPDATE target SET v = v + 1 WHERE k IN (SELECT k FROM source)
