@@ -1,0 +1,176 @@
+# Core Linear RECLUSTER + streaming Virtual Column sidecars + streaming inverted-index merge
+# (covering single-round `RECLUSTER`, `enable_range_recluster = 0` `RECLUSTER FINAL`, sparse JSON
+# fast-field scatter, multi-byte UTF-8, schema evolution, renamed-column index rebuild retry,
+# TTL expiration drop, and bounded-memory index rebuild fallback).
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0060_linear_lineage_vc_fts
+
+statement ok
+CREATE DATABASE db_09_0060_linear_lineage_vc_fts
+
+statement ok
+USE db_09_0060_linear_lineage_vc_fts
+
+statement ok
+SET max_threads = 4
+
+statement ok
+SET enable_recluster_inverted_index_merge = 1
+
+# 1. Linear `RECLUSTER` and `enable_range_recluster = 0` `RECLUSTER FINAL` with Variant virtual
+# columns (multi-byte UTF-8 + sparse dynamic subpaths), Text + JSON inverted indexes, and ADD COLUMN.
+statement ok
+CREATE TABLE spans_lin(
+    k INT NOT NULL,
+    msg STRING NOT NULL,
+    attrs VARIANT NULL,
+    INVERTED INDEX msg_idx(msg),
+    INVERTED INDEX attrs_idx(attrs)
+) CLUSTER BY(k) ROW_PER_BLOCK=200 BLOCK_PER_SEGMENT=2 ENABLE_VIRTUAL_COLUMN=true
+
+statement ok
+INSERT INTO spans_lin SELECT
+    (number * 2)::INT,
+    concat('trace', to_string(number * 2), ' 链路 公共词'),
+    parse_json(concat(
+        '{"hot_tag":"svc-', to_string(number % 3),
+        '","uniq_utf8":"请求-', to_string(number * 2), '-αβγ",',
+        '"score":', to_string(number * 2), ',',
+        '"dyn_', to_string((number * 7) % 32), '":"v', to_string(number % 11), '"}'
+    ))
+FROM numbers(400)
+
+statement ok
+ALTER TABLE spans_lin ADD COLUMN extra STRING NOT NULL DEFAULT 'def_v'
+
+statement ok
+INSERT INTO spans_lin SELECT
+    (number * 2 + 1)::INT,
+    concat('trace', to_string(number * 2 + 1), ' 链路 公共词'),
+    parse_json(concat(
+        '{"hot_tag":"svc-', to_string(number % 3),
+        '","uniq_utf8":"请求-', to_string(number * 2 + 1), '-αβγ",',
+        '"score":', to_string(number * 2 + 1), ',',
+        '"dyn_', to_string((number * 7 + 3) % 32), '":"v', to_string(number % 11), '"}'
+    )),
+    'set_v'
+FROM numbers(400)
+
+statement ok
+ALTER TABLE spans_lin RECLUSTER
+
+statement ok
+SET enable_range_recluster = 0
+
+statement ok
+ALTER TABLE spans_lin RECLUSTER FINAL
+
+query III
+SELECT count(), sum(k), sum(attrs:score::INT) FROM spans_lin WHERE match(msg, '公共词')
+----
+800 319600 319600
+
+query TTTT
+SELECT attrs:hot_tag::STRING, attrs:uniq_utf8::STRING, extra, to_string(attrs:score::INT)
+FROM spans_lin WHERE k IN (400, 401) ORDER BY k
+----
+svc-2 请求-400-αβγ def_v 400
+svc-2 请求-401-αβγ set_v 401
+
+query II
+SELECT count(), sum(k) FROM spans_lin WHERE query('attrs.score:[200 TO 399]')
+----
+200 59900
+
+# 2. `RENAME COLUMN` on an indexed column retries once and rebuilds the index cleanly.
+statement ok
+CREATE TABLE renamed_lin(
+    k INT NOT NULL,
+    old_doc STRING NOT NULL,
+    INVERTED INDEX text_idx(old_doc)
+) CLUSTER BY(k) ROW_PER_BLOCK=100
+
+statement ok
+INSERT INTO renamed_lin SELECT (number * 2)::INT, concat('rlin', to_string(number * 2), ' shared') FROM numbers(150)
+
+statement ok
+INSERT INTO renamed_lin SELECT (number * 2 + 1)::INT, concat('rlin', to_string(number * 2 + 1), ' shared') FROM numbers(150)
+
+statement ok
+ALTER TABLE renamed_lin RENAME COLUMN old_doc TO new_doc
+
+statement ok
+ALTER TABLE renamed_lin RECLUSTER
+
+query II
+SELECT count(), sum(k) FROM renamed_lin WHERE match(new_doc, 'shared')
+----
+300 44850
+
+# 3. Linear `RECLUSTER` with table `TTL` + virtual columns + Text & JSON inverted indexes.
+statement ok
+CREATE TABLE ttl_lin(
+    k INT NOT NULL,
+    expires TIMESTAMP_TZ NOT NULL,
+    doc STRING NOT NULL,
+    attrs VARIANT NULL,
+    INVERTED INDEX doc_idx(doc),
+    INVERTED INDEX attrs_idx(attrs)
+) CLUSTER BY(k) TTL expires ROW_PER_BLOCK=200 ENABLE_VIRTUAL_COLUMN=true
+
+statement ok
+INSERT INTO ttl_lin SELECT
+    (number * 2)::INT,
+    if(number % 2 = 0, '2000-01-01 00:00:00+00:00', '2099-01-01 00:00:00+00:00')::TIMESTAMP_TZ,
+    if(number % 2 = 0, 'gone', 'alive'),
+    parse_json(concat('{"state":"', if(number % 2 = 0, 'expired', 'kept'), '","v":', to_string(number * 2), '}'))
+FROM numbers(150)
+
+statement ok
+INSERT INTO ttl_lin SELECT
+    (number * 2 + 1)::INT,
+    if(number % 2 = 0, '2000-01-01 00:00:00+00:00', '2099-01-01 00:00:00+00:00')::TIMESTAMP_TZ,
+    if(number % 2 = 0, 'gone', 'alive'),
+    parse_json(concat('{"state":"', if(number % 2 = 0, 'expired', 'kept'), '","v":', to_string(number * 2 + 1), '}'))
+FROM numbers(150)
+
+statement ok
+ALTER TABLE ttl_lin RECLUSTER FINAL
+
+query IIII
+SELECT
+    count(),
+    count_if(match(doc, 'alive')),
+    count_if(match(doc, 'gone')),
+    count_if(query('attrs.state:kept'))
+FROM ttl_lin
+----
+150 150 0 150
+
+# 4. Bounded `max_query_memory_usage` rebuilds large `.term`/`.fast` indexes per block cleanly.
+statement ok
+SET max_query_memory_usage = 1572864
+
+statement ok
+ALTER TABLE spans_lin RECLUSTER
+
+statement ok
+UNSET max_query_memory_usage
+
+query II
+SELECT count(), sum(k) FROM spans_lin WHERE query('attrs.score:[200 TO 399]')
+----
+200 59900
+
+statement ok
+UNSET enable_range_recluster
+
+statement ok
+UNSET enable_recluster_inverted_index_merge
+
+statement ok
+UNSET max_threads
+
+statement ok
+DROP DATABASE db_09_0060_linear_lineage_vc_fts

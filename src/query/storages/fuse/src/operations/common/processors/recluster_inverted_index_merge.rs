@@ -185,6 +185,23 @@ impl ReclusterIndexMergeInputs {
             .map(|i| i.index_name().to_owned())
             .collect()
     }
+
+    /// Total compressed bundle bytes across `sources` for the largest single merged index
+    /// (since `ReclusterIndexMergeState` opens and merges one index at a time).
+    pub fn max_single_index_source_bytes(&self, sources: &[Vec<BlockIndexMeta>]) -> u64 {
+        let mut max_bytes = 0u64;
+        for index in &self.indexes {
+            let name = index.index_name();
+            let sum = sources
+                .iter()
+                .flat_map(|metas| metas.iter())
+                .filter(|m| m.index_name == name)
+                .map(|m| m.size)
+                .fold(0u64, u64::saturating_add);
+            max_bytes = max_bytes.max(sum);
+        }
+        max_bytes
+    }
 }
 
 struct LineageWait {

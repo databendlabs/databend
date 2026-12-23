@@ -637,7 +637,7 @@ impl ReclusterTableInterpreter {
             round_ttl,
         )?;
         physical_plan.adjust_plan_id(&mut 0);
-        if self.plan.is_final && self.ctx.get_cluster().nodes.len() > 1 {
+        if (self.plan.is_final || round > 1) && self.ctx.get_cluster().nodes.len() > 1 {
             self.ctx.next_exchange_generation();
         }
         let mut build_res =

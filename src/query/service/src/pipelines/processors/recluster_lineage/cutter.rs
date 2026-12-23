@@ -315,6 +315,8 @@ pub(super) struct ReadUnit {
     whole: bool,
     pub(super) fetched: usize,
     pub(super) once: bool,
+    pub(super) parked: bool,
+    pub(super) epoch: u64,
 }
 
 pub(super) struct ReadWindow {
@@ -331,11 +333,14 @@ fn output_of(bounds: &[u32], row: usize) -> usize {
         .min(outputs.saturating_sub(1))
 }
 
+/// Min-heap candidate key `(!once, priority, run, unit, epoch)` ordering forced reads first.
+pub(super) type CandidateKey = (bool, usize, usize, usize, u64);
+
 pub(super) struct StreamCut {
     fields: Vec<FieldCut>,
     index: Vec<Vec<Option<usize>>>,
     pub(super) units: Vec<ReadUnit>,
-    pub(super) candidates: BinaryHeap<Reverse<(usize, usize, usize)>>,
+    pub(super) candidates: BinaryHeap<Reverse<CandidateKey>>,
     pub(super) parked: Vec<usize>,
     pub(super) hi: usize,
     pub(super) works: Vec<DecodeWork>,
@@ -412,6 +417,8 @@ impl StreamCut {
                         whole: false,
                         fetched: 0,
                         once: false,
+                        parked: false,
+                        epoch: 0,
                     });
                 }
                 let ui = cut.units.len() - 1;
@@ -432,8 +439,11 @@ impl StreamCut {
 
     pub(super) fn push_candidate(&mut self, unit: usize, input: &TaskInput, bounds: &[Vec<u32>]) {
         if let Some(w) = self.window(unit, input, bounds) {
+            let u = &mut self.units[unit];
+            u.parked = false;
+            u.epoch += 1;
             self.candidates
-                .push(Reverse((w.priority, self.units[unit].run, unit)));
+                .push(Reverse((!u.once, w.priority, u.run, unit, u.epoch)));
         }
     }
 
@@ -485,6 +495,7 @@ impl StreamCut {
         bounds: &[Vec<u32>],
     ) -> Result<()> {
         let end = start + buffer.len();
+        let mut any_cut = false;
         for (fc, li) in self.units[unit].members.clone() {
             let lc = &mut self.fields[fc].leaves[li];
             let (from, to) = (start.max(lc.unit_offset), end.min(lc.unit_offset + lc.len));
@@ -498,9 +509,16 @@ impl StreamCut {
                 off += len;
             }
             if lc.cut()? {
+                any_cut = true;
                 let run = self.fields[fc].run;
                 self.form(fc, false, input.runs[run].rows, &bounds[run]);
             }
+        }
+        if any_cut
+            && (!self.units[unit].parked
+                || self.window(unit, input, bounds).is_some_and(|w| w.eligible))
+        {
+            self.push_candidate(unit, input, bounds);
         }
         Ok(())
     }
