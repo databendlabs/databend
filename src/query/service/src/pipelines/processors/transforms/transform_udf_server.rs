@@ -139,9 +139,19 @@ fn abbreviate(text: &str, head: usize, tail: usize) -> String {
 fn arg_bytes(block: &DataBlock, arg_indices: &[usize]) -> usize {
     arg_indices
         .iter()
-        // `gc` counts only the rows of this slice, not the whole string buffers it
-        // shares with the source block.
-        .map(|i| block.get_by_offset(*i).memory_size_with_options(true))
+        .map(|i| match block.get_by_offset(*i) {
+            // A constant is sent as a full column; size one row of it rather than
+            // building the whole column.
+            BlockEntry::Const(scalar, data_type, rows) => {
+                BlockEntry::Const(scalar.clone(), data_type.clone(), 1)
+                    .to_column()
+                    .memory_size(true)
+                    * rows
+            }
+            // `gc` counts only the rows of this slice, not the whole string buffers it
+            // shares with the source block.
+            entry => entry.memory_size_with_options(true),
+        })
         .sum()
 }
 
@@ -391,6 +401,10 @@ impl AsyncTransform for TransformUdfServer {
 #[cfg(test)]
 mod tests {
     use databend_common_expression::FromData;
+    use databend_common_expression::Scalar;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::StringType;
 
     use super::*;
@@ -442,5 +456,28 @@ mod tests {
 
         // 8 rows of 100 bytes plus a 16-byte view each, not the whole 100 KB buffer.
         assert_eq!(arg_bytes(&slice, &[0]), 8 * (100 + 16));
+    }
+
+    #[test]
+    fn arg_bytes_count_constants_as_full_columns() {
+        let value = "x".repeat(100);
+        let column = StringType::from_data(vec![value.clone(); 8]);
+        let block = DataBlock::new(
+            vec![
+                BlockEntry::new_const_column(
+                    DataType::Number(NumberDataType::UInt64),
+                    Scalar::Number(NumberScalar::UInt64(1)),
+                    8,
+                ),
+                BlockEntry::new_const_column(DataType::String, Scalar::String(value), 8),
+                column.into(),
+            ],
+            8,
+        );
+
+        assert_eq!(arg_bytes(&block, &[0]), 8 * 8);
+        // A constant string counts the same as the column it expands to.
+        assert_eq!(arg_bytes(&block, &[1]), arg_bytes(&block, &[2]));
+        assert_eq!(arg_bytes(&block, &[1]), 8 * (100 + 16));
     }
 }
