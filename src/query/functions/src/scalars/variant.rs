@@ -103,7 +103,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("array_except", &["json_array_except"]);
     registry.register_aliases("array_insert", &["json_array_insert"]);
     registry.register_aliases("array_intersection", &["json_array_intersection"]);
-    registry.register_aliases("array_overlap", &["json_array_overlap"]);
+    registry.register_aliases("array_overlap", &["json_array_overlap", "arrays_overlap"]);
     registry.register_aliases("object_keys", &["json_object_keys"]);
     registry.register_aliases("object_insert", &["json_object_insert"]);
     registry.register_aliases("object_delete", &["json_object_delete"]);

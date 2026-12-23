@@ -63,7 +63,7 @@ struct ArgMinMaxBuilder;
 impl ArgMinMaxBuilder {
     fn register(registry: &mut AggregateRegistry) {
         NameRoute::new(
-            &["arg_min"],
+            &["arg_min", "min_by"],
             ArgMinMaxBuilder::arg_min_max_arguments(),
             ArgMinMaxBuilder::ARG_MIN_METADATA,
             NullInput::Filter,
@@ -76,7 +76,7 @@ impl ArgMinMaxBuilder {
         .then(DistinctAliasRoute::multi_arg(Self::create::<TYPE_MIN>))
         .register(registry);
         NameRoute::new(
-            &["arg_max"],
+            &["arg_max", "max_by"],
             ArgMinMaxBuilder::arg_min_max_arguments(),
             ArgMinMaxBuilder::ARG_MAX_METADATA,
             NullInput::Filter,

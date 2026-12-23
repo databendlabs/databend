@@ -395,6 +395,12 @@ impl CopyIntoLocationStmt {
             CopyIntoLocationOption::IncludeQueryID(v) => self.options.include_query_id = Some(v),
             CopyIntoLocationOption::UseRawPath(v) => self.options.use_raw_path = Some(v),
             CopyIntoLocationOption::OverWrite(v) => self.options.overwrite = Some(v),
+            CopyIntoLocationOption::Header(v) => {
+                self.file_format
+                    .options
+                    .entry("output_header".to_string())
+                    .or_insert(FileFormatValue::Bool(v));
+            }
         }
     }
 }
@@ -775,6 +781,8 @@ pub enum CopyIntoLocationOption {
     UseRawPath(bool),
     DetailedOutput(bool),
     OverWrite(bool),
+    /// Snowflake `HEADER = <bool>`, the file format option `OUTPUT_HEADER`.
+    Header(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default, Drive, DriveMut)]
