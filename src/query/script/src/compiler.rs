@@ -871,7 +871,8 @@ impl Compiler {
 
     /// The name that the column reference `expr` in nested SQL may write for
     /// a value of the script, see `ScriptName`: a bare name of a scalar
-    /// variable, or `r.col` of a row variable `r`.
+    /// variable, or `r.col` of a row variable `r`. A name written as
+    /// `IDENTIFIER(:v)` is none.
     fn script_name(&self, expr: &Expr) -> Option<ScriptName> {
         let Expr::ColumnRef {
             column:
@@ -885,6 +886,10 @@ impl Compiler {
         else {
             return None;
         };
+        let plain = |ident: &Identifier| ident.ident_type == IdentifierType::None;
+        if !plain(column) || table.as_ref().is_some_and(|table| !plain(table)) {
+            return None;
+        }
 
         let value = match table {
             None => match self.lookup_ref(column) {
@@ -1137,13 +1142,15 @@ impl Compiler {
                     // that older versions read as a value of the script is a script
                     // name, which the planner reads as the value if SQL names nothing
                     // by it.
-                    if let Some(name) = self.compiler.script_name(expr)
-                        && !self
+                    if let Some(name) = self.compiler.script_name(expr) {
+                        if !self
                             .names
                             .iter()
                             .any(|n| n.table == name.table && n.column == name.column)
-                    {
-                        self.names.push(name);
+                        {
+                            self.names.push(name);
+                        }
+                        mark_script_name(expr);
                     }
                     self.compiler.rewrite_sql_hole_expr(expr)?;
                     return Ok(VisitControl::Continue);
@@ -1331,5 +1338,21 @@ fn wrap_is_true(expr: Expr) -> Expr {
             window: None,
             lambda: None,
         },
+    }
+}
+
+/// Mark the column reference `expr` as a script name, see `ScriptName`: the
+/// planner reads only a marked name as one, never a name of the same spelling
+/// that the statement writes otherwise, such as with `IDENTIFIER(:v)`.
+fn mark_script_name(expr: &mut Expr) {
+    if let Expr::ColumnRef {
+        column: ColumnRef {
+            column: ColumnID::Name(column),
+            ..
+        },
+        ..
+    } = expr
+    {
+        column.ident_type = IdentifierType::ScriptName;
     }
 }

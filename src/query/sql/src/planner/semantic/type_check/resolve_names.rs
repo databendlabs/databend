@@ -290,8 +290,8 @@ impl<'a> CoreExprArena<'a> {
                 column, resolved, ..
             } => {
                 let column = *column;
-                // Only a name that the statement writes is a script name, see
-                // `DefinitionScope::mark_script_names`.
+                // Only a reference that the script marks is a script name,
+                // see `ScriptName`.
                 if let Some(name) = resolver.script_name(column) {
                     // A node may be a child of several nodes of one expression;
                     // it resolves once.

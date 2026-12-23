@@ -164,6 +164,18 @@ impl Planner {
         self.parse_sql_inner(sql, None)
     }
 
+    /// Prepare `stmt`, built rather than parsed, to plan as `parse_sql`
+    /// prepares a parsed one, such as a statement of a script, whose script
+    /// names are marked in it, see `ScriptName`.
+    pub fn prepare_stmt(&self, mut stmt: Statement) -> Result<PlanExtras> {
+        self.ctx.attach_query_kind(get_query_kind(&stmt));
+        self.replace_stmt(&mut stmt)?;
+        Ok(PlanExtras {
+            format: None,
+            statement: stmt,
+        })
+    }
+
     fn parse_sql_inner(&self, sql: &str, params: Option<&serde_json::Value>) -> Result<PlanExtras> {
         let settings = self.ctx.get_settings();
         let sql_dialect = settings.get_sql_dialect()?;
@@ -515,9 +527,7 @@ impl Planner {
         let name_resolution_ctx =
             NameResolutionContext::try_from(self.ctx.get_settings().as_ref())?;
 
-        // Before `IDENTIFIER($v)` is expanded: the name it holds is no name
-        // the statement writes.
-        self.definition_scope.mark_script_names(stmt);
+        self.definition_scope.read_literal_script_names(stmt);
         let mut variable_normalizer =
             VariableNormalizer::new(&name_resolution_ctx, self.ctx.clone());
 

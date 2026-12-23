@@ -19,7 +19,6 @@ use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
-use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::Pivot;
 use databend_common_ast::ast::PivotValues;
 use databend_common_ast::ast::Query;
@@ -66,7 +65,10 @@ pub struct DefinitionScope {
 /// as versions before SQL name resolution applied to nested SQL read it: a
 /// bare name for a variable, or `r.col` for a column of the current row of the
 /// row variable `r`. The name stands for the value only where SQL names
-/// nothing by it, and is ambiguous where SQL names something too.
+/// nothing by it, and is ambiguous where SQL names something too. The script
+/// marks each column reference that writes it, as
+/// `IdentifierType::ScriptName`: SQL that the script does not write, such as
+/// a stored definition or a name that `IDENTIFIER(:v)` holds, writes none.
 #[derive(Clone, Debug)]
 pub struct ScriptName {
     /// The row variable of `r.col`, or `None` for a bare name.
@@ -141,38 +143,14 @@ impl DefinitionScope {
 
     /// The value that the column reference `table.column`, or `column` if
     /// unqualified, stands for if SQL names nothing by it, see [`ScriptName`]:
-    /// only a name that the statement writes, as marked by
-    /// `mark_script_names`, stands for one.
+    /// only a reference that the script marks as a script name stands for one.
+    /// Names compare as the script wrote them.
     pub(crate) fn script_name(
         &self,
         table: Option<&Identifier>,
         column: &Identifier,
     ) -> Option<&Expr> {
         if !column.is_script_name() {
-            return None;
-        }
-        self.find_script_name(table, column)
-    }
-
-    /// Mark the names of the column references of `stmt`, a statement of a
-    /// script, that are script names, see [`ScriptName`]. Other SQL, such as
-    /// a stored definition or what the binder builds, then writes none.
-    pub(crate) fn mark_script_names(&self, stmt: &mut Statement) {
-        if self.script_names.is_some() {
-            stmt.drive_mut(&mut ScriptNameMarker { scope: self });
-        }
-    }
-
-    /// Names compare as the script wrote them. A name written as
-    /// `IDENTIFIER($v)` or `:v` is none.
-    fn find_script_name(&self, table: Option<&Identifier>, column: &Identifier) -> Option<&Expr> {
-        let written = |ident: &Identifier| {
-            matches!(
-                ident.ident_type,
-                IdentifierType::None | IdentifierType::ScriptName
-            )
-        };
-        if !written(column) || table.is_some_and(|table| !written(table)) {
             return None;
         }
         self.script_names
@@ -184,6 +162,14 @@ impl DefinitionScope {
                     && name.column == column.name
             })
             .map(|name| &name.value)
+    }
+
+    /// Put the values of the script names of `stmt` in their place where SQL
+    /// reads a literal before names resolve, see [`ScriptName`].
+    pub(crate) fn read_literal_script_names(&self, stmt: &mut Statement) {
+        if self.script_names.is_some() {
+            stmt.drive_mut(&mut LiteralScriptNames { scope: self });
+        }
     }
 
     /// Whether identical SQL text binds as it would in the session. Caches keyed by
@@ -200,14 +186,15 @@ impl DefinitionScope {
     }
 }
 
-/// Marks the script names of a statement, see `DefinitionScope::mark_script_names`.
+/// Reads the script names of a statement where SQL reads a literal, see
+/// `DefinitionScope::read_literal_script_names`.
 #[derive(VisitorMut)]
-#[visitor(Query(enter), Pivot(enter), ColumnRef(enter))]
-struct ScriptNameMarker<'a> {
+#[visitor(Query(enter), Pivot(enter))]
+struct LiteralScriptNames<'a> {
     scope: &'a DefinitionScope,
 }
 
-impl ScriptNameMarker<'_> {
+impl LiteralScriptNames<'_> {
     /// LIMIT and OFFSET read no column, so SQL names nothing there: a script
     /// name there is the value.
     fn enter_query(&mut self, query: &mut Query) {
@@ -235,23 +222,9 @@ impl ScriptNameMarker<'_> {
                 },
             ..
         } = expr
-            && let Some(value) = self.scope.find_script_name(table.as_ref(), ident)
+            && let Some(value) = self.scope.script_name(table.as_ref(), ident)
         {
             *expr = value.clone();
-        }
-    }
-
-    fn enter_column_ref(&mut self, column: &mut ColumnRef) {
-        let ColumnRef {
-            database: None,
-            table,
-            column: ColumnID::Name(ident),
-        } = column
-        else {
-            return;
-        };
-        if self.scope.find_script_name(table.as_ref(), ident).is_some() {
-            ident.ident_type = IdentifierType::ScriptName;
         }
     }
 }

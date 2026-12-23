@@ -60,7 +60,7 @@ use crate::plans::SubqueryComparisonOp;
 use crate::plans::SubqueryType;
 
 /// Whether `expr` is a column reference that the statement of a script writes
-/// for a script name, see `DefinitionScope::mark_script_names`.
+/// for a script name, which the script marks, see `ScriptName`.
 pub(super) fn is_script_name(expr: &Expr) -> bool {
     matches!(expr, Expr::ColumnRef {
         column: ColumnRef {
@@ -546,16 +546,26 @@ impl<'a> CoreExprArena<'a> {
             else {
                 continue;
             };
-            let (span, func_name, [base, key]) = (*span, *func_name, args.as_slice()) else {
-                continue;
+            let (span, func_name) = (*span, *func_name);
+            let (base, key, escape) = match args.as_slice() {
+                [base, key] => (*base, *key, None),
+                [base, key, escape] => (*base, *key, Some(*escape)),
+                _ => continue,
             };
-            let (base, key) = (*base, *key);
             let CoreExpr::Literal { value, .. } = self.get(key) else {
                 self.script_name_calls.push(call);
                 continue;
             };
+            let escape = match escape.map(|escape| self.get(escape)) {
+                None => None,
+                Some(CoreExpr::Literal {
+                    value: Scalar::String(escape),
+                    ..
+                }) => Some(escape.as_str()),
+                Some(_) => continue,
+            };
             let lowered = match (func_name, value) {
-                ("like", Scalar::String(pattern)) => match like_pattern_kind(pattern, None) {
+                ("like", Scalar::String(pattern)) => match like_pattern_kind(pattern, escape) {
                     LikePatternKind::Other => continue,
                     kind => self.like_pattern(span, kind, base, base),
                 },

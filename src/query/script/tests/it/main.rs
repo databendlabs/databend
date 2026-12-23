@@ -25,6 +25,7 @@ use std::sync::Mutex;
 use databend_common_ast::Range;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Literal;
+use databend_common_ast::ast::Statement;
 use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::ParseMode;
 use databend_common_ast::parser::run_parser;
@@ -817,7 +818,7 @@ impl Client for MockClient {
         Ok(false)
     }
 
-    async fn query(&self, query: &str, names: Vec<NameValue>) -> Result<Self::Set> {
+    async fn query(&self, query: &Statement, names: Vec<NameValue>) -> Result<Self::Set> {
         let logged = if names.is_empty() {
             query.to_string()
         } else {

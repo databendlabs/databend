@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::Statement;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
@@ -32,10 +33,10 @@ pub trait Client {
     type Var: Clone;
     type Set: Clone;
 
-    /// Run `query`, whose nested SQL may write `names` for values of the
-    /// script, see `ScriptName`.
+    /// Run `stmt`, whose nested SQL may write `names` for values of the
+    /// script at the column references it marks, see `ScriptName`.
     #[allow(async_fn_in_trait)]
-    async fn query(&self, query: &str, names: Vec<NameValue>) -> Result<Self::Set>;
+    async fn query(&self, stmt: &Statement, names: Vec<NameValue>) -> Result<Self::Set>;
     fn var_to_ast(&self, scalar: &Self::Var) -> Result<Expr>;
     fn read_from_set(&self, block: &Self::Set, row: usize, col: &ColumnAccess)
     -> Result<Self::Var>;
@@ -133,15 +134,13 @@ impl<C: Client> Executor<C> {
             .clone();
         match &line {
             ScriptIR::Query { stmt, to_set } => {
-                let sql = stmt
-                    .subst(self.client.unquoted_ident_case_sensitive()?, |var| {
-                        self.client.var_to_ast(self.get_var(&var)?)
-                    })?
-                    .to_string();
+                let query = stmt.subst(self.client.unquoted_ident_case_sensitive()?, |var| {
+                    self.client.var_to_ast(self.get_var(&var)?)
+                })?;
                 let names = self.name_values(&stmt.names)?;
                 let block = self
                     .client
-                    .query(&sql, names)
+                    .query(&query, names)
                     .await
                     .map_err(|err| err.set_span(stmt.span))?;
                 self.sets.insert(to_set.clone(), block);

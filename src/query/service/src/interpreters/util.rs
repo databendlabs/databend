@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::parser::Dialect;
@@ -172,7 +173,7 @@ impl Client for ScriptClient {
 
     async fn query(
         &self,
-        query: &str,
+        stmt: &Statement,
         names: Vec<NameValue>,
     ) -> databend_common_exception::Result<Self::Set> {
         // Note: we can't use `QueryContext::create_from`, which does not create a new query.
@@ -199,12 +200,13 @@ impl Client for ScriptClient {
             .collect();
         let mut planner =
             Planner::new(ctx.clone()).with_definition_scope(DefinitionScope::script(names));
-        let extras = planner.parse_sql(query)?;
+        let query = stmt.to_string();
+        let extras = planner.prepare_stmt(stmt.clone())?;
         auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
         let plan = planner.plan_stmt(&extras.statement, false).await?;
         if lineage_enabled() {
             // The statement's lineage reports its own hash, as a top-level query does.
-            attach_query_hash(&ctx, &mut Some(extras.statement), query)?;
+            attach_query_hash(&ctx, &mut Some(extras.statement), &query)?;
         }
 
         let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
