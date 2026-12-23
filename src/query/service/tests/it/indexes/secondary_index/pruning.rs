@@ -25,9 +25,9 @@ use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::test_kits::TestFixture;
 
-/// The number of blocks a scan of `default.t` with `filter` reads, pruned when planned and,
-/// lazily, by the prune pipeline, which must agree.
-async fn scanned_blocks(fixture: &TestFixture, filter: &str) -> Result<usize> {
+/// The number of blocks a scan of `default.t` with `filter` reads with and without
+/// distributed pruning enabled. Selective indexed scans are planned eagerly in either mode.
+async fn scanned_blocks(fixture: &TestFixture, filter: &str, indexed: bool) -> Result<usize> {
     let mut counts = Vec::new();
     for distributed in ["0", "1"] {
         let ctx = fixture.new_query_ctx().await?;
@@ -48,7 +48,7 @@ async fn scanned_blocks(fixture: &TestFixture, filter: &str) -> Result<usize> {
         let lazy = matches!(plan.parts.partitions_type(), PartInfoType::LazyLevel);
         assert_eq!(
             lazy,
-            distributed == "1",
+            distributed == "1" && !indexed,
             "unexpected scan path for {filter}"
         );
         if !lazy {
@@ -73,7 +73,7 @@ async fn scanned_blocks(fixture: &TestFixture, filter: &str) -> Result<usize> {
         }
         counts.push(parts);
     }
-    assert_eq!(counts[0], counts[1], "eager and lazy pruning of `{filter}`");
+    assert_eq!(counts[0], counts[1], "pruning of `{filter}` in both modes");
     Ok(counts[0])
 }
 
@@ -97,24 +97,24 @@ async fn test_secondary_index_prunes_blocks() -> anyhow::Result<()> {
     fixture
         .execute_command("CREATE INDEX idx_b ON default.t (b)")
         .await?;
-    assert_eq!(scanned_blocks(&fixture, "b = 20").await?, 3);
+    assert_eq!(scanned_blocks(&fixture, "b = 20", false).await?, 3);
 
     fixture
         .execute_command("REFRESH INDEX idx_b ON default.t")
         .await?;
-    assert_eq!(scanned_blocks(&fixture, "b = 20").await?, 1);
-    assert_eq!(scanned_blocks(&fixture, "b = 20 OR b = 30").await?, 2);
-    assert_eq!(scanned_blocks(&fixture, "b = 5").await?, 0);
-    assert_eq!(scanned_blocks(&fixture, "b = 0").await?, 3);
+    assert_eq!(scanned_blocks(&fixture, "b = 20", true).await?, 1);
+    assert_eq!(scanned_blocks(&fixture, "b = 20 OR b = 30", true).await?, 2);
+    assert_eq!(scanned_blocks(&fixture, "b = 5", true).await?, 0);
+    assert_eq!(scanned_blocks(&fixture, "b = 0", true).await?, 3);
     // Only conjuncts on the column alone are implied.
-    assert_eq!(scanned_blocks(&fixture, "b = 20 OR a = 1").await?, 3);
-    assert_eq!(scanned_blocks(&fixture, "b = 20 AND a > 0").await?, 1);
+    assert_eq!(scanned_blocks(&fixture, "b = 20 OR a = 1", false).await?, 3);
+    assert_eq!(scanned_blocks(&fixture, "b = 20 AND a > 0", true).await?, 1);
 
     // A block written after the refresh is not covered, and kept.
     fixture
         .execute_command("INSERT INTO default.t VALUES (4, 0), (4, 5), (4, 1000)")
         .await?;
-    assert_eq!(scanned_blocks(&fixture, "b = 20").await?, 2);
-    assert_eq!(scanned_blocks(&fixture, "b = 5").await?, 1);
+    assert_eq!(scanned_blocks(&fixture, "b = 20", true).await?, 2);
+    assert_eq!(scanned_blocks(&fixture, "b = 5", true).await?, 1);
     Ok(())
 }

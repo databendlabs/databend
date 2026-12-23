@@ -109,6 +109,23 @@ SELECT a FROM t WHERE s = 'y' AND b = 73
 statement ok
 INSERT INTO t VALUES (5, NULL, 'v'), (6, 42, 'v'), (7, 11, 'v')
 
+# A runtime IN list must keep matching covered and uncovered blocks, including
+# when a new block contains a key missing from the index.
+statement ok
+CREATE TABLE probe_keys (b INT)
+
+statement ok
+INSERT INTO probe_keys VALUES (11), (73), (NULL), (73)
+
+query I
+SELECT a FROM t WHERE b IN (SELECT b FROM probe_keys) ORDER BY a
+----
+3
+7
+
+statement ok
+DROP TABLE probe_keys
+
 # Exercise both paths before compaction reduces the table to one segment.
 statement ok
 SET enable_distributed_pruning = 0

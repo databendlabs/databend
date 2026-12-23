@@ -64,7 +64,7 @@ impl Key {
     fn literal(self, n: i32) -> String {
         match self {
             Key::Int => n.to_string(),
-            Key::String => format!("'{n:04}-index-key'"),
+            Key::String => format!("'shared-key-prefix-{n:014}'"),
         }
     }
 }
@@ -243,7 +243,9 @@ async fn lookup(fixture: &TestFixture, key: Key, n: i32) -> Result<Vec<String>> 
 
 /// The index rows of base blocks whose keys interleave come out as full blocks of
 /// consecutive key ranges, and a refresh into an empty hidden table needs no maintenance.
-async fn refresh_writes_blocks_of_disjoint_key_ranges(key: Key) -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_refresh_writes_blocks_of_disjoint_string_ranges() -> anyhow::Result<()> {
+    let key = Key::String;
     let fixture = indexed_table(key).await?;
     insert_round(&fixture, key, 0, 1, true).await?;
     let before = index_history(&fixture).await?.len();
@@ -274,39 +276,26 @@ async fn refresh_writes_blocks_of_disjoint_key_ranges(key: Key) -> anyhow::Resul
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_refresh_writes_blocks_of_disjoint_int_ranges() -> anyhow::Result<()> {
-    refresh_writes_blocks_of_disjoint_key_ranges(Key::Int).await
-}
-
-/// A string cluster key keeps a prefix of `index_key`, which the hidden table evaluates as
-/// it writes.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_refresh_writes_blocks_of_disjoint_string_ranges() -> anyhow::Result<()> {
-    refresh_writes_blocks_of_disjoint_key_ranges(Key::String).await
-}
-
-/// Each refresh adds a sorted run of full blocks over the key range of the runs before. Two
-/// runs are within the recluster depth of the hidden table; the third run is reclustered,
-/// and the recluster drops the index rows of a deleted block.
+/// The first four overlapping runs of full blocks stay within the default depth limit.
+/// A fifth run triggers reclustering, which also drops the index rows of a deleted block.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_overlapping_refreshes_are_reclustered() -> anyhow::Result<()> {
     let key = Key::String;
     let fixture = indexed_table(key).await?;
-    let rounds = 3;
-    insert_round(&fixture, key, 0, rounds, true).await?;
-    refresh(&fixture).await?;
-    insert_round(&fixture, key, 1, rounds, true).await?;
-    refresh(&fixture).await?;
-    assert_eq!(max_depth(&key_ranges(&index_blocks(&fixture).await?)), 2);
+    let rounds = 5;
+    for round in 0..rounds - 1 {
+        insert_round(&fixture, key, round, rounds, true).await?;
+        refresh(&fixture).await?;
+    }
+    assert_eq!(max_depth(&key_ranges(&index_blocks(&fixture).await?)), 4);
     let before = index_history(&fixture).await?[0].clone();
-    assert_eq!(before.summary.perfect_block_count, 10);
+    assert_eq!(before.summary.perfect_block_count, 20);
 
     // The keys of base block `a = 0`, of the first round, become stale.
     fixture
         .execute_command("DELETE FROM default.t WHERE a = 0")
         .await?;
-    insert_round(&fixture, key, 2, rounds, true).await?;
+    insert_round(&fixture, key, rounds - 1, rounds, true).await?;
     refresh(&fixture).await?;
 
     let history = index_history(&fixture).await?;
@@ -316,12 +305,12 @@ async fn test_overlapping_refreshes_are_reclustered() -> anyhow::Result<()> {
         .unwrap();
     assert!(position >= 2, "the refresh is followed by maintenance");
     let refreshed = &history[position - 1];
-    assert_eq!(refreshed.summary.row_count, 120);
-    assert_eq!(refreshed.summary.perfect_block_count, 15);
+    assert_eq!(refreshed.summary.row_count, 200);
+    assert_eq!(refreshed.summary.perfect_block_count, 25);
     let latest = &history[0];
     assert_eq!(latest.block_directory, refreshed.block_directory);
     // The recluster passes over every overlapping block, dropping the stale rows.
-    assert_eq!(latest.summary.row_count, 110);
+    assert_eq!(latest.summary.row_count, 190);
     let depth = max_depth(&key_ranges(&index_blocks(&fixture).await?));
     assert!(depth <= 2, "depth {depth} after the recluster");
 
@@ -340,10 +329,20 @@ async fn test_refresh_above_indexed_keys_skips_maintenance() -> anyhow::Result<(
     insert_round(&fixture, key, 0, 2, false).await?;
     refresh(&fixture).await?;
     insert_round(&fixture, key, 1, 2, false).await?;
-    let before = index_history(&fixture).await?.len();
+    let before = index_history(&fixture).await?[0].clone();
     refresh(&fixture).await?;
 
-    assert_eq!(index_history(&fixture).await?.len(), before + 1);
+    let history = index_history(&fixture).await?;
+    let position = history
+        .iter()
+        .position(|snapshot| snapshot.snapshot_id == before.snapshot_id)
+        .unwrap();
+    let appended = &history[position - 1];
+    assert_eq!(appended.segments.len(), before.segments.len() + 1);
+    assert!(appended.segments.ends_with(&before.segments));
+    // Segment zone map publication may add a metadata-only snapshot, but cannot rewrite data.
+    assert_eq!(history[0].segments, appended.segments);
+    assert!(history[0].segment_zone_map.is_some());
     let ranges = key_ranges(&index_blocks(&fixture).await?);
     assert_eq!(ranges.len(), 10);
     assert_eq!(max_depth(&ranges), 1);

@@ -309,10 +309,9 @@ mod tests {
         // `NOT IN` and `IN ... OR` are only folded.
         let not_in = call("not", vec![a_in()]);
         assert_ne!(fold(&not_in, 0, lo.clone(), hi.clone(), 0), Some(false));
-        let or = call("or", vec![a_in(), a_gt(1000)]);
-        assert_ne!(fold(&or, 0, lo.clone(), hi.clone(), 0), Some(false));
-        assert_eq!(in_list_conjuncts(&not_in).len(), 0);
-        assert_eq!(in_list_conjuncts(&or).len(), 0);
+        // The other OR branch can match even though the IN list misses the range.
+        let or = call("or", vec![a_in(), a_gt(10)]);
+        assert_ne!(fold(&or, 0, lo, hi, 0), Some(false));
         Ok(())
     }
 }

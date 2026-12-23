@@ -147,7 +147,8 @@ async fn test_compact_after_refresh_drops_all_stale_index_rows() -> anyhow::Resu
 /// the overlapping blocks left behind, including a stale one.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_recluster_after_compact_drops_stale_index_rows() -> anyhow::Result<()> {
-    let fixture = indexed_blocks(6).await?;
+    // Leave enough overlapping blocks to exceed depth four after the first compaction.
+    let fixture = indexed_blocks(10).await?;
     fixture
         .execute_command("DELETE FROM default.t WHERE a = 1")
         .await?;
@@ -173,13 +174,19 @@ async fn test_recluster_after_compact_drops_stale_index_rows() -> anyhow::Result
     )
     .try_collect()
     .await?;
-    let recluster = &history[0].0;
-    let compact = &history[1].0;
-    let refresh = &history[2].0;
-    assert_eq!(history[3].0.snapshot_id, before.snapshot_id);
+    // Zone map publication can add a snapshot without changing the data segments.
+    let mut history = history
+        .into_iter()
+        .map(|(snapshot, _)| snapshot)
+        .collect::<Vec<_>>();
+    history.dedup_by(|a, b| a.segments == b.segments && a.block_directory == b.block_directory);
+    let recluster = &history[0];
+    let compact = &history[1];
+    let refresh = &history[2];
+    assert_eq!(history[3].snapshot_id, before.snapshot_id);
     assert!(compact.summary.block_count < refresh.summary.block_count);
-    assert_eq!(compact.summary.row_count, 18);
-    assert_eq!(recluster.summary.row_count, 15);
+    assert_eq!(compact.summary.row_count, 30);
+    assert_eq!(recluster.summary.row_count, 27);
     assert_eq!(compact.block_directory, refresh.block_directory);
     assert_eq!(recluster.block_directory, refresh.block_directory);
     Ok(())

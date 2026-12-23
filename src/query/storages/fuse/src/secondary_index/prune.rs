@@ -468,6 +468,8 @@ pub enum SegmentCoverage {
     Uncovered,
 }
 
+type CoverageSplit<T> = (Vec<(T, bool)>, Vec<(Uuid, T)>);
+
 impl Coverage {
     /// Finds the segments of the hits. A hit the directory does not map is of an index row of
     /// a block no longer covered: it is kept, as it may be in a segment not covered yet.
@@ -505,7 +507,7 @@ impl Coverage {
         &self,
         location: &str,
         blocks: impl IntoIterator<Item = (Option<Uuid>, T)>,
-    ) -> (Vec<(T, bool)>, Vec<(Uuid, T)>) {
+    ) -> CoverageSplit<T> {
         let covered = self.segment(location) != SegmentCoverage::Uncovered;
         let (mut kept, mut unknown) = (Vec::new(), Vec::new());
         for (id, block) in blocks {
