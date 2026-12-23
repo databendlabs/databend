@@ -86,6 +86,10 @@ use crate::pipelines::builders::SortPipelineBuilder;
 use crate::pipelines::processors::horizontal_recluster::HorizontalReclusterSource;
 use crate::pipelines::processors::horizontal_recluster::TransformPrepareReclusterIndex;
 use crate::pipelines::processors::horizontal_recluster::TransformReclusterOutputOrder;
+use crate::pipelines::processors::recluster_lineage::build_recluster_lineage_pipeline;
+use crate::pipelines::processors::recluster_lineage::compute_lineage_memory_budget;
+use crate::pipelines::processors::recluster_lineage::lineage_key_fields;
+use crate::pipelines::processors::recluster_lineage::recommended_lineage_serializers;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextSettings;
@@ -102,6 +106,8 @@ pub struct Recluster {
     pub task_batches: Option<Vec<Vec<usize>>>,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
+    #[serde(default)]
+    pub lineage_disabled: bool,
 }
 
 #[typetag::serde]
@@ -125,6 +131,7 @@ impl IPhysicalPlan for Recluster {
             task_batches: self.task_batches.clone(),
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
+            lineage_disabled: self.lineage_disabled,
         })
     }
 
@@ -358,6 +365,7 @@ impl Recluster {
         // Multiway merge, Hilbert, vector and re-aggregating tables keep their layouts.
         let sorted_outputs = if task.kind == ReclusterTaskKind::MergeBlocks
             && !multiway_merge
+            && !self.lineage_disabled
             && cluster_stats_gen.is_linear()
             && !is_materialized_view_engine(table.engine())
         {
@@ -415,103 +423,6 @@ impl Recluster {
             );
         }
 
-        // The index merge opens its sources as soon as the pipeline starts, which a sequential
-        // node batch cannot hold back, so such a batch rebuilds the indexes instead.
-        let index_merge = match multiway_merge && index_merge_allowed {
-            true if settings.get_enable_recluster_inverted_index_merge()?
-                && !table.schema().fields().iter().any(|field| {
-                    matches!(field.data_type(), TableDataType::AggregateState { .. })
-                }) =>
-            {
-                let vector_build_threshold = settings.get_vector_index_build_threshold()? as usize;
-                ReclusterIndexMergeInputs::try_create(table, task, vector_build_threshold)?
-            }
-            _ => None,
-        };
-        let index_merge = index_merge.map(|inputs| {
-            let max_live_writer_bytes = index_merge_writer_budget(
-                settings.get_max_memory_usage().unwrap_or(0) as usize,
-                self.tasks.len(),
-            );
-            ReclusterIndexMergeState::create(
-                builder.ctx.clone(),
-                table,
-                inputs,
-                max_threads,
-                max_live_writer_bytes,
-                self.table_meta_timestamps,
-            )
-        });
-        if multiway_merge {
-            if !cluster_stats_gen.is_linear() {
-                return Err(ErrorCode::Internal(
-                    "MergeBlocks requires linear cluster keys",
-                ));
-            }
-            HorizontalReclusterSource::build_pipeline(
-                builder.ctx.clone(),
-                &mut builder.main_pipeline,
-                table.clone(),
-                task,
-                &cluster_stats_gen,
-                index_merge.is_some(),
-                max_threads,
-            )?;
-        } else {
-            builder.ctx.set_partitions(plan.parts.clone())?;
-
-            table.read_data_with_parallelism(
-                builder.ctx.clone(),
-                &plan,
-                &mut builder.main_pipeline,
-                CachePolicy::READ_ONLY,
-                max_threads,
-                max_io_requests,
-            )?;
-
-            let num_input_columns = schema.fields().len();
-            if table.change_tracking_enabled() {
-                let stream_ctx = StreamContext::try_create(
-                    builder.ctx.get_function_context()?,
-                    schema,
-                    table_info.ident.seq,
-                    false,
-                    false,
-                )?;
-
-                builder
-                    .main_pipeline
-                    .add_transformer(|| TransformAddStreamColumns::new(stream_ctx.clone()));
-            }
-
-            if blockwise_sort {
-                // Compact across read streams before sorting each output block.
-                let output_len = builder.main_pipeline.output_len();
-                build_ordered_compact_pipeline(
-                    &mut builder.main_pipeline,
-                    block_thresholds,
-                    output_len,
-                    0,
-                )?;
-            }
-            if !cluster_stats_gen.eval_operators.is_empty() {
-                let eval_operators = cluster_stats_gen.eval_operators.clone();
-                let func_ctx2 = cluster_stats_gen.func_ctx.clone();
-                builder.main_pipeline.add_transformer(move || {
-                    CompoundBlockOperator::new(
-                        eval_operators.clone(),
-                        func_ctx2.clone(),
-                        num_input_columns,
-                    )
-                });
-            }
-        }
-        if index_merge.is_some() {
-            builder
-                .main_pipeline
-                .add_transformer(|| TransformReclusterOutputOrder { next_row: 0 });
-        }
-
         // Cut lines never drop below the table thresholds, so every output block,
         // including a constant-key one, is large enough to be judged complete.
         // The layout pipelines keep the task-scaled `rows_per_block`: Hilbert sizes
@@ -540,68 +451,226 @@ impl Recluster {
             ));
         }
 
-        if blockwise_sort {
-            let sort_descs: Arc<[_]> = cluster_stats_gen.sort_descs().into();
-            builder.main_pipeline.add_transformer(move || {
-                TransformSortPartial::new(LimitType::None, sort_descs.clone())
-            });
-        } else if multiway_merge {
-            let extra_key_num = cluster_stats_gen.extra_key_num;
-            builder.main_pipeline.add_accumulating_transformer(move || {
-                OrderedBlockCompactBuilder::new(compact_thresholds, extra_key_num)
-            });
-            builder.main_pipeline.try_resize(max_threads)?;
-            builder
-                .main_pipeline
-                .add_block_meta_transformer(|| TransformCompactBlock);
-        } else if cluster_stats_gen.is_hilbert() {
-            Self::build_hilbert_layout_pipeline(
-                builder,
-                task,
-                &mut cluster_stats_gen,
-                rows_per_block,
-                compact_thresholds,
+        let lineage_keys = if task.kind == ReclusterTaskKind::MergeBlocks
+            && !multiway_merge
+            && !self.lineage_disabled
+            && sorted_outputs == 1
+            && cluster_stats_gen.is_linear()
+            && matches!(table.get_storage_format(), FuseStorageFormat::Parquet)
+            && !table.change_tracking_enabled()
+            && !is_materialized_view_engine(table.engine())
+            && !table.schema().fields().iter().any(|field| {
+                matches!(field.data_type(), TableDataType::AggregateState { .. })
+                    || matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+            })
+            && !has_unmaterialized_stored_column(table.schema().as_ref(), &task.parts)
+        {
+            lineage_key_fields(&cluster_stats_gen, table.schema().fields().len())
+        } else {
+            None
+        };
+        let use_lineage_gather = lineage_keys.is_some();
+
+        // The index merge opens its sources as soon as the pipeline starts, which a sequential
+        // node batch cannot hold back, so such a batch rebuilds the indexes instead.
+        let index_merge = match (multiway_merge || use_lineage_gather) && index_merge_allowed {
+            true if settings.get_enable_recluster_inverted_index_merge()?
+                && !table.schema().fields().iter().any(|field| {
+                    matches!(field.data_type(), TableDataType::AggregateState { .. })
+                }) =>
+            {
+                let vector_build_threshold = settings.get_vector_index_build_threshold()? as usize;
+                ReclusterIndexMergeInputs::try_create(table, task, vector_build_threshold)?
+            }
+            _ => None,
+        };
+        let index_merge = index_merge.map(|inputs| {
+            let max_live_writer_bytes = index_merge_writer_budget(
+                settings.get_max_memory_usage().unwrap_or(0) as usize,
+                self.tasks.len(),
+            );
+            ReclusterIndexMergeState::create(
+                builder.ctx.clone(),
+                table,
+                inputs,
                 max_threads,
+                max_live_writer_bytes,
+                self.table_meta_timestamps,
+            )
+        });
+
+        if let Some(key_fields) = lineage_keys {
+            let active_tasks = if index_merge_allowed {
+                self.tasks.len().max(1)
+            } else {
+                1
+            };
+            let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
+            let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
+            let query_mem = settings.get_max_memory_usage()? as usize;
+            let lineage_budget =
+                compute_lineage_memory_budget(max_mem, used_mem, query_mem, 50, active_tasks);
+            let rebuilds_inverted = index_merge.is_none()
+                && table.get_table_info().meta.indexes.values().any(|idx| {
+                    matches!(
+                        idx.index_type,
+                        databend_common_meta_app::schema::TableIndexType::Inverted
+                    ) && idx.sync_creation
+                });
+            let bytes_per_output_block = output_bytes.max(compact_thresholds.min_bytes_per_block);
+            let num_serializers = recommended_lineage_serializers(
+                lineage_budget,
+                bytes_per_output_block,
+                max_threads,
+                task.virtual_column_layout.is_some(),
+                rebuilds_inverted,
+            );
+            build_recluster_lineage_pipeline(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                table,
+                &task.parts,
+                task.total_bytes,
+                task.total_compressed,
+                &cluster_stats_gen,
+                key_fields,
+                compact_thresholds,
+                settings.get_enable_fixed_rows_sort()?,
+                max_threads,
+                max_io_requests,
+                num_serializers,
+                lineage_budget,
+                index_merge.clone(),
             )?;
         } else {
-            Self::build_regular_layout_pipeline(
-                builder,
-                task,
-                &cluster_stats_gen,
-                rows_per_block,
-                compact_thresholds,
-                max_threads,
-                sorted_outputs,
-            )?;
-        }
+            if multiway_merge {
+                HorizontalReclusterSource::build_pipeline(
+                    builder.ctx.clone(),
+                    &mut builder.main_pipeline,
+                    table.clone(),
+                    task,
+                    &cluster_stats_gen,
+                    index_merge.is_some(),
+                    max_threads,
+                )?;
+            } else {
+                builder.ctx.set_partitions(plan.parts.clone())?;
 
-        let reaggregated = add_aggregate_state_reaggregate_transform(
-            &mut builder.main_pipeline,
-            table.engine(),
-            table.schema().as_ref(),
-        )?;
-        // Re-aggregation flushes rows in hash-table order, which
-        // breaks the ordering the merge sort just established.
-        // Re-sort each block before serialization: serialize-time
-        // cluster statistics read the first and last rows of a
-        // sorted block. Compact relies on the partial sort inside
-        // `cluster_gen_for_append` for the same guarantee.
-        if reaggregated {
-            let resort_descs: Arc<[_]> = cluster_stats_gen.sort_descs().into();
-            if !resort_descs.is_empty() {
-                builder.main_pipeline.add_transformer(move || {
-                    TransformSortPartial::new(LimitType::None, resort_descs.clone())
-                });
+                table.read_data_with_parallelism(
+                    builder.ctx.clone(),
+                    &plan,
+                    &mut builder.main_pipeline,
+                    CachePolicy::READ_ONLY,
+                    max_threads,
+                    max_io_requests,
+                )?;
+
+                let num_input_columns = schema.fields().len();
+                if table.change_tracking_enabled() {
+                    let stream_ctx = StreamContext::try_create(
+                        builder.ctx.get_function_context()?,
+                        schema,
+                        table_info.ident.seq,
+                        false,
+                        false,
+                    )?;
+
+                    builder
+                        .main_pipeline
+                        .add_transformer(|| TransformAddStreamColumns::new(stream_ctx.clone()));
+                }
+
+                if blockwise_sort {
+                    // Compact across read streams before sorting each output block.
+                    let output_len = builder.main_pipeline.output_len();
+                    build_ordered_compact_pipeline(
+                        &mut builder.main_pipeline,
+                        block_thresholds,
+                        output_len,
+                        0,
+                    )?;
+                }
+                if !cluster_stats_gen.eval_operators.is_empty() {
+                    let eval_operators = cluster_stats_gen.eval_operators.clone();
+                    let func_ctx2 = cluster_stats_gen.func_ctx.clone();
+                    builder.main_pipeline.add_transformer(move || {
+                        CompoundBlockOperator::new(
+                            eval_operators.clone(),
+                            func_ctx2.clone(),
+                            num_input_columns,
+                        )
+                    });
+                }
             }
-        }
+            if index_merge.is_some() {
+                builder
+                    .main_pipeline
+                    .add_transformer(|| TransformReclusterOutputOrder { next_row: 0 });
+            }
 
-        if let Some(index_merge) = &index_merge {
-            let merged_names = index_merge.inputs.merged_names();
-            builder
-                .main_pipeline
-                .add_transformer(move || TransformPrepareReclusterIndex {
-                    merged_names: merged_names.clone(),
+            if blockwise_sort {
+                let sort_descs: Arc<[_]> = cluster_stats_gen.sort_descs().into();
+                builder.main_pipeline.add_transformer(move || {
+                    TransformSortPartial::new(LimitType::None, sort_descs.clone())
                 });
+            } else if multiway_merge {
+                let extra_key_num = cluster_stats_gen.extra_key_num;
+                builder.main_pipeline.add_accumulating_transformer(move || {
+                    OrderedBlockCompactBuilder::new(compact_thresholds, extra_key_num)
+                });
+                builder.main_pipeline.try_resize(max_threads)?;
+                builder
+                    .main_pipeline
+                    .add_block_meta_transformer(|| TransformCompactBlock);
+            } else if cluster_stats_gen.is_hilbert() {
+                Self::build_hilbert_layout_pipeline(
+                    builder,
+                    task,
+                    &mut cluster_stats_gen,
+                    rows_per_block,
+                    compact_thresholds,
+                    max_threads,
+                )?;
+            } else {
+                self.build_regular_layout_pipeline(
+                    builder,
+                    task,
+                    &cluster_stats_gen,
+                    rows_per_block,
+                    compact_thresholds,
+                    max_threads,
+                    sorted_outputs,
+                )?;
+            }
+
+            let reaggregated = add_aggregate_state_reaggregate_transform(
+                &mut builder.main_pipeline,
+                table.engine(),
+                table.schema().as_ref(),
+            )?;
+            // Re-aggregation flushes rows in hash-table order, which
+            // breaks the ordering the merge sort just established.
+            // Re-sort each block before serialization: serialize-time
+            // cluster statistics read the first and last rows of a
+            // sorted block. Compact relies on the partial sort inside
+            // `cluster_gen_for_append` for the same guarantee.
+            if reaggregated {
+                let resort_descs: Arc<[_]> = cluster_stats_gen.sort_descs().into();
+                if !resort_descs.is_empty() {
+                    builder.main_pipeline.add_transformer(move || {
+                        TransformSortPartial::new(LimitType::None, resort_descs.clone())
+                    });
+                }
+            }
+
+            if let Some(index_merge) = &index_merge {
+                let merged_names = index_merge.inputs.merged_names();
+                builder
+                    .main_pipeline
+                    .add_transformer(move || TransformPrepareReclusterIndex {
+                        merged_names: merged_names.clone(),
+                    });
+            }
         }
         let virtual_column_layout = task.virtual_column_layout.clone();
         let query_ctx = builder.ctx.clone();
@@ -759,6 +828,7 @@ impl Recluster {
     }
 
     fn build_regular_layout_pipeline(
+        &self,
         builder: &mut PipelineBuilder,
         task: &ReclusterTask,
         cluster_stats_gen: &ClusterStatsGenerator,
@@ -815,8 +885,16 @@ impl Recluster {
                 .add_block_meta_transformer(|| TransformCompactBlock);
             return Ok(());
         }
+        // If runtime lineage gather fell back (`lineage_disabled`, e.g. session-dependent
+        // `to_date(ts)` under a different timezone), source blocks may not be ordered under the
+        // current session's key evaluation, so run a full row sort rather than merge-only sort.
+        let sort_kind = if self.lineage_disabled {
+            ReclusterTaskKind::SortBlocks
+        } else {
+            task.kind
+        };
         Self::build_recluster_sort_pipeline(
-            task.kind,
+            sort_kind,
             sort_pipeline_builder,
             &mut builder.main_pipeline,
         )?;
@@ -1032,6 +1110,7 @@ mod tests {
                 task_batches: Some(vec![(0..task_count).rev().collect()]),
                 table_info: table.get_table_info().clone(),
                 table_meta_timestamps,
+                lineage_disabled: false,
             };
 
             // Placement already checked the coordinator's input bound. A smaller
@@ -1236,5 +1315,125 @@ mod tests {
         // The table option `recluster_depth` bounds the depth left behind.
         assert_eq!(recluster_sorted_outputs(87, 3000, 1000, 8, Some(4)), 4);
         assert_eq!(recluster_sorted_outputs(87, 3000, 1000, 8, Some(1)), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_linear_merge_blocks_uses_lineage_and_index_merge_and_falls_back_to_full_sort()
+    -> anyhow::Result<()> {
+        let fixture = TestFixture::setup().await?;
+        fixture.create_default_database().await?;
+        let name = format!(
+            "{}.{}",
+            fixture.default_db_name(),
+            fixture.default_table_name()
+        );
+        fixture
+            .execute_command(&format!(
+                "CREATE TABLE {name}(k INT NOT NULL, doc STRING NOT NULL, INVERTED INDEX idx_doc(doc)) CLUSTER BY(k) ROW_PER_BLOCK=4 BLOCK_PER_SEGMENT=2"
+            ))
+            .await?;
+        for start in [0, 1] {
+            fixture
+                .execute_command(&format!(
+                    "INSERT INTO {name} VALUES ({start}, 'tok{start} common'), ({}, 'tok{} common')",
+                    start + 2,
+                    start + 2
+                ))
+                .await?;
+        }
+
+        let ctx = fixture.new_query_ctx().await?;
+        let table = fixture.latest_default_table().await?;
+        let fuse = FuseTable::try_from_table(table.as_ref())?;
+        let snapshot = fuse.read_table_snapshot().await?.unwrap();
+        let mut blocks = Vec::new();
+        for location in &snapshot.segments {
+            let segment = SegmentInfoReader::new(fuse.get_operator(), fuse.schema())
+                .read(location, &CachePolicy::BYPASS)
+                .await?;
+            blocks.extend(segment.block_metas()?.iter().cloned());
+        }
+        assert_eq!(blocks.len(), 2);
+        let schema = fuse.schema();
+        let column_nodes = ColumnNodes::new_from_schema(&schema.as_ref().into(), Some(&schema));
+        let metas: Vec<_> = blocks.iter().map(|b| (None, b.clone())).collect();
+        let (stats, parts) =
+            FuseTable::to_partitions(Some(&schema), &metas, &column_nodes, None, None);
+        let task = ReclusterTask {
+            parts,
+            stats,
+            total_rows: blocks.iter().map(|b| b.row_count as usize).sum(),
+            total_bytes: blocks.iter().map(|b| b.block_size as usize).sum(),
+            total_compressed: blocks.iter().map(|b| b.file_size as usize).sum(),
+            level: 0,
+            input_level_stats: vec![],
+            kind: ReclusterTaskKind::MergeBlocks,
+            overlap_depth: 2,
+            virtual_column_layout: None,
+            inverted_index_sources: blocks
+                .iter()
+                .map(|b| b.inverted_index_metas.clone().unwrap_or_default())
+                .collect(),
+        };
+        let table_meta_timestamps = TestFixture::default_table_meta_timestamps();
+
+        // 1. Default Linear MergeBlocks uses key-first lineage gather + streaming index merge.
+        let lineage_plan = PhysicalPlan::new(Recluster {
+            meta: PhysicalPlanMeta::new("Recluster"),
+            tasks: vec![task.clone()],
+            task_batches: None,
+            table_info: table.get_table_info().clone(),
+            table_meta_timestamps,
+            lineage_disabled: false,
+        });
+        let built =
+            PipelineBuilder::create(ctx.get_function_context()?, ctx.get_settings(), ctx.clone())
+                .finalize(&lineage_plan)?;
+        let proc_names: Vec<String> = built
+            .main_pipeline
+            .graph
+            .node_weights()
+            .map(|n| unsafe { n.proc.name() })
+            .collect();
+        assert!(
+            proc_names.iter().any(|n| n == "ReclusterLineageIo"),
+            "expected ReclusterLineageIo in {proc_names:?}"
+        );
+        assert!(
+            proc_names.iter().any(|n| n == "ReclusterLineageWorker"),
+            "expected ReclusterLineageWorker in {proc_names:?}"
+        );
+        assert!(
+            proc_names
+                .iter()
+                .any(|n| n.contains("TransformReclusterIndexMerge")),
+            "expected TransformReclusterIndexMerge in {proc_names:?}"
+        );
+
+        // 2. When `lineage_disabled = true`, fallback upgrades MergeBlocks to full row sort
+        // (`SortPartialTransform`) so unordered session-dependent keys still sort cleanly.
+        let fallback_plan = PhysicalPlan::new(Recluster {
+            meta: PhysicalPlanMeta::new("Recluster"),
+            tasks: vec![task],
+            task_batches: None,
+            table_info: table.get_table_info().clone(),
+            table_meta_timestamps,
+            lineage_disabled: true,
+        });
+        let fb_built =
+            PipelineBuilder::create(ctx.get_function_context()?, ctx.get_settings(), ctx.clone())
+                .finalize(&fallback_plan)?;
+        let fb_names: Vec<String> = fb_built
+            .main_pipeline
+            .graph
+            .node_weights()
+            .map(|n| unsafe { n.proc.name() })
+            .collect();
+        assert!(!fb_names.iter().any(|n| n == "ReclusterLineageIo"));
+        assert!(
+            fb_names.iter().any(|n| n.contains("SortPartialTransform")),
+            "expected full-sort SortPartialTransform on lineage fallback in {fb_names:?}"
+        );
+        Ok(())
     }
 }

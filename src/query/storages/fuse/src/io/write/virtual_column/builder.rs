@@ -17,7 +17,6 @@
 //! statistics computation, and Parquet serialization.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -32,65 +31,31 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
-use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
-use databend_common_expression::TableSchemaRefExt;
-use databend_common_expression::infer_schema_type;
-use databend_common_expression::types::DataType;
-use databend_common_expression::types::NumberDataType;
-use databend_storages_common_blocks::SerializedParquet;
-use databend_storages_common_blocks::blocks_to_parquet_with_stats;
-use databend_storages_common_index::Index;
-use databend_storages_common_index::RangeIndex;
-use databend_storages_common_index::VirtualColumnNameIndex;
-use databend_storages_common_index::VirtualColumnNode;
-use databend_storages_common_index::VirtualColumnSharedColumnIdMap;
-use databend_storages_common_index::VirtualColumnSharedDataType;
-use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::DraftVirtualColumnBlockMeta;
-use databend_storages_common_table_meta::meta::DraftVirtualColumnMeta;
 use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
 use databend_storages_common_table_meta::meta::Location;
-use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
-use databend_storages_common_table_meta::meta::VirtualColumnMeta;
-use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
-use jsonb::keypath::OwnedKeyPath;
-use jsonb::keypath::OwnedKeyPaths;
 use log::debug;
 use log::info;
-use parquet::file::metadata::KeyValue;
-use parquet::file::metadata::ParquetMetaData;
 
-use super::clamp_policy_limit;
 use super::columnar_tape::PathTape;
 use super::columnar_tape::TapeCell;
-use super::columnar_tape::build_direct_column;
-use super::columnar_tape::build_shared_map_column;
-use super::columnar_tape::shared_data_type_from_variant_type;
-use super::columnar_tape::shared_value_data_type;
-use super::extract_variant_fields;
-use super::fast_variant_column;
+use super::parquet_sink::write_streaming_virtual_sidecar;
 use super::path_trie::JsonbPathTrie;
 use super::path_trie::RawJsonbSlice;
 use super::path_trie::canonicalize_noncanonical_jsonb;
 use super::path_trie::visit_raw_jsonb_object_leaves;
+use super::variant_column::clamp_policy_limit;
+use super::variant_column::extract_variant_fields;
+use super::variant_column::fast_variant_column;
 use crate::MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS;
 use crate::MAX_VIRTUAL_COLUMN_PATH_STATISTICS;
-use crate::index::VIRTUAL_COLUMN_NODES_KEY;
-use crate::index::VIRTUAL_COLUMN_SHARED_COLUMN_IDS_KEY;
-use crate::index::encode_compact_virtual_column_nodes;
-use crate::index::encode_compact_virtual_column_shared_ids;
-use crate::index::encode_compact_virtual_column_string_table;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::io::write::WriteSettings;
-use crate::io::write::stream::ColumnNDVEstimatorOps;
-use crate::io::write::stream::ColumnStatsOps;
-use crate::io::write::stream::create_column_ndv_estimator;
-use crate::io::write::stream::create_column_stats_builder;
 
 const DEFAULT_VIRTUAL_COLUMN_NUMBER: usize = 32;
 
@@ -418,38 +383,6 @@ impl VirtualColumnBuilder {
         statistics
     }
 
-    fn insert_virtual_column_node(
-        root: &mut VirtualColumnNode,
-        path: &OwnedKeyPaths,
-        leaf: VirtualColumnNameIndex,
-        string_table: &mut Vec<String>,
-        string_table_index: &mut HashMap<String, u32>,
-    ) {
-        let mut current = root;
-        for segment in &path.paths {
-            let OwnedKeyPath::Name(name) = segment else {
-                unreachable!("ignore_array=true never produces Index paths");
-            };
-            let segment_id = match string_table_index.get(name.as_str()) {
-                Some(&id) => id,
-                None => {
-                    let id = string_table.len() as u32;
-                    string_table.push(name.clone());
-                    string_table_index.insert(name.clone(), id);
-                    id
-                }
-            };
-            current = current
-                .children
-                .entry(segment_id)
-                .or_insert_with(|| VirtualColumnNode {
-                    children: HashMap::new(),
-                    leaf: None,
-                });
-        }
-        current.leaf = Some(leaf);
-    }
-
     fn build_block_local_layout(
         variant_fields: &[TableField],
         source_tries: &[JsonbPathTrie],
@@ -475,85 +408,6 @@ impl VirtualColumnBuilder {
         }
         direct_paths.sort();
         VirtualColumnLayout { direct_paths }
-    }
-
-    fn shared_column_name(
-        source_column_id: ColumnId,
-        source_name: &str,
-        data_type: VirtualColumnSharedDataType,
-        parquet_column_id: u32,
-    ) -> String {
-        let tag = match data_type {
-            VirtualColumnSharedDataType::Boolean => "bool",
-            VirtualColumnSharedDataType::UInt64 => "uint64",
-            VirtualColumnSharedDataType::Int64 => "int64",
-            VirtualColumnSharedDataType::Float64 => "float64",
-            VirtualColumnSharedDataType::String => "string",
-            VirtualColumnSharedDataType::Jsonb => "jsonb",
-        };
-        format!("{source_column_id}_{source_name}__shared_{tag}_{parquet_column_id}__")
-    }
-
-    /// Computes native typed column statistics without spinning up expression
-    /// `eval_aggr` kernels or computing discarded min/max/HLL over Shared Map
-    /// key columns and Variant payloads.
-    fn build_virtual_columns_statistics(
-        virtual_block: &DataBlock,
-        virtual_fields: &[TableField],
-        virtual_column_mappings: &[Option<(ColumnId, String, VirtualColumnPhysicalType)>],
-        enable_parquet_dictionary: bool,
-    ) -> StatisticsOfColumns {
-        let mut statistics = StatisticsOfColumns::new();
-        let mut leaf_ordinal = 0usize;
-
-        for (entry, field) in virtual_block.columns().iter().zip(virtual_fields) {
-            let BlockEntry::Column(col) = entry else {
-                unreachable!("virtual block entries are always Column")
-            };
-            let field_dt = DataType::from(field.data_type());
-            match field_dt.remove_nullable() {
-                DataType::Map(inner) => {
-                    let val_leaf_id = (leaf_ordinal + 1) as u32;
-                    leaf_ordinal += 2;
-                    if enable_parquet_dictionary
-                        && let DataType::Tuple(kv_types) = *inner
-                        && RangeIndex::supported_type(&kv_types[1])
-                    {
-                        let underlying = col.as_map().unwrap().underlying_column();
-                        let val_col = &underlying.as_tuple().unwrap()[1];
-                        let mut ndv = create_column_ndv_estimator(&kv_types[1]);
-                        ndv.update_column(val_col);
-                        statistics.insert(
-                            val_leaf_id,
-                            ColumnStatistics::new(
-                                Scalar::Null,
-                                Scalar::Null,
-                                0,
-                                0,
-                                Some(ndv.finalize() as u64),
-                            ),
-                        );
-                    }
-                }
-                _ => {
-                    let leaf_id = leaf_ordinal as u32;
-                    leaf_ordinal += 1;
-                    if virtual_column_mappings[leaf_id as usize].is_some()
-                        && RangeIndex::supported_type(&field_dt)
-                    {
-                        let mut stat_builder = create_column_stats_builder(&field_dt, None);
-                        stat_builder.update_column(col);
-                        let mut col_stat = stat_builder.finalize();
-
-                        let mut ndv = create_column_ndv_estimator(&field_dt);
-                        ndv.update_column(col);
-                        col_stat.distinct_of_values = Some(ndv.finalize() as u64);
-                        statistics.insert(leaf_id, col_stat);
-                    }
-                }
-            }
-        }
-        statistics
     }
 
     #[async_backtrace::framed]
@@ -654,201 +508,16 @@ impl VirtualColumnBuilder {
             self.max_path_statistics,
         );
 
-        let mut virtual_column_mappings = Vec::new();
-        let mut virtual_fields = Vec::new();
-        let mut virtual_columns = Vec::new();
-        let mut string_table = Vec::new();
-        let mut string_table_index = HashMap::new();
-        let mut virtual_column_nodes = HashMap::new();
-        let mut typed_shared_column_ids: VirtualColumnSharedColumnIdMap = HashMap::new();
-        let mut has_shared_paths = false;
-        let mut leaf_index = 0u32;
-
-        for (source_idx, (source_field, tapes)) in self
-            .variant_fields
-            .iter()
-            .zip(source_tapes.iter())
-            .enumerate()
-        {
-            let trie = &self.source_tries[source_idx];
-            let mut sorted_paths: Vec<(OwnedKeyPaths, usize)> = tapes
-                .iter()
-                .enumerate()
-                .filter(|(_, tape)| !tape.is_empty())
-                .map(|(pid, _)| (trie.owned_key_paths(pid as u32), pid))
-                .collect();
-            sorted_paths.sort_by(|a, b| a.0.cmp(&b.0));
-
-            let mut shared_by_type: BTreeMap<
-                VirtualColumnSharedDataType,
-                Vec<(OwnedKeyPaths, usize)>,
-            > = BTreeMap::new();
-            let node = virtual_column_nodes
-                .entry(source_field.column_id)
-                .or_insert_with(|| VirtualColumnNode {
-                    children: HashMap::new(),
-                    leaf: None,
-                });
-
-            for (path, pid) in sorted_paths {
-                let tape = &tapes[pid];
-                let canonical = path.to_canonical_path();
-                let physical_type = tape.type_state.physical_type(tape.has_json_null);
-
-                if effective_layout.contains(source_field.column_id, &canonical) {
-                    let (column, table_type) =
-                        build_direct_column(total_rows, tape, &physical_type, &source_buffers)?;
-                    let physical_name = format!(
-                        "{}_{}.{}",
-                        source_field.column_id, source_field.name, canonical
-                    );
-                    virtual_columns.push(BlockEntry::Column(column));
-                    virtual_fields.push(TableField::new_from_column_id(
-                        &physical_name,
-                        table_type,
-                        leaf_index,
-                    ));
-                    virtual_column_mappings.push(Some((
-                        source_field.column_id,
-                        canonical,
-                        physical_type,
-                    )));
-                    Self::insert_virtual_column_node(
-                        node,
-                        &path,
-                        VirtualColumnNameIndex::Column(leaf_index),
-                        &mut string_table,
-                        &mut string_table_index,
-                    );
-                    leaf_index += 1;
-                } else {
-                    shared_by_type
-                        .entry(shared_data_type_from_variant_type(&physical_type))
-                        .or_default()
-                        .push((path, pid));
-                }
-            }
-
-            for (shared_dt, shared_values) in shared_by_type {
-                if shared_values.is_empty() {
-                    continue;
-                }
-                has_shared_paths = true;
-                let shared_pids: Vec<usize> = shared_values.iter().map(|(_, pid)| *pid).collect();
-                let column = build_shared_map_column(
-                    shared_dt,
-                    &shared_pids,
-                    tapes,
-                    total_rows,
-                    &source_buffers,
-                );
-                let map_type = TableDataType::Map(Box::new(TableDataType::Tuple {
-                    fields_name: vec!["key".to_string(), "value".to_string()],
-                    fields_type: vec![
-                        TableDataType::Number(NumberDataType::UInt32),
-                        infer_schema_type(&shared_value_data_type(shared_dt)).unwrap(),
-                    ],
-                }));
-                let physical_name = Self::shared_column_name(
-                    source_field.column_id,
-                    &source_field.name,
-                    shared_dt,
-                    leaf_index,
-                );
-                virtual_columns.push(BlockEntry::Column(column));
-                virtual_fields.push(TableField::new_from_column_id(
-                    &physical_name,
-                    map_type,
-                    leaf_index,
-                ));
-                typed_shared_column_ids
-                    .entry(source_field.column_id)
-                    .or_default()
-                    .insert(shared_dt, (leaf_index, leaf_index + 1));
-                virtual_column_mappings.extend([None, None]);
-
-                for (shared_index, (shared_path, _)) in shared_values.into_iter().enumerate() {
-                    let leaf = if matches!(shared_dt, VirtualColumnSharedDataType::Jsonb) {
-                        VirtualColumnNameIndex::Shared(shared_index as u32)
-                    } else {
-                        VirtualColumnNameIndex::TypedShared {
-                            data_type: shared_dt,
-                            index: shared_index as u32,
-                        }
-                    };
-                    Self::insert_virtual_column_node(
-                        node,
-                        &shared_path,
-                        leaf,
-                        &mut string_table,
-                        &mut string_table_index,
-                    );
-                }
-                leaf_index += 2;
-            }
-        }
-
-        self.source_tries.iter_mut().for_each(JsonbPathTrie::clear);
-        drop(source_tapes);
-        drop(source_buffers);
-
-        let virtual_block_schema = TableSchemaRefExt::create(virtual_fields);
-        debug_assert_eq!(
-            virtual_column_mappings.len(),
-            virtual_block_schema.leaf_fields().len()
-        );
-        let virtual_block = DataBlock::new(virtual_columns, total_rows);
-
-        let (string_table_key, string_table_json) =
-            encode_compact_virtual_column_string_table(&string_table)?;
-        let mut metadata = vec![
-            KeyValue {
-                key: string_table_key,
-                value: Some(string_table_json),
-            },
-            KeyValue {
-                key: VIRTUAL_COLUMN_NODES_KEY.to_string(),
-                value: Some(encode_compact_virtual_column_nodes(&virtual_column_nodes)?),
-            },
-        ];
-        if !typed_shared_column_ids.is_empty() {
-            metadata.push(KeyValue {
-                key: VIRTUAL_COLUMN_SHARED_COLUMN_IDS_KEY.to_string(),
-                value: Some(encode_compact_virtual_column_shared_ids(
-                    &typed_shared_column_ids,
-                )?),
-            });
-        }
-
-        let columns_statistics = Self::build_virtual_columns_statistics(
-            &virtual_block,
-            virtual_block_schema.fields(),
-            &virtual_column_mappings,
-            write_settings.enable_parquet_dictionary,
-        );
-
-        let SerializedParquet {
-            payload,
-            metadata: file_meta,
-        } = blocks_to_parquet_with_stats(
-            virtual_block_schema.as_ref(),
-            vec![virtual_block],
-            write_settings.table_compression,
-            write_settings.enable_parquet_dictionary,
-            Some(metadata),
-            Some(&columns_statistics),
-            write_settings.data_page_rows,
-            write_settings.data_page_bytes,
-            write_settings.string_dictionary_page_size,
+        let written = write_streaming_virtual_sidecar(
+            &self.variant_fields,
+            &mut self.source_tries,
+            source_tapes,
+            source_buffers,
+            total_rows,
+            effective_layout.as_ref(),
+            write_settings,
         )?;
-
-        let draft_virtual_column_metas = self.file_meta_to_virtual_column_metas(
-            file_meta,
-            virtual_column_mappings,
-            columns_statistics,
-        )?;
-        let data = opendal::Buffer::from(payload);
-        let data_size = data.len() as u64;
+        let data_size = written.data.len() as u64;
         let virtual_column_location = match location_generator {
             Some(generator) => generator.gen_table_virtual_block_location(table_meta_timestamps),
             None => TableMetaLocationGenerator::gen_virtual_block_location(&location.0),
@@ -856,74 +525,20 @@ impl VirtualColumnBuilder {
 
         info!(
             "Generated virtual column data for block {}: virtual_columns={}, extracted_paths={}, rows={}, bytes={}",
-            location.0,
-            virtual_block_schema.num_fields(),
-            extracted_path_count,
-            total_rows,
-            data_size
+            location.0, written.num_fields, extracted_path_count, total_rows, data_size
         );
         Ok(VirtualColumnState {
-            data,
+            data: written.data,
             draft_virtual_block_meta: DraftVirtualBlockMeta {
                 virtual_columns: Some(DraftVirtualColumnBlockMeta {
-                    virtual_column_metas: draft_virtual_column_metas,
-                    virtual_columns_complete: !has_shared_paths,
+                    virtual_column_metas: written.metas,
+                    virtual_columns_complete: !written.has_shared_paths,
                     virtual_column_size: data_size,
                     virtual_location: (virtual_column_location, 0),
                 }),
                 path_statistics: (!path_statistics.is_empty()).then_some(path_statistics),
             },
         })
-    }
-
-    fn file_meta_to_virtual_column_metas(
-        &self,
-        file_meta: ParquetMetaData,
-        virtual_column_mappings: Vec<Option<(ColumnId, String, VirtualColumnPhysicalType)>>,
-        mut columns_statistics: StatisticsOfColumns,
-    ) -> Result<Vec<DraftVirtualColumnMeta>> {
-        if file_meta.row_groups().len() != 1 {
-            return Err(ErrorCode::ParquetFileInvalid(format!(
-                "invalid parquet file, expects only one row group, but got {}",
-                file_meta.row_groups().len()
-            )));
-        }
-        let row_group = &file_meta.row_groups()[0];
-        if virtual_column_mappings.len() != row_group.columns().len() {
-            return Err(ErrorCode::ParquetFileInvalid(format!(
-                "virtual column mapping count {} does not match parquet column count {}",
-                virtual_column_mappings.len(),
-                row_group.columns().len()
-            )));
-        }
-
-        let mut metas = Vec::new();
-        for (i, (chunk_meta, mapping)) in row_group
-            .columns()
-            .iter()
-            .zip(virtual_column_mappings)
-            .enumerate()
-        {
-            let Some((source_column_id, name, physical_type)) = mapping else {
-                continue;
-            };
-            let (offset, len) = chunk_meta.byte_range();
-            let (data_type, extended_physical_type) = physical_type.encode();
-            metas.push(DraftVirtualColumnMeta {
-                source_column_id,
-                name,
-                data_type: physical_type,
-                column_meta: VirtualColumnMeta {
-                    offset,
-                    len,
-                    num_values: chunk_meta.num_values() as u64,
-                    data_type,
-                    extended_physical_type,
-                    column_stat: columns_statistics.remove(&(i as u32)),
-                },
-            });
-        }
-        Ok(metas)
     }
 }
 
@@ -1296,6 +911,171 @@ mod tests {
             "s".to_string(),
             512
         )]);
+    }
+
+    #[test]
+    fn streaming_wide_sidecar_preserves_utf8_all_types_stats_and_ndv_dictionary_gating() {
+        use bytes::Bytes;
+        use databend_common_catalog::plan::VirtualColumnLayout;
+        use databend_common_catalog::plan::VirtualColumnPath;
+        use databend_common_expression::DataSchema;
+        use databend_storages_common_index::VirtualColumnFileMeta;
+        use databend_storages_common_index::VirtualColumnSharedDataType;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::file::reader::FileReader;
+        use parquet::file::reader::SerializedFileReader;
+
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "v",
+            TableDataType::Variant,
+        )]));
+        let v_id = schema.fields[0].column_id;
+        let policy = VirtualColumnLayoutPolicy {
+            max_direct_columns: 8,
+            max_path_statistics: 64,
+        };
+        let layout = Arc::new(VirtualColumnLayout {
+            direct_paths: [
+                "d_bool",
+                "d_f64",
+                "d_high_utf8",
+                "d_i64",
+                "d_jsonb",
+                "d_low_utf8",
+                "d_u64",
+            ]
+            .into_iter()
+            .map(|p| VirtualColumnPath {
+                source_column_id: v_id,
+                path: p.to_string(),
+            })
+            .collect(),
+        });
+        let mut builder = VirtualColumnBuilder::try_create(schema, policy)
+            .unwrap()
+            .with_adaptive_layout(layout);
+
+        let jb = |s: &str| s.parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
+        let num_rows = 120usize;
+        for batch in 0..3usize {
+            let mut rows = Vec::with_capacity(40);
+            for r in 0..40usize {
+                let i = batch * 40 + r;
+                // Multi-byte UTF-8 (Chinese + Greek + Emoji) exercises `TapeCell::as_str` across
+                // both direct and shared-map columns; 120 distinct strings exceed the 0.5 NDV
+                // ratio threshold while 3 distinct strings stay dictionary-encoded.
+                let json = format!(
+                    r#"{{"d_high_utf8":"追踪链路-{i:04}-αβγ-🚀","d_low_utf8":"状态-{}","d_u64":{},"d_i64":{},"d_f64":{:.2},"d_bool":{},"d_jsonb":[{i},"{i}"],"s_high_str":"共享唯一-{i:04}-Ω","s_u64_{}":{},"s_i64":{},"s_f64":{:.3},"s_bool":{},"s_arr":[1,2]}}"#,
+                    i % 3,
+                    i * 10,
+                    -(i as i64) - 1,
+                    (i as f64) * 0.25,
+                    i % 2 == 0,
+                    i % 16,
+                    i + 100,
+                    -(i as i64) * 3,
+                    (i as f64) * 1.5,
+                    i % 3 == 0,
+                );
+                rows.push(jb(&json));
+            }
+            builder
+                .add_block(&DataBlock::new_from_columns(vec![VariantType::from_data(
+                    rows,
+                )]))
+                .unwrap();
+        }
+
+        let ws = WriteSettings {
+            enable_parquet_dictionary: true,
+            ..WriteSettings::default()
+        };
+        let state = builder
+            .finalize(&ws, &("1/b/wide_vc.parquet".into(), 0))
+            .unwrap();
+        let raw = Bytes::from(state.data.to_vec());
+        let pq_reader = SerializedFileReader::new(raw.clone()).unwrap();
+        assert_eq!(pq_reader.metadata().num_row_groups(), 1);
+        assert_eq!(
+            pq_reader.metadata().file_metadata().num_rows(),
+            num_rows as i64
+        );
+
+        let rg_meta = pq_reader.metadata().row_group(0);
+        let vc_block = state.draft_virtual_block_meta.virtual_columns.unwrap();
+        assert!(!vc_block.virtual_columns_complete);
+        assert_eq!(vc_block.virtual_column_metas.len(), 7);
+
+        // Check NDV dictionary gating on direct columns:
+        // sorted direct path order: d_bool(0), d_f64(1), d_high_utf8(2), d_i64(3), d_jsonb(4),
+        // d_low_utf8(5), d_u64(6).
+        assert!(
+            rg_meta.column(2).dictionary_page_offset().is_none(),
+            "high-NDV UTF-8 direct string column must disable dictionary encoding"
+        );
+        assert!(
+            rg_meta.column(4).dictionary_page_offset().is_none(),
+            "Variant/Jsonb direct column must disable dictionary encoding"
+        );
+        assert!(
+            rg_meta.column(5).dictionary_page_offset().is_some(),
+            "low-NDV UTF-8 direct string column must keep dictionary encoding"
+        );
+
+        // Check NDV dictionary gating on shared String map value leaf (`s_high_str` is 100% unique).
+        let file_meta = VirtualColumnFileMeta::try_from(pq_reader.metadata().clone()).unwrap();
+        let (_, shared_str_val_meta) =
+            &file_meta.typed_shared_column_metas[&v_id][&VirtualColumnSharedDataType::String];
+        let shared_str_val_idx = (0..rg_meta.num_columns())
+            .find(|&idx| {
+                rg_meta.column(idx).byte_range()
+                    == (
+                        shared_str_val_meta.meta.offset,
+                        shared_str_val_meta.meta.len,
+                    )
+            })
+            .expect("must locate shared string value leaf chunk");
+        assert!(
+            rg_meta
+                .column(shared_str_val_idx)
+                .dictionary_page_offset()
+                .is_none(),
+            "high-NDV shared-map string value leaf must disable dictionary encoding"
+        );
+
+        // Verify direct column statistics and full Arrow round-trip decoding.
+        let high_stat = vc_block
+            .virtual_column_metas
+            .iter()
+            .find(|m| m.name == "d_high_utf8")
+            .unwrap()
+            .column_meta
+            .column_stat
+            .as_ref()
+            .unwrap();
+        assert_eq!(high_stat.null_count, 0);
+        assert!(high_stat.distinct_of_values.unwrap() >= 100);
+
+        let mut arrow_reader = ParquetRecordBatchReaderBuilder::try_new(raw)
+            .unwrap()
+            .with_batch_size(usize::MAX)
+            .build()
+            .unwrap();
+        let batch = arrow_reader.next().unwrap().unwrap();
+        assert!(arrow_reader.next().is_none());
+        let recovered_table_schema: TableSchema = batch.schema().as_ref().try_into().unwrap();
+        let decoded =
+            DataBlock::from_record_batch(&DataSchema::from(&recovered_table_schema), &batch)
+                .unwrap();
+        assert_eq!(decoded.num_rows(), num_rows);
+        assert_eq!(
+            decoded.get_by_offset(2).to_column().index(119).unwrap(),
+            databend_common_expression::ScalarRef::String("追踪链路-0119-αβγ-🚀")
+        );
+        assert_eq!(
+            decoded.get_by_offset(5).to_column().index(4).unwrap(),
+            databend_common_expression::ScalarRef::String("状态-1")
+        );
     }
 
     #[test]

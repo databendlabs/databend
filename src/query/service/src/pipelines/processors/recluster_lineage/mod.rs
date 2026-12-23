@@ -18,8 +18,11 @@ databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 
 mod cutter;
 mod plan;
+mod sizing;
 mod source;
 
 pub use plan::RECLUSTER_LINEAGE_FALLBACK;
+pub use sizing::compute_lineage_memory_budget;
+pub use sizing::recommended_lineage_serializers;
 pub use source::build_recluster_lineage_pipeline;
 pub use source::lineage_key_fields;

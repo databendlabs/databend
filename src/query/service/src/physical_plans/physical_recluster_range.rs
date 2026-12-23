@@ -101,7 +101,9 @@ use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::recluster_lineage::build_recluster_lineage_pipeline;
+use crate::pipelines::processors::recluster_lineage::compute_lineage_memory_budget;
 use crate::pipelines::processors::recluster_lineage::lineage_key_fields;
+use crate::pipelines::processors::recluster_lineage::recommended_lineage_serializers;
 use crate::servers::flight::v1::exchange::DataExchange;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
 use crate::servers::flight::v1::exchange::ExchangeSorting;
@@ -562,7 +564,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
             let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
             let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
             let query_mem = settings.get_max_memory_usage()? as usize;
-            let lineage_budget = compute_spill_limit(max_mem, used_mem, query_mem, 50);
+            let lineage_budget = compute_lineage_memory_budget(max_mem, used_mem, query_mem, 50, 1);
             if settings.get_enable_recluster_inverted_index_merge()?
                 && !table
                     .schema()
@@ -615,6 +617,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 max_threads,
                 max_io,
                 num_serializers,
+                lineage_budget,
                 index_merge.clone(),
             )?;
         } else {
@@ -719,30 +722,6 @@ fn recommended_serializers(
     (ser_mem / bytes_per_block.max(32 << 20))
         .max(4)
         .min(num_workers.saturating_sub(1).max(1))
-        .max(1)
-}
-
-/// Bounds concurrent `TransformSerializeBlock` instances on the lineage gather path so wide
-/// blocks with hundreds of extracted virtual columns (each peaking ~2x block size during
-/// `virtual_columns_finish` + Parquet encode) do not OOM shared background nodes.
-fn recommended_lineage_serializers(
-    budget: usize,
-    bytes_per_block: usize,
-    max_threads: usize,
-    has_virtual_columns: bool,
-    rebuilds_inverted_index: bool,
-) -> usize {
-    let blk = bytes_per_block.max(32 << 20);
-    let mut per_ser = blk.saturating_add(blk / 4);
-    if has_virtual_columns {
-        per_ser = per_ser.saturating_add(blk);
-    }
-    if rebuilds_inverted_index {
-        per_ser = per_ser.saturating_add(blk / 2);
-    }
-    (budget / per_ser.max(64 << 20))
-        .max(4)
-        .min(max_threads.max(1))
         .max(1)
 }
 

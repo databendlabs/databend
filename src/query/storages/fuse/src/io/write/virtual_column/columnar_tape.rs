@@ -69,7 +69,13 @@ impl TapeCell {
 
     #[inline]
     fn as_str(self, bufs: &[Buffer<u8>]) -> &str {
-        std::str::from_utf8(self.bytes(bufs)).expect("validated UTF-8 JSONB string")
+        let bytes = self.bytes(bufs);
+        debug_assert_eq!(self.jentry_tag, jsonb_codec::STRING_TAG);
+        debug_assert!(std::str::from_utf8(bytes).is_ok());
+        // SAFETY: `TapeCell` is module-private and `as_str` is only invoked on `STRING_TAG`
+        // slices inside immutable `Buffer<u8>`s already validated by `jsonb_codec::validate_utf8`
+        // in `visit_raw_jsonb_object_leaves` prior to insertion.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
     }
 
     #[inline]
@@ -417,6 +423,13 @@ fn fill_sparse_values<T: Clone + Default>(
     (values, validity.into())
 }
 
+pub(super) fn direct_column_table_type(
+    physical_type: &VirtualColumnPhysicalType,
+) -> Result<TableDataType> {
+    let data_type = DataType::from(&physical_type.table_data_type()).wrap_nullable();
+    infer_schema_type(&data_type)
+}
+
 pub(super) fn build_direct_column(
     total_rows: usize,
     tape: &PathTape,
@@ -424,7 +437,7 @@ pub(super) fn build_direct_column(
     bufs: &[Buffer<u8>],
 ) -> Result<(Column, TableDataType)> {
     let data_type = DataType::from(&physical_type.table_data_type()).wrap_nullable();
-    let table_type = infer_schema_type(&data_type)?;
+    let table_type = direct_column_table_type(physical_type)?;
 
     let column = match physical_type {
         VirtualColumnPhysicalType::Jsonb => {
