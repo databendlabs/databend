@@ -113,6 +113,10 @@ fn is_index_merge_schema_mismatch_retry(err: &ErrorCode, allow_index_merge_fallb
     allow_index_merge_fallback && err.message().contains(INVERTED_INDEX_MERGE_SCHEMA_MISMATCH)
 }
 
+fn is_lineage_fallback_retry(err: &ErrorCode, allow_lineage_fallback: bool) -> bool {
+    allow_lineage_fallback && err.message().contains(RECLUSTER_LINEAGE_FALLBACK)
+}
+
 fn is_retryable_recluster_error(err: &ErrorCode, allow_lineage_fallback: bool) -> bool {
     matches!(
         err.code(),
@@ -288,20 +292,20 @@ impl Interpreter for ReclusterTableInterpreter {
                     }
                     Err(e) => {
                         let allow_lineage_fallback = !linear_final_carry.is_lineage_disabled();
+                        let lineage_fallback =
+                            is_lineage_fallback_retry(&e, allow_lineage_fallback);
                         let schema_mismatch_fallback = is_index_merge_schema_mismatch_retry(
                             &e,
                             !linear_final_carry.is_index_merge_disabled(),
                         );
                         let retryable = schema_mismatch_fallback
+                            || lineage_fallback
                             || (is_final
                                 && is_retryable_recluster_error(&e, allow_lineage_fallback));
                         if schema_mismatch_fallback {
                             linear_final_carry.disable_index_merge();
                         }
-                        if retryable
-                            && allow_lineage_fallback
-                            && e.message().contains(RECLUSTER_LINEAGE_FALLBACK)
-                        {
+                        if lineage_fallback {
                             linear_final_carry.disable_lineage_gather();
                         }
                         if retryable {
@@ -634,10 +638,11 @@ impl ReclusterTableInterpreter {
             snapshot,
             claim_manager.is_some(),
             linear_final_carry.is_index_merge_disabled(),
+            linear_final_carry.is_lineage_disabled(),
             round_ttl,
         )?;
         physical_plan.adjust_plan_id(&mut 0);
-        if self.plan.is_final && self.ctx.get_cluster().nodes.len() > 1 {
+        if (self.plan.is_final || round > 1) && self.ctx.get_cluster().nodes.len() > 1 {
             self.ctx.next_exchange_generation();
         }
         let mut build_res =
@@ -645,14 +650,13 @@ impl ReclusterTableInterpreter {
                 Ok(res) => res,
                 Err(err) => {
                     drop(claim_guard);
+                    let allow_lineage_fallback = !linear_final_carry.is_lineage_disabled();
                     let will_retry = is_index_merge_schema_mismatch_retry(
                         &err,
                         !linear_final_carry.is_index_merge_disabled(),
-                    ) || (self.plan.is_final
-                        && is_retryable_recluster_error(
-                            &err,
-                            !linear_final_carry.is_lineage_disabled(),
-                        ));
+                    ) || is_lineage_fallback_retry(&err, allow_lineage_fallback)
+                        || (self.plan.is_final
+                            && is_retryable_recluster_error(&err, allow_lineage_fallback));
                     if will_retry && let Some(claim_manager) = &claim_manager {
                         claim_manager
                             .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
@@ -746,11 +750,13 @@ impl ReclusterTableInterpreter {
             if is_range && err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW) {
                 linear_final_carry.mark_range_exhausted();
             }
+            let allow_lineage_fallback = !linear_final_carry.is_lineage_disabled();
             let will_retry = is_index_merge_schema_mismatch_retry(
                 err,
                 !linear_final_carry.is_index_merge_disabled(),
-            ) || (self.plan.is_final
-                && is_retryable_recluster_error(err, !linear_final_carry.is_lineage_disabled()));
+            ) || is_lineage_fallback_retry(err, allow_lineage_fallback)
+                || (self.plan.is_final
+                    && is_retryable_recluster_error(err, allow_lineage_fallback));
             if will_retry && let Some(claim_manager) = &claim_manager {
                 claim_manager
                     .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
@@ -846,6 +852,7 @@ impl ReclusterTableInterpreter {
         Ok(Some((candidate, snapshot, claimed_sources)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_linear_plan(
         &self,
         tbl: &dyn Table,
@@ -853,6 +860,7 @@ impl ReclusterTableInterpreter {
         snapshot: Arc<TableSnapshot>,
         acquire_commit_lock: bool,
         disable_index_merge: bool,
+        disable_lineage_gather: bool,
         ttl: Option<&MaintenanceTtl>,
     ) -> Result<PhysicalPlan> {
         let table_meta_timestamps = self
@@ -886,6 +894,7 @@ impl ReclusterTableInterpreter {
                     table_info: table_info.clone(),
                     ttl: ttl.map(|ttl| ttl.predicate.clone()),
                     meta: PhysicalPlanMeta::new("Recluster"),
+                    lineage_disabled: disable_lineage_gather,
                 });
                 (
                     plan,

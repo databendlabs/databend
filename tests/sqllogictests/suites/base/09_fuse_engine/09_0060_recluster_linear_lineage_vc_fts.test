@@ -1,0 +1,508 @@
+# Unified Linear RECLUSTER (single-round `RECLUSTER` and `enable_range_recluster = 0` `RECLUSTER FINAL`)
+# executing key-first streaming lineage gather + column-by-column streaming virtual column sidecars +
+# parallel streaming inverted-index merge (including sparse JSON fast-field scatter, multi-byte UTF-8,
+# schema evolution, timezone-shifted RECLUSTER_LINEAGE_FALLBACK full-sort retry, and renamed-column
+# INVERTED_INDEX_MERGE_SCHEMA_MISMATCH index rebuild retry).
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0060_linear_lineage_vc_fts
+
+statement ok
+CREATE DATABASE db_09_0060_linear_lineage_vc_fts
+
+statement ok
+USE db_09_0060_linear_lineage_vc_fts
+
+statement ok
+SET max_threads = 4
+
+statement ok
+SET enable_recluster_inverted_index_merge = 1
+
+# 1. Single-round non-FINAL `ALTER TABLE ... RECLUSTER` (always uses Linear `PhysicalRecluster`)
+# with Variant virtual columns (direct + shared, multi-byte UTF-8, sparse dynamic subpaths) and
+# both Text + JSON inverted indexes.
+statement ok
+CREATE TABLE spans_lin(
+    k INT NOT NULL,
+    msg STRING NOT NULL,
+    attrs VARIANT NULL,
+    INVERTED INDEX msg_idx(msg),
+    INVERTED INDEX attrs_idx(attrs)
+) CLUSTER BY(k) ROW_PER_BLOCK=200 BLOCK_PER_SEGMENT=2 ENABLE_VIRTUAL_COLUMN=true
+
+statement ok
+INSERT INTO spans_lin SELECT
+    (number * 4 + 0)::INT,
+    concat('trace', to_string(number * 4 + 0), ' 链路 公共词'),
+    parse_json(concat(
+        '{"hot_tag":"svc-', to_string(number % 3),
+        '","uniq_utf8":"请求-', to_string(number * 4 + 0), '-αβγ",',
+        '"score":', to_string(number * 4 + 0), ',',
+        '"dyn_', to_string((number * 7) % 32), '":"v', to_string(number % 11), '"}'
+    ))
+FROM numbers(400)
+
+statement ok
+INSERT INTO spans_lin SELECT
+    (number * 4 + 1)::INT,
+    concat('trace', to_string(number * 4 + 1), ' 链路 公共词'),
+    parse_json(concat(
+        '{"hot_tag":"svc-', to_string(number % 3),
+        '","uniq_utf8":"请求-', to_string(number * 4 + 1), '-αβγ",',
+        '"score":', to_string(number * 4 + 1), ',',
+        '"dyn_', to_string((number * 7 + 3) % 32), '":"v', to_string(number % 11), '"}'
+    ))
+FROM numbers(400)
+
+statement ok
+INSERT INTO spans_lin SELECT
+    (number * 4 + 2)::INT,
+    concat('trace', to_string(number * 4 + 2), ' 链路 公共词'),
+    parse_json(concat(
+        '{"hot_tag":"svc-', to_string(number % 3),
+        '","uniq_utf8":"请求-', to_string(number * 4 + 2), '-αβγ",',
+        '"score":', to_string(number * 4 + 2), ',',
+        '"dyn_', to_string((number * 7 + 5) % 32), '":"v', to_string(number % 11), '"}'
+    ))
+FROM numbers(400)
+
+statement ok
+INSERT INTO spans_lin SELECT
+    (number * 4 + 3)::INT,
+    concat('trace', to_string(number * 4 + 3), ' 链路 公共词'),
+    parse_json(concat(
+        '{"hot_tag":"svc-', to_string(number % 3),
+        '","uniq_utf8":"请求-', to_string(number * 4 + 3), '-αβγ",',
+        '"score":', to_string(number * 4 + 3), ',',
+        '"dyn_', to_string((number * 7 + 9) % 32), '":"v', to_string(number % 11), '"}'
+    ))
+FROM numbers(400)
+
+# Single-round `RECLUSTER` exercises Linear `PhysicalRecluster` directly.
+statement ok
+ALTER TABLE spans_lin RECLUSTER
+
+# Follow with Linear `RECLUSTER FINAL` (`enable_range_recluster = 0`) to converge completely.
+statement ok
+SET enable_range_recluster = 0
+
+statement ok
+ALTER TABLE spans_lin RECLUSTER FINAL
+
+# Verify virtual column reads (low-NDV direct, high-NDV UTF-8 direct, numeric direct, sparse shared).
+query III
+SELECT count(), count(DISTINCT attrs:uniq_utf8::STRING), sum(attrs:score::INT) FROM spans_lin
+----
+1600 1600 1279200
+
+query TI
+SELECT attrs:hot_tag::STRING AS tag, count() FROM spans_lin GROUP BY tag ORDER BY tag
+----
+svc-0 536
+svc-1 532
+svc-2 532
+
+query T
+SELECT attrs:uniq_utf8::STRING FROM spans_lin WHERE k = 1025
+----
+请求-1025-αβγ
+
+query I
+SELECT count() FROM spans_lin WHERE attrs:dyn_7::STRING IS NOT NULL
+----
+50
+
+# Verify merged text + JSON inverted indexes (exact term, phrase, BM25 score, fast-field range, sparse subpath).
+query II
+SELECT count(), sum(k) FROM spans_lin WHERE match(msg, '公共词')
+----
+1600 1279200
+
+query I
+SELECT k FROM spans_lin WHERE match(msg, 'trace1025')
+----
+1025
+
+query II
+SELECT k, (score() > 0)::INT FROM spans_lin WHERE match(msg, 'trace1025') ORDER BY score() DESC, k LIMIT 1
+----
+1025 1
+
+query II
+SELECT count(), sum(k) FROM spans_lin WHERE query('attrs.score:[100 TO 199]')
+----
+100 14950
+
+query I
+SELECT count() FROM spans_lin WHERE query('attrs.dyn_7:v0')
+----
+5
+
+# Every output block must be strictly ordered by cluster key with converged depth.
+query I
+SELECT count_if(prev_k > k) FROM (SELECT k, lag(k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS prev_k FROM spans_lin)
+----
+0
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0060_linear_lineage_vc_fts', 'spans_lin')
+----
+1
+
+# 2. Schema evolution (`ADD COLUMN ... DEFAULT` + computed `CLUSTER BY(-k)`) under Linear lineage + index merge.
+statement ok
+ALTER TABLE spans_lin ADD COLUMN env STRING DEFAULT 'prod-cn'
+
+statement ok
+ALTER TABLE spans_lin CLUSTER BY(-k)
+
+statement ok
+INSERT INTO spans_lin(k, msg, attrs) VALUES
+    (1600, 'trace1600 链路 公共词', parse_json('{"hot_tag":"svc-0","uniq_utf8":"请求-1600-αβγ","score":1600,"dyn_7":"v0"}')),
+    (-1, 'traceneg1 链路 公共词', parse_json('{"hot_tag":"svc-1","uniq_utf8":"请求--1-αβγ","score":-1}'))
+
+statement ok
+ALTER TABLE spans_lin RECLUSTER FINAL
+
+query III
+SELECT count(), count_if(env = 'prod-cn'), sum(attrs:score::INT) FROM spans_lin
+----
+1602 1602 1280799
+
+query I
+SELECT count() FROM spans_lin WHERE match(msg, '公共词')
+----
+1602
+
+query I
+SELECT count_if(prev_neg > (-k)) FROM (SELECT k, lag(-k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS prev_neg FROM spans_lin)
+----
+0
+
+# 3. Single-round non-FINAL `RECLUSTER` and Linear `RECLUSTER FINAL` on a timezone-shifted
+# `CLUSTER BY(to_date(ts), id)` table with inverted index + virtual columns:
+# Lineage gather detects unordered rows under the new timezone, triggers `RECLUSTER_LINEAGE_FALLBACK`,
+# cancels index merge cleanly, and retries with full row sort (`SortBlocks`) so every output block is sorted!
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE tz_lin(
+    ts TIMESTAMP NOT NULL,
+    id INT NOT NULL,
+    doc STRING NOT NULL,
+    attrs VARIANT NULL,
+    INVERTED INDEX doc_idx(doc)
+) CLUSTER BY(to_date(ts), id) ROW_PER_BLOCK=200 BLOCK_PER_SEGMENT=2 ENABLE_VIRTUAL_COLUMN=true
+
+statement ok
+SET max_threads = 1
+
+statement ok
+INSERT INTO tz_lin SELECT
+    if(number % 2 = 0, '2025-01-01 20:00:00'::TIMESTAMP, '2025-01-01 02:00:00'::TIMESTAMP),
+    (number * 4 + 0)::INT,
+    concat('tzlin', to_string(number * 4 + 0), ' marker'),
+    parse_json(concat('{"id":', to_string(number * 4 + 0), '}'))
+FROM numbers(200)
+
+statement ok
+INSERT INTO tz_lin SELECT
+    if(number % 2 = 0, '2025-01-01 20:00:00'::TIMESTAMP, '2025-01-01 02:00:00'::TIMESTAMP),
+    (number * 4 + 1)::INT,
+    concat('tzlin', to_string(number * 4 + 1), ' marker'),
+    parse_json(concat('{"id":', to_string(number * 4 + 1), '}'))
+FROM numbers(200)
+
+statement ok
+INSERT INTO tz_lin SELECT
+    if(number % 2 = 0, '2025-01-01 20:00:00'::TIMESTAMP, '2025-01-01 02:00:00'::TIMESTAMP),
+    (number * 4 + 2)::INT,
+    concat('tzlin', to_string(number * 4 + 2), ' marker'),
+    parse_json(concat('{"id":', to_string(number * 4 + 2), '}'))
+FROM numbers(200)
+
+statement ok
+INSERT INTO tz_lin SELECT
+    if(number % 2 = 0, '2025-01-01 20:00:00'::TIMESTAMP, '2025-01-01 02:00:00'::TIMESTAMP),
+    (number * 4 + 3)::INT,
+    concat('tzlin', to_string(number * 4 + 3), ' marker'),
+    parse_json(concat('{"id":', to_string(number * 4 + 3), '}'))
+FROM numbers(200)
+
+statement ok
+SET max_threads = 4
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+# Non-FINAL `RECLUSTER` must succeed via automatic 1-time `RECLUSTER_LINEAGE_FALLBACK` retry!
+statement ok
+ALTER TABLE tz_lin RECLUSTER
+
+statement ok
+ALTER TABLE tz_lin RECLUSTER FINAL
+
+query II
+SELECT count(), sum(attrs:id::INT) FROM tz_lin WHERE match(doc, 'marker')
+----
+800 319600
+
+query I
+SELECT id FROM tz_lin WHERE match(doc, 'tzlin425')
+----
+425
+
+# Verify full-sort fallback actually sorted rows inside every output block under `Asia/Shanghai`!
+query I
+SELECT count_if((prev_d > cur_d) OR (prev_d = cur_d AND prev_id > id)) FROM (
+    SELECT
+        to_date(ts) AS cur_d,
+        id,
+        lag(to_date(ts)) OVER (PARTITION BY _block_name ORDER BY _row_id) AS prev_d,
+        lag(id) OVER (PARTITION BY _block_name ORDER BY _row_id) AS prev_id
+    FROM tz_lin
+)
+----
+0
+
+statement ok
+UNSET timezone
+
+# 4. Single-round non-FINAL `RECLUSTER` after `RENAME COLUMN` on an indexed column must fall back
+# from `INVERTED_INDEX_MERGE_SCHEMA_MISMATCH` to rebuilding the index while keeping lineage gather.
+statement ok
+CREATE TABLE renamed_lin(
+    k INT NOT NULL,
+    old_doc STRING NOT NULL,
+    attrs VARIANT NULL,
+    INVERTED INDEX text_idx(old_doc)
+) CLUSTER BY(k) ROW_PER_BLOCK=200 BLOCK_PER_SEGMENT=2 ENABLE_VIRTUAL_COLUMN=true
+
+statement ok
+INSERT INTO renamed_lin SELECT (number * 2)::INT, concat('rlin', to_string(number * 2), ' shared'), parse_json(concat('{"k":', to_string(number * 2), '}')) FROM numbers(200)
+
+statement ok
+INSERT INTO renamed_lin SELECT (number * 2 + 1)::INT, concat('rlin', to_string(number * 2 + 1), ' shared'), parse_json(concat('{"k":', to_string(number * 2 + 1), '}')) FROM numbers(200)
+
+statement ok
+ALTER TABLE renamed_lin RENAME COLUMN old_doc TO new_doc
+
+statement ok
+ALTER TABLE renamed_lin RECLUSTER
+
+query III
+SELECT count(), sum(k), sum(attrs:k::INT) FROM renamed_lin WHERE match(new_doc, 'shared')
+----
+400 79800 79800
+
+query I
+SELECT k FROM renamed_lin WHERE match(new_doc, 'rlin257')
+----
+257
+
+# 5. Single-round non-FINAL Linear `RECLUSTER` with table `TTL` + virtual columns + Text & JSON
+# inverted indexes: lineage gather filters expired rows while merging surviving `.fast`/`.term`
+# entries, and handles 100%-expired indexed runs cleanly.
+statement ok
+CREATE TABLE ttl_lin(
+    k INT NOT NULL,
+    expires TIMESTAMP_TZ NOT NULL,
+    doc STRING NOT NULL,
+    attrs VARIANT NULL,
+    INVERTED INDEX doc_idx(doc),
+    INVERTED INDEX attrs_idx(attrs)
+) CLUSTER BY(k) TTL expires ROW_PER_BLOCK=200 BLOCK_PER_SEGMENT=2 ENABLE_VIRTUAL_COLUMN=true
+
+statement ok
+INSERT INTO ttl_lin SELECT
+    (number * 2)::INT,
+    if(number % 2 = 0, '2000-01-01 00:00:00+00:00', '2099-01-01 00:00:00+00:00')::TIMESTAMP_TZ,
+    concat('ttllin', to_string(number * 2), if(number % 2 = 0, ' gone', ' alive')),
+    parse_json(concat('{"state":"', if(number % 2 = 0, 'expired', 'kept'), '","v":', to_string(number * 2), '}'))
+FROM numbers(200)
+
+statement ok
+INSERT INTO ttl_lin SELECT
+    (number * 2 + 1)::INT,
+    if(number % 2 = 0, '2000-01-01 00:00:00+00:00', '2099-01-01 00:00:00+00:00')::TIMESTAMP_TZ,
+    concat('ttllin', to_string(number * 2 + 1), if(number % 2 = 0, ' gone', ' alive')),
+    parse_json(concat('{"state":"', if(number % 2 = 0, 'expired', 'kept'), '","v":', to_string(number * 2 + 1), '}'))
+FROM numbers(200)
+
+statement ok
+ALTER TABLE ttl_lin RECLUSTER
+
+statement ok
+ALTER TABLE ttl_lin RECLUSTER FINAL
+
+query III
+SELECT count(), sum(k), sum(attrs:v::INT) FROM ttl_lin
+----
+200 40100 40100
+
+query I
+SELECT count() FROM ttl_lin WHERE match(doc, 'alive')
+----
+200
+
+query I
+SELECT count() FROM ttl_lin WHERE match(doc, 'gone')
+----
+0
+
+query I
+SELECT count() FROM ttl_lin WHERE query('attrs.state:kept')
+----
+200
+
+query I
+SELECT count() FROM ttl_lin WHERE query('attrs.state:expired')
+----
+0
+
+statement ok
+CREATE TABLE ttl_all_gone_lin(
+    k INT NOT NULL,
+    expires TIMESTAMP_TZ NOT NULL,
+    doc STRING NOT NULL,
+    INVERTED INDEX doc_idx(doc)
+) CLUSTER BY(k) TTL expires ROW_PER_BLOCK=200
+
+statement ok
+INSERT INTO ttl_all_gone_lin SELECT (number * 2)::INT, '2000-01-01 00:00:00+00:00'::TIMESTAMP_TZ, 'expired' FROM numbers(50)
+
+statement ok
+INSERT INTO ttl_all_gone_lin SELECT (number * 2 + 1)::INT, '2000-01-01 00:00:00+00:00'::TIMESTAMP_TZ, 'expired' FROM numbers(50)
+
+statement ok
+ALTER TABLE ttl_all_gone_lin RECLUSTER
+
+query I
+SELECT count() FROM ttl_all_gone_lin
+----
+0
+
+# 6a. Bounded-memory S3 Linear `RECLUSTER` over interleaved runs with wide nested `MAP` columns
+# where one output block fits (`1 MiB` query budget) but whole-field `MAP` decode residency across
+# all interleaved input runs exceeds budget: selects the spill-capable sort path and preserves rows.
+statement ok
+CREATE TABLE wide_map_lin(
+    k INT NOT NULL,
+    payload MAP(VARCHAR, VARCHAR) NOT NULL
+) CLUSTER BY(k) ROW_PER_BLOCK=50 BLOCK_SIZE_THRESHOLD=131072
+
+statement ok
+INSERT INTO wide_map_lin SELECT
+    (number * 4 + 0)::INT,
+    {'tag': concat('t', to_string(number % 7)), 'blob': repeat(to_string(number % 10), 4096)}
+FROM numbers(150)
+
+statement ok
+INSERT INTO wide_map_lin SELECT
+    (number * 4 + 1)::INT,
+    {'tag': concat('t', to_string(number % 7)), 'blob': repeat(to_string((number + 1) % 10), 4096)}
+FROM numbers(150)
+
+statement ok
+INSERT INTO wide_map_lin SELECT
+    (number * 4 + 2)::INT,
+    {'tag': concat('t', to_string(number % 7)), 'blob': repeat(to_string((number + 2) % 10), 4096)}
+FROM numbers(150)
+
+statement ok
+INSERT INTO wide_map_lin SELECT
+    (number * 4 + 3)::INT,
+    {'tag': concat('t', to_string(number % 7)), 'blob': repeat(to_string((number + 3) % 10), 4096)}
+FROM numbers(150)
+
+statement ok
+SET max_query_memory_usage = 1048576
+
+statement ok
+ALTER TABLE wide_map_lin RECLUSTER
+
+query III
+SELECT count(), sum(k), sum(length(payload['blob'])) FROM wide_map_lin
+----
+600 179700 2457600
+
+statement ok
+UNSET max_query_memory_usage
+
+# 6b. Bounded-memory S3 Linear `RECLUSTER` over interleaved runs with large `.term` and `.fast`
+# inverted-index bundles: rebuilds the indexes per output block when source-index merge residency
+# exceeds `max_query_memory_usage` and returns identical FTS match and fast-field range results.
+statement ok
+CREATE TABLE idx_budget_lin(
+    k INT NOT NULL,
+    doc STRING NOT NULL,
+    attrs VARIANT NULL,
+    INVERTED INDEX doc_idx(doc),
+    INVERTED INDEX attrs_idx(attrs)
+) CLUSTER BY(k) ROW_PER_BLOCK=100 BLOCK_SIZE_THRESHOLD=131072 ENABLE_VIRTUAL_COLUMN=true
+
+statement ok
+INSERT INTO idx_budget_lin SELECT
+    (number * 4 + 0)::INT,
+    concat('ibud', to_string(number * 4 + 0), ' common ', sha2(to_string(number * 4 + 0), 256), ' ', sha2(to_string(number * 4 + 10000), 256)),
+    parse_json(concat('{"score":', to_string(number * 4 + 0), ',"h1":"', sha2(to_string(number * 4 + 0), 256), '","h2":"', sha2(to_string(number * 4 + 20000), 256), '"}'))
+FROM numbers(300)
+
+statement ok
+INSERT INTO idx_budget_lin SELECT
+    (number * 4 + 1)::INT,
+    concat('ibud', to_string(number * 4 + 1), ' common ', sha2(to_string(number * 4 + 1), 256), ' ', sha2(to_string(number * 4 + 10001), 256)),
+    parse_json(concat('{"score":', to_string(number * 4 + 1), ',"h1":"', sha2(to_string(number * 4 + 1), 256), '","h2":"', sha2(to_string(number * 4 + 20001), 256), '"}'))
+FROM numbers(300)
+
+statement ok
+INSERT INTO idx_budget_lin SELECT
+    (number * 4 + 2)::INT,
+    concat('ibud', to_string(number * 4 + 2), ' common ', sha2(to_string(number * 4 + 2), 256), ' ', sha2(to_string(number * 4 + 10002), 256)),
+    parse_json(concat('{"score":', to_string(number * 4 + 2), ',"h1":"', sha2(to_string(number * 4 + 2), 256), '","h2":"', sha2(to_string(number * 4 + 20002), 256), '"}'))
+FROM numbers(300)
+
+statement ok
+INSERT INTO idx_budget_lin SELECT
+    (number * 4 + 3)::INT,
+    concat('ibud', to_string(number * 4 + 3), ' common ', sha2(to_string(number * 4 + 3), 256), ' ', sha2(to_string(number * 4 + 10003), 256)),
+    parse_json(concat('{"score":', to_string(number * 4 + 3), ',"h1":"', sha2(to_string(number * 4 + 3), 256), '","h2":"', sha2(to_string(number * 4 + 20003), 256), '"}'))
+FROM numbers(300)
+
+statement ok
+SET max_query_memory_usage = 1572864
+
+statement ok
+ALTER TABLE idx_budget_lin RECLUSTER
+
+statement ok
+UNSET max_query_memory_usage
+
+query II
+SELECT count(), sum(attrs:score::INT) FROM idx_budget_lin WHERE match(doc, 'common')
+----
+1200 719400
+
+query II
+SELECT count(), sum(k) FROM idx_budget_lin WHERE query('attrs.score:[200 TO 599]')
+----
+400 159800
+
+query I
+SELECT k FROM idx_budget_lin WHERE match(doc, 'ibud777')
+----
+777
+
+statement ok
+UNSET enable_range_recluster
+
+statement ok
+UNSET enable_recluster_inverted_index_merge
+
+statement ok
+UNSET max_threads
+
+statement ok
+DROP DATABASE db_09_0060_linear_lineage_vc_fts
