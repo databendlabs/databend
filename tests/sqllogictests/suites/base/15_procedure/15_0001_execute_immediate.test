@@ -483,6 +483,26 @@ statement ok
 DROP TABLE t_script_like;
 
 statement ok
+CREATE OR REPLACE TABLE t_script_decimal(s STRING);
+
+statement ok
+INSERT INTO t_script_decimal VALUES ('1.23');
+
+query R
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET p := 10;
+    LET y := (SELECT to_decimal(p, 2)(s) FROM t_script_decimal GROUP BY to_decimal(10, 2)(s));
+    RETURN y;
+END;
+$$;
+----
+1.23
+
+statement ok
+DROP TABLE t_script_decimal;
+
+statement ok
 DROP TABLE t_script_group_key;
 
 # ORDER BY of a set operation.

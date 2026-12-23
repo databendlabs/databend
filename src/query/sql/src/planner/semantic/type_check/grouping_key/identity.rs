@@ -116,7 +116,7 @@ enum NodeTag {
     Udf(String),
     ScalarFunction {
         func_name: &'static str,
-        params: Vec<String>,
+        params: usize,
     },
     Session(&'static str),
 }
@@ -482,7 +482,7 @@ where A: TypeCheckAdapter
             } => (
                 NodeTag::ScalarFunction {
                     func_name,
-                    params: params.iter().map(|(name, _)| name.clone()).collect(),
+                    params: params.len(),
                 },
                 params
                     .iter()
