@@ -21,9 +21,11 @@ use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::TrimWhere;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Scalar;
 use databend_common_expression::type_check::convert_escape_pattern;
 use smallvec::smallvec;
 
+use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
 use super::scalar_rewrite::binary_op_core_function;
@@ -157,32 +159,80 @@ impl<'a> CoreExprArena<'a> {
             None => Cow::Borrowed(like_str),
         };
 
-        match classify_like_pattern(&new_like_str) {
-            LikePatternKind::Percent => {
-                let left = self.lower_ast_expr(left)?;
-                Ok(self.call(span, "is_not_null", smallvec![left]))
-            }
+        let kind = classify_like_pattern(&new_like_str);
+        if matches!(kind, LikePatternKind::Other) {
+            let name =
+                like_op_core_function(op).expect("LIKE operator should have a core function");
+            return self.lower_like_escape_expr(span, name, left, right, escape);
+        }
+        let left_first = self.lower_ast_expr(left)?;
+        let left_second = match kind {
+            LikePatternKind::PrefixRange(..) => self.lower_ast_expr(left)?,
+            _ => left_first,
+        };
+        Ok(self.like_pattern(span, kind, left_first, left_second))
+    }
+
+    /// `left LIKE pattern` for a pattern that `classify_like_pattern` reads
+    /// as no other kind, with `left` lowered once for each comparison of a
+    /// prefix range.
+    fn like_pattern(
+        &mut self,
+        span: Span,
+        kind: LikePatternKind,
+        left_first: CoreExprId,
+        left_second: CoreExprId,
+    ) -> CoreExprId {
+        match kind {
+            LikePatternKind::Percent => self.call(span, "is_not_null", smallvec![left_first]),
             LikePatternKind::Const(literal) => {
-                let left = self.lower_ast_expr(left)?;
                 let right = self.literal(None, Literal::String(literal));
-                Ok(self.call(span, "eq", smallvec![left, right]))
+                self.call(span, "eq", smallvec![left_first, right])
             }
             LikePatternKind::PrefixRange(prefix, prefix_plus) => {
-                let left_gte = self.lower_ast_expr(left)?;
                 let prefix = self.literal(None, Literal::String(prefix));
-                let gte = self.call(span, "gte", smallvec![left_gte, prefix]);
-
-                let left_lt = self.lower_ast_expr(left)?;
+                let gte = self.call(span, "gte", smallvec![left_first, prefix]);
                 let prefix_plus = self.literal(None, Literal::String(prefix_plus));
-                let lt = self.call(span, "lt", smallvec![left_lt, prefix_plus]);
+                let lt = self.call(span, "lt", smallvec![left_second, prefix_plus]);
+                self.call(span, "and", smallvec![gte, lt])
+            }
+            LikePatternKind::Other => unreachable!("a LIKE pattern of no other kind"),
+        }
+    }
 
-                Ok(self.call(span, "and", smallvec![gte, lt]))
+    /// Lower the LIKE of each pattern that a script name resolved to the value
+    /// of, as lowering does that of a literal pattern: the pattern is a literal
+    /// only once its name is resolved.
+    pub(super) fn lower_script_values(&mut self) {
+        for value in std::mem::take(&mut self.script_values) {
+            let CoreExpr::Literal {
+                value: Scalar::String(pattern),
+                ..
+            } = self.get(value)
+            else {
+                continue;
+            };
+            let kind = classify_like_pattern(pattern);
+            if matches!(kind, LikePatternKind::Other) {
+                continue;
             }
-            LikePatternKind::Other => {
-                let name =
-                    like_op_core_function(op).expect("LIKE operator should have a core function");
-                self.lower_like_escape_expr(span, name, left, right, escape)
-            }
+            let Some((index, span, left)) =
+                self.nodes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, node)| match node {
+                        CoreExpr::Call {
+                            span,
+                            func_name: "like",
+                            args,
+                        } if args.len() == 2 && args[1] == value => Some((index, *span, args[0])),
+                        _ => None,
+                    })
+            else {
+                continue;
+            };
+            let lowered = self.like_pattern(span, kind, left, left);
+            self.nodes.swap(index, lowered.index);
         }
     }
 

@@ -1137,7 +1137,7 @@ RETURN y;
 QUERY SELECT 2, __expr_result1(1)
 ITER __expr_result1(1), __expr_result_iter2(2)
 READ __expr_result_iter2(2), $0, n(0)
-QUERY SELECT (SELECT COUNT(*) FROM (SELECT number FROM numbers(3) LIMIT :0 OFFSET :0)), __expr_result4(4)
+QUERY SELECT (SELECT COUNT(*) FROM (SELECT number FROM numbers(3) LIMIT n OFFSET n)) NAMES [n = n(0)], __expr_result4(4)
 ITER __expr_result4(4), __expr_result_iter5(5)
 READ __expr_result_iter5(5), $0, y(3)
 QUERY SELECT :3, __expr_result7(7)
@@ -1147,7 +1147,7 @@ RETURN __return_val6(6)
 ---------- QUERY ---------
 QUERY: SELECT 2
 BLOCK: ($0): (2)
-QUERY: SELECT (SELECT COUNT(*) FROM (SELECT number FROM numbers(3) LIMIT 2 OFFSET 2))
+QUERY: SELECT (SELECT COUNT(*) FROM (SELECT number FROM numbers(3) LIMIT n OFFSET n)) NAMES [n = 2]
 BLOCK: ($0): (1)
 QUERY: SELECT 1
 BLOCK: ($0): (1)

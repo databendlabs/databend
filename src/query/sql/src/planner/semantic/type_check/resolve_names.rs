@@ -239,6 +239,7 @@ impl<'a> CoreExprArena<'a> {
     pub(crate) fn resolve_names(&mut self, root: CoreExprId, scope: &ClauseScope<'_>) {
         let mut resolver = Resolver::in_clause(scope);
         self.resolve_node(&mut resolver, root);
+        self.lower_script_values();
     }
 
     /// Resolve the names under `root`, the body of a definition whose
@@ -470,6 +471,7 @@ impl<'a> CoreExprArena<'a> {
                 Ok(value) => {
                     // Later passes see the value where the name was written.
                     self.nodes.swap(id.index, value.index);
+                    self.script_values.push(id);
                     self.resolve_node(resolver, id);
                     return;
                 }

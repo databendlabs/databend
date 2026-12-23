@@ -634,7 +634,7 @@ fn mock_client() -> MockClient {
             MockSet::unnamed(vec![vec![Literal::UInt64(1)]]),
         )
         .response_when(
-            "SELECT (SELECT COUNT(*) FROM (SELECT number FROM numbers(3) LIMIT 2 OFFSET 2))",
+            "SELECT (SELECT COUNT(*) FROM (SELECT number FROM numbers(3) LIMIT n OFFSET n)) NAMES [n = 2]",
             MockSet::unnamed(vec![vec![Literal::UInt64(1)]]),
         )
         .response_when(

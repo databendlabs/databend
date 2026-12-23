@@ -98,6 +98,7 @@ impl<'a> CoreExprArena<'a> {
             context_deps: ContextDeps::EMPTY,
             aggregate_function_registry,
             name_resolution_ctx: name_resolution_ctx.clone(),
+            script_values: Vec::new(),
         }
     }
 

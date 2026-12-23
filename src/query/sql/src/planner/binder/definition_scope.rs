@@ -22,6 +22,7 @@ use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::IdentifierType;
 use databend_common_ast::ast::Pivot;
 use databend_common_ast::ast::PivotValues;
+use databend_common_ast::ast::Query;
 use databend_common_ast::ast::Statement;
 use databend_storages_common_table_meta::table::stored_query_namespace;
 use derive_visitor::DriveMut;
@@ -191,32 +192,42 @@ impl DefinitionScope {
 
 /// Marks the script names of a statement, see `DefinitionScope::mark_script_names`.
 #[derive(VisitorMut)]
-#[visitor(Pivot(enter), ColumnRef(enter))]
+#[visitor(Query(enter), Pivot(enter), ColumnRef(enter))]
 struct ScriptNameMarker<'a> {
     scope: &'a DefinitionScope,
 }
 
 impl ScriptNameMarker<'_> {
+    /// LIMIT and OFFSET read no column, so SQL names nothing there: a script
+    /// name there is the value.
+    fn enter_query(&mut self, query: &mut Query) {
+        for expr in query.limit.iter_mut().chain(query.offset.iter_mut()) {
+            self.read_value(expr);
+        }
+    }
+
     /// The values of a PIVOT are literals, which SQL names nothing by: a
     /// script name there is the value.
     fn enter_pivot(&mut self, pivot: &mut Pivot) {
-        let PivotValues::ColumnValues(values) = &mut pivot.values else {
-            return;
-        };
-        for value in values {
-            if let Expr::ColumnRef {
-                column:
-                    ColumnRef {
-                        database: None,
-                        table,
-                        column: ColumnID::Name(ident),
-                    },
-                ..
-            } = value
-                && let Some(script_value) = self.scope.find_script_name(table.as_ref(), ident)
-            {
-                *value = script_value.clone();
-            }
+        if let PivotValues::ColumnValues(values) = &mut pivot.values {
+            values.iter_mut().for_each(|value| self.read_value(value));
+        }
+    }
+
+    /// Put the value of `expr` in its place if it is a script name.
+    fn read_value(&self, expr: &mut Expr) {
+        if let Expr::ColumnRef {
+            column:
+                ColumnRef {
+                    database: None,
+                    table,
+                    column: ColumnID::Name(ident),
+                },
+            ..
+        } = expr
+            && let Some(value) = self.scope.find_script_name(table.as_ref(), ident)
+        {
+            *expr = value.clone();
         }
     }
 

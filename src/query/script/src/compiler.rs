@@ -906,27 +906,6 @@ impl Compiler {
         })
     }
 
-    /// Quote the LIMIT or OFFSET argument `expr` of nested SQL: it reads no
-    /// column, so a bare name of a scalar variable is the variable.
-    fn quote_limit_argument(&self, expr: &mut Expr) {
-        if let Expr::ColumnRef {
-            span,
-            column:
-                ColumnRef {
-                    database: None,
-                    table: None,
-                    column: ColumnID::Name(column),
-                },
-        } = expr
-            && matches!(self.lookup_ref(column), Ok(RefItem::Var(_)))
-        {
-            *expr = Expr::Hole {
-                span: *span,
-                name: column.name.clone(),
-            };
-        }
-    }
-
     fn compile_sql_statement(
         &self,
         span: Span,
@@ -1141,11 +1120,8 @@ impl Compiler {
             type Error = ErrorCode;
             type Break = ();
 
-            fn visit_query(&mut self, query: &mut Query) -> Result<VisitControl> {
+            fn visit_query(&mut self, _query: &mut Query) -> Result<VisitControl> {
                 self.query_depth += 1;
-                for expr in query.limit.iter_mut().chain(query.offset.iter_mut()) {
-                    self.compiler.quote_limit_argument(expr);
-                }
                 Ok(VisitControl::Continue)
             }
 
