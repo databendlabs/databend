@@ -622,7 +622,13 @@ impl Binder {
                 }
             }
             MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched => {
-                let update_stream_columns = table.change_tracking_enabled();
+                // A DELETE uses only the `_row_id` of the rows this scan matches. When it rewrites
+                // a block, it reads the block again and computes the stream columns of the rows it
+                // keeps; a block whose rows are all deleted is dropped without reading it. So the
+                // scan neither requires nor fills in the stream columns, and a filter on a stream
+                // column sees the stored value, as in a SELECT.
+                let update_stream_columns =
+                    table.change_tracking_enabled() && *mutation_type != MutationType::Delete;
                 let is_lazy_table = match mutation_type {
                     MutationType::Merge => {
                         self.ctx.get_settings().get_enable_merge_into_row_fetch()?

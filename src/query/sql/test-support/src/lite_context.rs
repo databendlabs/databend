@@ -48,6 +48,7 @@ use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::StreamColumn;
 use databend_common_catalog::query_kind::QueryKind;
 use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
@@ -67,10 +68,14 @@ use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BLOCK_NAME_COLUMN_ID;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
+use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
+use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::ROW_ID_COLUMN_ID;
 use databend_common_expression::Scalar;
@@ -95,6 +100,7 @@ use databend_common_settings::Settings;
 use databend_common_sql::Metadata;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Planner;
+use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
 use databend_common_sql::normalize_identifier;
 use databend_common_sql::optimize;
 use databend_common_sql::optimizer::OptimizerContext;
@@ -124,6 +130,7 @@ use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::ChangeType;
+use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING;
 
 use crate::ReplayInput;
 use crate::ReplayRowAccessPolicy;
@@ -355,9 +362,31 @@ impl Table for FakeTable {
         }
     }
 
-    // for test MERGE INTO
+    // for test MERGE INTO, and DELETE with `_block_name`
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
-        column_id == ROW_ID_COLUMN_ID
+        column_id == ROW_ID_COLUMN_ID || column_id == BLOCK_NAME_COLUMN_ID
+    }
+
+    fn change_tracking_enabled(&self) -> bool {
+        self.table_info
+            .meta
+            .options
+            .get(OPT_KEY_CHANGE_TRACKING)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    }
+
+    fn stream_columns(&self) -> Vec<StreamColumn> {
+        if !self.change_tracking_enabled() {
+            return vec![];
+        }
+        [
+            ORIGIN_VERSION_COL_NAME,
+            ORIGIN_BLOCK_ID_COL_NAME,
+            ORIGIN_BLOCK_ROW_NUM_COL_NAME,
+        ]
+        .into_iter()
+        .map(|name| STREAM_COLUMN_FACTORY.get_stream_column(name).unwrap())
+        .collect()
     }
 
     fn support_column_projection(&self) -> bool {
