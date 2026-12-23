@@ -805,6 +805,24 @@ $$;
 ----
 2
 
+# A name that IDENTIFIER($v) holds is no name the statement writes.
+statement ok
+SET VARIABLE script_names_ident = 'x';
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT IDENTIFIER($script_names_ident) FROM (SELECT 1 AS x)) + (SELECT x);
+    RETURN y;
+END;
+$$;
+----
+101
+
+statement ok
+UNSET VARIABLE script_names_ident;
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

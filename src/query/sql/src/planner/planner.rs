@@ -515,12 +515,14 @@ impl Planner {
         let name_resolution_ctx =
             NameResolutionContext::try_from(self.ctx.get_settings().as_ref())?;
 
+        // Before `IDENTIFIER($v)` is expanded: the name it holds is no name
+        // the statement writes.
+        self.definition_scope.mark_script_names(stmt);
         let mut variable_normalizer =
             VariableNormalizer::new(&name_resolution_ctx, self.ctx.clone());
 
         stmt.drive_mut(&mut variable_normalizer);
         variable_normalizer.render_error()?;
-        self.definition_scope.mark_script_names(stmt);
 
         stmt.drive_mut(&mut AggregateRewriter::default());
         let mut set_ops_counter = CountSetOps::default();

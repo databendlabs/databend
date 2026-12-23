@@ -163,8 +163,18 @@ impl DefinitionScope {
         }
     }
 
-    /// Names compare as the script wrote them.
+    /// Names compare as the script wrote them. A name written as
+    /// `IDENTIFIER($v)` or `:v` is none.
     fn find_script_name(&self, table: Option<&Identifier>, column: &Identifier) -> Option<&Expr> {
+        let written = |ident: &Identifier| {
+            matches!(
+                ident.ident_type,
+                IdentifierType::None | IdentifierType::ScriptName
+            )
+        };
+        if !written(column) || table.is_some_and(|table| !written(table)) {
+            return None;
+        }
         self.script_names
             .as_ref()?
             .0
