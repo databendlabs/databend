@@ -199,7 +199,14 @@ where A: super::TypeCheckAdapter
             None
         };
 
-        let deref!((field_scalar, _)) = self.resolve_core(arena, *field_arg)?;
+        let deref!((mut field_scalar, _)) = self.resolve_core(arena, *field_arg)?;
+        let was_col_nullability_cast = is_column_nullability_cast(&field_scalar);
+        self.try_rewrite_stored_columns(&mut field_scalar, true)?;
+        let field_scalar = if was_col_nullability_cast {
+            field_scalar
+        } else {
+            unwrap_column_nullability_cast(field_scalar)
+        };
         let column_refs = match field_scalar {
             // single field without boost
             ScalarExpr::BoundColumnRef(column_ref) => {
@@ -644,5 +651,30 @@ where A: super::TypeCheckAdapter
         let scalar_expr = ScalarExpr::BoundColumnRef(BoundColumnRef { span, column });
         let data_type = DataType::Boolean;
         Ok(Box::new((scalar_expr, data_type)))
+    }
+}
+
+fn is_column_nullability_cast(scalar: &ScalarExpr) -> bool {
+    matches!(
+        scalar,
+        ScalarExpr::CastExpr(cast)
+            if !cast.is_try
+                && matches!(cast.argument.as_ref(), ScalarExpr::BoundColumnRef(_))
+                && cast.target_type.remove_nullable()
+                    == cast.argument.data_type().remove_nullable()
+    )
+}
+
+fn unwrap_column_nullability_cast(scalar: ScalarExpr) -> ScalarExpr {
+    match scalar {
+        ScalarExpr::CastExpr(cast)
+            if !cast.is_try
+                && matches!(cast.argument.as_ref(), ScalarExpr::BoundColumnRef(_))
+                && cast.target_type.remove_nullable()
+                    == cast.argument.data_type().remove_nullable() =>
+        {
+            *cast.argument
+        }
+        other => other,
     }
 }

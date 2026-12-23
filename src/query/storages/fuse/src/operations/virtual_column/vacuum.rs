@@ -30,7 +30,6 @@ use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Table;
-use databend_storages_common_table_meta::meta::BlockHLLState;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
@@ -48,11 +47,9 @@ use crate::FuseTable;
 use crate::RetentionPolicy;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1;
 use crate::io::FuseCaches;
-use crate::io::SegmentInfoReader;
 use crate::io::SegmentsIO;
 use crate::io::TableFiles;
 use crate::io::TableMetaLocationGenerator;
-use crate::io::read::read_segment_stats;
 use crate::operations::ASSUMPTION_MAX_TXN_DURATION;
 use crate::operations::BlockMetaIndex;
 use crate::operations::CommitSink;
@@ -89,24 +86,25 @@ pub async fn do_vacuum_virtual_column(
         return Ok(VirtualColumnVacuumResult::default());
     };
 
-    let mutation_entries =
+    let (mutation_entries, legacy_removed_files) =
         prepare_vacuum_virtual_column_mutations(&ctx, fuse_table, latest_snapshot.clone()).await?;
 
-    let removed_files = mutation_entries.len() as u64;
+    let detached_blocks = mutation_entries.len();
     let need_commit = !mutation_entries.is_empty();
     if need_commit {
         add_vacuum_commit_pipeline(ctx, fuse_table, pipeline, latest_snapshot, mutation_entries)?;
     }
 
     info!(
-        "Prepared virtual column vacuum in {} ms, removed {} files, need_commit={}",
+        "Prepared virtual column vacuum in {} ms, detached {} blocks (legacy={}), need_commit={}",
         start.elapsed().as_millis(),
-        removed_files,
+        detached_blocks,
+        legacy_removed_files,
         need_commit
     );
 
     Ok(VirtualColumnVacuumResult {
-        removed_files,
+        removed_files: legacy_removed_files,
         need_commit,
         need_cleanup: true,
     })
@@ -344,62 +342,71 @@ async fn prepare_vacuum_virtual_column_mutations(
     ctx: &Arc<dyn TableContext>,
     fuse_table: &FuseTable,
     latest_snapshot: Arc<TableSnapshot>,
-) -> Result<Vec<MutationLogEntry>> {
-    let table_schema = fuse_table.schema();
-    let segment_reader = SegmentInfoReader::new(fuse_table.get_operator(), table_schema.clone());
-    let file_owner = fuse_table.file_owner();
+) -> Result<(Vec<MutationLogEntry>, u64)> {
+    let detach_disabled_v2 = !fuse_table.enable_virtual_column();
+    let segments_io =
+        SegmentsIO::create(ctx.clone(), fuse_table.get_operator(), fuse_table.schema());
     let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
-    let segment_cache = FuseCaches::instance().segments.with_policy(policy);
 
     let mut mutation_entries = Vec::new();
+    let mut legacy_removed_files = 0u64;
 
-    for (segment_idx, (location, ver)) in latest_snapshot.segments.iter().enumerate() {
-        let segment_info = segment_cache
-            .get_for_table(&file_owner, &segment_reader, &(location.to_string(), *ver))
+    for (chunk_idx, chunk) in latest_snapshot
+        .segments
+        .chunks(VIRTUAL_COLUMN_SEGMENT_READ_CHUNK_SIZE)
+        .enumerate()
+    {
+        if let Err(err) = ctx.check_aborting() {
+            return Err(
+                err.with_context("virtual column vacuum aborted while preparing segment mutations")
+            );
+        }
+        let base_segment_idx = chunk_idx * VIRTUAL_COLUMN_SEGMENT_READ_CHUNK_SIZE;
+        let segments = segments_io
+            .read_segments::<Arc<CompactSegmentInfo>>(chunk, policy)
             .await?;
 
-        let additional_stats_loc = segment_info.summary.additional_stats_loc();
-        let mut segment_stats = None;
-        let blocks = segment_info.block_metas()?;
-        let block_count = blocks.len();
-
-        for (block_idx, block_meta) in blocks.into_iter().enumerate() {
-            let Some(virtual_block_meta) = &block_meta.virtual_block_meta else {
-                continue;
-            };
-
-            let virtual_location = &virtual_block_meta.virtual_location.0;
-            if virtual_location.is_empty() {
+        for (offset, segment) in segments.into_iter().enumerate() {
+            let segment_idx = base_segment_idx + offset;
+            let blocks = segment?.block_metas()?;
+            let has_detachable_sidecar = blocks.iter().any(|bm| {
+                bm.virtual_block_meta.as_ref().is_some_and(|vbm| {
+                    !vbm.virtual_location.0.is_empty()
+                        && (detach_disabled_v2
+                            || TableMetaLocationGenerator::is_legacy_virtual_block_location(
+                                &vbm.virtual_location.0,
+                            ))
+                })
+            });
+            if !has_detachable_sidecar {
                 continue;
             }
 
-            if TableMetaLocationGenerator::is_legacy_virtual_block_location(virtual_location) {
-                let mut new_block_meta = Arc::unwrap_or_clone(block_meta.clone());
-                new_block_meta.virtual_block_meta = None;
-
-                if segment_stats.is_none() {
-                    segment_stats = match additional_stats_loc.clone() {
-                        Some(loc) => {
-                            let mut stats = Arc::unwrap_or_clone(
-                                read_segment_stats(
-                                    fuse_table.get_operator_ref().clone(),
-                                    loc,
-                                    policy,
-                                )
-                                .await?,
-                            );
-                            stats.align_to_blocks(block_count)?;
-                            Some(stats)
-                        }
-                        None => None,
-                    };
+            for (block_idx, block_meta) in blocks.into_iter().enumerate() {
+                let is_legacy = block_meta.virtual_block_meta.as_ref().is_some_and(|vbm| {
+                    !vbm.virtual_location.0.is_empty()
+                        && TableMetaLocationGenerator::is_legacy_virtual_block_location(
+                            &vbm.virtual_location.0,
+                        )
+                });
+                let clear_disabled = detach_disabled_v2
+                    && (block_meta.virtual_block_meta.is_some()
+                        || block_meta.virtual_path_statistics.is_some());
+                if !is_legacy && !clear_disabled {
+                    continue;
+                }
+                if is_legacy {
+                    legacy_removed_files += 1;
                 }
 
-                let column_hlls = segment_stats
-                    .as_ref()
-                    .and_then(|v| v.block_hlls.get(block_idx))
-                    .cloned();
+                let mut new_block_meta = Arc::unwrap_or_clone(block_meta);
+                new_block_meta.virtual_block_meta = None;
+                if detach_disabled_v2 {
+                    new_block_meta.virtual_path_statistics = None;
+                }
 
+                // `TableMutationAggregator::inherit_existing_on_refresh` preserves existing
+                // per-block HLL and top-N statistics automatically when `None` is passed here.
                 mutation_entries.push(MutationLogEntry::ReplacedBlock {
                     index: BlockMetaIndex {
                         segment_idx,
@@ -408,17 +415,15 @@ async fn prepare_vacuum_virtual_column_mutations(
                     block_meta: Arc::new(ExtendedBlockMeta {
                         block_meta: new_block_meta,
                         draft_virtual_block_meta: None,
-                        column_hlls: column_hlls.map(BlockHLLState::Serialized),
+                        column_hlls: None,
                         column_top_n: None,
                     }),
                 });
-
-                continue;
             }
         }
     }
 
-    Ok(mutation_entries)
+    Ok((mutation_entries, legacy_removed_files))
 }
 
 #[async_backtrace::framed]

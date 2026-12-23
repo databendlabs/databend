@@ -417,6 +417,15 @@ pub fn parse_computed_table_field_index_expr(
     .project_column_ref(|binding| Ok(binding.index.as_field_index()))
 }
 
+/// Whether a computed-column expression of `expr_type` satisfies a declared column `field_type`.
+///
+/// Permits exact matches and implicit top-level `T -> Nullable(T)` widening so DDL definitions
+/// that omit `NOT NULL` (e.g. `has_id BOOLEAN AS (v['id'] IS NOT NULL) STORED`) do not reject
+/// non-nullable expressions.
+pub fn is_computed_column_type_compatible(expr_type: &DataType, field_type: &DataType) -> bool {
+    expr_type == field_type || &expr_type.wrap_nullable() == field_type
+}
+
 pub fn parse_computed_expr_to_string(
     ctx: Arc<dyn TableContext>,
     table_schema: TableSchemaRef,
@@ -469,7 +478,8 @@ pub fn parse_computed_expr_to_string(
             ast
         )));
     }
-    if data_type != DataType::from(field.data_type()) {
+    let target_type = DataType::from(field.data_type());
+    if !is_computed_column_type_compatible(&data_type, &target_type) {
         return Err(ErrorCode::SemanticError(format!(
             "expected computed column expression have type {}, but `{}` has type {}.",
             field.data_type(),

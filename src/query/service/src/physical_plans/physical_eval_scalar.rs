@@ -46,6 +46,7 @@ use databend_common_sql::plans::ScalarExpr;
 use databend_common_sql::plans::ScalarItem;
 use databend_common_sql::plans::Visitor;
 use databend_common_storages_fuse::operations::read::length_only::length_only_columns_of;
+use databend_common_storages_fuse::operations::read::null_only::null_only_variant_columns_of;
 use itertools::Itertools;
 
 use crate::physical_plans::TableScan;
@@ -298,6 +299,11 @@ impl PhysicalPlanBuilder {
             }
         }
         let input = scan_length_only_columns(input, &exprs, &projections);
+        let typed_exprs: Vec<_> = exprs
+            .iter()
+            .map(|(expr, _)| expr.as_expr(&BUILTIN_FUNCTIONS))
+            .collect();
+        let input = scan_null_only_virtual_columns(input, &typed_exprs, &projections);
         Ok(PhysicalPlan::new(EvalScalar {
             input,
             exprs,
@@ -516,4 +522,83 @@ fn scan_length_only_columns(
         push_downs.length_only_columns = columns;
     }
     PhysicalPlan::new(scan)
+}
+
+/// Marks `Nullable(Variant)` virtual columns on a Fuse `TableScan` as `null_only` when the
+/// enclosing `Filter` or `EvalScalar` consumes them solely through `IS [NOT] NULL`, drops them
+/// from `projections`, and any scan-local filters also read at most their null validity.
+pub(crate) fn scan_null_only_virtual_columns(
+    input: PhysicalPlan,
+    exprs: &[databend_common_expression::Expr<usize>],
+    projections: &BTreeSet<usize>,
+) -> PhysicalPlan {
+    let Some(scan) = input.as_any().downcast_ref::<TableScan>() else {
+        return input;
+    };
+    let (DataSourceInfo::TableSource(table_info), Some(push_downs), Ok(schema)) = (
+        &scan.source.source_info,
+        &scan.source.push_downs,
+        scan.output_schema(),
+    ) else {
+        return input;
+    };
+    if table_info.engine() != "FUSE" || push_downs.virtual_column.is_none() {
+        return input;
+    }
+    let upper_null_only = null_only_variant_columns_of(exprs);
+    if upper_null_only.is_empty() {
+        return input;
+    }
+    let scan_exprs = [&push_downs.filters, &push_downs.secure_filters]
+        .into_iter()
+        .flatten()
+        .flat_map(|filters| [&filters.filter, &filters.inverted_filter])
+        .chain(push_downs.prewhere.iter().map(|prewhere| &prewhere.filter))
+        .chain(push_downs.order_by.iter().map(|(expr, _, _)| expr))
+        .map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS))
+        .collect::<Vec<_>>();
+    let scan_reads: HashSet<String> = scan_exprs
+        .iter()
+        .flat_map(|expr| expr.column_refs().into_keys())
+        .collect();
+    let scan_null_only = null_only_variant_columns_of(&scan_exprs);
+
+    let eligible_names: HashSet<String> = upper_null_only
+        .into_iter()
+        .filter(|offset| !projections.contains(offset))
+        .filter_map(|offset| {
+            let symbol = schema.field(offset).name();
+            let (column, _) = scan.name_mapping.iter().find(|(_, s)| *s == symbol)?;
+            (!scan_reads.contains(column) || scan_null_only.contains(column))
+                .then(|| column.clone())
+        })
+        .collect();
+    if eligible_names.is_empty() {
+        return input;
+    }
+
+    let mut scan = scan.clone();
+    let mut updated = false;
+    if let Some(vc_info) = scan
+        .source
+        .push_downs
+        .as_mut()
+        .and_then(|pd| pd.virtual_column.as_mut())
+    {
+        for field in &mut vc_info.virtual_column_fields {
+            if !field.null_only
+                && field.data_type.remove_nullable()
+                    == databend_common_expression::TableDataType::Variant
+                && eligible_names.contains(&field.name)
+            {
+                field.null_only = true;
+                updated = true;
+            }
+        }
+    }
+    if updated {
+        PhysicalPlan::new(scan)
+    } else {
+        input
+    }
 }

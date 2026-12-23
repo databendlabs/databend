@@ -408,6 +408,20 @@ impl VirtualColumnReader {
             let is_try = virtual_column_field.is_try;
 
             if let Some(plan) = virtual_fields.get(&virtual_column_field.query_column_id) {
+                if virtual_column_field.null_only
+                    && target_type.remove_nullable() == DataType::Variant
+                {
+                    let (value, data_type) = super::null_only::eval_null_only_variant_plan(
+                        plan,
+                        record_batch.as_ref(),
+                        &orig_schema,
+                        &virtual_read_slots,
+                        &func_ctx,
+                        data_block.num_rows(),
+                    )?;
+                    data_block.add_value(value, data_type);
+                    continue;
+                }
                 let (value, data_type) = match plan {
                     VirtualFieldReadPlan::Missing => {
                         (Value::Scalar(Scalar::Null), target_type.wrap_nullable())
@@ -537,7 +551,7 @@ fn cast_to_target_type(
     Ok((cast_value, cast_expr.data_type().clone()))
 }
 
-fn column_from_record_batch(
+pub(super) fn column_from_record_batch(
     record_batch: &RecordBatch,
     orig_schema: &TableSchema,
     name: &str,
@@ -661,7 +675,7 @@ fn shared_data_type_from_physical(data_type: &DataType) -> Result<VirtualColumnS
     }
 }
 
-fn eval_read_plan(
+pub(super) fn eval_read_plan(
     plan: &VirtualFieldReadPlan,
     record_batch: &RecordBatch,
     orig_schema: &TableSchema,
@@ -1070,7 +1084,7 @@ fn materialize_shared_map_values(
         .collect())
 }
 
-fn validate_shared_map_column(
+pub(super) fn validate_shared_map_column(
     column: &Column,
     data_type: &DataType,
     num_rows: usize,

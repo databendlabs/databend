@@ -27,7 +27,9 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::TableDataType;
+use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::MATERIALIZED_VIEW_SOURCE_ROW_ID_COLUMN;
 use databend_common_meta_app::schema::TableIndex;
@@ -323,37 +325,58 @@ impl Binder {
         Ok(Plan::CreateTableIndex(Box::new(plan)))
     }
 
+    fn validate_index_columns(
+        table_schema: TableSchemaRef,
+        columns: &[Identifier],
+        index_label: &str,
+        is_supported_type: impl Fn(&TableDataType) -> bool,
+        unsupported_type_msg: impl Fn(&Identifier, &TableField) -> String,
+    ) -> Result<Vec<ColumnId>> {
+        let mut column_set = BTreeSet::new();
+        for column in columns {
+            let Ok(field) = table_schema.field_with_name(&column.name) else {
+                return Err(ErrorCode::UnsupportedIndex(format!(
+                    "Table does not have column {}",
+                    column
+                )));
+            };
+            if matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))) {
+                return Err(ErrorCode::UnsupportedIndex(format!(
+                    "{index_label} index does not support virtual computed column {}; use a STORED computed column instead",
+                    column
+                )));
+            }
+            if !is_supported_type(&field.data_type.remove_nullable()) {
+                return Err(ErrorCode::UnsupportedIndex(unsupported_type_msg(
+                    column, field,
+                )));
+            }
+            if !column_set.insert(field.column_id) {
+                return Err(ErrorCode::UnsupportedIndex(format!(
+                    "{index_label} index column must be unique, but column {} is duplicate",
+                    column.name
+                )));
+            }
+        }
+        Ok(Vec::from_iter(column_set))
+    }
+
     pub(in crate::planner::binder) fn validate_ngram_index_columns(
         table_schema: TableSchemaRef,
         columns: &[Identifier],
     ) -> Result<Vec<ColumnId>> {
-        let mut column_set = BTreeSet::new();
-        for column in columns {
-            match table_schema.field_with_name(&column.name) {
-                Ok(field) => {
-                    if field.data_type.remove_nullable() != TableDataType::String {
-                        return Err(ErrorCode::UnsupportedIndex(format!(
-                            "Ngram index currently only support String type, but the type of column {} is {}",
-                            column, field.data_type
-                        )));
-                    }
-                    if column_set.contains(&field.column_id) {
-                        return Err(ErrorCode::UnsupportedIndex(format!(
-                            "Ngram index column must be unique, but column {} is duplicate",
-                            column.name
-                        )));
-                    }
-                    column_set.insert(field.column_id);
-                }
-                Err(_) => {
-                    return Err(ErrorCode::UnsupportedIndex(format!(
-                        "Table does not have column {}",
-                        column
-                    )));
-                }
-            }
-        }
-        Ok(Vec::from_iter(column_set))
+        Self::validate_index_columns(
+            table_schema,
+            columns,
+            "Ngram",
+            |ty| *ty == TableDataType::String,
+            |column, field| {
+                format!(
+                    "Ngram index currently only support String type, but the type of column {} is {}",
+                    column, field.data_type
+                )
+            },
+        )
     }
 
     pub(in crate::planner::binder) fn validate_ngram_index_options(
@@ -446,35 +469,18 @@ impl Binder {
         table_schema: TableSchemaRef,
         columns: &[Identifier],
     ) -> Result<Vec<ColumnId>> {
-        let mut column_set = BTreeSet::new();
-        for column in columns {
-            match table_schema.field_with_name(&column.name) {
-                Ok(field) => {
-                    if field.data_type.remove_nullable() != TableDataType::String
-                        && field.data_type.remove_nullable() != TableDataType::Variant
-                    {
-                        return Err(ErrorCode::UnsupportedIndex(format!(
-                            "Inverted index currently only support String and Variant type, but the type of column {} is {}",
-                            column, field.data_type
-                        )));
-                    }
-                    if column_set.contains(&field.column_id) {
-                        return Err(ErrorCode::UnsupportedIndex(format!(
-                            "Inverted index column must be unique, but column {} is duplicate",
-                            column.name
-                        )));
-                    }
-                    column_set.insert(field.column_id);
-                }
-                Err(_) => {
-                    return Err(ErrorCode::UnsupportedIndex(format!(
-                        "Table does not have column {}",
-                        column
-                    )));
-                }
-            }
-        }
-        Ok(Vec::from_iter(column_set))
+        Self::validate_index_columns(
+            table_schema,
+            columns,
+            "Inverted",
+            |ty| matches!(ty, TableDataType::String | TableDataType::Variant),
+            |column, field| {
+                format!(
+                    "Inverted index currently only support String and Variant type, but the type of column {} is {}",
+                    column, field.data_type
+                )
+            },
+        )
     }
 
     pub(in crate::planner::binder) fn validate_inverted_index_options(
@@ -574,33 +580,18 @@ impl Binder {
         table_schema: TableSchemaRef,
         columns: &[Identifier],
     ) -> Result<Vec<ColumnId>> {
-        let mut column_set = BTreeSet::new();
-        for column in columns {
-            match table_schema.field_with_name(&column.name) {
-                Ok(field) => {
-                    if !matches!(field.data_type.remove_nullable(), TableDataType::Vector(_)) {
-                        return Err(ErrorCode::UnsupportedIndex(format!(
-                            "Vector index only support Vector type, but the type of column {} is {}",
-                            column, field.data_type
-                        )));
-                    }
-                    if column_set.contains(&field.column_id) {
-                        return Err(ErrorCode::UnsupportedIndex(format!(
-                            "Vector index column must be unique, but column {} is duplicate",
-                            column.name
-                        )));
-                    }
-                    column_set.insert(field.column_id);
-                }
-                Err(_) => {
-                    return Err(ErrorCode::UnsupportedIndex(format!(
-                        "Table does not have column {}",
-                        column
-                    )));
-                }
-            }
-        }
-        Ok(Vec::from_iter(column_set))
+        Self::validate_index_columns(
+            table_schema,
+            columns,
+            "Vector",
+            |ty| matches!(ty, TableDataType::Vector(_)),
+            |column, field| {
+                format!(
+                    "Vector index only support Vector type, but the type of column {} is {}",
+                    column, field.data_type
+                )
+            },
+        )
     }
 
     pub(in crate::planner::binder) fn validate_vector_index_options(
@@ -688,33 +679,18 @@ impl Binder {
         table_schema: TableSchemaRef,
         columns: &[Identifier],
     ) -> Result<Vec<ColumnId>> {
-        let mut column_set = BTreeSet::new();
-        for column in columns {
-            match table_schema.field_with_name(&column.name) {
-                Ok(field) => {
-                    if !matches!(field.data_type.remove_nullable(), TableDataType::Geometry) {
-                        return Err(ErrorCode::UnsupportedIndex(format!(
-                            "Spatial index only supports Geometry type, but the type of column {} is {}",
-                            column, field.data_type
-                        )));
-                    }
-                    if column_set.contains(&field.column_id) {
-                        return Err(ErrorCode::UnsupportedIndex(format!(
-                            "Spatial index column must be unique, but column {} is duplicate",
-                            column.name
-                        )));
-                    }
-                    column_set.insert(field.column_id);
-                }
-                Err(_) => {
-                    return Err(ErrorCode::UnsupportedIndex(format!(
-                        "Table does not have column {}",
-                        column
-                    )));
-                }
-            }
-        }
-        Ok(Vec::from_iter(column_set))
+        Self::validate_index_columns(
+            table_schema,
+            columns,
+            "Spatial",
+            |ty| matches!(ty, TableDataType::Geometry),
+            |column, field| {
+                format!(
+                    "Spatial index only supports Geometry type, but the type of column {} is {}",
+                    column, field.data_type
+                )
+            },
+        )
     }
 
     pub(in crate::planner::binder) fn validate_spatial_index_options(

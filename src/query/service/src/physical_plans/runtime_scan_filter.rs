@@ -596,6 +596,7 @@ mod tests {
             key_paths: OwnedKeyPaths::from_canonical_path("a").unwrap(),
             data_type: Box::new(TableDataType::Number(NumberDataType::Int64).wrap_nullable()),
             is_try: false,
+            null_only: false,
         };
         let push_downs = PushDownInfo {
             order_by: vec![(

@@ -69,6 +69,7 @@ use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
 use databend_common_sql::plans::FunctionCall;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::operations::read::null_only::null_only_variant_columns_of;
 use rand::distributions::Bernoulli;
 use rand::distributions::Distribution;
 use rand::thread_rng;
@@ -678,6 +679,16 @@ impl PhysicalPlanBuilder {
                     )
                 });
                 if !all_true {
+                    let pred_exprs: Vec<_> = predicates
+                        .iter()
+                        .map(|p| p.as_expr(&BUILTIN_FUNCTIONS))
+                        .collect();
+                    plan =
+                        crate::physical_plans::physical_eval_scalar::scan_null_only_virtual_columns(
+                            plan,
+                            &pred_exprs,
+                            &projections,
+                        );
                     plan = PhysicalPlan::new(crate::physical_plans::Filter {
                         meta: PhysicalPlanMeta::new("Filter"),
                         projections,
@@ -930,11 +941,27 @@ impl PhysicalPlanBuilder {
             }
         }
 
+        let output_symbols = match &scan.prewhere {
+            Some(prewhere) => &prewhere.output_columns,
+            None => &scan.columns,
+        };
+        let scan_exprs = [&user_filters, &secure_filters]
+            .into_iter()
+            .flatten()
+            .flat_map(|filters| [&filters.filter, &filters.inverted_filter])
+            .chain(prewhere_info.iter().map(|prewhere| &prewhere.filter))
+            .chain(order_by.iter().map(|(expr, _, _)| expr))
+            .map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS))
+            .collect::<Vec<_>>();
+        let scan_null_only = null_only_variant_columns_of(&scan_exprs);
+
         let virtual_column = self.build_virtual_column(
             virtual_columns,
             table_schema,
             output_columns.as_ref().unwrap_or(&projection),
             prewhere_info.as_ref(),
+            output_symbols,
+            &scan_null_only,
         )?;
 
         Ok(PushDownInfo {
@@ -1014,6 +1041,8 @@ impl PhysicalPlanBuilder {
         table_schema: &TableSchema,
         output_columns: &Projection,
         prewhere_info: Option<&PrewhereInfo>,
+        output_symbols: &ColumnSet,
+        scan_null_only: &HashSet<String>,
     ) -> Result<Option<VirtualColumnInfo>> {
         if virtual_columns.is_empty() {
             return Ok(None);
@@ -1021,8 +1050,12 @@ impl PhysicalPlanBuilder {
         let mut source_column_ids = HashSet::new();
         let mut virtual_column_fields = Vec::with_capacity(virtual_columns.len());
 
-        for (_, virtual_column) in virtual_columns.into_iter() {
+        for (sym, virtual_column) in virtual_columns.into_iter() {
             source_column_ids.insert(virtual_column.source_column_id);
+            let null_only = !output_symbols.contains(&sym)
+                && virtual_column.data_type.remove_nullable()
+                    == databend_common_expression::TableDataType::Variant
+                && scan_null_only.contains(&virtual_column.column_name);
             let virtual_column_field = VirtualColumnField {
                 source_column_id: virtual_column.source_column_id,
                 source_name: virtual_column.source_column_name.clone(),
@@ -1031,6 +1064,7 @@ impl PhysicalPlanBuilder {
                 key_paths: virtual_column.key_paths.clone(),
                 data_type: Box::new(virtual_column.data_type.clone()),
                 is_try: virtual_column.is_try,
+                null_only,
             };
             virtual_column_fields.push(virtual_column_field);
         }

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod null_only;
 mod virtual_column_reader;
 mod virtual_column_reader_parquet;
 
