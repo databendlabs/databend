@@ -610,6 +610,43 @@ $$;
 statement ok
 DROP FUNCTION f_script_capture;
 
+# A script name in brackets is the value, for a tuple too, which only a
+# literal index reads.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT (10, 20)[k]);
+    RETURN y;
+END;
+$$;
+----
+10
+
+# A script name of an internal column is the value where no table has it.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET _row_id := 7;
+    LET y := (SELECT _row_id);
+    RETURN y;
+END;
+$$;
+----
+7
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET rs RESULTSET := SELECT 7 AS _row_id;
+    FOR r IN rs DO
+        RETURN (SELECT r._row_id);
+    END FOR;
+END;
+$$;
+----
+7
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

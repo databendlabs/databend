@@ -341,6 +341,18 @@ where A: super::TypeCheckAdapter
                 self.resolve_map_access_from_scalar(span, expr_span, scalar, data_type, paths)
             }
             StaticVariantAccessKind::GetChain { path_ids } => {
+                // A tuple is read by a literal index or name, which a key in
+                // brackets also is once its script name is read as the value.
+                if !string_result
+                    && matches!(data_type.remove_nullable(), DataType::Tuple(_))
+                    && let Some(paths) = path_ids
+                        .iter()
+                        .map(|id| tuple_path_literal(arena, *id))
+                        .collect::<Option<VecDeque<_>>>()
+                {
+                    return self
+                        .resolve_map_access_from_scalar(span, span, scalar, data_type, paths);
+                }
                 let last_index = path_ids.len().saturating_sub(1);
                 let mut result_type = data_type;
                 for (index, path_id) in path_ids.into_iter().enumerate() {
@@ -1196,6 +1208,20 @@ impl StaticVariantAccess {
             _ => None,
         }
     }
+}
+
+/// The path of a tuple access that the literal at `id` is, as `t[1]` or
+/// `t['name']` writes it.
+fn tuple_path_literal(arena: &CoreExprArena<'_>, id: CoreExprId) -> Option<(Span, Literal)> {
+    let CoreExpr::Literal { span, value } = arena.get(id) else {
+        return None;
+    };
+    let literal = match value {
+        Scalar::String(name) => Literal::String(name.clone()),
+        Scalar::Number(number) => Literal::UInt64(u64::try_from(number.integer_to_i128()?).ok()?),
+        _ => return None,
+    };
+    Some((*span, literal))
 }
 
 fn keypath_from_scalar(value: &Scalar) -> Option<OwnedKeyPath> {

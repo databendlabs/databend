@@ -970,7 +970,7 @@ impl BindContext {
         if name_resolution_ctx.deny_column_reference {
             return Ok(None);
         }
-        let result = self.resolve_name_candidates(
+        let mut result = self.resolve_name_candidates(
             order,
             database,
             table,
@@ -978,6 +978,10 @@ impl BindContext {
             available_aliases,
             name_resolution_ctx,
         )?;
+        // An internal column whose table is not found is no column either.
+        if matches!(result.internal, Some(Err(_))) {
+            result.internal = None;
+        }
         if result.is_empty() {
             return Ok(None);
         }
