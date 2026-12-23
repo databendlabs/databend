@@ -30,10 +30,11 @@ do
 done
 
 echo "---- check files are purged;"
-# LIST may be cached, so check the actual objects in S3.
+# LIST may be cached, so check the uploaded file in S3. CREATE STAGE
+# also creates a directory marker, which COPY INTO ... PURGE should retain.
 for STAGE in "s1" "~"; do
 	prefix=$(stage_s3_prefix "@$STAGE" -uroot) || exit 1
-	count_s3_objects "$prefix" || exit 1
+	count_s3_objects "${prefix}sample.csv" || exit 1
 done
 
 echo "drop table if exists iti" | bendsql_connect_root
