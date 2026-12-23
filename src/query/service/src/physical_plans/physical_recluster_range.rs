@@ -72,7 +72,6 @@ use databend_common_pipeline_transforms::sorts::core::Rows;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_pipeline_transforms::sorts::core::VariableRowConverter;
 use databend_common_sql::StreamContext;
-use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::BlockReadResult;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseStorageFormat;
@@ -81,8 +80,6 @@ use databend_common_storages_fuse::io::BlockReader;
 use databend_common_storages_fuse::operations::NodeTightBlocks;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
-use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
-use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::route_key_to_bucket;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_io::ReadSettings;
@@ -100,8 +97,10 @@ use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
-use crate::pipelines::processors::recluster_lineage::build_recluster_lineage_pipeline;
-use crate::pipelines::processors::recluster_lineage::lineage_key_fields;
+use crate::pipelines::processors::recluster_lineage::append_recluster_serialize_and_index_merge;
+use crate::pipelines::processors::recluster_lineage::current_lineage_memory_budget;
+use crate::pipelines::processors::recluster_lineage::mount_recluster_lineage_source;
+use crate::pipelines::processors::recluster_lineage::resolve_lineage_key_fields;
 use crate::servers::flight::v1::exchange::DataExchange;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
 use crate::servers::flight::v1::exchange::ExchangeSorting;
@@ -534,12 +533,9 @@ impl IPhysicalPlan for ReclusterRangeSink {
         let mut index_merge: Option<Arc<ReclusterIndexMergeState>> = None;
         if self.use_lineage_gather
             && stats_gen.vector_operator().is_none()
-            && let Some(key_fields) = lineage_key_fields(&stats_gen, table.schema().fields().len())
             && let Some(local_tight) = self.tight_blocks_by_node.get(node_idx)
-            && !super::physical_recluster::has_unmaterialized_stored_column(
-                table.schema().as_ref(),
-                &local_tight.parts,
-            )
+            && let Some(key_fields) =
+                resolve_lineage_key_fields(table, &local_tight.parts, &stats_gen)
         {
             if !self.is_local {
                 self.input.build_pipeline(builder)?;
@@ -559,10 +555,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
             metrics_inc_recluster_block_bytes_to_read(local_bytes);
             metrics_inc_recluster_row_nums_to_read(local_rows);
             let max_io = max_threads.max(settings.get_max_storage_io_requests()? as usize);
-            let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
-            let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
-            let query_mem = settings.get_max_memory_usage()? as usize;
-            let lineage_budget = compute_spill_limit(max_mem, used_mem, query_mem, 50);
+            let lineage_budget = current_lineage_memory_budget(&builder.ctx, 1)?;
             if settings.get_enable_recluster_inverted_index_merge()?
                 && !table
                     .schema()
@@ -587,21 +580,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
                     self.table_meta_timestamps,
                 ));
             }
-            let rebuilds_inverted = index_merge.is_none()
-                && table.get_table_info().meta.indexes.values().any(|idx| {
-                    matches!(
-                        idx.index_type,
-                        databend_common_meta_app::schema::TableIndexType::Inverted
-                    ) && idx.sync_creation
-                });
-            let num_serializers = recommended_lineage_serializers(
-                lineage_budget,
-                bytes_per_block,
-                max_threads,
-                self.virtual_column_layout.is_some(),
-                rebuilds_inverted,
-            );
-            build_recluster_lineage_pipeline(
+            mount_recluster_lineage_source(
                 builder.ctx.clone(),
                 &mut builder.main_pipeline,
                 table,
@@ -611,10 +590,11 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 &stats_gen,
                 key_fields,
                 out_t,
-                settings.get_enable_fixed_rows_sort()?,
+                bytes_per_block,
                 max_threads,
                 max_io,
-                num_serializers,
+                lineage_budget,
+                self.virtual_column_layout.is_some(),
                 index_merge.clone(),
             )?;
         } else {
@@ -658,42 +638,15 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 ]));
         }
 
-        let (vc_layout, qctx, ts) = (
-            self.virtual_column_layout.clone(),
+        append_recluster_serialize_and_index_merge(
             builder.ctx.clone(),
+            &mut builder.main_pipeline,
+            table,
+            stats_gen,
+            self.virtual_column_layout.clone(),
             self.table_meta_timestamps,
-        );
-        builder.main_pipeline.add_transform(move |inp, out| {
-            match &vc_layout {
-                Some(l) => TransformSerializeBlock::try_create_with_virtual_layout(
-                    qctx.clone(),
-                    inp,
-                    out,
-                    table,
-                    stats_gen.clone(),
-                    MutationKind::Recluster,
-                    Arc::new(l.clone()),
-                    ts,
-                )?,
-                None => TransformSerializeBlock::try_create(
-                    qctx.clone(),
-                    inp,
-                    out,
-                    table,
-                    stats_gen.clone(),
-                    MutationKind::Recluster,
-                    ts,
-                )?,
-            }
-            .into_processor()
-        })?;
-        if let Some(index_merge) = index_merge {
-            builder.main_pipeline.try_resize(1)?;
-            builder.main_pipeline.add_accumulating_transformer(move || {
-                TransformReclusterIndexMerge::new(index_merge.clone())
-            });
-        }
-        Ok(())
+            index_merge,
+        )
     }
 }
 
@@ -719,30 +672,6 @@ fn recommended_serializers(
     (ser_mem / bytes_per_block.max(32 << 20))
         .max(4)
         .min(num_workers.saturating_sub(1).max(1))
-        .max(1)
-}
-
-/// Bounds concurrent `TransformSerializeBlock` instances on the lineage gather path so wide
-/// blocks with hundreds of extracted virtual columns (each peaking ~2x block size during
-/// `virtual_columns_finish` + Parquet encode) do not OOM shared background nodes.
-fn recommended_lineage_serializers(
-    budget: usize,
-    bytes_per_block: usize,
-    max_threads: usize,
-    has_virtual_columns: bool,
-    rebuilds_inverted_index: bool,
-) -> usize {
-    let blk = bytes_per_block.max(32 << 20);
-    let mut per_ser = blk.saturating_add(blk / 4);
-    if has_virtual_columns {
-        per_ser = per_ser.saturating_add(blk);
-    }
-    if rebuilds_inverted_index {
-        per_ser = per_ser.saturating_add(blk / 2);
-    }
-    (budget / per_ser.max(64 << 20))
-        .max(4)
-        .min(max_threads.max(1))
         .max(1)
 }
 

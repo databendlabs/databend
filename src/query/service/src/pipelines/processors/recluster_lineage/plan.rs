@@ -264,6 +264,9 @@ fn plan_output_ranges(
         return vec![];
     }
     let total_bytes: f64 = lineage.iter().map(|&(r, _)| row_bytes[r as usize]).sum();
+    if !thresholds.check_too_large(total_rows, total_bytes as usize) {
+        return std::iter::once(0..total_rows).collect();
+    }
     let outputs = thresholds
         .calc_compact_block_num(total_rows, total_bytes as usize)
         .clamp(1, total_rows);
@@ -422,5 +425,13 @@ mod tests {
         ]);
         assert!(plan_output_ranges(&[], &[], &t2).is_empty());
         assert_eq!(plan_output_ranges(&lin[..10], &[1.0], &t2), vec![0..10]);
+
+        // Match OrderedBlockCompactBuilder::create_output_data when total_rows == 2 * min_rows_per_block
+        // (`!thresholds.check_too_large`), e.g. `row_per_block = 2` (`min_rows_per_block = 2`) with 4 rows.
+        let t_small = BlockThresholds::new(2, 1000, 1000, 10);
+        let one_block = 0..4;
+        let got = plan_output_ranges(&lin[..4], &[4.0], &t_small);
+        assert_eq!(got, vec![one_block]);
+        assert_eq!(plan_output_ranges(&lin[..5], &[4.0], &t_small).len(), 2);
     }
 }

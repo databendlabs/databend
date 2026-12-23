@@ -29,12 +29,15 @@
 //! arrow-rs via the fork's public API. Keep in sync with the pinned fork rev.
 
 mod block;
+mod columnar;
 mod passthrough;
 
 use bytes::Bytes;
 use parquet::file::metadata::ParquetMetaData;
 
 pub use self::block::BlockParquetWriter;
+pub use self::columnar::ColumnarParquetOptions;
+pub use self::columnar::ColumnarParquetWriter;
 pub use self::passthrough::ParquetAssemblePlan;
 pub use self::passthrough::PreEncodedColumnChunk;
 pub use self::passthrough::SingleLeafEncoder;
