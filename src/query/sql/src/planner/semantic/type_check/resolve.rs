@@ -389,13 +389,14 @@ where A: TypeCheckAdapter
         &self,
         column: &ColumnRef,
         lambda_params: &[Vec<String>],
+        hide_aliases: bool,
     ) -> Result<Option<Expr>> {
         if matches!(self.scope.kind, ScopeKind::Definition(_)) {
             return Ok(None);
         }
         let env = self.name_env_here();
         self.with_clause_scope(&env, &HashSet::new(), |scope| {
-            scope.script_value(column, lambda_params)
+            scope.script_value(column, lambda_params, hide_aliases)
         })
     }
 

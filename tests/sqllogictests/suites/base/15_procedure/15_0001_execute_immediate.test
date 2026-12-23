@@ -724,6 +724,17 @@ $$;
 ----
 103
 
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT total FROM (SELECT 0 AS x, f_script_subquery_arg((SELECT x)) AS total FROM numbers(3)));
+    RETURN y;
+END;
+$$;
+----
+103
+
 query error `x` is ambiguous in a subquery
 EXECUTE IMMEDIATE $$
 BEGIN

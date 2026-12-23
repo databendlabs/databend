@@ -116,12 +116,13 @@ impl ClauseScope<'_> {
         &self,
         column: &ColumnRef,
         lambda_params: &[Vec<String>],
+        hide_aliases: bool,
     ) -> Result<Option<Expr>> {
         let mut resolver = Resolver::in_clause(self);
-        if !lambda_params.is_empty() {
+        if hide_aliases {
             resolver.aliases = AliasLookup::all(&[]);
-            resolver.lambda_params.extend_from_slice(lambda_params);
         }
+        resolver.lambda_params.extend_from_slice(lambda_params);
         let Some(name) = resolver.script_var_ref(column) else {
             return Ok(None);
         };

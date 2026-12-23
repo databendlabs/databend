@@ -933,11 +933,12 @@ where A: super::TypeCheckAdapter
             .map(|((name, target_type), arg)| {
                 let mut arg = arg.clone();
                 arg.walk_mut(&mut CallerScriptVarRefs {
-                    script_value: |column: &ColumnRef, lambda_params: &[Vec<String>]| {
-                        self.script_value_here(column, lambda_params)
+                    script_value: |column: &ColumnRef, lambda_params: &[Vec<String>], hide| {
+                        self.script_value_here(column, lambda_params, hide)
                     },
                     name_resolution_ctx: self.object_names(),
                     lambda_params: Vec::new(),
+                    in_subquery: false,
                 })?;
                 let arg = match target_type {
                     Some(target_type) => Expr::Cast {
@@ -1674,10 +1675,11 @@ struct CallerScriptVarRefs<'a, F> {
     script_value: F,
     name_resolution_ctx: &'a NameResolutionContext,
     lambda_params: Vec<Vec<String>>,
+    in_subquery: bool,
 }
 
 impl<F> AstVisitorMut for CallerScriptVarRefs<'_, F>
-where F: Fn(&ColumnRef, &[Vec<String>]) -> Result<Option<Expr>>
+where F: Fn(&ColumnRef, &[Vec<String>], bool) -> Result<Option<Expr>>
 {
     type Error = ErrorCode;
     type Break = ();
@@ -1685,7 +1687,10 @@ where F: Fn(&ColumnRef, &[Vec<String>]) -> Result<Option<Expr>>
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
         match expr {
             Expr::ColumnRef { column, .. } => {
-                if let Some(value) = (self.script_value)(column, &self.lambda_params)? {
+                // Lambda bodies and subqueries see no SELECT alias.
+                let hide_aliases = self.in_subquery || !self.lambda_params.is_empty();
+                if let Some(value) = (self.script_value)(column, &self.lambda_params, hide_aliases)?
+                {
                     *expr = value;
                 }
                 Ok(VisitControl::SkipChildren)
@@ -1728,19 +1733,22 @@ where F: Fn(&ColumnRef, &[Vec<String>]) -> Result<Option<Expr>>
     }
 
     fn visit_query(&mut self, query: &mut Query) -> Result<VisitControl> {
-        Ok(match is_plain_select(query) {
-            true => VisitControl::Continue,
-            false => VisitControl::SkipChildren,
-        })
+        if let Some(expr) = plain_select_expr(query) {
+            let in_subquery = std::mem::replace(&mut self.in_subquery, true);
+            let result = expr.walk_mut(self);
+            self.in_subquery = in_subquery;
+            result?;
+        }
+        Ok(VisitControl::SkipChildren)
     }
 }
 
-/// `SELECT expr` alone, whose names all come from outer scopes.
-fn is_plain_select(query: &Query) -> bool {
-    let SetExpr::Select(select) = &query.body else {
-        return false;
+/// The item of `SELECT expr` alone, whose names all come from outer scopes.
+fn plain_select_expr(query: &mut Query) -> Option<&mut Expr> {
+    let SetExpr::Select(select) = &mut query.body else {
+        return None;
     };
-    query.with.is_none()
+    let plain = query.with.is_none()
         && query.order_by.is_empty()
         && query.limit.is_empty()
         && query.offset.is_none()
@@ -1749,11 +1757,11 @@ fn is_plain_select(query: &Query) -> bool {
         && select.group_by.is_none()
         && select.having.is_none()
         && select.window_list.is_none()
-        && select.qualify.is_none()
-        && matches!(select.select_list.as_slice(), [SelectTarget::AliasedExpr {
-            alias: None,
-            ..
-        }])
+        && select.qualify.is_none();
+    match select.select_list.as_mut_slice() {
+        [SelectTarget::AliasedExpr { expr, alias: None }] if plain => Some(expr),
+        _ => None,
+    }
 }
 
 /// Finds the first unqualified name of an expression that is free in it and
