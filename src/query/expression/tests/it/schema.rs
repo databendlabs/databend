@@ -772,6 +772,14 @@ fn test_inner_column_matches_whole_segments() {
     assert_eq!(leaves("tu:x"), vec![3]);
     assert_eq!(leaves("t:bcd"), Vec::<ColumnId>::new());
     assert_eq!(leaves("tux"), Vec::<ColumnId>::new());
+    let nullable_ancestor = |name: &str| {
+        schema
+            .inner_column(&name.to_string())
+            .map(|c| c.has_nullable_ancestor())
+    };
+    assert_eq!(nullable_ancestor("t"), Some(false));
+    assert_eq!(nullable_ancestor("t:bc"), Some(true));
+    assert_eq!(nullable_ancestor("tu:x"), Some(false));
 }
 
 #[test]

@@ -521,6 +521,7 @@ impl DataSchema {
 pub struct InnerColumn<'a> {
     data_type: &'a TableDataType,
     first_column_id: ColumnId,
+    nullable_ancestor: bool,
 }
 
 impl InnerColumn<'_> {
@@ -529,6 +530,12 @@ impl InnerColumn<'_> {
         (0..self.data_type.num_leaf_columns() as u32)
             .map(|i| self.first_column_id + i)
             .collect()
+    }
+
+    /// Whether it is a field of a nullable tuple, at any depth. Its statistics do not count
+    /// the rows where such a tuple is NULL in blocks written before they read as NULL.
+    pub fn has_nullable_ancestor(&self) -> bool {
+        self.nullable_ancestor
     }
 }
 
@@ -972,11 +979,13 @@ impl TableSchema {
             field_name: &String,
             data_type: &'a TableDataType,
             first_column_id: ColumnId,
+            nullable_ancestor: bool,
         ) -> Option<InnerColumn<'a>> {
             if col_name == field_name {
                 return Some(InnerColumn {
                     data_type,
                     first_column_id,
+                    nullable_ancestor,
                 });
             }
             let tuple = match data_type {
@@ -993,6 +1002,7 @@ impl TableSchema {
             if !below(col_name, field_name) {
                 return None;
             }
+            let nullable_ancestor = nullable_ancestor || data_type.is_nullable();
             let mut next_column_id = first_column_id;
             for ((i, inner_field_name), inner_field_type) in
                 fields_name.iter().enumerate().zip(fields_type)
@@ -1011,6 +1021,7 @@ impl TableSchema {
                             &inner_name,
                             inner_field_type,
                             next_column_id,
+                            nullable_ancestor,
                         );
                     }
                 }
@@ -1025,6 +1036,7 @@ impl TableSchema {
                 &field.name,
                 &field.data_type,
                 field.column_id,
+                false,
             )
         })
     }
