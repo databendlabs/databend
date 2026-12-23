@@ -22,11 +22,11 @@ statement ok
 DROP DATABASE IF EXISTS vacuum_dt_src
 
 statement ok
-CREATE OR REPLACE CONNECTION vacuum_dt_conn STORAGE_TYPE = 'fs'
+CREATE OR REPLACE CONNECTION vacuum_dt_conn STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 # The stage lists the dynamic table's storage root; clear what an earlier run left there.
 statement ok
-CREATE OR REPLACE STAGE vacuum_dt_stage URL = 'fs:///tmp/03_0025_vacuum_dt_ext/'
+CREATE OR REPLACE STAGE vacuum_dt_stage URL = 's3://testbucket/03_0025_vacuum_dt_ext/' CONNECTION = (CONNECTION_NAME = 'vacuum_dt_conn')
 
 statement ok
 REMOVE @vacuum_dt_stage
@@ -43,7 +43,7 @@ INSERT INTO vacuum_dt_src.src VALUES (1), (2)
 statement ok
 CREATE DATABASE vacuum_dt_ext OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'vacuum_dt_conn',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/03_0025_vacuum_dt_ext/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/03_0025_vacuum_dt_ext/'
 )
 
 statement ok

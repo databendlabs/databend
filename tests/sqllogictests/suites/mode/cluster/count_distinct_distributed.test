@@ -1,0 +1,195 @@
+# Distributed cluster COUNT(DISTINCT): verifies multi-node two-stage deduplication,
+# composite nullable distinct keys, multi-distinct GroupingSets expansion, companion SUM/AVG,
+# Decimal64/128/256 keys, and forced spills across nodes.
+
+statement ok
+create or replace database cluster_count_distinct
+
+statement ok
+use cluster_count_distinct
+
+statement ok
+create table orders_dist(
+    site smallint null,
+    dt date not null,
+    order_id decimal(38, 0) null,
+    buyer_id bigint null,
+    sku string null,
+    amt decimal(18, 2) null
+)
+
+# Insert 4 blocks so partitions distribute across all cluster nodes.
+statement ok
+insert into orders_dist select
+    if(number % 17 = 0, null, (number % 3)::smallint),
+    to_date(number % 2),
+    if(number % 19 = 0, null, (number % 4000)::decimal(38, 0) * 1000000000000::decimal(38, 0) + 9::decimal(38, 0)),
+    if(number % 23 = 0, null, number % 1500),
+    if(number % 29 = 0, null, concat('sku_', (number % 600)::string)),
+    if(number % 11 = 0, null, (number % 50)::decimal(18, 2))
+from numbers(20000)
+
+statement ok
+insert into orders_dist select
+    if(number % 17 = 0, null, (number % 3)::smallint),
+    to_date(number % 2),
+    if(number % 19 = 0, null, (number % 4000)::decimal(38, 0) * 1000000000000::decimal(38, 0) + 9::decimal(38, 0)),
+    if(number % 23 = 0, null, number % 1500),
+    if(number % 29 = 0, null, concat('sku_', (number % 600)::string)),
+    if(number % 11 = 0, null, (number % 50)::decimal(18, 2))
+from (select number + 20000 as number from numbers(20000))
+
+statement ok
+insert into orders_dist select
+    null,
+    to_date(0),
+    null,
+    null,
+    null,
+    10.00::decimal(18, 2)
+from numbers(500)
+
+# Single-key distributed CountDistinct (Decimal128, Int64, String).
+query I
+select count(distinct order_id) from orders_dist
+----
+4000
+
+query I
+select count(distinct buyer_id) from orders_dist
+----
+1500
+
+query I
+select count(distinct sku) from orders_dist
+----
+600
+
+# Grouped distributed CountDistinct (packed 64-bit group keys + NULL group + all-NULL filter).
+query ITI
+select site, dt, count(distinct order_id) from orders_dist group by site, dt order by site nulls first, dt
+----
+NULL 1970-01-01 1115
+NULL 1970-01-02 1114
+0 1970-01-01 2000
+0 1970-01-02 2000
+1 1970-01-01 2000
+1 1970-01-02 2000
+2 1970-01-01 2000
+2 1970-01-02 2000
+
+query II
+select site, count(distinct order_id) from orders_dist where order_id is null group by site order by site nulls first
+----
+NULL 0
+0 0
+1 0
+2 0
+
+# Composite nullable COUNT(DISTINCT) + companion SUM / COUNT(*) across cluster nodes.
+query IIR
+select count(distinct order_id, sku), count(*), sum(amt) from orders_dist
+----
+12000 40500 895874.00
+
+query II
+select count(distinct order_id, sku), count(distinct sku, order_id) from orders_dist
+----
+12000 12000
+
+query II
+select site, count(distinct site, order_id) from orders_dist group by site order by site nulls first
+----
+NULL 0
+0 4000
+1 4000
+2 4000
+
+query RRR
+select sum(distinct order_id), sum(distinct amt), round(avg(distinct amt), 4) from orders_dist
+----
+7998000000000036000 1225.00 24.5000
+
+# Multi-distinct COUNT(DISTINCT) + companion SUM / AVG across cluster nodes.
+query IIIIRR
+select
+    count(distinct order_id),
+    count(distinct buyer_id),
+    count(distinct sku),
+    count(*),
+    sum(amt),
+    round(avg(amt), 4)
+from orders_dist
+----
+4000 1500 600 40500 895874.00 24.3028
+
+query TIIIIR
+select
+    dt,
+    count(distinct order_id),
+    count(distinct buyer_id),
+    count(distinct sku),
+    count(*),
+    sum(amt)
+from orders_dist
+group by dt
+order by dt
+----
+1970-01-01 2000 750 300 20500 441338.00
+1970-01-02 2000 750 300 20000 454536.00
+
+# Forced spills in distributed mode.
+statement ok
+set force_aggregate_data_spill = 1
+
+query I
+select count(distinct order_id) from orders_dist
+----
+4000
+
+query ITI
+select site, dt, count(distinct order_id) from orders_dist group by site, dt order by site nulls first, dt
+----
+NULL 1970-01-01 1115
+NULL 1970-01-02 1114
+0 1970-01-01 2000
+0 1970-01-02 2000
+1 1970-01-01 2000
+1 1970-01-02 2000
+2 1970-01-01 2000
+2 1970-01-02 2000
+
+query IIIR
+select count(distinct order_id), count(distinct buyer_id), count(distinct order_id, sku), sum(amt) from orders_dist
+----
+4000 1500 12000 895874.00
+
+statement ok
+unset force_aggregate_data_spill
+
+# Parity check with partitioned CountDistinct disabled.
+statement ok
+set enable_partitioned_count_distinct = 0
+
+query I
+select count(distinct order_id) from orders_dist
+----
+4000
+
+query ITI
+select site, dt, count(distinct order_id) from orders_dist group by site, dt order by site nulls first, dt
+----
+NULL 1970-01-01 1115
+NULL 1970-01-02 1114
+0 1970-01-01 2000
+0 1970-01-02 2000
+1 1970-01-01 2000
+1 1970-01-02 2000
+2 1970-01-01 2000
+2 1970-01-02 2000
+
+statement ok
+unset enable_partitioned_count_distinct
+
+statement ok
+drop database cluster_count_distinct

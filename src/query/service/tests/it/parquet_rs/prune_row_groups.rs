@@ -24,6 +24,7 @@ use super::data::Scenario;
 use super::data::make_test_file_rg;
 use super::utils::get_data_source_plan;
 use crate::parquet_rs::utils::create_parquet_test_fixture;
+use crate::parquet_rs::utils::stage_file;
 
 /// Enable row groups pruning and test.
 async fn test_batch(args: &[(Scenario, &str, Vec<usize>)]) {
@@ -40,8 +41,8 @@ async fn test_impl_batch(args: &[(Scenario, &str, Vec<usize>)], prune: bool) {
 
     for (scenario, predicate, expected_rgs) in args {
         let (file, arrow_schema) = make_test_file_rg(*scenario).await;
-        let file_path = file.path().to_string_lossy();
-        let sql = format!("select * from 'fs://{file_path}' where {predicate}");
+        let location = stage_file(&file).await;
+        let sql = format!("select * from {location} where {predicate}");
 
         let plan = get_data_source_plan(fixture.new_query_ctx().await.unwrap(), &sql)
             .await

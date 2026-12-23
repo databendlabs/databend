@@ -18,7 +18,6 @@ pub(crate) mod fmt;
 mod iterator;
 mod view;
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -676,25 +675,6 @@ impl BinaryViewColumn {
     pub fn validate_utf8(&self) -> Result<()> {
         // SAFETY: views are correct
         unsafe { validate_utf8_only(&self.views, &self.buffers) }
-    }
-
-    /// Convert [`BinaryViewColumn`] to [`Utf8ViewColumn`].
-    pub fn to_utf8view(&self) -> Result<Utf8ViewColumn> {
-        self.validate_utf8()?;
-        unsafe { Ok(self.to_utf8view_unchecked()) }
-    }
-
-    /// Convert [`BinaryViewColumn`] to [`Utf8ViewColumn`] without checking UTF-8.
-    ///
-    /// # Safety
-    /// The caller must ensure the underlying data is valid UTF-8.
-    pub unsafe fn to_utf8view_unchecked(&self) -> Utf8ViewColumn {
-        Utf8ViewColumn::new_unchecked(
-            self.views.clone(),
-            self.buffers.clone(),
-            Some(self.total_bytes_len()),
-            Some(self.total_buffer_len()),
-        )
     }
 }
 

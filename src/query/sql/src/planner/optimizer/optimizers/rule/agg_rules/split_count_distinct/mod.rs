@@ -1,4 +1,3 @@
-// Copyright 2020-2022 Jorge C. Leitão
 // Copyright 2021 Datafuse Labs
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,19 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::convert::TryInto;
+//! Unified optimizer rewrite splitting single-key, composite-key, and multi-key `COUNT(DISTINCT)`
+//! aggregations (alongside decomposable companions `COUNT`, `SUM0`, `SUM`, `MIN`, `MAX`, and
+//! binder-lowered `AVG`) into distributed, spillable two-stage `GROUP BY` plans.
 
-use super::*;
-use crate::types::BitChunkIter;
+mod classify;
+mod multi_set;
+mod rule;
+mod single_set;
 
-native_simd!(u8x64, u8, 64, u64);
-native_simd!(u16x32, u16, 32, u32);
-native_simd!(u32x16, u32, 16, u16);
-native_simd!(u64x8, u64, 8, u8);
-native_simd!(i8x64, i8, 64, u64);
-native_simd!(i16x32, i16, 32, u32);
-native_simd!(i32x16, i32, 16, u16);
-native_simd!(i64x8, i64, 8, u8);
-native_simd!(f16x32, f16, 32, u32);
-native_simd!(f32x16, f32, 16, u16);
-native_simd!(f64x8, f64, 8, u8);
+pub use rule::RuleSplitGroupedCountDistinct;

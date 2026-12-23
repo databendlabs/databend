@@ -130,12 +130,18 @@ class SqlLogicHooksTest(unittest.TestCase):
 
     def test_prepare_tpch_uses_python_generated_data(self):
         connection = FakeConnection([0])
-        with mock.patch.object(
-            hooks, "generate_duckdb_data", return_value=Path("/tmp/tpch_1")
-        ) as generate:
+        with (
+            mock.patch.object(
+                hooks, "generate_duckdb_data", return_value=Path("/tmp/tpch_1")
+            ) as generate,
+            mock.patch.object(
+                hooks, "upload_to_s3", return_value="s3://testbucket/sqllogic/tpch_1/"
+            ) as upload,
+        ):
             hooks.prepare_tpch(connection)
 
         generate.assert_called_once_with("tpch", 1)
+        upload.assert_called_once_with(Path("/tmp/tpch_1"), "sqllogic/tpch_1")
         self.assertEqual(len(connection.scripts), 1)
         self.assertIn("CREATE TABLE IF NOT EXISTS nation", connection.scripts[0])
         self.assertEqual(
@@ -149,12 +155,18 @@ class SqlLogicHooksTest(unittest.TestCase):
 
     def test_prepare_tpcds_uses_python_generated_data(self):
         connection = FakeConnection([0])
-        with mock.patch.object(
-            hooks, "generate_duckdb_data", return_value=Path("/tmp/tpcds_1")
-        ) as generate:
+        with (
+            mock.patch.object(
+                hooks, "generate_duckdb_data", return_value=Path("/tmp/tpcds_1")
+            ) as generate,
+            mock.patch.object(
+                hooks, "upload_to_s3", return_value="s3://testbucket/sqllogic/tpcds_1/"
+            ) as upload,
+        ):
             hooks.prepare_tpcds(connection)
 
         generate.assert_called_once_with("tpcds", 1)
+        upload.assert_called_once_with(Path("/tmp/tpcds_1"), "sqllogic/tpcds_1")
         self.assertEqual(len(connection.scripts), 1)
         self.assertIn("create table tpcds.call_center", connection.scripts[0].lower())
         self.assertEqual(
@@ -165,12 +177,16 @@ class SqlLogicHooksTest(unittest.TestCase):
     def test_prepare_stage_maps_environment_to_sql(self):
         connection = FakeConnection()
         environment = {
-            "TEST_STAGE_STORAGE": "s3",
             "TEST_STAGE_DEDUP": "sub_path",
             "TEST_STAGE_SIZE": "large",
         }
-        with mock.patch.dict(os.environ, environment, clear=False):
+        with (
+            mock.patch.dict(os.environ, environment, clear=False),
+            mock.patch.object(hooks, "upload_to_s3") as upload,
+        ):
             hooks.prepare_stage(connection)
+
+        upload.assert_called_once_with(hooks.DATA_DIR, "data")
 
         sql = "\n".join(connection.statements)
         self.assertIn("CREATE OR REPLACE STAGE data URL = 's3://testbucket/data/'", sql)

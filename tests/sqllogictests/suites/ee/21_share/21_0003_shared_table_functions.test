@@ -1,5 +1,5 @@
 # Shared table diagnostics remain readable, but cannot restore provider objects
-# or read arbitrary block paths. Uses the sharing suites' sandbox tenants and fs
+# or read arbitrary block paths. Uses the sharing suites' sandbox tenants and S3
 # connection; per-user SELECT and ownership checks are covered by EE Rust tests.
 statement ok
 SET sandbox_tenant = 'shared_functions_provider'
@@ -20,7 +20,7 @@ statement ok
 INSERT INTO functions_provider.t SELECT 73, parse_json('{"public": 1}')
 
 statement ok
-CREATE CONNECTION functions_conn STORAGE_TYPE = 'fs'
+CREATE CONNECTION functions_conn STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE SHARE functions_share CONNECTION = functions_conn

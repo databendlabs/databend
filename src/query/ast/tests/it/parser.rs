@@ -738,7 +738,7 @@ SELECT * from s;"#,
         r#"CREATE STAGE IF NOT EXISTS test_stage url='azblob://load/files/' connection=(account_name='1a2b3c' account_key='4x5y6z') file_format=(type = CSV compression = GZIP record_delimiter=',')"#,
         r#"CREATE OR REPLACE STAGE test_stage url='azblob://load/files/' connection=(account_name='1a2b3c' account_key='4x5y6z') file_format=(type = CSV compression = GZIP record_delimiter=',')"#,
         r#"ALTER STAGE my_stage SET FILE_FORMAT = (TYPE = CSV)"#,
-        r#"ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 'fs:///tmp/'"#,
+        r#"ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 's3://bucket/tmp/'"#,
         r#"ALTER STAGE my_stage UNSET COMMENT, FILE_FORMAT"#,
         r#"DROP STAGE abc"#,
         r#"DROP STAGE ~"#,
@@ -1135,7 +1135,7 @@ SELECT * from s;"#,
         "#,
         r#"
             COPY INTO mytable
-                FROM 'fs:///path/to/data.csv'
+                FROM 's3://bucket/path/to/data.csv'
                 FILE_FORMAT = (
                     type = CSV
                     field_delimiter = ','
@@ -1889,11 +1889,15 @@ fn test_stage_local_filesystem_uri_errors() {
     let cases = [
         (
             "create stage mystage url='/test/load/'",
-            "local filesystem paths must use fs:///path/ instead of /path/",
+            "local filesystem locations are not supported",
         ),
         (
             "create stage mystage url='file:///tmp/00_0002/'",
-            "local filesystem paths must use fs:///path/ instead of file:///path/",
+            "local filesystem locations are not supported",
+        ),
+        (
+            "create stage mystage url='fs:///tmp/00_0002/'",
+            "local filesystem locations are not supported",
         ),
         (
             "create stage mystage url='s3://bucket:abc/path/'",
