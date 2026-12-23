@@ -400,8 +400,7 @@ struct NameResolutionCandidates {
     /// The internal column of the name, if no column has it, or the error
     /// finding its table.
     internal: Option<Result<ResolvedRef>>,
-    /// Whether an internal column that no table has is no candidate, so that
-    /// the search goes on, rather than the error that its table is not found.
+    /// Skip an internal column that no table has instead of failing.
     skip_internal_without_table: bool,
 }
 
@@ -959,9 +958,7 @@ impl BindContext {
         Self::finish_resolve_name(column, result)
     }
 
-    /// What the name refers to, as `resolve_name_in` resolves it, or `None`
-    /// if it refers to nothing: there is no column of the name, and where no
-    /// column may be referred to, no name refers to one.
+    /// Like `resolve_name_in`, but `None` if the name refers to nothing.
     pub(crate) fn try_resolve_name_in(
         &self,
         order: NameOrder,
@@ -974,8 +971,7 @@ impl BindContext {
         if name_resolution_ctx.deny_column_reference {
             return Ok(None);
         }
-        // No table having the internal column of the name is no SQL match;
-        // several having it is ambiguous.
+        // An internal column that no table has is no match; several is ambiguous.
         let result = self.resolve_name_candidates(
             order,
             database,
@@ -1369,8 +1365,6 @@ impl BindContext {
             .ok_or_else(|| internal_column_table_not_found(column_binding))
     }
 
-    /// The table of the internal column `column_binding`, or `None` if no
-    /// table of the context has it.
     fn find_internal_column_table_index(
         &self,
         column_binding: &InternalColumnBinding,
@@ -1626,8 +1620,6 @@ impl BindContext {
     }
 }
 
-/// The error that no table of the context has the internal column
-/// `column_binding`.
 fn internal_column_table_not_found(column_binding: &InternalColumnBinding) -> ErrorCode {
     match &column_binding.table_name {
         Some(table_name) => ErrorCode::SemanticError(format!(

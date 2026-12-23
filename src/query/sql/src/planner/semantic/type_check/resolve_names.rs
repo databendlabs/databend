@@ -110,9 +110,8 @@ pub(crate) struct ClauseScope<'s> {
 }
 
 impl ClauseScope<'_> {
-    /// The value that the column reference `column` stands for in the
-    /// clause, if it is a script variable reference that SQL names nothing by there, see
-    /// `ScriptVarRef`, as resolving its names would read it.
+    /// The value of `column` in the clause, if it is a script variable reference SQL
+    /// resolves nothing by.
     pub(crate) fn script_value(&self, column: &ColumnRef) -> Option<Expr> {
         let resolver = Resolver::in_clause(self);
         let name = resolver.script_var_ref(column)?;
@@ -290,8 +289,6 @@ impl<'a> CoreExprArena<'a> {
                 column, resolved, ..
             } => {
                 let column = *column;
-                // Only a reference that the script marks is a script variable reference,
-                // see `ScriptVarRef`.
                 if let Some(name) = resolver.script_var_ref(column) {
                     // A node may be a child of several nodes of one expression;
                     // it resolves once.
@@ -456,10 +453,8 @@ impl<'a> CoreExprArena<'a> {
         self.resolve_window(resolver, id);
     }
 
-    /// Resolve the column reference at `id`, which the statement of a script
-    /// writes for the script variable reference `name`, see `ScriptVarRef`: if SQL names
-    /// nothing by it, the reference is the value, as if the statement wrote
-    /// `:var`; if SQL names something too, it is ambiguous.
+    /// Resolve the script variable reference at `id` to its value if SQL resolves
+    /// nothing by it, or fail as ambiguous.
     fn resolve_script_var_ref<'s>(
         &mut self,
         resolver: &mut Resolver<'s>,
@@ -526,8 +521,6 @@ fn undefined_name(column: &ColumnRef, span: databend_common_ast::Span) -> ErrorC
     ErrorCode::SemanticError(format!("column {column} doesn't exist")).set_span(span)
 }
 
-/// The error for the script variable reference `name` that SQL names something by too, see
-/// `ScriptVarRef`.
 fn ambiguous_script_var_ref(name: &ScopedScriptVarRef<'_, '_>) -> ErrorCode {
     let column = name.column;
     match name.table {
@@ -544,8 +537,7 @@ fn ambiguous_script_var_ref(name: &ScopedScriptVarRef<'_, '_>) -> ErrorCode {
     }
 }
 
-/// A column reference that the statement of a script writes for a script
-/// name, see `ScriptVarRef`, in the clause `scope` where it is resolved.
+/// A script variable reference in the clause `scope` where it is resolved.
 struct ScopedScriptVarRef<'s, 'c> {
     scope: &'s ClauseScope<'s>,
     /// The row variable of `r.col`, or `None` for a bare name.
@@ -581,9 +573,7 @@ impl<'s> Resolver<'s> {
         }
     }
 
-    /// The script variable reference that the column reference `column` is where the
-    /// statement of a script writes it, see `ScriptVarRef`. The body of a
-    /// definition is no text of the statement.
+    /// `column` as a script variable reference. Definition bodies have none.
     fn script_var_ref<'c>(&self, column: &'c ColumnRef) -> Option<ScopedScriptVarRef<'s, 'c>> {
         let Namespace::Query(scope) = self.namespace else {
             return None;
@@ -609,8 +599,7 @@ impl<'s> Resolver<'s> {
         })
     }
 
-    /// What the script variable reference `name` refers to in SQL where the resolver is,
-    /// as `resolve_reference` resolves it, or `None` if it refers to nothing.
+    /// Like `resolve_reference`, but `None` if `name` refers to nothing.
     fn try_resolve_script_var_ref(
         &self,
         name: &ScopedScriptVarRef<'s, '_>,

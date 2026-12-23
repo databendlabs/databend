@@ -168,9 +168,7 @@ impl<'a> SelectClauseExprs<'a> {
     /// to, and its names resolved there.
     /// `grouped` is whether the SELECT is grouped, where the arguments of
     /// `grouping()` see the aliases that GROUP BY sees, and `udaf_scripts` are
-    /// the UDAF scripts that the clauses call by normalized name. A GROUP BY
-    /// item that resolves to an integer is a position, see
-    /// `ExpandedGroup::resolve_positions`.
+    /// the UDAF scripts that the clauses call by normalized name.
     pub(crate) fn resolve_names(
         &mut self,
         input_context: &BindContext,

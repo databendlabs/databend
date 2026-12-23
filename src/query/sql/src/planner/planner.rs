@@ -164,9 +164,7 @@ impl Planner {
         self.parse_sql_inner(sql, None)
     }
 
-    /// Prepare `stmt`, built rather than parsed, to plan as `parse_sql`
-    /// prepares a parsed one, such as a statement of a script, whose script
-    /// names are marked in it, see `ScriptVarRef`.
+    /// Like `parse_sql`, for a statement built rather than parsed.
     pub fn prepare_stmt(&self, mut stmt: Statement) -> Result<PlanExtras> {
         self.ctx.attach_query_kind(get_query_kind(&stmt));
         self.replace_stmt(&mut stmt)?;

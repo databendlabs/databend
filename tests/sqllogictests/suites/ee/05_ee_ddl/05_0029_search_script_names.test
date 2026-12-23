@@ -12,9 +12,7 @@
 ## See the License for the specific language governing permissions and
 ## limitations under the License.
 
-## The fields that a search function names in a string are no text of a script
-## statement, though a script variable of the same name is read elsewhere in
-## the expression.
+# Fields named in search function strings are no script text.
 
 statement ok
 CREATE OR REPLACE DATABASE test_search_script_names

@@ -388,9 +388,7 @@ fn test_script() {
             RETURN y;
         "#,
     );
-    // Nested SQL names that older versions read as values of the script are
-    // passed to the planner, which reads them as the values only where SQL
-    // names nothing by them.
+    // Bare names in nested SQL reach the planner as script variable references.
     run_script(
         file,
         r#"

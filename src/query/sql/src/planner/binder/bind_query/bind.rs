@@ -216,8 +216,7 @@ impl Binder {
         let default_nulls_first = settings.get_nulls_first();
 
         for order in query.order_by.iter() {
-            // A name may bind to a value, as a script variable reference that SQL names
-            // nothing by does, which is no column either.
+            // A script variable reference may bind to a value, which is no column.
             let column = match &order.expr {
                 Expr::ColumnRef { .. } => match scalar_binder.bind(&order.expr)?.0 {
                     ScalarExpr::BoundColumnRef(BoundColumnRef { column, .. }) => Some(column),

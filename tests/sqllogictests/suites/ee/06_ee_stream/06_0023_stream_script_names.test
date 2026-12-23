@@ -12,9 +12,7 @@
 ## See the License for the specific language governing permissions and
 ## limitations under the License.
 
-## The query that reads the changes of a stream is no text of a script
-## statement: a script variable named as a column of the base table stays out
-## of it.
+# The query reading stream changes is no script text.
 
 statement ok
 CREATE OR REPLACE DATABASE test_stream_script_names

@@ -362,9 +362,7 @@ where A: TypeCheckAdapter
         }
     }
 
-    /// Call `f` with the scope of the clause this type checker binds, where
-    /// `env` says an expression is written, which calls the UDAF scripts
-    /// `udaf_scripts`.
+    /// Call `f` with the scope of the clause being bound, at `env`.
     fn with_clause_scope<T>(
         &self,
         env: &NameEnv,
@@ -386,9 +384,8 @@ where A: TypeCheckAdapter
         })
     }
 
-    /// The value that `column` stands for where the expression being bound is
-    /// written, if it is a script variable reference that SQL names nothing by there, see
-    /// `ScriptVarRef`.
+    /// The value of `column` here, if it is a script variable reference SQL resolves
+    /// nothing by.
     pub(super) fn script_value_here(&self, column: &ColumnRef) -> Option<Expr> {
         if matches!(self.scope.kind, ScopeKind::Definition(_)) {
             return None;

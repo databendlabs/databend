@@ -870,10 +870,7 @@ impl Compiler {
         Ok(())
     }
 
-    /// The name that the column reference `expr` in nested SQL may write for
-    /// a value of the script, see `ScriptVarRef`: a bare name of a scalar
-    /// variable, or `r.col` of a row variable `r`. A name written as
-    /// `IDENTIFIER(:v)` is none.
+    /// A bare variable name or `r.col` of a row variable. `IDENTIFIER(:v)` is none.
     fn script_var_ref(&self, expr: &Expr) -> Option<ScriptVarRef> {
         let Expr::ColumnRef {
             column:
@@ -1111,9 +1108,7 @@ impl Compiler {
         Err(ErrorCode::ScriptSemanticError("not in a loop".to_string()).set_span(span))
     }
 
-    /// Quote `expr` of a script: its names are variables, and those of its
-    /// nested SQL are SQL names, but for the script variable references it returns too, see
-    /// `ScriptVarRef`.
+    /// Quote `expr`, also returning the script variable references of its nested SQL.
     fn quote_expr(&mut self, expr: &Expr) -> Result<(Vec<ScriptIR>, Expr, Vec<ScriptVarRef>)> {
         struct QuoteVisitor<'a> {
             compiler: &'a mut Compiler,
@@ -1139,10 +1134,7 @@ impl Compiler {
             fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
                 if self.query_depth > 0 {
                     // Nested SQL uses the same quoting rules as RESULTSET/RETURN TABLE:
-                    // bare names stay SQL names, `:var` is a script variable. A name
-                    // that older versions read as a value of the script is a script
-                    // name, which the planner reads as the value if SQL names nothing
-                    // by it.
+                    // bare names stay SQL names, `:var` is a script variable.
                     if let Some(name) = self.compiler.script_var_ref(expr) {
                         if !self
                             .script_var_refs
@@ -1342,9 +1334,6 @@ fn wrap_is_true(expr: Expr) -> Expr {
     }
 }
 
-/// Mark the column reference `expr` as a script variable reference, see `ScriptVarRef`: the
-/// planner reads only a marked name as one, never a name of the same spelling
-/// that the statement writes otherwise, such as with `IDENTIFIER(:v)`.
 fn mark_script_var_ref(expr: &mut Expr) {
     if let Expr::ColumnRef {
         column: ColumnRef {

@@ -148,8 +148,7 @@ pub(crate) enum GroupItem {
         root: CoreExprId,
         /// The name of the key output: the expression as written.
         name: String,
-        /// Whether the item is written as a column reference, which a script
-        /// name may make a position, see `ExpandedGroup::resolve_positions`.
+        /// Whether the item is a column reference, which may resolve to a position.
         column_ref: bool,
     },
 }
@@ -178,8 +177,6 @@ impl GroupItem {
         })
     }
 
-    /// The item at the one-based `position` in a SELECT with `select_len`
-    /// items, written at `span`.
     fn position(span: Span, position: u64, select_len: usize) -> Result<Self> {
         if position < 1 {
             return Err(ErrorCode::SemanticError(format!(
@@ -218,11 +215,8 @@ impl ExpandedGroup {
             .chain(sets.into_iter().flatten().flatten())
     }
 
-    /// Make an item that a script variable reference stands for an integer at, see
-    /// `ScriptVarRef`, the position in the SELECT list that the integer written
-    /// there is. Read once names of `arena` are resolved, after the items were
-    /// lowered; an integer written as such is a position from the start, and
-    /// any other expression, `+0` too, is no position.
+    /// Turn items that are script variable references resolved to an integer into
+    /// positions, as `:var` is. Run once names of `arena` are resolved.
     pub(crate) fn resolve_positions(
         &mut self,
         arena: &CoreExprArena<'_>,

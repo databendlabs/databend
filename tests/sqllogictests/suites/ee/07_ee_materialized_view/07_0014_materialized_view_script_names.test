@@ -12,9 +12,7 @@
 ## See the License for the specific language governing permissions and
 ## limitations under the License.
 
-## The stored definition of a materialized view is no text of a script
-## statement: a script variable named as a column it reads stays out of it,
-## whether the view is read from its storage or computed from its source.
+# A materialized view definition is no script text.
 
 statement ok
 CREATE OR REPLACE DATABASE test_mv_script_names

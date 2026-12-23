@@ -12,9 +12,7 @@
 ## See the License for the specific language governing permissions and
 ## limitations under the License.
 
-## The arguments that a row access policy is applied with are no text of a
-## script statement, though a script variable of the same name is read
-## elsewhere in the expression.
+# Row access policy arguments and bodies are no script text.
 
 statement ok
 SET enable_experimental_row_access_policy = 1
@@ -51,8 +49,6 @@ $$;
 ----
 24
 
-# A name in the stored policy body, such as a lambda parameter, is no script
-# name either.
 statement ok
 CREATE TABLE t_lambda(id INT, region STRING)
 

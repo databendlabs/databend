@@ -161,9 +161,7 @@ impl<'a> CoreExprArena<'a> {
         Ok(self.like_pattern(span, kind, left_first, left_second))
     }
 
-    /// `left LIKE pattern` for a pattern that `like_pattern_kind` reads as
-    /// no other kind, with `left` lowered once for each comparison of a
-    /// prefix range.
+    /// `left LIKE pattern` for a pattern of a special kind.
     pub(super) fn like_pattern(
         &mut self,
         span: Span,

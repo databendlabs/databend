@@ -646,8 +646,7 @@ impl VisitorMut for MaterializedCteVirtualColumnRewriter {
         let Some((column, accessors)) = extract_static_column_map_access(expr) else {
             return Ok(VisitControl::Continue);
         };
-        // A script variable reference is left for name resolution, which decides whether it
-        // is the column or a value of the script, see `ScriptVarRef`.
+        // Name resolution decides whether a script variable reference is the column.
         if let ColumnID::Name(name) = &column.column
             && name.is_script_var_ref()
         {

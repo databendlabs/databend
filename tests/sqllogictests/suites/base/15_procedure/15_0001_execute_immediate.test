@@ -296,8 +296,7 @@ $$;
 ----
 1
 
-# A bare name of a variable in a subquery that SQL names nothing by is the
-# variable, as before SQL name resolution applied to nested SQL.
+# A bare name SQL resolves nothing by reads the script variable.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -329,8 +328,7 @@ $$;
 ----
 2
 
-# `r.col` of a row variable that SQL names nothing by is the column of the
-# current row.
+# So does `r.col` of a row variable.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -398,8 +396,7 @@ $$;
 ----
 3
 
-# The columns of an UNPIVOT are no script names, though a script variable of
-# the same name is read elsewhere in the expression.
+# UNPIVOT columns are not script variable references.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -411,7 +408,7 @@ $$;
 ----
 103
 
-# The column of a PIVOT is no script name either.
+# Nor is a PIVOT column.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -423,7 +420,7 @@ $$;
 ----
 101
 
-# A value of a PIVOT, a literal, reads a script name as the value.
+# PIVOT values read script variables.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -435,7 +432,7 @@ $$;
 ----
 1
 
-# A script name in brackets is the access its value is, which GROUP BY matches.
+# Bracket keys and LIKE patterns match GROUP BY as literals do.
 statement ok
 CREATE OR REPLACE TABLE t_script_group_key(a ARRAY(INT));
 
@@ -454,7 +451,6 @@ $$;
 10
 
 
-# A script name as a LIKE pattern is the literal pattern, which GROUP BY matches.
 statement ok
 CREATE OR REPLACE TABLE t_script_like(s STRING);
 
@@ -489,8 +485,7 @@ DROP TABLE t_script_like;
 statement ok
 DROP TABLE t_script_group_key;
 
-# A set operation orders by a column only, and a script name that SQL names
-# nothing by is a value.
+# ORDER BY of a set operation.
 query error can only order by column
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -500,7 +495,7 @@ BEGIN
 END;
 $$;
 
-# The lambda of COLUMNS(...) sees script names too.
+# The lambda of COLUMNS(...).
 query error `c` is ambiguous in a subquery
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -521,8 +516,7 @@ $$;
 ----
 9
 
-# A script name that stands for an integer in ORDER BY or GROUP BY is a
-# position in the SELECT list, as the integer written there is.
+# An integer in ORDER BY or GROUP BY is a position.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -563,8 +557,7 @@ BEGIN
 END;
 $$;
 
-# Only an integer or a name written as the item is a position: `+5` and `+k`
-# are constant expressions, as `+:k` is.
+# `+5` and `+k` are no positions.
 query I
 SELECT count(*) FROM (SELECT number FROM numbers(3) ORDER BY +5)
 ----
@@ -597,8 +590,7 @@ $$;
 ----
 1
 
-# A twice-read CTE is materialized and its JSON paths rewritten to hidden
-# columns, which must not hide a script name that names a CTE column too.
+# A materialized CTE column of the same name stays ambiguous.
 statement ok
 CREATE OR REPLACE TABLE t_script_variant(v VARIANT);
 
@@ -617,9 +609,7 @@ $$;
 statement ok
 DROP TABLE t_script_variant;
 
-# The stored body of a SQL UDF that aggregates is expanded in place: its
-# names, such as a lambda parameter, are no script names, while the arguments
-# of the call still read script variables.
+# The body of a SQL UDF is no script text; its arguments are.
 statement ok
 CREATE OR REPLACE FUNCTION f_script_names AS (a) -> sum(a) + array_transform([1], x -> x + 1)[1];
 
@@ -648,8 +638,6 @@ $$;
 statement ok
 DROP FUNCTION f_script_names;
 
-# An argument reads a script variable named as a lambda parameter of the body,
-# which shadows a column of the caller only.
 statement ok
 CREATE OR REPLACE FUNCTION f_script_capture AS (a) -> sum(array_sum(array_transform([1, 2], x -> a + x)));
 
@@ -743,8 +731,7 @@ DROP SEQUENCE s_script_names;
 statement ok
 DROP FUNCTION f_script_sum;
 
-# A script name in brackets is the value, for a tuple too, which only a
-# literal index reads.
+# A bracket key on a tuple.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -778,7 +765,7 @@ $$;
 ----
 10
 
-# A script name of an internal column is the value where no table has it.
+# Internal column names.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -802,7 +789,6 @@ $$;
 ----
 7
 
-# Where several tables have the internal column, it is ambiguous.
 statement ok
 CREATE OR REPLACE TABLE t_script_rowid_1(a INT);
 
@@ -830,7 +816,6 @@ DROP TABLE t_script_rowid_1;
 statement ok
 DROP TABLE t_script_rowid_2;
 
-# A SELECT alias of the name of an internal column is SQL naming it too.
 statement error `_row_id` is ambiguous in a subquery
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -849,7 +834,7 @@ BEGIN
 END;
 $$;
 
-# A statement of a script reads the temporary tables of the session.
+# Temporary tables of the session.
 statement ok
 CREATE OR REPLACE TEMP TABLE t_script_temp(a INT);
 
@@ -870,7 +855,6 @@ $$;
 statement ok
 DROP TABLE t_script_temp;
 
-# A field of a row variable in LIMIT is its value too.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -883,7 +867,7 @@ $$;
 ----
 2
 
-# A name that IDENTIFIER($v) holds is no name the statement writes.
+# Names in IDENTIFIER($v) and IDENTIFIER(:v) are no script variable references.
 statement ok
 SET VARIABLE script_names_ident = 'x';
 
@@ -901,7 +885,6 @@ $$;
 statement ok
 UNSET VARIABLE script_names_ident;
 
-# Nor is a name that IDENTIFIER(:v) holds.
 query I
 EXECUTE IMMEDIATE $$
 BEGIN
@@ -926,7 +909,7 @@ $$;
 ----
 5
 
-# The text of a view writes no script name.
+# View text is no script text.
 statement ok
 CREATE OR REPLACE TABLE t_script_names(id INT, v INT);
 
@@ -950,7 +933,6 @@ $$;
 statement ok
 ALTER TABLE t_script_names DROP COLUMN id;
 
-# The view does not read the script variable in place of the dropped column.
 query error doesn't exist
 EXECUTE IMMEDIATE $$
 BEGIN

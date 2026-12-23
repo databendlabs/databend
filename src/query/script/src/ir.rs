@@ -176,17 +176,11 @@ impl Display for StatementTemplate {
 pub struct StatementTemplate {
     pub span: Span,
     pub stmt: Statement,
-    /// The names that the nested SQL of the statement may write for values of
-    /// the script, see `ScriptVarRef`.
     pub script_var_refs: Vec<ScriptVarRef>,
 }
 
-/// A name that nested SQL in an expression of a script may write for a value
-/// of the script, as versions before SQL name resolution applied to nested
-/// SQL read it: a bare name for a variable, or `r.col` for a column of the
-/// current row of the row variable `r`. The planner reads the name as the
-/// value where SQL names nothing by it, and rejects it where SQL names
-/// something too, so no such statement changes its meaning silently.
+/// A bare name `x` or `r.col` in nested SQL. The planner reads it as the script
+/// variable if SQL resolves nothing by it, and as ambiguous if SQL resolves it too.
 #[derive(Debug, Clone)]
 pub struct ScriptVarRef {
     /// The row variable of `r.col`, or `None` for a bare name.
@@ -198,11 +192,7 @@ pub struct ScriptVarRef {
 #[derive(Debug, Clone)]
 pub enum ScriptVarSource {
     Var(VarRef),
-    /// The column of the current row of a row variable.
-    Column {
-        iter: IterRef,
-        column: ColumnAccess,
-    },
+    Column { iter: IterRef, column: ColumnAccess },
 }
 
 impl Display for ScriptVarRef {

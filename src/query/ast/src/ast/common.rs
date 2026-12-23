@@ -42,9 +42,7 @@ pub enum IdentifierType {
     None,
     Hole,
     Variable,
-    /// The name of a column reference that a statement of a script writes
-    /// for a value of the script, a bare name or the column of `r.col`, as
-    /// the planner marks it before binding the statement. Written as the name.
+    /// A column reference that a script marks as a script variable reference.
     ScriptVarRef,
 }
 

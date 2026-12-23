@@ -33,8 +33,6 @@ pub trait Client {
     type Var: Clone;
     type Set: Clone;
 
-    /// Run `stmt`, whose nested SQL may write `names` for values of the
-    /// script at the column references it marks, see `ScriptVarRef`.
     #[allow(async_fn_in_trait)]
     async fn query(&self, stmt: &Statement, names: Vec<ScriptVarValue>) -> Result<Self::Set>;
     fn var_to_ast(&self, scalar: &Self::Var) -> Result<Expr>;
@@ -53,8 +51,6 @@ pub enum ReturnValue<C: Client> {
     Set(C::Set),
 }
 
-/// A script variable reference of a query with the value it stands for now, see
-/// `ScriptVarRef`.
 #[derive(Debug, Clone)]
 pub struct ScriptVarValue {
     pub table: Option<String>,
@@ -215,10 +211,7 @@ impl<C: Client> Executor<C> {
         Ok(())
     }
 
-    /// The values that `names` stand for now. A column of a row variable whose
-    /// current row has no such column, or that has no current row, stands for
-    /// nothing: the name is left to SQL, which rejects it unless it names
-    /// something, as reading the column would have failed.
+    /// A row variable column missing from the current row has no value; SQL resolves it.
     fn script_var_values(&self, names: &[ScriptVarRef]) -> Result<Vec<ScriptVarValue>> {
         let mut values = Vec::with_capacity(names.len());
         for name in names {
