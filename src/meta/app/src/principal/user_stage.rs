@@ -32,7 +32,6 @@ use percent_encoding::utf8_percent_encode;
 use crate::principal::FileFormatParams;
 use crate::principal::UserIdentity;
 use crate::storage::StorageParams;
-use crate::tenant::Tenant;
 
 const STAGE_PATH_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'_').remove(b'-');
 
@@ -445,19 +444,13 @@ pub struct CopyOptions {
     pub detailed_output: bool,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
-pub struct UserStageLocation {
-    pub tenant: String,
-    pub id: u64,
-}
-
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, Eq, PartialEq)]
 #[serde(default)]
 pub struct StageInfo {
     pub stage_name: String,
     pub stage_type: StageType,
-    /// Storage identity of an isolated user stage, copied into its query plan.
-    pub user_stage: Option<UserStageLocation>,
+    /// Storage identity of an isolated stage; copied from UserInfo for user stages.
+    pub stage_id: Option<u64>,
     pub stage_params: StageParams,
     /// Runtime flag to allow ambient credential chain usage for stage operators.
     ///
@@ -497,14 +490,11 @@ impl StageInfo {
     }
 
     /// Create a new user stage.
-    pub fn new_user_stage(tenant: &Tenant, user: &str, stage_id: Option<u64>) -> StageInfo {
+    pub fn new_user_stage(user: &str, stage_id: Option<u64>) -> StageInfo {
         StageInfo {
             stage_name: user.to_string(),
             stage_type: StageType::User,
-            user_stage: stage_id.map(|id| UserStageLocation {
-                tenant: tenant.tenant_name().to_string(),
-                id,
-            }),
+            stage_id,
             ..Default::default()
         }
     }
@@ -540,13 +530,12 @@ impl StageInfo {
                 unreachable!("stage_prefix should never be called on external stage, must be a bug")
             }
             StageType::Internal => format!("/stage/internal/{}/", self.stage_name),
-            StageType::User => match &self.user_stage {
+            StageType::User => match self.stage_id {
                 // Keep this outside /stage/, where a legacy named stage can own any directory.
-                Some(location) => format!(
-                    "/user_stage/{}/{}/{}/",
-                    utf8_percent_encode(&location.tenant, STAGE_PATH_COMPONENT),
+                Some(id) => format!(
+                    "/stage_v2/user/{}/{}/",
                     utf8_percent_encode(&self.stage_name, STAGE_PATH_COMPONENT),
-                    location.id,
+                    id,
                 ),
                 None => format!("/stage/user/{}/", self.stage_name),
             },

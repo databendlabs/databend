@@ -48,7 +48,7 @@ fn test_decode_v30_user_stage() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "webhdfs://path/to/stage/files".to_string(),
         stage_type: mt::principal::StageType::External,
-        user_stage: None,
+        stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::Webhdfs(StorageWebhdfsConfig {
                 endpoint_url: "https://webhdfs.example.com".to_string(),
