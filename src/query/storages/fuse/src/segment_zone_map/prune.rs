@@ -169,14 +169,17 @@ fn usable_column_ids(
 mod tests {
     use std::sync::Arc;
 
+    use databend_common_expression::FromData;
     use databend_common_expression::RawExpr;
     use databend_common_expression::Scalar;
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchema;
     use databend_common_expression::type_check::check;
+    use databend_common_expression::types::Int32Type;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
+    use databend_common_expression::types::StringType;
     use databend_common_functions::BUILTIN_FUNCTIONS;
     use databend_storages_common_cache::CachePolicy;
     use databend_storages_common_io::ReadSettings;
@@ -207,6 +210,14 @@ mod tests {
 
     fn string(v: &str) -> Scalar {
         Scalar::String(v.to_string())
+    }
+
+    fn int_array(values: Vec<i32>) -> Scalar {
+        Scalar::Array(Int32Type::from_data(values))
+    }
+
+    fn string_array(values: Vec<&str>) -> Scalar {
+        Scalar::Array(StringType::from_data(values))
     }
 
     /// Rows of every random segment.
@@ -291,7 +302,7 @@ mod tests {
         let b = || column("b", TableDataType::String.wrap_nullable());
         let cmp = ["eq", "noteq", "gt", "gte", "lt", "lte"][rng.gen_range(0..6)];
         let sub = |rng: &mut StdRng| random_predicate(rng, depth - 1);
-        match rng.gen_range(0..if depth == 0 { 5 } else { 8 }) {
+        match rng.gen_range(0..if depth == 0 { 7 } else { 10 }) {
             0 => call(cmp, vec![a(), constant(int(rng.gen_range(-6..6)))]),
             1 => call(cmp, vec![
                 b(),
@@ -301,8 +312,18 @@ mod tests {
             2 => call("not", vec![call("is_not_null", vec![a()])]),
             3 => call("is_not_null", vec![a()]),
             4 => call("not", vec![call("is_not_null", vec![b()])]),
-            5 => call("and", vec![sub(rng), sub(rng)]),
-            6 => call("or", vec![sub(rng), sub(rng)]),
+            // `a IN (...)` and `b IN (...)`.
+            5 => {
+                let values = (0..3).map(|_| rng.gen_range(-6..6)).collect();
+                call("contains", vec![constant(int_array(values)), a()])
+            }
+            6 => {
+                let values = (0..2).map(|_| ["", "a", "b", "c", "d", "e"][rng.gen_range(0..6)]);
+                let values = values.collect();
+                call("contains", vec![constant(string_array(values)), b()])
+            }
+            7 => call("and", vec![sub(rng), sub(rng)]),
+            8 => call("or", vec![sub(rng), sub(rng)]),
             _ => call("not", vec![sub(rng)]),
         }
     }
@@ -374,6 +395,53 @@ mod tests {
             }
         }
         assert!(dropped_any, "the predicates never pruned anything");
+        Ok(())
+    }
+
+    /// `a IN (...)` keeps only the segments holding a listed value, not every segment
+    /// between the least and the greatest of them.
+    #[tokio::test]
+    async fn test_zone_map_prunes_in_list_between_values() -> Result<()> {
+        let op = Operator::new(Memory::default())?.finish();
+        let schema = schema();
+        let func_ctx = FunctionContext::default();
+        let segments: Vec<(usize, Location)> =
+            (0..10).map(|i| (i, (format!("seg_{i}"), 4))).collect();
+        let location = (
+            "in_list/zm.parquet".to_string(),
+            SegmentZoneMapMeta::VERSION,
+        );
+        let writer =
+            SegmentZoneMapWriter::create(&op, location, zone_map_columns(&schema), 1.0).await?;
+        let mut writer = writer.with_row_group_rows(4);
+        for (i, (_, location)) in segments.iter().enumerate() {
+            let mut col_stats = StatisticsOfColumns::new();
+            let (min, max) = (int(i as i32 * 10), int(i as i32 * 10 + 5));
+            col_stats.insert(0, ColumnStatistics::new(min, max, 0, 0, None));
+            let summary = Statistics {
+                row_count: ROWS,
+                block_count: 1,
+                col_stats,
+                ..Default::default()
+            };
+            writer.push_summary(&location.0, &summary).await?;
+        }
+        let meta = writer.finish().await?;
+
+        crate::test_utils::init_test_globals()?;
+        let settings = ReadSettings {
+            max_gap_size: 48,
+            max_range_size: 512 * 1024,
+            parquet_fast_read_bytes: 0,
+        };
+        let reader = SegmentZoneMapReader::new(op, CachePolicy::DEFAULT, settings);
+        let a = column("a", INT_TYPE.wrap_nullable());
+        let filter = call("contains", vec![constant(int_array(vec![92, 3, 47])), a]);
+        let filter = check(filter, &BUILTIN_FUNCTIONS)?;
+        let kept =
+            prune_segments_by_zone_map(&reader, &meta, func_ctx, &schema, &filter, &segments, 2);
+        let kept: Vec<usize> = kept.await?.into_iter().map(|(idx, _)| idx).collect();
+        assert_eq!(kept, vec![0, 9]);
         Ok(())
     }
 }

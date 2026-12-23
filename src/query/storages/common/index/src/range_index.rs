@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod in_list;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -55,6 +57,8 @@ use databend_storages_common_table_meta::meta::supported_stat_type;
 use geo::Point;
 use geo::Rect;
 
+use self::in_list::InList;
+use self::in_list::in_list_conjuncts;
 use super::eliminate_cast::*;
 use crate::Index;
 use crate::SpatialPredicate;
@@ -83,6 +87,8 @@ pub struct RangeIndex {
     /// Whether the expression contains any pattern that the cast-elimination
     /// rewrite could apply to. When false, `apply` skips the rewrite pass.
     has_rewrite_candidates: bool,
+    /// The top-level `x IN (...)` conjuncts, checked against the exact list of values.
+    in_lists: Vec<InList>,
 }
 
 /// The precomputed domain source for one column referenced by the pruning
@@ -164,6 +170,7 @@ impl RangeIndex {
             });
         }
         let has_rewrite_candidates = has_rewrite_candidates(&func_ctx, &expr);
+        let in_lists = in_list_conjuncts(&expr);
         Self {
             expr,
             func_ctx,
@@ -171,6 +178,7 @@ impl RangeIndex {
             predicates,
             column_slots,
             has_rewrite_candidates,
+            in_lists,
         }
     }
 
@@ -335,13 +343,25 @@ impl RangeIndex {
             &BUILTIN_FUNCTIONS,
         );
 
-        Ok(match new_expr.as_ref() {
+        let folded = match new_expr.as_ref() {
             Expr::Constant(Constant {
                 scalar: Scalar::Boolean(value),
                 ..
             }) => Some(*value),
             _ => None,
-        })
+        };
+        // The domain of a virtual column may be of its physical type, not the type the
+        // conjunct reads.
+        if folded.is_none()
+            && virtual_column_types.is_empty()
+            && self
+                .in_lists
+                .iter()
+                .any(|list| !list.may_match(&input_domains, &self.func_ctx))
+        {
+            return Ok(Some(false));
+        }
+        Ok(folded)
     }
 
     pub fn supported_table_type(data_type: &TableDataType) -> bool {
