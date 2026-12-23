@@ -5,9 +5,9 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 echo "drop stage if exists presign_stage" | bendsql_connect_root
 
-aws --endpoint-url http://127.0.0.1:9900/ s3 cp s3://testbucket/data/ontime_200.csv s3://testbucket/admin/stage/internal/presign_stage/ontime_200.csv >/dev/null 2>&1
-
 echo "CREATE STAGE presign_stage;" | bendsql_connect_root
+prefix=$(stage_s3_prefix @presign_stage -uroot) || exit 1
+aws_s3 cp s3://testbucket/data/ontime_200.csv "${prefix}ontime_200.csv" || exit 1
 
 # Here is the a magic of curl.
 # -s: make curl silent to avoid pollute our result.
