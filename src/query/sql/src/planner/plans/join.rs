@@ -365,11 +365,12 @@ impl Join {
         left_stat_info: Arc<StatInfo>,
         right_stat_info: Arc<StatInfo>,
         stat_ctx: &StatContext,
+        columns: Option<&ColumnSet>,
     ) -> Result<Arc<StatInfo>> {
         let mut estimator =
             JoinStatsEstimator::new(self.join_type, left_stat_info, right_stat_info);
         estimator.evaluate_join(self, stat_ctx)?;
-        estimator.finish()
+        estimator.finish(columns)
     }
 
     pub fn replace_column(&mut self, old: Symbol, new: Symbol) -> Result<()> {
@@ -768,7 +769,7 @@ impl Operator for Join {
     fn derive_stats(&self, rel_expr: &RelExpr, stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
         let left_stat_info = rel_expr.derive_cardinality_child(0, stat_ctx)?;
         let right_stat_info = rel_expr.derive_cardinality_child(1, stat_ctx)?;
-        let stat_info = self.derive_join_stats(left_stat_info, right_stat_info, stat_ctx)?;
+        let stat_info = self.derive_join_stats(left_stat_info, right_stat_info, stat_ctx, None)?;
         Ok(stat_info)
     }
 }
