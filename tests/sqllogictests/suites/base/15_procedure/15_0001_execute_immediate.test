@@ -423,6 +423,39 @@ $$;
 ----
 101
 
+# A value of a PIVOT, a literal, reads a script name as the value.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET p := 'a';
+    LET y := (SELECT count(*) FROM (SELECT 1 AS id, 'a' AS k, 2 AS v) PIVOT(sum(v) FOR k IN (p)));
+    RETURN y;
+END;
+$$;
+----
+1
+
+# A script name in brackets is the access its value is, which GROUP BY matches.
+statement ok
+CREATE OR REPLACE TABLE t_script_group_key(a ARRAY(INT));
+
+statement ok
+INSERT INTO t_script_group_key VALUES ([10, 20]);
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT a[k] FROM t_script_group_key GROUP BY a[1]);
+    RETURN y;
+END;
+$$;
+----
+10
+
+statement ok
+DROP TABLE t_script_group_key;
+
 # A set operation orders by a column only, and a script name that SQL names
 # nothing by is a value.
 query error can only order by column
