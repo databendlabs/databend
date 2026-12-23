@@ -517,6 +517,21 @@ impl DataSchema {
     }
 }
 
+/// A column of a schema found by [`TableSchema::inner_column`].
+pub struct InnerColumn<'a> {
+    data_type: &'a TableDataType,
+    first_column_id: ColumnId,
+}
+
+impl InnerColumn<'_> {
+    /// The ids of its leaf columns, including itself.
+    pub fn leaf_column_ids(&self) -> Vec<ColumnId> {
+        (0..self.data_type.num_leaf_columns() as u32)
+            .map(|i| self.first_column_id + i)
+            .collect()
+    }
+}
+
 impl TableSchema {
     pub fn empty() -> Self {
         Self {
@@ -938,76 +953,80 @@ impl TableSchema {
     // Returns all inner column ids of the given column, including itself,
     // only tuple columns may have inner fields, like `a.1`, `a:b`.
     pub fn leaf_columns_of(&self, col_name: &String) -> Vec<ColumnId> {
-        fn collect_inner_column_ids(
-            col_name: &String,
-            field_name: &String,
-            data_type: &TableDataType,
-            column_ids: &mut Vec<ColumnId>,
-            next_column_id: &mut ColumnId,
-        ) -> bool {
-            if col_name == field_name {
-                let n = data_type.num_leaf_columns();
-                for i in 0..n {
-                    column_ids.push(*next_column_id + i as u32);
-                }
-                return true;
-            }
+        self.inner_column(col_name)
+            .map_or_else(Vec::new, |column| column.leaf_column_ids())
+    }
 
-            if let TableDataType::Tuple {
-                fields_name,
-                fields_type,
-            } = data_type.remove_nullable()
-            {
-                if col_name.starts_with(field_name) {
-                    for ((i, inner_field_name), inner_field_type) in
-                        fields_name.iter().enumerate().zip(fields_type.iter())
-                    {
-                        let inner_name = format!(
-                            "{}:{}",
-                            field_name,
-                            display_tuple_field_name(inner_field_name)
-                        );
-                        if col_name.starts_with(&inner_name) {
-                            return collect_inner_column_ids(
-                                col_name,
-                                &inner_name,
-                                inner_field_type,
-                                column_ids,
-                                next_column_id,
-                            );
-                        }
-                        let inner_name = format!("{}:{}", field_name, i + 1);
-                        if col_name.starts_with(&inner_name) {
-                            return collect_inner_column_ids(
-                                col_name,
-                                &inner_name,
-                                inner_field_type,
-                                column_ids,
-                                next_column_id,
-                            );
-                        }
-                        *next_column_id += inner_field_type.num_leaf_columns() as u32;
-                    }
-                }
-            }
-            false
+    /// The column of `col_name`, a field of the schema or of its tuples, like `a:b` or `a:1`.
+    pub fn inner_column<'a>(&'a self, col_name: &String) -> Option<InnerColumn<'a>> {
+        /// Whether `col_name` names a field below `name`: a name is a whole path segment, so
+        /// `a:bc` is not below `a:b`. A segment that needs quoting has its quotes.
+        fn below(col_name: &str, name: &str) -> bool {
+            col_name
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(':'))
         }
 
-        let mut column_ids = Vec::new();
-        for field in self.fields() {
-            let mut next_column_id = field.column_id;
-            if collect_inner_column_ids(
+        fn find<'a>(
+            col_name: &String,
+            field_name: &String,
+            data_type: &'a TableDataType,
+            first_column_id: ColumnId,
+        ) -> Option<InnerColumn<'a>> {
+            if col_name == field_name {
+                return Some(InnerColumn {
+                    data_type,
+                    first_column_id,
+                });
+            }
+            let tuple = match data_type {
+                TableDataType::Nullable(inner) => inner.as_ref(),
+                data_type => data_type,
+            };
+            let TableDataType::Tuple {
+                fields_name,
+                fields_type,
+            } = tuple
+            else {
+                return None;
+            };
+            if !below(col_name, field_name) {
+                return None;
+            }
+            let mut next_column_id = first_column_id;
+            for ((i, inner_field_name), inner_field_type) in
+                fields_name.iter().enumerate().zip(fields_type)
+            {
+                for inner_name in [
+                    format!(
+                        "{}:{}",
+                        field_name,
+                        display_tuple_field_name(inner_field_name)
+                    ),
+                    format!("{}:{}", field_name, i + 1),
+                ] {
+                    if *col_name == inner_name || below(col_name, &inner_name) {
+                        return find(
+                            col_name,
+                            &inner_name,
+                            inner_field_type,
+                            next_column_id,
+                        );
+                    }
+                }
+                next_column_id += inner_field_type.num_leaf_columns() as u32;
+            }
+            None
+        }
+
+        self.fields().iter().find_map(|field| {
+            find(
                 col_name,
                 &field.name,
                 &field.data_type,
-                &mut column_ids,
-                &mut next_column_id,
-            ) {
-                break;
-            }
-        }
-
-        column_ids
+                field.column_id,
+            )
+        })
     }
 
     fn traverse_paths(fields: &[TableField], path: &[FieldIndex]) -> Result<TableField> {

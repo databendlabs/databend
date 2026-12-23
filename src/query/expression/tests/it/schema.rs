@@ -743,6 +743,37 @@ fn test_leaf_columns_of() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A name is a whole path segment: `t:bc` is not below `t:b`, nor `tu` below `t`.
+#[test]
+fn test_inner_column_matches_whole_segments() {
+    let int = TableDataType::Number(NumberDataType::Int32);
+    let tuple = |names: &[&str], types: Vec<TableDataType>| TableDataType::Tuple {
+        fields_name: names.iter().map(|name| name.to_string()).collect(),
+        fields_type: types,
+    };
+    let schema = TableSchema::new(vec![
+        TableField::new(
+            "t",
+            tuple(&["b", "bc", "x"], vec![
+                tuple(&["c"], vec![int.clone()]),
+                int.clone(),
+                int.clone(),
+            ])
+            .wrap_nullable(),
+        ),
+        TableField::new("tu", tuple(&["x"], vec![int.clone()])),
+    ]);
+    let leaves = |name: &str| schema.leaf_columns_of(&name.to_string());
+    assert_eq!(leaves("t:b"), vec![0]);
+    assert_eq!(leaves("t:b:c"), vec![0]);
+    assert_eq!(leaves("t:bc"), vec![1]);
+    assert_eq!(leaves("t:x"), vec![2]);
+    assert_eq!(leaves("t:2"), vec![1]);
+    assert_eq!(leaves("tu:x"), vec![3]);
+    assert_eq!(leaves("t:bcd"), Vec::<ColumnId>::new());
+    assert_eq!(leaves("tux"), Vec::<ColumnId>::new());
+}
+
 #[test]
 fn test_geography_as_arrow() {
     use databend_common_expression::Column;
