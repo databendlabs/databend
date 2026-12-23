@@ -75,6 +75,11 @@ fn test_each_kind_reads_its_option() {
         ("memory_cache_segment_block_metas", Items(4)),
         ("memory_cache_segment_statistics", Bytes(5)),
         ("memory_cache_segment_zone_map_meta_data", Items(1024)),
+        ("memory_cache_secondary_index_directory_meta", Items(1024)),
+        (
+            "memory_cache_secondary_index_directory_rows",
+            Bytes(268435456)
+        ),
         ("memory_cache_bloom_index_file_meta_data", Items(6)),
         ("memory_cache_inverted_index_meta_data", Items(7)),
         ("memory_cache_vector_index_file_meta_data", Items(8)),
@@ -85,6 +90,7 @@ fn test_each_kind_reads_its_option() {
         ("memory_cache_prune_partitions", Items(12)),
         ("memory_cache_condition", Bytes(268435456)),
         ("memory_cache_top_n_boundary", Bytes(16777216)),
+        ("memory_cache_secondary_index_hits", Bytes(67108864)),
         ("memory_cache_bloom_index_filter", Bytes(13)),
         ("memory_cache_segment_zone_map_chunk", Bytes(536870912)),
         ("memory_cache_vector_index_file", Bytes(14)),

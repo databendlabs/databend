@@ -438,7 +438,12 @@ impl ReclusterTableInterpreter {
             self.ctx.clear_table_meta_timestamps_cache();
             let table = self.load_table().await?;
             let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-            let threshold = settings.get_segment_zone_map_full_segment_threshold()?;
+            // The hidden table of a SECONDARY index is read by every query that uses the
+            // index: its zone map is kept up to date with each full segment.
+            let threshold = match self.plan.secondary_index {
+                Some(_) => 0,
+                None => settings.get_segment_zone_map_full_segment_threshold()?,
+            };
             let ctx = self.ctx.clone();
             fuse_table.refresh_segment_zone_map(ctx, threshold).await
         }

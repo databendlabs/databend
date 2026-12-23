@@ -85,7 +85,7 @@ pub fn enabled(ctx: &dyn TableContext, plan: &DataSourcePlan) -> Result<bool> {
 /// which live in the query's own storage, so a block location always holds the same data.
 /// External and attached tables have `Some`: their storage is written by users, so their block
 /// locations can't be trusted as cache keys.
-fn is_internal(table_info: &TableInfo) -> bool {
+pub(crate) fn is_internal(table_info: &TableInfo) -> bool {
     table_info.meta.storage_params.is_none()
         && !FuseTable::is_table_attached(&table_info.meta.options)
 }
@@ -195,7 +195,11 @@ pub fn condition_keys(
 /// and computed expression (a column can be renamed, dropped and added again, or altered),
 /// and the function context the filter is evaluated with. A column without an initial default
 /// has the key it had before initial defaults existed.
-fn key_of(filter: &Expr<String>, schema: &TableSchema, func_ctx: &FunctionContext) -> Option<u128> {
+pub(crate) fn key_of(
+    filter: &Expr<String>,
+    schema: &TableSchema,
+    func_ctx: &FunctionContext,
+) -> Option<u128> {
     let mut columns: Vec<String> = Vec::new();
     for name in filter.column_refs().into_keys() {
         // Internal columns, e.g. `_row_id`, are not in the schema and depend on the snapshot.

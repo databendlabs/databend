@@ -36,6 +36,7 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransform;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
+use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use itertools::Itertools;
@@ -44,6 +45,8 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::FuseTable;
+use crate::io::FuseCaches;
+use crate::io::SecondaryIndexCache;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
 use crate::secondary_index::directory::BlocksReader;
@@ -87,6 +90,8 @@ pub struct IndexRowFilter {
     operator: Operator,
     directory: BlockDirectoryMeta,
     blocks: OnceCell<BlocksReader>,
+    /// Looked up, not filled: a rewrite reads the whole directory once.
+    cache: SecondaryIndexCache,
     block_id_offset: usize,
     filtered: AtomicU64,
     runtime: Arc<Runtime>,
@@ -121,6 +126,9 @@ impl IndexRowFilter {
             operator: table.get_operator(),
             directory: directory.clone(),
             blocks: OnceCell::new(),
+            cache: FuseCaches::instance()
+                .secondary_index
+                .with_policy(CachePolicy::READ_ONLY),
             block_id_offset: table.schema().index_of("block_id")?,
             filtered: AtomicU64::new(0),
             runtime: GlobalPruningRuntime::try_instance()
@@ -146,6 +154,7 @@ impl IndexRowFilter {
                     &self.operator,
                     &self.directory.blocks_location,
                     self.directory.blocks_footer_offset,
+                    Some(self.cache.clone()),
                 )
             })
             .await?;

@@ -24,6 +24,7 @@ mod write;
 pub use cache::FuseCaches;
 pub use cache::IndexMetaCache;
 pub use cache::InvertedIndexCache;
+pub use cache::SecondaryIndexCache;
 pub use cache::SegmentCache;
 pub use cache::SegmentZoneMapCache;
 pub use cache::SnapshotCache;

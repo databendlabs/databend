@@ -21,6 +21,7 @@ use std::time::Instant;
 use databend_common_catalog::plan::block_id_in_segment;
 use databend_common_exception::Result;
 use databend_common_expression::BLOCK_NAME_COL_NAME;
+use databend_common_expression::ColumnId;
 use databend_common_metrics::storage::*;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::IndexMatches;
@@ -124,6 +125,7 @@ impl BlockPruner {
                             block_meta.row_count,
                             true,
                             None,
+                            Vec::new(),
                         )
                         .await?;
 
@@ -185,17 +187,20 @@ impl BlockPruner {
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
-        let block_meta_indexes = match &self.pruning_ctx.secondary_index_pruner {
-            Some(pruner) => {
-                pruner
-                    .prune_blocks(
-                        &self.pruning_ctx,
-                        &segment_location.location.0,
-                        block_meta_indexes,
-                    )
-                    .await?
-            }
-            None => block_meta_indexes,
+        // The columns of each block whose Bloom filters a SECONDARY index proves cannot drop
+        // it, in the order of the blocks.
+        let (block_meta_indexes, bloom_proven) = match &self.pruning_ctx.secondary_index_pruner {
+            Some(pruner) => pruner
+                .prune_blocks(
+                    &self.pruning_ctx,
+                    &segment_location.location.0,
+                    block_meta_indexes,
+                )
+                .await?
+                .into_iter()
+                .map(|block| ((block.position, block.meta), block.bloom_proven))
+                .unzip(),
+            None => (block_meta_indexes, Vec::new()),
         };
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
@@ -205,6 +210,7 @@ impl BlockPruner {
         let virtual_predicate_refs = self.pruning_ctx.virtual_predicate_refs.clone();
 
         let mut block_meta_indexes = block_meta_indexes.into_iter();
+        let mut bloom_proven = bloom_proven.into_iter();
         let pruning_tasks = std::iter::from_fn(|| {
             // check limit speculatively
             if limit_pruner.exceeded() || pruning_ctx.check_aborting().is_err() {
@@ -258,6 +264,7 @@ impl BlockPruner {
                     }
                 }
 
+                let bloom_proven = bloom_proven.next().unwrap_or_default();
                 if prune_result.keep {
                     // not pruned by block zone map index,
                     let pruning_ctx = pruning_ctx.clone();
@@ -272,6 +279,7 @@ impl BlockPruner {
                                 row_count,
                                 false,
                                 projected_virtual_schema,
+                                bloom_proven,
                             )
                             .await
                         })
@@ -333,6 +341,8 @@ impl BlockPruner {
         Ok(result)
     }
 
+    /// `bloom_proven`: the columns whose Bloom filters cannot drop the block, which are not
+    /// read for it.
     async fn prune_after_range(
         pruning_ctx: Arc<PruningContext>,
         mut prune_result: BlockPruneResult,
@@ -340,6 +350,7 @@ impl BlockPruner {
         row_count: u64,
         limit_before_bloom: bool,
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
+        bloom_proven: Vec<ColumnId>,
     ) -> Result<BlockPruneResult> {
         if !prune_result.keep {
             return Ok(prune_result);
@@ -368,7 +379,10 @@ impl BlockPruner {
                 pruning_stats.set_blocks_bloom_pruning_before(1);
 
                 let keep_by_bloom = filters_all_true || {
-                    let index_files = BloomIndexFile::of_block(&block_meta);
+                    let mut index_files = BloomIndexFile::of_block(&block_meta);
+                    for file in &mut index_files {
+                        file.column_ids.retain(|id| !bloom_proven.contains(id));
+                    }
                     // The rebuild reads the block as a single data file.
                     let rebuild_from =
                         (!block_meta.is_split()).then(|| BlockReadInfo::from(block_meta.as_ref()));

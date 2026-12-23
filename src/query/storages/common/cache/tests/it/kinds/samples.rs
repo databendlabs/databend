@@ -53,6 +53,10 @@ use databend_storages_common_cache::kinds::column;
 use databend_storages_common_cache::kinds::iceberg;
 use databend_storages_common_cache::kinds::inverted;
 use databend_storages_common_cache::kinds::parquet;
+use databend_storages_common_cache::kinds::secondary_index;
+use databend_storages_common_cache::kinds::secondary_index::DirectoryFooter;
+use databend_storages_common_cache::kinds::secondary_index::DirectoryRowsValue;
+use databend_storages_common_cache::kinds::secondary_index::HitsValue;
 use databend_storages_common_cache::kinds::segment;
 use databend_storages_common_cache::kinds::spatial;
 use databend_storages_common_cache::kinds::table;
@@ -448,6 +452,36 @@ fn parquet_meta(seed: u32) -> Arc<::parquet::file::metadata::ParquetMetaData> {
 impl Sample for zone_map::Meta {
     fn sample(seed: u32) -> Arc<::parquet::file::metadata::ParquetMetaData> {
         parquet_meta(seed)
+    }
+}
+
+impl Sample for secondary_index::DirectoryMeta {
+    fn sample(seed: u32) -> DirectoryFooter {
+        DirectoryFooter {
+            metadata: parquet_meta(seed),
+            file_len: 4096,
+        }
+    }
+}
+
+fn uuids(seed: u32, len: usize) -> Box<[uuid::Uuid]> {
+    (0..len)
+        .map(|i| uuid::Uuid::from_u128(((seed as u128) << 64) | i as u128))
+        .collect()
+}
+
+impl Sample for secondary_index::DirectoryRows {
+    fn sample(seed: u32) -> DirectoryRowsValue {
+        DirectoryRowsValue {
+            ids: uuids(seed, 256),
+            segment_idx: (0..256).collect(),
+        }
+    }
+}
+
+impl Sample for secondary_index::Hits {
+    fn sample(seed: u32) -> HitsValue {
+        HitsValue(uuids(seed, 64))
     }
 }
 

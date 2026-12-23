@@ -374,6 +374,11 @@ impl SecondaryIndexRefresh {
 
         let hidden = self.index_table();
         let operator = hidden.get_operator();
+        // The old directory may be cached by queries; what the refresh reads of it is not
+        // read again.
+        let cache = FuseCaches::instance()
+            .secondary_index
+            .with_policy(CachePolicy::READ_ONLY.at_most(ctx.cache_policy()));
         let old = match &self.previous {
             None => None,
             Some(previous) => {
@@ -384,15 +389,16 @@ impl SecondaryIndexRefresh {
                         hidden.get_table_info().desc
                     ))
                 })?;
-                let old_segments = read_segments(&operator, &directory.segments_location).await?;
-                if old_segments == new_segments {
+                let old_segments =
+                    read_segments(&operator, &directory.segments_location, Some(&cache)).await?;
+                if *old_segments.ids == new_segments[..] {
                     return Ok(RefreshPlan::Unchanged);
                 }
                 Some((directory, old_segments))
             }
         };
 
-        let old_segments = old.as_ref().map(|(_, s)| s.as_slice()).unwrap_or_default();
+        let old_segments = old.as_ref().map(|(_, s)| &s.ids[..]).unwrap_or_default();
         let alignment = align_segments(old_segments, &new_segments)?;
         let delta_segments = alignment
             .delta
@@ -421,13 +427,14 @@ impl SecondaryIndexRefresh {
                     &operator,
                     &directory.blocks_location,
                     directory.blocks_footer_offset,
+                    Some(cache.clone()),
                 )
                 .await?;
                 for group in 0..reader.num_row_groups() {
                     ctx.check_aborting()
                         .map_err(|e| e.with_context("refreshing a SECONDARY index"))?;
-                    let (ids, segment_idx) = reader.read_row_group(group).await?;
-                    merger.merge_old(&ids, &segment_idx, &mut rows)?;
+                    let old_rows = reader.read_row_group(group).await?;
+                    merger.merge_old(&old_rows.ids, &old_rows.segment_idx, &mut rows)?;
                     writer.push(&rows).await?;
                     rows.clear();
                 }

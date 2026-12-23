@@ -25,6 +25,10 @@
 //! and only the keys of the head slice of each block are encoded at once. The writer reads
 //! the next run once the mergers are done with the last one. Runs overlap each other; the
 //! recluster after the refresh merges them.
+//!
+//! A run holds the block ID of each row as the position of the base block in a table of the
+//! run, 4 bytes instead of the 24 of a binary UUID, and the mergers write the UUIDs back
+//! into each block they emit.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -40,10 +44,20 @@ use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
+use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataField;
+use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
+use databend_common_expression::DataSchemaRefExt;
+use databend_common_expression::FromData;
+use databend_common_expression::Scalar;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::local_block_meta_serde;
+use databend_common_expression::types::DataType;
+use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::UInt32Type;
+use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
@@ -56,6 +70,7 @@ use databend_common_pipeline_transforms::sorts::sort_merge_sources;
 use log::info;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 /// Rows of a buffered block whose keys the merge encodes at once.
 const MERGE_SLICE_ROWS: usize = 1024;
@@ -65,6 +80,11 @@ const SAMPLES_PER_BLOCK: usize = 64;
 const MIN_RUN_BYTES: usize = 256 << 20;
 /// The run budget when the memory of queries is not limited.
 const UNLIMITED_RUN_BYTES: usize = 4 << 30;
+/// The offset of the block ID in the index rows, a binary UUID in those the build emits and
+/// the mergers write, its position in the table of the run in a run.
+const BLOCK_ID_OFFSET: usize = 1;
+/// Bytes a row of a binary UUID column takes: the UUID and its offset.
+const BINARY_UUID_ROW_BYTES: usize = 16 + size_of::<u64>();
 
 /// Bytes of index rows a run buffers, given `max_memory_usage` and `max_query_memory_usage`:
 /// half the memory a query may use on a node, at least [`MIN_RUN_BYTES`]. The merge of a run
@@ -83,6 +103,7 @@ pub fn run_memory_budget(max_memory_usage: u64, max_query_memory_usage: u64) -> 
 /// How the index rows are sorted and cut.
 #[derive(Clone)]
 pub struct SortedRunLayout {
+    /// The index rows in a run, see [`SortedRunLayout::run_schema`].
     pub schema: DataSchemaRef,
     /// The order of `index_key`.
     pub sort_desc: Arc<[SortColumnDescription]>,
@@ -101,18 +122,103 @@ pub struct SortedRunLayout {
 pub struct RunPartition {
     blocks: Vec<DataBlock>,
     block_rows: usize,
+    /// The block IDs of the run, by position.
+    block_ids: Arc<[Uuid]>,
+}
+
+/// The index rows of a run: blocks of `(index_key, position of the block ID)`, and the
+/// block IDs by position.
+pub struct Run {
+    blocks: Vec<DataBlock>,
+    block_ids: Arc<[Uuid]>,
+}
+
+impl Run {
+    /// Takes the blocks of index rows the build emits, each of one base block, its ID a
+    /// constant, and keeps each ID once.
+    pub fn try_new(blocks: Vec<DataBlock>) -> Result<Self> {
+        let mut block_ids = Vec::with_capacity(blocks.len());
+        let blocks = blocks
+            .into_iter()
+            .map(|block| {
+                let rows = block.num_rows();
+                let id = match block.get_by_offset(BLOCK_ID_OFFSET).as_scalar() {
+                    Some(Scalar::Binary(id)) => Uuid::from_slice(id).map_err(|e| {
+                        ErrorCode::Internal(format!("invalid block ID of index rows: {e}"))
+                    })?,
+                    _ => {
+                        return Err(ErrorCode::Internal(
+                            "the index rows of a base block do not hold one block ID",
+                        ));
+                    }
+                };
+                let position = u32::try_from(block_ids.len())?;
+                block_ids.push(id);
+                let mut entries = block.take_columns();
+                entries[BLOCK_ID_OFFSET] = UInt32Type::from_data(vec![position; rows]).into();
+                Ok(DataBlock::new(entries, rows))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Run {
+            blocks,
+            block_ids: block_ids.into(),
+        })
+    }
+
+    /// Bytes the index rows of `block`, as the build emits them, take in a run.
+    pub fn row_bytes(block: &DataBlock) -> usize {
+        let keys = block.get_by_offset(0).memory_size();
+        keys + block.num_rows() * size_of::<u32>()
+    }
+}
+
+/// `block` of a run, with the block IDs it points at written back as binary UUIDs.
+fn write_block_ids(block: DataBlock, block_ids: &[Uuid]) -> Result<DataBlock> {
+    let rows = block.num_rows();
+    let positions = block
+        .get_by_offset(BLOCK_ID_OFFSET)
+        .downcast::<UInt32Type>()?;
+    let mut builder = BinaryColumnBuilder::with_capacity(rows, rows * 16);
+    for position in positions.iter() {
+        let id = block_ids.get(position as usize).ok_or_else(|| {
+            ErrorCode::Internal(format!("index rows point at block {position} of a run"))
+        })?;
+        builder.put_slice(id.as_bytes());
+        builder.commit_row();
+    }
+    let mut entries = block.take_columns();
+    entries[BLOCK_ID_OFFSET] = Column::Binary(builder.build()).into();
+    Ok(DataBlock::new(entries, rows))
 }
 
 impl SortedRunLayout {
+    /// The index rows in a run, of `schema`, those of the hidden table: the block ID is the
+    /// position in the table of the run.
+    pub fn run_schema(schema: &DataSchema) -> DataSchemaRef {
+        DataSchemaRefExt::create(vec![
+            schema.field(0).clone(),
+            DataField::new(
+                schema.field(BLOCK_ID_OFFSET).name(),
+                DataType::Number(NumberDataType::UInt32),
+            ),
+        ])
+    }
+
     /// Cuts `run`, blocks each sorted by the layout, into partitions of disjoint key ranges,
     /// in key order, of whole blocks: the blocks a compaction of the run would cut, evenly,
     /// so each is full once the run is.
-    pub fn partition(&self, run: Vec<DataBlock>) -> Result<Vec<RunPartition>> {
+    pub fn partition(&self, run: Run) -> Result<Vec<RunPartition>> {
+        let Run {
+            blocks: run,
+            block_ids,
+        } = run;
+        // The size of the blocks the mergers emit, with binary block IDs.
         let size = run
             .iter()
             .map(|block| {
-                let bytes = block.estimate_block_size(block.num_columns());
-                BlockSize::new(block.num_rows(), bytes, 0)
+                let rows = block.num_rows();
+                let keys = block.estimate_block_size(1);
+                BlockSize::new(rows, keys + rows * BINARY_UUID_ROW_BYTES, 0)
             })
             .sum::<BlockSize>();
         let (pieces, _) = self.thresholds.compact_split(size);
@@ -124,6 +230,7 @@ impl SortedRunLayout {
             return Ok(vec![RunPartition {
                 blocks: run,
                 block_rows,
+                block_ids,
             }]);
         }
 
@@ -182,32 +289,39 @@ impl SortedRunLayout {
                 RunPartition {
                     blocks,
                     block_rows: rows.div_ceil(pieces),
+                    block_ids: block_ids.clone(),
                 }
             })
             .collect())
     }
 
-    /// Merges `partition` into blocks in the order of the layout.
+    /// Merges `partition` into blocks of index rows, with binary block IDs, in the order of
+    /// the layout.
     pub fn merge(&self, partition: RunPartition) -> Result<SortedBlockIterator> {
         let RunPartition {
             mut blocks,
             block_rows,
+            block_ids,
         } = partition;
-        if blocks.len() == 1 {
-            return Ok(slices(blocks.pop().unwrap(), block_rows));
-        }
-        let sources = blocks
-            .into_iter()
-            .map(|block| slices(block, MERGE_SLICE_ROWS))
-            .collect();
-        sort_merge_sources(
-            self.schema.clone(),
-            block_rows,
-            self.sort_desc.to_vec(),
-            sources,
-            self.enable_fixed_rows,
-            self.enable_loser_tree,
-        )
+        let merged = if blocks.len() == 1 {
+            slices(blocks.pop().unwrap(), block_rows)
+        } else {
+            let sources = blocks
+                .into_iter()
+                .map(|block| slices(block, MERGE_SLICE_ROWS))
+                .collect();
+            sort_merge_sources(
+                self.schema.clone(),
+                block_rows,
+                self.sort_desc.to_vec(),
+                sources,
+                self.enable_fixed_rows,
+                self.enable_loser_tree,
+            )?
+        };
+        Ok(Box::new(
+            merged.map(move |block| write_block_ids(block?, &block_ids)),
+        ))
     }
 }
 
@@ -329,7 +443,7 @@ impl Processor for SortedRunWriter {
         if self.input.has_data() {
             let block = self.input.pull_data().unwrap()?;
             if !block.is_empty() {
-                self.run_bytes += block.memory_size();
+                self.run_bytes += Run::row_bytes(&block);
                 self.run.push(block);
             }
             if self.run_bytes >= self.layout.budget {
@@ -355,7 +469,7 @@ impl Processor for SortedRunWriter {
         let runs = self.layout.runs.fetch_add(1, Ordering::Relaxed) + 1;
         let rows = run.iter().map(DataBlock::num_rows).sum::<usize>();
         let blocks = run.len();
-        let partitions = self.layout.partition(run)?;
+        let partitions = self.layout.partition(Run::try_new(run)?)?;
         info!(
             "sorted run {runs} of index rows: {rows} rows, {} bytes, of {blocks} blocks, in {} partitions",
             self.run_bytes,
@@ -471,23 +585,21 @@ impl Processor for SortedRunMerger {
 
 #[cfg(test)]
 mod tests {
-    use databend_common_expression::DataField;
-    use databend_common_expression::DataSchemaRefExt;
-    use databend_common_expression::FromData;
+    use databend_common_expression::BlockEntry;
     use databend_common_expression::types::BinaryType;
-    use databend_common_expression::types::DataType;
     use databend_common_expression::types::Int32Type;
-    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::NullableType;
 
     use super::*;
 
     fn layout(max_rows_per_block: usize, partitions: usize) -> SortedRunLayout {
         let key_type = DataType::Nullable(Box::new(DataType::Number(NumberDataType::Int32)));
+        let schema = DataSchema::new(vec![
+            DataField::new("index_key", key_type),
+            DataField::new("block_id", DataType::Binary),
+        ]);
         SortedRunLayout {
-            schema: DataSchemaRefExt::create(vec![
-                DataField::new("index_key", key_type),
-                DataField::new("block_id", DataType::Binary),
-            ]),
+            schema: SortedRunLayout::run_schema(&schema),
             sort_desc: Arc::new([SortColumnDescription {
                 offset: 0,
                 asc: true,
@@ -502,19 +614,28 @@ mod tests {
         }
     }
 
-    /// The index rows of base block `id`: `keys`, sorted with NULL last.
+    fn uuid(id: u8) -> Uuid {
+        Uuid::from_u128(id as u128)
+    }
+
+    /// The index rows of base block `id` as the build emits them: `keys`, sorted with NULL
+    /// last.
     fn index_rows(id: u8, keys: Vec<Option<i32>>) -> DataBlock {
         let rows = keys.len();
-        DataBlock::new_from_columns(vec![
-            Int32Type::from_opt_data(keys),
-            BinaryType::from_data(vec![vec![id]; rows]),
-        ])
+        let block_id = Scalar::Binary(uuid(id).as_bytes().to_vec());
+        DataBlock::new(
+            vec![
+                Int32Type::from_opt_data(keys).into(),
+                BlockEntry::new_const_column(DataType::Binary, block_id, rows),
+            ],
+            rows,
+        )
     }
 
     /// The blocks the partitions of `run` merge into, partition by partition.
     fn write(layout: &SortedRunLayout, run: Vec<DataBlock>) -> Result<Vec<DataBlock>> {
         let mut blocks = Vec::new();
-        for partition in layout.partition(run)? {
+        for partition in layout.partition(Run::try_new(run)?)? {
             for block in layout.merge(partition)? {
                 blocks.push(block?);
             }
@@ -553,6 +674,14 @@ mod tests {
                 Int32Type::from_opt_data(expected.clone()),
                 "{partitions} partitions"
             );
+            // Each row keeps the binary ID of its base block: key `k * 4 + id`.
+            let keys = all.get_by_offset(0).downcast::<NullableType<Int32Type>>()?;
+            let ids = all.get_by_offset(1).downcast::<BinaryType>()?;
+            for (key, id) in keys.iter().zip(ids.iter()) {
+                if let Some(key) = key.filter(|key| *key != 7) {
+                    assert_eq!(id, uuid(key as u8 % 4).as_bytes());
+                }
+            }
         }
         Ok(())
     }
@@ -563,7 +692,7 @@ mod tests {
             .map(|id| index_rows(id, (0..1000).map(|k| Some(k * 8 + id as i32)).collect()))
             .collect::<Vec<_>>();
         let layout = layout(1000, 4);
-        let partitions = layout.partition(run)?;
+        let partitions = layout.partition(Run::try_new(run)?)?;
         assert_eq!(partitions.len(), 4);
         for partition in &partitions {
             let rows = partition

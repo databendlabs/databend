@@ -28,6 +28,10 @@
 //! covers is dropped if no hit is in it, without reading its metadata; the blocks of a kept
 //! segment are dropped if covered and not hit. A failure to read the index disables it, and
 //! the scan prunes as without it.
+//!
+//! A hit block holds a key that matches `P`. If `P` holds every conjunct of the filter that
+//! reads the indexed column, the Bloom filters of the column cannot drop the block, and the
+//! scan does not read them for it ([`KeptBlock::bloom_proven`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -49,6 +53,7 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
@@ -56,8 +61,10 @@ use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::DefaultExprBinder;
+use databend_storages_common_cache::kinds::secondary_index::HitsValue;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use futures::future::BoxFuture;
@@ -68,16 +75,23 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::FuseTable;
+use crate::io::FuseCaches;
+use crate::io::SecondaryIndexCache;
+use crate::operations::read::condition_cache;
 use crate::pruning::PruningContext;
 use crate::pruning::SegmentLocation;
 use crate::pruning::check_pruning_aborted;
 use crate::secondary_index::bind_index_table;
 use crate::secondary_index::directory::BlocksReader;
+use crate::secondary_index::directory::DirectoryRows;
 use crate::secondary_index::directory::read_segments;
 use crate::secondary_index::file_uuid;
 use crate::secondary_index::index_block_id;
 use crate::secondary_index::predicate::bind_to_key;
+use crate::secondary_index::predicate::covers;
 use crate::secondary_index::predicate::index_predicate;
+use crate::segment_zone_map::SegmentZoneMapReader;
+use crate::segment_zone_map::prune_segments_by_zone_map;
 
 /// The columns of the hidden table: the index keys and the block IDs.
 const KEY_OFFSET: usize = 0;
@@ -253,6 +267,7 @@ impl SecondaryIndexPruner {
                 column_id: field.column_id(),
                 is_stored: matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))),
                 table_info: table_info.clone(),
+                covers: covers(&filter, field.name()),
                 predicate,
                 coverage: OnceCell::new(),
             }));
@@ -272,14 +287,22 @@ impl SecondaryIndexPruner {
         Ok(true)
     }
 
-    /// The blocks of the segment at `location` to keep, in order. Each is `(position in the
-    /// segment, meta)`.
+    /// The blocks of the segment at `location` to keep, in order, of `blocks`, each
+    /// `(position in the segment, meta)`.
     pub async fn prune_blocks(
         &self,
         pruning_ctx: &PruningContext,
         location: &str,
-        mut blocks: Vec<(usize, Arc<BlockMeta>)>,
-    ) -> Result<Vec<(usize, Arc<BlockMeta>)>> {
+        blocks: Vec<(usize, Arc<BlockMeta>)>,
+    ) -> Result<Vec<KeptBlock>> {
+        let mut blocks = blocks
+            .into_iter()
+            .map(|(position, meta)| KeptBlock {
+                position,
+                meta,
+                bloom_proven: Vec::new(),
+            })
+            .collect::<Vec<_>>();
         for index in &self.indexes {
             if blocks.is_empty() {
                 break;
@@ -294,6 +317,16 @@ impl SecondaryIndexPruner {
     }
 }
 
+/// A block of a scan that the SECONDARY indexes keep.
+pub struct KeptBlock {
+    /// In the segment.
+    pub position: usize,
+    pub meta: Arc<BlockMeta>,
+    /// The columns whose Bloom filters cannot drop the block: an index on each names it, by
+    /// a predicate that holds every conjunct of the filter on the column.
+    pub bloom_proven: Vec<ColumnId>,
+}
+
 /// One SECONDARY index of a scan.
 struct IndexPruner {
     name: String,
@@ -303,6 +336,8 @@ struct IndexPruner {
     table_info: TableInfo,
     /// `P`, over the indexed column.
     predicate: Expr<String>,
+    /// Whether `P` holds every conjunct of the filter on the indexed column.
+    covers: bool,
     /// Loaded on first use; `None` once the index failed to load.
     coverage: OnceCell<Option<Arc<Coverage>>>,
 }
@@ -311,8 +346,8 @@ struct IndexPruner {
 struct Coverage {
     /// `H`: the blocks the index rows that match `P` name.
     hits: HashSet<Uuid>,
-    /// The covered segments, ascending; a segment's position is its `segment_idx`.
-    segments: Vec<Uuid>,
+    /// The covered segments, ascending in `ids`; a segment's position is its `segment_idx`.
+    segments: DirectoryRows,
     /// Whether a hit is in each covered segment, by `segment_idx`.
     hit_segments: Vec<bool>,
     /// `D`: the covered blocks.
@@ -334,18 +369,18 @@ impl Coverage {
     /// a block no longer covered: it is kept, as it may be in a segment not covered yet.
     async fn try_new(
         hits: HashSet<Uuid>,
-        segments: Vec<Uuid>,
+        segments: DirectoryRows,
         blocks: BlocksReader,
     ) -> Result<Self> {
-        let mut hit_segments = vec![false; segments.len()];
-        if !hits.is_empty() && !segments.is_empty() {
+        let mut hit_segments = vec![false; segments.ids.len()];
+        if !hits.is_empty() && !segments.ids.is_empty() {
             let mut ids = hits.iter().copied().collect::<Vec<_>>();
             ids.sort();
             for segment_idx in blocks.find_segments(&ids).await?.into_iter().flatten() {
                 let hit = hit_segments.get_mut(segment_idx as usize).ok_or_else(|| {
                     ErrorCode::StorageOther(format!(
                         "block directory points at segment {segment_idx}, beyond its {} segments",
-                        segments.len()
+                        segments.ids.len()
                     ))
                 })?;
                 *hit = true;
@@ -359,23 +394,23 @@ impl Coverage {
         })
     }
 
-    /// Splits the blocks of the segment at `location`, by their `block_id`, into those to keep
-    /// and those to keep unless covered: the blocks of a segment not covered that are not hit.
-    /// A block without an ID is not indexed yet, and kept.
+    /// Splits the blocks of the segment at `location`, by their `block_id`, into those to keep,
+    /// each with whether it is hit, and those to keep unless covered: the blocks of a segment
+    /// not covered that are not hit. A block without an ID is not indexed yet, and kept.
     fn split<T>(
         &self,
         location: &str,
         blocks: impl IntoIterator<Item = (Option<Uuid>, T)>,
-    ) -> (Vec<T>, Vec<(Uuid, T)>) {
+    ) -> (Vec<(T, bool)>, Vec<(Uuid, T)>) {
         let covered = self.segment(location) != SegmentCoverage::Uncovered;
         let (mut kept, mut unknown) = (Vec::new(), Vec::new());
         for (id, block) in blocks {
             match id {
-                Some(id) if self.hits.contains(&id) => kept.push(block),
+                Some(id) if self.hits.contains(&id) => kept.push((block, true)),
                 // Every block of a covered segment is covered.
                 Some(_) if covered => {}
                 Some(id) => unknown.push((id, block)),
-                None => kept.push(block),
+                None => kept.push((block, false)),
             }
         }
         (kept, unknown)
@@ -385,7 +420,7 @@ impl Coverage {
         let Ok(id) = file_uuid(location) else {
             return SegmentCoverage::Uncovered;
         };
-        match self.segments.binary_search(&id) {
+        match self.segments.ids.binary_search(&id) {
             Ok(segment_idx) if self.hit_segments[segment_idx] => SegmentCoverage::Hit,
             Ok(_) => SegmentCoverage::Missed,
             Err(_) => SegmentCoverage::Uncovered,
@@ -438,13 +473,17 @@ impl IndexPruner {
                 ErrorCode::StorageOther("the pinned snapshot of the index table has no directory")
             })?;
             let operator = hidden.get_operator();
+            let cache = FuseCaches::instance()
+                .secondary_index
+                .with_policy(ctx.cache_policy());
             let (hits, segments, blocks) = futures::try_join!(
-                self.scan_hits(ctx.clone(), hidden, &snapshot),
-                read_segments(&operator, &directory.segments_location),
+                self.scan_hits(ctx.clone(), hidden, &snapshot, &cache),
+                read_segments(&operator, &directory.segments_location, Some(&cache)),
                 BlocksReader::open(
                     &operator,
                     &directory.blocks_location,
-                    directory.blocks_footer_offset
+                    directory.blocks_footer_offset,
+                    Some(cache.clone()),
                 ),
             )?;
 
@@ -455,19 +494,22 @@ impl IndexPruner {
                 snapshot.snapshot_id,
                 coverage.hits.len(),
                 coverage.hit_segments.iter().filter(|hit| **hit).count(),
-                coverage.segments.len()
+                coverage.segments.ids.len()
             );
             Ok(coverage)
         })
     }
 
     /// `H`: the distinct block IDs of the index rows whose key matches `P`. The hidden table
-    /// is pruned by `P` as any Fuse table is.
+    /// is pruned by `P` as any Fuse table is, its segments by its segment zone map first. With
+    /// `enable_condition_cache`, the hits of each hidden block are cached by the block and `P`,
+    /// and a block whose hits are cached is not read.
     async fn scan_hits(
         &self,
         ctx: Arc<dyn TableContext>,
         hidden: &FuseTable,
         snapshot: &TableSnapshot,
+        cache: &SecondaryIndexCache,
     ) -> Result<HashSet<Uuid>> {
         let schema = Arc::new(snapshot.schema.clone());
         let key_type = DataType::from(schema.field(KEY_OFFSET).data_type());
@@ -490,11 +532,9 @@ impl IndexPruner {
             hidden.get_operator(),
             &[],
         )?;
-        let segments = snapshot
-            .segments
-            .iter()
-            .cloned()
-            .enumerate()
+        let segments = hidden_segments(&ctx, hidden, snapshot, &schema, &predicate)
+            .await?
+            .into_iter()
             .map(|(segment_idx, location)| SegmentLocation {
                 segment_idx,
                 location,
@@ -503,29 +543,53 @@ impl IndexPruner {
             .collect();
         let blocks = pruner.read_pruning(segments).await?;
 
+        let func_ctx = ctx.get_function_context()?;
+        let hits_key = match ctx.get_settings().get_enable_condition_cache()?
+            && condition_cache::is_internal(hidden.get_table_info())
+        {
+            true => condition_cache::key_of(&predicate, &schema, &func_ctx),
+            false => None,
+        };
+        let filter = Arc::new(KeyFilter {
+            expr: predicate.project_column_ref(|_| Ok(0))?,
+            func_ctx,
+            hits: Mutex::default(),
+        });
+        let mut misses = Vec::with_capacity(blocks.len());
+        for (_, meta) in blocks {
+            let key = hits_key.map(|key| hits_cache_key(key, &meta.location.0));
+            match key.as_ref().and_then(|key| cache.hits.lookup(key)) {
+                Some(cached) => filter.hits.lock().extend(cached.0.iter().copied()),
+                None => misses.push((meta, key)),
+            }
+        }
+        if misses.is_empty() {
+            return Ok(std::mem::take(&mut *filter.hits.lock()));
+        }
+
         let reader = hidden.create_block_reader(
             ctx.clone(),
             Projection::Columns(vec![KEY_OFFSET, BLOCK_ID_OFFSET]),
             ctx.cache_policy(),
         )?;
-        let filter = Arc::new(KeyFilter {
-            expr: predicate.project_column_ref(|_| Ok(0))?,
-            func_ctx: ctx.get_function_context()?,
-            hits: Mutex::default(),
-        });
         let read_settings = ReadSettings::from_ctx(&ctx)?;
         let storage_format = hidden.get_storage_format();
         let pruning_ctx = pruner.pruning_ctx.clone();
-        let tasks = blocks.into_iter().map(|(_, meta)| {
+        let tasks = misses.into_iter().map(|(meta, key)| {
             let (reader, filter, pruning_ctx) =
                 (reader.clone(), filter.clone(), pruning_ctx.clone());
+            let cache = cache.hits.clone();
             move |permit| async move {
                 let _permit = permit;
                 pruning_ctx.check_aborting()?;
                 let block = reader
                     .read_by_meta(&read_settings, &meta, &storage_format)
                     .await?;
-                filter.collect_hits(&block)
+                let hits = filter.collect_hits(&block)?;
+                if let Some(key) = key {
+                    cache.fill(&key, HitsValue(hits));
+                }
+                Ok(())
             }
         });
         let semaphore = pruning_ctx.pruning_semaphore.clone();
@@ -541,14 +605,24 @@ impl IndexPruner {
         pruning_ctx: &PruningContext,
         coverage: &Arc<Coverage>,
         location: &str,
-        blocks: Vec<(usize, Arc<BlockMeta>)>,
-    ) -> Result<Vec<(usize, Arc<BlockMeta>)>> {
-        let blocks = blocks.into_iter().map(|(position, meta)| {
+        blocks: Vec<KeptBlock>,
+    ) -> Result<Vec<KeptBlock>> {
+        let blocks = blocks.into_iter().map(|block| {
             // A file the index cannot name is not indexed.
-            let id = index_block_id(&meta, self.column_id, self.is_stored).unwrap_or_default();
-            (id, (position, meta))
+            let id =
+                index_block_id(&block.meta, self.column_id, self.is_stored).unwrap_or_default();
+            (id, block)
         });
-        let (mut kept, unknown) = coverage.split(location, blocks);
+        let (kept, unknown) = coverage.split(location, blocks);
+        let mut kept = kept
+            .into_iter()
+            .map(|(mut block, hit)| {
+                if hit && self.covers {
+                    block.bloom_proven.push(self.column_id);
+                }
+                block
+            })
+            .collect::<Vec<_>>();
         if unknown.is_empty() {
             return Ok(kept);
         }
@@ -577,8 +651,66 @@ impl IndexPruner {
                 kept.extend(unknown.into_iter().map(|(_, block)| block));
             }
         }
-        kept.sort_by_key(|(position, _)| *position);
+        kept.sort_by_key(|block| block.position);
         Ok(kept)
+    }
+}
+
+/// The key of the hits of the hidden block at `location` for the predicate of `key`, of
+/// `condition_cache::key_of`.
+fn hits_cache_key(key: u128, location: &str) -> String {
+    format!("{key:032x}/{location}")
+}
+
+/// The segments of `snapshot` of the hidden table, `(position, location)`, without those its
+/// segment zone map proves hold no key matching `predicate`. A zone map that cannot be read
+/// prunes nothing.
+async fn hidden_segments(
+    ctx: &Arc<dyn TableContext>,
+    hidden: &FuseTable,
+    snapshot: &TableSnapshot,
+    schema: &TableSchemaRef,
+    predicate: &Expr<String>,
+) -> Result<Vec<(usize, Location)>> {
+    let segments = snapshot
+        .segments
+        .iter()
+        .cloned()
+        .enumerate()
+        .collect::<Vec<_>>();
+    let settings = ctx.get_settings();
+    let Some(meta) = &snapshot.segment_zone_map else {
+        return Ok(segments);
+    };
+    if segments.len() <= 1 || !settings.get_enable_segment_zone_map_pruning()? {
+        return Ok(segments);
+    }
+    let reader = SegmentZoneMapReader::new(
+        hidden.get_operator(),
+        ctx.cache_policy(),
+        ReadSettings::from_ctx(ctx)?,
+    );
+    let pruned = prune_segments_by_zone_map(
+        &reader,
+        meta,
+        ctx.get_function_context()?,
+        schema,
+        predicate,
+        &segments,
+        settings.get_max_threads()? as usize,
+    )
+    .await;
+    match pruned {
+        Ok(kept) => Ok(kept),
+        Err(e) => {
+            check_pruning_aborted(ctx.as_ref())?;
+            warn!(
+                "skip segment zone map {} of index table {}: {e}",
+                meta.location.0,
+                hidden.get_table_info().desc
+            );
+            Ok(segments)
+        }
     }
 }
 
@@ -603,8 +735,9 @@ struct KeyFilter {
 
 impl KeyFilter {
     /// Many keys may match in the same base block. Merge each batch as soon as it
-    /// is decoded so a broad predicate never queues one UUID per matching row.
-    fn collect_hits(&self, block: &DataBlock) -> Result<()> {
+    /// is decoded so a broad predicate never queues one UUID per matching row. Returns the
+    /// distinct hits of `block`, ascending.
+    fn collect_hits(&self, block: &DataBlock) -> Result<Box<[Uuid]>> {
         let rows = block.num_rows();
         let value = Evaluator::new(block, &self.func_ctx, &BUILTIN_FUNCTIONS).run(&self.expr)?;
         let matched = match value.into_full_column(self.expr.data_type(), rows) {
@@ -629,18 +762,28 @@ impl KeyFilter {
                 })?);
             }
         }
-        self.hits.lock().extend(ids);
-        Ok(())
+        let mut ids = ids.into_iter().collect::<Vec<_>>();
+        ids.sort_unstable();
+        self.hits.lock().extend(ids.iter().copied());
+        Ok(ids.into())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use databend_storages_common_cache::kinds::secondary_index::DirectoryRowsValue;
     use opendal::Operator;
     use opendal::services::Memory;
 
     use super::*;
     use crate::secondary_index::directory::BlocksWriter;
+
+    fn segments(ids: Vec<Uuid>) -> DirectoryRows {
+        DirectoryRows::new(DirectoryRowsValue {
+            ids: ids.into(),
+            segment_idx: Box::default(),
+        })
+    }
 
     fn path(id: Uuid) -> String {
         format!("1/2/_sg/{}_v4.mpk", id.simple())
@@ -656,7 +799,8 @@ mod tests {
             return Ok(vec![]);
         }
         let blocks = blocks.iter().map(|(id, name)| (Some(*id), *name));
-        let (mut kept, unknown) = coverage.split(&path(segment), blocks);
+        let (kept, unknown) = coverage.split(&path(segment), blocks);
+        let mut kept = kept.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
         let mut ids = unknown.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         ids.sort();
         let covered = coverage.blocks.contains(&ids).await?;
@@ -680,8 +824,8 @@ mod tests {
             let (op, location) = (op.clone(), location.clone());
             let hits = hits.iter().copied().collect();
             async move {
-                let blocks = BlocksReader::open(&op, &location, footer).await?;
-                Coverage::try_new(hits, vec![g1, g3], blocks).await
+                let blocks = BlocksReader::open(&op, &location, footer, None).await?;
+                Coverage::try_new(hits, segments(vec![g1, g3]), blocks).await
             }
         };
         let g1_blocks = [(a, "A"), (b, "B")];
@@ -694,6 +838,9 @@ mod tests {
         assert_eq!(hit.segment(&path(g4)), SegmentCoverage::Uncovered);
         assert_eq!(kept(&hit, g1, &g1_blocks).await?, vec!["A"]);
         assert_eq!(kept(&hit, g4, &g4_blocks).await?, vec!["C", "D"]);
+        // C is kept as a hit, which its Bloom filters cannot drop; D only as not covered.
+        let (hit_blocks, unknown) = hit.split(&path(g4), [(Some(c), "C"), (Some(d), "D")]);
+        assert_eq!((hit_blocks, unknown), (vec![("C", true)], vec![(d, "D")]));
 
         // `b = 73`: H = {B}.
         let hit = coverage(&[b]).await?;
@@ -714,7 +861,7 @@ mod tests {
 
         // A block without an ID, e.g. a STORED column not written yet, is kept.
         let (kept_blocks, unknown) = none.split(&path(g1), [(None, "F")]);
-        assert_eq!((kept_blocks, unknown.len()), (vec!["F"], 0));
+        assert_eq!((kept_blocks, unknown.len()), (vec![("F", false)], 0));
         Ok(())
     }
 
@@ -725,10 +872,10 @@ mod tests {
         let block = Uuid::from_u128(1);
         writer.push(&[(block, 1)]).await?;
         let (location, footer) = writer.finish().await?;
-        let blocks = BlocksReader::open(&op, &location, footer).await?;
+        let blocks = BlocksReader::open(&op, &location, footer, None).await?;
         let hits = [block].into_iter().collect();
         assert!(
-            Coverage::try_new(hits, vec![Uuid::from_u128(101)], blocks)
+            Coverage::try_new(hits, segments(vec![Uuid::from_u128(101)]), blocks)
                 .await
                 .is_err()
         );

@@ -22,7 +22,9 @@
 //!
 //! Both are written in row groups of at most [`ROW_GROUP_ROWS`] rows, streamed to storage one
 //! row group at a time. `blocks` is read one row group at a time too, from the footer its
-//! snapshot points to; `segments` is small and read whole.
+//! snapshot points to; `segments` is small and read whole. Both files are written once, under
+//! new locations: readers keep the footer and the decoded rows they read in the
+//! [`SecondaryIndexCache`] they are given.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -41,6 +43,9 @@ use bytes::Buf;
 use bytes::Bytes;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_storages_common_cache::CacheRef;
+use databend_storages_common_cache::kinds::secondary_index::DirectoryFooter;
+use databend_storages_common_cache::kinds::secondary_index::DirectoryRowsValue;
 use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::table::TableCompression;
@@ -60,6 +65,11 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 use uuid::Uuid;
+
+use crate::io::SecondaryIndexCache;
+
+/// Decoded rows of a directory file: from the cache, or read.
+pub type DirectoryRows = CacheRef<DirectoryRowsValue>;
 
 /// Rows per row group: bounds what a refresh holds of either file.
 pub const ROW_GROUP_ROWS: usize = 64 * 1024;
@@ -203,11 +213,18 @@ pub async fn write_segments(operator: &Operator, location: Location, ids: &[Uuid
     Ok(())
 }
 
-/// Reads the whole `segments` file at `location`.
-pub async fn read_segments(operator: &Operator, location: &Location) -> Result<Vec<Uuid>> {
+/// Reads the whole `segments` file at `location`, its IDs in [`DirectoryRowsValue::ids`].
+pub async fn read_segments(
+    operator: &Operator,
+    location: &Location,
+    cache: Option<&SecondaryIndexCache>,
+) -> Result<DirectoryRows> {
     let path = &location.0;
     if location.1 != BlockDirectoryMeta::VERSION {
         return Err(invalid(path, format!("unsupported version {}", location.1)));
+    }
+    if let Some(hit) = cache.and_then(|cache| cache.directory_rows.lookup(path)) {
+        return Ok(hit);
     }
     let bytes = operator.read(path).await?.to_bytes();
     let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
@@ -222,7 +239,14 @@ pub async fn read_segments(operator: &Operator, location: &Location) -> Result<V
     if !ids.is_sorted_by(|a, b| a < b) {
         return Err(invalid(path, "segments are not strictly ascending"));
     }
-    Ok(ids)
+    let rows = DirectoryRowsValue {
+        ids: ids.into(),
+        segment_idx: Box::default(),
+    };
+    Ok(match cache {
+        Some(cache) => cache.directory_rows.fill(path, rows),
+        None => CacheRef::new(rows),
+    })
 }
 
 fn read_uuids(path: &str, column: &ArrayRef, out: &mut Vec<Uuid>) -> Result<()> {
@@ -314,14 +338,16 @@ pub struct BlocksReader {
     path: String,
     metadata: ArrowReaderMetadata,
     file_len: u64,
+    cache: Option<SecondaryIndexCache>,
 }
 
 impl BlocksReader {
-    /// One read from `footer_offset` to the end of the file.
+    /// One read from `footer_offset` to the end of the file, unless `cache` holds the footer.
     pub async fn open(
         operator: &Operator,
         location: &Location,
         footer_offset: u64,
+        cache: Option<SecondaryIndexCache>,
     ) -> Result<Self> {
         let path = location.0.clone();
         if location.1 != BlockDirectoryMeta::VERSION {
@@ -330,15 +356,21 @@ impl BlocksReader {
                 format!("unsupported version {}", location.1),
             ));
         }
-        let tail = operator.read_with(&path).range(footer_offset..).await?;
-        let tail = tail.to_bytes();
-        let footer_len = tail.len().saturating_sub(PARQUET_FOOTER_TAIL);
-        if parse_footer_tail(&tail[footer_len..]) != Some(footer_len) {
-            return Err(invalid(&path, "footer offset does not match the file"));
-        }
-        let parquet = ParquetMetaDataReader::decode_metadata(&tail[..footer_len])
-            .map_err(|e| invalid(&path, format!("footer: {e}")))?;
-        let metadata = ArrowReaderMetadata::try_new(Arc::new(parquet), ArrowReaderOptions::new())?;
+        let footer = match cache
+            .as_ref()
+            .and_then(|cache| cache.directory_meta.lookup(&path))
+        {
+            Some(hit) => hit,
+            None => {
+                let footer = Self::read_footer(operator, &path, footer_offset).await?;
+                match &cache {
+                    Some(cache) => cache.directory_meta.fill(&path, footer),
+                    None => CacheRef::new(footer),
+                }
+            }
+        };
+        let metadata =
+            ArrowReaderMetadata::try_new(footer.metadata.clone(), ArrowReaderOptions::new())?;
         if metadata.schema().fields() != blocks_schema().fields() {
             return Err(invalid(&path, "unexpected schema"));
         }
@@ -346,6 +378,26 @@ impl BlocksReader {
             operator: operator.clone(),
             path,
             metadata,
+            file_len: footer.file_len,
+            cache,
+        })
+    }
+
+    async fn read_footer(
+        operator: &Operator,
+        path: &str,
+        footer_offset: u64,
+    ) -> Result<DirectoryFooter> {
+        let tail = operator.read_with(path).range(footer_offset..).await?;
+        let tail = tail.to_bytes();
+        let footer_len = tail.len().saturating_sub(PARQUET_FOOTER_TAIL);
+        if parse_footer_tail(&tail[footer_len..]) != Some(footer_len) {
+            return Err(invalid(path, "footer offset does not match the file"));
+        }
+        let parquet = ParquetMetaDataReader::decode_metadata(&tail[..footer_len])
+            .map_err(|e| invalid(path, format!("footer: {e}")))?;
+        Ok(DirectoryFooter {
+            metadata: Arc::new(parquet),
             file_len: footer_offset + tail.len() as u64,
         })
     }
@@ -358,21 +410,33 @@ impl BlocksReader {
         self.parquet().num_row_groups()
     }
 
-    /// The `block_id` and `segment_idx` columns of row group `group`, in one range read.
-    pub async fn read_row_group(&self, group: usize) -> Result<(Vec<Uuid>, Vec<u32>)> {
-        let (ids, segment_idx) = self.read_columns(group, true).await?;
-        Ok((ids, segment_idx.unwrap_or_default()))
+    /// The `block_id` and `segment_idx` columns of row group `group`: from the cache, or in
+    /// one range read.
+    pub async fn read_row_group(&self, group: usize) -> Result<DirectoryRows> {
+        let key = format!("{}#{group}", self.path);
+        if let Some(hit) = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.directory_rows.lookup(&key))
+        {
+            return Ok(hit);
+        }
+        let (ids, segment_idx) = self.read_columns(group).await?;
+        let rows = DirectoryRowsValue {
+            ids: ids.into(),
+            segment_idx: segment_idx.into(),
+        };
+        Ok(match &self.cache {
+            Some(cache) => cache.directory_rows.fill(&key, rows),
+            None => CacheRef::new(rows),
+        })
     }
 
-    /// The `block_id` column of row group `group`, and its `segment_idx` column if asked for,
-    /// in one range read of the column chunks.
-    async fn read_columns(
-        &self,
-        group: usize,
-        with_segment_idx: bool,
-    ) -> Result<(Vec<Uuid>, Option<Vec<u32>>)> {
+    /// The `block_id` and `segment_idx` columns of row group `group`, in one range read of the
+    /// column chunks.
+    async fn read_columns(&self, group: usize) -> Result<(Vec<Uuid>, Vec<u32>)> {
         let row_group = self.parquet().row_group(group);
-        let columns = if with_segment_idx { 2 } else { 1 };
+        let columns = 2;
         let ranges = row_group.columns()[..columns]
             .iter()
             .map(|c| c.byte_range());
@@ -399,20 +463,18 @@ impl BlocksReader {
                 .with_batch_size(rows.max(1))
                 .build()?;
         let mut ids = Vec::with_capacity(rows);
-        let mut segment_idx = with_segment_idx.then(|| Vec::with_capacity(rows));
+        let mut segment_idx = Vec::with_capacity(rows);
         for batch in reader {
             let batch = batch?;
             read_uuids(&self.path, batch.column(0), &mut ids)?;
-            if let Some(segment_idx) = &mut segment_idx {
-                let column = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .ok_or_else(|| invalid(&self.path, "segment_idx is not UInt32"))?;
-                segment_idx.extend(column.values().iter().copied());
-            }
+            let column = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .ok_or_else(|| invalid(&self.path, "segment_idx is not UInt32"))?;
+            segment_idx.extend(column.values().iter().copied());
         }
-        if ids.len() != rows || segment_idx.as_ref().is_some_and(|idx| idx.len() != rows) {
+        if ids.len() != rows || segment_idx.len() != rows {
             return Err(invalid(
                 &self.path,
                 format!("row group {group} is truncated"),
@@ -435,20 +497,19 @@ impl BlocksReader {
     /// Looks up `ids`, strictly ascending, and returns the `segment_idx` of each one the file
     /// holds, `None` for the others.
     pub async fn find_segments(&self, ids: &[Uuid]) -> Result<Vec<Option<u32>>> {
-        self.lookup(ids, true).await
+        self.lookup(ids).await
     }
 
-    /// Looks up `ids`, strictly ascending, and returns whether the file holds each one. Reads
-    /// only the `block_id` column.
+    /// Looks up `ids`, strictly ascending, and returns whether the file holds each one.
     pub async fn contains(&self, ids: &[Uuid]) -> Result<Vec<bool>> {
-        let found = self.lookup(ids, false).await?;
+        let found = self.lookup(ids).await?;
         Ok(found.into_iter().map(|found| found.is_some()).collect())
     }
 
     /// Reads, at most once each, the row groups whose `block_id` range may hold some of `ids`,
     /// and matches the IDs against them exactly. An ID is missing only once every such row
-    /// group was searched. Without `with_segment_idx` a found ID maps to `Some(0)`.
-    async fn lookup(&self, ids: &[Uuid], with_segment_idx: bool) -> Result<Vec<Option<u32>>> {
+    /// group was searched.
+    async fn lookup(&self, ids: &[Uuid]) -> Result<Vec<Option<u32>>> {
         if !ids.is_sorted_by(|a, b| a < b) {
             return Err(ErrorCode::Internal(
                 "block directory lookups must be strictly ascending",
@@ -466,17 +527,16 @@ impl BlocksReader {
         });
         let mut reads = futures::stream::iter(groups)
             .map(|(group, range)| async move {
-                let columns = self.read_columns(group, with_segment_idx).await?;
-                Ok::<_, ErrorCode>((range, columns))
+                let rows = self.read_row_group(group).await?;
+                Ok::<_, ErrorCode>((range, rows))
             })
             .buffer_unordered(ROW_GROUP_READS);
-        while let Some((range, (block_ids, segment_idx))) = reads.try_next().await? {
-            if !block_ids.is_sorted_by(|a, b| a < b) {
+        while let Some((range, rows)) = reads.try_next().await? {
+            if !rows.ids.is_sorted_by(|a, b| a < b) {
                 return Err(invalid(&self.path, "blocks are not strictly ascending"));
             }
-            for (offset, row) in match_sorted(&ids[range.clone()], &block_ids) {
-                let value = segment_idx.as_ref().map_or(0, |idx| idx[row]);
-                found[range.start + offset] = Some(value);
+            for (offset, row) in match_sorted(&ids[range.clone()], &rows.ids) {
+                found[range.start + offset] = Some(rows.segment_idx[row]);
             }
         }
         Ok(found)
@@ -565,9 +625,15 @@ impl ChunkReader for RowGroupBytes {
 
 #[cfg(test)]
 mod tests {
+    use databend_storages_common_cache::CacheKind;
+    use databend_storages_common_cache::CacheManager;
+    use databend_storages_common_cache::kinds::secondary_index;
+    use databend_storages_common_cache::legacy::LegacyCapacity;
+    use databend_storages_common_cache::legacy::LegacyStore;
     use opendal::services::Memory;
 
     use super::*;
+    use crate::io::FuseCaches;
 
     fn location(name: &str) -> Location {
         (format!("t/_bd/{name}"), BlockDirectoryMeta::VERSION)
@@ -578,11 +644,17 @@ mod tests {
     }
 
     async fn read_blocks(op: &Operator, loc: &Location, footer: u64) -> Result<Vec<(Uuid, u32)>> {
-        let reader = BlocksReader::open(op, loc, footer).await?;
+        let reader = BlocksReader::open(op, loc, footer, None).await?;
         let mut rows = Vec::new();
         for group in 0..reader.num_row_groups() {
-            let (ids, idx) = reader.read_row_group(group).await?;
-            rows.extend(ids.into_iter().zip(idx));
+            let group = reader.read_row_group(group).await?;
+            rows.extend(
+                group
+                    .ids
+                    .iter()
+                    .copied()
+                    .zip(group.segment_idx.iter().copied()),
+            );
         }
         Ok(rows)
     }
@@ -593,7 +665,10 @@ mod tests {
 
         let segments = ids(5);
         write_segments(&op, location("s"), &segments).await?;
-        assert_eq!(read_segments(&op, &location("s")).await?, segments);
+        assert_eq!(
+            *read_segments(&op, &location("s"), None).await?.ids,
+            segments
+        );
 
         let rows = ids(10)
             .into_iter()
@@ -606,12 +681,16 @@ mod tests {
         writer.push(&rows[..3]).await?;
         writer.push(&rows[3..]).await?;
         let (loc, footer) = writer.finish().await?;
-        let reader = BlocksReader::open(&op, &loc, footer).await?;
+        let reader = BlocksReader::open(&op, &loc, footer, None).await?;
         assert_eq!(reader.num_row_groups(), 3);
         assert_eq!(read_blocks(&op, &loc, footer).await?, rows);
 
         // A wrong footer offset is detected before anything is decoded.
-        assert!(BlocksReader::open(&op, &loc, footer + 1).await.is_err());
+        assert!(
+            BlocksReader::open(&op, &loc, footer + 1, None)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -619,7 +698,12 @@ mod tests {
     async fn test_empty_directory_files() -> Result<()> {
         let op = Operator::new(Memory::default())?.finish();
         write_segments(&op, location("s"), &[]).await?;
-        assert!(read_segments(&op, &location("s")).await?.is_empty());
+        assert!(
+            read_segments(&op, &location("s"), None)
+                .await?
+                .ids
+                .is_empty()
+        );
 
         let (loc, footer) = BlocksWriter::create(&op, location("b"))
             .await?
@@ -644,7 +728,7 @@ mod tests {
             .with_row_group_rows(4);
         writer.push(&rows).await?;
         let (loc, footer) = writer.finish().await?;
-        let reader = BlocksReader::open(&op, &loc, footer).await?;
+        let reader = BlocksReader::open(&op, &loc, footer, None).await?;
         assert_eq!(reader.num_row_groups(), 3);
         assert_eq!(reader.block_id_range(0), Some((rows[0].0, rows[3].0)));
         assert_eq!(reader.block_id_range(2), Some((rows[8].0, rows[9].0)));
@@ -680,6 +764,59 @@ mod tests {
             assert_eq!(found, expected);
         }
         assert!(reader.contains(&[missing(1), missing(0)]).await.is_err());
+        Ok(())
+    }
+
+    fn caches() -> SecondaryIndexCache {
+        let store = Arc::new(LegacyStore::new([
+            (
+                CacheKind::of::<secondary_index::DirectoryMeta>(),
+                LegacyCapacity::Items(10),
+            ),
+            (
+                CacheKind::of::<secondary_index::DirectoryRows>(),
+                LegacyCapacity::Bytes(1 << 20),
+            ),
+        ]));
+        FuseCaches::new(&CacheManager::new(store, None))
+            .secondary_index
+            .clone()
+    }
+
+    /// Once read through the cache, both files are looked up without storage: a warm query
+    /// reads nothing of the directory.
+    #[tokio::test]
+    async fn test_directory_reads_are_cached() -> Result<()> {
+        let op = Operator::new(Memory::default())?.finish();
+        let cache = caches();
+        let segments = ids(3);
+        write_segments(&op, location("s"), &segments).await?;
+        let rows = ids(10)
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id, i as u32))
+            .collect::<Vec<_>>();
+        let mut writer = BlocksWriter::create(&op, location("b"))
+            .await?
+            .with_row_group_rows(4);
+        writer.push(&rows).await?;
+        let (loc, footer) = writer.finish().await?;
+        let all = rows.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let expected = rows.iter().map(|(_, idx)| Some(*idx)).collect::<Vec<_>>();
+
+        let read = read_segments(&op, &location("s"), Some(&cache)).await?;
+        assert_eq!(*read.ids, segments);
+        let reader = BlocksReader::open(&op, &loc, footer, Some(cache.clone())).await?;
+        assert_eq!(reader.find_segments(&all).await?, expected);
+
+        op.delete(&location("s").0).await?;
+        op.delete(&loc.0).await?;
+        let read = read_segments(&op, &location("s"), Some(&cache)).await?;
+        assert_eq!(*read.ids, segments);
+        let reader = BlocksReader::open(&op, &loc, footer, Some(cache)).await?;
+        assert_eq!(reader.find_segments(&all).await?, expected);
+        // Without the cache, the files are gone.
+        assert!(read_segments(&op, &location("s"), None).await.is_err());
         Ok(())
     }
 

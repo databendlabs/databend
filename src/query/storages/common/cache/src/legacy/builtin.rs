@@ -19,6 +19,7 @@ use crate::kinds::column;
 use crate::kinds::iceberg;
 use crate::kinds::inverted;
 use crate::kinds::parquet;
+use crate::kinds::secondary_index;
 use crate::kinds::segment;
 use crate::kinds::spatial;
 use crate::kinds::table;
@@ -33,6 +34,11 @@ const PARQUET_META_ITEMS: u64 = 3000;
 /// Segment zone maps came after the options: footers bounded by count, chunks by bytes.
 const ZONE_MAP_META_ITEMS: u64 = 1024;
 const ZONE_MAP_CHUNK_BYTES: u64 = 512 * 1024 * 1024;
+/// SECONDARY index caches came after the options too: directory footers bounded by count,
+/// decoded directory rows and hits by bytes.
+const SECONDARY_INDEX_DIRECTORY_META_ITEMS: u64 = 1024;
+const SECONDARY_INDEX_DIRECTORY_ROWS_BYTES: u64 = 256 * 1024 * 1024;
+const SECONDARY_INDEX_HITS_BYTES: u64 = 64 * 1024 * 1024;
 /// Inverted index searchers and the term infos of their searches came after the options too:
 /// bounded by bytes.
 const INVERTED_INDEX_SEARCHER_BYTES: u64 = 1024 * 1024 * 1024;
@@ -65,6 +71,12 @@ impl LegacyKinds {
                 c.segment_statistics_bytes
             }))
             .register::<zone_map::Meta>(LegacyKind::items("", |_, _| ZONE_MAP_META_ITEMS))
+            .register::<secondary_index::DirectoryMeta>(LegacyKind::items("", |_, _| {
+                SECONDARY_INDEX_DIRECTORY_META_ITEMS
+            }))
+            .register::<secondary_index::DirectoryRows>(LegacyKind::bytes("", |_, _| {
+                SECONDARY_INDEX_DIRECTORY_ROWS_BYTES
+            }))
             .register::<bloom::IndexMeta>(LegacyKind::items(
                 "table_bloom_index_meta_count",
                 |c, _| c.table_bloom_index_meta_count,
@@ -95,6 +107,9 @@ impl LegacyKinds {
             }))
             .register::<table::TopNBoundary>(LegacyKind::bytes("", |_, _| {
                 table::TOP_N_BOUNDARY_CACHE_BYTES as u64
+            }))
+            .register::<secondary_index::Hits>(LegacyKind::bytes("", |_, _| {
+                SECONDARY_INDEX_HITS_BYTES
             }))
             .register::<bloom::Filter>(LegacyKind::bytes(
                 "table_bloom_index_filter_size",

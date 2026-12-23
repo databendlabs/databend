@@ -36,17 +36,16 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
-use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::local_block_meta_serde;
-use databend_common_expression::types::BinaryType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_pipeline::core::Pipeline;
@@ -226,7 +225,7 @@ impl SecondaryIndexRefresh {
         let slot = IndexRowsSlot::default();
         let lanes = max_threads.max(1);
         let layout = SortedRunLayout {
-            schema: schema.clone(),
+            schema: SortedRunLayout::run_schema(&schema),
             sort_desc: Arc::new([order]),
             thresholds,
             budget: run_memory_budget(
@@ -397,8 +396,14 @@ impl BlockMetaTransform<IndexColumnRead> for BuildIndexRows {
                 self.key_type
             )));
         }
-        let block_ids = BinaryType::from_data(vec![block_id.as_bytes().to_vec(); keys.len()]);
-        Ok(vec![DataBlock::new_from_columns(vec![keys, block_ids])])
+        // The block ID is the same for every row; the run keeps it once.
+        let rows = keys.len();
+        let block_id = BlockEntry::new_const_column(
+            DataType::Binary,
+            Scalar::Binary(block_id.as_bytes().to_vec()),
+            rows,
+        );
+        Ok(vec![DataBlock::new(vec![keys.into(), block_id], rows)])
     }
 }
 
@@ -422,6 +427,7 @@ fn distinct_keys(column: Column, sort_desc: &SortColumnDescription) -> Result<Co
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::FromData;
     use databend_common_expression::types::Float64Type;
     use databend_common_expression::types::Int32Type;
 

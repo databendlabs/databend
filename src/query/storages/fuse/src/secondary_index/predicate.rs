@@ -36,17 +36,28 @@ use crate::pruning::conjuncts;
 pub fn index_predicate(filter: &Expr<String>, column: &str) -> Result<Option<Expr<String>>> {
     let parts = conjuncts(filter.clone())
         .into_iter()
-        .filter(|part| {
-            let refs = part.column_refs();
-            refs.len() == 1
-                && refs
-                    .get(column)
-                    .is_some_and(|data_type| !is_float(data_type) || compares_only(part))
-                && part.is_deterministic(&BUILTIN_FUNCTIONS)
-                && !has_lambda(part)
-        })
+        .filter(|part| qualifies(part, column))
         .collect();
     conjunction(parts)
+}
+
+/// Whether [`index_predicate`] keeps every conjunct of `filter` that reads `column`: then a
+/// block holding a key that matches it holds a value of the column for which each of them
+/// is true, and no other conjunct reads the column.
+pub fn covers(filter: &Expr<String>, column: &str) -> bool {
+    conjuncts(filter.clone())
+        .iter()
+        .all(|part| !part.column_refs().contains_key(column) || qualifies(part, column))
+}
+
+fn qualifies(part: &Expr<String>, column: &str) -> bool {
+    let refs = part.column_refs();
+    refs.len() == 1
+        && refs
+            .get(column)
+            .is_some_and(|data_type| !is_float(data_type) || compares_only(part))
+        && part.is_deterministic(&BUILTIN_FUNCTIONS)
+        && !has_lambda(part)
 }
 
 /// `predicate`, of [`index_predicate`], over the column `key` of type `key_type` instead: the
@@ -203,9 +214,15 @@ mod tests {
         assert_eq!(bound.column_refs().remove("index_key"), Some(key_type));
         assert_eq!(bound.data_type(), &DataType::Boolean);
 
+        assert!(covers(&filter, "b"));
+
         // `b = 42 OR a > 0` and conjuncts on other columns only give nothing.
         let or = call("or", vec![b_eq.clone(), a_gt.clone()]);
         assert!(index_predicate(&or, "b")?.is_none());
+        // `b = 42 AND (b = 42 OR a > 0)` keeps `b = 42`, without all it says of `b`.
+        let partial = call("and_filters", vec![b_eq.clone(), or.clone()]);
+        assert!(index_predicate(&partial, "b")?.is_some());
+        assert!(!covers(&partial, "b"));
         assert!(index_predicate(&a_gt, "b")?.is_none());
         assert!(index_predicate(&b_eq, "a")?.is_none());
 
@@ -232,6 +249,9 @@ mod tests {
             number(0.0),
         ]);
         assert!(index_predicate(&divide, "f")?.is_none());
+        let both = call("and_filters", vec![eq, divide]);
+        assert!(index_predicate(&both, "f")?.is_some());
+        assert!(!covers(&both, "f"));
         Ok(())
     }
 }

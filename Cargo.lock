@@ -5747,6 +5747,7 @@ dependencies = [
  "tantivy",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

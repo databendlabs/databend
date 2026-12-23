@@ -83,9 +83,20 @@ pub fn secondary_index_table_meta(base: &TableMeta, column_id: ColumnId) -> Resu
         storage_params: base.storage_params.clone(),
         options,
         cluster_key_seq: 1,
-        cluster_key_v2: Some((1, "(index_key)".to_string())),
+        cluster_key_v2: Some((1, index_table_cluster_key(field.data_type()).to_string())),
         ..Default::default()
     })
+}
+
+/// The cluster key of a hidden table with keys of type `data_type`. Fuse would cluster a
+/// string by its first 8 characters, which a key often shares with many others, e.g. a date
+/// prefix: the blocks of one prefix would all overlap, and a recluster could not tell them
+/// apart. 32 characters tell most keys apart.
+fn index_table_cluster_key(data_type: &TableDataType) -> &'static str {
+    match data_type.remove_nullable() {
+        TableDataType::String => "(SUBSTRING(index_key FROM 1 FOR 32))",
+        _ => "(index_key)",
+    }
 }
 
 /// Keep the original index binding across retries. Each attempt reads fresh snapshots
