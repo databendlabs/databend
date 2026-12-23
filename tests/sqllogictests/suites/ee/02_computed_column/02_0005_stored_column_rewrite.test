@@ -1214,5 +1214,115 @@ SELECT 20::BIGINT;
 10
 20
 
+# 9. Nullable-widened BOOLEAN STORED column (`v['item']['id'] IS NOT NULL` without `NOT NULL`):
+#    distinguishes JSON `null` (`IS NOT NULL` = true) from missing key (`false`) and preserves
+#    LEFT JOIN null-padding (`NULL['item']['id'] IS NOT NULL` = false).
+statement ok
+CREATE TABLE items_null_widen (
+    id INT NOT NULL,
+    data VARIANT NOT NULL,
+    has_item_id BOOLEAN AS (data['item']['id'] IS NOT NULL) STORED,
+    item_id_str STRING AS (data['item']['id']::STRING) STORED
+);
+
+statement ok
+INSERT INTO items_null_widen (id, data) VALUES
+    (1, parse_json('{"item":{"id":"ITEM_1"}}')),
+    (2, parse_json('{"item":{"id":null}}')),
+    (3, parse_json('{"item":{}}'));
+
+query IBT rowsort
+SELECT id, data['item']['id'] IS NOT NULL, data['item']['id']::STRING
+FROM items_null_widen
+WHERE data['item']['id'] IS NOT NULL;
+----
+1 1 ITEM_1
+2 1 NULL
+
+query IBB rowsort
+SELECT k.id, r.has_item_id, r.data['item']['id'] IS NOT NULL
+FROM (SELECT 1 AS id UNION ALL SELECT 99 AS id) k
+LEFT JOIN items_null_widen r ON k.id = r.id;
+----
+1 1 1
+99 NULL 0
+
+# 10. Explicit-offset `%z` timestamp and `%Y-%m-%d` date STORED columns rewrite across
+#     different session timezones, while literal `-04:00` (without `%z`) still respects
+#     the reader session's `timezone`.
+statement ok
+SET timezone = 'UTC';
+
+statement ok
+CREATE TABLE orders_fmt_tz (
+    id INT NOT NULL,
+    data VARIANT NOT NULL,
+    updated_ts TIMESTAMP AS (TRY_TO_TIMESTAMP(data['updated']::STRING, '%Y-%m-%dT%H:%M:%S%.f%z')) STORED,
+    created_day DATE AS (TRY_TO_DATE(data['day']::STRING, '%Y-%m-%d')) STORED,
+    local_lit_ts TIMESTAMP AS (TRY_TO_TIMESTAMP(data['local_ts']::STRING, '%Y-%m-%dT%H:%M:%S-04:00')) STORED
+);
+
+statement ok
+INSERT INTO orders_fmt_tz (id, data) VALUES
+    (1, parse_json('{"updated":"2026-09-03T10:05:00.250-04:00","day":"2026-09-03","local_ts":"2026-09-03T10:05:00-04:00"}'));
+
+statement ok
+SET timezone = 'Asia/Tokyo';
+
+query IIIT
+SELECT
+    id,
+    to_unix_timestamp(TRY_TO_TIMESTAMP(data['updated']::STRING, '%Y-%m-%dT%H:%M:%S%.f%z')) - to_unix_timestamp(updated_ts),
+    to_unix_timestamp(TRY_TO_TIMESTAMP(data['local_ts']::STRING, '%Y-%m-%dT%H:%M:%S-04:00')) - to_unix_timestamp(local_lit_ts),
+    TRY_TO_DATE(data['day']::STRING, '%Y-%m-%d')::STRING
+FROM orders_fmt_tz;
+----
+1 0 -32400 2026-09-03
+
+statement ok
+UNSET timezone;
+
+# 11. Full-text `MATCH(expr, '...')` transparently rewrites to `STORED` columns backed by
+#     `INVERTED INDEX` across Nullable JSON paths, `COALESCE`, and nullable-widened `NOT NULL` expressions.
+statement ok
+CREATE TABLE docs_ft_stored (
+    id INT NOT NULL,
+    sku STRING NOT NULL,
+    data VARIANT NOT NULL,
+    title_opt STRING AS (data['title']::STRING) STORED,
+    tag_coal STRING AS (COALESCE(data['tag']::STRING, 'untagged')) STORED,
+    sku_norm STRING AS (LOWER(sku)) STORED,
+    INVERTED INDEX idx_title_opt (title_opt),
+    INVERTED INDEX idx_tag_coal (tag_coal),
+    INVERTED INDEX idx_sku_norm (sku_norm)
+);
+
+statement ok
+INSERT INTO docs_ft_stored (id, sku, data) VALUES
+    (1, 'SKU_AUDIO_1', parse_json('{"title":"wireless noise cancelling headphones","tag":"audio"}')),
+    (2, 'SKU_KEY_2', parse_json('{"title":"mechanical gaming keyboard","tag":"peripherals"}')),
+    (3, 'SKU_MISC_3', parse_json('{}'));
+
+query IB rowsort
+SELECT id, SCORE() > 0
+FROM docs_ft_stored
+WHERE MATCH(data['title']::STRING, 'headphones');
+----
+1 1
+
+query I rowsort
+SELECT id
+FROM docs_ft_stored
+WHERE MATCH(COALESCE(data['tag']::STRING, 'untagged'), 'untagged');
+----
+3
+
+query I rowsort
+SELECT id
+FROM docs_ft_stored
+WHERE MATCH(LOWER(sku), 'sku_audio_1');
+----
+1
+
 statement ok
 DROP DATABASE test_stored_col_rewrite;

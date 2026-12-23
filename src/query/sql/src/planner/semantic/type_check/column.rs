@@ -166,7 +166,13 @@ where A: TypeCheckAdapter
                     }
                     let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
                     let expr = parse_expr(&sql_tokens, self.dialect)?;
-                    return self.resolve(&expr);
+                    let mut resolved = self.resolve(&expr)?;
+                    let declared_type = (*column.data_type).clone();
+                    if resolved.1 != declared_type && resolved.1.wrap_nullable() == declared_type {
+                        resolved.0 = crate::binder::wrap_cast(&resolved.0, &declared_type);
+                        resolved.1 = declared_type;
+                    }
+                    return Ok(resolved);
                 } else {
                     // The column is masked if it is a base column of a table
                     // that attaches a policy to it, identified by its symbol,

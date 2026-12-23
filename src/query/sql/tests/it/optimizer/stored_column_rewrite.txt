@@ -1,0 +1,76 @@
+=== nullable_widened_boolean_and_explicit_tz_timestamp_rewrite ===
+description: Nullable-widened BOOLEAN STORED columns (`IS NOT NULL`) and explicit-offset `%z` / `%Y-%m-%d` STORED columns prune the raw `data` VARIANT scan to zero columns.
+sql: SELECT id, data['item']['id']::STRING, TRY_TO_TIMESTAMP(data['updated_at']::STRING, '%Y-%m-%dT%H:%M:%S%.f%z'), TRY_TO_DATE(data['created_day']::STRING, '%Y-%m-%d') FROM items WHERE data['item']['id'] IS NOT NULL
+Rewritten stored columns: ["created_day", "has_item_id", "item_id_str", "updated_ts"]
+Physical Plan:
+EvalScalar
+├── scalars: [items.id (#0) AS (#0), items.item_id_str (#3) AS (#3), items.updated_ts (#10) AS (#10), items.created_day (#11) AS (#11), items.has_item_id (#2) AS (#13)]
+└── Scan
+    ├── table: default.items (#0)
+    ├── filters: [CAST(items.has_item_id (#2) AS Boolean)]
+    ├── order by: []
+    └── limit: NONE
+
+
+=== literal_offset_without_percent_z_is_not_rewritten ===
+description: Format strings with literal `-04:00` instead of `%z` depend on session `tz` and must retain the authoritative `data` column.
+sql: SELECT id, TRY_TO_TIMESTAMP(data['local_ts']::STRING, '%Y-%m-%dT%H:%M:%S%.f-04:00') FROM items
+Rewritten stored columns: []
+Physical Plan:
+EvalScalar
+├── scalars: [items.id (#0) AS (#0), try_to_timestamp(CAST(get_by_keypath(items.data (#1), '{"local_ts"}') AS String NULL), '%Y-%m-%dT%H:%M:%S%.f-04:00') AS (#13)]
+└── Scan
+    ├── table: default.items (#0)
+    ├── filters: []
+    ├── order by: []
+    └── limit: NONE
+
+
+=== match_transparently_rewrites_to_nullable_stored_inverted_index ===
+description: MATCH(expr, '...') transparently rewrites raw JSON extraction to the indexed Nullable STORED column and pushes down InvertedIndexInfo.
+sql: SELECT id, SCORE() FROM items WHERE MATCH(data['item']['title']::STRING, 'wireless')
+Rewritten stored columns: ["title_nullable"]
+Physical Plan:
+EvalScalar
+├── scalars: [items.id (#0) AS (#0), internal._search_score (#13) AS (#13), internal._search_matched (#14) AS (#15)]
+└── Filter
+    ├── filters: [internal._search_matched (#14)]
+    └── Scan
+        ├── table: default.items (#0)
+        ├── filters: [internal._search_matched (#14)]
+        ├── order by: []
+        └── limit: NONE
+
+
+=== match_rewrites_coalesce_expression_to_stored_inverted_index ===
+description: MATCH(COALESCE(...), '...') transparently rewrites to the indexed STORED column.
+sql: SELECT id FROM items WHERE MATCH(COALESCE(data['item']['sub']::STRING, ''), 'pro')
+Rewritten stored columns: ["title_coalesce"]
+Physical Plan:
+EvalScalar
+├── scalars: [items.id (#0) AS (#0), internal._search_matched (#13) AS (#14)]
+└── Filter
+    ├── filters: [internal._search_matched (#13)]
+    └── Scan
+        ├── table: default.items (#0)
+        ├── filters: [internal._search_matched (#13)]
+        ├── order by: []
+        └── limit: NONE
+
+
+=== match_unwraps_nullability_cast_for_widened_nullable_stored_inverted_index ===
+description: MATCH(expr, '...') unwraps the synthesized nullability cast when a NOT NULL expression matches a nullable-widened STORED column.
+sql: SELECT id FROM items WHERE MATCH(LOWER(id), 'sku_1')
+Rewritten stored columns: ["id_lower_widened"]
+Physical Plan:
+EvalScalar
+├── scalars: [items.id (#0) AS (#0), internal._search_matched (#13) AS (#14)]
+└── Filter
+    ├── filters: [internal._search_matched (#13)]
+    └── Scan
+        ├── table: default.items (#0)
+        ├── filters: [internal._search_matched (#13)]
+        ├── order by: []
+        └── limit: NONE
+
+
