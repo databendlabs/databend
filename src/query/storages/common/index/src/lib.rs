@@ -97,6 +97,8 @@ pub use inverted_index::StreamHead;
 pub use inverted_index::TERM_WINDOW_BYTES;
 pub use inverted_index::check_schema;
 pub use inverted_index::collect_index_open_slices;
+pub use inverted_index::estimate_index_merge_resident_bytes;
+pub use inverted_index::estimate_index_merge_working_bytes;
 pub use inverted_index::estimate_index_merge_writer_bytes;
 pub use inverted_index::inverted_index_meta_cache_key;
 pub use inverted_index::merge_in_process;

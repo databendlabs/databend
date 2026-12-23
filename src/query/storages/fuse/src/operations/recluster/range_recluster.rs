@@ -52,6 +52,7 @@ use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_pipeline_transforms::sorts::core::VariableRowConverter;
 use databend_common_storage::ColumnNodes;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_index::estimate_index_merge_resident_bytes;
 use databend_storages_common_index::estimate_index_merge_writer_bytes;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
@@ -264,6 +265,7 @@ fn apply_lineage_index_merge_costs(
     group_idxs: &[usize],
     blocks: &[&ReclusterBlock],
     thresholds: &databend_common_expression::BlockThresholds,
+    max_threads: usize,
 ) {
     if group_idxs.is_empty() {
         return;
@@ -296,7 +298,9 @@ fn apply_lineage_index_merge_costs(
         .max()
         .filter(|&sz| sz > 0)
         .unwrap_or(total_inv_bytes);
-    costs.avg_idx_resident = (max_single_index_bytes as usize).div_ceil(group_idxs.len());
+    costs.avg_idx_resident =
+        estimate_index_merge_resident_bytes(group_idxs.len(), max_threads, max_single_index_bytes)
+            .div_ceil(group_idxs.len());
     if total_rows == 0 || total_bytes == 0 || total_compressed == 0 {
         return;
     }
@@ -1583,6 +1587,7 @@ impl FuseTable {
                                     cands,
                                     &blocks,
                                     &mutator.properties.block_thresholds,
+                                    max_threads,
                                 );
                             }
                             lineage_peak_mem(
@@ -1624,6 +1629,7 @@ impl FuseTable {
                                 &group_idxs,
                                 &blocks,
                                 &mutator.properties.block_thresholds,
+                                max_threads,
                             );
                         }
                         costs

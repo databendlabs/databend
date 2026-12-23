@@ -17,9 +17,18 @@
 databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 
 mod cutter;
+mod pipeline;
 mod plan;
+mod sizing;
 mod source;
 
+pub use pipeline::append_recluster_serialize_and_index_merge;
+pub use pipeline::current_lineage_memory_budget;
+pub use pipeline::has_unmaterialized_stored_column;
+pub use pipeline::mount_recluster_lineage_source;
+pub use pipeline::resolve_lineage_key_fields;
 pub use plan::RECLUSTER_LINEAGE_FALLBACK;
+pub use sizing::compute_lineage_memory_budget;
+pub use sizing::recommended_lineage_serializers;
 pub use source::build_recluster_lineage_pipeline;
 pub use source::lineage_key_fields;

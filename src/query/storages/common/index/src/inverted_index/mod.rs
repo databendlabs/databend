@@ -54,6 +54,8 @@ pub use merge::SOURCE_OPEN_TAIL_READ_SIZE;
 pub use merge::StreamHead;
 pub use merge::TERM_WINDOW_BYTES;
 pub use merge::check_schema;
+pub use merge::estimate_index_merge_resident_bytes;
+pub use merge::estimate_index_merge_working_bytes;
 pub use merge::estimate_index_merge_writer_bytes;
 pub use merge::merge_in_process;
 pub use merge::merge_source_tail_range;
