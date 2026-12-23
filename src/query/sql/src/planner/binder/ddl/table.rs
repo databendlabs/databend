@@ -146,6 +146,7 @@ use crate::DefaultExprBinder;
 use crate::Planner;
 use crate::SelectBuilder;
 use crate::StoredKeyNormalizer;
+use crate::TtlBinding;
 use crate::bind_ttl_definition;
 use crate::binder::Binder;
 use crate::binder::ConstraintExprBinder;
@@ -2052,7 +2053,8 @@ impl Binder {
                     selection: Some(selection),
                     with: None,
                 };
-                self.bind_delete(bind_context, &stmt, Some(ttl)).await
+                let binding = TtlBinding::new(tbl.get_table_info(), ttl);
+                self.bind_delete(bind_context, &stmt, Some(binding)).await
             }
             AlterTableAction::FlashbackTo { point } => {
                 let point = self.resolve_data_travel_point(bind_context, point)?;

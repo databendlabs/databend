@@ -350,7 +350,10 @@ impl PhysicalPlanBuilder {
                     Ok(rewritten.unwrap_or(expr))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Some(combine_filters(&self.ctx.get_function_context()?, predicates)?.filter)
+            Some(
+                combine_mutation_predicates(&self.ctx.get_function_context()?, predicates)?
+                    .as_remote_expr(),
+            )
         };
         let mut fields = Vec::with_capacity(mutation_source.columns.len());
         for column_index in mutation_source.columns.iter() {
@@ -416,7 +419,6 @@ impl PhysicalPlanBuilder {
     }
 }
 
-/// create push down filters
 pub fn create_push_down_filters(
     func_ctx: &FunctionContext,
     predicates: &[ScalarExpr],
@@ -425,7 +427,11 @@ pub fn create_push_down_filters(
         .iter()
         .map(|p| p.as_expr_with(&|col| col.column_name.clone()))
         .collect::<Result<Vec<_>>>()?;
-    combine_filters(func_ctx, predicates)
+    let filter = combine_mutation_predicates(func_ctx, predicates)?;
+    Ok(Filters {
+        filter: filter.as_remote_expr(),
+        inverted_filter: local_fn!("not").call(vec![filter])?.as_remote_expr(),
+    })
 }
 
 /// A field of a tuple column, however deep: the column and the positions that lead to it.
@@ -470,21 +476,15 @@ impl ExprVisitor<String> for TupleFieldRewriter<'_> {
     }
 }
 
-fn combine_filters(func_ctx: &FunctionContext, predicates: Vec<Expr<String>>) -> Result<Filters> {
+pub(crate) fn combine_mutation_predicates(
+    func_ctx: &FunctionContext,
+    predicates: impl IntoIterator<Item = Expr<String>>,
+) -> Result<Expr<String>> {
     let expr = predicates
         .into_iter()
         .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]))?
         .unwrap();
     let expr = cast_expr_to_non_null_boolean(expr)?;
     let (filter, _) = ConstantFolder::fold(Cow::Owned(expr), func_ctx, &BUILTIN_FUNCTIONS);
-    let filter = filter.into_owned();
-    let remote_filter = filter.as_remote_expr();
-
-    // prepare the inverse filter expression
-    let remote_inverted_filter = local_fn!("not").call(vec![filter])?.as_remote_expr();
-
-    Ok(Filters {
-        filter: remote_filter,
-        inverted_filter: remote_inverted_filter,
-    })
+    Ok(filter.into_owned())
 }

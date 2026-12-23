@@ -104,19 +104,27 @@ impl UnitPlan {
 }
 
 /// Plans the unit of `segment_count` segments whose blocks, in layout order, are
-/// `blocks`. Each segment has at least one block. `newest` marks a unit that started
-/// at the first segment scanned for its partition.
+/// `blocks`. Each segment has at least one block, except the `pruned` ones, which lost
+/// blocks to the TTL and are laid out again. `newest` marks a unit that started at the
+/// first segment scanned for its partition.
 pub fn plan_unit(
     blocks: &[PlanBlock],
     segment_count: usize,
     newest: bool,
     thresholds: &BlockThresholds,
+    pruned: &[usize],
 ) -> UnitPlan {
     let tasks = plan_tasks(blocks, newest, thresholds);
-    let groups = plan_groups(blocks, segment_count, &tasks, thresholds.block_per_segment);
+    let groups = plan_groups(
+        blocks,
+        segment_count,
+        &tasks,
+        thresholds.block_per_segment,
+        pruned,
+    );
     let plan = UnitPlan { tasks, groups };
     #[cfg(any(test, debug_assertions))]
-    check_plan(blocks, segment_count, &plan, thresholds);
+    check_plan(blocks, segment_count, &plan, thresholds, pruned);
     plan
 }
 
@@ -297,6 +305,7 @@ fn plan_groups(
     segment_count: usize,
     tasks: &[PlanTask],
     block_per_segment: usize,
+    pruned: &[usize],
 ) -> Vec<PlanGroup> {
     let block_per_segment = block_per_segment.max(1);
     // The task of each input block, and its place among the inputs of the task.
@@ -310,6 +319,9 @@ fn plan_groups(
     // of a task takes the place of its input `i`; its other inputs leave theirs, so no
     // segment gains slots.
     let mut touched = vec![false; segment_count];
+    for &seg in pruned {
+        touched[seg] = true;
+    }
     let mut slots: Vec<Vec<(usize, PlanSlot)>> = vec![Vec::new(); segment_count];
     for (pos, block) in blocks.iter().enumerate() {
         match input_of[pos] {
@@ -404,6 +416,7 @@ fn check_plan(
     segment_count: usize,
     plan: &UnitPlan,
     thresholds: &BlockThresholds,
+    pruned: &[usize],
 ) {
     use std::collections::HashSet;
 
@@ -511,6 +524,12 @@ fn check_plan(
             assert!(input_of[pos].is_none(), "block {pos} rewritten in place");
         }
     }
+    for &seg in pruned {
+        assert!(
+            grouped[seg],
+            "segment {seg} keeps the blocks the TTL dropped"
+        );
+    }
     for (task, plan_task) in plan.tasks.iter().enumerate() {
         for piece in 0..plan_task.outputs {
             assert!(pieces.contains(&(task, piece)), "piece {task}.{piece} lost");
@@ -559,31 +578,31 @@ mod tests {
     fn test_the_newest_data_waits_while_written_recently() {
         // The newest run of the partition, written recently, does not absorb a full block.
         let mut blocks: Vec<_> = [100, 10].iter().map(|&r| block(0, r)).collect();
-        assert!(plan_unit(&blocks, 1, true, &thresholds()).is_empty());
+        assert!(plan_unit(&blocks, 1, true, &thresholds(), &[]).is_empty());
         // Not the newest of the partition, or written long ago: it absorbs. Only the run
         // counts: the recent full block before it does not hold it.
-        let plan = plan_unit(&blocks, 1, false, &thresholds());
+        let plan = plan_unit(&blocks, 1, false, &thresholds(), &[]);
         assert_eq!(inputs(&plan), vec![vec![0, 1]]);
         blocks[1].recent = false;
-        let plan = plan_unit(&blocks, 1, true, &thresholds());
+        let plan = plan_unit(&blocks, 1, true, &thresholds(), &[]);
         assert_eq!(inputs(&plan), vec![vec![0, 1]]);
 
         // [10, 100, 10]: the older run absorbs the full block, the newest waits.
         let blocks: Vec<_> = [10, 100, 10].iter().map(|&r| block(0, r)).collect();
-        let plan = plan_unit(&blocks, 1, true, &thresholds());
+        let plan = plan_unit(&blocks, 1, true, &thresholds(), &[]);
         assert_eq!(inputs(&plan), vec![vec![0, 1]]);
 
         // While it waits it merges its own blocks, and fills; one recent block of the run
         // is enough.
         let mut blocks: Vec<_> = [100, 10, 20].iter().map(|&r| block(0, r)).collect();
         blocks[1].recent = false;
-        let plan = plan_unit(&blocks, 1, true, &thresholds());
+        let plan = plan_unit(&blocks, 1, true, &thresholds(), &[]);
         assert_eq!(inputs(&plan), vec![vec![1, 2]]);
         blocks[2].recent = false;
-        let plan = plan_unit(&blocks, 1, true, &thresholds());
+        let plan = plan_unit(&blocks, 1, true, &thresholds(), &[]);
         assert_eq!(inputs(&plan), vec![vec![0, 1, 2]]);
         let blocks: Vec<_> = [100, 30, 30, 30].iter().map(|&r| block(0, r)).collect();
-        let plan = plan_unit(&blocks, 1, true, &thresholds());
+        let plan = plan_unit(&blocks, 1, true, &thresholds(), &[]);
         assert_eq!(inputs(&plan), vec![vec![1, 2, 3]]);
     }
 
@@ -694,14 +713,27 @@ mod tests {
                     };
                 }
             }
+            // A quarter of the units lose blocks to the TTL, some segments all of theirs.
+            let mut pruned = Vec::new();
+            if rng.next(4) == 0 {
+                blocks.retain(|block| {
+                    let expired = rng.next(4) == 0;
+                    if expired {
+                        pruned.push(block.segment);
+                    }
+                    !expired
+                });
+                pruned.sort_unstable();
+                pruned.dedup();
+            }
             let newest = rng.next(2) == 0;
-            let plan = plan_unit(&blocks, segment_count, newest, &thresholds());
+            let plan = plan_unit(&blocks, segment_count, newest, &thresholds(), &pruned);
             // Data that does not wait is compacted at once: the next compaction has
             // nothing to do. `apply` lays the blocks out in segment order, which only
             // keeps the layout of units that do not interleave.
             if !newest && !interleaved {
                 let (after, count) = apply(&blocks, segment_count, &plan);
-                let again = plan_unit(&after, count, false, &thresholds());
+                let again = plan_unit(&after, count, false, &thresholds(), &[]);
                 assert!(again.is_empty(), "{blocks:?}\n{plan:?}\n{again:?}");
             }
         }

@@ -441,6 +441,12 @@ impl TableMutationAggregator {
         Ok(self)
     }
 
+    /// Rows the plan deleted without reading them: no mutation log reports them.
+    pub fn with_deleted_rows(mut self, rows: u64) -> Self {
+        self.logical_deleted_rows += rows;
+        self
+    }
+
     fn accumulate_top_n(&mut self, top_n: Option<BlockTopN>) -> Result<()> {
         if let Some(top_n) = top_n
             && !top_n.is_empty()
@@ -935,8 +941,8 @@ impl TableMutationAggregator {
                         )));
                     }
                     assert!(segment_mutation.deleted_blocks.is_empty());
-                    // A segment laid out again whose positions a task left unused, when it
-                    // wrote fewer blocks than planned, may end up empty.
+                    // A segment laid out again may end up empty: its tasks wrote fewer
+                    // blocks than planned, or the TTL removed all its rows.
                     if segment_mutation.replaced_blocks.is_empty() {
                         return Ok(SegmentLite {
                             index,

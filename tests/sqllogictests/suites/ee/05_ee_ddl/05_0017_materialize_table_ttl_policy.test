@@ -48,6 +48,9 @@ statement ok
 DROP MASKING POLICY IF EXISTS ttl_mask_past
 
 statement ok
+SET enable_compact_after_write = 0
+
+statement ok
 CREATE TABLE ttl_mask_cleanup (id INT, expires TIMESTAMP) TTL expires
 
 statement ok
@@ -76,6 +79,9 @@ SELECT id FROM ttl_mask_cleanup ORDER BY id
 2
 
 statement ok
+INSERT INTO ttl_mask_cleanup VALUES (3, '2000-01-01'), (4, '2099-01-01')
+
+statement ok
 CREATE MASKING POLICY ttl_mask_past AS (v TIMESTAMP) RETURNS TIMESTAMP -> to_timestamp('2000-01-01 00:00:00')
 
 statement ok
@@ -84,7 +90,17 @@ ALTER TABLE ttl_mask_cleanup MODIFY COLUMN expires SET MASKING POLICY ttl_mask_p
 query I
 SELECT count(*) FROM ttl_mask_cleanup WHERE expires < to_timestamp('2020-01-01 00:00:00')
 ----
-1
+3
+
+# All three rows look expired, but only id 3 is expired on disk.
+statement ok
+OPTIMIZE TABLE ttl_mask_cleanup COMPACT
+
+query I
+SELECT id FROM ttl_mask_cleanup ORDER BY id
+----
+2
+4
 
 statement ok
 ALTER TABLE ttl_mask_cleanup MATERIALIZE TTL
@@ -96,6 +112,10 @@ query I
 SELECT id FROM ttl_mask_cleanup ORDER BY id
 ----
 2
+4
+
+statement ok
+UNSET enable_compact_after_write
 
 statement ok
 DROP TABLE ttl_mask_cleanup
