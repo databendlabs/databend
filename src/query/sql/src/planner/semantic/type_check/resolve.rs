@@ -384,14 +384,19 @@ where A: TypeCheckAdapter
         })
     }
 
-    /// The value of `column` here, if it is a script variable reference SQL resolves
-    /// nothing by.
-    pub(super) fn script_value_here(&self, column: &ColumnRef) -> Option<Expr> {
+    /// `ClauseScope::script_value` where the expression being bound is written.
+    pub(super) fn script_value_here(
+        &self,
+        column: &ColumnRef,
+        lambda_params: &[Vec<String>],
+    ) -> Result<Option<Expr>> {
         if matches!(self.scope.kind, ScopeKind::Definition(_)) {
-            return None;
+            return Ok(None);
         }
         let env = self.name_env_here();
-        self.with_clause_scope(&env, &HashSet::new(), |scope| scope.script_value(column))
+        self.with_clause_scope(&env, &HashSet::new(), |scope| {
+            scope.script_value(column, lambda_params)
+        })
     }
 
     /// The UDAF scripts that the expression under `root` calls, by normalized

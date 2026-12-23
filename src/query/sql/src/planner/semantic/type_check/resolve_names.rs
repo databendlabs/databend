@@ -110,14 +110,24 @@ pub(crate) struct ClauseScope<'s> {
 }
 
 impl ClauseScope<'_> {
-    /// The value of `column` in the clause, if it is a script variable reference SQL
-    /// resolves nothing by.
-    pub(crate) fn script_value(&self, column: &ColumnRef) -> Option<Expr> {
-        let resolver = Resolver::in_clause(self);
-        let name = resolver.script_var_ref(column)?;
-        match resolver.try_resolve_script_var_ref(&name) {
-            Ok(None) => Some(name.value),
-            Ok(Some(_)) | Err(_) => None,
+    /// The value of `column` in the clause, inside lambdas with `lambda_params`, if
+    /// it is a script variable reference SQL resolves nothing by, or an ambiguity error.
+    pub(crate) fn script_value(
+        &self,
+        column: &ColumnRef,
+        lambda_params: &[Vec<String>],
+    ) -> Result<Option<Expr>> {
+        let mut resolver = Resolver::in_clause(self);
+        if !lambda_params.is_empty() {
+            resolver.aliases = AliasLookup::all(&[]);
+            resolver.lambda_params.extend_from_slice(lambda_params);
+        }
+        let Some(name) = resolver.script_var_ref(column) else {
+            return Ok(None);
+        };
+        match resolver.try_resolve_script_var_ref(&name)? {
+            None => Ok(Some(name.value)),
+            Some(_) => Err(ambiguous_script_var_ref(&name)),
         }
     }
 }

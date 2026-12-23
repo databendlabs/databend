@@ -933,7 +933,9 @@ where A: super::TypeCheckAdapter
             .map(|((name, target_type), arg)| {
                 let mut arg = arg.clone();
                 arg.walk_mut(&mut CallerScriptVarRefs {
-                    script_value: &|column| self.script_value_here(column),
+                    script_value: |column: &ColumnRef, lambda_params: &[Vec<String>]| {
+                        self.script_value_here(column, lambda_params)
+                    },
                     name_resolution_ctx: self.object_names(),
                     lambda_params: Vec::new(),
                 })?;
@@ -1668,45 +1670,53 @@ impl SqlUdfParameterSubstitution<'_> {
 
 /// Resolves script variable references of a UDF argument at the call site,
 /// before the argument moves into the body, whose scopes name other things.
-struct CallerScriptVarRefs<'a> {
-    script_value: &'a dyn Fn(&ColumnRef) -> Option<Expr>,
+struct CallerScriptVarRefs<'a, F> {
+    script_value: F,
     name_resolution_ctx: &'a NameResolutionContext,
-    lambda_params: Vec<String>,
+    lambda_params: Vec<Vec<String>>,
 }
 
-impl AstVisitorMut for CallerScriptVarRefs<'_> {
+impl<F> AstVisitorMut for CallerScriptVarRefs<'_, F>
+where F: Fn(&ColumnRef, &[Vec<String>]) -> Result<Option<Expr>>
+{
     type Error = ErrorCode;
     type Break = ();
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
         match expr {
             Expr::ColumnRef { column, .. } => {
-                if let ColumnID::Name(ident) = &column.column
-                    && ident.is_script_var_ref()
-                    && !(column.table.is_none()
-                        && self
-                            .lambda_params
-                            .contains(&normalize_identifier(ident, self.name_resolution_ctx).name))
-                    && let Some(value) = (self.script_value)(column)
-                {
+                if let Some(value) = (self.script_value)(column, &self.lambda_params)? {
                     *expr = value;
                 }
                 Ok(VisitControl::SkipChildren)
             }
             Expr::FunctionCall { func, .. } if func.lambda.is_some() => {
-                for arg in &mut func.args {
+                // Only the reading that `try_lower_lambda` picks.
+                let ASTFunctionCall {
+                    name, args, lambda, ..
+                } = func;
+                let (args, lambda) = match lambda {
+                    Some(LambdaArgument::Lambda(lambda)) => (&mut args[..], Some(lambda)),
+                    Some(LambdaArgument::Ambiguous(lambda))
+                        if GENERAL_LAMBDA_FUNCTIONS.contains(&Ascii::new(name.name.as_str())) =>
+                    {
+                        let ordinary = args.len().saturating_sub(1);
+                        (&mut args[..ordinary], Some(lambda))
+                    }
+                    _ => (&mut args[..], None),
+                };
+                for arg in args {
                     arg.walk_mut(self)?;
                 }
-                let (LambdaArgument::Lambda(lambda) | LambdaArgument::Ambiguous(lambda)) =
-                    func.lambda.as_mut().unwrap();
-                let depth = self.lambda_params.len();
-                self.lambda_params.extend(
-                    self.name_resolution_ctx
-                        .normalize_lambda_params(&lambda.params),
-                );
-                let result = lambda.expr.walk_mut(self);
-                self.lambda_params.truncate(depth);
-                result?;
+                if let Some(lambda) = lambda {
+                    self.lambda_params.push(
+                        self.name_resolution_ctx
+                            .normalize_lambda_params(&lambda.params),
+                    );
+                    let result = lambda.expr.walk_mut(self);
+                    self.lambda_params.pop();
+                    result?;
+                }
                 Ok(VisitControl::SkipChildren)
             }
             // `nextval` takes a sequence name.

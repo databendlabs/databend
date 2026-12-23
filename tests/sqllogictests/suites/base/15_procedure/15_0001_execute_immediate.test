@@ -652,7 +652,7 @@ $$;
 ----
 609
 
-statement error a lambda parameter of the same name in the body of the UDF shadows
+query error `x` is ambiguous in a subquery
 EXECUTE IMMEDIATE $$
 BEGIN
     LET x := 100;
@@ -671,6 +671,26 @@ END;
 $$;
 ----
 615
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT total FROM (SELECT 0 AS x, f_script_capture(array_sum(array_transform([1], z -> x + z))) AS total FROM numbers(3)));
+    RETURN y;
+END;
+$$;
+----
+615
+
+query error `x` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT total FROM (SELECT 0 AS x, f_script_capture(x) AS total FROM numbers(3)));
+    RETURN y;
+END;
+$$;
 
 statement ok
 DROP FUNCTION f_script_capture;
