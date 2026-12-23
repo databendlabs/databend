@@ -9,13 +9,11 @@ echo "drop stage if exists s1" | bendsql_connect_root
 ## Copy from internal stage
 echo "CREATE STAGE s1;" | bendsql_connect_root
 
-aws --endpoint-url http://127.0.0.1:9900/ s3 cp s3://testbucket/data/ontime_200.csv s3://testbucket/admin/stage/internal/s1/ontime_200.csv >/dev/null 2>&1
-aws --endpoint-url http://127.0.0.1:9900/ s3 cp s3://testbucket/data/ontime_200.csv.gz s3://testbucket/admin/stage/internal/s1/ontime_200.csv.gz >/dev/null 2>&1
-aws --endpoint-url http://127.0.0.1:9900/ s3 cp s3://testbucket/data/ontime_200.csv.zst s3://testbucket/admin/stage/internal/s1/ontime_200.csv.zst >/dev/null 2>&1
-
-aws --endpoint-url http://127.0.0.1:9900/ s3 cp s3://testbucket/data/ontime_200.csv s3://testbucket/admin/stage/internal/s1/dir/ontime_200.csv >/dev/null 2>&1
-aws --endpoint-url http://127.0.0.1:9900/ s3 cp s3://testbucket/data/ontime_200.csv.gz s3://testbucket/admin/stage/internal/s1/dir/ontime_200.csv.gz >/dev/null 2>&1
-aws --endpoint-url http://127.0.0.1:9900/ s3 cp s3://testbucket/data/ontime_200.csv.zst s3://testbucket/admin/stage/internal/s1/dir/ontime_200.csv.zst >/dev/null 2>&1
+prefix=$(stage_s3_prefix @s1 -uroot) || exit 1
+for file in ontime_200.csv ontime_200.csv.gz ontime_200.csv.zst; do
+	aws_s3 cp "s3://testbucket/data/$file" "$prefix$file" || exit 1
+	aws_s3 cp "s3://testbucket/data/$file" "${prefix}dir/$file" || exit 1
+done
 
 ## List files in internal stage
 echo "=== List files in internal stage ==="

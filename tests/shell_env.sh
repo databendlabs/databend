@@ -63,6 +63,38 @@ bendsql_connect_root_null() {
 	bendsql_connect_root --output null "$@"
 }
 
+# Resolve the physical S3 prefix of an existing stage using the test deployment's
+# path-style presigned URL. PRESIGN does not create the probe object.
+# Pass the stage location, followed by any bendsql connection arguments.
+stage_s3_prefix() {
+	local stage="$1"
+	shift
+	local result
+	result=$(bendsql_connect "$@" --output tsv --quote-style=never --query="PRESIGN UPLOAD ${stage}/__stage_prefix_probe__.csv") || return
+	python3 -c '
+import sys
+from urllib.parse import unquote, urlsplit
+
+fields = sys.stdin.read().strip().split("\t")
+if len(fields) != 3:
+    sys.exit("Expected one PRESIGN result row")
+url = urlsplit(fields[2])
+path = unquote(url.path).lstrip("/")
+suffix = "/__stage_prefix_probe__.csv"
+if url.scheme not in ("http", "https") or not path.endswith(suffix) or not path[:-len(suffix)]:
+    sys.exit("Expected a path-style S3 presigned URL for the stage probe")
+print("s3://" + path[: -len(suffix)] + "/")
+' <<< "$result"
+}
+
+# Unlike `aws s3 ls`, this distinguishes an empty prefix from a listing error.
+count_s3_objects() {
+	local uri="${1#s3://}"
+	aws --endpoint-url "$STORAGE_S3_ENDPOINT_URL" s3api list-objects-v2 \
+		--bucket "${uri%%/*}" --prefix "${uri#*/}" \
+		--query 'length(Contents || `[]`)' --output json
+}
+
 # share client
 export QUERY_MYSQL_HANDLER_SHARE_PROVIDER_PORT="18000"
 export QUERY_MYSQL_HANDLER_SHARE_CONSUMER_PORT="28000"
