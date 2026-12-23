@@ -400,6 +400,8 @@ struct NameResolutionCandidates {
     /// The internal column of the name, if no column has it, or the error
     /// finding its table.
     internal: Option<Result<ResolvedRef>>,
+    /// Whether that error is that no table has the internal column.
+    internal_without_table: bool,
 }
 
 impl NameResolutionCandidates {
@@ -978,8 +980,9 @@ impl BindContext {
             available_aliases,
             name_resolution_ctx,
         )?;
-        // An internal column whose table is not found is no column either.
-        if matches!(result.internal, Some(Err(_))) {
+        // No table having the internal column of the name is no SQL match;
+        // several having it is ambiguous.
+        if result.internal_without_table {
             result.internal = None;
         }
         if result.is_empty() {
@@ -1197,12 +1200,17 @@ impl BindContext {
                 internal_column,
             };
             result.internal = Some(
-                bind_context
-                    .get_internal_column_table_index(&column_binding)
-                    .map(|table_index| ResolvedRef::InternalColumn {
+                match bind_context.find_internal_column_table_index(&column_binding) {
+                    Ok(Some(table_index)) => Ok(ResolvedRef::InternalColumn {
                         table_index,
                         column: column_binding.internal_column,
                     }),
+                    Ok(None) => {
+                        result.internal_without_table = true;
+                        Err(internal_column_table_not_found(&column_binding))
+                    }
+                    Err(err) => Err(err),
+                },
             );
         }
     }
@@ -1357,7 +1365,17 @@ impl BindContext {
         &self,
         column_binding: &InternalColumnBinding,
     ) -> Result<IndexType> {
-        if let Some(table_name) = &column_binding.table_name {
+        self.find_internal_column_table_index(column_binding)?
+            .ok_or_else(|| internal_column_table_not_found(column_binding))
+    }
+
+    /// The table of the internal column `column_binding`, or `None` if no
+    /// table of the context has it.
+    fn find_internal_column_table_index(
+        &self,
+        column_binding: &InternalColumnBinding,
+    ) -> Result<Option<IndexType>> {
+        if column_binding.table_name.is_some() {
             for column in &self.columns {
                 if column_binding.database_name.is_some()
                     && column.database_name != column_binding.database_name
@@ -1368,12 +1386,10 @@ impl BindContext {
                     continue;
                 }
                 if let Some(table_index) = column.table_index {
-                    return Ok(table_index);
+                    return Ok(Some(table_index));
                 }
             }
-            Err(ErrorCode::SemanticError(format!(
-                "Table `{table_name}` is not found in the bind context"
-            )))
+            Ok(None)
         } else {
             let mut table_indices = BTreeSet::new();
             for column in &self.columns {
@@ -1384,19 +1400,13 @@ impl BindContext {
                     table_indices.insert(table_index);
                 }
             }
-            if table_indices.is_empty() {
-                return Err(ErrorCode::SemanticError(format!(
-                    "The table of the internal column `{}` is not found",
-                    column_binding.internal_column.column_name()
-                )));
-            }
             if table_indices.len() > 1 {
                 return Err(ErrorCode::SemanticError(format!(
                     "The table of the internal column `{}` is ambiguous",
                     column_binding.internal_column.column_name()
                 )));
             }
-            Ok(*table_indices.first().unwrap())
+            Ok(table_indices.first().copied())
         }
     }
 
@@ -1613,6 +1623,20 @@ impl BindContext {
         let result = f(self);
         self.expr_context = old;
         result
+    }
+}
+
+/// The error that no table of the context has the internal column
+/// `column_binding`.
+fn internal_column_table_not_found(column_binding: &InternalColumnBinding) -> ErrorCode {
+    match &column_binding.table_name {
+        Some(table_name) => ErrorCode::SemanticError(format!(
+            "Table `{table_name}` is not found in the bind context"
+        )),
+        None => ErrorCode::SemanticError(format!(
+            "The table of the internal column `{}` is not found",
+            column_binding.internal_column.column_name()
+        )),
     }
 }
 
