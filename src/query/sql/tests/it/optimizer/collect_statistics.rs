@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_catalog::table::TableStatistics;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
@@ -28,6 +29,9 @@ use databend_common_sql::plans::PhysicalRelOperator;
 use databend_common_sql::plans::Plan;
 use databend_common_sql::plans::RelOperator;
 use databend_common_sql::plans::Scan;
+use databend_common_statistics::BasicColumnStatistics;
+use databend_common_statistics::Datum;
+use databend_common_statistics::NdvEstimate;
 use databend_storages_common_table_meta::meta::ColumnCountMinSketch;
 use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::meta::ColumnTopNEntry;
@@ -92,6 +96,65 @@ async fn test_collect_statistics_skips_top_n_for_change_scan() -> Result<()> {
     assert!(change_scan.statistics.count_min_sketch.is_empty());
 
     Ok(())
+}
+
+/// Blocks written before a field of a nullable tuple read as NULL where the tuple is NULL
+/// counted no NULL for those rows, so `count(v:x)` is not folded by its null count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_collect_statistics_skips_fields_of_nullable_tuples() -> Result<()> {
+    let ctx = LiteTableContext::create().await?;
+    ctx.configure_for_optimizer_case(true)?;
+
+    let tuple = TableDataType::Tuple {
+        fields_name: vec!["x".to_string()],
+        fields_type: vec![TableDataType::Number(NumberDataType::Int32)],
+    };
+    let no_null = BasicColumnStatistics::new(
+        Some(Datum::Int(0)),
+        Some(Datum::Int(0)),
+        0,
+        0,
+        NdvEstimate::exact(1.0),
+        Some(100),
+    )
+    .map_err(ErrorCode::Internal)?;
+    ctx.register_table_with_stats(
+        "default",
+        "t",
+        vec![
+            TableField::new("v", tuple.clone().wrap_nullable()),
+            TableField::new("w", tuple),
+        ],
+        Some(TableStatistics {
+            num_rows: Some(100),
+            data_size: Some(800),
+            number_of_blocks: Some(1),
+            number_of_segments: Some(1),
+            ..Default::default()
+        }),
+        HashMap::from([
+            ("v:x".to_string(), no_null.clone()),
+            ("w:x".to_string(), no_null),
+        ]),
+        HashMap::new(),
+        BTreeMap::new(),
+    )?;
+
+    for (column, folded) in [("v:x", false), ("w:x", true)] {
+        let sql = format!("select count({column}) from t");
+        let plan = ctx.optimize_plan(ctx.bind_sql(&sql).await?).await?;
+        assert_eq!(has_scan(&plan), !folded, "{sql}");
+    }
+    Ok(())
+}
+
+fn has_scan(plan: &Plan) -> bool {
+    match plan {
+        Plan::Query { s_expr, .. } => {
+            find_scan_in_s_expr(s_expr.planned().unwrap().expr()).is_some()
+        }
+        _ => unreachable!("test optimizer should return Plan::Query"),
+    }
 }
 
 fn set_scan_change_type(plan: Plan, change_type: Option<ChangeType>) -> Plan {

@@ -26,6 +26,7 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::F64;
 use databend_common_expression::types::NumberScalar;
@@ -86,6 +87,15 @@ fn has_field_level_statistics(data_type: &TableDataType) -> bool {
         data_type.remove_nullable(),
         TableDataType::Array(_) | TableDataType::Map(_) | TableDataType::Tuple { .. }
     )
+}
+
+/// Whether the column is a field of a nullable tuple. Blocks written before such a field read
+/// as NULL where the tuple is NULL counted no NULL for those rows, so its null count cannot be
+/// relied on, e.g. to fold `count(t:x)`, and the column is taken to have no statistics.
+fn has_nullable_ancestor(schema: &TableSchema, column_name: &String) -> bool {
+    schema
+        .inner_column(column_name)
+        .is_some_and(|column| column.has_nullable_ancestor())
 }
 
 impl StatisticsTraceCollector {
@@ -211,6 +221,10 @@ impl CollectStatisticsOptimizer {
                     let mut column_data_types = HashMap::new();
                     let mut virtual_columns = ColumnSet::new();
                     let mut total_table_columns = 0usize;
+                    let table_schema = metadata
+                        .table(scan.table_index)
+                        .table()
+                        .schema_with_stream();
                     let columns = metadata
                         .columns_by_table_index(scan.table_index)
                         .filter_map(|column| match column {
@@ -226,7 +240,10 @@ impl CollectStatisticsOptimizer {
                                 total_table_columns += 1;
                                 let logical_type = DataType::from(data_type);
                                 column_data_types.insert(*column_index, logical_type.clone());
-                                if virtual_expr.is_none() && has_field_level_statistics(data_type) {
+                                if virtual_expr.is_none()
+                                    && has_field_level_statistics(data_type)
+                                    && !has_nullable_ancestor(&table_schema, column_name)
+                                {
                                     Some(StatisticsColumn {
                                         index: *column_index,
                                         id: *column_id,
