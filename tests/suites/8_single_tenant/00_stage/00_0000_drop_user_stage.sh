@@ -33,36 +33,27 @@ count_stage_files() {
 }
 
 stage_prefix() {
-	# PRESIGN resolves the account's physical path without creating an object.
-	bendsql_connect_user "$1" "$2" --output tsv --quote-style=never \
-		--query="PRESIGN UPLOAD @~/prefix-probe.csv" | cut -f3 | python3 -c '
-import re, sys
-from urllib.parse import unquote, urlsplit
-path = unquote(urlsplit(sys.stdin.read().strip()).path)
-match = re.search(r"/(user_stage/[^/]+/([^/]+)/([0-9]+)/)prefix-probe\.csv$", path)
-assert match and match[2] == sys.argv[1], path
-print(match[1])' "$1"
-}
-
-count_s3_objects() {
-	aws --endpoint-url "$STORAGE_S3_ENDPOINT_URL" s3api list-objects-v2 \
-		--bucket "$STORAGE_S3_BUCKET" --prefix "${STORAGE_S3_ROOT%/}/$1" \
-		--query 'length(Contents || `[]`)' --output json
+	local prefix
+	prefix=$(stage_s3_prefix @~ --user "$1" --password "$2") || return
+	# This regression intentionally checks the physical layout and instance ID.
+	[[ $prefix =~ /user_stage/[^/]+/$1/[0-9]+/$ ]] || return 1
+	printf '%s\n' "$prefix"
 }
 
 cleanup
 trap cleanup EXIT
 bendsql_connect_root_null --query="CREATE USER $legacy IDENTIFIED BY '$password';"
 write_stage_file "$legacy" "$password"
+legacy_prefix="s3://$STORAGE_S3_BUCKET/${STORAGE_S3_ROOT%/}/stage/user/$legacy/"
 printf 'Legacy S3 objects before activation: '
-count_s3_objects "stage/user/$legacy/"
+count_s3_objects "$legacy_prefix"
 
 bendsql_connect_root_null --query="SET GLOBAL enable_user_stage_instance_id = 1;"
 printf 'Legacy stage after activation: '
 count_stage_files "$legacy" "$password"
 bendsql_connect_root_null --query="DROP USER $legacy;"
 printf 'Legacy S3 objects after drop: '
-count_s3_objects "stage/user/$legacy/"
+count_s3_objects "$legacy_prefix"
 
 bendsql_connect_root_null --query="
 CREATE USER $user IDENTIFIED BY '$password';
@@ -110,8 +101,7 @@ printf 'After replacing the user: '
 count_stage_files "$user" "$new_password"
 write_stage_file "$user" "$new_password"
 # The retired root can be cleaned independently without affecting the new instance.
-aws --endpoint-url "$STORAGE_S3_ENDPOINT_URL" s3 rm \
-	"s3://$STORAGE_S3_BUCKET/${STORAGE_S3_ROOT%/}/$new_prefix" --recursive --only-show-errors
+aws_s3 rm "$new_prefix" --recursive
 printf 'Replacement stage after retired-root cleanup: '
 count_stage_files "$user" "$new_password"
 
