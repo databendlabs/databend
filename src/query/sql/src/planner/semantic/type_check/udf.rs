@@ -33,7 +33,9 @@ use databend_common_ast::parser::Dialect;
 use databend_common_ast::parser::parse_expr;
 use databend_common_ast::parser::tokenize_sql;
 use databend_common_ast::visit::VisitControl;
+use databend_common_ast::visit::Visitor as AstVisitor;
 use databend_common_ast::visit::VisitorMut as AstVisitorMut;
+use databend_common_ast::visit::Walk;
 use databend_common_ast::visit::WalkMut;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_catalog::table_context::TableContext;
@@ -927,24 +929,29 @@ where A: super::TypeCheckAdapter
             .into_iter()
             .zip(args)
             .map(|((name, target_type), arg)| {
+                // The arguments are written where the call is, so their
+                // script variable references resolve there, not in the body
+                // they move into, see `CallerScriptVarRefs`.
+                let mut arg = arg.clone();
+                arg.walk_mut(&mut CallerScriptVarRefs {
+                    script_value: &|column| self.script_value_here(column),
+                })?;
                 let arg = match target_type {
                     Some(target_type) => Expr::Cast {
                         span: arg.span(),
-                        expr: Box::new(arg.clone()),
+                        expr: Box::new(arg),
                         target_type,
                         pg_style: false,
                     },
-                    None => arg.clone(),
+                    None => arg,
                 };
-                (name, arg)
+                Ok((name, arg))
             })
-            .collect::<HashMap<_, _>>();
+            .collect::<Result<HashMap<_, _>>>()?;
         let mut expr = body;
-        let script_value = |column: &ColumnRef| self.script_value_here(column);
         expr.walk_mut(&mut SqlUdfParameterSubstitution {
             arguments: &arguments,
             name_resolution_ctx: self.object_names(),
-            script_value: &script_value,
             lambda_params: Vec::new(),
             subquery_depth: 0,
             lenient: false,
@@ -1584,10 +1591,6 @@ pub(crate) fn sql_udf_aggregates(
 struct SqlUdfParameterSubstitution<'a> {
     arguments: &'a HashMap<String, Expr>,
     name_resolution_ctx: &'a NameResolutionContext,
-    /// The value that a column reference of an argument stands for where the
-    /// call is, if it is a script variable reference that SQL names nothing by there, see
-    /// `TypeChecker::script_value_here`.
-    script_value: &'a dyn Fn(&ColumnRef) -> Option<Expr>,
     lambda_params: Vec<String>,
     subquery_depth: usize,
     /// Leave other names, in an expression that may not be the one bound.
@@ -1605,26 +1608,22 @@ impl SqlUdfParameterSubstitution<'_> {
         .set_span(span))
     }
 
-    /// The argument `argument`, of the parameter `parameter`, to substitute in
-    /// the body of the lambdas whose parameters are `lambda_params`. A name in
-    /// it that a lambda parameter shadows refers to a column of the caller,
-    /// but would be bound to the lambda parameter, and change the result
-    /// silently: it is rejected, unless it is a script variable reference that stands for a
-    /// value where the call is, which is put in its place. The ambiguous
-    /// reading of an arrow, which is lenient, is checked in its lambda reading.
-    fn captured_argument(&self, parameter: &str, argument: &Expr) -> Result<Expr> {
-        let mut argument = argument.clone();
-        if self.lambda_params.is_empty() || self.lenient {
-            return Ok(argument);
+    /// Reject `argument`, of the parameter `parameter`, if it is substituted
+    /// in the body of a lambda whose parameters shadow a name in it: the name
+    /// refers to a column of the caller, but would be bound to the lambda
+    /// parameter, and change the result silently. The ambiguous reading of an
+    /// arrow, which is lenient, is checked in its lambda reading.
+    fn reject_captured_argument(&self, parameter: &str, argument: &Expr) -> Result<()> {
+        if self.lambda_params.is_empty() {
+            return Ok(());
         }
         let mut free_names = FreeNames {
             shadowing: &self.lambda_params,
             name_resolution_ctx: self.name_resolution_ctx,
-            script_value: self.script_value,
             lambda_params: Vec::new(),
         };
-        let VisitControl::Break((name, span)) = argument.walk_mut(&mut free_names)? else {
-            return Ok(argument);
+        let VisitControl::Break((name, span)) = argument.walk(&mut free_names)? else {
+            return Ok(());
         };
         Err(ErrorCode::SemanticError(format!(
             "the argument of SQL UDF parameter {parameter} refers to {name}, which a lambda parameter of the same name in the body of the UDF shadows; rename the column or the lambda parameter"
@@ -1666,32 +1665,70 @@ impl SqlUdfParameterSubstitution<'_> {
     }
 }
 
+/// Puts in place of each script variable reference of an argument of a SQL UDF
+/// call the value it stands for where the call is, if SQL names nothing by
+/// it there: the body that the argument moves into, such as a subquery or a
+/// lambda of it, names other things. A reference that SQL names something by
+/// is left, to be rejected as ambiguous; so is one in a subquery or a lambda
+/// of the argument, which resolves where it is.
+struct CallerScriptVarRefs<'a> {
+    script_value: &'a dyn Fn(&ColumnRef) -> Option<Expr>,
+}
+
+impl AstVisitorMut for CallerScriptVarRefs<'_> {
+    type Error = ErrorCode;
+    type Break = ();
+
+    fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
+        match expr {
+            Expr::ColumnRef { column, .. } => {
+                if let ColumnID::Name(ident) = &column.column
+                    && ident.is_script_var_ref()
+                    && let Some(value) = (self.script_value)(column)
+                {
+                    *expr = value;
+                }
+                Ok(VisitControl::SkipChildren)
+            }
+            Expr::FunctionCall { func, .. } if func.lambda.is_some() => {
+                for arg in &mut func.args {
+                    arg.walk_mut(self)?;
+                }
+                Ok(VisitControl::SkipChildren)
+            }
+            _ => Ok(VisitControl::Continue),
+        }
+    }
+
+    fn visit_query(&mut self, _query: &mut Query) -> Result<VisitControl> {
+        Ok(VisitControl::SkipChildren)
+    }
+}
+
 /// Finds the first unqualified name of an expression that is free in it and
-/// one of `shadowing`, outside subqueries, which a lambda body cannot hold,
-/// but for a script variable reference that stands for a value, which it puts in its place.
+/// one of `shadowing`, outside subqueries, which a lambda body cannot hold.
 struct FreeNames<'a> {
     shadowing: &'a [String],
     name_resolution_ctx: &'a NameResolutionContext,
-    script_value: &'a dyn Fn(&ColumnRef) -> Option<Expr>,
     /// The parameters of the lambdas of the expression, which bind names in
     /// their bodies.
     lambda_params: Vec<Vec<String>>,
 }
 
-impl AstVisitorMut for FreeNames<'_> {
+impl AstVisitor for FreeNames<'_> {
     type Error = ErrorCode;
     type Break = (String, Span);
 
-    fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl<Self::Break>> {
+    fn visit_expr(&mut self, expr: &Expr) -> Result<VisitControl<Self::Break>> {
         if let Expr::ColumnRef {
             span,
             column:
-                column @ ColumnRef {
+                ColumnRef {
                     database: None,
                     table: None,
                     column: ColumnID::Name(ident),
                 },
-        } = &*expr
+        } = expr
         {
             let name = normalize_identifier(ident, self.name_resolution_ctx).name;
             if self.shadowing.contains(&name)
@@ -1701,39 +1738,29 @@ impl AstVisitorMut for FreeNames<'_> {
                     .flatten()
                     .any(|param| *param == name)
             {
-                let Some(value) = (self.script_value)(column) else {
-                    return Ok(VisitControl::Break((name, *span)));
-                };
-                *expr = value;
-                return Ok(VisitControl::SkipChildren);
+                return Ok(VisitControl::Break((name, *span)));
             }
         }
         Ok(VisitControl::Continue)
     }
 
-    fn visit_function_call(
-        &mut self,
-        func: &mut ASTFunctionCall,
-    ) -> Result<VisitControl<Self::Break>> {
+    fn visit_function_call(&mut self, func: &ASTFunctionCall) -> Result<VisitControl<Self::Break>> {
         // An ambiguous arrow is a lambda, without its ordinary reading, the
         // last argument, if the function takes one, as `try_lower_lambda`
         // decides, and that ordinary reading otherwise.
-        let ASTFunctionCall {
-            name, args, lambda, ..
-        } = func;
-        let (args, body) = match lambda {
+        let (args, body) = match &func.lambda {
             None => return Ok(VisitControl::Continue),
-            Some(LambdaArgument::Lambda(body)) => (args.as_mut_slice(), Some(body)),
+            Some(LambdaArgument::Lambda(body)) => (func.args.as_slice(), Some(body)),
             Some(LambdaArgument::Ambiguous(body))
-                if GENERAL_LAMBDA_FUNCTIONS.contains(&Ascii::new(name.name.as_str())) =>
+                if GENERAL_LAMBDA_FUNCTIONS.contains(&Ascii::new(func.name.name.as_str())) =>
             {
-                let args = args.split_last_mut().map_or(&mut [][..], |(_, args)| args);
+                let args = func.args.split_last().map_or(&[][..], |(_, args)| args);
                 (args, Some(body))
             }
-            Some(LambdaArgument::Ambiguous(_)) => (args.as_mut_slice(), None),
+            Some(LambdaArgument::Ambiguous(_)) => (func.args.as_slice(), None),
         };
         for arg in args {
-            if let VisitControl::Break(found) = arg.walk_mut(self)? {
+            if let VisitControl::Break(found) = arg.walk(self)? {
                 return Ok(VisitControl::Break(found));
             }
         }
@@ -1742,7 +1769,7 @@ impl AstVisitorMut for FreeNames<'_> {
                 self.name_resolution_ctx
                     .normalize_lambda_params(&body.params),
             );
-            let result = body.expr.walk_mut(self);
+            let result = body.expr.walk(self);
             self.lambda_params.pop();
             if let VisitControl::Break(found) = result? {
                 return Ok(VisitControl::Break(found));
@@ -1751,7 +1778,7 @@ impl AstVisitorMut for FreeNames<'_> {
         Ok(VisitControl::SkipChildren)
     }
 
-    fn visit_query(&mut self, _query: &mut Query) -> Result<VisitControl<Self::Break>> {
+    fn visit_query(&mut self, _query: &Query) -> Result<VisitControl<Self::Break>> {
         Ok(VisitControl::SkipChildren)
     }
 }
@@ -1776,7 +1803,10 @@ impl AstVisitorMut for SqlUdfParameterSubstitution<'_> {
                     return Ok(VisitControl::SkipChildren);
                 }
                 if let Some(argument) = self.arguments.get(&name) {
-                    *expr = self.captured_argument(&name, argument)?;
+                    if !self.lenient {
+                        self.reject_captured_argument(&name, argument)?;
+                    }
+                    *expr = argument.clone();
                     return Ok(VisitControl::SkipChildren);
                 }
                 let span = *span;

@@ -676,6 +676,25 @@ $$;
 statement ok
 DROP FUNCTION f_script_capture;
 
+# An argument moved into a subquery of the body reads the script variable
+# where the call is, though the subquery names a column of the same name.
+statement ok
+CREATE OR REPLACE FUNCTION f_script_subquery AS (a) -> sum(a) + (SELECT a FROM (SELECT 1 AS x));
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_subquery(x) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+400
+
+statement ok
+DROP FUNCTION f_script_subquery;
+
 # A script name in brackets is the value, for a tuple too, which only a
 # literal index reads.
 query I
