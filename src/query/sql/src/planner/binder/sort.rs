@@ -299,7 +299,6 @@ impl Binder {
                     headers: udf.headers.clone(),
                     external_access_integrations: udf.external_access_integrations.clone(),
                     display_name: udf.display_name.clone(),
-                    immutable: udf.immutable,
                     udf_type: udf.udf_type.clone(),
                     arg_types: udf.arg_types.clone(),
                     return_type: udf.return_type.clone(),

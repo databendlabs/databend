@@ -670,21 +670,23 @@ impl FunctionRegistry {
     }
 
     /// Mark the overloads added by `register` as dependent on [`FunctionContext`].
-    /// Query-stable functions already imply this dependency and need no overload marker.
+    ///
+    /// Only functions and factories added by `register` are marked. Existing overloads with the
+    /// same name remain context independent.
     pub fn register_context_dependent(&mut self, register: impl FnOnce(&mut FunctionRegistry)) {
         let existing = self.registered_function_ids();
         register(self);
 
         for (name, id) in self.registered_function_ids().difference(&existing) {
-            if !self.is_query_stable(name) {
-                self.context_dependent_functions
-                    .entry(name.clone())
-                    .or_default()
-                    .insert(*id);
-            }
+            self.context_dependent_functions
+                .entry(name.clone())
+                .or_default()
+                .insert(*id);
         }
     }
 
+    /// Whether the overload can depend on [`FunctionContext`]: every overload of a query-stable
+    /// function, and the overloads registered by `register_context_dependent`.
     pub fn is_context_dependent(&self, id: &FunctionID) -> bool {
         let name = id.name();
         self.is_query_stable(&name)
