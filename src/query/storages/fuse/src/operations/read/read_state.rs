@@ -655,12 +655,12 @@ impl ReadState {
         &mut self,
         block: &DataBlock,
         num_rows: usize,
-    ) -> Result<(MutableBitmap, Bitmap)> {
+    ) -> Result<(Bitmap, Bitmap)> {
         let leading = self.leading.as_mut().unwrap();
         let conjunct: Bitmap = leading.conjunct.select_to_bitmap(block)?.into();
         let selected = num_rows - conjunct.null_count();
         if selected == 0 {
-            return Ok((MutableBitmap::from_len_zeroed(num_rows), conjunct));
+            return Ok((Bitmap::new_zeroed(num_rows), conjunct));
         }
         let rows = if selected == num_rows {
             block.clone()
@@ -668,8 +668,7 @@ impl ReadState {
             block.clone().filter_with_bitmap(&conjunct)?
         };
         let rest: Bitmap = leading.rest.select_to_bitmap(&rows)?.into();
-        let filter = expand(&conjunct, &rest);
-        Ok((filter.make_mut(), conjunct))
+        Ok((expand(&conjunct, &rest), conjunct))
     }
 
     pub fn filter(&mut self, block: &DataBlock) -> Result<Option<MutableBitmap>> {
@@ -762,9 +761,9 @@ impl ReadState {
                             leading_bits.extend_from_bitmap(&leading);
                             bitmap
                         } else {
-                            self.filter(&batch)?.unwrap()
+                            self.filter(&batch)?.unwrap().into()
                         };
-                        bits.extend_from_bitmap(&bitmap.into());
+                        bits.extend_from_bitmap(&bitmap);
                     }
                     let bitmap: Bitmap = bits.into();
                     if let Some(key) = record {
@@ -870,9 +869,8 @@ impl ReadState {
             condition_cache::insert(key, part, &leading);
             Some(bitmap)
         } else {
-            self.filter(&preread_block)?
-        }
-        .map(Bitmap::from);
+            self.filter(&preread_block)?.map(Bitmap::from)
+        };
         if let Some(key) = record
             && (self.early.is_none() || unpruned)
         {

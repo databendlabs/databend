@@ -31,7 +31,7 @@ pub fn expand(outer: &Bitmap, inner: &Bitmap) -> Bitmap {
         return Bitmap::new_zeroed(outer.len());
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("bmi2") {
+    if has_fast_bmi2() {
         // SAFETY: the CPU supports BMI2.
         return unsafe { expand_bmi2(outer, inner) };
     }
@@ -54,11 +54,42 @@ pub fn compress(outer: &Bitmap, bitmap: &Bitmap) -> Bitmap {
         return Bitmap::new_zeroed(outer.true_count());
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("bmi2") {
+    if has_fast_bmi2() {
         // SAFETY: the CPU supports BMI2.
         return unsafe { compress_bmi2(outer, bitmap) };
     }
     compress_with(outer, bitmap, extract)
+}
+
+/// Whether the CPU has BMI2 with `pdep`/`pext` in hardware. AMD CPUs before Zen 3 (family
+/// 0x19) report BMI2 but run `pdep`/`pext` in microcode, taking longer the more bits the mask
+/// sets, so they take the software path.
+#[cfg(target_arch = "x86_64")]
+fn has_fast_bmi2() -> bool {
+    use std::arch::x86_64::__cpuid;
+    use std::sync::LazyLock;
+
+    static FAST_BMI2: LazyLock<bool> = LazyLock::new(|| {
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            return false;
+        }
+        let vendor = __cpuid(0);
+        let vendor = [vendor.ebx, vendor.edx, vendor.ecx];
+        let amd = [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
+        let hygon = [*b"Hygo", *b"nGen", *b"uine"].map(u32::from_le_bytes);
+        if vendor != amd && vendor != hygon {
+            return true;
+        }
+        let signature = __cpuid(1).eax;
+        let family = (signature >> 8) & 0xf;
+        let family = if family == 0xf {
+            family + ((signature >> 20) & 0xff)
+        } else {
+            family
+        };
+        family >= 0x19
+    });
+    *FAST_BMI2
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -109,33 +140,63 @@ fn compress_with(outer: &Bitmap, bitmap: &Bitmap, extract: impl Fn(u64, u64) -> 
 }
 
 /// Software `pdep`: bit `k` of `bits` goes to the `k`-th set bit of `mask`.
-fn deposit(mut bits: u64, mut mask: u64) -> u64 {
-    if mask == u64::MAX {
-        return bits;
-    }
+fn deposit(bits: u64, mask: u64) -> u64 {
     let mut word = 0;
-    while mask != 0 {
-        let lowest = mask.isolate_lowest_one();
-        word |= lowest & (bits & 1).wrapping_neg();
-        bits >>= 1;
-        mask &= mask - 1;
+    if by_runs(mask) {
+        let mut k = 0;
+        for_each_run(mask, |start, len| {
+            word |= ((bits >> k) & low_bits(len)) << start;
+            k += len;
+        });
+    } else {
+        let (mut bits, mut mask) = (bits, mask);
+        while mask != 0 {
+            word |= mask.isolate_lowest_one() & (bits & 1).wrapping_neg();
+            bits >>= 1;
+            mask &= mask - 1;
+        }
     }
     word
 }
 
 /// Software `pext`: the bits of `bits` at the set bits of `mask`, packed low.
-fn extract(bits: u64, mut mask: u64) -> u64 {
-    if mask == u64::MAX {
-        return bits;
-    }
+fn extract(bits: u64, mask: u64) -> u64 {
     let mut word = 0;
     let mut k = 0;
-    while mask != 0 {
-        word |= ((bits >> mask.trailing_zeros()) & 1) << k;
-        k += 1;
-        mask &= mask - 1;
+    if by_runs(mask) {
+        for_each_run(mask, |start, len| {
+            word |= ((bits >> start) & low_bits(len)) << k;
+            k += len;
+        });
+    } else {
+        let mut mask = mask;
+        while mask != 0 {
+            word |= ((bits >> mask.trailing_zeros()) & 1) << k;
+            k += 1;
+            mask &= mask - 1;
+        }
     }
     word
+}
+
+/// Whether to move the set bits of `mask` a run at a time rather than one at a time: a run
+/// takes about three times as long as a bit, and a word has at most 32 runs.
+#[inline(always)]
+fn by_runs(mask: u64) -> bool {
+    let runs = (mask & !(mask << 1)).count_ones();
+    runs * 3 < mask.count_ones()
+}
+
+/// Calls `f(start, len)` for each run of set bits of `mask`, from the lowest one up.
+#[inline(always)]
+fn for_each_run(mut mask: u64, mut f: impl FnMut(u32, u32)) {
+    while mask != 0 {
+        let start = mask.trailing_zeros();
+        let len = (mask >> start).trailing_ones();
+        f(start, len);
+        // Adding the lowest set bit carries through the run and clears it.
+        mask &= mask.wrapping_add(1 << start);
+    }
 }
 
 fn low_bits(n: u32) -> u64 {
@@ -219,24 +280,100 @@ impl BitWriter {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
-    /// The software fallback, which `expand` and `compress` skip on CPUs with BMI2.
-    #[test]
-    fn test_software_deposit_and_extract() {
-        let outer: Bitmap = (0..1000)
-            .map(|i| i < 200 || (i >= 400 && i % 3 == 0))
-            .collect::<Bitmap>()
-            .sliced(3, 990);
-        let inner: Bitmap = (0..outer.true_count()).map(|i| i % 5 != 0).collect();
-        let mut rest = inner.iter();
-        let expected: Bitmap = outer
-            .iter()
-            .map(|set| set && rest.next().unwrap())
-            .collect();
+    fn naive_deposit(bits: u64, mask: u64) -> u64 {
+        (0..64)
+            .filter(|i| mask >> i & 1 == 1)
+            .enumerate()
+            .fold(0, |word, (k, i)| word | (bits >> k & 1) << i)
+    }
 
-        let expanded = expand_with(&outer, &inner, deposit);
-        assert_eq!(expanded, expected);
-        assert_eq!(compress_with(&outer, &expanded, extract), inner);
+    fn naive_extract(bits: u64, mask: u64) -> u64 {
+        (0..64)
+            .filter(|i| mask >> i & 1 == 1)
+            .enumerate()
+            .fold(0, |word, (k, i)| word | (bits >> i & 1) << k)
+    }
+
+    /// A word that sets a single run of bits.
+    fn run() -> impl Strategy<Value = u64> {
+        (0..64u32, 1..=64u32).prop_map(|(start, len)| low_bits(len) << start)
+    }
+
+    /// A word that sets about 1/8, 1/4, 1/2, 3/4 or 7/8 of its bits, none or all of them, or
+    /// a few runs of them.
+    fn mask() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            Just(0),
+            Just(u64::MAX),
+            any::<u64>(),
+            any::<(u64, u64)>().prop_map(|(a, b)| a & b),
+            any::<(u64, u64)>().prop_map(|(a, b)| a | b),
+            any::<(u64, u64, u64)>().prop_map(|(a, b, c)| a & b & c),
+            any::<(u64, u64, u64)>().prop_map(|(a, b, c)| a | b | c),
+            run(),
+            (run(), run(), run()).prop_map(|(a, b, c)| a | b | c),
+        ]
+    }
+
+    /// A bitmap of `len` rows, a random share of them set, sliced at a random offset.
+    fn bitmap(len: usize) -> impl Strategy<Value = Bitmap> {
+        (0..=100u32, 0..8usize).prop_flat_map(move |(density, offset)| {
+            prop::collection::vec(0..100u32, len + offset).prop_map(move |rows| {
+                let bitmap: Bitmap = rows.into_iter().map(|row| row < density).collect();
+                bitmap.sliced(offset, len)
+            })
+        })
+    }
+
+    /// A sliced `outer`, a sliced bitmap of `outer.true_count()` bits and one of `outer.len()`.
+    fn outer_inner_and_rows() -> impl Strategy<Value = (Bitmap, Bitmap, Bitmap)> {
+        (1..1000usize).prop_flat_map(bitmap).prop_flat_map(|outer| {
+            let (n, len) = (outer.true_count(), outer.len());
+            (Just(outer), bitmap(n), bitmap(len))
+        })
+    }
+
+    // The software fallback, which `expand` and `compress` skip on CPUs with fast BMI2.
+    proptest! {
+        #[test]
+        #[cfg_attr(miri, ignore)] // miri and proptest do not work well :(
+        fn deposit_matches_naive(bits in any::<u64>(), mask in mask()) {
+            prop_assert_eq!(deposit(bits, mask), naive_deposit(bits, mask));
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)] // miri and proptest do not work well :(
+        fn extract_matches_naive(bits in any::<u64>(), mask in mask()) {
+            prop_assert_eq!(extract(bits, mask), naive_extract(bits, mask));
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)] // miri and proptest do not work well :(
+        fn software_expand_and_compress((outer, inner, rows) in outer_inner_and_rows()) {
+            let mut rest = inner.iter();
+            let expected: Bitmap = outer
+                .iter()
+                .map(|set| set && rest.next().unwrap())
+                .collect();
+            let expanded = expand_with(&outer, &inner, deposit);
+            prop_assert_eq!(&expanded, &expected);
+            prop_assert_eq!(expanded.null_count(), expected.null_count());
+            let compressed = compress_with(&outer, &expanded, extract);
+            prop_assert_eq!(&compressed, &inner);
+            prop_assert_eq!(compressed.null_count(), inner.null_count());
+
+            let expected: Bitmap = outer
+                .iter()
+                .zip(rows.iter())
+                .filter_map(|(set, bit)| set.then_some(bit))
+                .collect();
+            let compressed = compress_with(&outer, &rows, extract);
+            prop_assert_eq!(&compressed, &expected);
+            prop_assert_eq!(compressed.null_count(), expected.null_count());
+        }
     }
 }
