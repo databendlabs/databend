@@ -18,6 +18,7 @@ pub(crate) mod fmt;
 mod iterator;
 mod view;
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::sync::Arc;
