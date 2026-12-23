@@ -179,6 +179,12 @@ impl DefinitionScope {
     pub fn is_session(&self) -> bool {
         *self == Self::session()
     }
+
+    /// Whether the SQL being bound is a stored definition, which binds where it
+    /// was written rather than in the session, unlike a statement of a script.
+    pub fn is_stored_definition(&self) -> bool {
+        self.namespace.is_some() || self.cte_resolution != CteResolution::default()
+    }
 }
 
 /// Marks the script names of a statement, see `DefinitionScope::mark_script_names`.
@@ -236,7 +242,22 @@ mod tests {
         assert!(!stored.is_session());
         assert!(!stored.cte_resolution().may_reference_cte(true));
         assert!(stored.cte_resolution().may_reference_cte(false));
+        assert!(legacy.is_stored_definition());
+        assert!(stored.is_stored_definition());
 
         assert!(DefinitionScope::session().is_session());
+        assert!(!DefinitionScope::session().is_stored_definition());
+        // A statement of a script binds in the session, though its script
+        // names keep caches from sharing it.
+        let script = DefinitionScope::script(vec![ScriptName {
+            table: None,
+            column: "n".to_string(),
+            value: Expr::Literal {
+                span: None,
+                value: databend_common_ast::ast::Literal::UInt64(1),
+            },
+        }]);
+        assert!(!script.is_session());
+        assert!(!script.is_stored_definition());
     }
 }

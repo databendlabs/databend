@@ -341,27 +341,31 @@ where A: super::TypeCheckAdapter
                 self.resolve_map_access_from_scalar(span, expr_span, scalar, data_type, paths)
             }
             StaticVariantAccessKind::GetChain { path_ids } => {
-                // A tuple is read by a literal index or name, which a key in
-                // brackets also is once its script name is read as the value.
-                if !string_result
-                    && matches!(data_type.remove_nullable(), DataType::Tuple(_))
-                    && let Some(paths) = path_ids
-                        .iter()
-                        .map(|id| tuple_path_literal(arena, *id))
-                        .collect::<Option<VecDeque<_>>>()
-                {
-                    return self
-                        .resolve_map_access_from_scalar(span, span, scalar, data_type, paths);
-                }
                 let last_index = path_ids.len().saturating_sub(1);
                 let mut result_type = data_type;
                 for (index, path_id) in path_ids.into_iter().enumerate() {
+                    let string_result = string_result && index == last_index;
+                    // A tuple is read by a literal index or name, which a key
+                    // in brackets also is once its script name is read as the
+                    // value.
+                    if !string_result
+                        && matches!(result_type.remove_nullable(), DataType::Tuple(_))
+                        && let Some(path) = tuple_path_literal(arena, path_id)
+                    {
+                        let deref!((next_scalar, next_type)) = self
+                            .resolve_map_access_from_scalar(
+                                span,
+                                span,
+                                scalar,
+                                result_type,
+                                VecDeque::from([path]),
+                            )?;
+                        scalar = next_scalar;
+                        result_type = next_type;
+                        continue;
+                    }
                     let deref!((path_scalar, _)) = self.resolve_core(arena, path_id)?;
-                    let func_name = if string_result && index == last_index {
-                        "get_string"
-                    } else {
-                        "get"
-                    };
+                    let func_name = if string_result { "get_string" } else { "get" };
                     let deref!((next_scalar, next_type)) =
                         self.resolve_scalar_function_call(span, func_name, vec![], vec![
                             scalar,

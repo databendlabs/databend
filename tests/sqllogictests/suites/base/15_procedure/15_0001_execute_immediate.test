@@ -623,6 +623,17 @@ $$;
 ----
 10
 
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT [(10, 20)][k][k]);
+    RETURN y;
+END;
+$$;
+----
+10
+
 # A script name of an internal column is the value where no table has it.
 query I
 EXECUTE IMMEDIATE $$
@@ -674,6 +685,37 @@ DROP TABLE t_script_rowid_1;
 
 statement ok
 DROP TABLE t_script_rowid_2;
+
+# A SELECT alias of the name of an internal column is SQL naming it too.
+statement error `_row_id` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET _row_id := 7;
+    LET y := (SELECT 5 AS _row_id WHERE _row_id = 7);
+    RETURN y;
+END;
+$$;
+
+# A statement of a script reads the temporary tables of the session.
+statement ok
+CREATE OR REPLACE TEMP TABLE t_script_temp(a INT);
+
+statement ok
+INSERT INTO t_script_temp VALUES (1), (2);
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 1;
+    LET y := (SELECT count(*) FROM t_script_temp) + (SELECT n);
+    RETURN y;
+END;
+$$;
+----
+3
+
+statement ok
+DROP TABLE t_script_temp;
 
 # LIMIT and OFFSET read no column.
 query I

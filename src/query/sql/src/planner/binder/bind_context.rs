@@ -953,6 +953,7 @@ impl BindContext {
             column,
             available_aliases,
             name_resolution_ctx,
+            false,
         )?;
         Self::finish_resolve_name(column, result)
     }
@@ -972,19 +973,17 @@ impl BindContext {
         if name_resolution_ctx.deny_column_reference {
             return Ok(None);
         }
-        let mut result = self.resolve_name_candidates(
+        // No table having the internal column of the name is no SQL match;
+        // several having it is ambiguous.
+        let result = self.resolve_name_candidates(
             order,
             database,
             table,
             column,
             available_aliases,
             name_resolution_ctx,
+            true,
         )?;
-        // No table having the internal column of the name is no SQL match;
-        // several having it is ambiguous.
-        if result.internal_without_table {
-            result.internal = None;
-        }
         if result.is_empty() {
             return Ok(None);
         }
@@ -999,6 +998,9 @@ impl BindContext {
         column: &Identifier,
         available_aliases: AliasLookup<'_>,
         name_resolution_ctx: &NameResolutionContext,
+        // Whether an internal column that no table has is no candidate, so
+        // that the names of the later sources are searched.
+        skip_internal_without_table: bool,
     ) -> Result<NameResolutionCandidates> {
         let name = &column.name;
         let column_case_sensitive = name_resolution_ctx.is_case_sensitive(column);
@@ -1040,6 +1042,10 @@ impl BindContext {
                         );
                     }
                 }
+            }
+            if skip_internal_without_table && result.internal_without_table {
+                result.internal = None;
+                result.internal_without_table = false;
             }
             if !result.is_empty() {
                 break;
