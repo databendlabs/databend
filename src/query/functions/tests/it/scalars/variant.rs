@@ -127,6 +127,8 @@ fn test_parse_json(file: &mut impl Write) {
     // json extension syntax
     run_ast(file, "parse_json('  ')", &[]);
     run_ast(file, "parse_json('nuLL')", &[]);
+    run_ast(file, "parse_json('undefined')", &[]);
+    run_ast(file, "parse_json('inf')", &[]);
     run_ast(file, "parse_json('+10')", &[]);
     run_ast(file, "parse_json('001')", &[]);
     run_ast(file, "parse_json('.12')", &[]);
@@ -140,6 +142,7 @@ fn test_parse_json(file: &mut impl Write) {
     );
     run_ast(file, r#"parse_json('\'single quoted string\'')"#, &[]);
     run_ast(file, "parse_json('[1,2,,4]')", &[]);
+    run_ast(file, "parse_json('{\"a\":1,}')", &[]);
     run_ast(
         file,
         "parse_json('{ key :\"val\", key123_$测试 :\"val\" }')",

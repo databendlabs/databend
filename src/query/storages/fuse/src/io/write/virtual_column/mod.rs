@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Virtual column write-path engine: JSONB path trie & binary walker,
-//! zero-copy `TapeCell` columnar tape & type inference, Parquet sidecar builder,
+//! Virtual column write-path engine: JSONB path trie filled by the leaf visitors
+//! of `jsonb`, zero-copy `TapeCell` columnar tape & type inference, Parquet sidecar builder,
 //! and bounded JSON path frequency statistics collector.
 
 mod builder;
