@@ -45,6 +45,11 @@ pub type FilteredPoints<'a> = dyn Fn(usize) -> Vec<PointOffsetType> + 'a;
 /// How many [`FilteredPoints`] to start from, per `ef`.
 const SEEDS_PER_EF: usize = 2;
 
+/// Sweeping expands at most `ef` plus this many rejected points per passing point
+/// found, so a filter that rejects the query's region cannot make it sweep the whole
+/// region; past that, it crosses no more rejected points.
+const SWEEPING_REJECTED_PER_PASSING: usize = 4;
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum SearchAlgorithm {
     /// Classic HNSW; with a filter, rejected points are skipped, so a filter that
@@ -286,7 +291,9 @@ pub trait GraphLayersBase {
     /// [`GraphLayersBase::search_on_level`] for [`SearchAlgorithm::Sweeping`]:
     /// only passing points are kept and count toward `ef`. Stops, as hnswlib
     /// does, once it holds `ef` of them and no candidate is nearer than the
-    /// farthest.
+    /// farthest. Past its budget of rejected points (see
+    /// [`SWEEPING_REJECTED_PER_PASSING`]), it goes on over passing candidates only;
+    /// with none, it stops and also returns `true`: it is stuck among rejected points.
     fn search_on_level_sweeping(
         &self,
         level_entries: &[ScoredPointOffset],
@@ -294,7 +301,7 @@ pub trait GraphLayersBase {
         ef: usize,
         points_scorer: &mut FilteredScorer,
         is_stopped: &AtomicBool,
-    ) -> Result<FixedLengthPriorityQueue<ScoredPointOffset>> {
+    ) -> Result<(FixedLengthPriorityQueue<ScoredPointOffset>, bool)> {
         let limit = self.get_m(level);
         let filter = points_scorer.filter();
         let passes = |point_id: PointOffsetType| {
@@ -307,6 +314,8 @@ pub trait GraphLayersBase {
                 .then(|| nearest.top().map(|point| point.score))
                 .flatten()
         };
+        let (mut passing_found, mut rejected_expanded) = (0usize, 0usize);
+        let mut passing_only = false;
 
         let mut visited_list = self.get_visited_list_from_pool();
         let mut nearest = FixedLengthPriorityQueue::new(ef);
@@ -316,6 +325,7 @@ pub trait GraphLayersBase {
                 candidates.push(entry);
                 if passes(entry.idx) {
                     nearest.push(entry);
+                    passing_found += 1;
                 }
             }
         }
@@ -327,6 +337,20 @@ pub trait GraphLayersBase {
             if bound(&nearest).is_some_and(|bound| candidate.score < bound) {
                 break;
             }
+            if !passes(candidate.idx) {
+                if passing_only {
+                    continue;
+                }
+                let budget = ef.saturating_add(passing_found * SWEEPING_REJECTED_PER_PASSING);
+                if rejected_expanded >= budget {
+                    if !candidates.iter().any(|point| passes(point.idx)) {
+                        return Ok((nearest, true));
+                    }
+                    passing_only = true;
+                    continue;
+                }
+                rejected_expanded += 1;
+            }
 
             points_ids.clear();
             self.links_map(candidate.idx, level, |link| {
@@ -334,6 +358,10 @@ pub trait GraphLayersBase {
                     points_ids.push(link);
                 }
             });
+            if passing_only {
+                // As the plain filtered search: the others stay unscored, unvisited.
+                points_ids.retain(|&point| passes(point));
+            }
             if limit != 0 {
                 points_ids.truncate(limit);
             }
@@ -344,12 +372,13 @@ pub trait GraphLayersBase {
                     candidates.push(point);
                     if passes(point.idx) {
                         nearest.push(point);
+                        passing_found += 1;
                     }
                 }
             }
         }
 
-        Ok(nearest)
+        Ok((nearest, false))
     }
     /// Beam size is 1.
     fn search_entry(
@@ -494,6 +523,73 @@ impl GraphLayers {
         None
     }
 
+    /// The level-0 entries of a search with `points_scorer`: its entry point,
+    /// descended greedily, or seeds; `None` when nothing passes.
+    fn level_entries(
+        &self,
+        points_scorer: &mut FilteredScorer,
+        custom_entry_points: Option<&[PointOffsetType]>,
+        filtered_points: Option<&FilteredPoints<'_>>,
+        seeds_num: usize,
+        is_stopped: &AtomicBool,
+    ) -> Result<Option<Vec<ScoredPointOffset>>> {
+        let Some(entry) = self.get_entry_point(
+            points_scorer,
+            custom_entry_points,
+            filtered_points,
+            seeds_num,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(match entry {
+            SearchEntry::Point(entry_point) => vec![self.search_entry(
+                entry_point.point_id,
+                entry_point.level,
+                0,
+                points_scorer,
+                is_stopped,
+            )?],
+            SearchEntry::Seeds(seeds) => seeds,
+        }))
+    }
+
+    /// The `top` nearest passing points by sweeping from `entries`. When sweeping is
+    /// stuck among rejected points, the filter rejects the region of the query: the
+    /// plain filtered search, from a passing entry point, completes what it found.
+    #[allow(clippy::too_many_arguments)]
+    fn search_sweeping(
+        &self,
+        entries: &[ScoredPointOffset],
+        top: usize,
+        ef: usize,
+        points_scorer: &mut FilteredScorer,
+        custom_entry_points: Option<&[PointOffsetType]>,
+        filtered_points: Option<&FilteredPoints<'_>>,
+        seeds_num: usize,
+        is_stopped: &AtomicBool,
+    ) -> Result<Vec<ScoredPointOffset>> {
+        let (swept, stuck) =
+            self.search_on_level_sweeping(entries, 0, ef, points_scorer, is_stopped)?;
+        let swept = swept.into_iter_sorted().collect_vec();
+        if !stuck {
+            return Ok(swept.into_iter().take(top).collect_vec());
+        }
+        let plain = match self.level_entries(
+            points_scorer,
+            custom_entry_points,
+            filtered_points,
+            seeds_num,
+            is_stopped,
+        )? {
+            Some(entries) => self
+                .search_on_level(&entries, 0, ef, points_scorer, is_stopped)?
+                .into_iter_sorted()
+                .collect_vec(),
+            None => Vec::new(),
+        };
+        Ok(merge_nearest(swept, plain, top))
+    }
+
     pub fn search(
         &self,
         top: usize,
@@ -504,50 +600,49 @@ impl GraphLayers {
         filtered_points: Option<&FilteredPoints<'_>>,
         is_stopped: &AtomicBool,
     ) -> Result<Vec<ScoredPointOffset>> {
-        let seeds_num = SEEDS_PER_EF * ef.max(top);
-        let Some(entry) = self.get_entry_point(
-            &points_scorer,
+        let ef = max(ef, top);
+        let seeds_num = SEEDS_PER_EF * ef;
+        // Sweeping descends through rejected points too, so it starts from the top
+        // entry point of the graph even if the filter rejects it.
+        let mut unfiltered = points_scorer.unfiltered();
+        let entry_scorer = if algorithm == SearchAlgorithm::Sweeping {
+            &mut unfiltered
+        } else {
+            &mut points_scorer
+        };
+        let Some(entries) = self.level_entries(
+            entry_scorer,
             custom_entry_points,
             filtered_points,
             seeds_num,
-        ) else {
+            is_stopped,
+        )?
+        else {
             return Ok(Vec::default());
         };
-
-        let descended;
-        let level_entries: &[_] = match &entry {
-            SearchEntry::Point(entry_point) => {
-                // Sweeping also crosses rejected points on the upper levels.
-                let mut unfiltered = points_scorer.unfiltered();
-                let scorer = if algorithm == SearchAlgorithm::Sweeping {
-                    &mut unfiltered
-                } else {
-                    &mut points_scorer
-                };
-                descended = self.search_entry(
-                    entry_point.point_id,
-                    entry_point.level,
-                    0,
-                    scorer,
-                    is_stopped,
-                )?;
-                std::slice::from_ref(&descended)
-            }
-            SearchEntry::Seeds(seeds) => seeds,
-        };
-        let ef = max(ef, top);
         let nearest = match algorithm {
-            SearchAlgorithm::Hnsw => {
-                self.search_on_level(level_entries, 0, ef, &mut points_scorer, is_stopped)
-            }
-            SearchAlgorithm::Acorn => {
-                self.search_on_level_acorn(level_entries, 0, ef, &mut points_scorer, is_stopped)
-            }
-            SearchAlgorithm::Sweeping => {
-                self.search_on_level_sweeping(level_entries, 0, ef, &mut points_scorer, is_stopped)
-            }
-        }?;
-        Ok(nearest.into_iter_sorted().take(top).collect_vec())
+            SearchAlgorithm::Hnsw => self
+                .search_on_level(&entries, 0, ef, &mut points_scorer, is_stopped)?
+                .into_iter_sorted()
+                .take(top)
+                .collect_vec(),
+            SearchAlgorithm::Acorn => self
+                .search_on_level_acorn(&entries, 0, ef, &mut points_scorer, is_stopped)?
+                .into_iter_sorted()
+                .take(top)
+                .collect_vec(),
+            SearchAlgorithm::Sweeping => self.search_sweeping(
+                &entries,
+                top,
+                ef,
+                &mut points_scorer,
+                custom_entry_points,
+                filtered_points,
+                seeds_num,
+                is_stopped,
+            )?,
+        };
+        Ok(nearest)
     }
 }
 
@@ -567,6 +662,20 @@ impl GraphLayers {
             visited_pool: VisitedPool::new(),
         })
     }
+}
+
+/// The `top` nearest of two searches, best first, each point once.
+fn merge_nearest(
+    left: Vec<ScoredPointOffset>,
+    right: Vec<ScoredPointOffset>,
+    top: usize,
+) -> Vec<ScoredPointOffset> {
+    let mut points = left;
+    points.extend(right);
+    points.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.idx.cmp(&b.idx)));
+    points.dedup_by_key(|point| point.idx);
+    points.truncate(top);
+    points
 }
 
 #[cfg(test)]
