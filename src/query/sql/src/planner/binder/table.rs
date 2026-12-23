@@ -630,16 +630,9 @@ impl Binder {
             Ok(None)
         })?;
 
-        // The stored policy is no text of the statement: it writes no script
-        // name, see `ScriptName`.
-        let scope = self.definition_scope.without_script_names();
-        let previous_scope = std::mem::replace(&mut self.definition_scope, scope.clone());
-        let previous_context_scope = std::mem::replace(&mut bind_context.definition_scope, scope);
-        let res = self.bind_secure_filter(bind_context, &[], &expr, table_index, scan_s_expr);
-        bind_context.definition_scope = previous_context_scope;
-        self.definition_scope = previous_scope;
+        let res = self.bind_secure_filter(bind_context, &[], &expr, table_index, scan_s_expr)?;
 
-        Ok(res?.0)
+        Ok(res.0)
     }
 
     /// Bind a Row Access Policy predicate and store it in the Scan's

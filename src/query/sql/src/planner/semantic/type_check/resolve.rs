@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -275,21 +276,6 @@ where A: TypeCheckAdapter
         self.resolve_checked_core(&arena, root)
     }
 
-    /// Bind `expr`, which the binder builds from text that is no text of the
-    /// statement, such as the expression of a virtual computed column or the
-    /// fields a search function names in a string: it writes no script name,
-    /// see `ScriptName`.
-    pub(super) fn resolve_without_script_names(
-        &mut self,
-        expr: &Expr,
-    ) -> Result<Box<(ScalarExpr, DataType)>> {
-        let scope = self.bind_context.definition_scope.without_script_names();
-        let scope = std::mem::replace(&mut self.bind_context.definition_scope, scope);
-        let result = self.resolve(expr);
-        self.bind_context.definition_scope = scope;
-        result
-    }
-
     /// How the names of columns, SELECT aliases and lambda parameters in
     /// what is being bound are normalized: as the session does for a query,
     /// as the definition does for its body, see `BindingScope`. A definition
@@ -328,14 +314,7 @@ where A: TypeCheckAdapter
     /// one bound on its own in the clause this type checker binds, with the
     /// aliases it binds with.
     pub(super) fn resolve_names_here(&mut self, arena: &mut CoreExprArena<'_>, root: CoreExprId) {
-        let env = match &self.scope.written_at {
-            Some(env) => env.clone(),
-            None => Arc::new(NameEnv {
-                order: self.bind_context.expr_context.name_order(),
-                aliases: self.aliases.visible(),
-                lambda_params: Vec::new(),
-            }),
-        };
+        let env = self.name_env_here();
         // An expression built while binding the body of a definition, such
         // as the expanded body of a SQL UDF that it calls, is in the
         // definition, see `CoreExprArena::resolve_definition`.
@@ -366,19 +345,56 @@ where A: TypeCheckAdapter
         } else {
             HashSet::new()
         };
+        self.with_clause_scope(&env, &udaf_scripts, |scope| {
+            arena.resolve_names(root, scope)
+        });
+    }
+
+    /// Where an expression being bound is written, see `resolve_names_here`.
+    fn name_env_here(&self) -> Arc<NameEnv> {
+        match &self.scope.written_at {
+            Some(env) => env.clone(),
+            None => Arc::new(NameEnv {
+                order: self.bind_context.expr_context.name_order(),
+                aliases: self.aliases.visible(),
+                lambda_params: Vec::new(),
+            }),
+        }
+    }
+
+    /// Call `f` with the scope of the clause this type checker binds, where
+    /// `env` says an expression is written, which calls the UDAF scripts
+    /// `udaf_scripts`.
+    fn with_clause_scope<T>(
+        &self,
+        env: &NameEnv,
+        udaf_scripts: &HashSet<String>,
+        f: impl FnOnce(&ClauseScope<'_>) -> T,
+    ) -> T {
         let grouping_aliases = match &self.select_items {
             Some(items) => items.exprs().group_by_aliases(),
             None => AliasLookup::all(&[]),
         };
-        arena.resolve_names(root, &ClauseScope {
+        f(&ClauseScope {
             input: self.bind_context,
             name_resolution_ctx: self.column_names(),
             order: env.order,
             aliases: self.aliases.restrict(&env.aliases),
             grouping_aliases,
-            udaf_scripts: &udaf_scripts,
+            udaf_scripts,
             lambda_params: env.lambda_params.clone(),
-        });
+        })
+    }
+
+    /// The value that `column` stands for where the expression being bound is
+    /// written, if it is a script name that SQL names nothing by there, see
+    /// `ScriptName`.
+    pub(super) fn script_value_here(&self, column: &ColumnRef) -> Option<Expr> {
+        if matches!(self.scope.kind, ScopeKind::Definition(_)) {
+            return None;
+        }
+        let env = self.name_env_here();
+        self.with_clause_scope(&env, &HashSet::new(), |scope| scope.script_value(column))
     }
 
     /// The UDAF scripts that the expression under `root` calls, by normalized

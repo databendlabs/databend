@@ -109,6 +109,20 @@ pub(crate) struct ClauseScope<'s> {
     pub(crate) lambda_params: Vec<Vec<String>>,
 }
 
+impl ClauseScope<'_> {
+    /// The value that the column reference `column` stands for in the
+    /// clause, if it is a script name that SQL names nothing by there, see
+    /// `ScriptName`, as resolving its names would read it.
+    pub(crate) fn script_value(&self, column: &ColumnRef) -> Option<Expr> {
+        let resolver = Resolver::in_clause(self);
+        let name = resolver.script_name(column)?;
+        match resolver.try_resolve_script_name(&name) {
+            Ok(None) => Some(name.value),
+            Ok(Some(_)) | Err(_) => None,
+        }
+    }
+}
+
 /// A name in the body of a compatible definition that is no parameter of it,
 /// which stands for the column of that name of the table the definition is
 /// applied to: an implicit parameter, see `ImplicitParams`. The names are
@@ -223,14 +237,7 @@ impl<'a> CoreExprArena<'a> {
     /// Resolve the names under `root`, an expression of a clause of a query
     /// block, in `scope`, see the module documentation.
     pub(crate) fn resolve_names(&mut self, root: CoreExprId, scope: &ClauseScope<'_>) {
-        let mut resolver = Resolver {
-            namespace: Namespace::Query(scope),
-            name_resolution_ctx: scope.name_resolution_ctx,
-            order: scope.order,
-            aliases: scope.aliases,
-            lambda_params: scope.lambda_params.clone(),
-            implicit: None,
-        };
+        let mut resolver = Resolver::in_clause(scope);
         self.resolve_node(&mut resolver, root);
     }
 
@@ -279,19 +286,12 @@ impl<'a> CoreExprArena<'a> {
         };
         match self.get(id) {
             CoreExpr::ColumnRef {
-                span,
-                column,
-                resolved,
+                column, resolved, ..
             } => {
                 let column = *column;
-                // A reference that the binder builds without a span, such as a
-                // column of an UNPIVOT or an argument of a row access policy, is
-                // no text of the statement. One it builds with a span, from text
-                // that is no text of the statement either, binds without script
-                // names, see `TypeChecker::resolve_without_script_names`.
-                if span.is_some()
-                    && let Some(name) = resolver.script_name(column)
-                {
+                // Only a name that the statement writes is a script name, see
+                // `DefinitionScope::mark_script_names`.
+                if let Some(name) = resolver.script_name(column) {
                     // A node may be a child of several nodes of one expression;
                     // it resolves once.
                     if resolved.is_none() {
@@ -569,6 +569,17 @@ fn window_exprs(window: &CoreWindow<'_>) -> SmallVec<[CoreExprId; 4]> {
 }
 
 impl<'s> Resolver<'s> {
+    fn in_clause(scope: &'s ClauseScope<'s>) -> Self {
+        Resolver {
+            namespace: Namespace::Query(scope),
+            name_resolution_ctx: scope.name_resolution_ctx,
+            order: scope.order,
+            aliases: scope.aliases,
+            lambda_params: scope.lambda_params.clone(),
+            implicit: None,
+        }
+    }
+
     /// The script name that the column reference `column` is where the
     /// statement of a script writes it, see `ScriptName`. The body of a
     /// definition is no text of the statement.

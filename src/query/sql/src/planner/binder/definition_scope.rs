@@ -15,9 +15,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use databend_common_ast::ast::ColumnID;
+use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
+use databend_common_ast::ast::IdentifierType;
+use databend_common_ast::ast::Statement;
 use databend_storages_common_table_meta::table::stored_query_namespace;
+use derive_visitor::DriveMut;
+use derive_visitor::VisitorMut;
 
 /// How a table name is matched against the CTEs in scope.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,13 +137,31 @@ impl DefinitionScope {
     }
 
     /// The value that the column reference `table.column`, or `column` if
-    /// unqualified, stands for if SQL names nothing by it, see [`ScriptName`].
-    /// Names compare as the script wrote them.
+    /// unqualified, stands for if SQL names nothing by it, see [`ScriptName`]:
+    /// only a name that the statement writes, as marked by
+    /// `mark_script_names`, stands for one.
     pub(crate) fn script_name(
         &self,
         table: Option<&Identifier>,
         column: &Identifier,
     ) -> Option<&Expr> {
+        if !column.is_script_name() {
+            return None;
+        }
+        self.find_script_name(table, column)
+    }
+
+    /// Mark the names of the column references of `stmt`, a statement of a
+    /// script, that are script names, see [`ScriptName`]. Other SQL, such as
+    /// a stored definition or what the binder builds, then writes none.
+    pub(crate) fn mark_script_names(&self, stmt: &mut Statement) {
+        if self.script_names.is_some() {
+            stmt.drive_mut(&mut ScriptNameMarker { scope: self });
+        }
+    }
+
+    /// Names compare as the script wrote them.
+    fn find_script_name(&self, table: Option<&Identifier>, column: &Identifier) -> Option<&Expr> {
         self.script_names
             .as_ref()?
             .0
@@ -149,21 +173,34 @@ impl DefinitionScope {
             .map(|name| &name.value)
     }
 
-    /// The scope of SQL that is no text of the statement although it binds in
-    /// it, such as the expression of a virtual computed column: it writes no
-    /// script name.
-    pub(crate) fn without_script_names(&self) -> Self {
-        DefinitionScope {
-            script_names: None,
-            ..self.clone()
-        }
-    }
-
     /// Whether identical SQL text binds as it would in the session. Caches keyed by
     /// SQL text and session state are only valid in that case: the values of script
     /// names are no part of the text.
     pub fn is_session(&self) -> bool {
         *self == Self::session()
+    }
+}
+
+/// Marks the script names of a statement, see `DefinitionScope::mark_script_names`.
+#[derive(VisitorMut)]
+#[visitor(ColumnRef(enter))]
+struct ScriptNameMarker<'a> {
+    scope: &'a DefinitionScope,
+}
+
+impl ScriptNameMarker<'_> {
+    fn enter_column_ref(&mut self, column: &mut ColumnRef) {
+        let ColumnRef {
+            database: None,
+            table,
+            column: ColumnID::Name(ident),
+        } = column
+        else {
+            return;
+        };
+        if self.scope.find_script_name(table.as_ref(), ident).is_some() {
+            ident.ident_type = IdentifierType::ScriptName;
+        }
     }
 }
 

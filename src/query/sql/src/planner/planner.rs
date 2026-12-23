@@ -520,6 +520,7 @@ impl Planner {
 
         stmt.drive_mut(&mut variable_normalizer);
         variable_normalizer.render_error()?;
+        self.definition_scope.mark_script_names(stmt);
 
         stmt.drive_mut(&mut AggregateRewriter::default());
         let mut set_ops_counter = CountSetOps::default();

@@ -411,6 +411,18 @@ $$;
 ----
 103
 
+# The column of a PIVOT is no script name either.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 100;
+    LET y := (SELECT count(*) FROM (SELECT 1 AS id, 'a' AS k, 1 AS v UNION ALL SELECT 1, 'b', 2) PIVOT(sum(v) FOR k IN ('a', 'b'))) + (SELECT k);
+    RETURN y;
+END;
+$$;
+----
+101
+
 # A set operation orders by a column only, and a script name that SQL names
 # nothing by is a value.
 query error can only order by column
@@ -569,6 +581,34 @@ $$;
 
 statement ok
 DROP FUNCTION f_script_names;
+
+# An argument reads a script variable named as a lambda parameter of the body,
+# which shadows a column of the caller only.
+statement ok
+CREATE OR REPLACE FUNCTION f_script_capture AS (a) -> sum(array_sum(array_transform([1, 2], x -> a + x)));
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_capture(x) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+609
+
+statement error a lambda parameter of the same name in the body of the UDF shadows
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_capture(x) FROM (SELECT number AS x FROM numbers(3)));
+    RETURN y;
+END;
+$$;
+
+statement ok
+DROP FUNCTION f_script_capture;
 
 # LIMIT and OFFSET read no column.
 query I

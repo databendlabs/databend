@@ -166,7 +166,7 @@ where A: TypeCheckAdapter
                     }
                     let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
                     let expr = parse_expr(&sql_tokens, self.dialect)?;
-                    return self.resolve_without_script_names(&expr);
+                    return self.resolve(&expr);
                 } else {
                     // The column is masked if it is a base column of a table
                     // that attaches a policy to it, identified by its symbol,

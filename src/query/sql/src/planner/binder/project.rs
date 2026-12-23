@@ -462,10 +462,6 @@ impl Binder {
             Some(virtual_expr) => {
                 let mut input_context = input_context.clone();
                 input_context.allow_virtual_column = false;
-                // The expression is no text of the statement: it writes no
-                // script name.
-                input_context.definition_scope =
-                    input_context.definition_scope.without_script_names();
                 let mut scalar_binder = ScalarBinder::new(
                     &mut input_context,
                     self.ctx.clone(),
