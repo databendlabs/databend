@@ -18,7 +18,12 @@ use std::io::Seek;
 use std::io::Write;
 use std::sync::Arc;
 
+use arrow_array::Array;
+use arrow_array::ArrayRef;
 use arrow_array::RecordBatch;
+use arrow_array::StructArray;
+use arrow_array::make_array;
+use arrow_buffer::NullBuffer;
 use arrow_ipc::CompressionType;
 use arrow_ipc::reader::FileReaderBuilder;
 use arrow_ipc::writer::FileWriter;
@@ -122,5 +127,44 @@ pub fn or_validities(lhs: Option<Bitmap>, rhs: Option<Bitmap>) -> Option<Bitmap>
         (None, Some(rhs)) => Some(rhs),
         (None, None) => None,
         (Some(lhs), Some(rhs)) => Some((&lhs) | (&rhs)),
+    }
+}
+
+/// The field nested in `array` at `path`, each step picking a field of a struct by `select`.
+/// It is NULL where any enclosing struct is, whatever it stores there: the NULLs of the
+/// structs are applied once to the field.
+pub fn nested_struct_field<T>(
+    array: &ArrayRef,
+    path: &[T],
+    select: impl Fn(&StructArray, &T) -> Option<ArrayRef>,
+) -> Result<ArrayRef> {
+    let mut array = array.clone();
+    let mut ancestors: Option<NullBuffer> = None;
+    for step in path {
+        let parent = array
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| {
+                ErrorCode::TableSchemaMismatch(format!(
+                    "Expected struct while traversing nested column, found {}",
+                    array.data_type()
+                ))
+            })?;
+        ancestors = NullBuffer::union(ancestors.as_ref(), parent.nulls());
+        array = select(parent, step).ok_or_else(|| {
+            ErrorCode::TableSchemaMismatch(format!(
+                "Nested column not found in struct {}",
+                parent.data_type()
+            ))
+        })?;
+    }
+    // A `Null` array has no NULL mask, and is NULL already.
+    match ancestors.filter(|nulls| nulls.null_count() > 0) {
+        Some(ancestors) if !array.data_type().is_null() => {
+            let nulls = NullBuffer::union(Some(&ancestors), array.nulls());
+            let data = array.to_data().into_builder().nulls(nulls).build()?;
+            Ok(make_array(data))
+        }
+        _ => Ok(array),
     }
 }

@@ -1065,18 +1065,26 @@ impl TableSchema {
         // Although `inner_project` and `traverse_paths` methods will not be called for complex types like Array(Tuple),
         // when constructing column leaves (for reading parquet) for these types, we still need to dfs the inner fields.
         // See comments in `common_storage::ColumnNodes::traverse_fields_dfs` for more details.
+        //
+        // A field of a NULL tuple is NULL, so the fields of a nullable tuple are nullable.
         if let TableDataType::Tuple {
             fields_name,
             fields_type,
         } = &field.data_type.remove_nullable()
         {
+            let nullable = field.data_type.is_nullable();
             let mut next_column_id = field.column_id;
             let fields = fields_name
                 .iter()
                 .zip(fields_type)
                 .map(|(name, ty)| {
                     let inner_name = format!("{}:{}", field.name(), display_tuple_field_name(name));
-                    let field = TableField::new(&inner_name, ty.clone());
+                    let ty = if nullable {
+                        ty.wrap_nullable()
+                    } else {
+                        ty.clone()
+                    };
+                    let field = TableField::new(&inner_name, ty);
                     field.build_column_id(&mut next_column_id)
                 })
                 .collect::<Vec<_>>();
