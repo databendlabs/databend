@@ -77,6 +77,11 @@ async fn location_snapshot(
     let maybe_snapshot = tbl.read_table_snapshot().await?;
     if let Some(snapshot) = maybe_snapshot {
         if let Some(snapshot_id) = snapshot_id {
+            if snapshot.snapshot_id.simple().to_string() == snapshot_id {
+                return Ok(Some(snapshot));
+            }
+            // Any other snapshot is history.
+            tbl.check_shared_history()?;
             // prepare the stream of snapshot
             let snapshot_version = tbl.snapshot_format_version(None)?;
             let snapshot_location = tbl

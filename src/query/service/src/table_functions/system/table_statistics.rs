@@ -256,6 +256,11 @@ pub async fn get_fuse_table_snapshot(
 pub async fn get_fuse_table_statistics(
     table: Arc<dyn databend_common_catalog::table::Table>,
 ) -> Result<Option<String>> {
+    // A snapshot holds the schema and the statistics of every column of the source table, the
+    // ones the column list of an ATTACH table excludes included: such a table shows none.
+    if FuseTable::has_attached_column_list(&table.schema()) {
+        return Ok(None);
+    }
     // Try to convert to FuseTable
     if let Some(table_snapshot) = get_fuse_table_snapshot(table).await? {
         // Convert snapshot to JSON, but filter out segments field

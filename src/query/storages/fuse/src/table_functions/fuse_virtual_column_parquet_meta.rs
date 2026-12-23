@@ -118,6 +118,8 @@ impl FuseVirtualColumnParquetMeta {
         let schema = tbl.schema();
         let segments_io = SegmentsIO::create(ctx.clone(), tbl.operator.clone(), schema.clone());
         let source_column_names = build_source_column_name_map(schema.as_ref());
+        // An ATTACH table with a column list shows only the listed columns.
+        let listed_only = FuseTable::has_attached_column_list(&schema);
         let func_ctx = ctx.get_function_context()?;
         let mut num_rows = 0;
         let chunk_size =
@@ -154,6 +156,7 @@ impl FuseVirtualColumnParquetMeta {
                     let (direct, shared) = virtual_column_file_variants(
                         &virtual_meta,
                         &source_column_names,
+                        listed_only,
                         &func_ctx,
                     );
                     block_locations.push(block_meta.location_path());
@@ -186,12 +189,14 @@ impl FuseVirtualColumnParquetMeta {
     }
 }
 
+/// `listed_only` keeps only the source columns of `source_column_names`.
 pub(crate) fn virtual_column_file_variants(
     virtual_meta: &VirtualColumnFileMeta,
     source_column_names: &HashMap<u32, String>,
+    listed_only: bool,
     func_ctx: &FunctionContext,
 ) -> (Vec<u8>, Vec<u8>) {
-    let entries = collect_virtual_column_entries(virtual_meta, source_column_names);
+    let entries = collect_virtual_column_entries(virtual_meta, source_column_names, listed_only);
     let mut direct = BTreeMap::new();
     let mut shared = BTreeMap::new();
     for entry in entries {
@@ -272,6 +277,7 @@ struct SharedPathBucket {
 pub(crate) fn collect_virtual_column_entries(
     virtual_meta: &VirtualColumnFileMeta,
     source_column_names: &HashMap<u32, String>,
+    listed_only: bool,
 ) -> Vec<VirtualColumnEntry> {
     let mut entries = Vec::new();
     let mut shared_buckets = HashMap::new();
@@ -283,6 +289,9 @@ pub(crate) fn collect_virtual_column_entries(
         .collect::<Vec<_>>();
     source_column_ids.sort_unstable();
     for source_column_id in source_column_ids {
+        if listed_only && !source_column_names.contains_key(&source_column_id) {
+            continue;
+        }
         let node = &virtual_meta.virtual_column_nodes[&source_column_id];
         let source_column_name = source_column_names
             .get(&source_column_id)

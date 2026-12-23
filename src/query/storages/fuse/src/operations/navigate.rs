@@ -77,6 +77,7 @@ impl FuseTable {
         ctx: &Arc<dyn TableContext>,
         point: &NavigationPoint,
     ) -> Result<Arc<FuseTable>> {
+        self.check_shared_navigation(point)?;
         match point {
             NavigationPoint::SnapshotID(snapshot_id) => {
                 self.navigate_to_snapshot(ctx, snapshot_id.as_str()).await
@@ -242,10 +243,11 @@ impl FuseTable {
             && self.apply_snapshot_metadata_to_meta(&mut table_info.meta, snapshot)?
         {
             // Read-only Time Travel discards root-specific virtual metadata and applies
-            // best-effort policy projection, unlike persistent CLONE.
+            // best-effort policy projection, unlike persistent CLONE. The row access policy
+            // stays: the binder rejects reading a snapshot that lacks a column it reads, and a
+            // legacy policy, as it does on the current table.
             table_info.meta.virtual_schema = None;
             table_info.meta.column_mask_policy = None;
-            table_info.meta.row_access_policy = None;
             self.apply_navigation_metadata(&mut table_info.meta)?;
         }
         Self::apply_snapshot_statistics(&mut table_info.meta, snapshot);
@@ -265,6 +267,7 @@ impl FuseTable {
         ctx: &Arc<dyn TableContext>,
         point: &NavigationPoint,
     ) -> Result<Arc<FuseTable>> {
+        self.check_shared_navigation(point)?;
         match point {
             NavigationPoint::SnapshotID(snapshot_id) => {
                 self.navigate_to_snapshot_unchecked(ctx, snapshot_id.as_str())
@@ -465,6 +468,7 @@ impl FuseTable {
         ctx: Arc<dyn TableContext>,
         point: &NavigationPoint,
     ) -> Result<Option<String>> {
+        self.check_shared_navigation(point)?;
         match point {
             NavigationPoint::SnapshotID(snapshot_id) => {
                 // Because the user explicitly asked for a specific snapshot,
@@ -630,10 +634,12 @@ impl FuseTable {
     /// Project snapshot metadata and clear incompatible bloom/HLL options when the schema changes.
     /// Returns whether the schema changed. Constraints, indexes and policies remain untouched;
     /// callers validate them before publication or apply the read-only Time Travel projection.
+    /// An ATTACH table with a column list keeps only those columns of the snapshot schema.
     ///
     /// This does not prepare `virtual_schema` or the legacy name-based `column_mask_policy` and
-    /// `row_access_policy` fields. Time Travel and FLASHBACK clear these fields when the schema
-    /// changes, before their path-specific projection or validation. CLONE must instead call
+    /// `row_access_policy` fields. When the schema changes, Time Travel and FLASHBACK clear the
+    /// first two and keep a legacy row access policy, which the binder rejects. CLONE must
+    /// instead call
     /// `prepare_persistent_navigation_metadata` and `validate_persistent_navigation_metadata`,
     /// even when the schema is unchanged: reject unsupported legacy policies rather than silently
     /// dropping protection, and retain compatible virtual-column definitions but reset progress.
@@ -663,7 +669,12 @@ impl FuseTable {
         table_meta.cluster_key = None;
         table_meta.cluster_key_v2 = cluster_key_meta;
 
-        let mut historical_schema = snapshot.schema.clone();
+        let mut historical_schema = Self::project_attached_schema(
+            &self.table_info.meta.schema,
+            &snapshot.schema,
+            &self.table_info.desc,
+        )?
+        .unwrap_or_else(|| snapshot.schema.clone());
         historical_schema.next_column_id = self
             .table_info
             .meta
@@ -692,7 +703,7 @@ impl FuseTable {
                 .collect::<BTreeMap<_, _>>();
 
             table_meta.schema = Arc::new(historical_schema);
-            table_meta.field_comments = snapshot
+            table_meta.field_comments = table_meta
                 .schema
                 .fields()
                 .iter()
@@ -760,53 +771,35 @@ impl FuseTable {
                 .all(|column_id| column_ids.contains(column_id))
         });
 
-        let mut broken_mask_column_ids = Vec::new();
-        // Time travel may drop policy metadata from the derived table when the target column
-        // disappeared, but still rejects partially broken references.
+        // Time travel drops a mask whose column the snapshot lacks. A mask that reads another
+        // column the snapshot lacks stays: reading the column it masks is rejected, see
+        // `TypeChecker::apply_masking_policy`, and the other columns stay readable.
         table_meta
             .column_mask_policy_columns_ids
-            .retain(|column_id, policy_map| {
-                if !column_ids.contains(column_id) {
-                    return false;
-                }
-                if !policy_map
-                    .columns_ids
-                    .iter()
-                    .all(|id| column_ids.contains(id))
-                {
-                    broken_mask_column_ids.push(*column_id);
-                }
-                true
-            });
-        if !broken_mask_column_ids.is_empty() {
-            return Err(ErrorCode::IllegalReference(format!(
-                "Cannot navigate to target snapshot: masking policy on column ID(s) {:?} \
-                 references columns that do not exist in the target schema. \
-                 Please unset the masking policy before proceeding.",
-                broken_mask_column_ids
+            .retain(|column_id, _| column_ids.contains(column_id));
+
+        Ok(())
+    }
+
+    /// A consumer of a shared table reads what the provider shares now: the table's history may
+    /// hold data the provider removed before sharing it. Only a stream of the consumer, which
+    /// starts at a snapshot the consumer could read, points into it.
+    fn check_shared_navigation(&self, point: &NavigationPoint) -> Result<()> {
+        match point {
+            NavigationPoint::StreamInfo(_) => Ok(()),
+            _ => self.check_shared_history(),
+        }
+    }
+
+    /// Reject reading a snapshot other than the current one of a shared table, by navigation or
+    /// by a table function: see `check_shared_navigation`.
+    pub(crate) fn check_shared_history(&self) -> Result<()> {
+        if self.table_info.is_shared() {
+            return Err(ErrorCode::InvalidOperation(format!(
+                "Time travel is not supported on shared table {}",
+                self.table_info.desc
             )));
         }
-
-        // Time travel navigation can clear a policy if all its referenced columns disappeared,
-        // but rejects partially missing references.
-        if let Some(policy_map) = &table_meta.row_access_policy_columns_ids {
-            let present_count = policy_map
-                .columns_ids
-                .iter()
-                .filter(|id| column_ids.contains(id))
-                .count();
-            if present_count == 0 {
-                table_meta.row_access_policy_columns_ids = None;
-            } else if present_count < policy_map.columns_ids.len() {
-                return Err(ErrorCode::IllegalReference(
-                    "Cannot navigate to target snapshot: row access policy references \
-                     columns that partially do not exist in the target schema. \
-                     Please drop the row access policy before proceeding."
-                        .to_string(),
-                ));
-            }
-        }
-
         Ok(())
     }
 
@@ -894,7 +887,13 @@ impl FuseTable {
             }
         }
 
-        validate_security_policies_by_schema(ctx.clone(), table_meta, operation).await?;
+        validate_security_policies_by_schema(
+            ctx.clone(),
+            table_meta,
+            &self.table_info.meta.schema,
+            operation,
+        )
+        .await?;
 
         let cluster_key = table_meta.cluster_key_str();
         let partition_key = table_meta.options.get(OPT_KEY_PARTITION_BY);

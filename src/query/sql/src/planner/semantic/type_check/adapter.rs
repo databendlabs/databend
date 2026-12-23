@@ -28,6 +28,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
+use databend_common_expression::TableSchemaRef;
 use databend_common_expression::aggregate_function::AggregateRegistry;
 use databend_common_functions::aggregates::AGGR_REGISTRY;
 use databend_common_license::license::Feature;
@@ -443,6 +444,17 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
             },
         ))?;
         Ok(Some(policy))
+    }
+
+    fn current_table_schema(
+        &self,
+        catalog: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<TableSchemaRef> {
+        Ok(self
+            .block_on(self.ctx.get_table(catalog, database, table))?
+            .schema())
     }
 }
 

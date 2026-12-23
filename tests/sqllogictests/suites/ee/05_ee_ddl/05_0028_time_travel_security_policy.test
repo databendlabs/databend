@@ -1,0 +1,174 @@
+# Time travel filters every snapshot with the current row access policy and masks it with the
+# current masking policies. A snapshot that predates a column a policy reads cannot be
+# filtered, so it cannot be read, and the column a masking policy masks cannot be masked, so
+# only it cannot be read, as CLONE and FLASHBACK reject such a snapshot.
+statement ok
+SET enable_experimental_row_access_policy = 1
+
+statement ok
+CREATE OR REPLACE DATABASE db_tt_row_policy
+
+statement ok
+USE db_tt_row_policy
+
+statement ok
+DROP ROW ACCESS POLICY IF EXISTS tt_tenant_x
+
+statement ok
+DROP ROW ACCESS POLICY IF EXISTS tt_hide_all
+
+statement ok
+DROP MASKING POLICY IF EXISTS tt_viewer_mask
+
+statement ok
+CREATE ROW ACCESS POLICY tt_tenant_x AS (tenant STRING) RETURNS BOOLEAN -> tenant = 'x'
+
+statement ok
+CREATE ROW ACCESS POLICY tt_hide_all AS (tenant STRING) RETURNS BOOLEAN -> false
+
+# The policy reads a column added after a snapshot.
+statement ok
+CREATE TABLE t_added(id INT)
+
+statement ok
+INSERT INTO t_added VALUES (1), (2)
+
+statement ok
+SET VARIABLE before_time = (
+    SELECT timestamp FROM fuse_snapshot('db_tt_row_policy', 't_added')
+    ORDER BY timestamp DESC LIMIT 1
+)
+
+statement ok
+ALTER TABLE t_added ADD COLUMN tenant STRING DEFAULT 'x'
+
+statement ok
+INSERT INTO t_added VALUES (3, 'y')
+
+statement ok
+SET VARIABLE after_time = (
+    SELECT timestamp FROM fuse_snapshot('db_tt_row_policy', 't_added')
+    ORDER BY timestamp DESC LIMIT 1
+)
+
+statement ok
+INSERT INTO t_added VALUES (4, 'x')
+
+statement ok
+ALTER TABLE t_added ADD ROW ACCESS POLICY tt_tenant_x ON (tenant)
+
+query I
+SELECT id FROM t_added ORDER BY id
+----
+1
+2
+4
+
+query I
+SELECT id FROM t_added AT (TIMESTAMP => $after_time::TIMESTAMP) ORDER BY id
+----
+1
+2
+
+statement error (?s).*its row access policy reads column 'tenant', which does not exist in the snapshot being read.*
+SELECT id FROM t_added AT (TIMESTAMP => $before_time::TIMESTAMP)
+
+# The policy is attached after a snapshot: the snapshot is filtered as well.
+statement ok
+CREATE TABLE t_attached(id INT, tenant STRING)
+
+statement ok
+INSERT INTO t_attached VALUES (1, 'a'), (2, 'b')
+
+statement ok
+SET VARIABLE attached_time = (
+    SELECT timestamp FROM fuse_snapshot('db_tt_row_policy', 't_attached')
+    ORDER BY timestamp DESC LIMIT 1
+)
+
+statement ok
+INSERT INTO t_attached VALUES (3, 'c')
+
+statement ok
+ALTER TABLE t_attached ADD ROW ACCESS POLICY tt_hide_all ON (tenant)
+
+query I
+SELECT count(*) FROM t_attached AT (TIMESTAMP => $attached_time::TIMESTAMP)
+----
+0
+
+# The masking policy reads a column added after a snapshot.
+statement ok
+CREATE MASKING POLICY tt_viewer_mask AS (val STRING, viewer STRING) RETURNS STRING ->
+    CASE WHEN viewer = 'x' THEN val ELSE '***' END
+
+statement ok
+CREATE TABLE t_masked(id INT, secret STRING)
+
+statement ok
+INSERT INTO t_masked VALUES (1, 'raw')
+
+statement ok
+SET VARIABLE masked_time = (
+    SELECT timestamp FROM fuse_snapshot('db_tt_row_policy', 't_masked')
+    ORDER BY timestamp DESC LIMIT 1
+)
+
+statement ok
+ALTER TABLE t_masked ADD COLUMN viewer STRING DEFAULT 'x'
+
+statement ok
+INSERT INTO t_masked VALUES (2, 'raw2', 'y')
+
+statement ok
+ALTER TABLE t_masked MODIFY COLUMN secret SET MASKING POLICY tt_viewer_mask USING (secret, viewer)
+
+query IT
+SELECT id, secret FROM t_masked ORDER BY id
+----
+1 raw
+2 ***
+
+query I
+SELECT id FROM t_masked AT (TIMESTAMP => $masked_time::TIMESTAMP)
+----
+1
+
+statement error (?s).*the masking policy of column 'secret' reads column 'viewer', which does not exist in the snapshot being read.*
+SELECT secret FROM t_masked AT (TIMESTAMP => $masked_time::TIMESTAMP)
+
+statement ok
+ALTER TABLE t_masked MODIFY COLUMN secret UNSET MASKING POLICY
+
+statement ok
+ALTER TABLE t_added DROP ROW ACCESS POLICY tt_tenant_x
+
+statement ok
+ALTER TABLE t_attached DROP ROW ACCESS POLICY tt_hide_all
+
+statement ok
+DROP DATABASE db_tt_row_policy
+
+statement ok
+DROP ROW ACCESS POLICY tt_tenant_x
+
+statement ok
+DROP ROW ACCESS POLICY tt_hide_all
+
+statement ok
+DROP MASKING POLICY tt_viewer_mask
+
+statement ok
+UNSET VARIABLE before_time
+
+statement ok
+UNSET VARIABLE after_time
+
+statement ok
+UNSET VARIABLE attached_time
+
+statement ok
+UNSET VARIABLE masked_time
+
+statement ok
+UNSET enable_experimental_row_access_policy

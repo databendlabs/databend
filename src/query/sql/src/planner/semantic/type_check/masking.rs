@@ -173,6 +173,35 @@ where A: TypeCheckAdapter
                 policy.using_columns.len()
             )));
         }
+        // A snapshot read by Time Travel may predate a column the policy reads: the column it
+        // masks cannot be masked, so it is not read. Only the current table names the column.
+        let missing = {
+            let metadata = self.metadata.read();
+            let table = metadata.table(policy.table_index);
+            let schema = table.table().schema();
+            policy.using_columns[..cached.args.len()]
+                .iter()
+                .find(|id| schema.field_of_column_id(**id).is_err())
+                .map(|id| {
+                    (
+                        *id,
+                        table.catalog().to_string(),
+                        table.database().to_string(),
+                        table.name().to_string(),
+                    )
+                })
+        };
+        if let Some((missing, catalog, database, table)) = missing {
+            let current = self
+                .adapter
+                .current_table_schema(&catalog, &database, &table)?;
+            return Err(ErrorCode::IllegalReference(format!(
+                "Cannot read table '{database}'.'{table}': the masking policy of column '{}' \
+                 reads column '{}', which does not exist in the snapshot being read",
+                column.column_name,
+                current.field_of_column_id(missing)?.name()
+            )));
+        }
         // Parameter names are normalized to lowercase when the policy is
         // created, see `data_mask.rs`. The body of a policy created with the
         // compatible syntax may name the columns of the masked table, which

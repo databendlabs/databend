@@ -1,0 +1,77 @@
+## The virtual column metadata and the column statistics of an ATTACH table with a column list
+## describe only the listed columns: those of the source's other columns stay hidden.
+statement ok
+DROP TABLE IF EXISTS attach_vc_target;
+
+statement ok
+DROP TABLE IF EXISTS attach_vc_source;
+
+statement ok
+CREATE TABLE attach_vc_source(id INT, v JSON, secret JSON, hidden INT)
+'s3://testbucket/attach_virtual_column_metadata/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true;
+
+statement ok
+INSERT INTO attach_vc_source VALUES
+    (1, '{"a":1}', '{"pin":1111}', 10),
+    (2, '{"a":2}', '{"pin":2222}', 20),
+    (3, '{"a":3}', '{"pin":3333}', 30);
+
+statement ok
+REFRESH VIRTUAL COLUMN ON attach_vc_source;
+
+## The source describes both JSON columns, and has statistics of `hidden`.
+query BB
+SELECT virtual_schema::STRING LIKE '%secret.pin%', virtual_schema::STRING LIKE '%v.a%'
+FROM fuse_virtual_column_segment_schema('default', 'attach_vc_source');
+----
+1 1
+
+query I
+SELECT count(*) FROM fuse_statistic('default', 'attach_vc_source') WHERE column_name = 'hidden';
+----
+1
+
+statement ok
+SET VARIABLE attach_vc_sql = (
+    SELECT 'ATTACH TABLE attach_vc_target (id, v) ''s3://testbucket/attach_virtual_column_metadata/'
+           || split_part(snapshot_location, '/_ss/', 1) || ''' connection = (endpoint_url = ''http://127.0.0.1:9900'' access_key_id = ''minioadmin'' secret_access_key = ''minioadmin'')'
+    FROM fuse_snapshot('default', 'attach_vc_source')
+);
+
+statement ok
+EXECUTE IMMEDIATE $attach_vc_sql;
+
+query BB
+SELECT virtual_schema::STRING LIKE '%pin%', virtual_schema::STRING LIKE '%v.a%'
+FROM fuse_virtual_column_segment_schema('default', 'attach_vc_target');
+----
+0 1
+
+query BBB
+SELECT virtual_column_metas::STRING LIKE '%pin%',
+       coalesce(virtual_path_statistics::STRING, '') LIKE '%pin%',
+       virtual_column_metas::STRING LIKE '%v.a%'
+FROM fuse_virtual_column_block_meta('default', 'attach_vc_target');
+----
+0 0 1
+
+query I
+SELECT count(*) FROM fuse_virtual_column_parquet_meta('default', 'attach_vc_target')
+WHERE direct_columns::STRING LIKE '%pin%' OR shared_columns::STRING LIKE '%pin%';
+----
+0
+
+query T
+SELECT column_name FROM fuse_statistic('default', 'attach_vc_target')
+WHERE column_name IN ('id', 'hidden');
+----
+id
+
+statement ok
+DROP TABLE attach_vc_target;
+
+statement ok
+DROP TABLE attach_vc_source;
+
+statement ok
+UNSET VARIABLE attach_vc_sql;
