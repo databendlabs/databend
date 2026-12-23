@@ -26,6 +26,8 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
+use databend_common_expression::Scalar;
+use databend_common_expression::types::DataType;
 use databend_common_expression::udf_client::UDFFlightClient;
 use databend_common_expression::udf_client::error_kind;
 use databend_common_expression::udf_client::is_transport_error_message;
@@ -140,19 +142,31 @@ fn arg_bytes(block: &DataBlock, arg_indices: &[usize]) -> usize {
     arg_indices
         .iter()
         .map(|i| match block.get_by_offset(*i) {
-            // A constant is sent as a full column; size one row of it rather than
-            // building the whole column.
-            BlockEntry::Const(scalar, data_type, rows) => {
-                BlockEntry::Const(scalar.clone(), data_type.clone(), 1)
-                    .to_column()
-                    .memory_size(true)
-                    * rows
-            }
+            // A constant is sent as a full column.
+            BlockEntry::Const(scalar, data_type, rows) => const_bytes(scalar, data_type, *rows),
             // `gc` counts only the rows of this slice, not the whole string buffers it
             // shares with the source block.
             entry => entry.memory_size_with_options(true),
         })
         .sum()
+}
+
+/// In-memory size of a constant expanded to `rows` rows, without building all of them.
+///
+/// A column's size is linear in its rows, plus bitmaps (Boolean values, validity) that
+/// round up to whole bytes, plus a fixed part such as the trailing offset. Repeating one
+/// value, every 8 more rows add the same whole bytes, so the size at 8, 16 and
+/// `8 + rows % 8` rows gives the size at any row count.
+fn const_bytes(scalar: &Scalar, data_type: &DataType, rows: usize) -> usize {
+    let size = |rows| {
+        BlockEntry::Const(scalar.clone(), data_type.clone(), rows)
+            .to_column()
+            .memory_size(true)
+    };
+    if rows < 16 {
+        return size(rows);
+    }
+    size(8 + rows % 8) + (rows / 8 - 1) * (size(16) - size(8))
 }
 
 impl TransformUdfServer {
@@ -401,8 +415,7 @@ impl AsyncTransform for TransformUdfServer {
 #[cfg(test)]
 mod tests {
     use databend_common_expression::FromData;
-    use databend_common_expression::Scalar;
-    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::BooleanType;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::StringType;
@@ -460,24 +473,60 @@ mod tests {
 
     #[test]
     fn arg_bytes_count_constants_as_full_columns() {
-        let value = "x".repeat(100);
-        let column = StringType::from_data(vec![value.clone(); 8]);
-        let block = DataBlock::new(
-            vec![
-                BlockEntry::new_const_column(
-                    DataType::Number(NumberDataType::UInt64),
-                    Scalar::Number(NumberScalar::UInt64(1)),
-                    8,
-                ),
-                BlockEntry::new_const_column(DataType::String, Scalar::String(value), 8),
-                column.into(),
-            ],
-            8,
-        );
+        let nullable = |ty| DataType::Nullable(Box::new(ty));
+        let constants = [
+            (
+                DataType::Number(NumberDataType::UInt64),
+                Scalar::Number(NumberScalar::UInt64(1)),
+            ),
+            (DataType::String, Scalar::String("x".repeat(100))),
+            (DataType::Binary, Scalar::Binary(vec![1, 2, 3])),
+            (DataType::Boolean, Scalar::Boolean(true)),
+            (
+                nullable(DataType::Number(NumberDataType::UInt64)),
+                Scalar::Number(NumberScalar::UInt64(1)),
+            ),
+            (nullable(DataType::Boolean), Scalar::Null),
+            (DataType::Null, Scalar::Null),
+            (
+                DataType::Array(Box::new(DataType::Boolean)),
+                Scalar::Array(BooleanType::from_data(vec![true, false, true])),
+            ),
+            (
+                DataType::Tuple(vec![DataType::Boolean, nullable(DataType::String)]),
+                Scalar::Tuple(vec![Scalar::Boolean(false), Scalar::String("ab".into())]),
+            ),
+        ];
+        // 8 and 9 rows cover the byte rounding of bitmaps; the larger counts go through
+        // the size at 8 and 16 rows.
+        for rows in [1, 8, 9, 16, 17, 8_192, 8_193] {
+            for (data_type, scalar) in &constants {
+                let constant =
+                    BlockEntry::new_const_column(data_type.clone(), scalar.clone(), rows);
+                let column = BlockEntry::Column(constant.to_column());
+                let block = DataBlock::new(vec![constant, column], rows);
+                assert_eq!(
+                    arg_bytes(&block, &[0]),
+                    arg_bytes(&block, &[1]),
+                    "{data_type} x {rows}"
+                );
+            }
+        }
 
-        assert_eq!(arg_bytes(&block, &[0]), 8 * 8);
-        // A constant string counts the same as the column it expands to.
-        assert_eq!(arg_bytes(&block, &[1]), arg_bytes(&block, &[2]));
-        assert_eq!(arg_bytes(&block, &[1]), 8 * (100 + 16));
+        let boolean = |rows| {
+            let block = DataBlock::new(
+                vec![BlockEntry::new_const_column(
+                    DataType::Boolean,
+                    Scalar::Boolean(true),
+                    rows,
+                )],
+                rows,
+            );
+            arg_bytes(&block, &[0])
+        };
+        // One bit a row, not one byte.
+        assert_eq!(boolean(8), 1);
+        assert_eq!(boolean(9), 2);
+        assert_eq!(boolean(8_192), 1_024);
     }
 }
