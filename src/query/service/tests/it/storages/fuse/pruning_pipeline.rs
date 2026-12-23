@@ -111,6 +111,7 @@ async fn apply_snapshot_pruning(
         cache_key,
         partitions_total,
         plan_id,
+        vec![],
     )?;
     prune_pipeline.set_max_threads(1);
 

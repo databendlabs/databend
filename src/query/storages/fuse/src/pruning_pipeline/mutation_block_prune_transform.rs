@@ -218,6 +218,7 @@ impl AsyncAccumulatingTransform for AsyncMutationBlockPruneTransform {
                 block_meta_indexes,
                 meta.projected_virtual_schema,
                 None,
+                None,
             )
             .await?;
         if block_metas.is_empty() {

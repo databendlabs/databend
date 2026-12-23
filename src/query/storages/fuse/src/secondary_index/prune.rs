@@ -39,17 +39,21 @@ use std::sync::Arc;
 use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::PushDownInfo;
+use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::Constant;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
@@ -81,6 +85,7 @@ use crate::operations::read::condition_cache;
 use crate::pruning::PruningContext;
 use crate::pruning::SegmentLocation;
 use crate::pruning::check_pruning_aborted;
+use crate::pruning::conjunction;
 use crate::secondary_index::bind_index_table;
 use crate::secondary_index::directory::BlocksReader;
 use crate::secondary_index::directory::DirectoryRows;
@@ -137,16 +142,24 @@ pub async fn pin_secondary_indexes(
     {
         return Ok(vec![]);
     }
-    let Some(filter) = scan_filter(push_downs) else {
+    let filter = scan_filter(push_downs);
+    let probe_columns = push_downs
+        .as_ref()
+        .map_or(&[][..], |push| push.runtime_filter_probe_columns.as_slice());
+    if filter.is_none() && probe_columns.is_empty() {
         return Ok(vec![]);
-    };
+    }
     let schema = base.schema();
     let mut pinned = Vec::new();
     for index in indexes.values() {
         let Some(field) = indexed_field(index, &schema) else {
             continue;
         };
-        if !matches!(index_predicate(&filter, field.name()), Ok(Some(_))) {
+        if !probe_columns.contains(&field.column_id())
+            && !filter
+                .as_ref()
+                .is_some_and(|filter| matches!(index_predicate(filter, field.name()), Ok(Some(_))))
+        {
             continue;
         }
         match pin_index(ctx, base, index, field, snapshot).await {
@@ -231,6 +244,47 @@ pub fn prune_cache_key(pinned: &[TableInfo]) -> String {
         .join(",")
 }
 
+/// Runtime IN lists currently arrive as an OR of equalities. Use the compact constant-array
+/// form for the index scan, whose range pruner searches the exact list of values.
+fn runtime_index_predicate(entry: &RuntimeFilterEntry, column: &str) -> Option<Expr<String>> {
+    let filter = entry.inlist.as_ref()?;
+    if !covers(filter, column) || index_predicate(filter, column).ok()??.column_refs().len() != 1 {
+        return None;
+    }
+    let ty = entry.probe_expr.data_type().remove_nullable();
+    let mut values = ColumnBuilder::with_capacity(&ty, entry.inlist_value_count);
+    let mut pending = vec![filter];
+    while let Some(expr) = pending.pop() {
+        let Expr::FunctionCall(call) = expr else {
+            return None;
+        };
+        match (call.function.signature.name.as_str(), call.args.as_slice()) {
+            ("or_filters" | "or", args) => pending.extend(args.iter().rev()),
+            ("eq", [probe, Expr::Constant(value)]) if probe == &entry.probe_expr => {
+                if !value.scalar.is_null() {
+                    values.push(value.scalar.as_ref());
+                }
+            }
+            _ => return None,
+        }
+    }
+    if values.len() == 0 {
+        return Some(Expr::Constant(Constant {
+            span: None,
+            scalar: Scalar::Boolean(false),
+            data_type: DataType::Boolean,
+        }));
+    }
+    let array = Expr::Constant(Constant {
+        span: None,
+        data_type: DataType::Array(Box::new(ty)),
+        scalar: Scalar::Array(values.build()),
+    });
+    local_fn!("contains")
+        .call(vec![array, entry.probe_expr.clone()])
+        .ok()
+}
+
 /// Prunes the segments and blocks of a scan with the SECONDARY indexes pinned for it.
 pub struct SecondaryIndexPruner {
     indexes: Vec<Arc<IndexPruner>>,
@@ -247,6 +301,35 @@ impl SecondaryIndexPruner {
             return None;
         }
         let filter = scan_filter(push_downs)?;
+        Self::from_pinned(base, pinned, |field| {
+            let predicate = index_predicate(&filter, field.name()).ok()??;
+            Some((predicate, covers(&filter, field.name()), Vec::new()))
+        })
+    }
+
+    pub(crate) fn for_runtime_filters(
+        base: &FuseTable,
+        pinned: &[TableInfo],
+        entries: &[RuntimeFilterEntry],
+    ) -> Option<Arc<Self>> {
+        Self::from_pinned(base, pinned, |field| {
+            let (exprs, filter_ids): (Vec<_>, Vec<_>) = entries
+                .iter()
+                .filter(|entry| entry.enabled && (1..=65_536).contains(&entry.inlist_value_count))
+                .filter_map(|entry| {
+                    let expr = runtime_index_predicate(entry, field.name())?;
+                    Some((expr, entry.id))
+                })
+                .unzip();
+            Some((conjunction(exprs).ok()??, false, filter_ids))
+        })
+    }
+
+    fn from_pinned(
+        base: &FuseTable,
+        pinned: &[TableInfo],
+        predicate_for: impl Fn(&TableField) -> Option<(Expr<String>, bool, Vec<usize>)>,
+    ) -> Option<Arc<Self>> {
         let schema = base.schema();
         let mut indexes = Vec::new();
         for table_info in pinned {
@@ -259,7 +342,7 @@ impl SecondaryIndexPruner {
             let Some(field) = indexed_field(index, &schema) else {
                 continue;
             };
-            let Ok(Some(predicate)) = index_predicate(&filter, field.name()) else {
+            let Some((predicate, covers, runtime_filter_ids)) = predicate_for(field) else {
                 continue;
             };
             indexes.push(Arc::new(IndexPruner {
@@ -267,7 +350,8 @@ impl SecondaryIndexPruner {
                 column_id: field.column_id(),
                 is_stored: matches!(field.computed_expr(), Some(ComputedExpr::Stored(_))),
                 table_info: table_info.clone(),
-                covers: covers(&filter, field.name()),
+                covers,
+                runtime_filter_ids,
                 predicate,
                 coverage: OnceCell::new(),
             }));
@@ -303,7 +387,7 @@ impl SecondaryIndexPruner {
     /// The blocks of the segment at `location` to keep, in order, of `blocks`, each
     /// `(position in the segment, meta)`.
     pub async fn prune_blocks(
-        &self,
+        pruners: [Option<&Self>; 2],
         pruning_ctx: &PruningContext,
         location: &str,
         blocks: Vec<(usize, Arc<BlockMeta>)>,
@@ -314,16 +398,19 @@ impl SecondaryIndexPruner {
                 position,
                 meta,
                 bloom_proven: Vec::new(),
+                runtime_inlist_proven: Vec::new(),
             })
             .collect::<Vec<_>>();
-        for index in &self.indexes {
-            if blocks.is_empty() {
-                break;
-            }
-            if let Some(coverage) = index.coverage(pruning_ctx).await? {
-                blocks = index
-                    .prune_blocks(pruning_ctx, &coverage, location, blocks)
-                    .await?;
+        for pruner in pruners.into_iter().flatten() {
+            for index in &pruner.indexes {
+                if blocks.is_empty() {
+                    break;
+                }
+                if let Some(coverage) = index.coverage(pruning_ctx).await? {
+                    blocks = index
+                        .prune_blocks(pruning_ctx, &coverage, location, blocks)
+                        .await?;
+                }
             }
         }
         Ok(blocks)
@@ -338,6 +425,8 @@ pub struct KeptBlock {
     /// The columns whose Bloom filters cannot drop the block: an index on each names it, by
     /// a predicate that holds every conjunct of the filter on the column.
     pub bloom_proven: Vec<ColumnId>,
+    /// The runtime IN lists whose Bloom checks cannot drop this block.
+    pub runtime_inlist_proven: Vec<usize>,
 }
 
 /// One SECONDARY index of a scan.
@@ -351,6 +440,7 @@ struct IndexPruner {
     predicate: Expr<String>,
     /// Whether `P` holds every conjunct of the filter on the indexed column.
     covers: bool,
+    runtime_filter_ids: Vec<usize>,
     /// Loaded on first use; `None` once the index failed to load.
     coverage: OnceCell<Option<Arc<Coverage>>>,
 }
@@ -631,8 +721,11 @@ impl IndexPruner {
         let mut kept = kept
             .into_iter()
             .map(|(mut block, hit)| {
-                if hit && self.covers {
-                    block.bloom_proven.push(self.column_id);
+                if hit {
+                    if self.covers {
+                        block.bloom_proven.push(self.column_id);
+                    }
+                    block.runtime_inlist_proven.extend(&self.runtime_filter_ids);
                 }
                 block
             })
@@ -793,6 +886,10 @@ impl KeyFilter {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::BinaryType;
+    use databend_common_expression::types::StringType;
     use databend_storages_common_cache::kinds::secondary_index::DirectoryRowsValue;
     use opendal::Operator;
     use opendal::services::Memory;
@@ -884,6 +981,85 @@ mod tests {
         // A block without an ID, e.g. a STORED column not written yet, is kept.
         let (kept_blocks, unknown) = none.split(&path(g1), [(None, "F")]);
         assert_eq!((kept_blocks, unknown.len()), (vec![("F", false)], 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_runtime_inlist_index_hits_prune_covered_segments_and_blocks() -> Result<()> {
+        let probe = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "contract".to_string(),
+            display_name: "contract".to_string(),
+            data_type: DataType::String.wrap_nullable(),
+        });
+        let eq = |key: &str| {
+            local_fn!("eq").call(vec![
+                probe.clone(),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::String(key.to_string()),
+                    data_type: probe.data_type().clone(),
+                }),
+            ])
+        };
+        let entry = RuntimeFilterEntry {
+            id: 4,
+            probe_expr: probe.clone(),
+            bloom: None,
+            exact: None,
+            inlist: Some(local_fn!("or_filters").call(vec![eq("a")?, eq("z")?])?),
+            inlist_value_count: 2,
+            min_max: None,
+            stats: Default::default(),
+            build_rows: 2,
+            build_table_rows: None,
+            enabled: true,
+        };
+        let ty = probe.data_type();
+        let predicate = runtime_index_predicate(&entry, "contract").unwrap();
+        assert!(runtime_index_predicate(&entry, "other").is_none());
+        let predicate = bind_to_key(&predicate, "index_key", ty)?;
+        let filter = KeyFilter {
+            expr: predicate.project_column_ref(|_| Ok(0))?,
+            func_ctx: FunctionContext::default(),
+            hits: Mutex::default(),
+        };
+        let id = Uuid::from_u128;
+        let (a, b, c, stale, new) = (id(1), id(2), id(3), id(4), id(5));
+        let (seg1, seg2, uncovered) = (id(101), id(102), id(103));
+        let rows = DataBlock::new_from_columns(vec![
+            StringType::from_opt_data(vec![Some("a"), Some("m"), None, Some("z")]),
+            BinaryType::from_data([
+                a.as_bytes().as_slice(),
+                b.as_bytes().as_slice(),
+                c.as_bytes().as_slice(),
+                stale.as_bytes().as_slice(),
+            ]),
+        ]);
+        let hits = filter.collect_hits(&rows)?;
+        assert_eq!(&*hits, &[a, stale]);
+
+        let op = Operator::new(Memory::default())?.finish();
+        let mut writer = BlocksWriter::create(&op, ("t/_bd/b".to_string(), 1)).await?;
+        writer.push(&[(a, 0), (b, 0), (c, 1)]).await?;
+        let (location, footer) = writer.finish().await?;
+        let blocks = BlocksReader::open(&op, &location, footer, None).await?;
+        let coverage = Coverage::try_new(
+            hits.iter().copied().collect(),
+            segments(vec![seg1, seg2]),
+            blocks,
+        )
+        .await?;
+        assert_eq!(coverage.segment(&path(seg1)), SegmentCoverage::Hit);
+        assert_eq!(coverage.segment(&path(seg2)), SegmentCoverage::Missed);
+        assert_eq!(kept(&coverage, seg1, &[(a, "a"), (b, "b")]).await?, ["a"]);
+        assert_eq!(
+            kept(&coverage, uncovered, &[(b, "b"), (new, "new")]).await?,
+            ["new"]
+        );
+        let (known, unknown) = coverage.split(&path(seg1), [(Some(a), "a"), (Some(b), "b")]);
+        assert_eq!(known, [("a", true)]);
+        assert!(unknown.is_empty());
         Ok(())
     }
 

@@ -76,6 +76,9 @@ impl AsyncAccumulatingTransform for AsyncBlockPruneTransform {
                         block_meta_indexes,
                         meta.projected_virtual_schema,
                         runtime_stats_pruner,
+                        self.runtime_filter_prune_context
+                            .as_ref()
+                            .and_then(RuntimeFilterPruneContext::secondary_index_pruner),
                     )
                     .await?;
 

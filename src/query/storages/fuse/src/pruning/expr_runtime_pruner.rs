@@ -257,6 +257,10 @@ impl ExprRuntimePruner {
                 && matches!(entry.kind, RuntimeFilterExprKind::Inlist)
                 && entry.inlist_value_count > 0
                 && entry.inlist_value_count <= self.inlist_bloom_prune_threshold
+                && !part
+                    .block_meta_index
+                    .as_ref()
+                    .is_some_and(|meta| meta.runtime_inlist_proven.contains(&entry.filter_id))
             {
                 should_prune = match self.prune_inlist_by_bloom_index(filter, part).await {
                     Ok(pruned) => pruned,
@@ -450,6 +454,29 @@ mod tests {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.min_max_rows_filtered, 4);
         assert_eq!(snapshot.min_max_partitions_pruned, 1);
+
+        // Give the pruner a false negative as a canary: the Bloom file is still
+        // consulted for an unrelated proof ID but never for the proven IN list.
+        let part = FuseBlockPartInfo::from_part(&part)?;
+        for (proven_id, pruned) in [(1, true), (0, false)] {
+            let proved_part = FuseBlockPartInfo::create(
+                part.location.clone(),
+                part.bloom_filter_index_location.clone(),
+                part.bloom_filter_index_size,
+                part.nums_rows as u64,
+                part.columns_meta.clone(),
+                part.columns_stat.clone(),
+                part.compression,
+                None,
+                Some(databend_storages_common_pruner::BlockMetaIndex {
+                    runtime_inlist_proven: vec![proven_id],
+                    ..Default::default()
+                }),
+                None,
+                vec![],
+            );
+            assert_eq!(pruner.prune(&proved_part).await?, pruned);
+        }
         Ok(())
     }
 

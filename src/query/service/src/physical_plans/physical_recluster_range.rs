@@ -83,6 +83,7 @@ use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::align_index_output_slices;
 use databend_common_storages_fuse::operations::route_key_to_bucket;
 use databend_common_storages_fuse::secondary_index::IndexRowFilter;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
@@ -1923,13 +1924,30 @@ impl Processor for ReclusterStreamingBucketProcessor {
                         &self.converter,
                         self.shared.max_bucket_bytes,
                     )?;
-                    let slices = compute_balanced_output_slices(
+                    let mut slices = compute_balanced_output_slices(
                         rows,
                         bytes,
                         self.shared.rows_per_block,
                         self.shared.min_rows_per_block,
                         self.shared.bytes_per_block,
                     );
+                    if self.shared.row_filter.is_some() {
+                        let key = self.shared.cluster_stats_gen.stats_keys()[0].offset;
+                        align_index_output_slices(
+                            &mut slices,
+                            self.shared.rows_per_block / 20,
+                            |a, b| {
+                                let (ab, ar) = order[a];
+                                let (bb, br) = order[b];
+                                inputs.blocks[ab as usize]
+                                    .get_by_offset(key)
+                                    .index(ar as usize)
+                                    == inputs.blocks[bb as usize]
+                                        .get_by_offset(key)
+                                        .index(br as usize)
+                            },
+                        );
+                    }
                     if slices.is_empty() {
                         drop(permit);
                         self.shared

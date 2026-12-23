@@ -39,6 +39,7 @@ use crate::pruning::BloomIndexFile;
 use crate::pruning::PruningContext;
 use crate::pruning::PruningCostKind;
 use crate::pruning::RuntimeStatsPruner;
+use crate::secondary_index::SecondaryIndexPruner;
 
 pub struct BlockPruner {
     pub pruning_ctx: Arc<PruningContext>,
@@ -72,6 +73,7 @@ impl BlockPruner {
                 block_metas,
                 block_meta_indexes,
                 projected_virtual_schema,
+                None,
                 None,
             )
             .await
@@ -186,22 +188,30 @@ impl BlockPruner {
         block_meta_indexes: Vec<(usize, Arc<BlockMeta>)>,
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
+        runtime_index_pruner: Option<Arc<SecondaryIndexPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
-        // The columns of each block whose Bloom filters a SECONDARY index proves cannot drop
-        // it, in the order of the blocks.
-        let (block_meta_indexes, bloom_proven) = match &self.pruning_ctx.secondary_index_pruner {
-            Some(pruner) => pruner
-                .prune_blocks(
+        let static_index = self.pruning_ctx.secondary_index_pruner.as_deref();
+        let runtime_index = runtime_index_pruner.as_deref();
+        let (block_meta_indexes, bloom_proven) =
+            if static_index.is_some() || runtime_index.is_some() {
+                SecondaryIndexPruner::prune_blocks(
+                    [static_index, runtime_index],
                     &self.pruning_ctx,
                     &segment_location.location.0,
                     block_meta_indexes,
                 )
                 .await?
                 .into_iter()
-                .map(|block| ((block.position, block.meta), block.bloom_proven))
-                .unzip(),
-            None => (block_meta_indexes, Vec::new()),
-        };
+                .map(|block| {
+                    (
+                        (block.position, block.meta),
+                        (block.bloom_proven, block.runtime_inlist_proven),
+                    )
+                })
+                .unzip()
+            } else {
+                (block_meta_indexes, Vec::new())
+            };
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let pruning_semaphore = &self.pruning_ctx.pruning_semaphore;
@@ -264,7 +274,8 @@ impl BlockPruner {
                     }
                 }
 
-                let bloom_proven = bloom_proven.next().unwrap_or_default();
+                let (bloom_proven, runtime_inlist_proven) = bloom_proven.next().unwrap_or_default();
+                prune_result.runtime_inlist_proven = runtime_inlist_proven;
                 if prune_result.keep {
                     // not pruned by block zone map index,
                     let pruning_ctx = pruning_ctx.clone();
@@ -325,6 +336,7 @@ impl BlockPruner {
                         vector_index_matches: None,
                         virtual_block_meta: prune_result.virtual_block_meta.clone(),
                         prewhere_all_true: prune_result.prewhere_all_true,
+                        runtime_inlist_proven: prune_result.runtime_inlist_proven,
                     },
                     block,
                 ))
@@ -558,6 +570,7 @@ impl BlockPruner {
                         vector_index_matches: None,
                         virtual_block_meta: None,
                         prewhere_all_true: range.prewhere_all_true,
+                        runtime_inlist_proven: Vec::new(),
                     },
                     block_meta.clone(),
                 ))
@@ -593,6 +606,7 @@ struct BlockPruneResult {
     filters_all_true: bool,
     // see `BlockMetaIndex::prewhere_all_true`
     prewhere_all_true: bool,
+    runtime_inlist_proven: Vec<usize>,
 }
 
 impl BlockPruneResult {
@@ -606,6 +620,7 @@ impl BlockPruneResult {
             virtual_block_meta: None,
             filters_all_true: false,
             prewhere_all_true: false,
+            runtime_inlist_proven: Vec::new(),
         }
     }
 
@@ -619,6 +634,7 @@ impl BlockPruneResult {
             virtual_block_meta: block_meta_index.virtual_block_meta.clone(),
             filters_all_true: false,
             prewhere_all_true: block_meta_index.prewhere_all_true,
+            runtime_inlist_proven: block_meta_index.runtime_inlist_proven.clone(),
         }
     }
 

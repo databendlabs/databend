@@ -314,6 +314,7 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                         vector_index_matches: None,
                         virtual_block_meta: None,
                         prewhere_all_true,
+                        runtime_inlist_proven: Vec::new(),
                     };
 
                     // Collect column metadata

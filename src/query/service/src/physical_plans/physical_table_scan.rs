@@ -937,6 +937,33 @@ impl PhysicalPlanBuilder {
             prewhere_info.as_ref(),
         )?;
 
+        let mut runtime_filter_probe_columns = BTreeSet::new();
+        if !scan.runtime_filters.is_empty()
+            && self.ctx.get_settings().get_enable_join_runtime_filter()?
+            && self.ctx.get_settings().get_enable_prune_pipeline()?
+            && self
+                .ctx
+                .get_settings()
+                .get_inlist_runtime_filter_threshold()?
+                > 0
+        {
+            let table = metadata.table(scan.table_index).table();
+            let indexes = &table.get_table_info().meta.indexes;
+            for filter in &scan.runtime_filters {
+                for symbol in filter.probe_key.used_columns() {
+                    if let ColumnEntry::BaseTableColumn(column) = metadata.column(symbol)
+                        && column.path_indices.is_none()
+                        && indexes.values().any(|index| {
+                            index.index_type
+                                == databend_common_meta_app::schema::TableIndexType::Secondary
+                                && index.column_ids.as_slice() == [column.column_id]
+                        })
+                    {
+                        runtime_filter_probe_columns.insert(column.column_id);
+                    }
+                }
+            }
+        }
         Ok(PushDownInfo {
             projection: Some(projection),
             output_columns,
@@ -955,6 +982,7 @@ impl PhysicalPlanBuilder {
             secure_filters,
             // Set by the plan above the scan, see `EvalScalar`.
             length_only_columns: vec![],
+            runtime_filter_probe_columns: runtime_filter_probe_columns.into_iter().collect(),
         })
     }
 

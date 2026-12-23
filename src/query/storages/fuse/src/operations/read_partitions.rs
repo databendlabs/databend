@@ -262,7 +262,7 @@ fn deterministic_prune_cache_key(
     secondary_index_tables: &[TableInfo],
     whole_scan: bool,
 ) -> Option<String> {
-    if !push_downs.is_deterministic {
+    if !push_downs.is_deterministic || !push_downs.runtime_filter_probe_columns.is_empty() {
         return None;
     }
 
@@ -497,14 +497,26 @@ impl FuseTable {
                     nodes_num = cluster.nodes.len();
                 }
 
+                let runtime_index = push_downs.as_ref().is_some_and(|push| {
+                    self.get_table_info().meta.indexes.values().any(|index| {
+                        index
+                            .column_ids
+                            .iter()
+                            .any(|id| push.runtime_filter_probe_columns.contains(id))
+                            && secondary_index_tables.iter().any(|table| {
+                                index.index_table_id().ok() == Some(table.ident.table_id)
+                            })
+                    })
+                });
                 let mut distribute = pruning_mode == ReadPartitionsPruningMode::Normal
                     && (self.is_column_oriented()
-                        || (segment_len > nodes_num && distributed_pruning));
+                        || (segment_len > nodes_num && distributed_pruning)
+                        || runtime_index);
                 // Every node that prunes lazy segments would load the SECONDARY indexes of the
                 // scan again: they prune the segments here, once, and a scan they leave few
                 // segments to is pruned here, its blocks shuffled to the nodes.
                 let mut pruner = None;
-                if distribute && !secondary_index_tables.is_empty() {
+                if distribute && !runtime_index && !secondary_index_tables.is_empty() {
                     let cache_key = self.snapshot_prune_cache_key(
                         &ctx,
                         &push_downs,
@@ -709,6 +721,15 @@ impl FuseTable {
                     derterministic_cache_key,
                     partitions_total,
                     plan_id,
+                    if plan
+                        .push_downs
+                        .as_ref()
+                        .is_some_and(|push| !push.runtime_filter_probe_columns.is_empty())
+                    {
+                        plan.statistics.secondary_index_tables.clone()
+                    } else {
+                        vec![]
+                    },
                 )?;
             }
             FuseSegmentFormat::Column => {
@@ -949,6 +970,7 @@ impl FuseTable {
         derterministic_cache_key: Option<String>,
         partitions_total: usize,
         plan_id: u32,
+        secondary_index_tables: Vec<TableInfo>,
     ) -> Result<()> {
         // Every stage of this pipeline works on whole segments, so there is no
         // point in having more processors than segments to prune on this node:
@@ -959,10 +981,12 @@ impl FuseTable {
             |output| LazySegmentReceiverSource::create(ctx.clone(), segments.clone(), output),
             max_threads,
         )?;
-        let runtime_filter_prune_context = RuntimeFilterPruneContext::try_create(
+        let runtime_filter_prune_context = RuntimeFilterPruneContext::with_secondary_indexes(
             ctx.clone(),
             scan_id,
             pruner.table_schema.clone(),
+            self,
+            secondary_index_tables,
         )?;
         let segment_pruner = SegmentPruner::create(
             pruner.pruning_ctx.clone(),

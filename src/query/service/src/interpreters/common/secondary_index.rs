@@ -54,15 +54,15 @@ use crate::sessions::TableContextSettings;
 const INDEX_TABLE_RETENTION_HOURS: &str = "1";
 /// The depth of `index_key` ranges a recluster of the hidden table leaves alone: about
 /// the hidden blocks a lookup of one key reads. Fuse defaults to 1 up to 1000 blocks and
-/// to 16 above, which would leave a key in up to 16 blocks. 2, at any size, lets one
-/// overlapping sorted run, as a daily refresh adds, wait to be merged with the next one,
-/// instead of rewriting the blocks it overlaps after every refresh.
-const INDEX_TABLE_RECLUSTER_DEPTH: &str = "2";
+/// to 16 above. Allow three overlapping daily runs to accumulate before merging them
+/// with the existing sorted run, instead of rewriting it after every refresh.
+const INDEX_TABLE_RECLUSTER_DEPTH: &str = "4";
 /// The rows of a block of the hidden table. A lookup reads and decodes each hidden block
 /// that holds a matching key whole, before it reads the base table: a quarter of Fuse's
 /// default of 1,000,000 rows cuts what a key not cached yet costs by as much, and a large
 /// hidden table still has fewer blocks than its base table.
 const INDEX_TABLE_ROWS_PER_BLOCK: &str = "262144";
+const INDEX_STRING_KEY_PREFIX: u64 = 32;
 
 /// The hidden table of a SECONDARY index on column `column_id` of a table with `base` meta:
 /// a Fuse table in the same database and storage, of the index key, of the type of the
@@ -96,7 +96,13 @@ pub fn secondary_index_table_meta(base: &TableMeta, column_id: ColumnId) -> Resu
         storage_params: base.storage_params.clone(),
         options,
         cluster_key_seq: 1,
-        cluster_key_v2: Some((1, index_table_cluster_key(field.data_type()).to_string())),
+        cluster_key_v2: Some((1, index_table_cluster_key(field.data_type()))),
+        // Match the string cluster key width rather than widening block ranges at
+        // the default automatic 16-character statistics boundary.
+        field_stats_truncate_len: match field.data_type().remove_nullable() {
+            TableDataType::String => [(0, INDEX_STRING_KEY_PREFIX)].into_iter().collect(),
+            _ => Default::default(),
+        },
         ..Default::default()
     })
 }
@@ -105,10 +111,12 @@ pub fn secondary_index_table_meta(base: &TableMeta, column_id: ColumnId) -> Resu
 /// string by its first 8 characters, which a key often shares with many others, e.g. a date
 /// prefix: the blocks of one prefix would all overlap, and a recluster could not tell them
 /// apart. 32 characters tell most keys apart.
-fn index_table_cluster_key(data_type: &TableDataType) -> &'static str {
+fn index_table_cluster_key(data_type: &TableDataType) -> String {
     match data_type.remove_nullable() {
-        TableDataType::String => "(SUBSTRING(index_key FROM 1 FOR 32))",
-        _ => "(index_key)",
+        TableDataType::String => {
+            format!("(SUBSTRING(index_key FROM 1 FOR {INDEX_STRING_KEY_PREFIX}))")
+        }
+        _ => "(index_key)".to_string(),
     }
 }
 

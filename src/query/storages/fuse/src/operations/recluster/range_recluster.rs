@@ -853,6 +853,56 @@ pub fn route_key_to_bucket(split_keys: &[Vec<u8>], key: &[u8], salt: usize) -> u
     }
 }
 
+/// Move balanced output cuts off equal-key runs when there is a nearby legal cut.
+/// Keep the original cut for very hot keys: a key can exceed a whole block, so
+/// never enlarge a block without bound merely to avoid overlap.
+pub fn align_index_output_slices(
+    slices: &mut [(usize, usize)],
+    max_shift: usize,
+    same_key: impl Fn(usize, usize) -> bool,
+) {
+    for i in 1..slices.len() {
+        let cut = slices[i].0;
+        if !same_key(cut - 1, cut) {
+            continue;
+        }
+        let lower = cut.saturating_sub(max_shift).max(slices[i - 1].0 + 1);
+        let upper = cut.saturating_add(max_shift).min(slices[i].1 - 1);
+        let left = (!same_key(lower - 1, cut)).then(|| {
+            let (mut lo, mut hi) = (lower, cut);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if same_key(mid, cut) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            lo
+        });
+        let right = (!same_key(upper, cut)).then(|| {
+            let (mut lo, mut hi) = (cut + 1, upper);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if same_key(mid, cut) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        });
+        if let Some(aligned) = left
+            .into_iter()
+            .chain(right)
+            .min_by_key(|&i| i.abs_diff(cut))
+        {
+            slices[i - 1].1 = aligned;
+            slices[i].0 = aligned;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RangeWaveBudgets {
     in_mem_wave: usize,
@@ -2032,12 +2082,16 @@ impl FuseTable {
 mod tests {
     use databend_common_expression::BlockThresholds;
     use databend_common_expression::ColumnRef;
+    use databend_common_expression::Constant;
     use databend_common_expression::Expr;
     use databend_common_expression::FromData;
+    use databend_common_expression::FunctionContext;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchema;
     use databend_common_expression::types::Int64Type;
     use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::StringType;
+    use databend_common_functions::local_fn;
     use databend_storages_common_table_meta::meta::ClusterKeyInfo;
     use databend_storages_common_table_meta::meta::ClusterStatistics;
     use databend_storages_common_table_meta::meta::CompactSegmentInfo;
@@ -2047,6 +2101,10 @@ mod tests {
 
     use super::*;
     use crate::operations::common::BlockMetaIndex;
+    use crate::statistics::ClusterStatsGenerator;
+    use crate::statistics::ClusterStatsKey;
+    use crate::statistics::ClusterStatsLayout;
+    use crate::statistics::gen_columns_statistics;
 
     fn make_blk(
         seg_idx: usize,
@@ -2091,6 +2149,106 @@ mod tests {
                 ReclusterBlockStats::Original
             },
         }
+    }
+
+    #[test]
+    fn test_index_output_cuts_do_not_split_repeated_string_keys() -> Result<()> {
+        let func_ctx = FunctionContext::default();
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "index_key",
+            TableDataType::String,
+        )]));
+        let substr = local_fn!("substr").call(vec![
+            Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                display_name: "index_key".to_string(),
+                data_type: DataType::String,
+            }),
+            Constant {
+                span: None,
+                scalar: Scalar::from(1_i64),
+                data_type: DataType::Number(NumberDataType::Int64),
+            }
+            .into(),
+            Constant {
+                span: None,
+                scalar: Scalar::from(32_u64),
+                data_type: DataType::Number(NumberDataType::UInt64),
+            }
+            .into(),
+        ])?;
+        let generator = ClusterStatsGenerator::new(
+            1,
+            vec![ClusterStatsKey {
+                offset: 1,
+                source_column_id: None,
+            }],
+            1,
+            1,
+            BlockThresholds::default(),
+            vec![],
+            ClusterStatsLayout::Linear,
+            vec![],
+            func_ctx.clone(),
+        );
+        for width in [16, 32] {
+            // A sorted index has distinct (key, block ID) rows, not distinct keys.
+            let keys: Vec<_> = (0..10_000).map(|i| format!("{:0width$}", i / 7)).collect();
+            let mut block = DataBlock::new_from_columns(vec![StringType::from_data(
+                keys.iter().map(String::as_str),
+            )]);
+            let cluster_key = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS).run(&substr)?;
+            block.add_entry(BlockEntry::new(cluster_key, || {
+                (DataType::String, keys.len())
+            }));
+            let mut slices: Vec<_> = (0..100).map(|i| (i * 100, (i + 1) * 100)).collect();
+            let depth = |slices: &[(usize, usize)]| -> Result<_> {
+                let mut events = Vec::new();
+                for &(s, e) in slices {
+                    let state = generator.gen_stats_for_append(block.slice(s..e))?;
+                    let stats = state.cluster_stats.unwrap();
+                    let col_stats = gen_columns_statistics(
+                        &state.data_block,
+                        None,
+                        &schema,
+                        &BTreeMap::from([(0, 32)]),
+                        state.column_min_max,
+                    )?;
+                    assert_eq!(col_stats[&0].min(), &stats.min()[0]);
+                    assert_eq!(col_stats[&0].max(), &stats.max()[0]);
+                    events.push((stats.min()[0].clone(), 0));
+                    events.push((stats.max()[0].clone(), 1));
+                }
+                events.sort_unstable();
+                let mut live = 0;
+                let mut max = 0;
+                let mut sum = 0;
+                for (_, kind) in events {
+                    if kind == 0 {
+                        live += 1;
+                        max = max.max(live);
+                        sum += live;
+                    } else {
+                        live -= 1;
+                    }
+                }
+                Ok((max, sum as f64 / slices.len() as f64))
+            };
+            assert!(depth(&slices)?.1 > 1.8);
+            align_index_output_slices(&mut slices, 10, |a, b| {
+                block.get_by_offset(1).index(a) == block.get_by_offset(1).index(b)
+            });
+            assert_eq!(depth(&slices)?, (1, 1.0));
+            assert_eq!(slices.first().unwrap().0, 0);
+            assert_eq!(slices.last().unwrap().1, keys.len());
+            assert!(slices.windows(2).all(|w| w[0].1 == w[1].0));
+            assert!(slices.iter().all(|&(s, e)| (80..=120).contains(&(e - s))));
+        }
+        let mut hot = [(0, 100), (100, 200)];
+        align_index_output_slices(&mut hot, 10, |_, _| true);
+        assert_eq!(hot, [(0, 100), (100, 200)]);
+        Ok(())
     }
 
     #[test]
