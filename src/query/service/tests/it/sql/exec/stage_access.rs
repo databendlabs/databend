@@ -254,7 +254,7 @@ async fn test_drop_user_does_not_stat_listed_files() -> Result<()> {
         .await?
         .data;
     assert!(user.stage_id.is_some());
-    let stage = StageInfo::new_user_stage(&tenant, &user.name, user.stage_id);
+    let stage = StageInfo::new_user_stage(&user.name, user.stage_id);
     let op = init_stage_operator(&stage)?;
     op.write("nested/file.csv", "1\n").await?;
     let path = format!("{}nested/file.csv", stage.stage_prefix());

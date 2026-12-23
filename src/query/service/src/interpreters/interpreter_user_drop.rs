@@ -137,12 +137,8 @@ impl DropUserInterpreter {
             };
             // On storage failure leave the old account retryable.
             if purge_stage {
-                self.purge_stage(&StageInfo::new_user_stage(
-                    tenant,
-                    &existing.data.name,
-                    stage_id,
-                ))
-                .await?;
+                self.purge_stage(&StageInfo::new_user_stage(&existing.data.name, stage_id))
+                    .await?;
             }
 
             if user_api
