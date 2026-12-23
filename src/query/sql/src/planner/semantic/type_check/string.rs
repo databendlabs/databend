@@ -21,13 +21,12 @@ use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::TrimWhere;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::Scalar;
 use databend_common_expression::type_check::convert_escape_pattern;
 use smallvec::smallvec;
 
-use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
+use super::core_expr::is_script_name;
 use super::scalar_rewrite::binary_op_core_function;
 use super::scalar_rewrite::like_op_core_function;
 
@@ -70,7 +69,12 @@ impl<'a> CoreExprArena<'a> {
                 {
                     self.lower_like_expr(op, span, left, right, like_str, escape.as_ref())
                 } else {
-                    self.lower_like_escape_expr(span, "like", left, right, escape.as_ref())
+                    let like =
+                        self.lower_like_escape_expr(span, "like", left, right, escape.as_ref())?;
+                    if is_script_name(right) {
+                        self.script_name_calls.push(like);
+                    }
+                    Ok(like)
                 }
             }
             BinaryOperator::LikeAny(escape) => {
@@ -143,23 +147,7 @@ impl<'a> CoreExprArena<'a> {
         like_str: &str,
         escape: Option<&String>,
     ) -> Result<CoreExprId> {
-        let new_like_str = match escape.as_ref() {
-            Some(escape_literal) => {
-                let mut chars = escape_literal.chars();
-                let Some(escape_char) = chars.next() else {
-                    return self.lower_like_escape_expr(span, "like", left, right, escape);
-                };
-
-                if chars.next().is_some() {
-                    return self.lower_like_escape_expr(span, "like", left, right, escape);
-                }
-
-                Cow::Owned(convert_escape_pattern(like_str, escape_char))
-            }
-            None => Cow::Borrowed(like_str),
-        };
-
-        let kind = classify_like_pattern(&new_like_str);
+        let kind = like_pattern_kind(like_str, escape.map(String::as_str));
         if matches!(kind, LikePatternKind::Other) {
             let name =
                 like_op_core_function(op).expect("LIKE operator should have a core function");
@@ -173,10 +161,10 @@ impl<'a> CoreExprArena<'a> {
         Ok(self.like_pattern(span, kind, left_first, left_second))
     }
 
-    /// `left LIKE pattern` for a pattern that `classify_like_pattern` reads
-    /// as no other kind, with `left` lowered once for each comparison of a
+    /// `left LIKE pattern` for a pattern that `like_pattern_kind` reads as
+    /// no other kind, with `left` lowered once for each comparison of a
     /// prefix range.
-    fn like_pattern(
+    pub(super) fn like_pattern(
         &mut self,
         span: Span,
         kind: LikePatternKind,
@@ -200,42 +188,6 @@ impl<'a> CoreExprArena<'a> {
         }
     }
 
-    /// Lower the LIKE of each pattern that a script name resolved to the value
-    /// of, as lowering does that of a literal pattern: the pattern is a literal
-    /// only once its name is resolved.
-    pub(super) fn lower_script_values(&mut self) {
-        for value in std::mem::take(&mut self.script_values) {
-            let CoreExpr::Literal {
-                value: Scalar::String(pattern),
-                ..
-            } = self.get(value)
-            else {
-                continue;
-            };
-            let kind = classify_like_pattern(pattern);
-            if matches!(kind, LikePatternKind::Other) {
-                continue;
-            }
-            let Some((index, span, left)) =
-                self.nodes
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, node)| match node {
-                        CoreExpr::Call {
-                            span,
-                            func_name: "like",
-                            args,
-                        } if args.len() == 2 && args[1] == value => Some((index, *span, args[0])),
-                        _ => None,
-                    })
-            else {
-                continue;
-            };
-            let lowered = self.like_pattern(span, kind, left, left);
-            self.nodes.swap(index, lowered.index);
-        }
-    }
-
     pub(super) fn lower_like_escape_expr(
         &mut self,
         span: Span,
@@ -252,7 +204,22 @@ impl<'a> CoreExprArena<'a> {
     }
 }
 
-enum LikePatternKind {
+/// What the LIKE pattern `like_str` with `escape` lowers to.
+pub(super) fn like_pattern_kind(like_str: &str, escape: Option<&str>) -> LikePatternKind {
+    let like_str = match escape {
+        Some(escape) => {
+            let mut chars = escape.chars();
+            let (Some(escape_char), None) = (chars.next(), chars.next()) else {
+                return LikePatternKind::Other;
+            };
+            Cow::Owned(convert_escape_pattern(like_str, escape_char))
+        }
+        None => Cow::Borrowed(like_str),
+    };
+    classify_like_pattern(&like_str)
+}
+
+pub(super) enum LikePatternKind {
     Percent,
     Const(String),
     PrefixRange(String, String),

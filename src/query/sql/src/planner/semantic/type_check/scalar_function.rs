@@ -270,13 +270,6 @@ where A: TypeCheckAdapter
             }
         }
 
-        if func_name == "get"
-            && let [tuple, key] = args.as_slice()
-            && let Some(result) =
-                self.try_resolve_tuple_get(span, &tuple.scalar, &tuple.data_type, &key.scalar)
-        {
-            return result.map(|pair| self.bind_derived_pair(pair));
-        }
         let result = self.resolve_bound_function_call(span, func_name, vec![], args)?;
         if (func_name == "eq" || func_name == "noteq")
             && Self::compares_variant_with_constant(&result.scalar)

@@ -471,7 +471,6 @@ impl<'a> CoreExprArena<'a> {
                 Ok(value) => {
                     // Later passes see the value where the name was written.
                     self.nodes.swap(id.index, value.index);
-                    self.script_values.push(id);
                     self.resolve_node(resolver, id);
                     return;
                 }

@@ -154,18 +154,6 @@ fn map_access_paths(paths: &VecDeque<(Span, Literal)>) -> Vec<String> {
     paths.iter().map(|(_, path)| path.to_string()).collect()
 }
 
-/// The path of a bracket access that the constant `value` is, as lowering
-/// reads a literal key.
-fn access_path_literal(value: &Scalar) -> Option<Literal> {
-    match value {
-        Scalar::String(name) => Some(Literal::String(name.clone())),
-        Scalar::Number(number) => Some(Literal::UInt64(
-            u64::try_from(number.integer_to_i128()?).ok()?,
-        )),
-        _ => None,
-    }
-}
-
 pub(super) type PartId = u32;
 
 type PartChildren = SmallVec<[PartId; 4]>;
@@ -420,16 +408,6 @@ where A: TypeCheckAdapter
             } => {
                 if func_name.eq_ignore_ascii_case("grouping") {
                     return None;
-                }
-                // A key in brackets lowers to `get` unless it is a literal, as
-                // a script name read as the value is once it is resolved: then
-                // it is the access that the literal is.
-                if func_name.eq_ignore_ascii_case("get")
-                    && let [base, key] = args.as_slice()
-                    && let CoreExpr::Literal { value, .. } = arena.get(*key)
-                    && let Some(path) = access_path_literal(value)
-                {
-                    return Some((NodeTag::MapAccess(vec![path.to_string()]), smallvec![*base]));
                 }
                 (NodeTag::Call(func_name), args.clone())
             }

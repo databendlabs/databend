@@ -40,6 +40,7 @@ use super::CoreExprArena;
 use super::CoreExprArgs;
 use super::CoreExprId;
 use super::TypeChecker;
+use super::core_expr::is_script_name;
 use crate::BaseTableColumn;
 use crate::ColumnBinding;
 use crate::ColumnEntry;
@@ -84,6 +85,9 @@ impl<'a> CoreExprArena<'a> {
                 MapAccessor::DotNumber { key } => Literal::UInt64(*key),
                 MapAccessor::Bracket { key } => {
                     let expr = self.lower_call_expr(current_span, "get", [expr, key.as_ref()])?;
+                    if is_script_name(key) {
+                        self.script_name_calls.push(expr);
+                    }
                     return Ok(if paths.is_empty() {
                         expr
                     } else {
@@ -344,23 +348,17 @@ where A: super::TypeCheckAdapter
                 let last_index = path_ids.len().saturating_sub(1);
                 let mut result_type = data_type;
                 for (index, path_id) in path_ids.into_iter().enumerate() {
-                    let string_result = string_result && index == last_index;
                     let deref!((path_scalar, _)) = self.resolve_core(arena, path_id)?;
-                    let tuple_get = if string_result {
-                        None
+                    let func_name = if string_result && index == last_index {
+                        "get_string"
                     } else {
-                        self.try_resolve_tuple_get(span, &scalar, &result_type, &path_scalar)
+                        "get"
                     };
-                    let func_name = if string_result { "get_string" } else { "get" };
-                    let deref!((next_scalar, next_type)) = match tuple_get {
-                        Some(result) => result?,
-                        None => {
-                            self.resolve_scalar_function_call(span, func_name, vec![], vec![
-                                scalar,
-                                path_scalar,
-                            ])?
-                        }
-                    };
+                    let deref!((next_scalar, next_type)) =
+                        self.resolve_scalar_function_call(span, func_name, vec![], vec![
+                            scalar,
+                            path_scalar,
+                        ])?;
                     scalar = next_scalar;
                     result_type = next_type;
                 }
@@ -734,43 +732,6 @@ where A: super::TypeCheckAdapter
                 FunctionCall::new(span, func_name, vec![], vec![scalar.clone()])?.into()
             }
         })
-    }
-
-    /// `get(tuple, key)` where `key` is a constant index or name, which reads
-    /// a tuple as `tuple[1]` does: a key in brackets is a constant once its
-    /// script name is read as the value, while only a literal index lowers to
-    /// a tuple access.
-    pub(super) fn try_resolve_tuple_get(
-        &mut self,
-        span: Span,
-        tuple: &ScalarExpr,
-        tuple_type: &DataType,
-        key: &ScalarExpr,
-    ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
-        if !matches!(tuple_type.remove_nullable(), DataType::Tuple(_)) {
-            return None;
-        }
-        let ScalarExpr::ConstantExpr(ConstantExpr {
-            span: key_span,
-            value,
-        }) = key
-        else {
-            return None;
-        };
-        let path = match value {
-            Scalar::String(name) => Literal::String(name.clone()),
-            Scalar::Number(number) => {
-                Literal::UInt64(u64::try_from(number.integer_to_i128()?).ok()?)
-            }
-            _ => return None,
-        };
-        Some(self.resolve_map_access_from_scalar(
-            span,
-            span,
-            tuple.clone(),
-            tuple_type.clone(),
-            VecDeque::from([(*key_span, path)]),
-        ))
     }
 
     pub(super) fn resolve_map_access_from_scalar(

@@ -13,10 +13,14 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 
 use databend_common_ast::Span;
+use databend_common_ast::ast::ColumnID;
+use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
+use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::OrderByExpr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -45,6 +49,8 @@ use super::literal::infer_literal_data_type;
 use super::scalar_fold::BoundScalar;
 use super::scalar_rewrite::binary_op_core_function;
 use super::scalar_rewrite::can_lower_binary_op;
+use super::string::LikePatternKind;
+use super::string::like_pattern_kind;
 use super::variant::json_op_core_function;
 use super::with_semantic_span;
 use crate::NameResolutionContext;
@@ -52,6 +58,19 @@ use crate::binder::ExprContext;
 use crate::plans::ScalarExpr;
 use crate::plans::SubqueryComparisonOp;
 use crate::plans::SubqueryType;
+
+/// Whether `expr` is a column reference that the statement of a script writes
+/// for a script name, see `DefinitionScope::mark_script_names`.
+pub(super) fn is_script_name(expr: &Expr) -> bool {
+    matches!(expr, Expr::ColumnRef {
+        column: ColumnRef {
+            database: None,
+            column: ColumnID::Name(ident),
+            ..
+        },
+        ..
+    } if ident.is_script_name())
+}
 
 impl<'a> CoreExprArena<'a> {
     pub(super) fn new(
@@ -98,7 +117,7 @@ impl<'a> CoreExprArena<'a> {
             context_deps: ContextDeps::EMPTY,
             aggregate_function_registry,
             name_resolution_ctx: name_resolution_ctx.clone(),
-            script_values: Vec::new(),
+            script_name_calls: Vec::new(),
         }
     }
 
@@ -508,6 +527,76 @@ impl<'a> CoreExprArena<'a> {
             .map(|arg| self.lower_ast_expr(arg))
             .collect::<Result<_>>()?;
         Ok(self.call(span, func_name, args))
+    }
+
+    /// Lower again, as their literals lower, the calls that script names
+    /// lowered to where a literal lowers to another node and that resolved to
+    /// literal values: a LIKE of a literal pattern lowers to the comparisons
+    /// it is, and a key in brackets to the access it is, so that each is the
+    /// node that `:var` lowers to.
+    /// A call whose name resolves in a clause not resolved yet is kept.
+    pub(super) fn lower_script_values(&mut self) {
+        let calls = std::mem::take(&mut self.script_name_calls);
+        for call in calls {
+            let CoreExpr::Call {
+                span,
+                func_name,
+                args,
+            } = self.get(call)
+            else {
+                continue;
+            };
+            let (span, func_name, [base, key]) = (*span, *func_name, args.as_slice()) else {
+                continue;
+            };
+            let (base, key) = (*base, *key);
+            let CoreExpr::Literal { value, .. } = self.get(key) else {
+                self.script_name_calls.push(call);
+                continue;
+            };
+            let lowered = match (func_name, value) {
+                ("like", Scalar::String(pattern)) => match like_pattern_kind(pattern, None) {
+                    LikePatternKind::Other => continue,
+                    kind => self.like_pattern(span, kind, base, base),
+                },
+                ("get", Scalar::String(name)) => {
+                    let path = Literal::String(name.clone());
+                    self.access(span, base, path)
+                }
+                ("get", Scalar::Number(number)) => {
+                    let Some(index) = number
+                        .integer_to_i128()
+                        .and_then(|index| u64::try_from(index).ok())
+                    else {
+                        continue;
+                    };
+                    self.access(span, base, Literal::UInt64(index))
+                }
+                _ => continue,
+            };
+            self.nodes.swap(call.index, lowered.index);
+        }
+    }
+
+    /// `base[path]`, merged with an access `base` is, as lowering merges
+    /// the paths written in brackets.
+    fn access(&mut self, span: Span, base: CoreExprId, path: Literal) -> CoreExprId {
+        let (expr_span, expr, mut paths) = match self.get(base) {
+            CoreExpr::MapAccess {
+                expr_span,
+                expr,
+                paths,
+                ..
+            } => (*expr_span, *expr, paths.clone()),
+            _ => (span, base, VecDeque::new()),
+        };
+        paths.push_back((span, path));
+        self.alloc(CoreExpr::MapAccess {
+            span,
+            expr_span,
+            expr,
+            paths,
+        })
     }
 
     pub(super) fn call(
