@@ -51,6 +51,23 @@ select_session_id=$(echo $response | jq -r '.session_id')
 echo "Select Query ID: $select_query_id"
 echo "Select Session ID: $select_session_id"
 
+# UDF requests and retries reach resource_usage. The wrong header makes the server reject
+# every request, so one allowed retry means exactly 2 requests and 1 retry.
+response=$(execute_query "select ping(number::string) from numbers(3)")
+udf_query_id=$(echo $response | jq -r '.id')
+echo "UDF Query ID: $udf_query_id"
+
+execute_query_silent "create or replace function history_udf_reject() returns varchar language python handler = 'check_headers' headers = ('X-Authorization' = '321') address = 'http://0.0.0.0:8815'"
+response=$(execute_query "settings (external_server_request_retry_times = 1) select history_udf_reject()")
+if [ "$(echo "$response" | jq -r '.state')" != "Failed" ]; then
+  echo "Rejected UDF query should fail"
+  echo "$response"
+  exit 1
+fi
+udf_retry_query_id=$(echo $response | jq -r '.id')
+echo "UDF Retry Query ID: $udf_retry_query_id"
+execute_query_silent "drop function history_udf_reject"
+
 execute_query_silent "drop user if exists wrong_pass_user"
 
 execute_query_silent "create user wrong_pass_user identified by 'secure_password'"
@@ -69,16 +86,18 @@ done
 # above to cover every runner.
 history_ready=false
 for _ in {1..30}; do
-  history_response=$(execute_query "SELECT (SELECT count(*) FROM system_history.query_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.profile_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.access_history WHERE query_id = '$select_query_id'), (SELECT count(*) FROM system_history.login_history WHERE session_id = '$select_session_id')")
+  history_response=$(execute_query "SELECT (SELECT count(*) FROM system_history.query_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.profile_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.access_history WHERE query_id = '$select_query_id'), (SELECT count(*) FROM system_history.login_history WHERE session_id = '$select_session_id'), (SELECT count(*) FROM system_history.query_history WHERE query_id IN ('$udf_query_id', '$udf_retry_query_id'))")
   if [ "$(echo "$history_response" | jq -r '.state')" = "Succeeded" ]; then
     query_count=$(echo "$history_response" | jq -r '.data[0][0] // 0')
     profile_count=$(echo "$history_response" | jq -r '.data[0][1] // 0')
     access_count=$(echo "$history_response" | jq -r '.data[0][2] // 0')
     login_count=$(echo "$history_response" | jq -r '.data[0][3] // 0')
+    udf_count=$(echo "$history_response" | jq -r '.data[0][4] // 0')
     if [ "$query_count" -eq 1 ] 2>/dev/null \
         && [ "$profile_count" -eq 1 ] 2>/dev/null \
         && [ "$access_count" -eq 1 ] 2>/dev/null \
-        && [ "$login_count" -ge 1 ] 2>/dev/null; then
+        && [ "$login_count" -ge 1 ] 2>/dev/null \
+        && [ "$udf_count" -eq 2 ] 2>/dev/null; then
       history_ready=true
       break
     fi
@@ -99,6 +118,8 @@ export CREATE_VIEW_QUERY_ID="$create_view_query_id"
 export INSERT_QUERY_ID="$insert_query_id"
 export SELECT_QUERY_ID="$select_query_id"
 export SELECT_SESSION_ID="$select_session_id"
+export UDF_QUERY_ID="$udf_query_id"
+export UDF_RETRY_QUERY_ID="$udf_retry_query_id"
 
 echo "Exported environment variables:"
 echo "QUERY_ID='$QUERY_ID'"

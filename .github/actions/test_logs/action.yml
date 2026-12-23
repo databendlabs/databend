@@ -13,6 +13,18 @@ runs:
 
     - uses: ./.github/actions/setup_minio
 
+    # The history table tests record UDF requests and retries.
+    - name: Setup uv
+      uses: astral-sh/setup-uv@v7
+
+    - name: Start UDF Server
+      shell: bash
+      working-directory: tests/udf
+      run: |
+        uv sync
+        uv run python udf_server.py &
+        sleep 2
+
     - name: Run logging Tests
       shell: bash
       run: |

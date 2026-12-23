@@ -527,21 +527,41 @@ pub fn is_transport_error_message(message: &str) -> bool {
         .iter()
         .any(|snippet| lower.contains(snippet))
 }
-pub fn error_kind(message: &str) -> &str {
+
+/// Metric label (`kind`) of an external server error, used by both UDFs and UDTFs.
+///
+/// "Server" is the far end of the Flight connection: the UDF server, or a proxy in front
+/// of it. Failures on the databend-query side (connect, DNS, request timeout) have their
+/// own labels.
+///
+/// - `ServerError`: the far end returned an error status in the result stream (wrapped as
+///   `reported an error`), whatever its text says. The UDF server's own failures, such as
+///   a connection pool timeout or a DNS error of its database, belong here.
+/// - `ConnectionReset`: the far end reset the HTTP/2 stream or the TCP connection.
+/// - `RequestTimeout`: the request exceeded `external_server_request_timeout_secs`. tonic
+///   reports it as `Status::cancelled("Timeout expired")` before the result stream starts,
+///   so it never carries `reported an error`.
+pub fn error_kind(message: &str) -> &'static str {
     let message = message.to_ascii_lowercase();
-    if message.contains("timeout") || message.contains("timedout") {
+    let mentions_timeout = message.contains("timeout")
+        || message.contains("timedout")
+        || message.contains("timed out");
+    if message.contains("reported an error") {
+        "ServerError"
+    } else if mentions_timeout && message.contains("connect,") {
         // Error(Connect, Custom)
-        if message.contains("connect,") {
-            "ConnectTimeout"
-        } else {
-            "RequestTimeout"
-        }
+        "ConnectTimeout"
     } else if message.contains("cannot connect") {
         "ConnectError"
-    } else if message.contains("stream closed because of a broken pipe") {
-        "ServerClosed"
     } else if message.contains("dns error") || message.contains("lookup address") {
         "DnsError"
+    } else if message.contains("stream closed because of a broken pipe") {
+        "ServerClosed"
+    } else if message.contains("reset(") || message.contains("connection reset") {
+        // h2 `Reset(StreamId, Reason, Remote)` or a TCP reset.
+        "ConnectionReset"
+    } else if mentions_timeout {
+        "RequestTimeout"
     } else {
         "Other"
     }
@@ -611,5 +631,49 @@ mod tests {
             message.contains("could not parse"),
             "malformed data hint missing: {message}"
         );
+    }
+
+    #[test]
+    fn error_kind_labels() {
+        let server = |message: &str| {
+            let status = Status::new(Code::Unknown, message);
+            handle_flight_decode_error("f", FlightError::Tonic(Box::new(status))).message()
+        };
+        // Failures inside the UDF server, e.g. of its own database connections, whatever
+        // their text says.
+        for message in [
+            "psycopg_pool.PoolTimeout: no connection",
+            "database connection timeout expired",
+            "cannot connect to database: timed out",
+            "DNS error: lookup failed",
+        ] {
+            assert_eq!(error_kind(&server(message)), "ServerError", "{message}");
+        }
+        // The far end resets the stream or the connection.
+        for message in [
+            "h2 protocol error: Reset(StreamId(1), INTERNAL_ERROR, Remote)",
+            "Connection reset by peer (os error 104)",
+        ] {
+            assert_eq!(error_kind(&server(message)), "ConnectionReset", "{message}");
+        }
+        // Failures of databend-query reaching the UDF server; `inner_do_exchange` converts
+        // the request timeout with `?`.
+        let timeout = ErrorCode::from(Status::cancelled("Timeout expired")).message();
+        for (message, kind) in [
+            (timeout.as_str(), "RequestTimeout"),
+            (
+                "transport error: Error(Connect, Custom { kind: TimedOut })",
+                "ConnectTimeout",
+            ),
+            (
+                "Cannot connect to UDF Server http://udf:8815: dns error",
+                "ConnectError",
+            ),
+            ("failed to lookup address information", "DnsError"),
+            ("stream closed because of a broken pipe", "ServerClosed"),
+            ("something else", "Other"),
+        ] {
+            assert_eq!(error_kind(message), kind, "{message}");
+        }
     }
 }

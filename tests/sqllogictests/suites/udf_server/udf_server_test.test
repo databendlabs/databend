@@ -443,8 +443,15 @@ select success_check_headers();
 ----
 success
 
-statement error
+statement ok
+SET external_server_request_retry_times = 1;
+
+# A failed request reports its shape and the error it was retried on.
+statement error (?s)UDF request 1/1 of this block: 1 rows, .* gave up after 1/1 retries; last retried error: .*Wrong token
 select fail_check_headers();
+
+statement ok
+UNSET external_server_request_retry_times;
 
 statement ok
 DROP TABLE test_wait;

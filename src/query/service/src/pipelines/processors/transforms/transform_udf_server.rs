@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use backon::ExponentialBuilder;
 use backon::Retryable;
@@ -53,9 +54,95 @@ pub struct TransformUdfServer {
     // semaphore is used to control the total number of concurrent threads,
     // avoid the case of too many flight connections caused by the small batch rows.
     semaphore: Arc<Semaphore>,
+    // Size of `semaphore`; reported when a request fails.
+    request_max_threads: usize,
     // key is the server address of udf, value is the endpoint.
     endpoints: BTreeMap<String, Arc<Endpoint>>,
     retry_times: usize,
+}
+
+/// One UDF request and the errors it was retried on, appended to its final error so a
+/// failure shows what was sent.
+struct UdfRequestContext {
+    // 1-based position among the requests split from one data block.
+    index: usize,
+    total: usize,
+    rows: usize,
+    arg_bytes: usize,
+    request_batch_rows: usize,
+    request_max_threads: usize,
+    retry_times: usize,
+    retries: usize,
+    // Abbreviated, so a request waiting for its next retry keeps a bounded error.
+    last_retried_error: Option<String>,
+}
+
+// Long enough for a server error's summary and the end of a traceback.
+const RETRIED_ERROR_HEAD_CHARS: usize = 200;
+const RETRIED_ERROR_TAIL_CHARS: usize = 300;
+
+impl UdfRequestContext {
+    fn record_retry(&mut self, err: &ErrorCode) {
+        self.retries += 1;
+        self.last_retried_error = Some(abbreviate(
+            &err.message(),
+            RETRIED_ERROR_HEAD_CHARS,
+            RETRIED_ERROR_TAIL_CHARS,
+        ));
+    }
+
+    fn describe(&self, elapsed: Duration, err: &ErrorCode) -> String {
+        let retries = if retry_on(err) {
+            format!(
+                "gave up after {}/{} retries",
+                self.retries, self.retry_times
+            )
+        } else {
+            format!(
+                "this error is not retried (earlier retries: {})",
+                self.retries
+            )
+        };
+        let last_error = (self.last_retried_error.as_ref())
+            .map(|err| format!("; last retried error: {err}"))
+            .unwrap_or_default();
+        format!(
+            "UDF request {}/{} of this block: {} rows, {} bytes of arguments, failed after {:.3}s \
+             (external_server_request_batch_rows={}, external_server_request_max_threads={}); \
+             {retries}{last_error}",
+            self.index,
+            self.total,
+            self.rows,
+            self.arg_bytes,
+            elapsed.as_secs_f64(),
+            self.request_batch_rows,
+            self.request_max_threads,
+        )
+    }
+}
+
+/// Keeps the first `head` and last `tail` chars of `text`.
+fn abbreviate(text: &str, head: usize, tail: usize) -> String {
+    let chars = text.chars().count();
+    if chars <= head + tail {
+        return text.to_string();
+    }
+    let byte_at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    format!(
+        "{} ... {}",
+        &text[..byte_at(head)],
+        &text[byte_at(chars - tail)..]
+    )
+}
+
+/// In-memory size of the argument columns of one request.
+fn arg_bytes(block: &DataBlock, arg_indices: &[usize]) -> usize {
+    arg_indices
+        .iter()
+        // `gc` counts only the rows of this slice, not the whole string buffers it
+        // shares with the source block.
+        .map(|i| block.get_by_offset(*i).memory_size_with_options(true))
+        .sum()
 }
 
 impl TransformUdfServer {
@@ -99,6 +186,7 @@ impl TransformUdfServer {
         let settings = ctx.get_settings();
         let connect_timeout = settings.get_external_server_connect_timeout_secs()?;
         let request_batch_rows = settings.get_external_server_request_batch_rows()? as usize;
+        let request_max_threads = settings.get_external_server_request_max_threads()? as usize;
         let retry_times = settings.get_external_server_request_retry_times()? as usize;
         // A received physical plan must also obey this executor's operator config.
         for func in &funcs {
@@ -114,6 +202,7 @@ impl TransformUdfServer {
             connect_timeout,
             request_batch_rows,
             semaphore,
+            request_max_threads,
             endpoints,
             retry_times,
         })
@@ -215,9 +304,22 @@ impl AsyncTransform for TransformUdfServer {
         for func in self.funcs.iter() {
             let server_addr = func.udf_type.as_server().unwrap();
             let endpoint = self.endpoints.get(server_addr).unwrap();
+            let total = batch_blocks.len();
             let tasks: Vec<_> = batch_blocks
                 .into_iter()
-                .map(|mini_batch| {
+                .enumerate()
+                .map(|(index, mini_batch)| {
+                    let mut request = UdfRequestContext {
+                        index: index + 1,
+                        total,
+                        rows: mini_batch.num_rows(),
+                        arg_bytes: arg_bytes(&mini_batch, &func.arg_indices),
+                        request_batch_rows: self.request_batch_rows,
+                        request_max_threads: self.request_max_threads,
+                        retry_times: self.retry_times,
+                        retries: 0,
+                        last_retried_error: None,
+                    };
                     databend_common_base::runtime::spawn({
                         let ctx = self.ctx.clone();
                         let user_api = self.user_api.clone();
@@ -246,14 +348,32 @@ impl AsyncTransform for TransformUdfServer {
                             .with_max_delay(Duration::from_secs(30))
                             .with_max_times(self.retry_times);
 
-                        f.retry(backoff).when(retry_on).notify(move |err, dur| {
-                            Profile::record_usize_profile(
-                                ProfileStatisticsName::ExternalServerRetryCount,
-                                1,
-                            );
-                            record_retry_external(name.clone(), error_kind(&err.message()));
-                            log::warn!("Retry udf error: {:?} after {:?}", err.message(), dur);
-                        })
+                        async move {
+                            let started = Instant::now();
+                            let result = f
+                                .retry(backoff)
+                                .when(retry_on)
+                                .notify(|err, dur| {
+                                    Profile::record_usize_profile(
+                                        ProfileStatisticsName::ExternalServerRetryCount,
+                                        1,
+                                    );
+                                    record_retry_external(name.clone(), error_kind(&err.message()));
+                                    log::warn!(
+                                        "Retry udf error: {:?} after {:?}",
+                                        err.message(),
+                                        dur
+                                    );
+                                    request.record_retry(err);
+                                })
+                                .await;
+                            result.map_err(|err| {
+                                // Classify the server's error before the context is appended.
+                                record_error_external(name, error_kind(&err.message()));
+                                let context = request.describe(started.elapsed(), &err);
+                                err.add_message_back(context)
+                            })
+                        }
                     })
                 })
                 .collect();
@@ -262,16 +382,67 @@ impl AsyncTransform for TransformUdfServer {
             batch_blocks = task_results
                 .into_iter()
                 .map(|b| b.unwrap())
-                .map(|b| match b {
-                    Ok(b) => Ok(b),
-                    Err(err) => {
-                        record_error_external(func.name.clone(), error_kind(&err.message()));
-                        Err(err)
-                    }
-                })
                 .collect::<Result<Vec<_>>>()?;
         }
         data_block = DataBlock::concat(&batch_blocks)?;
         Ok(data_block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::StringType;
+
+    use super::*;
+
+    #[test]
+    fn describe_reports_request_shape_and_retries() {
+        let mut request = UdfRequestContext {
+            index: 2,
+            total: 3,
+            rows: 8,
+            arg_bytes: 5_000_000,
+            request_batch_rows: 8,
+            request_max_threads: 256,
+            retry_times: 3,
+            retries: 0,
+            last_retried_error: None,
+        };
+        let server_error = ErrorCode::UDFDataError("PoolTimeout");
+        request.record_retry(&server_error);
+
+        // A transport error is not retried.
+        let transport_error = ErrorCode::UDFDataError("h2 protocol error");
+        assert_eq!(
+            request.describe(Duration::from_millis(5_400), &transport_error),
+            "UDF request 2/3 of this block: 8 rows, 5000000 bytes of arguments, failed after \
+             5.400s (external_server_request_batch_rows=8, external_server_request_max_threads=256); \
+             this error is not retried (earlier retries: 1); last retried error: PoolTimeout"
+        );
+
+        request.record_retry(&server_error);
+        request.record_retry(&server_error);
+        let text = request.describe(Duration::ZERO, &server_error);
+        assert!(
+            text.ends_with("; gave up after 3/3 retries; last retried error: PoolTimeout"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn abbreviate_keeps_head_and_tail_chars() {
+        assert_eq!(abbreviate("abcd", 2, 2), "abcd");
+        assert_eq!(abbreviate("abcde", 2, 2), "ab ... de");
+        assert_eq!(abbreviate("连接池超时了啊", 2, 2), "连接 ... 了啊");
+    }
+
+    #[test]
+    fn arg_bytes_count_only_the_rows_of_a_slice() {
+        let rows: Vec<String> = (0..1_000).map(|i| format!("{i:0>100}")).collect();
+        let slice = DataBlock::new_from_columns(vec![StringType::from_data(rows)]).slice(0..8);
+
+        // 8 rows of 100 bytes plus a 16-byte view each, not the whole 100 KB buffer.
+        assert_eq!(arg_bytes(&slice, &[0]), 8 * (100 + 16));
     }
 }
