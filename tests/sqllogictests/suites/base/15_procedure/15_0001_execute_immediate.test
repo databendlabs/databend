@@ -661,6 +661,17 @@ BEGIN
 END;
 $$;
 
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_capture(array_sum(array_transform([1], z -> x + z))) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+615
+
 statement ok
 DROP FUNCTION f_script_capture;
 

@@ -934,6 +934,8 @@ where A: super::TypeCheckAdapter
                 let mut arg = arg.clone();
                 arg.walk_mut(&mut CallerScriptVarRefs {
                     script_value: &|column| self.script_value_here(column),
+                    name_resolution_ctx: self.object_names(),
+                    lambda_params: Vec::new(),
                 })?;
                 let arg = match target_type {
                     Some(target_type) => Expr::Cast {
@@ -1668,6 +1670,8 @@ impl SqlUdfParameterSubstitution<'_> {
 /// before the argument moves into the body, whose scopes name other things.
 struct CallerScriptVarRefs<'a> {
     script_value: &'a dyn Fn(&ColumnRef) -> Option<Expr>,
+    name_resolution_ctx: &'a NameResolutionContext,
+    lambda_params: Vec<String>,
 }
 
 impl AstVisitorMut for CallerScriptVarRefs<'_> {
@@ -1679,6 +1683,10 @@ impl AstVisitorMut for CallerScriptVarRefs<'_> {
             Expr::ColumnRef { column, .. } => {
                 if let ColumnID::Name(ident) = &column.column
                     && ident.is_script_var_ref()
+                    && !(column.table.is_none()
+                        && self
+                            .lambda_params
+                            .contains(&normalize_identifier(ident, self.name_resolution_ctx).name))
                     && let Some(value) = (self.script_value)(column)
                 {
                     *expr = value;
@@ -1689,6 +1697,16 @@ impl AstVisitorMut for CallerScriptVarRefs<'_> {
                 for arg in &mut func.args {
                     arg.walk_mut(self)?;
                 }
+                let (LambdaArgument::Lambda(lambda) | LambdaArgument::Ambiguous(lambda)) =
+                    func.lambda.as_mut().unwrap();
+                let depth = self.lambda_params.len();
+                self.lambda_params.extend(
+                    self.name_resolution_ctx
+                        .normalize_lambda_params(&lambda.params),
+                );
+                let result = lambda.expr.walk_mut(self);
+                self.lambda_params.truncate(depth);
+                result?;
                 Ok(VisitControl::SkipChildren)
             }
             // `nextval` takes a sequence name.
