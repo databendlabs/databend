@@ -33,6 +33,7 @@ use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_pipeline_transforms::processors::AsyncAccumulatingTransform;
@@ -376,6 +377,9 @@ impl TableMutationAggregator {
             .transpose()
             .expect("table cluster keys should be valid")
             .unwrap_or_default();
+        let func_ctx = ctx
+            .get_function_context()
+            .expect("the query context should provide a function context");
         let write_segment_ctx = WriteSegmentCtx {
             dal: table.get_operator(),
             location_gen: table.meta_location_generator().clone(),
@@ -384,6 +388,7 @@ impl TableMutationAggregator {
             partition_key_count: table.partition_key_count(),
             partition_key_id: table.partition_key_id(),
             cluster_key_exprs: Arc::from(cluster_key_exprs),
+            func_ctx,
             schema: table.schema(),
             file_owner: table.file_owner(),
             kind,
@@ -1153,6 +1158,8 @@ struct WriteSegmentCtx {
     partition_key_count: usize,
     partition_key_id: Option<u32>,
     cluster_key_exprs: Arc<[Expr<usize>]>,
+    /// Evaluates the cluster keys when a summary's cluster stats are rebuilt, like the writes.
+    func_ctx: FunctionContext,
     schema: TableSchemaRef,
     file_owner: Arc<TableFileOwner>,
     kind: MutationKind,
@@ -1189,6 +1196,7 @@ impl WriteSegmentCtx {
             let prepared_exprs =
                 prepare_cluster_key_exprs(&self.cluster_key_exprs, self.schema.as_ref());
             new_summary.cluster_stats = Some(cluster_stats_from_col_stats(
+                &self.func_ctx,
                 &prepared_exprs,
                 &new_summary.col_stats,
                 new_summary.row_count,
