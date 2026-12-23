@@ -705,6 +705,15 @@ $$;
 ----
 103
 
+query error `x` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 7;
+    LET y := (SELECT f_script_subquery_arg((SELECT x WHERE x = 7)) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+
 statement ok
 DROP FUNCTION f_script_subquery_arg;
 

@@ -1700,24 +1700,32 @@ impl AstVisitorMut for CallerScriptVarRefs<'_> {
     }
 
     fn visit_query(&mut self, query: &mut Query) -> Result<VisitControl> {
-        Ok(match names_nothing_itself(query) {
+        Ok(match is_plain_select(query) {
             true => VisitControl::Continue,
             false => VisitControl::SkipChildren,
         })
     }
 }
 
-/// No FROM, CTE or SELECT alias, so all its names come from outer scopes.
-fn names_nothing_itself(query: &Query) -> bool {
+/// `SELECT expr` alone, whose names all come from outer scopes.
+fn is_plain_select(query: &Query) -> bool {
     let SetExpr::Select(select) = &query.body else {
         return false;
     };
     query.with.is_none()
+        && query.order_by.is_empty()
+        && query.limit.is_empty()
+        && query.offset.is_none()
         && select.from.is_empty()
-        && select
-            .select_list
-            .iter()
-            .all(|target| matches!(target, SelectTarget::AliasedExpr { alias: None, .. }))
+        && select.selection.is_none()
+        && select.group_by.is_none()
+        && select.having.is_none()
+        && select.window_list.is_none()
+        && select.qualify.is_none()
+        && matches!(select.select_list.as_slice(), [SelectTarget::AliasedExpr {
+            alias: None,
+            ..
+        }])
 }
 
 /// Finds the first unqualified name of an expression that is free in it and
