@@ -249,6 +249,42 @@ fn test_project_schema_from_tuple() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A field of a NULL tuple is NULL, so a projected field of a nullable tuple is nullable.
+#[test]
+fn test_inner_project_of_nullable_tuple() {
+    let int = TableDataType::Number(NumberDataType::Int32);
+    let inner = TableDataType::Tuple {
+        fields_name: vec!["b".to_string()],
+        fields_type: vec![int.clone()],
+    };
+    let outer = TableDataType::Tuple {
+        fields_name: vec!["a".to_string(), "c".to_string()],
+        fields_type: vec![inner.wrap_nullable(), int.clone()],
+    };
+    let schema = TableSchema::new(vec![
+        TableField::new("v", outer.wrap_nullable()),
+        TableField::new("w", outer),
+    ]);
+    let path_indices = BTreeMap::from([
+        (0, vec![0, 0, 0]),
+        (1, vec![0, 1]),
+        (2, vec![1, 0, 0]),
+        (3, vec![1, 1]),
+    ]);
+    let types = schema
+        .inner_project(&path_indices)
+        .fields()
+        .iter()
+        .map(|field| (field.name().clone(), field.data_type().clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(types, vec![
+        ("v:a:b".to_string(), int.wrap_nullable()),
+        ("v:c".to_string(), int.wrap_nullable()),
+        ("w:a:b".to_string(), int.wrap_nullable()),
+        ("w:c".to_string(), int),
+    ]);
+}
+
 #[test]
 fn test_schema_from_simple_type() -> anyhow::Result<()> {
     let field1 = TableField::new("a", TableDataType::Number(NumberDataType::UInt64));

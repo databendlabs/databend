@@ -617,6 +617,8 @@ impl Metadata {
                     None,
                 );
 
+                // A field of a NULL tuple is NULL, as `TableSchema::inner_project` reads it.
+                let nullable = field.data_type().is_nullable();
                 let mut inner_column_id = field.column_id;
                 for (index, (inner_field_name, inner_field_type)) in
                     fields_name.iter().zip(fields_type.iter()).enumerate()
@@ -629,11 +631,13 @@ impl Metadata {
                         field.name(),
                         display_tuple_field_name(inner_field_name)
                     );
-                    let inner_field = TableField::new_from_column_id(
-                        &inner_name,
-                        inner_field_type.clone(),
-                        inner_column_id,
-                    );
+                    let inner_type = if nullable {
+                        inner_field_type.wrap_nullable()
+                    } else {
+                        inner_field_type.clone()
+                    };
+                    let inner_field =
+                        TableField::new_from_column_id(&inner_name, inner_type, inner_column_id);
                     inner_column_id += inner_field_type.num_leaf_columns() as u32;
                     fields.push_front((inner_indices, inner_field));
                 }
