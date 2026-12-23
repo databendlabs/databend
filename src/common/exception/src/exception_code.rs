@@ -74,6 +74,7 @@ build_exceptions! {
     // SQLSTATE names (https://www.postgresql.org/docs/current/errcodes-appendix.html):
     // 00000  Successful completion
     // 08000  Connection exception
+    // 08007  Transaction resolution unknown
     // 21000  Cardinality violation
     // 22000  Data exception
     // 22003  Numeric value out of range
@@ -177,7 +178,7 @@ build_exceptions! {
     /// Cannot connect to node
     CannotConnectNode(1038, "58000"),
 
-    // Session and Query Errors [1041-1044, 1053, 1127]
+    // Session and Query Errors [1041-1044, 1053, 1127, 1136]
     /// Too many connections for user
     TooManyUserConnections(1041, "53000"),
     /// The session was terminated, for example by SQL `KILL CONNECTION`.
@@ -192,6 +193,9 @@ build_exceptions! {
     UnknownSession(1053, "42704"),
     /// Query not found
     UnknownQuery(1127, "55000"),
+    /// The result of an earlier HTTP query submission could not be recovered.
+    /// Not 40003 (statement completion unknown): class 40 invites a retry.
+    QuerySubmissionOutcomeUnknown(1136, "08007"),
 
     // External Query Stops [1150-1169]
     // is_abort() uses this range and also recognizes the legacy 1042 and 1043.
@@ -348,8 +352,6 @@ build_exceptions! {
     UnclusteredTable(1118, "55000"),
     /// Unmatch mask policy return type
     UnmatchMaskPolicyReturnType(1121, "22000"),
-    /// Empty share endpoint config
-    EmptyShareEndpointConfig(1130),
     /// Unknown row policy
     UnknownRowAccessPolicy(1131, "42704"),
     /// Alter Table error
@@ -695,13 +697,11 @@ build_exceptions! {
     /// Storage other error
     StorageOther(4000, "58000"),
 
-    // Dictionary Errors [3113-3115]
+    // Dictionary Errors [3113-3114]
     /// Dictionary already exists
     DictionaryAlreadyExists(3113, "42000"),
     /// Unknown dictionary
     UnknownDictionary(3114, "42704"),
-    /// Dictionary source error
-    DictionarySourceError(3115, "HV000"),
 
     // Workload Management Errors [3140-3143]
     /// Invalid workload
@@ -843,7 +843,7 @@ mod tests {
             .filter_map(|&(code, state)| state.starts_with("08").then_some(code))
             .collect();
         connection_codes.sort_unstable();
-        assert_eq!(connection_codes, [1042, 5110, 5111, 5113]);
+        assert_eq!(connection_codes, [1042, 1136, 5110, 5111, 5113]);
     }
 
     #[test]

@@ -1,0 +1,106 @@
+# Snowflake spellings of COPY and CSV file format options.
+
+statement ok
+create or replace stage sf_opts_stage
+
+statement ok
+create or replace table sf_opts_src (id int, name string null)
+
+statement ok
+insert into sf_opts_src values (1, 'a')
+
+statement ok
+create or replace table sf_opts_raw (c1 string null, c2 string null)
+
+statement ok
+create or replace table sf_opts (id int, name string null)
+
+# HEADER = TRUE writes the column names, even when it precedes FILE_FORMAT.
+statement ok
+copy into @sf_opts_stage/hdr/ from sf_opts_src HEADER = TRUE FILE_FORMAT = (TYPE = CSV)
+
+statement ok
+copy into sf_opts_raw from @sf_opts_stage/hdr/ file_format = (type = csv)
+
+query TT
+select c1, c2 from sf_opts_raw order by c1
+----
+1 a
+id name
+
+# NULL_IF = ('<str>') sets the NULL spelling of CSV.
+statement ok
+copy into @sf_opts_stage/nul/ from (select 1, 'NULL' union all select 2, 'x') file_format = (type = csv)
+
+statement ok
+copy into sf_opts from @sf_opts_stage/nul/ file_format = (type = csv NULL_IF = ('NULL'))
+
+query IT
+select id, name from sf_opts order by id
+----
+1 NULL
+2 x
+
+statement error 2004
+copy into sf_opts from @sf_opts_stage/nul/ file_format = (type = csv NULL_IF = ('NULL', 'null')) force = true
+
+# FIELD_OPTIONALLY_ENCLOSED_BY is the quote character.
+statement ok
+truncate table sf_opts
+
+statement ok
+copy into @sf_opts_stage/quote/ from (select 1, 'a,b') file_format = (type = csv quote = '''')
+
+statement ok
+copy into sf_opts from @sf_opts_stage/quote/ file_format = (type = csv FIELD_OPTIONALLY_ENCLOSED_BY = '''')
+
+query IT
+select id, name from sf_opts
+----
+1 a,b
+
+# EMPTY_FIELD_AS_NULL = { TRUE | FALSE }.
+statement ok
+copy into @sf_opts_stage/empty/ from (select 1, null::string) file_format = (type = csv null_display = '')
+
+statement ok
+truncate table sf_opts
+
+statement ok
+copy into sf_opts from @sf_opts_stage/empty/ file_format = (type = csv EMPTY_FIELD_AS_NULL = TRUE)
+
+statement ok
+copy into sf_opts from @sf_opts_stage/empty/ file_format = (type = csv EMPTY_FIELD_AS_NULL = FALSE) force = true
+
+query IB
+select id, name is null from sf_opts order by name nulls first
+----
+1 1
+1 0
+
+# MATCH_BY_COLUMN_NAME is COLUMN_MATCH_MODE.
+statement ok
+copy into @sf_opts_stage/pq/ from (select 'z' as NAME, 7 as ID) file_format = (type = parquet)
+
+statement ok
+truncate table sf_opts
+
+statement ok
+copy into sf_opts from @sf_opts_stage/pq/ file_format = (type = parquet) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE
+
+query IT
+select id, name from sf_opts
+----
+7 z
+
+statement ok
+drop table sf_opts
+
+statement ok
+drop table sf_opts_raw
+
+statement ok
+drop table sf_opts_src
+
+statement ok
+drop stage sf_opts_stage

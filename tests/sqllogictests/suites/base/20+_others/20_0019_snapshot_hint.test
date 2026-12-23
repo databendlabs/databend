@@ -11,11 +11,11 @@ statement ok
 set enable_last_snapshot_location_hint = 0;
 
 statement ok
-create or replace table t (c int) 'fs:///tmp/snapshot_hint_disabled/' as select * from numbers(1);
+create or replace table t (c int) 's3://testbucket/snapshot_hint_disabled/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') as select * from numbers(1);
 
 # create a stage that points to the same location of table `t`
 statement ok
-create or replace stage hint_stage url='fs:///tmp/snapshot_hint_disabled/';
+create or replace stage hint_stage url='s3://testbucket/snapshot_hint_disabled/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 
 # Table created with CTAS, should have no snapshot hint file

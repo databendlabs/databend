@@ -912,6 +912,7 @@ impl Compiler {
 
         impl VisitorMut for QuoteVisitor<'_> {
             type Error = ErrorCode;
+            type Break = ();
 
             fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
                 self.compiler.rewrite_sql_hole_expr(expr)?;
@@ -1107,6 +1108,7 @@ impl Compiler {
 
         impl VisitorMut for QuoteVisitor<'_> {
             type Error = ErrorCode;
+            type Break = ();
 
             fn visit_query(&mut self, _query: &mut Query) -> Result<VisitControl> {
                 self.query_depth += 1;

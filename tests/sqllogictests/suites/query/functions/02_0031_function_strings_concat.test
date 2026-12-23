@@ -33,3 +33,33 @@ NULL
 NULL
 NULL
 
+
+# Rows that select another CASE branch skip the concat, and keep row alignment and NULLs.
+query IT
+SELECT id, CASE WHEN enabled THEN CONCAT('p-', s) ELSE 'other' END
+FROM (VALUES
+    (0, TRUE,  'a'),
+    (1, FALSE, 'b'),
+    (2, TRUE,  NULL),
+    (3, FALSE, NULL),
+    (4, TRUE,  'e')
+) AS t(id, enabled, s)
+ORDER BY id
+----
+0 p-a
+1 other
+2 NULL
+3 other
+4 p-e
+
+query IT
+SELECT number, CASE WHEN number % 3 = 1 THEN repeat('x', 3) || to_varchar(number) END
+FROM numbers(6)
+ORDER BY number
+----
+0 NULL
+1 xxx1
+2 NULL
+3 NULL
+4 xxx4
+5 NULL

@@ -36,13 +36,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::Scalar;
-use databend_common_license::license::Feature;
-use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_common_users::UserApiProvider;
-use databend_common_users::security_policy_cache::PolicyType;
-use databend_common_users::security_policy_cache::RawPolicyDef;
-use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
-use databend_enterprise_data_mask_feature::get_datamask_handler;
 use itertools::Itertools;
 
 use super::AggregateInfo;
@@ -50,6 +43,7 @@ use super::grouped_select::SelectItemForms;
 use super::grouped_select::SelectItems;
 use super::select_clauses::SelectClauses;
 use super::select_clauses::SelectItemSource;
+use crate::AstPool;
 use crate::ColumnEntry;
 use crate::NameResolutionContext;
 use crate::Symbol;
@@ -59,7 +53,6 @@ use crate::binder::AliasLookup;
 use crate::binder::AliasTable;
 use crate::binder::ExprContext;
 use crate::binder::Visibility;
-use crate::binder::missing_masking_policy_hint;
 use crate::binder::select::SelectItem;
 use crate::binder::select::SelectList;
 use crate::binder::window::WindowInfo;
@@ -70,6 +63,7 @@ use crate::planner::binder::Binder;
 use crate::planner::binder::ColumnBinding;
 use crate::planner::binder::SelectClauseExprs;
 use crate::planner::binder::scalar::ScalarBinder;
+use crate::planner::semantic::column_masking_policy;
 use crate::planner::semantic::compare_table_name;
 use crate::planner::semantic::normalize_identifier;
 use crate::plans::BoundColumnRef;
@@ -83,6 +77,9 @@ use crate::plans::VisitorMut as _;
 struct RemoveIdentifierQuote;
 
 impl VisitorMut for RemoveIdentifierQuote {
+    type Error = !;
+    type Break = ();
+
     fn visit_identifier(&mut self, ident: &mut Identifier) -> std::result::Result<VisitControl, !> {
         if !ident.is_hole() && !ident.is_variable() {
             ident.quote = None;
@@ -90,6 +87,14 @@ impl VisitorMut for RemoveIdentifierQuote {
         }
         Ok(VisitControl::Continue)
     }
+}
+
+/// A column that `*` expands to: its name, the expression it binds to, which
+/// is not the column itself for a computed or masked column, and the column.
+pub(super) struct StarColumn {
+    pub(super) alias: String,
+    pub(super) scalar: ScalarExpr,
+    pub(super) column: Symbol,
 }
 
 pub struct SelectInfo {
@@ -243,6 +248,24 @@ impl Binder {
         // equals the input of a key without being bound to it, e.g. a
         // constant, is evaluated after the aggregate and keeps its type.
         let column_binding = match &item.scalar {
+            // A masked column that an item reads as it is is the result of a
+            // policy, which may be a parameter of it, read unmasked, see
+            // `TypeChecker::apply_masking_policy`. The output is a column of
+            // its own: with the symbol of the base column, a query over this
+            // one would mask it again.
+            ScalarExpr::BoundColumnRef(column_ref)
+                if column_masking_policy(
+                    &self.metadata.read(),
+                    self.dialect,
+                    column_ref.column.index,
+                )
+                .is_some() =>
+            {
+                self.create_derived_column_binding(
+                    item.alias.clone(),
+                    item.scalar.data_type().into_owned(),
+                )
+            }
             ScalarExpr::BoundColumnRef(column_ref) => {
                 let mut column_binding = column_ref.column.clone();
                 // A virtual column explicitly projected by the SELECT list must be visible.
@@ -340,13 +363,15 @@ impl Binder {
     /// [`Self::bind_select_list`].
     pub fn normalize_select_list<'a>(
         &mut self,
+        ast_pool: &'a AstPool,
         input_context: &mut BindContext,
         select_list: &'a [SelectTarget],
     ) -> Result<SelectList<'a>> {
-        let clauses = self.lower_select_clauses(input_context, SelectClauses {
+        let mut clauses = self.lower_select_clauses(ast_pool, input_context, SelectClauses {
             select_list,
             ..Default::default()
         })?;
+        self.resolve_select_names(input_context, &mut clauses, &HashSet::new(), false);
         let mut forms = SelectItemForms::new(&clauses);
         self.bind_select_list(input_context, &clauses, &mut forms)
     }
@@ -370,21 +395,20 @@ impl Binder {
         let mut pre_group = SelectItems::new(clauses, forms);
         let select_item_keys = input_context.aggregate_info.select_item_keys().to_vec();
         let mut output = SelectList::default();
-        // The bound items before the current one by position, and the
-        // positions of those whose aliases later items see, so that an alias
-        // resolves to the pre-aggregate form of its item where needed.
+        // The bound items before the current one by position, whose aliases
+        // later expression items see, so that an alias resolves to the
+        // pre-aggregate form of its item where needed.
         let mut prev_items = Vec::with_capacity(clauses.len());
-        let mut prev_expr_positions = Vec::new();
 
         for position in 0..clauses.len() {
             let item = clauses.item(position);
             // An item that GROUP BY refers to by position or alias is the key.
             let is_key = select_item_keys.contains(&position);
             let scalar = match &item.source {
-                SelectItemSource::Star(scalar) if grouped => {
-                    bind_grouped_star_item(input_context, scalar, is_key)?
+                SelectItemSource::Star { scalar, column } if grouped => {
+                    bind_grouped_star_item(input_context, scalar, *column, is_key)?
                 }
-                SelectItemSource::Star(scalar) => scalar.clone(),
+                SelectItemSource::Star { scalar, .. } => scalar.clone(),
                 SelectItemSource::Expr { expr, .. } => {
                     let key = is_key
                         .then(|| pre_group.bound_form(position))
@@ -408,7 +432,7 @@ impl Binder {
                             self.metadata.clone(),
                             AliasLookup::new(
                                 AliasTable::Bound(&prev_items),
-                                Some(&prev_expr_positions),
+                                Some(clauses.expr_items_before(position)),
                             ),
                             false,
                         )?;
@@ -419,9 +443,6 @@ impl Binder {
             };
 
             prev_items.push((item.alias.clone(), scalar.clone()));
-            if matches!(item.source, SelectItemSource::Expr { .. }) {
-                prev_expr_positions.push(position);
-            }
             output.items.push(SelectItem {
                 select_target: clauses.target(position),
                 scalar,
@@ -431,13 +452,12 @@ impl Binder {
         Ok(output)
     }
 
-    fn build_select_item<'a>(
+    fn build_star_column(
         &self,
         span: Span,
         input_context: &BindContext,
-        select_target: &'a SelectTarget,
         column_binding: ColumnBinding,
-    ) -> Result<SelectItem<'a>> {
+    ) -> Result<StarColumn> {
         let scalar = match column_binding.virtual_expr {
             Some(virtual_expr) => {
                 let mut input_context = input_context.clone();
@@ -452,53 +472,58 @@ impl Binder {
                 let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
                 let expr = parse_expr(&sql_tokens, self.dialect)?;
 
-                let (scalar, _) = scalar_binder.bind(&expr)?;
-                scalar
+                let resolved = scalar_binder.bind(&expr)?;
+                crate::binder::widen_virtual_expr_to_declared_type(
+                    resolved,
+                    &column_binding.data_type,
+                )
+                .0
             }
             None => {
-                // Check if column has masking policy
-                // Use the new direct masking policy application method to avoid re-binding issues
-                if LicenseManagerSwitch::instance()
-                    .check_enterprise_enabled(self.ctx.get_license_key(), Feature::DataMask)
-                    .is_ok()
-                {
-                    if let Some(masked_scalar) =
-                        self.apply_masking_policy_directly(&column_binding, input_context)?
+                let policy = {
+                    let metadata = self.metadata.read();
+                    column_masking_policy(&metadata, self.dialect, column_binding.index)
+                };
+                let mut scalar = ScalarExpr::BoundColumnRef(BoundColumnRef {
+                    span,
+                    column: column_binding.clone(),
+                });
+                // A masked column is masked as a column written by name is, see
+                // `TypeChecker::apply_masking_policy`.
+                if let Some(policy) = policy {
+                    let mut input_context = input_context.clone();
+                    let mut type_checker = TypeChecker::try_create(
+                        &mut input_context,
+                        self.ctx.clone(),
+                        &self.name_resolution_ctx,
+                        self.metadata.clone(),
+                        &[],
+                        false,
+                    )?;
+                    if let Some(masked) =
+                        type_checker.apply_masking_policy(&column_binding, policy)?
                     {
-                        // Column has masking policy and it was successfully applied
-                        masked_scalar
-                    } else {
-                        // No masking policy or failed to apply - return simple BoundColumnRef
-                        ScalarExpr::BoundColumnRef(BoundColumnRef {
-                            span,
-                            column: column_binding.clone(),
-                        })
+                        scalar = masked.0;
                     }
-                } else {
-                    // License check failed - no masking policy support
-                    ScalarExpr::BoundColumnRef(BoundColumnRef {
-                        span,
-                        column: column_binding.clone(),
-                    })
                 }
+                scalar
             }
         };
 
-        Ok(SelectItem {
-            select_target,
-            scalar,
+        Ok(StarColumn {
             alias: column_binding.column_name,
+            scalar,
+            column: column_binding.index,
         })
     }
 
-    pub(super) fn resolve_star_columns<'a>(
+    pub(super) fn resolve_star_columns(
         &self,
         span: Span,
         input_context: &BindContext,
-        select_target: &'a SelectTarget,
         names: &[Indirection],
         column_filter: &Option<ColumnFilter>,
-        output: &mut SelectList<'a>,
+        output: &mut Vec<StarColumn>,
     ) -> Result<()> {
         let excludes = column_filter.as_ref().and_then(|c| c.get_excludes());
         let mut to_exclude_columns = HashSet::new();
@@ -586,13 +611,7 @@ impl Binder {
                 column_ids.push(column_binding.index);
                 column_names.push(column_binding.column_name.clone())
             } else {
-                let item = self.build_select_item(
-                    span,
-                    input_context,
-                    select_target,
-                    column_binding.clone(),
-                )?;
-                output.items.push(item);
+                output.push(self.build_star_column(span, input_context, column_binding.clone())?);
                 adds += 1;
             }
         }
@@ -678,13 +697,11 @@ impl Binder {
                         .iter()
                         .filter(|x| new_column_idx.contains(&x.index))
                     {
-                        let item = self.build_select_item(
+                        output.push(self.build_star_column(
                             span,
                             input_context,
-                            select_target,
                             column_binding.clone(),
-                        )?;
-                        output.items.push(item);
+                        )?);
                     }
                 }
                 new_expr => {
@@ -702,178 +719,6 @@ impl Binder {
         }
 
         Ok(())
-    }
-
-    /// Apply masking policy to a column binding directly without re-binding by name
-    /// This method uses the column_binding's table_index and metadata to construct
-    /// masked expressions, avoiding name resolution issues in complex queries (PIVOT, Stream, etc.)
-    fn apply_masking_policy_directly(
-        &self,
-        column_binding: &ColumnBinding,
-        bind_context: &BindContext,
-    ) -> Result<Option<ScalarExpr>> {
-        // Only proceed if license check passes
-        if LicenseManagerSwitch::instance()
-            .check_enterprise_enabled(self.ctx.get_license_key(), Feature::DataMask)
-            .is_err()
-        {
-            return Ok(None);
-        }
-
-        // Need table_index to access metadata
-        let table_index = match column_binding.table_index {
-            Some(idx) => idx,
-            None => return Ok(None),
-        };
-
-        // Extract masking policy information from metadata
-        let policy_data = {
-            let metadata = self.metadata.read();
-            let table_entry = metadata.table(table_index);
-            let table_ref = table_entry.table();
-            let table_schema = table_ref.schema();
-            let table_info_ref = table_ref.get_table_info();
-
-            // Find the field by name to get column_id
-            let field = table_schema
-                .fields()
-                .iter()
-                .find(|f| f.name == column_binding.column_name);
-
-            match field {
-                Some(field) => table_info_ref
-                    .meta
-                    .column_mask_policy_columns_ids
-                    .get(&field.column_id)
-                    .map(|policy_info| {
-                        (
-                            policy_info.policy_id,
-                            policy_info.columns_ids.clone(),
-                            table_schema,
-                            column_binding.database_name.clone(),
-                            column_binding.table_name.clone(),
-                            missing_masking_policy_hint(
-                                self.dialect,
-                                table_entry.database(),
-                                table_entry.name(),
-                                &column_binding.column_name,
-                                policy_info.policy_id,
-                            ),
-                        )
-                    }),
-                None => None,
-            }
-        };
-
-        // If no masking policy, return None
-        let (policy_id, using_columns, table_schema, database, table, missing_policy_hint) =
-            match policy_data {
-                Some(data) => data,
-                None => return Ok(None),
-            };
-
-        // Fetch the masking policy via cache (sync fast path, async fallback)
-        let tenant = self.ctx.get_tenant();
-        let cache = SecurityPolicyCacheManager::instance();
-        let meta_api = UserApiProvider::instance().get_meta_store_client();
-        let tenant_clone = tenant.clone();
-
-        let cached = cache.get_cached_or_load_sync(
-            PolicyType::DataMask,
-            &tenant,
-            policy_id,
-            || async move {
-                let handler = get_datamask_handler();
-                let seq_v = handler
-                    .get_data_mask_by_id(meta_api, &tenant_clone, policy_id)
-                    .await?;
-                let meta = seq_v.data;
-                Ok(RawPolicyDef {
-                    body: meta.body,
-                    args: meta.args,
-                })
-            },
-        ).map_err(|err| {
-            let policy_missing = err.code() == ErrorCode::UNKNOWN_MASK_POLICY;
-            let err = ErrorCode::UnknownMaskPolicy(format!(
-                "Failed to load masking policy (id: {}) for column '{}': {}. Query denied to prevent potential data leakage. Please verify the policy still exists and meta service is available",
-                policy_id, column_binding.column_name, err
-            ));
-            if policy_missing {
-                err.add_message_back(&missing_policy_hint)
-            } else {
-                err
-            }
-        })?;
-
-        // Create parameter mapping: each parameter maps to a column reference
-        // The key insight: use Expr::ColumnRef with full path (database.table.column)
-        // This ensures TypeChecker can resolve the columns even in complex queries
-        let args_map: HashMap<_, _> = cached
-            .args
-            .iter()
-            .enumerate()
-            .map(|(param_idx, (param_name, _))| {
-                let column_id = using_columns.get(param_idx).ok_or_else(|| {
-                    ErrorCode::Internal(format!(
-                        "Masking policy metadata is corrupted: policy requires {} parameters, \
-                         but only {} columns are configured in USING clause.",
-                        cached.args.len(),
-                        using_columns.len()
-                    ))
-                })?;
-
-                let field_name = table_schema
-                    .fields()
-                    .iter()
-                    .find(|f| f.column_id == *column_id)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_else(|| format!("column_{}", column_id));
-
-                let column_ref = Expr::ColumnRef {
-                    span: None,
-                    column: ColumnRef {
-                        database: database
-                            .as_ref()
-                            .map(|d| Identifier::from_name(None, d.clone())),
-                        table: table
-                            .as_ref()
-                            .map(|t| Identifier::from_name(None, t.clone())),
-                        column: ColumnID::Name(Identifier::from_name(None, field_name)),
-                    },
-                };
-
-                Ok((param_name.as_str(), column_ref))
-            })
-            .collect::<Result<_>>()?;
-
-        // Replace parameters in the masking policy expression
-        let replaced_expr =
-            TypeChecker::<()>::clone_expr_with_replacement(&cached.expr, |nest_expr| {
-                // Parameter names are already normalized to lowercase at policy creation
-                if let Expr::ColumnRef { column, .. } = nest_expr
-                    && let Some(arg) = args_map.get(column.column.name().to_lowercase().as_str())
-                {
-                    Ok(Some(arg.clone()))
-                } else {
-                    Ok(None)
-                }
-            })?;
-
-        // Now resolve the replaced expression using TypeChecker
-        // IMPORTANT: Use the provided bind_context which has all the necessary column information
-        let mut bind_ctx = bind_context.clone();
-        let mut type_checker = TypeChecker::try_create(
-            &mut bind_ctx,
-            self.ctx.clone(),
-            &self.name_resolution_ctx,
-            self.metadata.clone(),
-            &[],
-            false, // forbid_udf
-        )?;
-
-        let (scalar, _data_type) = *type_checker.resolve(&replaced_expr)?;
-        Ok(Some(scalar))
     }
 }
 
@@ -912,32 +757,42 @@ pub(super) fn select_item_name(
     }
 }
 
-/// Bind a column expanded from `*` in a grouped SELECT. It is built without
-/// the type checker, which matches the other items to keys: a key, or a
-/// column whose expression is a key, binds to the key output, and any other
-/// column must be a key output.
+/// Bind a column expanded from `*` in a grouped SELECT, the column `column`
+/// bound to `scalar`. It is built without the type checker, which matches the
+/// other items to keys: a key binds to the key output, as does a column that
+/// is a key of grouping sets, or whose expression is an ordinary key, and any
+/// other column must be a key output.
 fn bind_grouped_star_item(
     input_context: &BindContext,
     scalar: &ScalarExpr,
+    column: Symbol,
     is_key: bool,
 ) -> Result<ScalarExpr> {
     let mut scalar = scalar.clone();
-    if (is_key || !scalar.used_columns().is_empty())
-        && let Some(column) = input_context
-            .aggregate_info
-            .lookup_grouping_key_output(&scalar)
-    {
+    let aggregate_info = &input_context.aggregate_info;
+    let key_identities = input_context
+        .grouping_key_scope
+        .as_ref()
+        .and_then(|scope| scope.key_identities.as_ref());
+    let output = if is_key {
+        aggregate_info.lookup_grouping_key_output(&scalar)
+    } else if let Some(identities) = key_identities {
+        identities
+            .column_key(column)
+            .and_then(|key| aggregate_info.grouping_key_output(key))
+    } else {
+        None
+    };
+    if let Some(column) = output {
         scalar = BoundColumnRef {
             span: scalar.span(),
             column,
         }
         .into();
     }
+    let used_columns = scalar.used_columns();
     if let Some(column) = input_context.columns.iter().find(|column| {
-        scalar.used_columns().contains(&column.index)
-            && !input_context
-                .aggregate_info
-                .is_grouping_key_output(column.index)
+        used_columns.contains(&column.index) && !aggregate_info.is_grouping_key_output(column.index)
     }) {
         return Err(ErrorCode::SemanticError(format!(
             "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",

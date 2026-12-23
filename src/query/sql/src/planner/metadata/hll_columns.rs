@@ -129,7 +129,9 @@ impl ApproxDistinctColumns {
             }
             ApproxDistinctColumns::Specify(cols) => {
                 for col in cols {
-                    let field_index = source_schema.index_of(col)?;
+                    let Ok(field_index) = source_schema.index_of(col) else {
+                        continue;
+                    };
                     let field = source_schema.fields[field_index].clone();
                     let data_type = field.data_type();
                     if !verify_type(data_type) {

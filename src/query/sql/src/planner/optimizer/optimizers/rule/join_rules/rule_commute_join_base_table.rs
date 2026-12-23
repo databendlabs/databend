@@ -16,8 +16,12 @@ use std::sync::Arc;
 
 use databend_common_exception::Result;
 
+use super::rule_commute_join::keep_merge_preserved_source_build;
+use crate::ColumnSet;
+use crate::IndexType;
 use crate::optimizer::ir::Matcher;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::StatContext;
 use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
@@ -37,12 +41,20 @@ fn contains_recursive_cte(expr: &SExpr) -> bool {
 pub struct RuleCommuteJoinBaseTable {
     id: RuleID,
     matchers: Vec<Matcher>,
+    stat_context: Option<StatContext>,
+    parent_required: Option<ColumnSet>,
+    merge_target_table_index: Option<IndexType>,
+    max_memory_usage: u64,
 }
 
 impl RuleCommuteJoinBaseTable {
     pub fn new() -> Self {
         Self {
             id: RuleID::CommuteJoinBaseTable,
+            stat_context: None,
+            parent_required: None,
+            merge_target_table_index: None,
+            max_memory_usage: 0,
 
             // LogicalJoin
             // | \
@@ -53,6 +65,41 @@ impl RuleCommuteJoinBaseTable {
             }],
         }
     }
+
+    pub fn new_with_context(
+        stat_context: StatContext,
+        parent_required: Option<ColumnSet>,
+        merge_target_table_index: Option<IndexType>,
+        max_memory_usage: u64,
+    ) -> Self {
+        Self {
+            stat_context: Some(stat_context),
+            parent_required,
+            merge_target_table_index,
+            max_memory_usage,
+            ..Self::new()
+        }
+    }
+
+    fn should_skip_merge_commute(
+        &self,
+        join: &Join,
+        left_child: &SExpr,
+        right_child: &SExpr,
+    ) -> Result<bool> {
+        let Some(stat_context) = &self.stat_context else {
+            return Ok(false);
+        };
+        keep_merge_preserved_source_build(
+            join,
+            left_child,
+            right_child,
+            stat_context,
+            self.parent_required.as_ref(),
+            self.merge_target_table_index,
+            self.max_memory_usage,
+        )
+    }
 }
 
 impl Rule for RuleCommuteJoinBaseTable {
@@ -61,7 +108,9 @@ impl Rule for RuleCommuteJoinBaseTable {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let mut join: Join = s_expr.plan().clone().try_into()?;
+        let RelOperator::Join(join) = s_expr.plan() else {
+            return Ok(());
+        };
         let left_child = s_expr.child(0)?;
         let right_child = s_expr.child(1)?;
 
@@ -73,6 +122,10 @@ impl Rule for RuleCommuteJoinBaseTable {
 
         // Skip if the children are not base tables.
         if left_child.plan.rel_op() == RelOp::Join || right_child.plan.rel_op() == RelOp::Join {
+            return Ok(());
+        }
+
+        if self.should_skip_merge_commute(join, left_child, right_child)? {
             return Ok(());
         }
 
@@ -88,10 +141,10 @@ impl Rule for RuleCommuteJoinBaseTable {
             | JoinType::LeftAnti
             | JoinType::RightAnti
             | JoinType::LeftMark => {
+                let mut join = join.clone();
                 // Swap the join conditions side
                 for condition in join.equi_conditions.iter_mut() {
-                    (condition.left, condition.right) =
-                        (condition.right.clone(), condition.left.clone());
+                    std::mem::swap(&mut condition.left, &mut condition.right);
                 }
                 join.join_type = join.join_type.opposite();
                 // Runtime filters are built from the old build side.
@@ -99,8 +152,8 @@ impl Rule for RuleCommuteJoinBaseTable {
                 join.single_to_inner = join.single_to_inner.map(|join_type| join_type.opposite());
                 let mut result = SExpr::create_binary(
                     Arc::new(join.into()),
-                    Arc::new(right_child.clone()),
-                    Arc::new(left_child.clone()),
+                    s_expr.right_child_arc(),
+                    s_expr.left_child_arc(),
                 );
 
                 // Disable the following rules for the generated expression

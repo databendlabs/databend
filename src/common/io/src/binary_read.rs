@@ -13,15 +13,12 @@
 // limitations under the License.
 
 use std::io;
-use std::mem::MaybeUninit;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use micromarshal::Unmarshal;
 
 use crate::stat_buffer::StatBuffer;
-
-const MAX_STACK_BUFFER_LEN: usize = 1024;
 
 pub trait BinaryRead {
     fn read_scalar<V>(&mut self) -> Result<V>
@@ -31,7 +28,6 @@ pub trait BinaryRead {
     where V: Unmarshal<V> + StatBuffer;
 
     fn read_string(&mut self) -> Result<String>;
-    fn skip_string(&mut self) -> Result<()>;
     fn read_uvarint(&mut self) -> Result<u64>;
 
     // in place read
@@ -83,25 +79,6 @@ where T: io::Read
         let mut buffer = vec![0_u8; str_len];
         self.read_exact(buffer.as_mut())?;
         Ok(String::from_utf8(buffer)?)
-    }
-
-    fn skip_string(&mut self) -> Result<()> {
-        let str_len = self.read_uvarint()? as usize;
-
-        if str_len <= MAX_STACK_BUFFER_LEN {
-            unsafe {
-                let mut buffer: [MaybeUninit<u8>; MAX_STACK_BUFFER_LEN] =
-                    MaybeUninit::uninit().assume_init();
-                self.read_exact(
-                    &mut *(&mut buffer[..str_len] as *mut [MaybeUninit<u8>] as *mut [u8]),
-                )?;
-            }
-        } else {
-            let mut buffer = vec![0_u8; str_len];
-            self.read_exact(buffer.as_mut())?;
-        }
-
-        Ok(())
     }
 
     fn read_uvarint(&mut self) -> Result<u64> {

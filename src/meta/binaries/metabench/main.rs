@@ -79,6 +79,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::time::sleep;
 
+mod ddl;
+
 struct BenchStats {
     total: AtomicU64,
     success: AtomicU64,
@@ -236,6 +238,7 @@ struct Config {
     /// "create_tables:{"db_size":1000,"meta_size":600}": after ":" is a json config string;
     /// "batch_create_tables": bulk-load, one txn writes the records of `batch` tables;
     /// "batch_create_tables:{"batch":1000,"db_size":1000,"meta_size":600}";
+    /// "ddl:{\"mode\":\"database\",\"tenant\":\"bench\",\"namespace\":\"run1\"}": measure distinct DDL by operation;
     /// "get_table": single get_table() rpc;
     /// "table_copy_file": upsert table with copy file.
     /// "table_copy_file:{"file_cnt":100}": upsert table with 100 copy files. After ":" is a json config string
@@ -290,6 +293,10 @@ async fn main() -> anyhow::Result<()> {
         .map(|_| create_remote_meta_store(&config.grpc_api_address, &client_config))
         .collect::<anyhow::Result<Vec<_>>>()?;
     println!("effective client_pool_size: {}", client_pool_size);
+
+    if let Some(params) = config.rpc.strip_prefix("ddl:") {
+        return ddl::run(&config, clients, serde_json::from_str(params)?).await;
+    }
 
     let start = Instant::now();
     let deadline = if config.run_secs > 0 {

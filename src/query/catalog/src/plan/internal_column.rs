@@ -302,10 +302,7 @@ impl InternalColumn {
             ),
             InternalColumnType::BaseRowId => {
                 let (uuid, offsets) = base_row_id_components(meta, num_rows)?;
-                let base_row_ids = offsets
-                    .map(|offset| format!("{uuid}{offset:06x}"))
-                    .collect();
-                StringType::from_data(base_row_ids).into()
+                StringType::from_data(offsets.map(|offset| format!("{uuid}{offset:06x}"))).into()
             }
             InternalColumnType::BaseBlockIds => {
                 assert!(meta.base_block_ids.is_some());

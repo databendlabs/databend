@@ -40,6 +40,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use log::debug;
 use log::info;
 use opendal::Operator;
@@ -49,6 +50,7 @@ use super::plan::VirtualColumnRefreshPartInfo;
 use crate::BlockReadResult;
 use crate::FuseStorageFormat;
 use crate::io::BlockReader;
+use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnBuilder;
 use crate::io::VirtualColumnState;
 use crate::io::WriteSettings;
@@ -56,7 +58,6 @@ use crate::io::write_data;
 use crate::operations::BlockMetaIndex;
 use crate::operations::MutationLogEntry;
 use crate::operations::MutationLogs;
-use crate::operations::ensure_legacy_block;
 
 const VIRTUAL_COLUMN_PROGRESS_LOG_STEP: usize = 10;
 
@@ -105,6 +106,8 @@ pub(super) fn build_virtual_column_state(
     segment_idx: usize,
     write_settings: &WriteSettings,
     block_location: &Location,
+    location_generator: &TableMetaLocationGenerator,
+    table_meta_timestamps: Option<TableMetaTimestamps>,
     block: DataBlock,
 ) -> Result<VirtualColumnState> {
     let mut vc_builder = match segment_layouts.get(&segment_idx) {
@@ -115,7 +118,12 @@ pub(super) fn build_virtual_column_state(
     };
     vc_builder.add_block(&block)?;
     drop(block);
-    vc_builder.finalize(write_settings, block_location)
+    vc_builder.finalize_for_table(
+        write_settings,
+        block_location,
+        location_generator,
+        table_meta_timestamps,
+    )
 }
 
 /// Writes non-empty serialized `_vb_v2` Parquet bytes to object storage,
@@ -176,7 +184,6 @@ impl PrefetchAsyncSource for VirtualColumnRefreshSource {
             return Ok(None);
         };
         let part = VirtualColumnRefreshPartInfo::from_part(&part)?;
-        ensure_legacy_block(&part.block_meta, "virtual column refresh")?;
 
         let meta = if let Some(block) = self
             .presampled_blocks
@@ -212,9 +219,12 @@ pub struct BuildVirtualColumnTransform {
     write_settings: WriteSettings,
     builder_template: VirtualColumnBuilder,
     segment_layouts: Arc<HashMap<usize, Arc<VirtualColumnLayout>>>,
+    location_generator: TableMetaLocationGenerator,
+    table_meta_timestamps: Option<TableMetaTimestamps>,
 }
 
 impl BuildVirtualColumnTransform {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         ctx: Arc<dyn TableContext>,
         block_reader: Arc<BlockReader>,
@@ -222,6 +232,8 @@ impl BuildVirtualColumnTransform {
         write_settings: WriteSettings,
         builder_template: VirtualColumnBuilder,
         segment_layouts: Arc<HashMap<usize, Arc<VirtualColumnLayout>>>,
+        location_generator: TableMetaLocationGenerator,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
     ) -> Self {
         Self {
             scan_progress: ctx.get_scan_progress(),
@@ -230,6 +242,8 @@ impl BuildVirtualColumnTransform {
             write_settings,
             builder_template,
             segment_layouts,
+            location_generator,
+            table_meta_timestamps,
         }
     }
 }
@@ -271,6 +285,8 @@ impl BlockMetaTransform<VirtualColumnRefreshInput> for BuildVirtualColumnTransfo
             index.segment_idx,
             &self.write_settings,
             &block_meta.location,
+            &self.location_generator,
+            self.table_meta_timestamps,
             block,
         )?;
         Ok(vec![DataBlock::empty_with_meta(Box::new(
@@ -328,17 +344,22 @@ impl AsyncTransform for WriteVirtualColumnTransform {
             );
         }
 
-        let entry = MutationLogEntry::ReplacedBlock {
-            index: built.index,
-            block_meta: Arc::new(ExtendedBlockMeta {
-                block_meta: Arc::unwrap_or_clone(built.block_meta),
-                draft_virtual_block_meta: Some(draft_virtual_block_meta),
-                column_hlls: None,
-                column_top_n: None,
-            }),
-        };
+        let mut entries = Vec::new();
+        if !(draft_virtual_block_meta.is_authoritative_empty()
+            && built.block_meta.has_authoritative_empty_virtual_paths())
+        {
+            entries.push(MutationLogEntry::ReplacedBlock {
+                index: built.index,
+                block_meta: Arc::new(ExtendedBlockMeta {
+                    block_meta: Arc::unwrap_or_clone(built.block_meta),
+                    draft_virtual_block_meta: Some(draft_virtual_block_meta),
+                    column_hlls: None,
+                    column_top_n: None,
+                }),
+            });
+        }
         Ok(DataBlock::from(MutationLogs {
-            entries: vec![entry],
+            entries,
             ..Default::default()
         }))
     }
@@ -387,18 +408,26 @@ mod tests {
             jb(r#"{"hot":1,"cold":"x"}"#),
             jb(r#"{"hot":2}"#),
         ])]);
+        let clone_location_generator = TableMetaLocationGenerator::new("1/200".to_string());
         let state = build_virtual_column_state(
             &template,
             &layouts,
             0,
             &write_settings,
-            &("1/b/b0.parquet".to_string(), 0),
+            &("1/100/_b/b0.parquet".to_string(), 0),
+            &clone_location_generator,
+            None,
             block,
         )?;
         let draft = write_virtual_column_sidecar(&operator, state).await?;
         let vc = draft.virtual_columns.unwrap();
         assert_eq!(vc.virtual_column_metas.len(), 1);
         assert_eq!(vc.virtual_column_metas[0].name, "cold");
+        assert!(
+            vc.virtual_location.0.starts_with("1/200/_vb_v2/"),
+            "clone refresh must write under clone prefix, got {}",
+            vc.virtual_location.0
+        );
         let stored = operator.read(&vc.virtual_location.0).await?;
         assert_eq!(stored.len() as u64, vc.virtual_column_size);
 
@@ -410,12 +439,86 @@ mod tests {
             &layouts,
             99,
             &write_settings,
-            &("1/b/b1.parquet".to_string(), 0),
+            &("1/100/_b/b1.parquet".to_string(), 0),
+            &clone_location_generator,
+            None,
             scalar_block,
         )?;
         assert!(empty_state.data.is_empty());
         let empty_draft = write_virtual_column_sidecar(&operator, empty_state).await?;
         assert!(empty_draft.virtual_columns.is_none());
+        assert!(empty_draft.is_authoritative_empty());
+
+        // 3. `WriteVirtualColumnTransform` stamps unsampled `S0` pathless blocks once
+        //    and suppresses no-op `ReplacedBlock` mutations on already-`S1` blocks.
+        let s0_bm = Arc::new(BlockMeta::new(
+            1,
+            1,
+            1,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            ("1/100/_b/s0.parquet".to_string(), 0),
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            databend_storages_common_table_meta::meta::Compression::Lz4,
+            None,
+        ));
+        let mut s1_raw = (*s0_bm).clone();
+        s1_raw.location = ("1/100/_b/s1.parquet".to_string(), 0);
+        s1_raw.virtual_path_statistics = Some(HashMap::new());
+        let s1_bm = Arc::new(s1_raw);
+
+        let mk_empty_state = |loc: &Location| {
+            build_virtual_column_state(
+                &template,
+                &layouts,
+                99,
+                &write_settings,
+                loc,
+                &clone_location_generator,
+                None,
+                DataBlock::new_from_columns(vec![VariantType::from_data(vec![jb("[1,2]")])]),
+            )
+        };
+        let mut writer =
+            WriteVirtualColumnTransform::create(operator, Arc::new(AtomicUsize::new(0)), 2);
+
+        let s0_out = writer
+            .transform(DataBlock::empty_with_meta(Box::new(
+                BuiltVirtualColumnSidecar {
+                    index: BlockMetaIndex {
+                        segment_idx: 0,
+                        block_idx: 0,
+                    },
+                    block_meta: s0_bm.clone(),
+                    state: mk_empty_state(&s0_bm.location)?,
+                },
+            )))
+            .await?;
+        assert_eq!(MutationLogs::try_from(s0_out)?.entries.len(), 1);
+
+        let s1_out = writer
+            .transform(DataBlock::empty_with_meta(Box::new(
+                BuiltVirtualColumnSidecar {
+                    index: BlockMetaIndex {
+                        segment_idx: 0,
+                        block_idx: 1,
+                    },
+                    block_meta: s1_bm.clone(),
+                    state: mk_empty_state(&s1_bm.location)?,
+                },
+            )))
+            .await?;
+        assert!(MutationLogs::try_from(s1_out)?.entries.is_empty());
         Ok(())
     }
 }

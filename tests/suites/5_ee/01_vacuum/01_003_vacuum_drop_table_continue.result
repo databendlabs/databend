@@ -1,5 +1,5 @@
 >>>> create or replace database test_vacuum_drop_table_continue
->>>> create table test_vacuum_drop_table_continue.a(c int) 'fs:///tmp/test_vacuum_drop_table_continue/'
+>>>> create table test_vacuum_drop_table_continue.a(c int) 's3://vacuum-drop-table-continue/' connection=(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='http://127.0.0.1:9900')
 >>>> create table test_vacuum_drop_table_continue.b(c int)
 >>>> create table test_vacuum_drop_table_continue.c(c int)
 >>>> create table test_vacuum_drop_table_continue.d(c int)

@@ -284,6 +284,18 @@ fn test_shared_store_counts_events() {
 fn test_counters_are_scraped() {
     for backend in Backend::ALL {
         let manager = Arc::new(manager(&backend.config(MEMORY), MEMORY, false));
+        // An empty reclaim does not inflate the reclaim counter.
+        manager.shrink_for_pressure(&|| false);
+        let empty_text = scrape(CacheMetricsCollector::of(manager.clone()));
+        let empty_reclaims = sample(&empty_text, "cache_memory_reclaim_count_total", "");
+        match backend {
+            Backend::Legacy => assert_eq!(empty_reclaims, None),
+            Backend::Shared => assert_eq!(empty_reclaims, Some(0)),
+        }
+
+        manager
+            .cache::<segment::Info>()
+            .put("a", segment::Info::sample(1));
         manager.shrink_for_pressure(&|| false);
         let text = scrape(CacheMetricsCollector::of(manager.clone()));
         let row = manager

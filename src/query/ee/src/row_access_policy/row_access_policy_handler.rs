@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_exception::Result;
 use databend_common_meta_api::RowAccessPolicyApi;
 use databend_common_meta_app::KeyUnknownBuilder;
@@ -29,8 +28,8 @@ use databend_common_meta_app::row_access_policy::row_access_policy_name_ident::R
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_app::tenant_key::errors::ExistError;
 use databend_common_meta_store::MetaStore;
-use databend_enterprise_row_access_policy_feature::row_access_policy_handler::RowAccessPolicyHandler;
-use databend_enterprise_row_access_policy_feature::row_access_policy_handler::RowAccessPolicyHandlerWrapper;
+use databend_enterprise_features::row_access_policy::RowAccessPolicyHandler;
+use databend_enterprise_features::row_access_policy::set_row_access_policy_handler;
 use databend_meta_client::types::MetaError;
 use databend_meta_client::types::SeqV;
 
@@ -101,9 +100,7 @@ impl RowAccessPolicyHandler for RealRowAccessPolicyHandler {
 
 impl RealRowAccessPolicyHandler {
     pub fn init() -> Result<()> {
-        let rm = RealRowAccessPolicyHandler {};
-        let wrapper = RowAccessPolicyHandlerWrapper::new(Box::new(rm));
-        GlobalInstance::set(Arc::new(wrapper));
+        set_row_access_policy_handler(Arc::new(RealRowAccessPolicyHandler {}));
         Ok(())
     }
 }

@@ -18,6 +18,7 @@ use databend_common_base::tls::TlsPolicy;
 use databend_common_base::tls::install_crypto_provider;
 use databend_common_config::Config;
 use databend_common_config::InnerConfig;
+use databend_common_config::RetiredCliArgs;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_version::DATABEND_COMMIT_VERSION;
@@ -42,6 +43,9 @@ pub struct Cmd {
 
     #[clap(flatten)]
     pub config: Config,
+
+    #[clap(flatten)]
+    pub retired: RetiredCliArgs,
 }
 
 impl Cmd {
@@ -55,8 +59,11 @@ impl Cmd {
         let Cmd {
             config,
             config_file,
+            retired,
             ..
         } = self;
+
+        retired.warn_if_present();
 
         let config = config.merge(&config_file).map_err(|e| {
             ErrorCode::Internal(format!(

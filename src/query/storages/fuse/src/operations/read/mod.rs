@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod block_format;
 pub mod condition_cache;
 mod fuse_rows_fetcher;
 pub mod fuse_source;
@@ -25,6 +24,7 @@ mod read_data_transform;
 mod read_state;
 pub(crate) mod runtime_filter_wait;
 pub mod top_n_boundary_cache;
+mod two_phase_rf;
 
 mod block_partition_meta;
 mod data_source_with_meta;

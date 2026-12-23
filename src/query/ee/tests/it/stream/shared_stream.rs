@@ -23,7 +23,6 @@ use databend_common_expression::types::NumberScalar;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::TableNameIdent;
-use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_store::LocalMetaService;
 use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
@@ -36,6 +35,7 @@ use databend_query::sessions::Session;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::sessions::TableContextTableFactory;
 use databend_query::stream::ReadDataBlockStream;
+use databend_query::test_kits::MockS3;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_command;
 use databend_query::test_kits::execute_query;
@@ -43,16 +43,17 @@ use databend_storages_common_table_meta::table::OPT_KEY_SOURCE_DATABASE_ID;
 use databend_storages_common_table_meta::table::OPT_KEY_SOURCE_SHARED_DATABASE_ID;
 use futures::TryStreamExt;
 
+// Statement futures are large in debug builds. Box them so that a test awaiting many statements
+// fits in the default test thread stack.
 pub(super) async fn command(session: &Arc<Session>, sql: &str) -> Result<()> {
-    execute_command(session.create_query_context(&BUILD_INFO).await?, sql).await
+    let ctx = session.create_query_context(&BUILD_INFO).await?;
+    Box::pin(execute_command(ctx, sql)).await
 }
 
 pub(super) async fn rows(session: &Arc<Session>, sql: &str) -> Result<usize> {
+    let ctx = session.create_query_context(&BUILD_INFO).await?;
     let blocks: Vec<DataBlock> =
-        execute_query(session.create_query_context(&BUILD_INFO).await?, sql)
-            .await?
-            .try_collect()
-            .await?;
+        Box::pin(async move { execute_query(ctx, sql).await?.try_collect().await }).await?;
     Ok(blocks.iter().map(DataBlock::num_rows).sum())
 }
 
@@ -68,10 +69,14 @@ pub(super) async fn setup() -> anyhow::Result<(TestFixture, Arc<Session>, LocalM
         .common
         .internal_enable_sandbox_tenant = true;
     let fixture = TestFixture::setup_with_custom(setup).await?;
+    let connection_sql = format!(
+        "CREATE CONNECTION share_conn {}",
+        MockS3::instance().connection_sql()
+    );
     for sql in [
         "CREATE DATABASE provider",
         "CREATE TABLE provider.t(a INT)",
-        "CREATE CONNECTION share_conn STORAGE_TYPE = 'fs'",
+        connection_sql.as_str(),
         "CREATE SHARE s CONNECTION = share_conn",
         "GRANT USAGE ON DATABASE provider TO SHARE s",
         "GRANT SELECT ON TABLE provider.t TO SHARE s",
@@ -579,10 +584,11 @@ async fn test_shared_stream_transaction_snapshot_and_source_changes() -> anyhow:
 async fn test_shared_stream_transaction_provider_storage() -> anyhow::Result<()> {
     let (fixture, consumer, _meta) = setup().await?;
     // This root is separate from the fixture's default storage used by the consumer.
-    let provider_root = tempfile::tempdir()?;
-    let storage = StorageParams::Fs(StorageFsConfig {
-        root: provider_root.path().to_str().unwrap().to_string(),
-    });
+    let storage = MockS3::instance().storage_params();
+    let StorageParams::S3(provider) = &storage else {
+        unreachable!("the test storage is S3")
+    };
+    let provider_root = provider.root.clone();
     let ctx = fixture.new_query_ctx().await?;
     let catalog = ctx.get_catalog("default").await?;
     let template = catalog
@@ -635,7 +641,7 @@ async fn test_shared_stream_transaction_provider_storage() -> anyhow::Result<()>
     let Some(ScalarRef::String(create_sql)) = block.get_by_offset(1).index(0) else {
         panic!("SHOW CREATE TABLE must return the table definition");
     };
-    assert!(!create_sql.contains(provider_root.path().to_str().unwrap()));
+    assert!(!create_sql.contains(provider_root.as_str()));
     let blocks: Vec<DataBlock> = execute_query(
         consumer.create_query_context(&BUILD_INFO).await?,
         "SELECT is_external, storage_param FROM system.tables WHERE database = 'shared' AND name = 'external'",

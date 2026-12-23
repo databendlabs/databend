@@ -1,0 +1,399 @@
+# Parallel streaming inverted index merge on the default range + lineage gather RECLUSTER FINAL
+# path: interleaved text and JSON inverted indexes, positions, BM25 fieldnorms, fast-field ranges,
+# partial index rebuild, wide multi-page streaming, schema evolution + computed keys, and clean
+# RECLUSTER_LINEAGE_FALLBACK cancellation on timezone-shifted cluster keys.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0058_range_idx_merge
+
+statement ok
+CREATE DATABASE db_09_0058_range_idx_merge
+
+statement ok
+USE db_09_0058_range_idx_merge
+
+statement ok
+SET max_threads = 4
+
+statement ok
+SET enable_range_recluster = 1
+
+statement ok
+SET enable_recluster_inverted_index_merge = 1
+
+# 1. Text + JSON inverted indexes across 240 interleaved overlapping blocks.
+statement ok
+CREATE TABLE indexed(
+    k int,
+    content string,
+    attrs variant,
+    inverted index text_idx(content),
+    inverted index attrs_idx(attrs)
+) CLUSTER BY(k) row_per_block=100 block_per_segment=2
+
+statement ok
+INSERT INTO indexed SELECT number*4, concat('word',to_string(number*4),' common phrase'), parse_json(concat('{"id":', to_string(number*4), ',"kind":"a"}')) FROM numbers(6000)
+
+statement ok
+INSERT INTO indexed SELECT number*4+1, concat('word',to_string(number*4+1),' common phrase'), parse_json(concat('{"id":', to_string(number*4+1), ',"kind":"b"}')) FROM numbers(6000)
+
+statement ok
+INSERT INTO indexed SELECT number*4+2, concat('word',to_string(number*4+2),' common phrase'), parse_json(concat('{"id":', to_string(number*4+2), ',"kind":"c"}')) FROM numbers(6000)
+
+statement ok
+INSERT INTO indexed SELECT number*4+3, concat('word',to_string(number*4+3),' common phrase'), parse_json(concat('{"id":', to_string(number*4+3), ',"kind":"d"}')) FROM numbers(6000)
+
+statement ok
+ALTER TABLE indexed RECLUSTER FINAL
+
+query III
+SELECT count(), count(DISTINCT k), sum(k) FROM indexed WHERE match(content, 'common')
+----
+24000 24000 287988000
+
+query I
+SELECT k FROM indexed WHERE match(content, 'word12345')
+----
+12345
+
+query I
+SELECT count() FROM indexed WHERE match(content, '"common phrase"')
+----
+24000
+
+query I
+SELECT count() FROM indexed WHERE match(content, 'missingword')
+----
+0
+
+# BM25 scoring relies on merged fieldnorms and total_num_tokens.
+query II
+SELECT k, (score() > 0)::INT FROM indexed WHERE match(content, 'word12345') ORDER BY score() DESC, k LIMIT 1
+----
+12345 1
+
+# JSON inverted index terms and fast-field range queries.
+query II
+SELECT count(), sum(k) FROM indexed WHERE query('attrs.kind:b')
+----
+6000 71994000
+
+query I
+SELECT k FROM indexed WHERE query('attrs.id:12345')
+----
+12345
+
+query II
+SELECT count(), sum(k) FROM indexed WHERE query('attrs.id:[100 TO 199]')
+----
+100 14950
+
+# Every output block is sorted by the cluster key.
+query I
+SELECT count_if(previous_k > k) FROM (SELECT k, lag(k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS previous_k FROM indexed)
+----
+0
+
+# 2. Sources missing a newly added index merge the existing index and rebuild the new one.
+statement ok
+CREATE TABLE partial(
+    k int,
+    content string,
+    other string,
+    inverted index existing_idx(content)
+) CLUSTER BY(k) row_per_block=100 block_per_segment=2
+
+statement ok
+INSERT INTO partial VALUES (3, 'alpha common', 'delta'), (1, 'alpha common', 'gamma')
+
+statement ok
+INSERT INTO partial VALUES (4, 'beta common', 'delta'), (2, 'beta common', 'gamma')
+
+statement ok
+CREATE INVERTED INDEX late_idx ON partial(other)
+
+statement ok
+ALTER TABLE partial RECLUSTER FINAL
+
+query I
+SELECT count() FROM partial WHERE match(content, 'alpha')
+----
+2
+
+query I
+SELECT count() FROM partial WHERE match(other, 'gamma')
+----
+2
+
+# 3. Computed cluster key + schema evolution default column with inverted index.
+statement ok
+ALTER TABLE partial ADD COLUMN extra string DEFAULT 'def-val'
+
+statement ok
+ALTER TABLE partial CLUSTER BY(-k)
+
+statement ok
+INSERT INTO partial(k, content, other) VALUES (5, 'alpha extra', 'gamma'), (0, 'beta extra', 'delta')
+
+statement ok
+ALTER TABLE partial RECLUSTER FINAL
+
+query II
+SELECT count(), count_if(extra = 'def-val') FROM partial
+----
+6 6
+
+query I
+SELECT count() FROM partial WHERE match(content, 'alpha')
+----
+3
+
+query I
+SELECT count() FROM partial WHERE match(other, 'gamma')
+----
+3
+
+# 4. Wide multi-page rows with both text and JSON inverted indexes exercise concurrent
+# streaming lineage gather + parallel index merge across single-node and cluster runs.
+statement ok
+SET recluster_block_size = 67108864
+
+statement ok
+CREATE TABLE wide_idx(
+    k int not null,
+    payload string not null,
+    doc string not null,
+    attrs variant null,
+    inverted index doc_idx(doc),
+    inverted index attrs_idx(attrs)
+) CLUSTER BY(k) row_per_block=4000 data_page_rows=97
+
+statement ok
+CREATE TABLE wide_seed AS SELECT number AS rn, concat(sha2(to_string(number * 16 + 0), 512), sha2(to_string(number * 16 + 1), 512), sha2(to_string(number * 16 + 2), 512), sha2(to_string(number * 16 + 3), 512), sha2(to_string(number * 16 + 4), 512), sha2(to_string(number * 16 + 5), 512), sha2(to_string(number * 16 + 6), 512), sha2(to_string(number * 16 + 7), 512), sha2(to_string(number * 16 + 8), 512), sha2(to_string(number * 16 + 9), 512), sha2(to_string(number * 16 + 10), 512), sha2(to_string(number * 16 + 11), 512), sha2(to_string(number * 16 + 12), 512), sha2(to_string(number * 16 + 13), 512), sha2(to_string(number * 16 + 14), 512), sha2(to_string(number * 16 + 15), 512)) AS payload FROM numbers(4000)
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 0)::int, payload, concat('doc', to_string(rn * 4 + 0), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 0), ',"shard":0}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 1)::int, payload, concat('doc', to_string(rn * 4 + 1), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 1), ',"shard":1}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 2)::int, payload, concat('doc', to_string(rn * 4 + 2), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 2), ',"shard":2}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 3)::int, payload, concat('doc', to_string(rn * 4 + 3), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 3), ',"shard":3}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 16000 + 0)::int, payload, concat('doc', to_string(rn * 4 + 16000 + 0), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 16000 + 0), ',"shard":0}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 16000 + 1)::int, payload, concat('doc', to_string(rn * 4 + 16000 + 1), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 16000 + 1), ',"shard":1}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 16000 + 2)::int, payload, concat('doc', to_string(rn * 4 + 16000 + 2), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 16000 + 2), ',"shard":2}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 16000 + 3)::int, payload, concat('doc', to_string(rn * 4 + 16000 + 3), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 16000 + 3), ',"shard":3}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 32000 + 0)::int, payload, concat('doc', to_string(rn * 4 + 32000 + 0), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 32000 + 0), ',"shard":0}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 32000 + 1)::int, payload, concat('doc', to_string(rn * 4 + 32000 + 1), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 32000 + 1), ',"shard":1}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 32000 + 2)::int, payload, concat('doc', to_string(rn * 4 + 32000 + 2), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 32000 + 2), ',"shard":2}')) FROM wide_seed
+
+statement ok
+INSERT INTO wide_idx SELECT (rn * 4 + 32000 + 3)::int, payload, concat('doc', to_string(rn * 4 + 32000 + 3), ' shared wide token'), parse_json(concat('{"id":', to_string(rn * 4 + 32000 + 3), ',"shard":3}')) FROM wide_seed
+
+statement ok
+CREATE TABLE wide_before AS SELECT count() AS c, sum(k) AS sk, sum(crc32(concat(k::string, ':', payload, ':', doc))) AS chk FROM wide_idx
+
+statement ok
+ALTER TABLE wide_idx RECLUSTER FINAL
+
+query I
+SELECT (a.c = b.c AND a.sk = b.sk AND a.chk = b.chk)::INT FROM wide_before a CROSS JOIN (SELECT count() AS c, sum(k) AS sk, sum(crc32(concat(k::string, ':', payload, ':', doc))) AS chk FROM wide_idx) b
+----
+1
+
+query II
+SELECT count(), sum(k) FROM wide_idx WHERE match(doc, '"shared wide token"')
+----
+48000 1151976000
+
+query I
+SELECT k FROM wide_idx WHERE match(doc, 'doc25123')
+----
+25123
+
+query II
+SELECT count(), sum(k) FROM wide_idx WHERE query('attrs.id:[20000 TO 20099]')
+----
+100 2004950
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0058_range_idx_merge', 'wide_idx')
+----
+1
+
+# 5. Timezone-shifted cluster key WITH an inverted index (> 64 MiB wave across 8 blocks so retry
+# runs range bucket shuffle): lineage Phase 1 detects unordered runs, cancels the concurrent index
+# merge branch cleanly via RECLUSTER_LINEAGE_FALLBACK, and retries through range bucket shuffle
+# without losing rows or index matches.
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE tz_idx(
+    ts timestamp not null,
+    id int not null,
+    payload string not null,
+    doc string not null,
+    inverted index doc_idx(doc)
+) CLUSTER BY(to_date(ts), id) row_per_block=4000
+
+statement ok
+SET max_threads = 1
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (0 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (1 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 4000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (2 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 8000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (3 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 12000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (4 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 16000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (5 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 20000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (6 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 24000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (7 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 28000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (8 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 32000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (9 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 36000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (10 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 40000), ' marker') FROM wide_seed
+
+statement ok
+INSERT INTO tz_idx SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (11 * 3990 + rn)::int, payload, concat('tzdoc', to_string(rn + 44000), ' marker') FROM wide_seed
+
+statement ok
+SET max_threads = 4
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+ALTER TABLE tz_idx RECLUSTER FINAL
+
+query I
+SELECT count() FROM tz_idx
+----
+48000
+
+query I
+SELECT count() FROM tz_idx WHERE match(doc, 'marker')
+----
+48000
+
+query I
+SELECT id FROM tz_idx WHERE match(doc, 'tzdoc12345')
+----
+12315
+
+statement ok
+UNSET timezone
+
+# 6. Disabling index merge rebuilds indexes and yields identical query results.
+statement ok
+SET enable_recluster_inverted_index_merge = 0
+
+statement ok
+CREATE TABLE rebuilt(
+    k int,
+    content string,
+    inverted index text_idx(content)
+) CLUSTER BY(k) row_per_block=100 block_per_segment=2
+
+statement ok
+INSERT INTO rebuilt SELECT number*2, concat('rb', to_string(number*2), ' shared') FROM numbers(400)
+
+statement ok
+INSERT INTO rebuilt SELECT number*2+1, concat('rb', to_string(number*2+1), ' shared') FROM numbers(400)
+
+statement ok
+ALTER TABLE rebuilt RECLUSTER FINAL
+
+query II
+SELECT count(), sum(k) FROM rebuilt WHERE match(content, 'shared')
+----
+800 319600
+
+query I
+SELECT k FROM rebuilt WHERE match(content, 'rb421')
+----
+421
+
+# 7. Renaming an indexed column falls back to rebuilding the index instead of failing RECLUSTER FINAL.
+statement ok
+SET enable_recluster_inverted_index_merge = 1
+
+statement ok
+CREATE TABLE renamed_idx(
+    k int,
+    old_doc string,
+    inverted index text_idx(old_doc)
+) CLUSTER BY(k) row_per_block=100 block_per_segment=2
+
+statement ok
+INSERT INTO renamed_idx SELECT number*2, concat('rn', to_string(number*2), ' shared') FROM numbers(400)
+
+statement ok
+INSERT INTO renamed_idx SELECT number*2+1, concat('rn', to_string(number*2+1), ' shared') FROM numbers(400)
+
+statement ok
+ALTER TABLE renamed_idx RENAME COLUMN old_doc TO new_doc
+
+statement ok
+ALTER TABLE renamed_idx RECLUSTER FINAL
+
+query II
+SELECT count(), sum(k) FROM renamed_idx WHERE match(new_doc, 'shared')
+----
+800 319600
+
+query I
+SELECT k FROM renamed_idx WHERE match(new_doc, 'rn421')
+----
+421
+
+statement ok
+UNSET recluster_block_size
+
+statement ok
+UNSET enable_recluster_inverted_index_merge
+
+statement ok
+UNSET enable_range_recluster
+
+statement ok
+UNSET max_threads
+
+statement ok
+DROP DATABASE db_09_0058_range_idx_merge

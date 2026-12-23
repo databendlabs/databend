@@ -1,11 +1,13 @@
 Function aliases (alias to origin):
 add -> plus
+array_cat -> array_concat
 array_contains -> contains
 array_generate_range -> range
 array_get -> get
 array_length -> length
 array_size -> length
 array_slice -> slice
+arrays_overlap -> array_overlap
 base64_decode_binary -> from_base64
 base64_encode -> to_base64
 between_dows -> between_days
@@ -13,11 +15,18 @@ between_doys -> between_days
 between_epochs -> between_seconds
 between_isodows -> between_days
 between_yearweeks -> between_weeks
+bitand -> bit_and
 bitmap_and_not -> bitmap_not
 bitmap_cardinality -> bitmap_count
+bitnot -> bit_not
+bitor -> bit_or
+bitshiftleft -> bit_shift_left
+bitshiftright -> bit_shift_right
+bitxor -> bit_xor
 ceiling -> ceil
 char_length -> length
 character_length -> length
+charindex -> locate
 chr -> char
 current_date -> today
 current_timestamp -> now
@@ -31,8 +40,10 @@ diff_dows -> diff_days
 diff_doys -> diff_days
 diff_epochs -> diff_seconds
 diff_isodows -> diff_days
+getdate -> now
 hex_decode_binary -> from_hex
 hex_encode -> to_hex
+hour -> to_hour
 intdiv -> div
 ipv4_num_to_string -> inet_ntoa
 ipv4_string_to_num -> inet_aton
@@ -52,8 +63,10 @@ json_object_keys -> object_keys
 json_object_pick -> object_pick
 json_to_string -> to_string
 lcase -> lower
+len -> length
 length_utf8 -> length
 mid -> substr
+minute -> to_minute
 mod -> modulo
 month -> to_month
 neg -> minus
@@ -62,6 +75,7 @@ power -> pow
 quarter -> to_quarter
 remove_nullable -> assume_not_null
 rlike -> regexp
+second -> to_second
 sha1 -> sha
 siphash -> siphash64
 st_asbinary -> st_aswkb
@@ -98,10 +112,12 @@ timestampfromparts -> timestamp_from_parts
 timestamptzfromparts -> timestamp_tz_from_parts
 to_char -> to_string
 to_datetime -> to_timestamp
+to_double -> to_float64
 to_number -> to_decimal
 to_numeric -> to_decimal
 to_start_of_iso_week -> to_monday
 to_text -> to_string
+to_timestamp_ltz -> to_timestamp
 to_varchar -> to_string
 trunc -> truncate
 try_base64_decode_binary -> try_from_base64
@@ -111,17 +127,22 @@ try_ipv4_string_to_num -> try_inet_aton
 try_json_object -> try_object_construct
 try_json_object_keep_null -> try_object_construct_keep_null
 try_to_datetime -> try_to_timestamp
+try_to_double -> try_to_float64
 try_to_number -> try_to_decimal
 try_to_numeric -> try_to_decimal
+try_to_timestamp_ltz -> try_to_timestamp
 ucase -> upper
 unhex -> from_hex
 uuid -> gen_random_uuid
+uuid_string -> gen_random_uuid
 week -> to_week_of_year
+weekiso -> to_week_of_year
 weekofyear -> to_week_of_year
 year -> to_year
 
 Functions overloads:
 0 __runtime_filter FACTORY
+0 __sanitize_nullable FACTORY
 0 abs FACTORY
 1 abs(UInt64) :: UInt64
 2 abs(UInt64 NULL) :: UInt64 NULL
@@ -3843,6 +3864,7 @@ Functions overloads:
 5 running_difference(Timestamp NULL) :: Int64 NULL
 6 running_difference(Float64) :: Float64
 7 running_difference(Float64 NULL) :: Float64 NULL
+0 same_stored_value(T0, T0) :: Boolean
 0 sha(String) :: String
 1 sha(String NULL) :: String NULL
 0 sha2(String, UInt64) :: String

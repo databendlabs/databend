@@ -310,7 +310,17 @@ impl FileFormatParams {
                 let escape = reader.take_string(OPT_ESCAPE, default.escape);
                 let quote = reader.take_string(OPT_QUOTE, default.quote);
                 let quote_style = reader.take_csv_quote_style(default.quote_style)?;
-                let null_display = reader.take_string(OPT_NULL_DISPLAY, default.null_display);
+                // Snowflake `NULL_IF = ('<str>')`: CSV has a single NULL spelling.
+                let null_if = parse_null_if(reader.options.remove(NULL_IF))?;
+                let null_display = match null_if.as_slice() {
+                    [] => reader.take_string(OPT_NULL_DISPLAY, default.null_display),
+                    [value] if !reader.options.contains_key(OPT_NULL_DISPLAY) => value.clone(),
+                    _ => {
+                        return Err(ErrorCode::InvalidArgument(
+                            "NULL_IF of CSV takes a single string and cannot be used with NULL_DISPLAY",
+                        ));
+                    }
+                };
                 let encoding = reader.take_string(OPT_ENCODING, default.encoding);
                 let encoding_error_mode =
                     reader.take_string(OPT_ENCODING_ERROR_MODE, default.encoding_error_mode);
@@ -1415,5 +1425,31 @@ mod tests {
             FileFormatParams::try_from_reader(FileFormatOptionsReader::from_map(options), false)
                 .unwrap_err();
         assert!(err.message().contains("ENCODING"));
+    }
+
+    #[test]
+    fn test_csv_null_if_sets_null_display() {
+        let csv_options = |null_if: &str, null_display: Option<&str>| {
+            let mut options = BTreeMap::new();
+            options.insert("type".to_string(), "CSV".to_string());
+            options.insert("null_if".to_string(), null_if.to_string());
+            if let Some(null_display) = null_display {
+                options.insert("null_display".to_string(), null_display.to_string());
+            }
+            FileFormatOptionsReader::from_map(options)
+        };
+
+        let params = get_csv_params(csv_options(r#"["NULL"]"#, None).options);
+        assert_eq!(params.null_display, "NULL");
+
+        let params = get_csv_params(csv_options("[]", Some("nil")).options);
+        assert_eq!(params.null_display, "nil");
+
+        for reader in [
+            csv_options(r#"["NULL", "null"]"#, None),
+            csv_options(r#"["NULL"]"#, Some("nil")),
+        ] {
+            assert!(FileFormatParams::try_from_reader(reader, false).is_err());
+        }
     }
 }

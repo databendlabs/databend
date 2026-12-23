@@ -14,9 +14,13 @@
 
 mod bind;
 mod delete;
+mod in_place_update;
 mod merge;
 mod mutation_expression;
+mod source_lazy;
 mod update;
 
 pub use bind::MutationStrategy;
 pub use bind::MutationType;
+pub use in_place_update::stored_computed_fields;
+pub use source_lazy::verify_pexpr_source_lazy_tables;

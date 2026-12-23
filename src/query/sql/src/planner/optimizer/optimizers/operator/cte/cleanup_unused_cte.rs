@@ -27,87 +27,54 @@ use crate::plans::PhysicalRelOperator;
 pub struct CleanupUnusedCTEOptimizer;
 
 impl CleanupUnusedCTEOptimizer {
-    /// Collect all CTE names that are referenced by MaterializeCTERef nodes and count their references
-    fn collect_referenced_ctes(s_expr: &PExpr) -> Result<HashMap<String, usize>> {
-        let mut referenced_ctes = HashMap::new();
-        Self::collect_referenced_ctes_recursive(s_expr, &mut referenced_ctes)?;
-        Ok(referenced_ctes)
-    }
-
-    /// Recursively traverse the expression tree to find MaterializeCTERef nodes and count references
+    /// Remove unused CTEs bottom-up and accumulate surviving `MaterializedCTERef` counts
+    /// visible to enclosing `Sequence` scopes into `referenced_ctes`.
+    /// Returns `None` if `s_expr` is unchanged.
     #[recursive::recursive]
-    fn collect_referenced_ctes_recursive(
+    fn remove_unused_ctes(
         s_expr: &PExpr,
         referenced_ctes: &mut HashMap<String, usize>,
-    ) -> Result<()> {
-        // Check if current node is a MaterializeCTERef
+    ) -> Result<Option<PExpr>> {
         if let PhysicalRelOperator::MaterializedCTERef(consumer) = s_expr.plan() {
             *referenced_ctes
                 .entry(consumer.cte_name.clone())
                 .or_insert(0) += 1;
+            return Ok(None);
         }
 
-        // Recursively process children
-        for child in s_expr.children() {
-            Self::collect_referenced_ctes_recursive(child, referenced_ctes)?;
-        }
-
-        Ok(())
-    }
-
-    /// Remove unused CTEs from the expression tree and update ref_count
-    #[recursive::recursive]
-    fn remove_unused_ctes(
-        mut s_expr: PExpr,
-        referenced_ctes: &HashMap<String, usize>,
-    ) -> Result<PExpr> {
         if let PhysicalRelOperator::Sequence(_) = s_expr.plan()
-            && matches!(
-                s_expr.left_child().plan(),
-                PhysicalRelOperator::MaterializedCTE(_)
-            )
+            && let PhysicalRelOperator::MaterializedCTE(cte) = s_expr.left_child().plan()
         {
-            assert_eq!(s_expr.children.len(), 2);
-            let right_child = Arc::unwrap_or_clone(s_expr.children.pop().unwrap());
-            let mut left_child = Arc::unwrap_or_clone(s_expr.children.pop().unwrap());
-            let PhysicalRelOperator::MaterializedCTE(mut cte) =
-                Arc::unwrap_or_clone(left_child.plan)
-            else {
-                unreachable!()
-            };
-
-            let ref_count = referenced_ctes.get(&cte.cte_name).cloned().unwrap_or(0);
+            let mut right_referenced_ctes = HashMap::new();
+            let right = Self::remove_unused_ctes(s_expr.right_child(), &mut right_referenced_ctes)?;
+            let ref_count = right_referenced_ctes.remove(&cte.cte_name).unwrap_or(0);
+            for (cte_name, count) in right_referenced_ctes {
+                *referenced_ctes.entry(cte_name).or_insert(0) += count;
+            }
             if ref_count == 0 {
-                // Return the right child (main query) and skip the left child (CTE definition)
-                return Self::remove_unused_ctes(right_child, referenced_ctes);
+                // Skip the unused CTE definition so references inside it do not keep upstream CTEs alive.
+                return Ok(Some(right.unwrap_or_else(|| s_expr.right_child().clone())));
             }
 
-            cte.ref_count = ref_count;
-            // Rebuild the left child with updated ref_count
-            assert_eq!(left_child.children.len(), 1);
-            let left_input = Self::remove_unused_ctes(
-                Arc::unwrap_or_clone(left_child.children.pop().unwrap()),
-                referenced_ctes,
-            )?;
-            let left_child_expr = PExpr::create_unary(cte, left_input);
-            let right_child_expr = Self::remove_unused_ctes(right_child, referenced_ctes)?;
-            return Ok(PExpr::create_binary(
-                s_expr.plan,
-                left_child_expr,
-                right_child_expr,
-            ));
+            let left_child = s_expr.left_child();
+            let left_input = Self::remove_unused_ctes(left_child.unary_child(), referenced_ctes)?;
+            let left = if cte.ref_count == ref_count {
+                left_input.map(|input| left_child.replace_children([Arc::new(input)]))
+            } else {
+                let mut cte = cte.clone();
+                cte.ref_count = ref_count;
+                let input = left_input.map_or_else(|| left_child.unary_child_arc(), Arc::new);
+                Some(PExpr::create_unary(cte, input))
+            };
+            if left.is_none() && right.is_none() {
+                return Ok(None);
+            }
+            let left = left.map_or_else(|| s_expr.left_child_arc(), Arc::new);
+            let right = right.map_or_else(|| s_expr.right_child_arc(), Arc::new);
+            return Ok(Some(s_expr.replace_children([left, right])));
         }
 
-        // Process children recursively
-        let mut optimized_children = Vec::with_capacity(s_expr.arity());
-        for child in std::mem::take(&mut s_expr.children) {
-            let optimized_child =
-                Self::remove_unused_ctes(Arc::unwrap_or_clone(child), referenced_ctes)?;
-            optimized_children.push(Arc::new(optimized_child));
-        }
-
-        // Create new expression with optimized children
-        Ok(s_expr.replace_children(optimized_children))
+        s_expr.map_children(|child| Self::remove_unused_ctes(child, referenced_ctes))
     }
 }
 
@@ -118,11 +85,8 @@ impl Optimizer<PExpr> for CleanupUnusedCTEOptimizer {
     }
 
     async fn optimize(&mut self, s_expr: PExpr) -> Result<PExpr> {
-        // Collect all referenced CTEs and their ref_count
-        let referenced_ctes = Self::collect_referenced_ctes(&s_expr)?;
-
-        // Remove unused CTEs and update ref_count
-        Self::remove_unused_ctes(s_expr, &referenced_ctes)
+        let mut referenced_ctes = HashMap::new();
+        Ok(Self::remove_unused_ctes(&s_expr, &mut referenced_ctes)?.unwrap_or(s_expr))
     }
 }
 
@@ -202,11 +166,89 @@ mod tests {
             Arc::new(cte_ref("outer")),
         );
 
-        let referenced_ctes = CleanupUnusedCTEOptimizer::collect_referenced_ctes(&root).unwrap();
-        let optimized =
-            CleanupUnusedCTEOptimizer::remove_unused_ctes(root, &referenced_ctes).unwrap();
+        let optimized = CleanupUnusedCTEOptimizer::remove_unused_ctes(&root, &mut HashMap::new())
+            .unwrap()
+            .unwrap_or(root);
 
         assert_eq!(materialized_cte_ref_count(&optimized, "outer"), Some(1));
         assert_eq!(materialized_cte_ref_count(&optimized, "inner"), Some(2));
+    }
+
+    #[test]
+    fn test_cleanup_cascades_unused_cte_chain() {
+        let a_producer = PExpr::create_unary(
+            MaterializedCTE::new("a".to_string(), None),
+            Arc::new(dummy_scan()),
+        );
+        let b_producer = PExpr::create_unary(
+            MaterializedCTE::new("b".to_string(), None),
+            Arc::new(union_all(cte_ref("a"), cte_ref("a"))),
+        );
+        let c_producer = PExpr::create_unary(
+            MaterializedCTE::new("c".to_string(), None),
+            Arc::new(dummy_scan()),
+        );
+        let root = PExpr::create_binary(
+            Sequence,
+            Arc::new(a_producer),
+            Arc::new(PExpr::create_binary(
+                Sequence,
+                Arc::new(b_producer),
+                Arc::new(PExpr::create_binary(
+                    Sequence,
+                    Arc::new(c_producer),
+                    Arc::new(union_all(cte_ref("c"), cte_ref("c"))),
+                )),
+            )),
+        );
+
+        let optimized = CleanupUnusedCTEOptimizer::remove_unused_ctes(&root, &mut HashMap::new())
+            .unwrap()
+            .unwrap_or(root);
+
+        assert_eq!(materialized_cte_ref_count(&optimized, "a"), None);
+        assert_eq!(materialized_cte_ref_count(&optimized, "b"), None);
+        assert_eq!(materialized_cte_ref_count(&optimized, "c"), Some(2));
+    }
+
+    #[test]
+    fn test_cleanup_excludes_dropped_cte_refs_and_isolates_shadowed_scope() {
+        let outer_a = PExpr::create_unary(
+            MaterializedCTE::new("a".to_string(), None),
+            Arc::new(dummy_scan()),
+        );
+        let dead_b = PExpr::create_unary(
+            MaterializedCTE::new("b".to_string(), None),
+            Arc::new(union_all(cte_ref("a"), cte_ref("a"))),
+        );
+        let shadowed_unused_a = PExpr::create_binary(
+            Sequence,
+            Arc::new(PExpr::create_unary(
+                MaterializedCTE::new("a".to_string(), None),
+                Arc::new(dummy_scan()),
+            )),
+            Arc::new(dummy_scan()),
+        );
+        let root = PExpr::create_binary(
+            Sequence,
+            Arc::new(outer_a),
+            Arc::new(PExpr::create_binary(
+                Sequence,
+                Arc::new(dead_b),
+                Arc::new(union_all(cte_ref("a"), shadowed_unused_a)),
+            )),
+        );
+
+        let optimized = CleanupUnusedCTEOptimizer::remove_unused_ctes(&root, &mut HashMap::new())
+            .unwrap()
+            .unwrap_or(root);
+
+        assert_eq!(materialized_cte_ref_count(&optimized, "b"), None);
+        assert_eq!(materialized_cte_ref_count(&optimized, "a"), Some(1));
+        assert!(matches!(optimized.plan(), PhysicalRelOperator::Sequence(_)));
+        assert!(matches!(
+            optimized.right_child().plan(),
+            PhysicalRelOperator::UnionAll(_)
+        ));
     }
 }

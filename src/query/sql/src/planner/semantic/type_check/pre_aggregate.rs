@@ -30,7 +30,7 @@ use crate::NameResolutionContext;
 use crate::binder::ExprContext;
 use crate::binder::GroupingScopeState;
 use crate::binder::ItemForm;
-use crate::binder::NameResolutionResult;
+use crate::binder::ResolvedRef;
 use crate::binder::SelectItemSource;
 use crate::binder::SelectItems;
 use crate::binder::SetReturningAnalyzer;
@@ -109,13 +109,14 @@ where A: TypeCheckAdapter
 
     /// The pre-aggregate form of the SELECT item at `position` if it has one.
     pub(super) fn pre_aggregate_form(&mut self, position: usize) -> Result<Option<ScalarExpr>> {
+        let names = self.column_names();
         let Some(items) = &mut self.select_items else {
             return Ok(None);
         };
         Self::resolve_pre_aggregate_form(
             self.bind_context,
             &self.adapter,
-            self.name_resolution_ctx,
+            names,
             &self.metadata,
             items.reborrow(),
             position,
@@ -137,7 +138,7 @@ where A: TypeCheckAdapter
     ) -> Result<Option<ScalarExpr>> {
         let exprs = items.exprs();
         let root = match &exprs.item(position).source {
-            SelectItemSource::Star(scalar) => return Ok(Some(scalar.clone())),
+            SelectItemSource::Star { scalar, .. } => return Ok(Some(scalar.clone())),
             SelectItemSource::Expr { root, .. } => *root,
         };
         match items.form(position) {
@@ -173,9 +174,8 @@ where A: TypeCheckAdapter
             }
             #[cfg(debug_assertions)]
             let effects = after_aggregate.then(|| type_checker.phase_effects());
-            let Some(mut scalar) = type_checker.resolve_pre_aggregate_node(arena, root)? else {
-                return Ok(None);
-            };
+            let deref!((mut scalar, _)) = type_checker
+                .with_item_form_binding(|checker| checker.resolve_checked_core(arena, root))?;
             #[cfg(debug_assertions)]
             if let Some(effects) = effects {
                 debug_assert_eq!(
@@ -204,12 +204,10 @@ where A: TypeCheckAdapter
         if !self.is_grouping_key_eligible(arena, root) {
             return Ok(false);
         }
-        for column_ref in arena.grouping_key_column_refs(root) {
-            if let NameResolutionResult::SelectItems { positions, .. } =
-                self.resolve_column_name(column_ref)?
-            {
-                for position in positions {
-                    if self.pre_aggregate_form(position)?.is_none() {
+        for reference in arena.grouping_key_references(root) {
+            if let ResolvedRef::Items(items) = reference? {
+                for item in items {
+                    if self.pre_aggregate_form(item.position())?.is_none() {
                         return Ok(false);
                     }
                 }

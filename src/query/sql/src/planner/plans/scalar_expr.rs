@@ -611,6 +611,38 @@ impl ScalarExpr {
                 }
                 Ok(())
             }
+
+            fn visit_lambda_function(&mut self, lambda: &'a LambdaFunc) -> Result<()> {
+                // A lambda body may be evaluated over the values of several rows at once, as
+                // `json_path_transform` does.
+                if remote_expr_depends_on_other_rows(&lambda.lambda_expr) {
+                    self.depends_on_other_rows = true;
+                    return Ok(());
+                }
+                for expr in &lambda.args {
+                    self.visit(expr)?;
+                }
+                Ok(())
+            }
+        }
+
+        fn remote_expr_depends_on_other_rows(expr: &RemoteExpr) -> bool {
+            match expr {
+                RemoteExpr::Constant { .. } | RemoteExpr::ColumnRef { .. } => false,
+                RemoteExpr::Cast { expr, .. } => remote_expr_depends_on_other_rows(expr),
+                RemoteExpr::FunctionCall { id, args, .. } => {
+                    BUILTIN_FUNCTIONS
+                        .get_property(&id.name())
+                        .is_some_and(|property| property.depends_on_other_rows)
+                        || args.iter().any(remote_expr_depends_on_other_rows)
+                }
+                RemoteExpr::LambdaFunctionCall {
+                    args, lambda_expr, ..
+                } => {
+                    remote_expr_depends_on_other_rows(lambda_expr)
+                        || args.iter().any(remote_expr_depends_on_other_rows)
+                }
+            }
         }
 
         let mut visitor = DependsOnOtherRowsVisitor {
@@ -1566,9 +1598,6 @@ pub enum AsyncFunctionArgument {
         key: AutoIncrementKey,
         expr: AutoIncrementExpr,
     },
-    // The dictionary argument is connection URL of remote source, like Redis, MySQL ...
-    // Used by `dict_get` function to connect source and read data.
-    DictGetFunction(DictGetFunctionArgument),
     // Used by `read_file` function to read stage files.
     ReadFile(ReadFileFunctionArgument),
     Sleep,
@@ -1583,9 +1612,7 @@ impl AsyncFunctionArgument {
             AsyncFunctionArgument::SequenceFunction(_)
             | AsyncFunctionArgument::AutoIncrement { .. } => true,
             // The value only depends on the arguments of the row.
-            AsyncFunctionArgument::DictGetFunction(_)
-            | AsyncFunctionArgument::ReadFile(_)
-            | AsyncFunctionArgument::Sleep => false,
+            AsyncFunctionArgument::ReadFile(_) | AsyncFunctionArgument::Sleep => false,
         }
     }
 }
@@ -1596,57 +1623,6 @@ pub struct ReadFileFunctionArgument {
     pub stage_name: Option<String>,
     #[educe(Hash(ignore), PartialEq(ignore))]
     pub stage_info: Option<Box<StageInfo>>,
-}
-
-#[derive(Clone, Debug, Educe, serde::Serialize, serde::Deserialize)]
-#[educe(PartialEq, Eq, Hash)]
-pub struct RedisSource {
-    pub host: String,
-    pub port: u16,
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub db_index: Option<i64>,
-}
-
-impl Display for RedisSource {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "redis://")?;
-        if let Some(username) = &self.username {
-            write!(f, "{}:", username)?
-        }
-        if let Some(password) = &self.password {
-            write!(f, "{}@", password)?;
-        }
-        write!(f, "{}:{}", self.host, self.port)?;
-        if let Some(db_index) = &self.db_index {
-            write!(f, "/{}", db_index)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Educe, serde::Serialize, serde::Deserialize)]
-#[educe(PartialEq, Eq, Hash)]
-pub struct SqlSource {
-    // SQL source connection URL, like `mysql://user:password@localhost:3306/db`
-    pub connection_url: String,
-    pub table: String,
-    pub key_field: String,
-    pub value_field: String,
-}
-
-#[derive(Clone, Debug, Educe, EnumAsInner, serde::Serialize, serde::Deserialize)]
-#[educe(PartialEq, Eq, Hash)]
-pub enum DictionarySource {
-    Mysql(SqlSource),
-    Redis(RedisSource),
-}
-
-#[derive(Clone, Debug, Educe, serde::Serialize, serde::Deserialize)]
-#[educe(PartialEq, Eq, Hash)]
-pub struct DictGetFunctionArgument {
-    pub dict_source: DictionarySource,
-    pub default_value: Scalar,
 }
 
 // Asynchronous functions are functions that need to call remote interfaces.
@@ -1699,9 +1675,6 @@ impl AsyncFunctionCall {
                 // Call meta's api to generate an incremental value.
                 let reply = catalog.get_autoincrement_next_value(req).await?;
                 Ok(Scalar::Number(NumberScalar::UInt64(reply.start)))
-            }
-            AsyncFunctionArgument::DictGetFunction(_dict_get_function_argument) => {
-                Err(ErrorCode::Internal("Cannot generate dict_get function"))
             }
             AsyncFunctionArgument::Sleep => {
                 Err(ErrorCode::Internal("Cannot generate sleep function"))

@@ -44,6 +44,7 @@ use parking_lot::RwLock;
 use tokio::sync::mpsc;
 
 use crate::locks::lock_holder::LockHolder;
+use crate::locks::lock_holder::OnLeaseLost;
 use crate::locks::segment_claim::SegmentClaimHolder;
 use crate::locks::table_lock::TableLock;
 use crate::sessions::QueryContext;
@@ -132,6 +133,28 @@ impl CoordinationManager {
             .collect())
     }
 
+    /// Waits briefly for this query's dropped segment claims to be removed from Meta so an
+    /// immediate `RECLUSTER FINAL` fallback retry does not skip its own segments.
+    pub async fn wait_query_segment_claims_released(&self, ctx: &dyn TableContext, table_id: u64) {
+        let query_id = ctx.get_id();
+        let tenant = ctx.get_tenant();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let still_held = UserApiProvider::instance()
+                .get_meta_store_client()
+                .list_segment_claims(ListSegmentClaimsReq {
+                    tenant: tenant.clone(),
+                    table_id,
+                })
+                .await
+                .is_ok_and(|claims| claims.into_iter().any(|(_, m)| m.query_id == query_id));
+            if !still_held || tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     pub async fn try_segment_claim(
         &self,
         ctx: Arc<QueryContext>,
@@ -203,9 +226,15 @@ impl CoordinationManager {
         );
         let catalog = ctx.get_catalog(catalog_name).await?;
         let holder = Arc::new(LockHolder::default());
+        // Kill the statement that holds the lock, not whatever its session runs later. Do not look
+        // the query up by id: SessionManager tracks sessions by session id, and not all of them.
+        let on_lease_lost: OnLeaseLost = match ctx.as_any().downcast_ref::<QueryContext>() {
+            Some(query_ctx) => Box::new(query_ctx.weak_killer()),
+            None => Box::new(drop),
+        };
 
         match holder
-            .try_acquire_lock(catalog, req, should_retry, acquire_timeout)
+            .try_acquire_lock(catalog, req, should_retry, acquire_timeout, on_lease_lost)
             .await
         {
             Ok(revision) => {

@@ -158,8 +158,13 @@ impl SubqueryDecorrelatorOptimizer {
     /// Correlated exists subquery -> Marker join
     ///
     /// More information can be found in the paper: Unnesting Arbitrary Queries
-    #[recursive::recursive]
     pub fn optimize_sync(&mut self, s_expr: SExpr) -> Result<SExpr> {
+        Ok(self.rewrite(&s_expr)?.unwrap_or(s_expr))
+    }
+
+    /// Returns `None` if `s_expr` contains no subquery.
+    #[recursive::recursive]
+    fn rewrite(&mut self, s_expr: &SExpr) -> Result<Option<SExpr>> {
         if matches!(
             s_expr.plan(),
             RelOperator::DummyTableScan(_)
@@ -173,43 +178,46 @@ impl SubqueryDecorrelatorOptimizer {
                 | RelOperator::MaterializedCTERef(_)
                 | RelOperator::CompactBlock(_)
         ) {
-            return Ok(s_expr);
+            return Ok(None);
         }
 
-        let plan = Arc::unwrap_or_clone(s_expr.plan);
-        let mut children = s_expr.children;
-        match plan {
+        // `has_subquery` covers every scalar rewritten below, so an operator without a
+        // subquery keeps its node.
+        if !s_expr.plan().has_subquery() {
+            return s_expr.map_children(|child| self.rewrite(child));
+        }
+        self.decorrelate(s_expr).map(Some)
+    }
+
+    fn optimize_child(&mut self, child: &SExpr) -> Result<SExpr> {
+        Ok(self.rewrite(child)?.unwrap_or_else(|| child.clone()))
+    }
+
+    fn decorrelate(&mut self, s_expr: &SExpr) -> Result<SExpr> {
+        match s_expr.plan().clone() {
             RelOperator::EvalScalar(mut eval) => {
-                assert_eq!(children.len(), 1);
-                let child = Arc::unwrap_or_clone(children.pop().unwrap());
-                let mut outer = self.optimize_sync(child)?;
+                let mut outer = self.optimize_child(s_expr.unary_child())?;
                 for item in eval.items.iter_mut() {
                     outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
                 }
                 Ok(outer.build_unary(eval))
             }
             RelOperator::Filter(mut filter) => {
-                assert_eq!(children.len(), 1);
-                let child = Arc::unwrap_or_clone(children.pop().unwrap());
-                let mut outer = self.optimize_sync(child)?;
+                let mut outer = self.optimize_child(s_expr.unary_child())?;
                 for predicate in filter.predicates.iter_mut() {
                     outer = self.try_rewrite_subquery(predicate, outer, true)?;
                 }
                 Ok(outer.build_unary(filter))
             }
             RelOperator::ProjectSet(mut project_set) => {
-                assert_eq!(children.len(), 1);
-                let child = Arc::unwrap_or_clone(children.pop().unwrap());
-                let mut outer = self.optimize_sync(child)?;
+                let mut outer = self.optimize_child(s_expr.unary_child())?;
                 for item in project_set.srfs.iter_mut() {
                     outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
                 }
                 Ok(outer.build_unary(project_set))
             }
             RelOperator::Aggregate(mut aggregate) => {
-                assert_eq!(children.len(), 1);
-                let child = Arc::unwrap_or_clone(children.pop().unwrap());
-                let mut outer = self.optimize_sync(child)?;
+                let mut outer = self.optimize_child(s_expr.unary_child())?;
                 for item in aggregate.group_items.iter_mut() {
                     outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
                 }
@@ -219,9 +227,7 @@ impl SubqueryDecorrelatorOptimizer {
                 Ok(outer.build_unary(aggregate))
             }
             RelOperator::Window(mut window) => {
-                assert_eq!(children.len(), 1);
-                let child = Arc::unwrap_or_clone(children.pop().unwrap());
-                let mut outer = self.optimize_sync(child)?;
+                let mut outer = self.optimize_child(s_expr.unary_child())?;
                 for item in window.partition_by.iter_mut() {
                     outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
                 }
@@ -237,9 +243,7 @@ impl SubqueryDecorrelatorOptimizer {
                 Ok(outer.build_unary(window))
             }
             RelOperator::WindowGroup(mut group) => {
-                assert_eq!(children.len(), 1);
-                let child = Arc::unwrap_or_clone(children.pop().unwrap());
-                let mut outer = self.optimize_sync(child)?;
+                let mut outer = self.optimize_child(s_expr.unary_child())?;
                 for item in group.scalar_items.iter_mut() {
                     outer = self.try_rewrite_subquery(&mut item.scalar, outer, false)?;
                 }
@@ -263,9 +267,7 @@ impl SubqueryDecorrelatorOptimizer {
                 Ok(outer.build_unary(group))
             }
             RelOperator::Sort(mut sort) => {
-                assert_eq!(children.len(), 1);
-                let child = Arc::unwrap_or_clone(children.pop().unwrap());
-                let mut outer = self.optimize_sync(child)?;
+                let mut outer = self.optimize_child(s_expr.unary_child())?;
                 let Some(mut window) = sort.window_partition else {
                     return Ok(outer.build_unary(sort));
                 };
@@ -276,11 +278,8 @@ impl SubqueryDecorrelatorOptimizer {
                 Ok(outer.build_unary(sort))
             }
             RelOperator::Join(mut join) => {
-                assert_eq!(children.len(), 2);
-                let right = Arc::unwrap_or_clone(children.pop().unwrap());
-                let left = Arc::unwrap_or_clone(children.pop().unwrap());
-                let mut left = self.optimize_sync(left)?;
-                let mut right = self.optimize_sync(right)?;
+                let mut left = self.optimize_child(s_expr.left_child())?;
+                let mut right = self.optimize_child(s_expr.right_child())?;
                 if !join.has_subquery() {
                     return Ok(SExpr::create_binary(join, left, right));
                 }
@@ -309,13 +308,10 @@ impl SubqueryDecorrelatorOptimizer {
                 Ok(outer.build_unary(Filter { predicates }))
             }
             plan @ (RelOperator::UnionAll(_) | RelOperator::Sequence(_)) => {
-                assert_eq!(children.len(), 2);
-                let right = Arc::unwrap_or_clone(children.pop().unwrap());
-                let left = Arc::unwrap_or_clone(children.pop().unwrap());
                 Ok(SExpr::create_binary(
                     plan,
-                    self.optimize_sync(left)?,
-                    self.optimize_sync(right)?,
+                    self.optimize_child(s_expr.left_child())?,
+                    self.optimize_child(s_expr.right_child())?,
                 ))
             }
 
@@ -324,9 +320,7 @@ impl SubqueryDecorrelatorOptimizer {
             | RelOperator::Udf(_)
             | RelOperator::AsyncFunction(_)
             | RelOperator::MaterializedCTE(_)) => {
-                assert_eq!(children.len(), 1);
-                let child = Arc::unwrap_or_clone(children.pop().unwrap());
-                Ok(self.optimize_sync(child)?.build_unary(plan))
+                Ok(self.optimize_child(s_expr.unary_child())?.build_unary(plan))
             }
 
             RelOperator::DummyTableScan(_)
@@ -740,6 +734,7 @@ impl SubqueryDecorrelatorOptimizer {
                     non_equi_conditions,
                     join_type: JoinType::RightMark,
                     marker_index: Some(marker_index),
+                    mark_nulls_from_key: !is_non_equi_condition,
                     ..Join::default()
                 };
                 let s_expr = SExpr::create_binary(

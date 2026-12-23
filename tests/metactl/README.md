@@ -1,10 +1,7 @@
 # Data for testing metactl
 
+Run the `databend-metactl` integration tests from the repository root:
 
-# To update the data for this test if meta types changed
-
-In the databend root dir:
-
-```
-sh ./tests/metactl/update-metactl-test.sh
+```shell
+make metactl-test
 ```

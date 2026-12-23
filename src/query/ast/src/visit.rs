@@ -88,7 +88,7 @@ pub enum VisitControl<B = ()> {
     Break(B),
 }
 
-pub type VisitResult = Result<VisitControl, !>;
+pub type VisitResult = Result<VisitControl, std::convert::Infallible>;
 
 /// Visitor hooks for immutable AST traversal.
 ///
@@ -99,8 +99,8 @@ pub type VisitResult = Result<VisitControl, !>;
 /// Visitor methods should not call `walk` on the same node again. The walker
 /// already handles recursion after `Continue`.
 pub trait Visitor {
-    type Error = !;
-    type Break = ();
+    type Error;
+    type Break;
 
     fn visit_statement(
         &mut self,
@@ -177,8 +177,8 @@ pub trait Visitor {
 /// Visitor methods should not call `walk_mut` on the same node again. The
 /// walker already handles recursion after `Continue`.
 pub trait VisitorMut {
-    type Error = !;
-    type Break = ();
+    type Error;
+    type Break;
 
     fn visit_statement(
         &mut self,

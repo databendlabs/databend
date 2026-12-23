@@ -13,6 +13,7 @@
 //  limitations under the License.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use databend_common_base::base::OrderedFloat;
 use databend_common_exception::Result;
@@ -23,11 +24,13 @@ use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_expression::block_debug::assert_blocks_eq;
 use databend_common_expression::types::Float64Type;
 use databend_common_expression::types::Int32Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::UInt64Type;
+use databend_common_meta_app::schema::UpdateTableMetaReq;
 use databend_common_sql::Planner;
 use databend_common_sql::plans::AddColumnOption;
 use databend_common_sql::plans::AddTableColumnPlan;
@@ -36,6 +39,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::SnapshotReader;
+use databend_meta_client::types::MatchSeq;
 use databend_query::interpreters::AddTableColumnInterpreter;
 use databend_query::interpreters::DropTableColumnInterpreter;
 use databend_query::interpreters::Interpreter;
@@ -50,6 +54,150 @@ use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use futures_util::TryStreamExt;
+
+// Installs a schema that SQL cannot produce, e.g. a pre-#21319 default without a timezone
+// offset, in both metadata copies directly.
+async fn install_schema(
+    fixture: &TestFixture,
+    name: &str,
+    change: impl FnOnce(&mut TableSchema) -> Result<()>,
+) -> anyhow::Result<()> {
+    let ctx = fixture.new_query_ctx().await?;
+    let catalog = ctx.get_catalog("default").await?;
+    let table = ctx
+        .get_table("default", &fixture.default_db_name(), name)
+        .await?;
+    let fuse = FuseTable::try_from_table(table.as_ref())?;
+    let info = table.get_table_info();
+    let mut meta = info.meta.clone();
+    change(Arc::make_mut(&mut meta.schema))?;
+    let location = fuse.snapshot_loc().unwrap();
+    let mut snapshot = fuse.read_table_snapshot().await?.unwrap();
+    Arc::make_mut(&mut snapshot).schema = meta.schema.as_ref().clone();
+    fuse.get_operator()
+        .write(&location, snapshot.to_bytes()?)
+        .await?;
+    FuseCaches::instance().snapshots.evict(&location);
+    catalog
+        .update_single_table_meta(
+            &fixture.default_tenant(),
+            UpdateTableMetaReq {
+                table_id: info.ident.table_id,
+                seq: MatchSeq::Exact(info.ident.seq),
+                new_table_meta: meta,
+                base_snapshot_location: Some(location),
+                lvt_check: None,
+            },
+            info,
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_legacy_timestamp_missing_blocks() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+    // The value the old row reads, in the session that changes the default, is kept as the
+    // initial default: a literal read in the session time zone.
+    let name = "legacy_local";
+    let t = format!("{db}.{name}");
+    fixture
+        .execute_command(&format!("CREATE TABLE {t}(id INT)"))
+        .await?;
+    fixture
+        .execute_command(&format!("INSERT INTO {t} VALUES (1)"))
+        .await?;
+    fixture
+        .execute_command(&format!("ALTER TABLE {t} ADD COLUMN ts TIMESTAMP NULL"))
+        .await?;
+    // A physically stored NULL is not a missing column: only the first block lacks ts.
+    fixture
+        .execute_command(&format!("INSERT INTO {t} VALUES (2,NULL),(3,'2023-01-01')"))
+        .await?;
+    install_schema(&fixture, name, |schema| {
+        let index = schema.index_of("ts")?;
+        schema.fields[index].default_expr = Some("'2020-01-01 00:00:00'".into());
+        Ok(())
+    })
+    .await?;
+    let before = fixture
+        .new_query_ctx()
+        .await?
+        .get_table("default", &db, name)
+        .await?;
+    fixture
+        .execute_command("SET enable_experimental_column_initial_default = 1")
+        .await?;
+    fixture
+        .execute_command(&format!(
+            "ALTER TABLE {t} MODIFY COLUMN ts TIMESTAMP NULL DEFAULT '2024-01-01'"
+        ))
+        .await?;
+    fixture
+        .execute_command("UNSET enable_experimental_column_initial_default")
+        .await?;
+    let after = fixture
+        .new_query_ctx()
+        .await?
+        .get_table("default", &db, name)
+        .await?;
+    let old = FuseTable::try_from_table(before.as_ref())?;
+    let new = FuseTable::try_from_table(after.as_ref())?;
+    // The block that lacks ts is kept: only the metadata changes.
+    assert_eq!(
+        old.read_table_snapshot().await?.unwrap().segments,
+        new.read_table_snapshot().await?.unwrap().segments
+    );
+    let schema = &after.get_table_info().meta.schema;
+    let ts = schema.field_with_name("ts")?.column_id;
+    assert!(schema.initial_default(ts).is_some());
+    // The stored NULL stays NULL; the old row keeps a value, not the new default.
+    let blocks = fixture
+        .execute_query(&format!(
+            "SELECT count(ts), count_if(ts = '2024-01-01'::TIMESTAMP) FROM {t}"
+        ))
+        .await?
+        .try_collect::<Vec<DataBlock>>()
+        .await?;
+    assert_blocks_eq(
+        vec![
+            "+----------+----------+",
+            "| Column 0 | Column 1 |",
+            "+----------+----------+",
+            "| 2        | 0        |",
+            "+----------+----------+",
+        ],
+        &blocks,
+    );
+
+    // An older version that changes the type of the column keeps an initial default it does
+    // not know, which may not read as the new type. The old row then reads the default.
+    install_schema(&fixture, name, |schema| {
+        schema.set_initial_default(ts, "'not a timestamp'".into());
+        Ok(())
+    })
+    .await?;
+    let blocks = fixture
+        .execute_query(&format!(
+            "SELECT count(ts), count_if(ts = '2024-01-01'::TIMESTAMP) FROM {t}"
+        ))
+        .await?
+        .try_collect::<Vec<DataBlock>>()
+        .await?;
+    assert_blocks_eq(
+        vec![
+            "+----------+----------+",
+            "| Column 0 | Column 1 |",
+            "+----------+----------+",
+            "| 2        | 1        |",
+            "+----------+----------+",
+        ],
+        &blocks,
+    );
+    Ok(())
+}
 
 async fn check_segment_column_ids(
     fixture: &TestFixture,
@@ -184,7 +332,7 @@ async fn test_fuse_table_optimize_alter_table() -> anyhow::Result<()> {
         field,
         comment: "".to_string(),
         option: AddColumnOption::End,
-        is_deterministic: true,
+        bound_default: None,
         is_nextval: false,
         is_autoincrement: false,
     };

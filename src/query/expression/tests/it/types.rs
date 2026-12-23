@@ -198,26 +198,36 @@ fn test_timestamp_display_clamps_bounds() {
 fn test_timestamp_bounds_and_text_roundtrip() {
     assert_eq!(TIMESTAMP_MIN, -62_135_683_200_000_000);
     assert_eq!(TIMESTAMP_MAX, 253_402_300_799_999_999);
-    for tz in chrono_tz::TZ_VARIANTS {
-        let input = "0001-01-01 00:00:00.000000";
-        let micros = string_to_timestamp(input, &tz).unwrap();
-        assert_eq!(timestamp_to_string(micros, &tz).to_string(), input, "{tz}");
-        for micros in [
-            TIMESTAMP_MIN,
-            TIMESTAMP_MIN + 1,
-            -1,
-            0,
-            TIMESTAMP_MAX - 1,
-            TIMESTAMP_MAX,
-        ] {
-            let text = timestamp_to_string(micros, &tz).to_string();
-            assert_eq!(
-                string_to_timestamp(&text, &tz).unwrap(),
-                micros,
-                "{text} in {tz}"
-            );
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(4);
+    let chunk_size = chrono_tz::TZ_VARIANTS.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for chunk in chrono_tz::TZ_VARIANTS.chunks(chunk_size) {
+            scope.spawn(move || {
+                for tz in chunk {
+                    let input = "0001-01-01 00:00:00.000000";
+                    let micros = string_to_timestamp(input, tz).unwrap();
+                    assert_eq!(timestamp_to_string(micros, tz).to_string(), input, "{tz}");
+                    for micros in [
+                        TIMESTAMP_MIN,
+                        TIMESTAMP_MIN + 1,
+                        -1,
+                        0,
+                        TIMESTAMP_MAX - 1,
+                        TIMESTAMP_MAX,
+                    ] {
+                        let text = timestamp_to_string(micros, tz).to_string();
+                        assert_eq!(
+                            string_to_timestamp(&text, tz).unwrap(),
+                            micros,
+                            "{text} in {tz}"
+                        );
+                    }
+                }
+            });
         }
-    }
+    });
     assert_eq!(
         string_to_timestamp("0001-01-01 00:00:00", &Tz::Asia__Shanghai).unwrap(),
         -62_135_625_943_000_000,
@@ -332,17 +342,11 @@ fn test_date_and_timestamp_clamp_to_minimum() {
         assert_eq!(clamped, expected);
         let encoded = value.to_le_bytes();
         let mut scalar_builder = ColumnBuilder::with_capacity(&DataType::Timestamp, 1);
-        let mut batch_builder = ColumnBuilder::with_capacity(&DataType::Timestamp, 1);
         scalar_builder.push_binary(&mut encoded.as_slice()).unwrap();
-        batch_builder
-            .push_fix_len_binaries(&encoded, size_of::<i64>(), 1)
-            .unwrap();
-        for column in [scalar_builder.build(), batch_builder.build()] {
-            let Column::Timestamp(values) = column else {
-                panic!("expected timestamp column");
-            };
-            assert_eq!(values.as_slice(), &[expected]);
-        }
+        let Column::Timestamp(values) = scalar_builder.build() else {
+            panic!("expected timestamp column");
+        };
+        assert_eq!(values.as_slice(), &[expected]);
     }
 }
 
@@ -548,4 +552,17 @@ fn test_map_with_unsupported_key_to_variant_is_an_error() {
     ]);
     let mut buf = vec![];
     assert!(try_cast_scalar_to_variant(ScalarRef::Map(entries), &Tz::UTC, &mut buf, None).is_err());
+}
+
+#[test]
+fn test_boolean_from_iter_with_inexact_size_hint() {
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::BooleanType;
+
+    // A filtered iterator reports `(0, Some(upper))`, which is not an exact length.
+    for n in [10usize, 64, 130] {
+        let expected: Vec<bool> = (0..n).filter(|i| i % 2 == 0).map(|i| i < 10).collect();
+        let column = BooleanType::from_data((0..n).filter(|i| i % 2 == 0).map(|i| i < 10));
+        assert_eq!(column, BooleanType::from_data(expected));
+    }
 }

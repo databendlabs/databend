@@ -15,31 +15,23 @@
 use std::sync::Arc;
 
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::types::UInt64Type;
-use databend_common_sql::executor::physical_plans::FragmentKind;
-use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::RefreshVirtualColumnPlan;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::operations::PlannedVirtualColumnRefresh;
 use databend_common_storages_fuse::operations::plan_refresh_virtual_column;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::check_expected_table_id;
-use crate::physical_plans::CommitSink;
-use crate::physical_plans::CommitType;
-use crate::physical_plans::Exchange;
-use crate::physical_plans::PhysicalPlan;
-use crate::physical_plans::PhysicalPlanMeta;
-use crate::physical_plans::RefreshSource;
+use crate::physical_plans::RefreshCommitSpec;
+use crate::physical_plans::RefreshKind;
+use crate::physical_plans::build_refresh_physical_plan;
 use crate::pipelines::PipelineBuildResult;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
-use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextTableManagement;
 
@@ -51,52 +43,6 @@ pub struct RefreshVirtualColumnInterpreter {
 impl RefreshVirtualColumnInterpreter {
     pub fn try_create(ctx: Arc<QueryContext>, plan: RefreshVirtualColumnPlan) -> Result<Self> {
         Ok(Self { ctx, plan })
-    }
-
-    fn build_physical_plan(
-        &self,
-        fuse_table: &FuseTable,
-        planned: PlannedVirtualColumnRefresh,
-    ) -> Result<PhysicalPlan> {
-        let table_info = fuse_table.get_table_info().clone();
-        let table_meta_timestamps = self
-            .ctx
-            .get_table_meta_timestamps(fuse_table, Some(planned.snapshot.clone()))?;
-        let is_distributed = !self.ctx.get_cluster().is_empty() && planned.parts.len() > 1;
-
-        let mut root = PhysicalPlan::new(RefreshSource {
-            meta: PhysicalPlanMeta::new("RefreshSource"),
-            parts: planned.parts,
-            table_info: table_info.clone(),
-            segment_layouts: planned.segment_layouts,
-            presampled_blocks: planned.presampled_blocks,
-        });
-        if is_distributed {
-            root = PhysicalPlan::new(Exchange {
-                input: root,
-                kind: FragmentKind::Merge,
-                keys: vec![],
-                allow_adjust_parallelism: true,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("Exchange"),
-            });
-        }
-        let mut commit_plan = PhysicalPlan::new(CommitSink {
-            input: root,
-            table_info,
-            snapshot: Some(planned.snapshot),
-            commit_type: CommitType::Mutation {
-                kind: MutationKind::Refresh,
-                merge_meta: false,
-            },
-            update_stream_meta: vec![],
-            recluster_info: None,
-            table_meta_timestamps,
-            meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: None,
-        });
-        commit_plan.adjust_plan_id(&mut 0);
-        Ok(commit_plan)
     }
 }
 
@@ -170,8 +116,26 @@ impl Interpreter for RefreshVirtualColumnInterpreter {
                 return PipelineBuildResult::from_blocks(vec![result_block]);
             };
 
-            let refreshed_blocks = planned.parts.len() as u64;
-            let physical_plan = self.build_physical_plan(fuse_table, planned)?;
+            let refreshed_blocks = planned.refreshed_blocks;
+            let table_meta_timestamps = self
+                .ctx
+                .get_table_meta_timestamps(fuse_table, Some(planned.snapshot.clone()))?;
+            let physical_plan = build_refresh_physical_plan(
+                &self.ctx,
+                fuse_table,
+                planned.snapshot,
+                planned.parts,
+                RefreshKind::VirtualColumn {
+                    segment_layouts: planned.segment_layouts,
+                    presampled_blocks: planned.presampled_blocks,
+                    table_meta_timestamps: Some(table_meta_timestamps),
+                },
+                RefreshCommitSpec {
+                    pre_resolved_mutations: planned.empty_path_mutations,
+                    ..Default::default()
+                },
+                table_meta_timestamps,
+            )?;
             let mut commit_res =
                 build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan).await?;
 

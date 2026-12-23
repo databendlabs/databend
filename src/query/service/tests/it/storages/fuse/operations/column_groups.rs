@@ -203,7 +203,7 @@ async fn split_blocks(fixture: &TestFixture, name: &str, drop_stats_of: &[&str])
                                 .iter()
                                 .map(|id| format!("v{id}"))
                                 .collect::<Vec<_>>();
-                            StringType::from_data(values.iter().map(String::as_str).collect())
+                            StringType::from_data(values.iter().map(String::as_str))
                                 .wrap_nullable(None)
                         }
                         _ => data.get_by_offset(*index).to_column(),

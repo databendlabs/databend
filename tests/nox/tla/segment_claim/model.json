@@ -1,0 +1,52 @@
+{
+  "module": "SegmentClaim",
+  "constants": {
+    "N": 3,
+    "PutFirst": true
+  },
+  "invariants": [
+    "TypeOK",
+    "NoOverlappingLiveOwners",
+    "LoserLeavesNoClaim",
+    "NoCommitAfterLeaseLoss"
+  ],
+  "matrix": {
+    "N": [
+      2,
+      3
+    ]
+  },
+  "cases": {
+    "mutation_list_before_put": {
+      "constants": {
+        "PutFirst": false
+      },
+      "violation": "NoOverlappingLiveOwners"
+    },
+    "witness_disjoint_owners_coexist": {
+      "witness": "NeverTwoOwners"
+    },
+    "witness_loss_without_owner": {
+      "witness": "NeverSpuriousLoss"
+    }
+  },
+  "scope": [
+    "One table and N in {2,3} RECLUSTER rounds, each claiming one fixed candidate set: {1,2}, {2,3}, {3,4}, so 1-2 and 2-3 overlap and 1-3 are disjoint. Each query claims once; choosing a new candidate after a loss is a new claim and is covered by more queries.",
+    "Meta is atomic: PutSequential, list, delete and crud_update_existing are single steps. Claim ids grow with the put order because the sequence and the record are written in one transaction.",
+    "TTL expiry is the environment and may remove any live record whose keeper has not been shut down, including a record between its put and its refresh.",
+    "on_renew_failed is ctx.kill, modeled as an atomic abort; the asynchronous unwinding is not modeled. The table-version OCC of the final commit is not modeled.",
+    "claimed_segments, which planning uses to skip claimed segments, only changes which sets are tried and is not modeled."
+  ],
+  "source_map": {
+    "Put,Decide": "src/meta/api/src/api_impl/segment_claim_api.rs::create_segment_claim, list_segment_claims, delete_segment_claim",
+    "ListEarly": "mutation only: list before the put",
+    "Commit,Finish": "src/query/service/src/interpreters/interpreter_table_recluster.rs::execute_recluster (claim guard on the main pipeline); src/query/service/src/locks/coordination_manager.rs::try_segment_claim",
+    "Expire": "Meta TTL expiry of the segment claim record (environment)",
+    "RenewFail,Release": "src/query/service/src/locks/segment_claim.rs::SegmentClaimHolder::start; src/query/service/src/locks/lease_keeper.rs::LeaseKeeper"
+  },
+  "audit": [
+    "sc-01 (current code): all invariants hold for N in {2,3}.",
+    "sc-02 (mutation): listing before the put lets two overlapping claims both win, so put-then-list is what makes the check safe.",
+    "sc-03 (witness): a claim can lose to a smaller overlapping claim that never becomes the owner, for example because it expires before its TTL refresh, so a round can end with every claim lost or failed. RECLUSTER then picks a new candidate set, up to MAX_SEGMENT_CLAIM_RETRIES; this costs progress, not safety."
+  ]
+}

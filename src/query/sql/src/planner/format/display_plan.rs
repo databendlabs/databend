@@ -192,6 +192,9 @@ impl Plan {
             Plan::RefreshVirtualColumn(_) => Ok("RefreshVirtualColumn".to_string()),
             Plan::VacuumVirtualColumn(_) => Ok("VacuumVirtualColumn".to_string()),
 
+            // Stored Columns
+            Plan::RefreshStoredColumn(_) => Ok("RefreshStoredColumn".to_string()),
+
             // Insert
             Plan::Insert(_) => Ok("Insert".to_string()),
             Plan::InsertMultiTable(_) => Ok("InsertMultiTable".to_string()),
@@ -314,11 +317,6 @@ impl Plan {
 
             Plan::System(_) => Ok("System".to_string()),
 
-            // Dictionary
-            Plan::CreateDictionary(_) => Ok("CreateDictionary".to_string()),
-            Plan::DropDictionary(_) => Ok("DropDictionary".to_string()),
-            Plan::ShowCreateDictionary(_) => Ok("ShowCreateDictionary".to_string()),
-            Plan::RenameDictionary(_) => Ok("RenameDictionary".to_string()),
             Plan::ShowWarehouses => Ok("ShowWarehouses".to_string()),
             Plan::ShowWorkers => Ok("ShowWorkers".to_string()),
             Plan::ShowOnlineNodes => Ok("ShowOnlineNodes".to_string()),

@@ -54,6 +54,8 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::Notify;
+use tokio::sync::OwnedMutexGuard;
 
 use super::CloseReason;
 use super::CredentialBinding;
@@ -72,6 +74,7 @@ use super::execute_state::ExecutorSessionState;
 use super::execute_state::Progresses;
 use super::result_cache_owner::load_result_cache_key;
 use super::result_cache_owner::save_result_cache_key;
+use super::sized_spsc::SendBlocked;
 use crate::servers::http::error::QueryError;
 use crate::servers::http::v1::ClientSessionManager;
 use crate::servers::http::v1::HttpQueryManager;
@@ -81,6 +84,7 @@ use crate::servers::http::v1::http_query_handlers::ArrowFeatures;
 use crate::servers::http::v1::http_query_handlers::QueryResponseSettings;
 use crate::servers::http::v1::session::apply_session_settings;
 use crate::sessions::QueryAffect;
+use crate::sessions::QueryContext;
 use crate::sessions::Session;
 use crate::sessions::TableContextCluster;
 
@@ -119,20 +123,6 @@ impl HttpQueryRequest {
             .as_ref()
             .map(|s| s.after_failed_start(temp_tables_gone));
         Json(QueryResponse::failed_to_start(session, err))
-    }
-
-    pub fn set_settings(&mut self, settings: BTreeMap<String, String>) {
-        match self.session.as_mut() {
-            None => {
-                self.session = Some(HttpSessionConf {
-                    settings: Some(settings),
-                    ..Default::default()
-                });
-            }
-            Some(session) => {
-                session.set_settings(settings);
-            }
-        }
     }
 }
 
@@ -629,11 +619,37 @@ impl HttpQueryResponseInternal {
     }
 }
 
+/// See [`HttpQuery::begin_read`]. Dropping it, as when the request is
+/// cancelled, ends the read without marking the query drained.
+pub struct PageReader {
+    query: Option<Arc<HttpQuery>>,
+}
+
+impl PageReader {
+    pub fn finish(mut self, drained: bool) {
+        if let Some(query) = self.query.take() {
+            query.end_read(drained);
+        }
+    }
+}
+
+impl Drop for PageReader {
+    fn drop(&mut self) {
+        if let Some(query) = self.query.take() {
+            query.end_read(false);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ClientState {
     LastAccess {
         ts: Instant,
-        is_polling: bool,
+        /// Requests reading a page now. The query does not expire while any
+        /// reads, so one finishing cannot expire it under another.
+        readers: usize,
+        /// Before the first read, allow the submission its page wait as well.
+        awaiting_first_read: bool,
         // if is_drained (exec should be stopped):
         // 1. no longer update ts.
         // 2. heartbeat_handler should notify client that no need for heartbeat anymore.
@@ -663,7 +679,7 @@ impl ClientStateClosed {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TimeoutResult {
     Sleep(Duration),
     TimedOut,
@@ -684,7 +700,15 @@ pub struct HttpQuery {
     pub(crate) query_io_stats: Arc<IoStats>,
 
     // cache only
+    /// How long the query is kept without polls or heartbeats. Never 0: a session value of 0
+    /// sets `kill_on_client_timeout` to false and uses the server default for post-stop retention.
     pub(crate) result_timeout_secs: u64,
+    /// False when the session sets `http_handler_result_timeout_secs = 0`: the query is not
+    /// killed for missing polls while it runs and can go on without the client, and
+    /// `result_timeout_secs` counts from its stop or from when its full result buffer must be read.
+    kill_on_client_timeout: bool,
+    pub(crate) timeout_notify: Arc<Notify>,
+    result_send_blocked: SendBlocked,
 
     pub(crate) execute_state: Arc<Mutex<Executor>>,
 
@@ -693,6 +717,9 @@ pub struct HttpQuery {
     pub(crate) page_manager: Arc<TokioMutex<PageManager>>,
     /// The result cache key last recorded in meta for this query, see `result_cache_owner`.
     saved_result_cache_key: Mutex<String>,
+    /// Negotiated by the submission, see `submission_arrow_encoding`.
+    arrow_result_version: Option<u64>,
+    arrow_features: Option<ArrowFeatures>,
 }
 
 fn try_set_txn(
@@ -740,6 +767,10 @@ impl HttpQuery {
         arrow_features: Option<ArrowFeatures>,
     ) -> Result<HttpQuery> {
         http_ctx.try_set_worksheet_session(&req.session).await?;
+        let server_result_timeout_secs = http_ctx
+            .session
+            .get_settings()
+            .get_http_handler_nonzero_result_timeout_secs()?;
         let (session, ctx) = http_ctx
             .create_session(&req.session, SessionType::HTTPQuery)
             .await?;
@@ -764,21 +795,32 @@ impl HttpQuery {
             })
         };
 
+        let settings = session.get_settings();
+        let session_result_timeout_secs = settings.get_http_handler_result_timeout_secs()?;
+        let kill_on_client_timeout = session_result_timeout_secs != 0;
+        let result_timeout_secs = if kill_on_client_timeout {
+            session_result_timeout_secs
+        } else {
+            server_result_timeout_secs
+        };
+        let timeout_notify = Arc::new(Notify::new());
+        // Only a query that is not killed while running waits for its stop to start expiring.
+        let stopped_notify = (!kill_on_client_timeout).then(|| timeout_notify.clone());
+
         let (page_manager, sender) = PageManager::create(&req.pagination);
+        let result_send_blocked = page_manager.send_blocked();
         let executor = Arc::new(Mutex::new(Executor {
             query_id: query_id.clone(),
             state: ExecuteState::Starting(ExecuteStarting {
                 ctx: ctx.clone(),
                 sender: Some(sender),
                 arrow_result_version,
-                arrow_features,
+                arrow_features: arrow_features.clone(),
             }),
             last_session_conf: None,
             txn_saved: false,
+            stopped_notify,
         }));
-
-        let settings = session.get_settings();
-        let result_timeout_secs = settings.get_http_handler_result_timeout_secs()?;
 
         Ok(HttpQuery {
             id: query_id,
@@ -790,25 +832,67 @@ impl HttpQuery {
             execute_state: executor,
             page_manager: Arc::new(TokioMutex::new(page_manager)),
             result_timeout_secs,
+            kill_on_client_timeout,
+            timeout_notify,
+            result_send_blocked,
 
             client_state: Arc::new(Mutex::new(ClientState::LastAccess {
                 ts: Instant::now(),
+                readers: 0,
+                awaiting_first_read: true,
                 is_drained: false,
-                is_polling: true,
             })),
             temp_tbl_mgr: session.temp_tbl_mgr(),
             query_mem_stat: ctx.get_query_memory_tracking(),
             query_io_stats: ctx.get_local_io_stats(),
             saved_result_cache_key: Default::default(),
+            arrow_result_version,
+            arrow_features,
         })
     }
 
     #[async_backtrace::framed]
     #[fastrace::trace(name = "HttpQuery::get_response_page",properties = {"page_no": "{page_no}"})]
     pub async fn get_response_page(&self, page_no: usize) -> Result<HttpQueryResponseInternal> {
-        let data = Some(self.get_page(page_no).await?);
+        let page_manager = self.page_manager.clone().lock_owned().await;
+        self.get_response_page_inner(page_manager, page_no, false)
+            .await
+    }
+
+    /// Page 0 for the handler that started the query, with the page manager
+    /// it locked before the query was published. A retried submission waits
+    /// on that lock, then reads the same page 0. The session state is always
+    /// included: a retry may have sent it first, but the client may receive
+    /// only this response.
+    pub(crate) async fn get_initial_response(
+        &self,
+        page_manager: OwnedMutexGuard<PageManager>,
+    ) -> Result<HttpQueryResponseInternal> {
+        self.get_response_page_inner(page_manager, 0, true).await
+    }
+
+    /// The Arrow result version and features the submission negotiated, which
+    /// its responses are encoded with even if it failed to start.
+    pub(crate) fn submission_arrow_encoding(&self) -> (Option<u64>, Option<ArrowFeatures>) {
+        (self.arrow_result_version, self.arrow_features.clone())
+    }
+
+    /// Page 0 again for a retried submission, with the session state even
+    /// if the lost response was the one that first carried it.
+    pub(crate) async fn recover_initial_response(&self) -> Result<HttpQueryResponseInternal> {
+        let page_manager = self.page_manager.clone().lock_owned().await;
+        self.get_response_page_inner(page_manager, 0, true).await
+    }
+
+    async fn get_response_page_inner(
+        &self,
+        page_manager: OwnedMutexGuard<PageManager>,
+        page_no: usize,
+        include_session: bool,
+    ) -> Result<HttpQueryResponseInternal> {
+        let data = Some(self.get_page(page_manager, page_no).await?);
         let state = self.get_state();
-        let session = self.get_response_session().await?;
+        let session = self.get_response_session(include_session).await?;
 
         Ok(HttpQueryResponseInternal {
             data,
@@ -841,7 +925,7 @@ impl HttpQuery {
     }
 
     #[async_backtrace::framed]
-    async fn get_response_session(&self) -> Result<Option<HttpSessionConf>> {
+    async fn get_response_session(&self, include_session: bool) -> Result<Option<HttpSessionConf>> {
         // reply the updated session state, includes:
         // - current_database: updated by USE XXX;
         // - role: updated by SET ROLE;
@@ -893,7 +977,8 @@ impl HttpQuery {
 
             internal: Some(internal),
         };
-        let session = if executor.last_session_conf.as_ref() == Some(&session) {
+        // A retried submission may have lost the response that first carried this session.
+        let session = if !include_session && executor.last_session_conf.as_ref() == Some(&session) {
             None
         } else {
             executor.last_session_conf = Some(session.clone());
@@ -935,8 +1020,11 @@ impl HttpQuery {
     }
 
     #[async_backtrace::framed]
-    async fn get_page(&self, page_no: usize) -> Result<ResponseData> {
-        let mut page_manager = self.page_manager.lock().await;
+    async fn get_page(
+        &self,
+        mut page_manager: OwnedMutexGuard<PageManager>,
+        page_no: usize,
+    ) -> Result<ResponseData> {
         let page = page_manager
             .get_a_page(page_no, &self.pagination.get_wait_type())
             .await?;
@@ -947,10 +1035,23 @@ impl HttpQuery {
         Ok(response)
     }
 
-    pub async fn start_query(
+    /// The context the query will run in, before it is started.
+    pub(crate) fn starting_context(&self) -> Result<Arc<QueryContext>> {
+        match &self.execute_state.lock().state {
+            ExecuteState::Starting(state) => Ok(state.ctx.clone()),
+            _ => Err(ErrorCode::Internal(
+                "Invalid query state: expected Starting state",
+            )),
+        }
+    }
+
+    /// With `require_read_only`, the statement runs only if its plan passes
+    /// `check_replay_safe_plan`. The caller has checked it with `check_replay_safe`.
+    pub(crate) fn start_query(
         &mut self,
         sql: String,
         params: Option<serde_json::Value>,
+        require_read_only: bool,
     ) -> Result<()> {
         let (block_sender, query_context, arrow_result_version, arrow_features) = {
             let state = &mut self.execute_state.lock().state;
@@ -984,6 +1085,7 @@ impl HttpQuery {
                         query_state.clone(),
                         sql,
                         params,
+                        require_read_only,
                         query_session,
                         query_context.clone(),
                         arrow_result_version,
@@ -1009,6 +1111,7 @@ impl HttpQuery {
                             query_duration_ms: query_context.get_query_duration_ms(),
                             affect: query_context.get_affect(),
                             warnings: query_context.pop_warnings(),
+                            stopped_at: Instant::now(),
                         };
 
                         // The error is returned as is; its excerpt may quote credentials.
@@ -1036,35 +1139,67 @@ impl HttpQuery {
         self.page_manager.lock().await.close().await;
     }
 
-    #[async_backtrace::framed]
-    pub async fn update_expire_time(&self, is_polling: bool, drained: bool) {
-        let now = Instant::now();
+    /// Keep the query from expiring until the returned reader is finished or
+    /// dropped. A drained query is not extended.
+    pub fn begin_read(self: &Arc<Self>) -> PageReader {
         let mut t = self.client_state.lock();
-        if let ClientState::LastAccess { is_drained, .. } = *t {
-            if !is_drained {
-                *t = ClientState::LastAccess {
-                    is_drained: drained,
-                    is_polling,
-                    ts: now,
-                }
+        let counted = match &mut *t {
+            ClientState::LastAccess {
+                ts,
+                readers,
+                is_drained: false,
+                ..
+            } => {
+                *readers += 1;
+                *ts = Instant::now();
+                true
+            }
+            _ => false,
+        };
+        PageReader {
+            query: counted.then(|| self.clone()),
+        }
+    }
+
+    fn end_read(&self, drained: bool) {
+        let mut t = self.client_state.lock();
+        if let ClientState::LastAccess {
+            ts,
+            readers,
+            awaiting_first_read,
+            is_drained,
+        } = &mut *t
+        {
+            *readers = readers.saturating_sub(1);
+            *awaiting_first_read = false;
+            if !*is_drained {
+                *ts = Instant::now();
+                *is_drained = drained;
             }
         }
     }
 
     pub fn mark_closed(&self, reason: CloseReason) -> Option<ClientStateClosed> {
-        let mut t = self.client_state.lock();
-        match *t {
-            ClientState::Closed(_) => None,
-            ClientState::LastAccess { is_drained, .. } => {
-                let st = ClientStateClosed {
-                    ts: Instant::now(),
-                    is_drained,
-                    reason,
-                };
-                *t = ClientState::Closed(st);
-                Some(st)
+        let closed = {
+            let mut t = self.client_state.lock();
+            match *t {
+                ClientState::Closed(_) => None,
+                ClientState::LastAccess { is_drained, .. } => {
+                    let st = ClientStateClosed {
+                        ts: Instant::now(),
+                        is_drained,
+                        reason,
+                    };
+                    *t = ClientState::Closed(st);
+                    Some(st)
+                }
             }
+        };
+        if closed.is_some() {
+            // The watcher may be sleeping out a long result timeout; the tombstone may be shorter.
+            self.timeout_notify.notify_one();
         }
+        closed
     }
     pub fn check_closed(&self) -> Option<ClientStateClosed> {
         let t = self.client_state.lock();
@@ -1076,35 +1211,27 @@ impl HttpQuery {
     }
 
     // return Duration to sleep
-    #[async_backtrace::framed]
-    pub async fn check_timeout(&self) -> TimeoutResult {
-        let now = Instant::now();
-        let expire_state = self.client_state.lock();
-        match *expire_state {
-            ClientState::LastAccess { ts, is_polling, .. } => {
-                let mut expire_at = ts + Duration::from_secs(self.result_timeout_secs);
-                if is_polling {
-                    expire_at += Duration::from_secs(self.pagination.wait_time_secs as u64);
-                }
-                if now >= expire_at {
-                    TimeoutResult::TimedOut
-                } else {
-                    TimeoutResult::Sleep(expire_at - now)
-                }
+    pub fn check_timeout(&self) -> TimeoutResult {
+        let client_state = *self.client_state.lock();
+        // A query not killed while running waits for the client once it stops, or once its
+        // result buffer is full: it cannot go on until the client reads a page.
+        let wait_client_since = match client_state {
+            ClientState::LastAccess {
+                is_drained: false, ..
+            } if !self.kill_on_client_timeout => {
+                let stopped_at = self.execute_state.lock().stopped_at();
+                stopped_at.or_else(|| self.result_send_blocked.since())
             }
-            ClientState::Closed(st) => {
-                let to = match st.reason {
-                    CloseReason::Finalized => self.result_timeout_secs.min(30),
-                    _ => self.result_timeout_secs,
-                };
-                let expire_at = st.ts + Duration::from_secs(to);
-                if now >= expire_at {
-                    TimeoutResult::Remove
-                } else {
-                    TimeoutResult::Sleep(expire_at - now)
-                }
-            }
-        }
+            _ => None,
+        };
+        check_timeout_state(
+            client_state,
+            wait_client_since,
+            self.kill_on_client_timeout,
+            self.result_timeout_secs,
+            self.pagination.wait_time_secs as u64,
+            Instant::now(),
+        )
     }
 
     /// return true if no need to send heartbeat anymore
@@ -1127,22 +1254,84 @@ impl HttpQuery {
     /// These fields are immutable, including after the executor releases its session.
     pub(crate) fn check_owner(&self, ctx: &HttpQueryContext) -> poem::error::Result<()> {
         if self.owner_tenant != ctx.authenticated_tenant || self.user_name != ctx.user_name {
-            return Err(poem::error::Error::from_string(
-                "Authentication error: query owner mismatch",
-                StatusCode::UNAUTHORIZED,
-            ));
+            return Err(query_owner_mismatch());
         }
         Ok(())
     }
 
     pub fn check_client_session_id(&self, id: &Option<String>) -> poem::error::Result<()> {
         if *id != self.client_session_id {
-            return Err(poem::error::Error::from_string(
-                "Authentication error: client session mismatch",
-                StatusCode::UNAUTHORIZED,
-            ));
+            return Err(client_session_mismatch());
         }
         Ok(())
+    }
+}
+
+pub(crate) fn query_owner_mismatch() -> poem::error::Error {
+    poem::error::Error::from_string(
+        "Authentication error: query owner mismatch",
+        StatusCode::UNAUTHORIZED,
+    )
+}
+
+pub(crate) fn client_session_mismatch() -> poem::error::Error {
+    poem::error::Error::from_string(
+        "Authentication error: client session mismatch",
+        StatusCode::UNAUTHORIZED,
+    )
+}
+
+/// `wait_client_since` is only given for a query with `kill_on_client_timeout` off, which is not
+/// expired while it can go on without the client. It is when the query stopped, or when its full
+/// result buffer started waiting for the client to read; the query then expires
+/// `result_timeout_secs` after that or the last access, whichever is later.
+fn check_timeout_state(
+    client_state: ClientState,
+    wait_client_since: Option<Instant>,
+    kill_on_client_timeout: bool,
+    result_timeout_secs: u64,
+    wait_time_secs: u64,
+    now: Instant,
+) -> TimeoutResult {
+    match client_state {
+        ClientState::LastAccess {
+            ts,
+            readers,
+            awaiting_first_read,
+            is_drained,
+        } => {
+            if !kill_on_client_timeout && !is_drained && wait_client_since.is_none() {
+                // `http_handler_result_timeout_secs = 0`: not killed while it can go on;
+                // checked again later, and `Executor::stop` / `fail_to_start` wake the watcher.
+                return TimeoutResult::Sleep(Duration::from_secs(result_timeout_secs));
+            }
+            let since = wait_client_since.map_or(ts, |since| ts.max(since));
+            let mut expire_at = since + Duration::from_secs(result_timeout_secs);
+            if readers > 0 || awaiting_first_read {
+                expire_at += Duration::from_secs(wait_time_secs);
+            }
+            if readers > 0 {
+                // Never expires under a reader; checked again when one may be done.
+                let retry = Duration::from_secs(result_timeout_secs.max(1));
+                TimeoutResult::Sleep(expire_at.checked_duration_since(now).unwrap_or(retry))
+            } else if now >= expire_at {
+                TimeoutResult::TimedOut
+            } else {
+                TimeoutResult::Sleep(expire_at - now)
+            }
+        }
+        ClientState::Closed(st) => {
+            let to = match st.reason {
+                CloseReason::Finalized => result_timeout_secs.min(30),
+                CloseReason::Canceled | CloseReason::TimedOut => result_timeout_secs,
+            };
+            let expire_at = st.ts + Duration::from_secs(to);
+            if now >= expire_at {
+                TimeoutResult::Remove
+            } else {
+                TimeoutResult::Sleep(expire_at - now)
+            }
+        }
     }
 }
 
@@ -1154,6 +1343,8 @@ mod tests {
     use poem::Request;
     use poem::middleware::CookieJarManager;
 
+    use super::ClientState;
+    use super::ClientStateClosed;
     use super::CloseReason;
     use super::Duration;
     use super::ExecuteStateKind;
@@ -1161,8 +1352,10 @@ mod tests {
     use super::HttpQueryContext;
     use super::HttpQueryManager;
     use super::HttpQueryRequest;
+    use super::Instant;
+    use super::TimeoutResult;
     use super::TxnState;
-    use crate::servers::HttpHandlerKind;
+    use super::check_timeout_state;
     use crate::servers::http::error::HttpErrorCode;
     use crate::servers::http::middleware::EndpointKind;
     use crate::servers::http::middleware::HTTPSessionMiddleware;
@@ -1190,8 +1383,7 @@ mod tests {
             assert_eq!(first.state.state, ExecuteStateKind::Starting);
             assert_eq!(first.session.unwrap().txn_state, Some(TxnState::AutoCommit));
             query
-                .start_query(req.sql, None)
-                .await
+                .start_query(req.sql, None, false)
                 .map_err(HttpErrorCode::server_error)?;
             let state = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -1216,10 +1408,7 @@ mod tests {
 
         let _fixture = TestFixture::setup().await?;
         let endpoint = run
-            .with(HTTPSessionMiddleware::create(
-                HttpHandlerKind::Query,
-                EndpointKind::StartQuery,
-            ))
+            .with(HTTPSessionMiddleware::create(EndpointKind::StartQuery))
             .with(CookieJarManager::new());
         let response = endpoint
             .call(
@@ -1270,5 +1459,119 @@ mod tests {
         let logged = format!("{request:?}");
         assert!(logged.contains("SELECT id FROM t ORDER BY"), "{logged}");
         assert!(logged.contains("... (+1533 more)]) LIMIT 10"), "{logged}");
+    }
+
+    fn access(ts: Instant, readers: usize, is_drained: bool) -> ClientState {
+        ClientState::LastAccess {
+            ts,
+            readers,
+            awaiting_first_read: false,
+            is_drained,
+        }
+    }
+
+    #[test]
+    fn check_timeout_state_keeps_session_timeout_after_stop() {
+        let t0 = Instant::now();
+        let check = |state, now| check_timeout_state(state, None, true, 43200, 10, now);
+
+        // A large session timeout counts from the last access, before and after the stop:
+        // a client may fetch the pages of a finished query slowly.
+        assert_eq!(
+            check(access(t0, 0, false), t0 + Duration::from_secs(3600)),
+            TimeoutResult::Sleep(Duration::from_secs(43200 - 3600))
+        );
+        assert_eq!(
+            check(access(t0, 0, true), t0 + Duration::from_secs(3600)),
+            TimeoutResult::Sleep(Duration::from_secs(43200 - 3600))
+        );
+        assert_eq!(
+            check(access(t0, 0, false), t0 + Duration::from_secs(43200)),
+            TimeoutResult::TimedOut
+        );
+        // A reader also gets its page wait.
+        assert_eq!(
+            check(access(t0, 1, false), t0),
+            TimeoutResult::Sleep(Duration::from_secs(43200 + 10))
+        );
+    }
+
+    #[test]
+    fn check_timeout_state_zero_timeout_never_kills_running_query() {
+        let t0 = Instant::now();
+        // With a session value of 0, `result_timeout_secs` is the server default.
+        let check =
+            |state, stopped_at, now| check_timeout_state(state, stopped_at, false, 240, 10, now);
+
+        // Not killed while running, however long the client is silent.
+        assert_eq!(
+            check(access(t0, 0, false), None, t0 + Duration::from_secs(86400)),
+            TimeoutResult::Sleep(Duration::from_secs(240))
+        );
+
+        // After the stop, the result is kept for the server default from the stop.
+        let stopped_at = t0 + Duration::from_secs(3600);
+        assert_eq!(
+            check(access(t0, 0, false), Some(stopped_at), stopped_at),
+            TimeoutResult::Sleep(Duration::from_secs(240))
+        );
+        assert_eq!(
+            check(
+                access(t0, 0, false),
+                Some(stopped_at),
+                stopped_at + Duration::from_secs(240)
+            ),
+            TimeoutResult::TimedOut
+        );
+
+        // A heartbeat or read after the stop extends it from that access.
+        let ts = stopped_at + Duration::from_secs(100);
+        assert_eq!(
+            check(access(ts, 0, false), Some(stopped_at), ts),
+            TimeoutResult::Sleep(Duration::from_secs(240))
+        );
+
+        // A drained query counts from its last read.
+        assert_eq!(
+            check(access(ts, 0, true), None, ts),
+            TimeoutResult::Sleep(Duration::from_secs(240))
+        );
+    }
+
+    #[test]
+    fn check_timeout_state_closed_tombstones() {
+        let t0 = Instant::now();
+        let closed = |reason| {
+            ClientState::Closed(ClientStateClosed {
+                ts: t0,
+                reason,
+                is_drained: false,
+            })
+        };
+        let check = |state, timeout, now| check_timeout_state(state, None, true, timeout, 10, now);
+
+        let finalized = closed(CloseReason::Finalized);
+        assert_eq!(
+            check(finalized, 43200, t0),
+            TimeoutResult::Sleep(Duration::from_secs(30))
+        );
+        assert_eq!(
+            check(finalized, 43200, t0 + Duration::from_secs(30)),
+            TimeoutResult::Remove
+        );
+        assert_eq!(
+            check(finalized, 5, t0),
+            TimeoutResult::Sleep(Duration::from_secs(5))
+        );
+        for reason in [CloseReason::Canceled, CloseReason::TimedOut] {
+            assert_eq!(
+                check(closed(reason), 240, t0),
+                TimeoutResult::Sleep(Duration::from_secs(240))
+            );
+            assert_eq!(
+                check(closed(reason), 240, t0 + Duration::from_secs(240)),
+                TimeoutResult::Remove
+            );
+        }
     }
 }

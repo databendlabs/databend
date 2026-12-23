@@ -60,9 +60,17 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("div", &["intdiv"]);
     registry.register_aliases("modulo", &["mod"]);
     registry.register_aliases("pow", &["power"]);
+    registry.register_aliases("to_float64", &["to_double"]);
+    registry.register_aliases("try_to_float64", &["try_to_double"]);
+    registry.register_aliases("bit_and", &["bitand"]);
+    registry.register_aliases("bit_or", &["bitor"]);
+    registry.register_aliases("bit_xor", &["bitxor"]);
+    registry.register_aliases("bit_not", &["bitnot"]);
+    registry.register_aliases("bit_shift_left", &["bitshiftleft"]);
+    registry.register_aliases("bit_shift_right", &["bitshiftright"]);
 
     register_unary_minus(registry);
-    registry.register_context_dependent(register_string_to_number);
+    registry.register_rounding_dependent(register_string_to_number);
     register_number_to_string(registry);
     register_number_to_number(registry);
 }
@@ -494,7 +502,7 @@ pub fn register_number_to_number(registry: &mut FunctionRegistry) {
                         if src_type.can_lossless_cast_to(*dest_type) {
                             register_lossless_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
                         } else if src_type.need_round_cast_to(*dest_type) {
-                            registry.register_context_dependent(|registry| {
+                            registry.register_rounding_dependent(|registry| {
                                 register_round_cast::<SRC_TYPE, DEST_TYPE>(registry, &name)
                             });
                         } else {
@@ -505,7 +513,7 @@ pub fn register_number_to_number(registry: &mut FunctionRegistry) {
                         if src_type.can_lossless_cast_to(*dest_type) {
                             register_try_lossless_cast::<SRC_TYPE, DEST_TYPE>(registry, &name);
                         } else if src_type.need_round_cast_to(*dest_type) {
-                            registry.register_context_dependent(|registry| {
+                            registry.register_rounding_dependent(|registry| {
                                 register_try_round_cast::<SRC_TYPE, DEST_TYPE>(registry, &name)
                             });
                         } else {
@@ -524,7 +532,7 @@ pub fn register_number_to_number(registry: &mut FunctionRegistry) {
 
                     with_number_mapped_type!(|DEST_TYPE| match dest_type {
                         NumberDataType::DEST_TYPE => registry
-                            .register_context_dependent(register_decimal_to_int::<DEST_TYPE>,),
+                            .register_rounding_dependent(register_decimal_to_int::<DEST_TYPE>,),
                     })
                 }
                 NumberClass::Decimal256 => {

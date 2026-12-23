@@ -33,8 +33,6 @@ use databend_common_meta_app::storage::StorageAzblobConfig;
 use databend_common_meta_app::storage::StorageCosConfig;
 use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageGcsConfig;
-#[cfg(feature = "storage-hdfs")]
-use databend_common_meta_app::storage::StorageHdfsConfig;
 use databend_common_meta_app::storage::StorageHttpConfig;
 use databend_common_meta_app::storage::StorageHuggingfaceConfig;
 use databend_common_meta_app::storage::StorageIpfsConfig;
@@ -45,7 +43,6 @@ use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_app::storage::StorageWebhdfsConfig;
 use databend_common_meta_app::storage::set_s3_storage_class;
-use databend_enterprise_storage_encryption::get_storage_encryption_handler;
 use log::warn;
 use opendal::Builder;
 use opendal::Operator;
@@ -66,19 +63,37 @@ use crate::concurrent_limit_layer::ConcurrentLimitLayer;
 use crate::config::CredentialChainConfig;
 use crate::config::EndpointPolicyScope;
 use crate::fault_injection_layer::FaultInjectionLayer;
+use crate::get_storage_encryption_handler;
 use crate::http_client::get_storage_http_client;
 use crate::metrics_layer::METRICS_LAYER;
 use crate::operator_cache::get_operator_cache;
 use crate::retry_stats::RetryStats;
 use crate::runtime_layer::RuntimeLayer;
+use crate::unsupported_fs::FS_UNSUPPORTED;
 
 static METRIC_OPENDAL_RETRIES_COUNT: LazyLock<FamilyCounter<Vec<(&'static str, String)>>> =
     LazyLock::new(|| register_counter_family("opendal_retries_count"));
+
+/// An in-memory data store is process state owned by [`DataOperator`] and cannot be reopened from
+/// `StorageParams::Memory`; reuse that instance instead of the evictable [`OperatorCache`].
+fn memory_data_operator(cfg: &StorageParams) -> Option<Operator> {
+    if matches!(cfg, StorageParams::Memory)
+        && let Some(data_op) = GlobalInstance::try_get::<DataOperator>()
+        && matches!(data_op.params(), StorageParams::Memory)
+    {
+        Some(data_op.operator())
+    } else {
+        None
+    }
+}
 
 /// Build a fresh, uncached operator for `cfg` whose retries are counted in `stats`. The cached
 /// operators are shared by everything on the node that uses the same storage parameters, so
 /// this is the way to attribute retries to one activity.
 pub fn init_operator_observed(cfg: &StorageParams, stats: Arc<RetryStats>) -> Result<Operator> {
+    if let Some(op) = memory_data_operator(cfg) {
+        return Ok(op);
+    }
     init_operator_uncached_with(cfg, EndpointPolicyScope::Trusted, Some(stats))
 }
 
@@ -93,6 +108,9 @@ pub fn init_operator_with_policy_scope(
     cfg: &StorageParams,
     endpoint_policy_scope: EndpointPolicyScope,
 ) -> Result<Operator> {
+    if let Some(op) = memory_data_operator(cfg) {
+        return Ok(op);
+    }
     let cache = get_operator_cache();
     cache
         .get_or_create(cfg, endpoint_policy_scope)
@@ -120,25 +138,21 @@ fn init_operator_uncached_with(
             endpoint_policy_scope,
             retry_stats,
         )?,
-        StorageParams::Fs(cfg) => build_operator(
-            init_fs_operator(cfg)?,
-            None,
-            endpoint_policy_scope,
-            retry_stats,
-        )?,
+        StorageParams::Fs(_) => {
+            return Err(Error::new(ErrorKind::Unsupported, FS_UNSUPPORTED));
+        }
         StorageParams::Gcs(cfg) => build_operator(
             init_gcs_operator(cfg, endpoint_policy_scope)?,
             cfg.network_config.as_ref(),
             endpoint_policy_scope,
             retry_stats,
         )?,
-        #[cfg(feature = "storage-hdfs")]
-        StorageParams::Hdfs(cfg) => build_operator(
-            init_hdfs_operator(cfg)?,
-            cfg.network_config.as_ref(),
-            endpoint_policy_scope,
-            retry_stats.clone(),
-        )?,
+        StorageParams::Hdfs(_) => {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                anyhow!("HDFS storage backend is not supported"),
+            ));
+        }
         StorageParams::Http(cfg) => {
             let (builder, layer) = init_http_operator(cfg)?;
             build_operator(
@@ -527,18 +541,6 @@ fn sanitize_gcs_service_account(credential: &str) -> Result<String> {
     Ok(BASE64_STANDARD.encode(sanitized.to_string()))
 }
 
-/// init_hdfs_operator will init an opendal hdfs operator.
-#[cfg(feature = "storage-hdfs")]
-fn init_hdfs_operator(cfg: &StorageHdfsConfig) -> Result<impl Builder> {
-    let builder = services::Hdfs::default()
-        // Endpoint.
-        .name_node(&cfg.name_node)
-        // Root
-        .root(&cfg.root);
-
-    Ok(builder)
-}
-
 fn init_ipfs_operator(cfg: &StorageIpfsConfig) -> Result<impl Builder> {
     let builder = services::Ipfs::default()
         .root(&cfg.root)
@@ -821,9 +823,13 @@ impl DataOperator {
     /// not per request.
     ///
     /// An in-memory spill store is process state owned by `spill_operator` and cannot be opened
-    /// twice; it is returned as is, and `stats` stays at zero since memory never throttles.
+    /// twice; it is returned as is, and `stats` stays at zero since memory never throttles. A
+    /// local spill directory never throttles either and is returned as is.
     pub fn observed_spill_operator(&self, stats: Arc<RetryStats>) -> Result<Operator> {
-        if matches!(self.spill_storage_params, StorageParams::Memory) {
+        if matches!(
+            self.spill_storage_params,
+            StorageParams::Memory | StorageParams::Fs(_)
+        ) {
             return Ok(self.spill_operator.clone());
         }
         init_operator_observed(&self.spill_storage_params, stats)
@@ -853,14 +859,29 @@ impl DataOperator {
         spill_params: Option<StorageParams>,
     ) -> databend_common_exception::Result<DataOperator> {
         let data_params = conf.params.clone();
-        let operator = init_operator(&data_params)?;
+        let operator = match &data_params {
+            StorageParams::Memory => {
+                init_operator_uncached(&data_params, EndpointPolicyScope::Trusted)?
+            }
+            _ => init_operator(&data_params)?,
+        };
         check_operator(&operator, &data_params).await?;
 
         // Init spill operator
         let mut params = spill_params.as_ref().unwrap_or(&conf.params).clone();
         // Always use Standard storage class if spill to s3 object storage
         set_s3_storage_class(&mut params, S3StorageClass::Standard);
-        let spill_operator = init_operator(&params)?;
+        // `init_operator` rejects fs; a local directory is allowed only as spill storage.
+        let spill_operator = match &params {
+            StorageParams::Fs(cfg) => build_operator(
+                init_fs_operator(cfg)?,
+                None,
+                EndpointPolicyScope::Trusted,
+                None,
+            )?,
+            StorageParams::Memory => init_operator_uncached(&params, EndpointPolicyScope::Trusted)?,
+            _ => init_operator(&params)?,
+        };
         check_operator(&spill_operator, &params).await?;
 
         Ok(DataOperator {
@@ -1111,7 +1132,6 @@ impl IcebergFileIO {
             "gs" | "gcs" => opendal::Scheme::Gcs,
             "oss" => opendal::Scheme::Oss,
             "abfs" | "abfss" | "wasb" | "wasbs" => opendal::Scheme::Azdls,
-            "file" | "" => opendal::Scheme::Fs,
             "memory" => opendal::Scheme::Memory,
             _ => {
                 return Err(Error::new(
@@ -1149,10 +1169,14 @@ mod tests {
     use opendal::ErrorKind;
     use opendal::layers::RetryInterceptor;
 
+    use super::DataOperator;
     use super::DatabendRetryInterceptor;
     use super::IcebergFileIO;
+    use super::init_operator;
+    use super::init_operator_observed;
     use crate::EndpointPolicyScope;
     use crate::RetryStats;
+    use crate::StorageConfig;
 
     #[test]
     fn retry_interceptor_updates_only_its_observation_scope() {
@@ -1499,5 +1523,45 @@ mod tests {
             assert_accepted(&cfg, EndpointPolicyScope::Trusted);
             assert_accepted(&with_credential_chain(cfg), EndpointPolicyScope::External);
         }
+    }
+
+    #[tokio::test]
+    async fn memory_data_operator_survives_operator_cache_eviction() {
+        init_test_runtime();
+        let conf = StorageConfig {
+            params: StorageParams::Memory,
+            ..Default::default()
+        };
+        DataOperator::init(&conf, None).await.unwrap();
+        DataOperator::instance()
+            .operator()
+            .write("t/block.parquet", "rows")
+            .await
+            .unwrap();
+
+        // Fill the operator cache past capacity so an LRU entry would be evicted.
+        for i in 0..1100 {
+            let _ = init_operator(&s3("us-east-1", &format!("https://s3.{i}.example.com")))
+                .expect("s3 operator");
+        }
+
+        assert_eq!(
+            init_operator(&StorageParams::Memory)
+                .unwrap()
+                .read("t/block.parquet")
+                .await
+                .unwrap()
+                .to_vec(),
+            b"rows"
+        );
+        assert_eq!(
+            init_operator_observed(&StorageParams::Memory, Arc::new(RetryStats::default()))
+                .unwrap()
+                .read("t/block.parquet")
+                .await
+                .unwrap()
+                .to_vec(),
+            b"rows"
+        );
     }
 }

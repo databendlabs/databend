@@ -274,10 +274,7 @@ fn build_series_row(
     let column = match series_type.remove_nullable() {
         DataType::Number(_) => Int64Type::from_data(values),
         DataType::Timestamp => TimestampType::from_data(values),
-        DataType::Date => {
-            let values = values.into_iter().map(|val| val as i32).collect();
-            DateType::from_data(values)
-        }
+        DataType::Date => DateType::from_data(values.into_iter().map(|val| val as i32)),
         _ => unreachable!(),
     };
     let column = column.wrap_nullable(Some(Bitmap::new_constant(true, len)));

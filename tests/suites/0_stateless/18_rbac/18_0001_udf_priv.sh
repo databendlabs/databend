@@ -19,7 +19,7 @@ create or replace table default.t(i UInt8 not null);
 create or replace table default.t2(i UInt8 not null);
 create user 'test-user' IDENTIFIED BY '$TEST_USER_PASSWORD';
 grant insert, delete, update, select on default.t to 'test-user';
-grant select on default.t to 'test-user';
+grant select on default.t2 to 'test-user';
 grant super on *.* to 'test-user';
 drop stage if exists udf_priv_stage;
 create stage udf_priv_stage FILE_FORMAT = (TYPE = CSV);

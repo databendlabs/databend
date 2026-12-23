@@ -19,9 +19,9 @@ use databend_common_catalog::table_context::TableContextCluster;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_management::WarehouseInfo;
-use databend_enterprise_resources_management::ResourcesManagement;
 use databend_query_task_support::TaskContext;
 
+use crate::ee_features::ResourcesManagement;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextAuthorization;
 use crate::sessions::TableContextLicense;

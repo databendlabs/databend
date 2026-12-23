@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
 use databend_common_exception::Result;
 
 use crate::optimizer::Optimizer;
+use crate::optimizer::ir::ExprVisitor;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::VisitAction;
 use crate::plans::JoinType;
 use crate::plans::RelOperator;
 
@@ -30,26 +30,25 @@ impl SingleToInnerOptimizer {
     }
 
     pub fn optimize_sync(&mut self, s_expr: SExpr) -> Result<SExpr> {
-        Self::single_to_inner(s_expr)
+        Ok(s_expr.accept(self)?.unwrap_or(s_expr))
+    }
+}
+
+impl ExprVisitor for SingleToInnerOptimizer {
+    fn visit(&mut self, _: &SExpr) -> Result<VisitAction> {
+        Ok(VisitAction::Continue)
     }
 
-    #[recursive::recursive]
-    fn single_to_inner(mut s_expr: SExpr) -> Result<SExpr> {
-        let mut children = Vec::with_capacity(s_expr.children.len());
-        for child in std::mem::take(&mut s_expr.children) {
-            children.push(Arc::new(Self::single_to_inner(Arc::unwrap_or_clone(
-                child,
-            ))?));
-        }
-        let mut s_expr = s_expr.replace_children(children);
-
-        if let RelOperator::Join(join) = Arc::make_mut(&mut s_expr.plan)
+    fn post_visit(&mut self, s_expr: &SExpr) -> Result<VisitAction> {
+        if let RelOperator::Join(join) = s_expr.plan()
             && join.single_to_inner.is_some()
+            && join.join_type != JoinType::Inner
         {
+            let mut join = join.clone();
             join.join_type = JoinType::Inner;
+            return Ok(VisitAction::Replace(s_expr.replace_plan(join)));
         }
-
-        Ok(s_expr)
+        Ok(VisitAction::Continue)
     }
 }
 

@@ -4,10 +4,6 @@ set sandbox_tenant = 'test_tenant';
 statement ok
 use tpch_test;
 
-# To make the test stable, we set the dynamic_sample_time_budget_ms to a large vale
-statement ok
-set dynamic_sample_time_budget_ms = 10000;
-
 # cbo will remove the `stat_info` computed by sample, so we need to disable cbo to see the estimate row info in explain
 statement ok
 set enable_cbo = 0;
@@ -531,5 +527,3 @@ KENYA 1998 2556633
 statement ok
 set random_function_seed = 0;
 
-statement ok
-set dynamic_sample_time_budget_ms = 0;

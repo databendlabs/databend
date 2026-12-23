@@ -1,0 +1,284 @@
+statement ok
+CREATE OR REPLACE DATABASE db_05_0072
+
+statement ok
+USE db_05_0072
+
+# The tests below look up which blocks an ALTER rewrites.
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET enable_experimental_column_initial_default = 1
+
+statement ok
+CREATE TABLE t (id INT)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+CREATE TABLE lacks AS SELECT block_location FROM fuse_block('db_05_0072', 't')
+
+# The old rows read a literal default as it is: ADD COLUMN only changes the metadata.
+statement ok
+ALTER TABLE t ADD COLUMN c INT NULL DEFAULT 10 FIRST
+
+statement ok
+INSERT INTO t(id) VALUES (3)
+
+statement ok
+CREATE TABLE stores AS SELECT block_location FROM fuse_block('db_05_0072', 't') WHERE block_location NOT IN (SELECT block_location FROM lacks)
+
+# A changed or removed default keeps the value that the rows which lack the column read, as
+# its initial default: only the metadata changes.
+statement ok
+ALTER TABLE t MODIFY COLUMN c INT NULL DEFAULT 20
+
+statement ok
+INSERT INTO t(id) VALUES (4)
+
+statement ok
+INSERT INTO t(id, c) VALUES (5, NULL)
+
+statement ok
+ALTER TABLE t MODIFY COLUMN c INT NULL DEFAULT 30
+
+statement ok
+INSERT INTO t(id) VALUES (6)
+
+# Omitting DEFAULT removes the default.
+statement ok
+ALTER TABLE t MODIFY COLUMN c INT NULL
+
+statement ok
+INSERT INTO t(id) VALUES (7)
+
+query II
+SELECT (SELECT count(*) FROM lacks WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 't'))), (SELECT count(*) FROM stores WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 't')))
+----
+1 1
+
+query II
+SELECT id, c FROM t ORDER BY id
+----
+1 10
+2 10
+3 10
+4 20
+5 NULL
+6 30
+7 NULL
+
+# Pruning reads the initial default as the statistics of the block that lacks the column.
+query I
+SELECT count(*) FROM t WHERE c = 10
+----
+3
+
+# The old rows read one value of now(), the initial default: ADD COLUMN only changes the
+# metadata. Changing the default later, a compaction and time travel read it too.
+statement ok
+ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT now()
+
+statement ok
+CREATE TABLE observed AS SELECT id, ts FROM t
+
+query II
+SELECT count(DISTINCT ts), (SELECT count(*) FROM lacks WHERE block_location IN (SELECT block_location FROM fuse_block('db_05_0072', 't'))) FROM t
+----
+1 1
+
+statement ok
+SET VARIABLE added_ts = (SELECT snapshot_id FROM fuse_snapshot('db_05_0072', 't') ORDER BY timestamp DESC LIMIT 1)
+
+statement ok
+ALTER TABLE t MODIFY COLUMN ts TIMESTAMP DEFAULT '2020-01-01 00:00:00+00:00'
+
+statement ok
+OPTIMIZE TABLE t COMPACT
+
+query II
+SELECT (SELECT count(*) FROM t JOIN observed o ON t.id = o.id AND t.ts = o.ts), (SELECT count(*) FROM (SELECT id, ts FROM t AT (SNAPSHOT => $added_ts)) h JOIN observed o ON h.id = o.id AND h.ts = o.ts)
+----
+7 7
+
+statement ok
+ALTER TABLE t ADD COLUMN n INT NULL
+
+statement ok
+ALTER TABLE t MODIFY COLUMN n INT NULL DEFAULT 99
+
+query I
+SELECT count(*) FROM t WHERE n IS NULL
+----
+7
+
+# A default that gives each row its own value is written into the old rows after the column
+# is committed.
+statement ok
+ALTER TABLE t ADD COLUMN token STRING DEFAULT uuid() AFTER id
+
+query II
+SELECT count(DISTINCT token), count(n) FROM t
+----
+7 0
+
+statement ok
+CREATE TABLE tokens AS SELECT id, token FROM t
+
+# A per-row default keeps no initial default when it changes: the rows store their values.
+statement ok
+ALTER TABLE t MODIFY COLUMN token STRING DEFAULT 'none'
+
+# A type change rewrites the table; the rows keep their values.
+statement ok
+ALTER TABLE t MODIFY COLUMN c BIGINT NULL
+
+query III
+SELECT count(*), sum(c), count_if(t.ts = o.ts) FROM t JOIN tokens k ON t.id = k.id AND t.token = k.token JOIN observed o ON t.id = o.id
+----
+7 80 7
+
+# A type change that keeps the blocks keeps the old default of the rows that read it.
+statement ok
+ALTER TABLE t ADD COLUMN d DECIMAL(10, 2) DEFAULT 1.25
+
+statement ok
+ALTER TABLE t MODIFY COLUMN d DECIMAL(10, 2) DEFAULT 2.50
+
+statement ok
+ALTER TABLE t MODIFY COLUMN d DECIMAL(15, 2) DEFAULT 3.75
+
+statement ok
+ALTER TABLE t ADD COLUMN s STRING DEFAULT 'old'
+
+statement ok
+ALTER TABLE t MODIFY COLUMN s STRING DEFAULT 'new'
+
+statement ok
+ALTER TABLE t MODIFY COLUMN s BINARY
+
+query I
+SELECT count(*) FROM t WHERE d = 1.25 AND to_string(s) = 'old'
+----
+7
+
+# With change tracking, CHANGES reads the blocks of earlier snapshots through the current
+# schema, also those of deleted rows. A changed default, and a value of the statement for the
+# old rows, are kept as initial defaults and need no rewrite. An ALTER that has to rewrite
+# the rows is rejected on a non-empty table.
+statement ok
+CREATE TABLE ct (id INT, created TIMESTAMP DEFAULT now(), d DECIMAL(10, 2)) change_tracking = true
+
+statement ok
+INSERT INTO ct(id) VALUES (1), (2), (3)
+
+# DDL binds DECIMAL(10, 2) as a 64-bit decimal, and the metadata stores it as a 128-bit one:
+# repeating the definition is no change of type.
+statement ok
+ALTER TABLE ct MODIFY COLUMN d DECIMAL(10, 2)
+
+statement ok
+ALTER TABLE ct MODIFY COLUMN created TIMESTAMP DEFAULT '2020-01-01 00:00:00+00:00'
+
+statement ok
+ALTER TABLE ct ADD COLUMN c INT DEFAULT 1
+
+statement ok
+ALTER TABLE ct MODIFY COLUMN c INT DEFAULT 2
+
+statement ok
+ALTER TABLE ct ADD COLUMN ts TIMESTAMP DEFAULT now()
+
+statement error 1132
+ALTER TABLE ct ADD COLUMN token STRING DEFAULT uuid()
+
+statement error 1132
+ALTER TABLE ct MODIFY COLUMN c BIGINT
+
+statement ok
+INSERT INTO ct(id) VALUES (4)
+
+query IIII
+SELECT count(*), sum(c), count(DISTINCT ts), sum(if(id = 4, c, 0)) FROM ct
+----
+4 5 2 2
+
+# Boolean, map, vector, interval, bitmap, geo, JSON, BINARY and NaN literals read the same in
+# every session: ADD COLUMN keeps no initial default and needs no rewrite. A BINARY default
+# is stored as from_hex(...), whose bytes need not be UTF-8 and do not depend on
+# binary_input_format, and NaN as 'nan'::Float64.
+statement ok
+ALTER TABLE ct ADD COLUMN flags ARRAY(BOOLEAN) DEFAULT [true, false]
+
+statement ok
+ALTER TABLE ct ADD COLUMN m MAP(STRING, INT) DEFAULT {'a': 1}
+
+statement ok
+ALTER TABLE ct ADD COLUMN e VECTOR(2) DEFAULT [1.5, -2]
+
+statement ok
+ALTER TABLE ct ADD COLUMN g GEOGRAPHY DEFAULT 'POINT(1 2)'
+
+statement ok
+ALTER TABLE ct ADD COLUMN shapes ARRAY(GEOMETRY) DEFAULT ['POINT(3 4)']
+
+statement ok
+ALTER TABLE ct ADD COLUMN spans ARRAY(INTERVAL) DEFAULT ['1 day']
+
+statement ok
+ALTER TABLE ct ADD COLUMN sets ARRAY(BITMAP) DEFAULT ['1,3']
+
+statement ok
+ALTER TABLE ct ADD COLUMN docs ARRAY(VARIANT) DEFAULT ['{"a": 1}']
+
+statement ok
+ALTER TABLE ct ADD COLUMN bin BINARY DEFAULT from_hex('ff00')
+
+statement ok
+ALTER TABLE ct ADD COLUMN f DOUBLE DEFAULT 'nan'
+
+statement ok
+SET binary_input_format = 'hex'
+
+query BIBTTTIITR
+SELECT flags[1], m['a'], l2_distance(e, [1.5, -2]::VECTOR(2)) = 0, st_astext(g), st_astext(shapes[1]), to_string(spans[1]), bitmap_count(sets[1]), docs[1]['a']::INT, to_hex(bin), f FROM ct WHERE id = 1
+----
+1 1 1 POINT(1 2) POINT(3 4) 1 day 2 1 ff00 NaN
+
+# Keep the bytes of the initial default, not the current default or a hex decoding.
+statement ok
+ALTER TABLE ct ADD COLUMN v STRING DEFAULT 'a'
+
+statement ok
+ALTER TABLE ct MODIFY COLUMN v STRING DEFAULT 'b'
+
+# Disabling creation must not discard the initial default during a type change.
+statement ok
+UNSET enable_experimental_column_initial_default
+
+statement ok
+ALTER TABLE ct MODIFY COLUMN v BINARY
+
+query T
+SELECT to_hex(v) FROM ct WHERE id = 1
+----
+61
+
+statement ok
+UNSET binary_input_format
+
+# Without initial defaults, both operations require writing the tracked rows.
+statement error 1132
+ALTER TABLE ct ADD COLUMN other_ts TIMESTAMP DEFAULT now()
+
+statement error 1132
+ALTER TABLE ct MODIFY COLUMN f DOUBLE DEFAULT 1
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE db_05_0072
+

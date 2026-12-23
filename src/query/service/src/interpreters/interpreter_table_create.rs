@@ -28,8 +28,6 @@ use databend_common_expression::is_internal_column;
 use databend_common_license::license::Feature;
 use databend_common_license::license::Feature::ComputedColumn;
 use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_common_management::RoleApi;
-use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_app::schema::CommitTableMetaReq;
 use databend_common_meta_app::schema::CreateOption;
@@ -45,7 +43,6 @@ use databend_common_meta_app::schema::TableMeta;
 use databend_common_meta_app::schema::TableNameIdent;
 use databend_common_meta_app::schema::TablePartition;
 use databend_common_meta_app::schema::UpdateTableMetaReq;
-use databend_common_meta_app::tenant::Tenant;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::DefaultExprBinder;
@@ -65,16 +62,13 @@ use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::InvertedIndexUserDictionary;
 use databend_common_storages_fuse::io::MAX_INVERTED_INDEX_USER_DICTIONARY_SIZE;
-use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_attach_table::get_attach_table_handler;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_session::TempTblMgrRef;
 use databend_storages_common_session::abort_staged_temp_table;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_USER_DICTIONARY_LOCATION;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING_BEGIN_VER;
@@ -91,8 +85,10 @@ use databend_storages_common_table_meta::table::cluster_type_from_options;
 use log::error;
 use log::info;
 
+use crate::ee_features::get_attach_table_handler;
 use crate::interpreters::InsertInterpreter;
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::grant_table_ownership;
 use crate::interpreters::common::lineage_enabled;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_count_min_sketch_error_rate;
 use crate::interpreters::common::table_option_validation::is_valid_analyze_frequency_columns;
@@ -117,6 +113,7 @@ use crate::interpreters::common::table_option_validation::is_valid_recluster_dep
 use crate::interpreters::common::table_option_validation::is_valid_row_per_block;
 use crate::interpreters::common::table_option_validation::is_valid_s3_storage_class;
 use crate::interpreters::common::table_option_validation::is_valid_string_dictionary_page_size;
+use crate::interpreters::common::table_option_validation::is_valid_vector_block_size;
 use crate::interpreters::common::table_option_validation::is_valid_virtual_column_layout_options;
 use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
 use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
@@ -301,6 +298,7 @@ impl CreateTableInterpreter {
         // The prefix is moved into the pipeline's 'static finish hook, while the request itself can
         // be consumed by the catalog.
         let temp_prefix = req.table_meta.options.get(OPT_KEY_TEMP_PREFIX).cloned();
+        let catalog_name = req.catalog_name.clone();
         let reply = catalog.create_table(req).await?;
         if !reply.new_table && self.plan.create_option != CreateOption::CreateOrReplace {
             self.ctx.attach_query_lineage(None);
@@ -333,7 +331,8 @@ impl CreateTableInterpreter {
         let db_id = reply.db_id;
 
         if temp_prefix.is_none() && !external_catalog {
-            self.process_ownership(&tenant, reply).await?;
+            grant_table_ownership(&self.ctx, &self.plan.catalog, reply.db_id, reply.table_id)
+                .await?;
         }
 
         // If the table creation query contains column definitions, like 'CREATE TABLE t1(a int) AS SELECT * from t2',
@@ -469,6 +468,7 @@ impl CreateTableInterpreter {
                             db_id,
                             table_id,
                             prev_table_id,
+                            catalog_name,
                             orphan_table_name,
                         };
                         catalog.commit_table_meta(req).await
@@ -540,7 +540,7 @@ impl CreateTableInterpreter {
         // if the tag changed between attempts.
         let mut source_info = clone.table_info.clone();
         let mut attempts = 0;
-        let (reply, mut staged_table_meta, source_snapshot, dictionaries) = loop {
+        let (reply, mut staged_table_meta, source_snapshot, dictionaries, catalog_name) = loop {
             let (req, source_snapshot) = self.build_clone_request(&source_info, clone).await?;
             // Read immutable dictionary snapshots before the source CAS. After it succeeds,
             // the source may drop its index and vacuum the old dictionary while we stage ours.
@@ -549,9 +549,16 @@ impl CreateTableInterpreter {
             let source = FuseTable::try_from_table(source_table.as_ref())?;
             let dictionaries = Self::read_clone_dictionaries(source, &req.table_meta).await?;
             let staged_table_meta = req.table_meta.clone();
+            let catalog_name = req.catalog_name.clone();
             match catalog.create_table(req).await {
                 Ok(reply) => {
-                    break (reply, staged_table_meta, source_snapshot, dictionaries);
+                    break (
+                        reply,
+                        staged_table_meta,
+                        source_snapshot,
+                        dictionaries,
+                        catalog_name,
+                    );
                 }
                 Err(err)
                     if attempts < CLONE_SOURCE_REFRESH_ATTEMPTS
@@ -642,6 +649,7 @@ impl CreateTableInterpreter {
             db_id: reply.db_id,
             table_id,
             prev_table_id: reply.prev_table_id,
+            catalog_name,
             orphan_table_name: reply.orphan_table_name.clone(),
         };
         catalog.commit_table_meta(commit_req).await?;
@@ -675,7 +683,7 @@ impl CreateTableInterpreter {
             )
             .await;
         }
-        self.process_ownership(&tenant, reply).await?;
+        grant_table_ownership(&self.ctx, &self.plan.catalog, reply.db_id, reply.table_id).await?;
 
         Ok(PipelineBuildResult::create())
     }
@@ -838,10 +846,11 @@ impl CreateTableInterpreter {
             cluster_key_info,
             statistics_location,
             TableMetaTimestamps::new(None, Duration::zero()),
-        )?;
+        )?
+        .with_format_version(snapshot.format_version);
         let anchor_location = target
             .meta_location_generator()
-            .gen_snapshot_location(&anchor.snapshot_id, TableSnapshot::VERSION)?;
+            .gen_snapshot_location(&anchor.snapshot_id, anchor.format_version)?;
         target
             .get_operator_ref()
             .write(&anchor_location, anchor.to_bytes()?)
@@ -849,27 +858,6 @@ impl CreateTableInterpreter {
         staged_table_meta
             .options
             .insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), anchor_location);
-        Ok(())
-    }
-
-    // revoke ownership handling is now integrated into the create_table transaction
-    async fn process_ownership(&self, tenant: &Tenant, reply: CreateTableReply) -> Result<()> {
-        // grant the ownership of the table to the current role.
-        let current_role = self.ctx.get_current_role();
-        let role_api = UserApiProvider::instance().role_api(tenant);
-        if let Some(current_role) = current_role {
-            role_api
-                .grant_ownership(
-                    &OwnershipObject::Table {
-                        catalog_name: self.plan.catalog.clone(),
-                        db_id: reply.db_id,
-                        table_id: reply.table_id,
-                    },
-                    &current_role.name,
-                )
-                .await?;
-            RoleCacheManager::instance().invalidate_cache(tenant);
-        }
         Ok(())
     }
 
@@ -938,7 +926,7 @@ impl CreateTableInterpreter {
             self.register_temp_table(prefix).await?;
         }
         if temp_prefix.is_none() && !catalog.is_external() {
-            self.process_ownership(&self.ctx.get_tenant(), reply.clone())
+            grant_table_ownership(&self.ctx, &self.plan.catalog, reply.db_id, reply.table_id)
                 .await?;
         }
         if req.as_dropped {
@@ -960,6 +948,7 @@ impl CreateTableInterpreter {
                     db_id: reply.db_id,
                     table_id: reply.table_id,
                     prev_table_id: reply.prev_table_id,
+                    catalog_name: req.catalog_name.clone(),
                     orphan_table_name: reply.orphan_table_name.clone(),
                 })
                 .await?;
@@ -1121,6 +1110,7 @@ impl CreateTableInterpreter {
         is_valid_block_per_segment(&table_meta.options)?;
         is_valid_row_per_block(&table_meta.options)?;
         is_valid_recluster_depth(&table_meta.options)?;
+        is_valid_vector_block_size(&table_meta.options)?;
         // check bloom_index_columns.
         is_valid_bloom_index_columns(&table_meta.options, table_meta.schema.clone())?;
         is_valid_bloom_index_type(&table_meta.options)?;

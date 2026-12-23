@@ -31,7 +31,7 @@ pub struct PresignPlan {
     pub stage: Box<StageInfo>,
     pub path: String,
     pub action: PresignAction,
-    pub expire: Duration,
+    pub expire: Option<Duration>,
     pub content_type: Option<String>,
 }
 

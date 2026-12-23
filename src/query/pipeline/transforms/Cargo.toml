@@ -12,7 +12,6 @@ async-channel = { workspace = true }
 async-trait = { workspace = true }
 bumpalo = { workspace = true }
 bytesize = { workspace = true }
-databend-common-ast = { workspace = true }
 databend-common-base = { workspace = true }
 databend-common-catalog = { workspace = true }
 databend-common-column = { workspace = true }
@@ -26,13 +25,11 @@ databend-common-tracing = { workspace = true }
 databend-storages-common-cache = { workspace = true }
 enum-as-inner = { workspace = true }
 fastrace = { workspace = true }
-futures = { workspace = true }
 jsonb = { workspace = true }
 log = { workspace = true }
 match-template = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true }
 typetag = { workspace = true }
 
 [dev-dependencies]
@@ -44,6 +41,7 @@ databend-base = { workspace = true }
 divan = { workspace = true }
 itertools = { workspace = true }
 proptest = { workspace = true }
+tokio = { workspace = true }
 
 [[bench]]
 name = "bench"

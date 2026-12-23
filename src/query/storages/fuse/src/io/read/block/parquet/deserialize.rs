@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
@@ -29,9 +30,15 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::FieldRef;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
+use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::ColumnId;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
+use databend_common_expression::types::DataType;
 use databend_storages_common_blocks::trusted_utf8_schema;
 use databend_storages_common_table_meta::meta::Compression;
 use opendal::Buffer;
@@ -42,8 +49,12 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::arrow::parquet_to_arrow_field_levels;
 use parquet::basic::Compression as ParquetCompression;
+use parquet::column::page::Page;
+use parquet::file::metadata::ColumnChunkMetaData;
+use parquet::schema::types::ColumnDescPtr;
 use parquet::schema::types::SchemaDescPtr;
 
+use crate::io::BlockReader;
 use crate::io::read::block::block_reader_merge_io::DataItem;
 use crate::io::read::block::parquet::adapter::RowGroupImplBuilder;
 
@@ -63,6 +74,7 @@ const MAX_CACHED_FIELD_LEVEL_LAYOUTS: usize = 16;
 pub struct ParquetReadSchema {
     arrow_schema: Schema,
     parquet_schema: SchemaDescPtr,
+    empty_column_metadatas: Vec<ColumnChunkMetaData>,
     column_id_to_dfs_id: HashMap<ColumnId, usize>,
     /// Arrow fields the columns are read as if they differ from `arrow_schema`, see
     /// [`dictionary_hint_fields`].
@@ -82,6 +94,16 @@ impl ParquetReadSchema {
         let parquet_schema = Arc::new(trusted_utf8_schema(
             &ArrowSchemaConverter::new().convert(&arrow_schema)?,
         )?);
+        let empty_column_metadatas = (0..parquet_schema.num_columns())
+            .map(|dfs_id| {
+                ColumnChunkMetaData::builder(parquet_schema.column(dfs_id))
+                    .set_compression(ParquetCompression::UNCOMPRESSED)
+                    .set_data_page_offset(0)
+                    .set_total_compressed_size(0)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
         let column_id_to_dfs_id = original_schema
             .to_leaf_column_ids()
             .iter()
@@ -91,10 +113,91 @@ impl ParquetReadSchema {
         Ok(Self {
             arrow_schema,
             parquet_schema,
+            empty_column_metadatas,
             column_id_to_dfs_id,
             hint_fields,
             dictionary_ndv_ratio,
         })
+    }
+
+    /// Whether the Parquet leaf of `column_id` is repeated, i.e. inside an array or a map, so
+    /// that a page header does not tell the rows of the page. `None` if it is not a leaf.
+    pub fn is_repeated_leaf(&self, column_id: ColumnId) -> Option<bool> {
+        let dfs_id = *self.column_id_to_dfs_id.get(&column_id)?;
+        Some(self.parquet_schema.column(dfs_id).max_rep_level() > 0)
+    }
+
+    /// Parquet leaf column descriptor for `column_id`.
+    pub fn leaf_column_descriptor(&self, column_id: ColumnId) -> Option<ColumnDescPtr> {
+        self.column_id_to_dfs_id
+            .get(&column_id)
+            .map(|&dfs_id| self.parquet_schema.column(dfs_id))
+    }
+
+    /// Precomputes [`FieldLevels`] for decoding `field` alone (no dictionary hints).
+    pub fn single_field_levels(
+        &self,
+        field: &databend_common_expression::TableField,
+    ) -> databend_common_exception::Result<FieldLevels> {
+        let mut dfs_ids: Vec<usize> = field
+            .leaf_column_ids()
+            .into_iter()
+            .map(|id| self.column_id_to_dfs_id[&id])
+            .collect();
+        dfs_ids.sort_unstable();
+        Ok(parquet_to_arrow_field_levels(
+            &self.parquet_schema,
+            ProjectionMask::leaves(&self.parquet_schema, dfs_ids),
+            Some(self.arrow_schema.fields()),
+        )?)
+    }
+
+    /// Decodes a single top-level single-leaf field `field_name` from an already-decompressed
+    /// [`Page`] in memory (with optional [`RowSelection`] within `0..page_rows`), avoiding a
+    /// second decompression and without requiring any `BlockReader` / `TableContext`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_in_memory_single_leaf_page(
+        &self,
+        field_name: &str,
+        data_type: &DataType,
+        field_levels: &FieldLevels,
+        column_id: ColumnId,
+        page_rows: usize,
+        page: Page,
+        row_selection: Option<RowSelection>,
+    ) -> databend_common_exception::Result<Column> {
+        GlobalIORuntime::debug_assert_not_on_io_runtime("Parquet in-memory page decode");
+        let out_rows = row_selection
+            .as_ref()
+            .map_or(page_rows, RowSelection::row_count);
+        if out_rows == 0 || page_rows == 0 {
+            return Ok(ColumnBuilder::with_capacity(data_type, 0).build());
+        }
+        let dfs_id = self.column_id_to_dfs_id[&column_id];
+        let row_group = RowGroupImplBuilder::new(
+            page_rows,
+            &self.parquet_schema,
+            ParquetCompression::UNCOMPRESSED,
+        )
+        .with_empty_metadatas(&self.empty_column_metadatas)
+        .build_single_in_memory_page(dfs_id, page);
+        let reader = ParquetRecordBatchReader::try_new_with_row_groups(
+            field_levels,
+            &row_group,
+            out_rows.max(1),
+            row_selection,
+        )?;
+        let path = [field_name.to_string()];
+        let mut columns = Vec::with_capacity(1);
+        for batch in reader {
+            let array = super::column_by_name(&batch?, &path);
+            columns.push(Column::from_arrow_rs(array, data_type)?);
+        }
+        match columns.len() {
+            0 => Ok(ColumnBuilder::with_capacity(data_type, 0).build()),
+            1 => Ok(columns.pop().unwrap()),
+            _ => Column::concat_columns(columns),
+        }
     }
 
     fn field_levels(&self, key: &FieldLevelsKey) -> databend_common_exception::Result<FieldLevels> {
@@ -316,13 +419,15 @@ pub(super) fn column_chunks_record_reader<'a>(
     selection: Option<RowSelection>,
     batch_size: usize,
 ) -> databend_common_exception::Result<ParquetRecordBatchReader> {
+    GlobalIORuntime::debug_assert_not_on_io_runtime("parquet column chunk decode");
     let column_chunks = column_chunks.into_iter();
     let mut projection_mask = Vec::with_capacity(column_chunks.size_hint().0);
     let mut builder = RowGroupImplBuilder::new(
         num_rows,
         &read_schema.parquet_schema,
         ParquetCompression::from(default_compression),
-    );
+    )
+    .with_empty_metadatas(&read_schema.empty_column_metadatas);
     for (column_id, bytes) in column_chunks {
         let dfs_id = read_schema.column_id_to_dfs_id[column_id];
         projection_mask.push(dfs_id);
@@ -390,6 +495,178 @@ pub(super) fn column_chunks_record_reader<'a>(
         batch_size,
         selection,
     )?)
+}
+
+impl BlockReader {
+    /// Parquet leaves of projected field `index`, each paired with whether it is repeated.
+    pub fn field_leaves(&self, index: usize) -> Vec<(ColumnId, bool)> {
+        self.projected_schema.fields[index]
+            .leaf_column_ids()
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    self.parquet_read_schema
+                        .is_repeated_leaf(id)
+                        .unwrap_or(false),
+                )
+            })
+            .collect()
+    }
+
+    /// Default value of projected field `index` when absent from a block.
+    pub fn default_value(&self, index: usize) -> &Scalar {
+        &self.default_vals[index]
+    }
+
+    /// Decodes projected field `index` from leaf chunks holding whole pages (optional dictionary
+    /// page + data pages) starting on a row boundary.
+    pub fn decode_field_pages(
+        &self,
+        index: usize,
+        max_rows: usize,
+        chunks: &[(ColumnId, Buffer, Compression)],
+    ) -> databend_common_exception::Result<Column> {
+        let data_type: DataType = self.projected_schema.fields[index].data_type().into();
+        let default_codec = chunks.first().map_or(Compression::None, |c| c.2);
+        let codecs: HashMap<_, _> = chunks.iter().map(|&(id, _, c)| (id, c)).collect();
+        let reader = column_chunks_record_reader(
+            &self.original_schema,
+            &self.parquet_read_schema,
+            None,
+            max_rows,
+            chunks.iter().map(|(id, buf, _)| (id, buf)),
+            default_codec,
+            |id| codecs.get(&id).copied().unwrap_or(default_codec),
+            None,
+            max_rows.max(1),
+        )?;
+        let mut columns = Vec::with_capacity(1);
+        for batch in reader {
+            let array = super::column_by_name(&batch?, &self.parquet_name_paths[index]);
+            columns.push(Column::from_arrow_rs(array, &data_type)?);
+        }
+        match columns.len() {
+            0 => Ok(ColumnBuilder::with_capacity(&data_type, 0).build()),
+            1 => Ok(columns.pop().unwrap()),
+            _ => Column::concat_columns(columns),
+        }
+    }
+
+    /// Decodes only the projected fields in `field_positions` (at `row_selection` or all
+    /// `origin_num_rows` when `None`) from raw column chunks in one batched Parquet reader pass,
+    /// reusing `field_levels` across blocks.
+    ///
+    /// Returns `Ok(None)` if any requested nested field is only partially present in `raw_chunks`.
+    /// Completely absent fields (e.g. `ADD COLUMN`) are returned as `Const(default_value)`.
+    pub fn deserialize_selected_fields(
+        &self,
+        field_positions: &[usize],
+        origin_num_rows: usize,
+        raw_chunks: &HashMap<ColumnId, Buffer>,
+        compression: Compression,
+        row_selection: Option<RowSelection>,
+        field_levels: &mut FieldLevelsCache,
+    ) -> databend_common_exception::Result<Option<HashMap<usize, BlockEntry>>> {
+        if let Some(fallback) = self.stored_fallback.as_deref()
+            && fallback.has_missing_in_positions(field_positions, |id| raw_chunks.contains_key(id))
+        {
+            return Ok(None);
+        }
+
+        let out_rows = row_selection
+            .as_ref()
+            .map_or(origin_num_rows, RowSelection::row_count);
+        let mut out = HashMap::with_capacity(field_positions.len());
+        let mut present_fields = Vec::with_capacity(field_positions.len());
+        let mut chunk_refs: Vec<(ColumnId, &Buffer)> = Vec::new();
+        let mut seen = HashSet::with_capacity(field_positions.len());
+
+        for &pos in field_positions {
+            if !seen.insert(pos) {
+                continue;
+            }
+            let leaves = self.projected_schema.fields[pos].leaf_column_ids();
+            let present = leaves
+                .iter()
+                .filter(|id| raw_chunks.contains_key(id))
+                .count();
+            if present == 0 {
+                let dt: DataType = self.projected_schema.fields[pos].data_type().into();
+                out.insert(
+                    pos,
+                    BlockEntry::new_const_column(dt, self.default_vals[pos].clone(), out_rows),
+                );
+            } else if present == leaves.len() {
+                for id in leaves {
+                    chunk_refs.push((id, &raw_chunks[&id]));
+                }
+                present_fields.push(pos);
+            } else {
+                return Ok(None);
+            }
+        }
+
+        if present_fields.is_empty() || out_rows == 0 {
+            for pos in present_fields {
+                let dt: DataType = self.projected_schema.fields[pos].data_type().into();
+                out.insert(
+                    pos,
+                    BlockEntry::Column(ColumnBuilder::with_capacity(&dt, 0).build()),
+                );
+            }
+            return Ok(Some(out));
+        }
+
+        let reader = column_chunks_record_reader(
+            &self.original_schema,
+            &self.parquet_read_schema,
+            Some(field_levels),
+            origin_num_rows,
+            chunk_refs.iter().map(|(id, buf)| (id, *buf)),
+            compression,
+            |_| compression,
+            row_selection,
+            out_rows.max(1),
+        )?;
+
+        let data_types: Vec<DataType> = present_fields
+            .iter()
+            .map(|&pos| self.projected_schema.fields[pos].data_type().into())
+            .collect();
+        let mut per_field: Vec<Vec<Column>> = vec![Vec::with_capacity(1); present_fields.len()];
+        for batch in reader {
+            let batch = batch?;
+            for (slot, (&pos, dt)) in present_fields.iter().zip(&data_types).enumerate() {
+                let array = super::column_by_name(&batch, &self.parquet_name_paths[pos]);
+                per_field[slot].push(Column::from_arrow_rs(array, dt)?);
+            }
+        }
+        for ((pos, dt), mut cols) in present_fields.into_iter().zip(data_types).zip(per_field) {
+            let col = match cols.len() {
+                0 => ColumnBuilder::with_capacity(&dt, 0).build(),
+                1 => cols.pop().unwrap(),
+                _ => Column::concat_columns(cols)?,
+            };
+            out.insert(pos, BlockEntry::Column(col));
+        }
+        Ok(Some(out))
+    }
+
+    /// Shared pure-schema Parquet reader metadata.
+    pub(crate) fn parquet_read_schema(&self) -> &Arc<ParquetReadSchema> {
+        &self.parquet_read_schema
+    }
+
+    /// Precomputes [`FieldLevels`] for decoding projected field `index` alone (no dictionary
+    /// hints), so repeated single-field page decodes avoid re-walking the full table schema.
+    pub fn single_field_levels(
+        &self,
+        index: usize,
+    ) -> databend_common_exception::Result<FieldLevels> {
+        self.parquet_read_schema
+            .single_field_levels(&self.projected_schema.fields[index])
+    }
 }
 
 #[cfg(test)]

@@ -56,6 +56,7 @@ static SNAPSHOT_V1: SnapshotVersion = SnapshotVersion::V1(PhantomData);
 static SNAPSHOT_V2: SnapshotVersion = SnapshotVersion::V2(PhantomData);
 static SNAPSHOT_V3: SnapshotVersion = SnapshotVersion::V3(PhantomData);
 static SNAPSHOT_V4: SnapshotVersion = SnapshotVersion::V4(PhantomData);
+static SNAPSHOT_V5: SnapshotVersion = SnapshotVersion::V5(PhantomData);
 
 static SNAPSHOT_STATISTICS_V0: TableSnapshotStatisticsVersion =
     TableSnapshotStatisticsVersion::V0(PhantomData);
@@ -76,6 +77,7 @@ pub struct TableMetaLocationGenerator {
     segment_info_location_prefix: String,
     bloom_index_location_prefix: String,
     snapshot_location_prefix: String,
+    snapshot_statistics_location_prefix: String,
     agg_index_location_prefix: String,
     inverted_index_location_prefix: String,
     inverted_index_v2_location_prefix: String,
@@ -83,6 +85,7 @@ pub struct TableMetaLocationGenerator {
     vector_index_location_prefix: String,
     vector_index_v2_location_prefix: String,
     spatial_index_location_prefix: String,
+    virtual_block_location_prefix: String,
     segment_statistics_location_prefix: String,
     segment_zone_map_location_prefix: String,
 }
@@ -95,6 +98,8 @@ impl TableMetaLocationGenerator {
             format!("{}/{}/", prefix, FUSE_TBL_XOR_BLOOM_INDEX_PREFIX);
         let segment_info_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_PREFIX);
         let snapshot_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_SNAPSHOT_PREFIX);
+        let snapshot_statistics_location_prefix =
+            format!("{}/{}/", prefix, FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX);
         let agg_index_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_AGG_INDEX_PREFIX);
         let inverted_index_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_INVERTED_INDEX_PREFIX);
@@ -107,6 +112,12 @@ impl TableMetaLocationGenerator {
             format!("{}/{}/", prefix, FUSE_TBL_VECTOR_INDEX_PREFIX_V2);
         let spatial_index_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_SPATIAL_INDEX_PREFIX);
+        let trimmed_prefix = prefix.trim_matches('/');
+        let virtual_block_location_prefix = if trimmed_prefix.is_empty() {
+            format!("{}/", FUSE_TBL_VIRTUAL_BLOCK_PREFIX)
+        } else {
+            format!("{}/{}/", trimmed_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX)
+        };
         let segment_statistics_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_STATISTICS_PREFIX);
         let segment_zone_map_location_prefix =
@@ -118,6 +129,7 @@ impl TableMetaLocationGenerator {
             segment_info_location_prefix,
             bloom_index_location_prefix,
             snapshot_location_prefix,
+            snapshot_statistics_location_prefix,
             agg_index_location_prefix,
             inverted_index_location_prefix,
             inverted_index_v2_location_prefix,
@@ -125,6 +137,7 @@ impl TableMetaLocationGenerator {
             vector_index_location_prefix,
             vector_index_v2_location_prefix,
             spatial_index_location_prefix,
+            virtual_block_location_prefix,
             segment_statistics_location_prefix,
             segment_zone_map_location_prefix,
         }
@@ -159,12 +172,20 @@ impl TableMetaLocationGenerator {
         &self.spatial_index_location_prefix
     }
 
+    pub fn virtual_block_location_prefix(&self) -> &str {
+        &self.virtual_block_location_prefix
+    }
+
     pub fn segment_location_prefix(&self) -> &str {
         &self.segment_info_location_prefix
     }
 
     pub fn snapshot_location_prefix(&self) -> &str {
         &self.snapshot_location_prefix
+    }
+
+    pub fn snapshot_statistics_location_prefix(&self) -> &str {
+        &self.snapshot_statistics_location_prefix
     }
 
     pub fn segment_statistics_location_prefix(&self) -> &str {
@@ -222,40 +243,39 @@ impl TableMetaLocationGenerator {
     }
 
     /// Generates a new immutable vector-index bundle location for one index build,
-    /// `_i_v_v2/{index_version}/h{uuid}.index`, mirroring inverted-index V2. The
-    /// `h`-prefixed object UUID lets vacuum select candidates by name and age.
-    pub fn gen_vector_index_v2_location(&self, index_version: &str) -> Location {
+    /// `_i_v_v2/{index_version}/h{uuid}.index`, mirroring inverted-index V2.
+    ///
+    /// The `h`-prefixed object UUID carries `segment_block_timestamp`, as a block's does:
+    /// vacuum removes unreferenced objects named before its gc root, so the name must not
+    /// be older than a snapshot committed while this statement runs.
+    pub fn gen_vector_index_v2_location(
+        &self,
+        index_version: &str,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Location {
+        let index_object_id = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
         (
             format!(
                 "{}{}/{}{}.index",
                 self.vector_index_v2_location_prefix(),
                 index_version,
                 VACUUM2_OBJECT_KEY_PREFIX,
-                Uuid::now_v7().as_simple(),
+                index_object_id.as_simple(),
             ),
             u64::from(VECTOR_BUNDLE_VERSION),
         )
     }
 
-    pub fn block_vector_index_location(&self) -> Location {
-        let uuid = Uuid::now_v7();
+    pub fn block_spatial_index_location(
+        &self,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Location {
+        let uuid = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
         (
             format!(
-                "{}{}_v{}.parquet",
-                self.block_vector_index_prefix(),
-                uuid.as_simple(),
-                BlockFilter::VERSION,
-            ),
-            BlockFilter::VERSION,
-        )
-    }
-
-    pub fn block_spatial_index_location(&self) -> Location {
-        let uuid = Uuid::now_v7();
-        (
-            format!(
-                "{}{}_v{}.parquet",
+                "{}{}{}_v{}.parquet",
                 self.block_spatial_index_prefix(),
+                VACUUM2_OBJECT_KEY_PREFIX,
                 uuid.as_simple(),
                 BlockFilter::VERSION,
             ),
@@ -309,7 +329,9 @@ impl TableMetaLocationGenerator {
     }
 
     pub fn snapshot_version(location: impl AsRef<str>) -> u64 {
-        if location.as_ref().ends_with(SNAPSHOT_V4.suffix().as_str()) {
+        if location.as_ref().ends_with(SNAPSHOT_V5.suffix().as_str()) {
+            SNAPSHOT_V5.version()
+        } else if location.as_ref().ends_with(SNAPSHOT_V4.suffix().as_str()) {
             SNAPSHOT_V4.version()
         } else if location.as_ref().ends_with(SNAPSHOT_V3.suffix().as_str()) {
             SNAPSHOT_V3.version()
@@ -333,6 +355,34 @@ impl TableMetaLocationGenerator {
 
     pub fn gen_last_snapshot_hint_location(&self) -> String {
         format!("{}/{}", self.prefix, FUSE_TBL_LAST_SNAPSHOT_HINT_V2)
+    }
+
+    /// Generates an immutable `_vb_v2` sidecar location under this table's own storage prefix.
+    /// Writing under the target table's prefix ensures clone `REFRESH VIRTUAL COLUMN` never
+    /// places clone-leased sidecars inside an ancestor table's `_vb_v2/` namespace.
+    pub fn gen_table_virtual_block_location(
+        &self,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
+    ) -> String {
+        match table_meta_timestamps {
+            Some(timestamps) => {
+                let generation = uuid_from_date_time(timestamps.segment_block_timestamp);
+                format!(
+                    "{}{}{}.parquet",
+                    self.virtual_block_location_prefix,
+                    VACUUM2_OBJECT_KEY_PREFIX,
+                    generation.as_simple(),
+                )
+            }
+            None => {
+                let generation = Uuid::now_v7();
+                format!(
+                    "{}{}.parquet",
+                    self.virtual_block_location_prefix,
+                    generation.as_simple(),
+                )
+            }
+        }
     }
 
     /// Generates an immutable location for one virtual-column sidecar generation.
@@ -378,14 +428,6 @@ impl TableMetaLocationGenerator {
             .find(|(suffix, _)| table_statistics_location.as_ref().ends_with(suffix))
             .map(|(_, version)| *version)
             .unwrap_or(SNAPSHOT_STATISTICS_V4.version())
-    }
-
-    pub fn gen_agg_index_location_from_block_location(loc: &str, index_id: u64) -> String {
-        let splits = loc.split('/').collect::<Vec<_>>();
-        let len = splits.len();
-        let prefix = splits[..len - 2].join("/");
-        let block_name = trim_object_prefix(splits[len - 1]);
-        format!("{prefix}/{FUSE_TBL_AGG_INDEX_PREFIX}/{index_id}/{block_name}")
     }
 
     pub fn agg_index_location_prefix(&self) -> &str {
@@ -437,12 +479,27 @@ impl TableMetaLocationGenerator {
         )
     }
 
+    pub fn gen_specific_vector_index_v2_prefix(&self, index_version: &str) -> String {
+        format!(
+            "{}{}/",
+            self.vector_index_v2_location_prefix(),
+            index_version,
+        )
+    }
+
     /// Generates a new immutable inverted-index object location for one index build.
     ///
     /// The `h`-prefixed object UUID is independent from the data block UUID, so rebuilding the
     /// same index generation never overwrites an object still referenced by an older snapshot.
-    pub fn gen_inverted_index_v2_location(&self, index_version: &str) -> String {
-        let index_object_id = Uuid::now_v7();
+    /// It carries `segment_block_timestamp`, as a block's does: vacuum removes unreferenced
+    /// objects named before its gc root, so the name must not be older than a snapshot
+    /// committed while this statement runs.
+    pub fn gen_inverted_index_v2_location(
+        &self,
+        index_version: &str,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> String {
+        let index_object_id = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
         format!(
             "{}{}/{}{}.index",
             self.inverted_index_v2_location_prefix(),
@@ -515,14 +572,23 @@ impl SnapshotLocationCreator for SnapshotVersion {
             SnapshotVersion::V2(_) => "_v2.json".to_string(),
             SnapshotVersion::V3(_) => "_v3.bincode".to_string(),
             SnapshotVersion::V4(_) => "_v4.mpk".to_string(),
+            SnapshotVersion::V5(_) => "_v5.mpk".to_string(),
         }
     }
 }
 
 impl SnapshotLocationCreator for TableSnapshotStatisticsVersion {
     fn create(&self, id: &Uuid, prefix: impl AsRef<str>) -> String {
+        let vacuum_prefix = if id
+            .get_version()
+            .is_some_and(|v| matches!(v, Version::SortRand))
+        {
+            VACUUM2_OBJECT_KEY_PREFIX
+        } else {
+            ""
+        };
         format!(
-            "{}/{}/{}{}",
+            "{}/{}/{vacuum_prefix}{}{}",
             prefix.as_ref(),
             FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX,
             id.simple(),
@@ -557,5 +623,94 @@ mod tests {
         assert_eq!(generation.len(), 32);
         assert!(generation.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert!(!first.contains("block_v4"));
+    }
+
+    /// Vacuum removes unreferenced index objects named before its gc root. A name from the
+    /// wall clock is older than a snapshot committed while the writing statement runs.
+    #[test]
+    fn test_index_v2_locations_carry_segment_block_timestamp() {
+        use chrono::Duration;
+        use databend_storages_common_table_meta::meta::try_extract_uuid_v7_timestamp_from_path;
+
+        let generator = TableMetaLocationGenerator::new("table".to_string());
+        let timestamps = TableMetaTimestamps::new(None, Duration::hours(1));
+        let expected = timestamps.segment_block_timestamp.timestamp_millis();
+        let (block, _) = generator.gen_block_location(timestamps).0;
+
+        let inverted = generator.gen_inverted_index_v2_location("version", timestamps);
+        let (vector, _) = generator.gen_vector_index_v2_location("version", timestamps);
+        let (spatial, _) = generator.block_spatial_index_location(timestamps);
+        let virtual_block = generator.gen_table_virtual_block_location(Some(timestamps));
+        let stats_uuid = uuid_from_date_time(timestamps.segment_block_timestamp);
+        let stats = generator
+            .snapshot_statistics_location_from_uuid(&stats_uuid, SNAPSHOT_STATISTICS_V4.version())
+            .unwrap();
+        for location in [&block, &inverted, &vector, &spatial, &virtual_block, &stats] {
+            assert!(
+                location
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .starts_with(VACUUM2_OBJECT_KEY_PREFIX),
+                "{location}"
+            );
+            let timestamp = try_extract_uuid_v7_timestamp_from_path(location)
+                .unwrap()
+                .unwrap();
+            assert_eq!(timestamp.timestamp_millis(), expected, "{location}");
+        }
+        assert_ne!(
+            inverted,
+            generator.gen_inverted_index_v2_location("version", timestamps)
+        );
+        assert_ne!(
+            vector,
+            generator
+                .gen_vector_index_v2_location("version", timestamps)
+                .0
+        );
+    }
+
+    #[test]
+    fn test_clone_virtual_block_location_uses_target_table_prefix() {
+        use chrono::Duration;
+        use databend_storages_common_table_meta::meta::try_extract_uuid_v7_timestamp_from_path;
+
+        let source_gen = TableMetaLocationGenerator::new("1/100".to_string());
+        let clone_gen = TableMetaLocationGenerator::new("1/200".to_string());
+        let timestamps = TableMetaTimestamps::new(None, Duration::hours(1));
+        let (source_block, _) = source_gen.gen_block_location(timestamps).0;
+        assert!(source_block.starts_with("1/100/_b/"));
+
+        let clone_sidecar = clone_gen.gen_table_virtual_block_location(Some(timestamps));
+        assert!(
+            clone_sidecar.starts_with(clone_gen.virtual_block_location_prefix()),
+            "{clone_sidecar}"
+        );
+        assert!(
+            clone_sidecar.starts_with("1/200/_vb_v2/h"),
+            "{clone_sidecar}"
+        );
+        let ts = try_extract_uuid_v7_timestamp_from_path(&clone_sidecar)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ts.timestamp_millis(),
+            timestamps.segment_block_timestamp.timestamp_millis()
+        );
+
+        for (prefix, expected) in [
+            ("", "_vb_v2/"),
+            ("/", "_vb_v2/"),
+            ("/1/100", "1/100/_vb_v2/"),
+            ("1/100/", "1/100/_vb_v2/"),
+        ] {
+            let generator = TableMetaLocationGenerator::new(prefix.to_string());
+            assert_eq!(
+                generator.virtual_block_location_prefix(),
+                expected,
+                "{prefix}"
+            );
+        }
     }
 }

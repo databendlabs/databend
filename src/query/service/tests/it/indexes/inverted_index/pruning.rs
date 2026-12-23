@@ -17,22 +17,29 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::Engine;
+use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::InvertedIndexInfo;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnRef;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
+use databend_common_expression::Expr;
 use databend_common_expression::FromData;
+use databend_common_expression::SEARCH_MATCHED_COL_NAME;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::TableSchemaRefExt;
+use databend_common_expression::type_check::check_function;
+use databend_common_expression::types::DataType;
 use databend_common_expression::types::F32;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::VariantType;
 use databend_common_expression::types::number::UInt64Type;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
@@ -550,6 +557,7 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         table: test_tbl_name.to_string(),
         index_name: index_name.clone(),
         segment_locs: None,
+        limit: None,
     };
     let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter
@@ -777,6 +785,28 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         }),
         ..Default::default()
     };
+    // `WHERE match(..)` requires the match, `WHERE NOT match(..)` does not.
+    let matched = Expr::ColumnRef(ColumnRef {
+        span: None,
+        id: SEARCH_MATCHED_COL_NAME.to_string(),
+        data_type: DataType::Boolean,
+        display_name: SEARCH_MATCHED_COL_NAME.to_string(),
+    });
+    let not_matched = check_function(None, "not", &[], vec![matched.clone()], &BUILTIN_FUNCTIONS)?;
+    let requires_match = Filters {
+        filter: matched.as_remote_expr(),
+        inverted_filter: not_matched.as_remote_expr(),
+    };
+    let allows_unmatched = Filters {
+        filter: not_matched.as_remote_expr(),
+        inverted_filter: matched.as_remote_expr(),
+    };
+    // No block has a match for the query of `e1`.
+    let unmatched = PushDownInfo {
+        filters: Some(allows_unmatched),
+        ..e1.clone()
+    };
+
     let extras = vec![
         (Some(e1), 0, 0),
         (Some(e2), 2, 2),
@@ -796,6 +826,10 @@ async fn test_block_pruner() -> anyhow::Result<()> {
     ];
 
     for (extra, expected_blocks, expected_rows) in extras {
+        let extra = extra.map(|extra| PushDownInfo {
+            filters: Some(requires_match.clone()),
+            ..extra
+        });
         let block_metas = apply_block_pruning(
             snapshot.clone(),
             table.get_table_info().schema(),
@@ -817,6 +851,31 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         assert_eq!(expected_rows, rows);
         assert_eq!(expected_blocks, block_metas.len());
     }
+
+    // A filter that does not require the match keeps the blocks without matches.
+    let mut kept = Vec::new();
+    for extra in [None, Some(unmatched)] {
+        let block_metas = apply_block_pruning(
+            snapshot.clone(),
+            table.get_table_info().schema(),
+            &extra,
+            ctx.clone(),
+            fuse_table.get_operator(),
+            fuse_table.bloom_index_cols(),
+        )
+        .await?;
+        kept.push(block_metas);
+    }
+    let [all_blocks, unmatched_blocks] = kept.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(unmatched_blocks.len(), all_blocks.len());
+    assert!(unmatched_blocks.iter().all(|(index, _)| {
+        index
+            .inverted_index_matches
+            .as_ref()
+            .is_some_and(|matches| matches.rows.is_empty())
+    }));
 
     Ok(())
 }

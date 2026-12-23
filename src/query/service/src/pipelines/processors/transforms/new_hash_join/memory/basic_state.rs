@@ -44,6 +44,8 @@ pub struct BasicHashJoinState {
     pub hash_table: CStyleCell<HashJoinHashTable>,
 
     pub scan_map: CStyleCell<Vec<Vec<u8>>>,
+    /// Why the mark of each build row is NULL, if it is. Only a LEFT MARK join fills it.
+    pub mark_nulls: CStyleCell<Vec<Vec<u8>>>,
     pub scan_queue: CStyleCell<VecDeque<usize>>,
     pub broadcast_row_ids: CStyleCell<Vec<Buffer<u64>>>,
 }
@@ -62,6 +64,7 @@ impl BasicHashJoinState {
             arenas: CStyleCell::new(Vec::new()),
             hash_table: CStyleCell::new(HashJoinHashTable::Null),
             scan_map: CStyleCell::new(Vec::new()),
+            mark_nulls: CStyleCell::new(Vec::new()),
             scan_queue: CStyleCell::new(VecDeque::new()),
             broadcast_row_ids: CStyleCell::new(Vec::new()),
         }
@@ -80,6 +83,7 @@ impl BasicHashJoinState {
         self.arenas.as_mut().clear();
         self.build_queue.as_mut().clear();
         self.scan_map.as_mut().clear();
+        self.mark_nulls.as_mut().clear();
         self.scan_queue.as_mut().clear();
         self.broadcast_row_ids.as_mut().clear();
         *self.hash_table.as_mut() = HashJoinHashTable::Null;
@@ -153,6 +157,7 @@ impl BasicHashJoinState {
         self.chunks.as_mut().push(chunk);
         self.build_queue.as_mut().push_back(chunk_index);
         self.scan_map.as_mut().push(vec![]);
+        self.mark_nulls.as_mut().push(vec![]);
         self.scan_queue.as_mut().push_back(chunk_index);
         self.broadcast_row_ids.as_mut().push(Buffer::default());
     }

@@ -15,7 +15,6 @@
 mod async_mpsc_sink;
 mod async_sink;
 mod empty_sink;
-mod sync_mpsc_sink;
 mod sync_sink;
 
 mod sync_sink_sender;
@@ -25,8 +24,6 @@ pub use async_mpsc_sink::AsyncMpscSinker;
 pub use async_sink::AsyncSink;
 pub use async_sink::AsyncSinker;
 pub use empty_sink::EmptySink;
-pub use sync_mpsc_sink::SyncMpscSink;
-pub use sync_mpsc_sink::SyncMpscSinker;
 pub use sync_sink::Sink;
 pub use sync_sink::Sinker;
 pub use sync_sink_sender::SyncSenderSink;

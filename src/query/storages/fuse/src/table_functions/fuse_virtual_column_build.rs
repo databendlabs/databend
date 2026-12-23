@@ -267,9 +267,11 @@ fn build_block_virtual_columns(
     block: DataBlock,
 ) -> Result<DataBlock> {
     builder.add_block(&block)?;
-    let state = builder.finalize(
+    let state = builder.finalize_for_table(
         &table.get_write_settings(),
         &(block_location.to_string(), 0),
+        table.meta_location_generator(),
+        None,
     )?;
     if state.data.is_empty() {
         return Ok(DataBlock::empty_with_schema(

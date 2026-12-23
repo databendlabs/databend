@@ -45,7 +45,9 @@ use databend_common_version::VERGEN_BUILD_TIMESTAMP;
 use databend_common_version::VERGEN_GIT_SHA;
 use databend_common_version::VERGEN_RUSTC_SEMVER;
 use databend_meta::Secret;
+use databend_meta::configs::AdminAuthConfig as InnerAdminAuthConfig;
 use databend_meta::configs::AdminConfig;
+use databend_meta::configs::AdminToken as InnerAdminToken;
 use databend_meta::configs::GrpcAuthConfig as InnerGrpcAuthConfig;
 use databend_meta::configs::GrpcConfig;
 use databend_meta::configs::GrpcCredential as InnerGrpcCredential;
@@ -101,6 +103,28 @@ pub struct GrpcCredential {
     pub password: String,
 }
 
+/// Bearer token authentication of the admin HTTP API, loaded from the
+/// meta-server config file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AdminAuthConfig {
+    /// Accepted tokens, each under the name that logs and metrics show.
+    pub tokens: Vec<AdminToken>,
+
+    /// Whether to refuse a request without an accepted token.
+    pub strict: bool,
+}
+
+/// One accepted admin API token.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminToken {
+    /// Shown in logs and metrics in place of the token.
+    pub name: String,
+
+    /// Plaintext token converted to a redacting `Secret` after config merge.
+    pub token: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Parser)]
 #[clap(about, author, version = &**FULL_VERSION)]
 #[serde(default)]
@@ -137,6 +161,13 @@ pub struct Config {
 
     #[clap(long, default_value = "")]
     pub admin_tls_server_key: String,
+
+    /// Authentication policy for the admin HTTP API.
+    ///
+    /// Read from the config file only, as `grpc_auth` is, so that a token
+    /// never shows up in a process listing.
+    #[clap(skip)]
+    pub admin_auth: Option<AdminAuthConfig>,
 
     /// Listening address for public APIs
     ///
@@ -204,9 +235,22 @@ impl Default for MetaConfig {
             admin: AdminConfig {
                 api_address: "127.0.0.1:28002".to_string(),
                 tls: TlsConfig::default(),
+                auth: None,
             },
             service: MetaServiceConfig::default(),
         }
+    }
+}
+
+impl MetaConfig {
+    /// Checks the config before the node starts.
+    ///
+    /// The admin config is checked here, not in `MetaServiceConfig::validate()`,
+    /// because an admin token must not equal a gRPC password or a raft secret
+    /// of `service`, and only this struct holds both.
+    pub fn validate(&self) -> Result<(), MetaStartupError> {
+        self.service.validate()?;
+        self.admin.validate(&self.service)
     }
 }
 
@@ -259,6 +303,46 @@ impl From<InnerGrpcAuthConfig> for GrpcAuthConfig {
     }
 }
 
+impl From<AdminToken> for InnerAdminToken {
+    fn from(token: AdminToken) -> Self {
+        Self {
+            name: token.name,
+            token: Secret::new(token.token),
+        }
+    }
+}
+
+impl From<InnerAdminToken> for AdminToken {
+    fn from(token: InnerAdminToken) -> Self {
+        Self {
+            name: token.name,
+            token: token.token.expose().to_string(),
+        }
+    }
+}
+
+impl From<AdminAuthConfig> for InnerAdminAuthConfig {
+    fn from(config: AdminAuthConfig) -> Self {
+        let tokens = config.tokens.into_iter();
+        let tokens = tokens.map(InnerAdminToken::from);
+        Self {
+            tokens: tokens.collect(),
+            strict: config.strict,
+        }
+    }
+}
+
+impl From<InnerAdminAuthConfig> for AdminAuthConfig {
+    fn from(config: InnerAdminAuthConfig) -> Self {
+        let tokens = config.tokens.into_iter();
+        let tokens = tokens.map(AdminToken::from);
+        Self {
+            tokens: tokens.collect(),
+            strict: config.strict,
+        }
+    }
+}
+
 impl TryFrom<Config> for MetaConfig {
     type Error = String;
 
@@ -285,6 +369,7 @@ impl TryFrom<Config> for MetaConfig {
                     cert: outer.admin_tls_server_cert,
                     key: outer.admin_tls_server_key,
                 },
+                auth: outer.admin_auth.map(Into::into),
             },
             service: MetaServiceConfig {
                 grpc: GrpcConfig {
@@ -323,6 +408,7 @@ impl From<MetaConfig> for Config {
             admin_api_address: inner.admin.api_address,
             admin_tls_server_cert: inner.admin.tls.cert,
             admin_tls_server_key: inner.admin.tls.key,
+            admin_auth: inner.admin.auth.map(Into::into),
             grpc_api_address,
             grpc_api_advertise_host: inner.service.grpc.advertise_host,
             grpc_auth,
@@ -331,6 +417,23 @@ impl From<MetaConfig> for Config {
             grpc_api_max_message_size: inner.service.grpc.max_message_size,
             raft_config: inner.service.raft_config.into(),
         }
+    }
+}
+
+impl MetaConfig {
+    /// A copy of this config for printing: in the startup log, in
+    /// `--cmd show-config` and in `/v1/config`.
+    ///
+    /// It masks the credentials of the log history storage, which are plain
+    /// strings that serialize as they are; the other secrets of the config are
+    /// `Secret`s, which mask themselves. The node runs with `self`, never with
+    /// this copy.
+    pub fn redacted_for_display(&self) -> Self {
+        let mut config = self.clone();
+        if let Some(params) = &mut config.log.history.storage_params {
+            *params = params.redacted_for_display();
+        }
+        config
     }
 }
 
@@ -769,11 +872,6 @@ pub struct FileLogConfig {
     #[clap(long = "log-file-max-size", default_value = "4294967296")]
     #[serde(rename = "max_size")]
     pub file_max_size: usize,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    #[serde(rename = "prefix_filter")]
-    pub file_prefix_filter: Option<String>,
 }
 
 impl Default for FileLogConfig {
@@ -811,9 +909,6 @@ impl From<InnerFileLogConfig> for FileLogConfig {
             file_format: inner.format.to_string(),
             file_limit: inner.limit,
             file_max_size: inner.max_size,
-
-            // Deprecated Fields
-            file_prefix_filter: None,
         }
     }
 }
@@ -969,11 +1064,15 @@ mod tests {
     use std::io::Write;
 
     use databend_meta::Secret;
+    use databend_meta::configs::AdminAuthConfig as InnerAdminAuthConfig;
+    use databend_meta::configs::AdminToken as InnerAdminToken;
     use databend_meta::configs::GrpcAuthConfig as InnerGrpcAuthConfig;
     use databend_meta::configs::GrpcCredential as InnerGrpcCredential;
     use databend_meta::raft_config::config::RaftConfig as InnerRaftConfig;
     use tempfile::tempdir;
 
+    use crate::AdminAuthConfig;
+    use crate::AdminToken;
     use crate::Config;
     use crate::GrpcAuthConfig;
     use crate::GrpcCredential;
@@ -1045,6 +1144,7 @@ raft_tls_port = 12000
             assert_eq!(cfg.admin.api_address, "127.0.0.1:9000");
             assert_eq!(cfg.admin.tls.cert, "admin tls cert");
             assert_eq!(cfg.admin.tls.key, "admin tls key");
+            assert_eq!(cfg.admin.auth, None, "no [admin_auth] table, no policy");
             assert_eq!(cfg.service.grpc.listen_host, "127.0.0.1");
             assert_eq!(cfg.service.grpc.listen_port, Some(10000));
             let expected_auth = InnerGrpcAuthConfig {
@@ -1162,6 +1262,59 @@ raft_secret_strict = true
         Ok(())
     }
 
+    /// The startup log, `--cmd show-config` and `/v1/config` print
+    /// `MetaConfig::redacted_for_display()`, in which the credentials of the
+    /// log history storage are masked. The config the node runs with keeps
+    /// them, and a plain dump of it shows them, which is why it must not be
+    /// what gets printed.
+    #[test]
+    fn test_redacted_for_display_masks_the_log_history_credentials() -> anyhow::Result<()> {
+        const KEY_ID: &str = "AKIDTESTLOGHISTORY0001";
+        const KEY_SECRET: &str = "log-history-test-secret-0123456789";
+
+        let d = tempdir()?;
+        let file_path = d.path().join("log-history.toml");
+        let mut file = File::create(&file_path)?;
+        write!(
+            file,
+            r#"
+[log.storage]
+on = true
+
+[log.storage.params]
+type = "s3"
+
+[log.storage.params.s3]
+bucket = "meta-logs"
+endpoint_url = "https://s3.example.com"
+access_key_id = "{KEY_ID}"
+secret_access_key = "{KEY_SECRET}"
+             "#
+        )?;
+
+        temp_env::with_var("METASRV_CONFIG_FILE", Some(file_path.clone()), || {
+            let cfg: MetaConfig = Config::load(false)
+                .expect("load must success")
+                .try_into()
+                .expect("conversion must success");
+
+            let plain = serde_json::to_string(&cfg).unwrap();
+            assert!(plain.contains(KEY_SECRET), "the node keeps the credentials");
+
+            let redacted = cfg.redacted_for_display();
+            let dumps = [
+                serde_json::to_string_pretty(&redacted).unwrap(),
+                format!("{:?}", redacted),
+            ];
+            for dumped in dumps {
+                assert!(!dumped.contains(KEY_ID), "key id leaked: {dumped}");
+                assert!(!dumped.contains(KEY_SECRET), "secret leaked: {dumped}");
+            }
+        });
+
+        Ok(())
+    }
+
     /// `Secret` redacts itself, so a config dump must not contain the value.
     /// Both places that log the config serialize `MetaConfig`, not the CLI
     /// `Config`, which is why the CLI layer may hold a plain `String`.
@@ -1190,6 +1343,125 @@ raft_secret_strict = true
             dumped
         );
         assert!(dumped.contains("***"), "and it must be visibly redacted");
+
+        Ok(())
+    }
+
+    const ROLLOUT_TOKEN: &str = "rollout-0123456789abcdef0123456789abcdef";
+    const MONITORING_TOKEN: &str = "monitoring-0123456789abcdef0123456789ab";
+
+    /// `[admin_auth]` reaches `AdminConfig::auth` with each token held as a
+    /// redacting `Secret`, and converts back to the same table.
+    #[test]
+    fn test_load_admin_auth_from_file() -> anyhow::Result<()> {
+        let d = tempdir()?;
+        let file_path = d.path().join("admin-auth.toml");
+        let mut file = File::create(&file_path)?;
+        write!(
+            file,
+            r#"
+[admin_auth]
+strict = true
+
+[[admin_auth.tokens]]
+name = "rollout"
+token = "{ROLLOUT_TOKEN}"
+
+[[admin_auth.tokens]]
+name = "monitoring"
+token = "{MONITORING_TOKEN}"
+             "#
+        )?;
+
+        temp_env::with_var("METASRV_CONFIG_FILE", Some(file_path.clone()), || {
+            let cfg: MetaConfig = Config::load(false)
+                .expect("load must success")
+                .try_into()
+                .expect("conversion must success");
+
+            let expected = InnerAdminAuthConfig {
+                tokens: vec![
+                    InnerAdminToken {
+                        name: "rollout".to_string(),
+                        token: Secret::new(ROLLOUT_TOKEN),
+                    },
+                    InnerAdminToken {
+                        name: "monitoring".to_string(),
+                        token: Secret::new(MONITORING_TOKEN),
+                    },
+                ],
+                strict: true,
+            };
+            assert_eq!(cfg.admin.auth.as_ref(), Some(&expected));
+            cfg.validate().expect("the policy is valid");
+
+            // The startup log and `--cmd show-config` print the config with
+            // `serde_json`, `/v1/config` with `Debug`.
+            let dumps = [serde_json::to_string(&cfg).unwrap(), format!("{:?}", cfg)];
+            for dumped in dumps {
+                assert!(!dumped.contains(ROLLOUT_TOKEN), "token leaked: {dumped}");
+                assert!(!dumped.contains(MONITORING_TOKEN), "token leaked: {dumped}");
+                assert!(dumped.contains("***"), "and it must be visibly redacted");
+            }
+
+            let outer = Config::from(cfg);
+            let expected = AdminAuthConfig {
+                tokens: vec![
+                    AdminToken {
+                        name: "rollout".to_string(),
+                        token: ROLLOUT_TOKEN.to_string(),
+                    },
+                    AdminToken {
+                        name: "monitoring".to_string(),
+                        token: MONITORING_TOKEN.to_string(),
+                    },
+                ],
+                strict: true,
+            };
+            assert_eq!(outer.admin_auth, Some(expected));
+        });
+
+        Ok(())
+    }
+
+    /// `MetaConfig::validate()` checks the admin policy as well as the service
+    /// config, and checks it against the service config's gRPC passwords:
+    /// `MetaServiceConfig::validate()` alone cannot, as it does not see the
+    /// admin config.
+    #[test]
+    fn test_validate_checks_the_admin_auth() -> anyhow::Result<()> {
+        let config = |admin_token: &str, grpc_password: &str| -> MetaConfig {
+            let cli = Config {
+                admin_auth: Some(AdminAuthConfig {
+                    tokens: vec![AdminToken {
+                        name: "ops".to_string(),
+                        token: admin_token.to_string(),
+                    }],
+                    strict: true,
+                }),
+                grpc_auth: Some(GrpcAuthConfig {
+                    credentials: vec![GrpcCredential {
+                        username: "query".to_string(),
+                        password: grpc_password.to_string(),
+                    }],
+                    strict: true,
+                }),
+                ..Default::default()
+            };
+            cli.try_into().expect("conversion must success")
+        };
+
+        config(ROLLOUT_TOKEN, MONITORING_TOKEN).validate()?;
+
+        let err = config("too-short", MONITORING_TOKEN)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("at least 32 characters"), "{err}");
+
+        let reused = config(ROLLOUT_TOKEN, ROLLOUT_TOKEN);
+        reused.service.validate()?;
+        let err = reused.validate().unwrap_err();
+        assert!(err.to_string().contains("also a gRPC password"), "{err}");
 
         Ok(())
     }

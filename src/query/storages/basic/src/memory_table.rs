@@ -410,6 +410,8 @@ impl MemoryTableSink {
 
 impl Sink for MemoryTableSink {
     const NAME: &'static str = "MemoryTableSink";
+    // `on_finish` publishes the consumed blocks, so a failed statement must not run it.
+    const CALL_ON_FINISH_ON_ERROR: bool = false;
 
     fn consume(&mut self, block: DataBlock) -> Result<()> {
         self.operations.push(block);

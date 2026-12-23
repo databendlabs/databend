@@ -43,7 +43,6 @@ extend-exclude = [
     "**/Cargo.toml",
     "benchmark/",
     "tests/sqllogictests",
-    "tests/nox/java_client/testng.xml",
     "tests/data/ddl",
 ]
 

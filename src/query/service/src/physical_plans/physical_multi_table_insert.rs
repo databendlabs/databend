@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,6 +46,7 @@ use databend_common_sql::DefaultExprBinder;
 use databend_common_sql::Symbol;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::CommitMultiTableInsert;
+use databend_common_storages_fuse::operations::SharedVectorLayout;
 use databend_common_storages_fuse::operations::TransformPartitionBy;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -647,7 +647,6 @@ impl IPhysicalPlan for ChunkFillAndReorder {
                             let transform = TransformAsyncFunction::new(
                                 ctx.clone(),
                                 async_funcs.clone(),
-                                BTreeMap::new(),
                                 async_func_states.clone(),
                             )?;
                             Ok(ProcessorPtr::create(AsyncTransformer::create(
@@ -815,7 +814,8 @@ impl IPhysicalPlan for ChunkAppendData {
                 builder.block_compact_task_builder(block_thresholds)?,
             ));
             compact_transform_builders.push(Box::new(builder.block_compact_transform_builder()?));
-            let schema: Arc<DataSchema> = DataSchema::from(table.schema()).into();
+            let schema: Arc<DataSchema> =
+                DataSchema::from(&table.schema().remove_virtual_computed_fields()).into();
             let num_input_columns = schema.num_fields();
             let fuse_table = FuseTable::try_from_table(table.as_ref())?;
             let cluster_stats_gen = fuse_table.get_cluster_stats_gen(
@@ -846,16 +846,12 @@ impl IPhysicalPlan for ChunkAppendData {
                 let vector_column_input_offset = vector_operator.vector_column_input_offset;
                 let dimension = vector_operator.info.dimension;
                 let distance_type = vector_operator.info.distance_type;
+                let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
                 vector_cluster_builders.push(Box::new(move |input, output| {
                     Ok(ProcessorPtr::create(AccumulatingTransformer::create(
                         input,
                         output,
-                        TransformVectorCluster::new(
-                            vector_column_input_offset,
-                            dimension,
-                            distance_type,
-                            rows_per_block,
-                        ),
+                        TransformVectorCluster::new(vector_column_input_offset, layout.clone()),
                     )))
                 }));
                 vector_cluster_num += 1;

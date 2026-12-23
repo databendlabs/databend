@@ -21,9 +21,9 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_management::SelectedNode;
 use databend_common_management::WarehouseInfo;
-use databend_enterprise_resources_management::ResourcesManagement;
 use databend_meta_client::types::NodeInfo;
 use databend_meta_client::types::NodeType;
+use databend_query::ee_features::ResourcesManagement;
 
 pub struct SelfManagedResourcesManagement {}
 

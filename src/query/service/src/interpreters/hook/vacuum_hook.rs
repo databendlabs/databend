@@ -23,8 +23,8 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_enterprise_vacuum_handler::get_vacuum_handler;
-use databend_enterprise_vacuum_handler::vacuum_handler::VacuumTempOptions;
+use databend_enterprise_features::vacuum::VacuumTempOptions;
+use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_cache::TempDirManager;
 use log::warn;
 use rand::Rng;
@@ -34,7 +34,6 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextCte;
 use crate::sessions::TableContextLicense;
-use crate::sessions::TableContextQueryIdentity;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
 
@@ -52,7 +51,7 @@ pub fn hook_vacuum_temp_files(query_ctx: &Arc<QueryContext>) -> Result<()> {
         let handler = get_vacuum_handler();
 
         let cluster = query_ctx.get_cluster();
-        let query_id = query_ctx.get_id();
+        let query_id = query_ctx.get_exchange_query_id();
         let abort_checker = query_ctx.clone().get_abort_checker();
         let mut node_files = HashMap::new();
         for node in cluster.nodes.iter() {
@@ -95,7 +94,9 @@ pub fn hook_vacuum_temp_files(query_ctx: &Arc<QueryContext>) -> Result<()> {
 pub fn hook_disk_temp_dir(query_ctx: &Arc<QueryContext>) -> Result<()> {
     let mgr = TempDirManager::instance();
 
-    if mgr.drop_disk_spill_dir(&query_ctx.get_id())? && rand::thread_rng().gen_ratio(1, 10) {
+    if mgr.drop_disk_spill_dir(&query_ctx.get_exchange_query_id())?
+        && rand::thread_rng().gen_ratio(1, 10)
+    {
         let limit = query_ctx
             .get_settings()
             .get_spilling_to_disk_vacuum_unknown_temp_dirs_limit()?;

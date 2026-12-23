@@ -17,6 +17,7 @@ use std::any::Any;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::sources::AsyncSourcer;
+use databend_common_pipeline::sources::SyncSourcer;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::plans::InsertValue;
 
@@ -65,7 +66,7 @@ impl IPhysicalPlan for ReplaceAsyncSourcer {
                 match &self.source {
                     InsertValue::Values { rows } => {
                         let inner = ValueSource::new(rows.clone(), self.schema.clone());
-                        AsyncSourcer::create(builder.ctx.get_scan_progress(), output, inner)
+                        SyncSourcer::create(builder.ctx.get_scan_progress(), output, inner)
                     }
                     InsertValue::RawValues { data, start } => {
                         let inner = RawValueSource::new(

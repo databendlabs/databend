@@ -86,10 +86,6 @@ build-in-docker:
 unit-test:
 	ulimit -n 10000; ulimit -s 16384; RUST_LOG="ERROR" bash ./scripts/ci/ci-run-unit-tests.sh
 
-miri:
-	cargo miri setup
-	MIRIFLAGS="-Zmiri-disable-isolation" cargo miri test --no-default-features
-
 stateless-test: build
 	rm -rf ./_meta*/
 	rm -rf .databend
@@ -103,10 +99,6 @@ stateless-cluster-test: build
 	rm -rf ./_meta*/
 	ulimit -n 10000; ulimit -s 16384; bash ./scripts/ci/ci-run-stateless-tests-cluster.sh
 
-stateless-cluster-test-tls: build
-	rm -rf ./_meta*/
-	bash ./scripts/ci/ci-run-stateless-tests-cluster-tls.sh
-
 metactl-test:
 	bash ./tests/metactl/test-metactl.sh
 	python ./tests/metactl/test-metactl-restore-new-cluster.py
@@ -118,9 +110,6 @@ meta-bench: build-release
 
 test: unit-test stateless-test sqllogic-test metactl-test
 
-profile:
-	bash ./scripts/ci/ci-run-profile.sh
-
 heaptrack-meta:
 	HEAPTRACK_TARGET=meta bash ./scripts/ci/ci-run-heaptrack.sh
 
@@ -130,13 +119,12 @@ heaptrack-query:
 clean:
 	cargo clean
 	rm -f ./nohup.out ./tests/suites/0_stateless/*.stdout-e
-	rm -rf ./_meta*/ ./_logs*/ ./src/query/service_logs*/ ./src/meta/service/_logs*/ ./stateless_test_data/
-	rm -rf ./src/common/base/_logs*/ ./src/meta/raft-store/_logs*/ ./src/meta/sled-store/_logs*/
-	rm -rf ./.databend ./src/query/service/.databend ./src/meta/service/.databend ./src/query/ee/.databend
+	rm -rf ./_meta*/ ./_logs*/ ./stateless_test_data/ ./src/common/base/_logs*/
+	rm -rf ./.databend ./src/query/service/.databend ./src/query/ee/.databend
 
 genproto:
 	python  -m grpc_tools.protoc -Isrc/common/cloud_control/proto/ --python_out=tests/cloud_control_server/ --grpc_python_out=tests/cloud_control_server/ src/common/cloud_control/proto/task.proto
 	python  -m grpc_tools.protoc -Isrc/common/cloud_control/proto/ --python_out=tests/cloud_control_server/ --grpc_python_out=tests/cloud_control_server/ src/common/cloud_control/proto/notification.proto
 	python  -m grpc_tools.protoc -Isrc/common/cloud_control/proto/ --python_out=tests/cloud_control_server/ --grpc_python_out=tests/cloud_control_server/ src/common/cloud_control/proto/timestamp.proto
 
-.PHONY: setup test run build fmt lint lint-fast clean docs heaptrack-meta heaptrack-query
+.PHONY: setup test run build fmt lint lint-fast clean heaptrack-meta heaptrack-query

@@ -61,13 +61,7 @@ impl SegmentStatistics {
     /// skipped blocks without HLLs, so a short array has unknown positions and
     /// must be discarded rather than padded at the end.
     pub fn align_to_blocks(&mut self, block_count: usize) -> Result<()> {
-        if self.block_hlls.len() > block_count || self.block_top_ns.len() > block_count {
-            return Err(ErrorCode::StorageOther(format!(
-                "segment statistics exceed block count {block_count}: {} HLL entries, {} Top-N entries",
-                self.block_hlls.len(),
-                self.block_top_ns.len()
-            )));
-        }
+        self.check_block_count(block_count)?;
         if self.block_hlls.len() != block_count {
             self.block_hlls.clear();
             self.block_hlls.resize_with(block_count, Vec::new);
@@ -76,6 +70,18 @@ impl SegmentStatistics {
             self.block_top_ns.clear();
             self.block_top_ns
                 .resize_with(block_count, BlockTopN::default);
+        }
+        Ok(())
+    }
+
+    /// Fails when the statistics hold more entries than the segment has blocks.
+    pub fn check_block_count(&self, block_count: usize) -> Result<()> {
+        if self.block_hlls.len() > block_count || self.block_top_ns.len() > block_count {
+            return Err(ErrorCode::StorageOther(format!(
+                "segment statistics exceed block count {block_count}: {} HLL entries, {} Top-N entries",
+                self.block_hlls.len(),
+                self.block_top_ns.len()
+            )));
         }
         Ok(())
     }

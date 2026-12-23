@@ -24,28 +24,18 @@
 //! Combined, these allow structs generic over [`NativeType`] to be trait objects downcastable
 //! to concrete implementations based on the matched [`NativeType::PRIMITIVE`] variant.
 //!
-//! Another important trait in this module is [`Offset`], the subset of [`NativeType`] that can
-//! be used in Arrow offsets (`i32` and `i64`).
-//!
 //! Another important trait in this module is [`BitChunk`], describing types that can be used to
 //! represent chunks of bits (e.g. 8 bits via `u8`, 16 via `u16`), and [`BitChunkIter`],
 //! that can be used to iterate over bitmaps in [`BitChunk`]s according to
 //! Arrow's definition of bitmaps.
-//!
-//! Finally, this module contains traits used to compile code based on [`NativeType`] optimized
-//! for SIMD, at [`mod@simd`].
 
 mod bit_chunk;
 pub use bit_chunk::BitChunk;
 pub use bit_chunk::BitChunkIter;
-pub use bit_chunk::BitChunkOnes;
 mod index;
 pub use index::*;
 mod native;
-pub mod simd;
 pub use native::*;
-mod offset;
-pub use offset::*;
 #[cfg(feature = "serde_types")]
 use serde::Deserialize;
 #[cfg(feature = "serde_types")]
@@ -83,8 +73,6 @@ pub enum PrimitiveType {
     Float32,
     /// A 64-bit floating point number.
     Float64,
-    /// Two i32 representing days and ms
-    DaysMs,
     /// months_days_micros(i32, i32, i64)
     MonthDayMicros,
     /// timestamp_tz(i32, i64)
@@ -115,7 +103,6 @@ mod private {
     impl Sealed for f64 {}
     impl Sealed for OrderedFloat<f32> {}
     impl Sealed for OrderedFloat<f64> {}
-    impl Sealed for super::days_ms {}
     impl Sealed for super::months_days_micros {}
     impl Sealed for super::timestamp_tz {}
     impl Sealed for View {}

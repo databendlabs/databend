@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
@@ -20,7 +19,9 @@ use databend_common_exception::Result;
 use crate::ColumnBinding;
 use crate::Visibility;
 use crate::optimizer::Optimizer;
+use crate::optimizer::ir::ExprVisitor;
 use crate::optimizer::ir::SExpr;
+use crate::optimizer::ir::VisitAction;
 use crate::plans::Aggregate;
 use crate::plans::BoundColumnRef;
 use crate::plans::ConstantExpr;
@@ -37,26 +38,12 @@ impl RuleNormalizeAggregateOptimizer {
         RuleNormalizeAggregateOptimizer {}
     }
 
-    #[recursive::recursive]
-    pub fn optimize_sync(&self, mut s_expr: SExpr) -> Result<SExpr> {
-        let mut children = Vec::with_capacity(s_expr.children.len());
-        for child in std::mem::take(&mut s_expr.children) {
-            let child = self.optimize_sync(Arc::unwrap_or_clone(child))?;
-            children.push(Arc::new(child));
-        }
-        let s_expr = s_expr.replace_children(children);
-        if let RelOperator::Aggregate(_) = s_expr.plan.as_ref() {
-            self.normalize_aggregate(s_expr)
-        } else {
-            Ok(s_expr)
-        }
+    pub fn optimize_sync(&mut self, s_expr: SExpr) -> Result<SExpr> {
+        Ok(s_expr.accept(self)?.unwrap_or(s_expr))
     }
 
-    fn normalize_aggregate(&self, mut s_expr: SExpr) -> Result<SExpr> {
-        let aggregate: Aggregate = s_expr.plan().clone().try_into()?;
-        if let Some(rewritten) = self.rewrite_distinct_count(&aggregate, &s_expr)? {
-            return Ok(rewritten);
-        }
+    /// Returns `None` if the aggregate is already normalized.
+    fn normalize_aggregate(&self, aggregate: &Aggregate, s_expr: &SExpr) -> Result<Option<SExpr>> {
         let mut work_expr = None;
         let mut alias_functions_index = vec![];
         let mut new_aggregate_functions = Vec::with_capacity(aggregate.aggregate_functions.len());
@@ -71,7 +58,8 @@ impl RuleNormalizeAggregateOptimizer {
                     && (function.args.is_empty()
                         || !function.args[0].data_type().is_nullable_or_null())
                 {
-                    rewritten = true;
+                    // A single `count()` is already normalized.
+                    rewritten |= !function.args.is_empty() || work_expr.is_some();
                     if work_expr.is_none() {
                         let mut new_function = function.clone();
                         new_function.args = vec![];
@@ -166,21 +154,35 @@ impl RuleNormalizeAggregateOptimizer {
             new_aggregate_functions.push(aggregate_function.clone());
         }
 
-        if !rewritten {
-            return Ok(s_expr);
+        // Recreate literal keys above the aggregate with their original symbols.
+        // Keep all-constant groups intact: removing the last key would produce
+        // a global aggregate, which returns a row even on empty input.
+        let is_constant = |item: &ScalarItem| matches!(item.scalar, ScalarExpr::ConstantExpr(_));
+        let move_constant_keys = aggregate.grouping_sets.is_none()
+            && aggregate.rank_limit.is_none()
+            && aggregate.group_items.len() > 1
+            && aggregate.group_items.iter().any(is_constant)
+            && !aggregate.group_items.iter().all(is_constant);
+
+        if !rewritten && !move_constant_keys {
+            return Ok(None);
+        }
+
+        let mut group_items = aggregate.group_items.clone();
+        if move_constant_keys {
+            post_aggregate_scalars.extend(group_items.extract_if(.., |item| is_constant(item)));
         }
 
         let new_aggregate = Aggregate {
             adaptive_topk_count: None,
-            group_items: aggregate.group_items,
+            group_items,
             aggregate_functions: new_aggregate_functions,
             from_distinct: aggregate.from_distinct,
-            rank_limit: aggregate.rank_limit,
-            grouping_sets: aggregate.grouping_sets,
+            rank_limit: aggregate.rank_limit.clone(),
+            grouping_sets: aggregate.grouping_sets.clone(),
         };
 
-        assert_eq!(s_expr.children.len(), 1);
-        let mut new_aggregate = SExpr::create_unary(new_aggregate, s_expr.children.pop().unwrap());
+        let mut new_aggregate = SExpr::create_unary(new_aggregate, s_expr.unary_child_arc());
 
         let mut scalar_items = Vec::new();
 
@@ -224,96 +226,22 @@ impl RuleNormalizeAggregateOptimizer {
             );
         }
 
-        Ok(new_aggregate)
+        Ok(Some(new_aggregate))
+    }
+}
+
+impl ExprVisitor for RuleNormalizeAggregateOptimizer {
+    fn visit(&mut self, _: &SExpr) -> Result<VisitAction> {
+        Ok(VisitAction::Continue)
     }
 
-    // Rewrite `count(distinct a, b, ..)` to `count(*)` over an inner `GROUP BY`
-    // that deduplicates the distinct arguments.
-    fn rewrite_distinct_count(
-        &self,
-        aggregate: &Aggregate,
-        s_expr: &SExpr,
-    ) -> Result<Option<SExpr>> {
-        if aggregate.grouping_sets.is_some()
-            || aggregate.aggregate_functions.len() != 1
-            || s_expr.arity() != 1
-            || !aggregate.group_items.is_empty()
+    fn post_visit(&mut self, s_expr: &SExpr) -> Result<VisitAction> {
+        if let RelOperator::Aggregate(aggregate) = s_expr.plan()
+            && let Some(rewritten) = self.normalize_aggregate(aggregate, s_expr)?
         {
-            return Ok(None);
+            return Ok(VisitAction::Replace(rewritten));
         }
-
-        let agg_item = &aggregate.aggregate_functions[0];
-        let ScalarExpr::AggregateFunction(function) = &agg_item.scalar else {
-            return Ok(None);
-        };
-
-        let is_distinct_count = (function.func_name == "count" && function.distinct)
-            || function.func_name == "count_distinct";
-        if !is_distinct_count || function.args.len() <= 1 {
-            return Ok(None);
-        }
-
-        // Skip rewrite when any argument is nullable or Null, to preserve NULL-skipping semantics.
-        if function
-            .args
-            .iter()
-            .any(|expr| expr.data_type().is_nullable_or_null())
-        {
-            return Ok(None);
-        }
-
-        let mut new_group_items = aggregate.group_items.clone();
-        let mut seen = HashSet::with_capacity(new_group_items.len() + function.args.len());
-        for item in &new_group_items {
-            seen.insert(item.index);
-        }
-
-        for arg in &function.args {
-            let ScalarExpr::BoundColumnRef(column) = arg else {
-                return Ok(None);
-            };
-            if seen.insert(column.column.index) {
-                new_group_items.push(ScalarItem {
-                    index: column.column.index,
-                    scalar: arg.clone(),
-                });
-            }
-        }
-
-        let inner_aggregate = Aggregate {
-            adaptive_topk_count: None,
-            group_items: new_group_items,
-            aggregate_functions: vec![],
-            from_distinct: aggregate.from_distinct,
-            rank_limit: None,
-            grouping_sets: None,
-        };
-
-        let mut new_function = function.clone();
-        new_function.func_name = "count".to_string();
-        new_function.distinct = false;
-        new_function.args = vec![];
-        new_function.sort_descs = vec![];
-
-        let outer_aggregate = Aggregate {
-            adaptive_topk_count: None,
-            group_items: aggregate.group_items.clone(),
-            aggregate_functions: vec![ScalarItem {
-                index: agg_item.index,
-                scalar: ScalarExpr::AggregateFunction(new_function),
-            }],
-            from_distinct: aggregate.from_distinct,
-            rank_limit: aggregate.rank_limit.clone(),
-            grouping_sets: aggregate.grouping_sets.clone(),
-        };
-
-        Ok(Some(SExpr::create_unary(
-            Arc::new(outer_aggregate.into()),
-            Arc::new(SExpr::create_unary(
-                Arc::new(inner_aggregate.into()),
-                Arc::new(s_expr.child(0)?.clone()),
-            )),
-        )))
+        Ok(VisitAction::Continue)
     }
 }
 

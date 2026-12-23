@@ -34,13 +34,14 @@ use databend_common_statistics::Histogram;
 use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
+use databend_enterprise_features::row_access_policy::get_row_access_policy_handler;
 use databend_storages_common_table_meta::meta::LegacyHistogram;
 use educe::Educe;
 use serde::Serialize;
 
 use crate::BaseTableColumn;
 use crate::ColumnEntry;
+use crate::ColumnSet;
 use crate::MetadataRef;
 use crate::ScalarExpr;
 use crate::Symbol;
@@ -70,6 +71,8 @@ struct StatisticsColumn {
     id: ColumnId,
     name: String,
     spacing_unit: f64,
+    /// Whether the column is a field of the table, not one nested in a Tuple.
+    top_level: bool,
 }
 
 /// Persisted column statistics are collected per *leaf* column, keyed by the leaf's
@@ -114,9 +117,12 @@ impl CollectStatisticsOptimizer {
         self
     }
 
-    async fn optimize_async(&mut self, s_expr: &SExpr) -> Result<SExpr> {
+    async fn optimize_async(&mut self, s_expr: SExpr) -> Result<SExpr> {
         let mut collector = TraceCollector::default();
-        let s_expr = self.collect(s_expr, &mut collector).await?;
+        let s_expr = self
+            .collect(&s_expr, &mut collector)
+            .await?
+            .unwrap_or(s_expr);
         // Candidate read plans live in metadata, not in the query tree. Collect their
         // scan statistics so materialized-view rewrite can compare rewrite costs.
         self.collect_materialized_view_candidates().await?;
@@ -172,7 +178,8 @@ impl CollectStatisticsOptimizer {
             }
             let mut updated = Vec::with_capacity(read_plans.len());
             for read_plan in read_plans {
-                updated.push(self.collect(&read_plan, &mut collector).await?);
+                let collected = self.collect(&read_plan, &mut collector).await?;
+                updated.push(collected.unwrap_or(read_plan));
             }
             self.metadata
                 .write()
@@ -192,12 +199,18 @@ impl CollectStatisticsOptimizer {
     }
 
     #[async_recursion::async_recursion(#[recursive::recursive])]
-    async fn collect(&mut self, s_expr: &SExpr, collector: &mut TraceCollector) -> Result<SExpr> {
+    async fn collect(
+        &mut self,
+        s_expr: &SExpr,
+        collector: &mut TraceCollector,
+    ) -> Result<Option<SExpr>> {
         match s_expr.plan.as_ref() {
             RelOperator::Scan(scan) => {
-                let (table_entry, columns, column_data_types) = {
+                let (table_entry, columns, column_data_types, virtual_columns, total_table_columns) = {
                     let metadata = self.metadata.read();
                     let mut column_data_types = HashMap::new();
+                    let mut virtual_columns = ColumnSet::new();
+                    let mut total_table_columns = 0usize;
                     let columns = metadata
                         .columns_by_table_index(scan.table_index)
                         .filter_map(|column| match column {
@@ -207,8 +220,10 @@ impl CollectStatisticsOptimizer {
                                 column_name,
                                 data_type,
                                 virtual_expr,
+                                path_indices,
                                 ..
                             }) => {
+                                total_table_columns += 1;
                                 let logical_type = DataType::from(data_type);
                                 column_data_types.insert(*column_index, logical_type.clone());
                                 if virtual_expr.is_none() && has_field_level_statistics(data_type) {
@@ -219,10 +234,26 @@ impl CollectStatisticsOptimizer {
                                         spacing_unit: Statistics::histogram_spacing_unit(
                                             &logical_type,
                                         ),
+                                        top_level: path_indices.is_none(),
                                     })
                                 } else {
                                     None
                                 }
+                            }
+                            ColumnEntry::InternalColumn(internal) => {
+                                column_data_types.insert(
+                                    internal.column_index,
+                                    internal.internal_column.data_type(),
+                                );
+                                None
+                            }
+                            ColumnEntry::VirtualColumn(virtual_col) => {
+                                virtual_columns.insert(virtual_col.column_index);
+                                column_data_types.insert(
+                                    virtual_col.column_index,
+                                    DataType::from(&virtual_col.data_type),
+                                );
+                                None
                             }
                             _ => None,
                         })
@@ -231,6 +262,8 @@ impl CollectStatisticsOptimizer {
                         metadata.table(scan.table_index).clone(),
                         columns,
                         column_data_types,
+                        virtual_columns,
+                        total_table_columns,
                     )
                 };
                 let table = table_entry.table();
@@ -261,6 +294,10 @@ impl CollectStatisticsOptimizer {
                         col_stat.cloned().map(|basic| ScanColumnStatistics {
                             basic,
                             histogram_spacing_unit: column.spacing_unit,
+                            sum: column
+                                .top_level
+                                .then(|| column_statistics_provider.column_sum(column.id))
+                                .flatten(),
                         }),
                     );
                     let histogram = column_statistics_provider.histogram(column.id);
@@ -308,7 +345,6 @@ impl CollectStatisticsOptimizer {
                 }
 
                 let mut scan = scan.clone();
-                let total_table_columns = column_data_types.len();
                 scan.statistics = Arc::new(Statistics {
                     table_stats,
                     column_stats,
@@ -317,6 +353,7 @@ impl CollectStatisticsOptimizer {
                     count_min_sketch,
                     approx_top_n,
                     column_data_types,
+                    virtual_columns,
                     total_table_columns,
                 });
                 let mut s_expr = s_expr.replace_plan(scan.clone());
@@ -359,22 +396,26 @@ impl CollectStatisticsOptimizer {
                         }
                     }
                 }
-                Ok(s_expr)
+                Ok(Some(s_expr))
             }
             RelOperator::MaterializedCTERef(cte_ref) => {
-                let def_with_stats = self.collect(&cte_ref.def, collector).await?;
+                let Some(def_with_stats) = self.collect(&cte_ref.def, collector).await? else {
+                    return Ok(None);
+                };
                 let mut new_cte_ref = cte_ref.clone();
                 new_cte_ref.def = def_with_stats;
 
-                Ok(s_expr.replace_plan(new_cte_ref))
+                Ok(Some(s_expr.replace_plan(new_cte_ref)))
             }
             _ => {
-                let mut children = Vec::with_capacity(s_expr.arity());
-                for child in s_expr.children() {
-                    let child = Box::pin(self.collect(child, collector)).await?;
-                    children.push(Arc::new(child));
+                let mut children: Option<Vec<_>> = None;
+                for (index, child) in s_expr.children.iter().enumerate() {
+                    if let Some(new_child) = Box::pin(self.collect(child, collector)).await? {
+                        children.get_or_insert_with(|| s_expr.children.clone())[index] =
+                            Arc::new(new_child);
+                    }
                 }
-                Ok(s_expr.replace_children(children))
+                Ok(children.map(|children| s_expr.replace_children(children)))
             }
         }
     }
@@ -671,6 +712,6 @@ impl Optimizer for CollectStatisticsOptimizer {
     }
 
     async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
-        self.optimize_async(&s_expr).await
+        self.optimize_async(s_expr).await
     }
 }

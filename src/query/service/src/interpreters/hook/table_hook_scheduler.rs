@@ -24,7 +24,7 @@ use async_channel::Receiver;
 use async_channel::Sender;
 use databend_common_base::base::GlobalInstance;
 use databend_common_base::runtime::CatchUnwindFuture;
-use databend_common_base::runtime::GlobalIORuntime;
+use databend_common_base::runtime::GlobalQueryRuntime;
 use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
 use log::warn;
@@ -61,7 +61,9 @@ impl TableHookScheduler {
     pub fn init(max_concurrency: usize) -> Result<()> {
         let runner: SchedulerRunner<TableHookTask> = Arc::new(|task| Box::pin(task.execute(true)));
         let spawner: SchedulerSpawner = Arc::new(|future, name| {
-            GlobalIORuntime::instance().spawn_named(future, name);
+            GlobalQueryRuntime::instance()
+                .runtime()
+                .spawn_named(future, name);
         });
         let core = SchedulerCore::create(max_concurrency, runner, spawner);
         let scheduler = Arc::new(Self { core });

@@ -19,6 +19,10 @@ pub const FUSE_OPT_KEY_BLOCK_PER_SEGMENT: &str = "block_per_segment";
 pub const FUSE_OPT_KEY_ROW_PER_BLOCK: &str = "row_per_block";
 pub const FUSE_OPT_KEY_ROW_PER_PAGE: &str = "row_per_page";
 pub const FUSE_OPT_KEY_RECLUSTER_DEPTH: &str = "recluster_depth";
+/// Bytes, all columns together, that the blocks recluster writes for a vector cluster
+/// key target, cut from 80% of it (see `BlockThresholds::vector_block_targets`).
+/// Unset, 1 GiB and up to 500,000 rows; 0, the block thresholds apply.
+pub const FUSE_OPT_KEY_VECTOR_BLOCK_SIZE: &str = "vector_block_size";
 pub const FUSE_OPT_KEY_FILE_SIZE: &str = "file_size";
 pub const FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS: &str = "data_retention_period_in_hours";
 pub const FUSE_OPT_KEY_DATA_RETENTION_NUM_SNAPSHOTS_TO_KEEP: &str =
@@ -60,7 +64,6 @@ pub const FUSE_TBL_BLOCK_PREFIX: &str = "_b";
 /// do not list it, so their vacuum never removes a group file, which they cannot see in a
 /// segment.
 pub const FUSE_TBL_COLUMN_GROUP_PREFIX: &str = "_cg";
-pub const FUSE_TBL_BLOCK_INDEX_PREFIX: &str = "_i";
 pub const FUSE_TBL_XOR_BLOOM_INDEX_PREFIX: &str = "_i_b_v2";
 pub const FUSE_TBL_SEGMENT_PREFIX: &str = "_sg";
 pub const FUSE_TBL_SNAPSHOT_PREFIX: &str = "_ss";
@@ -86,7 +89,6 @@ pub const FUSE_TBL_VECTOR_INDEX_PREFIX_V2: &str = "_i_v_v2";
 pub const FUSE_TBL_SPATIAL_INDEX_PREFIX: &str = "_i_s";
 
 pub const DEFAULT_ROW_PER_PAGE: usize = 8192;
-pub const DEFAULT_ROW_PER_INDEX: usize = 100000;
 
 pub const MIN_RECLUSTER_DEPTH: u64 = 1;
 pub const MAX_RECLUSTER_DEPTH: u64 = 32;

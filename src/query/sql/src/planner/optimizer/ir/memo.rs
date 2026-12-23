@@ -19,9 +19,11 @@ use std::sync::Arc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
+use crate::ColumnSet;
 use crate::IndexType;
 use crate::optimizer::ir::Group;
 use crate::optimizer::ir::GroupState;
+use crate::optimizer::ir::RequiredColumns;
 use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::expr::ImplementationState;
 use crate::optimizer::ir::expr::MExpr;
@@ -83,6 +85,80 @@ impl Memo {
         let root = self.insert(None, s_expr)?;
         self.set_root(root);
 
+        Ok(())
+    }
+
+    /// Seed the root group's top-down required columns from the query/mutation output list.
+    /// When `root_output` is `None`, the root conservatively requires all of its output columns.
+    pub(crate) fn seed_root_required_columns(&mut self, root_output: Option<ColumnSet>) {
+        let Some(root_index) = self.root else {
+            return;
+        };
+        let Some(group) = self.groups.get_mut(root_index) else {
+            return;
+        };
+        let seeded = match root_output {
+            Some(mut cols) => {
+                cols.retain(|c| group.relational_prop.output_columns.contains(c));
+                cols
+            }
+            None => group.relational_prop.output_columns.clone(),
+        };
+        group.required_columns.merge_subset(&seeded);
+    }
+
+    /// Propagate a parent group's required columns into the child groups of a physical `MExpr`.
+    pub(crate) fn propagate_required_columns(
+        &mut self,
+        group_index: IndexType,
+        m_expr: &MExpr,
+    ) -> Result<()> {
+        if m_expr.children.is_empty() {
+            return Ok(());
+        }
+        let Some(op) = m_expr.plan.physical() else {
+            return Ok(());
+        };
+        let parent_req = match &self.group(group_index)?.required_columns {
+            RequiredColumns::Subset(cols) => cols.clone(),
+            RequiredColumns::Unset => return Ok(()),
+            RequiredColumns::All => {
+                for &child in &m_expr.children {
+                    if child != group_index {
+                        self.group_mut(child)?.required_columns.mark_all();
+                    }
+                }
+                return Ok(());
+            }
+        };
+
+        let child_reqs: Vec<Option<ColumnSet>> = match op.as_ref() {
+            // Sequence child 0 is a MaterializedCTE producer consumed elsewhere: keep all its
+            // columns conservatively, while propagating parent_req into child 1 (body).
+            PhysicalRelOperator::Sequence(_) => vec![None, Some(parent_req)],
+            PhysicalRelOperator::MaterializedCTE(_)
+            | PhysicalRelOperator::Mutation(_)
+            | PhysicalRelOperator::CompactBlock(_)
+            | PhysicalRelOperator::MutationSource(_) => vec![None; m_expr.children.len()],
+            other => other
+                .derive_children_required_columns(m_expr.children.len(), &parent_req)
+                .into_iter()
+                .map(Some)
+                .collect(),
+        };
+        for (&child, req) in m_expr.children.iter().zip(child_reqs) {
+            if child == group_index {
+                continue;
+            }
+            let child_group = self.group_mut(child)?;
+            match req {
+                Some(mut cols) => {
+                    cols.retain(|c| child_group.relational_prop.output_columns.contains(c));
+                    child_group.required_columns.merge_subset(&cols);
+                }
+                None => child_group.required_columns.mark_all(),
+            }
+        }
         Ok(())
     }
 
@@ -504,6 +580,108 @@ mod tests {
         assert_eq!(intermediate.m_exprs[0].children, vec![input]);
         assert!(intermediate.state.explored());
         assert!(!Arc::ptr_eq(&group.stat_info, &intermediate.stat_info));
+        Ok(())
+    }
+
+    #[test]
+    fn propagate_required_columns_prunes_unused_columns_and_marks_cte_all() -> Result<()> {
+        use databend_common_expression::types::DataType;
+        use databend_common_expression::types::NumberDataType;
+
+        use crate::ColumnBindingBuilder;
+        use crate::ScalarExpr;
+        use crate::Visibility;
+        use crate::plans::BoundColumnRef;
+        use crate::plans::JoinEquiCondition;
+        use crate::plans::ScalarItem;
+        use crate::plans::Sequence;
+
+        let col_ref = |idx: usize| {
+            ScalarExpr::BoundColumnRef(BoundColumnRef {
+                span: None,
+                column: ColumnBindingBuilder::new(
+                    format!("c{idx}"),
+                    Symbol::new(idx),
+                    Box::new(DataType::Number(NumberDataType::Int64)),
+                    Visibility::Visible,
+                )
+                .build(),
+            })
+        };
+        let mut memo = Memo::new(StatContext::without_settings(Default::default()));
+        let mk_group = |memo: &mut Memo, cols: &[usize]| {
+            memo.add_group(
+                Arc::new(RelationalProperty {
+                    output_columns: cols.iter().copied().map(Symbol::new).collect(),
+                    ..Default::default()
+                }),
+                Arc::new(StatInfo::default()),
+            )
+        };
+
+        let left = mk_group(&mut memo, &[1, 2]);
+        let right = mk_group(&mut memo, &[10, 11, 12]);
+        let join_grp = mk_group(&mut memo, &[1, 2, 10, 11, 12]);
+        let eval_grp = mk_group(&mut memo, &[1, 11, 20, 21]);
+        let cte_prod = mk_group(&mut memo, &[30, 31]);
+        let root_grp = mk_group(&mut memo, &[1, 11, 20, 21]);
+        memo.root = Some(root_grp);
+
+        let seq_expr = MExpr::new(
+            root_grp,
+            0,
+            MemoOperator::Physical(Arc::new(PhysicalRelOperator::Sequence(Sequence))),
+            vec![cte_prod, eval_grp],
+            AppliedRules::default(),
+        );
+        // Only output col 20 (which references col 1); unused item 21 (referencing col 12) must
+        // not pull col 12 into the join's build-side required columns.
+        let eval_expr = MExpr::new(
+            eval_grp,
+            0,
+            MemoOperator::Physical(Arc::new(PhysicalRelOperator::EvalScalar(EvalScalar {
+                items: vec![
+                    ScalarItem {
+                        scalar: col_ref(1),
+                        index: Symbol::new(20),
+                    },
+                    ScalarItem {
+                        scalar: col_ref(12),
+                        index: Symbol::new(21),
+                    },
+                ],
+            }))),
+            vec![join_grp],
+            AppliedRules::default(),
+        );
+        let join_expr = MExpr::new(
+            join_grp,
+            0,
+            MemoOperator::Physical(Arc::new(PhysicalRelOperator::Join(Join {
+                equi_conditions: vec![JoinEquiCondition::new(col_ref(1), col_ref(10), false)],
+                ..Default::default()
+            }))),
+            vec![left, right],
+            AppliedRules::default(),
+        );
+
+        memo.seed_root_required_columns(Some(ColumnSet::from([Symbol::new(20), Symbol::new(11)])));
+        memo.propagate_required_columns(root_grp, &seq_expr)?;
+        memo.propagate_required_columns(eval_grp, &eval_expr)?;
+        memo.propagate_required_columns(join_grp, &join_expr)?;
+
+        assert!(matches!(
+            memo.group(cte_prod)?.required_columns,
+            RequiredColumns::All
+        ));
+        assert_eq!(
+            memo.group(left)?.required_columns.as_subset(),
+            Some(&ColumnSet::from([Symbol::new(1)]))
+        );
+        assert_eq!(
+            memo.group(right)?.required_columns.as_subset(),
+            Some(&ColumnSet::from([Symbol::new(10), Symbol::new(11)]))
+        );
         Ok(())
     }
 }

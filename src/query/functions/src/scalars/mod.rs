@@ -38,6 +38,7 @@ mod map;
 
 mod obfuscator;
 mod other;
+mod stored_value_eq;
 mod string;
 mod string_multi_args;
 mod topk_count;
@@ -52,6 +53,7 @@ pub use databend_functions_scalar_decimal::strict_decimal_data_type;
 use databend_functions_scalar_numeric_basic_arithmetic::register_numeric_basic_arithmetic;
 pub use hash::CityHasher64;
 pub use hash::DFHash;
+pub use other::SANITIZE_NULLABLE;
 pub use string::ALL_STRING_FUNC_NAMES;
 pub use string::PURE_STRING_FUNC_NAMES;
 pub use variant::nested_to_variant_function;
@@ -71,6 +73,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     boolean::register(registry);
     control::register(registry);
     comparison::register(registry);
+    stored_value_eq::register(registry);
     dt_func::datetime::register(registry);
     math_func::math::register(registry);
     map::register(registry);
@@ -82,7 +85,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     geo_func::geo_h3::register(registry);
     hash::register(registry);
     other::register(registry);
-    registry.register_context_dependent(databend_functions_scalar_decimal::register_to_decimal);
+    registry.register_rounding_dependent(databend_functions_scalar_decimal::register_to_decimal);
     vector::register(registry);
     bitmap::register(registry);
     geo_func::geometry::register(registry);

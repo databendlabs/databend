@@ -101,6 +101,7 @@ use crate::fuse_part::FuseBlockPartInfo;
 use crate::fuse_part::PartColumnGroup;
 use crate::io::BloomIndexRebuilder;
 use crate::io::FuseCaches;
+use crate::operations::has_unmaterialized_stored_column_in_block;
 use crate::pruning::BlockPruner;
 use crate::pruning::FusePruner;
 use crate::pruning::SegmentLocation;
@@ -208,18 +209,23 @@ fn same_segment_locations(left: &[SegmentLocation], right: &[SegmentLocation]) -
 
 /// Settings that change vector index pruning results; part of the prune cache key
 /// of vector index queries.
+struct VectorPruneSettings {
+    refine_factor: f64,
+    search_ef: u64,
+}
+
 fn vector_prune_settings(
     ctx: &Arc<dyn TableContext>,
     push_downs: &PushDownInfo,
-) -> Result<Option<(u64, u64)>> {
+) -> Result<Option<VectorPruneSettings>> {
     if push_downs.vector_index.is_none() {
         return Ok(None);
     }
     let settings = ctx.get_settings();
-    Ok(Some((
-        settings.get_vector_refine_factor()?,
-        settings.get_vector_search_ef()?,
-    )))
+    Ok(Some(VectorPruneSettings {
+        refine_factor: settings.get_vector_refine_factor()?,
+        search_ef: settings.get_vector_search_ef()?,
+    }))
 }
 
 /// Builds the key of the global prune cache for a deterministic push-down.
@@ -241,7 +247,7 @@ fn deterministic_prune_cache_key(
     func_ctx: &FunctionContext,
     segments_location: &[SegmentLocation],
     push_downs: &PushDownInfo,
-    vector_settings: Option<(u64, u64)>,
+    vector_settings: Option<VectorPruneSettings>,
 ) -> Option<String> {
     if !push_downs.is_deterministic {
         return None;
@@ -259,7 +265,13 @@ fn deterministic_prune_cache_key(
     };
     let segments = format!("{:?}", segments_location);
     let func_ctx = format!("{:?}", func_ctx);
-    let vector_settings = format!("{:?}", vector_settings);
+    let vector_settings = match vector_settings {
+        Some(VectorPruneSettings {
+            refine_factor,
+            search_ef,
+        }) => format!("{refine_factor:?}:{search_ef}"),
+        None => String::new(),
+    };
 
     // Prefix each part with its length, so that parts cannot run into each other.
     let mut hasher = Sha256::new();
@@ -883,13 +895,16 @@ impl FuseTable {
             let pruning_ctx = pruner.pruning_ctx.clone();
             let schema = pruner.table_schema.clone();
             let push_down = push_down.as_ref().unwrap();
-            let filters = push_down.effective_filters(&BUILTIN_FUNCTIONS);
-            let sort = push_down.order_by.clone();
-            let limit = push_down.limit;
             let vector_index = push_down.vector_index.clone().unwrap();
 
-            let vector_index_pruner =
-                VectorIndexPruner::create(pruning_ctx, schema, vector_index, filters, sort, limit)?;
+            let vector_index_pruner = VectorIndexPruner::create(
+                pruning_ctx,
+                schema,
+                vector_index,
+                push_down,
+                pruner.vector_cluster_column,
+                pruner.block_thresholds,
+            )?;
             prune_pipeline.resize(1, false)?;
             prune_pipeline.add_transform(move |input, output| {
                 VectorIndexPruneTransform::create(input, output, vector_index_pruner.clone())
@@ -1175,7 +1190,7 @@ impl FuseTable {
         let spatial_index_columns =
             Self::create_spatial_index_columns(&self.table_info.meta.indexes);
 
-        let pruner = FusePruner::create(
+        let mut pruner = FusePruner::create(
             &ctx,
             file_owner,
             dal,
@@ -1187,6 +1202,13 @@ impl FuseTable {
             spatial_index_columns,
             bloom_index_builder,
         )?;
+        if push_downs
+            .as_ref()
+            .is_some_and(|push_downs| push_downs.vector_index.is_some())
+        {
+            pruner.vector_cluster_column = self.vector_cluster_column_id(ctx.clone());
+            pruner.block_thresholds = self.get_block_thresholds();
+        }
         Ok(pruner)
     }
 
@@ -1490,6 +1512,7 @@ impl FuseTable {
                 null_count: 0,
                 in_memory_size: 0,
                 distinct_of_values: None,
+                sum: None,
             };
             if top_k.asc {
                 block_metas.sort_by(|a, b| {
@@ -1523,6 +1546,7 @@ impl FuseTable {
             Some(extras) => match &extras.projection {
                 None => Self::all_columns_partitions(schema, &block_metas, top_k.clone(), limit),
                 Some(projection) => Self::projection_partitions(
+                    schema,
                     &block_metas,
                     column_nodes,
                     projection,
@@ -1585,7 +1609,9 @@ impl FuseTable {
         (statistics, partitions)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn projection_partitions(
+        schema: Option<&TableSchemaRef>,
         block_metas: &[(Option<BlockMetaIndex>, Arc<BlockMeta>)],
         column_nodes: &ColumnNodes,
         projection: &Projection,
@@ -1612,6 +1638,7 @@ impl FuseTable {
 
         for (block_meta_index, block_meta) in block_metas.iter() {
             partitions.partitions.push(Self::projection_part(
+                schema,
                 block_meta,
                 block_meta_index,
                 column_nodes,
@@ -1698,6 +1725,7 @@ impl FuseTable {
     }
 
     pub fn projection_part(
+        schema: Option<&TableSchemaRef>,
         meta: &BlockMeta,
         block_meta_index: &Option<BlockMetaIndex>,
         column_nodes: &ColumnNodes,
@@ -1707,6 +1735,7 @@ impl FuseTable {
         let mut columns_meta = HashMap::with_capacity(projection.len());
         let mut columns_stat = HashMap::with_capacity(projection.len());
         let mut spatial_stats = HashMap::new();
+        let mut missing_projected = false;
 
         let columns = projection.project_column_nodes(column_nodes).unwrap();
         for column in &columns {
@@ -1714,6 +1743,8 @@ impl FuseTable {
                 // ignore column this block dose not exist
                 if let Some(column_meta) = meta.column_meta(column_id) {
                     columns_meta.insert(*column_id, column_meta.clone());
+                } else {
+                    missing_projected = true;
                 }
                 if let Some(column_stat) = meta.col_stats.get(column_id) {
                     columns_stat.insert(*column_id, column_stat.clone());
@@ -1724,6 +1755,25 @@ impl FuseTable {
                     .and_then(|stats| stats.get(column_id))
                 {
                     spatial_stats.insert(*column_id, stats.clone());
+                }
+            }
+        }
+        if missing_projected
+            && let Some(schema) = schema
+            && match projection {
+                Projection::Columns(ids) => ids
+                    .iter()
+                    .any(|&i| has_unmaterialized_stored_column_in_block(meta, &schema.fields[i])),
+                Projection::InnerColumns(paths) => paths.values().any(|p| {
+                    p.first().is_some_and(|&i| {
+                        has_unmaterialized_stored_column_in_block(meta, &schema.fields[i])
+                    })
+                }),
+            }
+        {
+            for (id, cm) in meta.column_metas().iter() {
+                if !schema.is_column_deleted(*id) {
+                    columns_meta.entry(*id).or_insert_with(|| cm.clone());
                 }
             }
         }

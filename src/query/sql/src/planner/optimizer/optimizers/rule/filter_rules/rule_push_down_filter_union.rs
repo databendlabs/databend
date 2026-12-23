@@ -27,8 +27,8 @@ use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::Filter;
 use crate::plans::RelOp;
+use crate::plans::RelOperator;
 use crate::plans::ScalarExpr;
-use crate::plans::UnionAll;
 use crate::plans::VisitorMut;
 use crate::plans::walk_expr_mut;
 
@@ -69,22 +69,28 @@ impl Rule for RulePushDownFilterUnion {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(());
+        };
         let union_s_expr = s_expr.child(0)?;
-        let union: UnionAll = union_s_expr.plan().clone().try_into()?;
+        let RelOperator::UnionAll(union) = union_s_expr.plan() else {
+            return Ok(());
+        };
         if !union.cte_scan_names.is_empty() {
             // If the union has cte scan names, it's not allowed to push down filter.
             state.add_result(s_expr.clone());
             return Ok(());
         }
 
-        let mut union_left_child = union_s_expr.child(0)?.clone();
-        let mut union_right_child = union_s_expr.child(1)?.clone();
+        let mut union_children = [
+            union_s_expr.left_child_arc(),
+            union_s_expr.right_child_arc(),
+        ];
 
         // Add filter to union children
         for (union_side, union_sexpr) in [&union.left_outputs, &union.right_outputs]
-            .iter()
-            .zip([&mut union_left_child, &mut union_right_child].iter_mut())
+            .into_iter()
+            .zip(union_children.iter_mut())
         {
             // Create a filter which matches union's right child.
             let replacements: HashMap<Symbol, UnionOutputReplacement> = union
@@ -110,15 +116,18 @@ impl Rule for RulePushDownFilterUnion {
                 predicates: new_predicates,
             };
 
-            let s = (*union_sexpr).clone();
-            **union_sexpr = SExpr::create_unary(Arc::new(filter.into()), Arc::new(s));
+            *union_sexpr = Arc::new(SExpr::create_unary(
+                Arc::new(filter.into()),
+                union_sexpr.clone(),
+            ));
         }
 
         // Create a filter which matches union's right child.
+        let [union_left_child, union_right_child] = union_children;
         let result = SExpr::create_binary(
-            Arc::new(union.into()),
-            Arc::new(union_left_child),
-            Arc::new(union_right_child),
+            union_s_expr.plan.clone(),
+            union_left_child,
+            union_right_child,
         );
         state.add_result(result);
 

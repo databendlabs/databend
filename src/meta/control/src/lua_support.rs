@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::future::Future;
 use std::rc::Rc;
@@ -37,9 +38,11 @@ use mlua::UserData;
 use mlua::UserDataMethods;
 use mlua::Value;
 use serde::Serialize;
+use serde::Serializer;
 use tokio::time;
 
 use crate::admin::MetaAdminClient;
+use crate::admin_client_config::AdminClientConfig;
 use crate::grpc_client_config::GrpcClientConfig;
 
 const LUA_UTIL: &str = include_str!("../lua/lua_util.lua");
@@ -295,6 +298,39 @@ where
     }
 }
 
+/// A JSON value that Lua gets with every number as a Lua number.
+///
+/// A dependency turns on serde_json's `arbitrary_precision`, with which a
+/// `serde_json::Number` serializes as a one-entry map: `lua.to_value` of a
+/// `serde_json::Value` would give a table in place of each number. This
+/// serializes a number as an integer when it is one, and as a float otherwise.
+struct LuaJson<V>(V);
+
+impl<V: Borrow<serde_json::Value>> Serialize for LuaJson<V> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde_json::Value as Json;
+
+        match self.0.borrow() {
+            Json::Null => serializer.serialize_unit(),
+            Json::Bool(b) => serializer.serialize_bool(*b),
+            Json::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    serializer.serialize_i64(i)
+                } else if let Some(u) = n.as_u64() {
+                    serializer.serialize_u64(u)
+                } else {
+                    serializer.serialize_f64(n.as_f64().unwrap_or(f64::NAN))
+                }
+            }
+            Json::String(s) => serializer.serialize_str(s),
+            Json::Array(items) => serializer.collect_seq(items.iter().map(LuaJson)),
+            Json::Object(fields) => {
+                serializer.collect_map(fields.iter().map(|(k, v)| (k, LuaJson(v))))
+            }
+        }
+    }
+}
+
 pub struct LuaGrpcClient {
     client: Arc<ClientHandle<DatabendRuntime>>,
 }
@@ -351,7 +387,10 @@ impl UserData for LuaAdminClient {
         });
 
         methods.add_async_method("status", |lua, this, ()| async move {
-            lua_call(&lua, "Admin API error", || this.client.status()).await
+            lua_call(&lua, "Admin API error", || async {
+                this.client.status().await.map(LuaJson)
+            })
+            .await
         });
 
         methods.add_async_method("transfer_leader", |lua, this, to: Option<u64>| async move {
@@ -505,7 +544,15 @@ impl GrpcClientOptions {
     }
 }
 
-pub fn setup_lua_environment(lua: &Lua, client_config: &GrpcClientConfig) -> anyhow::Result<()> {
+/// Sets up the `metactl` namespace of `lua`.
+///
+/// Every admin client that a script creates connects with `admin_config`: the
+/// token of `--admin-token-file` and the `--admin-tls-*` settings.
+pub fn setup_lua_environment(
+    lua: &Lua,
+    client_config: &GrpcClientConfig,
+    admin_config: &AdminClientConfig,
+) -> anyhow::Result<()> {
     // Create metactl table to namespace all functions
     let metactl_table = lua
         .create_table()
@@ -531,9 +578,12 @@ pub fn setup_lua_environment(lua: &Lua, client_config: &GrpcClientConfig) -> any
         .map_err(|e| anyhow::anyhow!("Failed to register new_grpc_client: {}", e))?;
 
     // Register new_admin_client function
+    let admin_config = admin_config.clone();
     let new_admin_client = lua
-        .create_function(|_lua, address: String| {
-            let client = MetaAdminClient::new(&address);
+        .create_function(move |_lua, address: String| {
+            let client = MetaAdminClient::new(&address, &admin_config).map_err(|e| {
+                mlua::Error::external(format!("Failed to create admin client: {}", e))
+            })?;
             Ok(LuaAdminClient::new(client))
         })
         .map_err(|e| anyhow::anyhow!("Failed to create new_admin_client function: {}", e))?;
@@ -633,14 +683,21 @@ pub fn new_grpc_client(
     opts.create(addresses)
 }
 
-pub fn new_admin_client(addr: &str) -> MetaAdminClient {
-    MetaAdminClient::new(addr)
+pub fn new_admin_client(
+    addr: &str,
+    admin_config: &AdminClientConfig,
+) -> anyhow::Result<MetaAdminClient> {
+    MetaAdminClient::new(addr, admin_config)
 }
 
-pub async fn run_lua_script(script: &str, client_config: &GrpcClientConfig) -> anyhow::Result<()> {
+pub async fn run_lua_script(
+    script: &str,
+    client_config: &GrpcClientConfig,
+    admin_config: &AdminClientConfig,
+) -> anyhow::Result<()> {
     let lua = Lua::new();
 
-    setup_lua_environment(&lua, client_config)?;
+    setup_lua_environment(&lua, client_config, admin_config)?;
 
     #[allow(clippy::disallowed_types)]
     let local = tokio::task::LocalSet::new();
@@ -655,10 +712,11 @@ pub async fn run_lua_script(script: &str, client_config: &GrpcClientConfig) -> a
 pub async fn run_lua_script_with_result(
     script: &str,
     client_config: &GrpcClientConfig,
+    admin_config: &AdminClientConfig,
 ) -> anyhow::Result<Result<Option<String>, String>> {
     let lua = Lua::new();
 
-    setup_lua_environment(&lua, client_config)?;
+    setup_lua_environment(&lua, client_config, admin_config)?;
 
     #[allow(clippy::disallowed_types)]
     let local = tokio::task::LocalSet::new();
@@ -703,6 +761,50 @@ pub async fn run_lua_script_with_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lua gets every number of a JSON value as a number, with or without
+    /// serde_json's `arbitrary_precision`.
+    #[test]
+    fn test_lua_json_numbers() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let json = serde_json::json!({
+            "id": 1,
+            "big": u64::MAX,
+            "negative": -2,
+            "ratio": 0.5,
+            "leader": null,
+            "voters": [{"id": 3}],
+        });
+        lua.globals()
+            .set("status", lua.to_value(&LuaJson(&json))?)?;
+        lua.globals().set("null", lua.null())?;
+
+        let checks: Vec<String> = lua
+            .load(
+                r#"
+                return {
+                    math.type(status.id) .. " " .. status.id,
+                    math.type(status.big),
+                    math.type(status.negative) .. " " .. status.negative,
+                    math.type(status.ratio) .. " " .. status.ratio,
+                    tostring(status.leader == null),
+                    math.type(status.voters[1].id) .. " " .. status.voters[1].id,
+                }
+                "#,
+            )
+            .set_name("test_lua_json_numbers")
+            .eval()?;
+
+        assert_eq!(checks, vec![
+            "integer 1",
+            "float",
+            "integer -2",
+            "float 0.5",
+            "true",
+            "integer 3",
+        ]);
+        Ok(())
+    }
 
     #[test]
     fn test_grpc_client_options_inherit_auth() -> anyhow::Result<()> {
@@ -844,7 +946,7 @@ mod tests {
     fn test_transaction_helpers() {
         let lua = Lua::new();
         let client_config = GrpcClientConfig::default();
-        setup_lua_environment(&lua, &client_config).unwrap();
+        setup_lua_environment(&lua, &client_config, &AdminClientConfig::default()).unwrap();
         let actual = parse(
             &lua,
             r#"
@@ -974,7 +1076,7 @@ mod tests {
     fn test_to_string_escapes_strings_and_bytes() {
         let lua = Lua::new();
         let client_config = GrpcClientConfig::default();
-        setup_lua_environment(&lua, &client_config).unwrap();
+        setup_lua_environment(&lua, &client_config, &AdminClientConfig::default()).unwrap();
         let string = lua
             .load(r#"return metactl.to_string("a\n\"\\\000\127\128\255")"#)
             .eval::<String>()
@@ -997,7 +1099,7 @@ mod tests {
     fn test_zipf_generator_registered() {
         let lua = Lua::new();
         let client_config = GrpcClientConfig::default();
-        setup_lua_environment(&lua, &client_config).unwrap();
+        setup_lua_environment(&lua, &client_config, &AdminClientConfig::default()).unwrap();
         let index = lua
             .load(
                 r#"
@@ -1014,7 +1116,7 @@ mod tests {
     fn test_now_ms_is_monotonic() {
         let lua = Lua::new();
         let client_config = GrpcClientConfig::default();
-        setup_lua_environment(&lua, &client_config).unwrap();
+        setup_lua_environment(&lua, &client_config, &AdminClientConfig::default()).unwrap();
         let (a, b) = lua
             .load(
                 r#"

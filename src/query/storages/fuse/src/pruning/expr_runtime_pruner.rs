@@ -227,6 +227,10 @@ impl ExprRuntimePruner {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.exprs.is_empty()
+    }
+
     /// Prune a partition based on expressions.
     /// Returns true if the partition should be pruned.
     pub async fn prune(&self, part: &PartInfoPtr) -> Result<bool> {

@@ -63,6 +63,7 @@ use crate::clusters::ClusterDiscovery;
 use crate::history_tables::alter_table::get_alter_table_sql;
 use crate::history_tables::alter_table::get_log_table;
 use crate::history_tables::alter_table::should_reset;
+use crate::history_tables::catch_up::CatchUpWindow;
 use crate::history_tables::error_handling::RetryBackoff;
 use crate::history_tables::external::ExternalStorageConnection;
 use crate::history_tables::external::get_external_storage_connection;
@@ -301,20 +302,21 @@ impl GlobalHistoryLog {
             };
             self.execute_sql(&create_table).await?;
 
+            // Failing to alter an existing view would also stop the log collection of this node.
+            if !self.is_history_table(&table.name).await? {
+                warn!(
+                    "system_history.{} is not a history log table on the configured storage, its log transform will not run",
+                    table.name
+                );
+                continue;
+            }
+
             let get_alter_sql =
                 get_alter_table_sql(self.create_context().await?, &create_table, &table.name)
                     .await?;
             for alter_sql in get_alter_sql {
                 info!("executing alter table: {}", alter_sql);
                 self.execute_sql(&alter_sql).await?;
-            }
-
-            // CREATE TABLE IF NOT EXISTS keeps an existing table as is.
-            if !self.is_history_table(&table.name).await? {
-                warn!(
-                    "system_history.{} does not match log.history.storage, its log transform will not run",
-                    table.name
-                );
             }
         }
         Ok(())
@@ -429,7 +431,12 @@ impl GlobalHistoryLog {
         Ok(())
     }
 
-    pub async fn transform(&self, table: &HistoryTable, meta_key: &str) -> Result<()> {
+    async fn transform(
+        &self,
+        table: &HistoryTable,
+        meta_key: &str,
+        window: &mut CatchUpWindow,
+    ) -> Result<bool> {
         self.check_transform_tables(&table.name).await?;
 
         // stage operator need to update when the params changed
@@ -438,44 +445,62 @@ impl GlobalHistoryLog {
             self.update_operator(false).await?;
         }
 
-        let mut batch_number_end = 0;
+        let batch_number_key = format!("{}/{}/batch_number", meta_key, table.name);
         let batch_number_begin = self
             .meta_handle
-            .get_u64_from_meta(&format!("{}/{}/batch_number", meta_key, table.name))
+            .get_u64_from_meta(&batch_number_key)
             .await?
             .unwrap_or(0);
-        let sqls = if table.name == "log_history" {
-            table.assemble_log_history_transforms(&self.stage_name, batch_number_begin)
-        } else {
-            batch_number_end = self
-                .meta_handle
-                .get_u64_from_meta(&format!("{}/{}/batch_number", meta_key, "log_history"))
-                .await?
-                .unwrap_or(0);
-            if batch_number_begin >= batch_number_end {
-                return Ok(());
-            }
-            table.assemble_normal_transforms(batch_number_begin, batch_number_end)
-        };
-        // Advance the batch checkpoint only after every phase succeeds. Tables that configure
-        // additional phases must keep them replay-safe so a partial failure can retry the batch.
-        for sql in sqls {
-            self.execute_sql(&sql).await?;
-        }
         if table.name == "log_history" {
+            let sqls = table.assemble_log_history_transforms(&self.stage_name, batch_number_begin);
+            self.execute_transforms(&sqls).await?;
             self.meta_handle
-                .set_u64_to_meta(
-                    &format!("{}/{}/batch_number", meta_key, table.name),
-                    batch_number_begin + 1,
-                )
+                .set_u64_to_meta(&batch_number_key, batch_number_begin + 1)
                 .await?;
-        } else {
-            self.meta_handle
-                .set_u64_to_meta(
-                    &format!("{}/{}/batch_number", meta_key, table.name),
-                    batch_number_end,
-                )
-                .await?;
+            return Ok(false);
+        }
+
+        let batch_number_head = self
+            .meta_handle
+            .get_u64_from_meta(&self.log_history_batch_number_key())
+            .await?
+            .unwrap_or(0);
+        if batch_number_begin >= batch_number_head {
+            return Ok(false);
+        }
+        let batch_number_end = window.end(batch_number_begin, batch_number_head);
+        let batches = batch_number_end - batch_number_begin;
+        let sqls = table.assemble_normal_transforms(batch_number_begin, batch_number_end);
+        if let Err(e) = self.execute_transforms(&sqls).await {
+            window.on_failure(batches);
+            warn!(
+                "{} log transform of batches [{}, {}) failed, {} batches behind",
+                table.name,
+                batch_number_begin,
+                batch_number_end,
+                batch_number_head - batch_number_begin
+            );
+            return Err(e);
+        }
+        window.on_success(batches);
+        self.meta_handle
+            .set_u64_to_meta(&batch_number_key, batch_number_end)
+            .await?;
+        Ok(batch_number_end < batch_number_head)
+    }
+
+    fn log_history_batch_number_key(&self) -> String {
+        format!(
+            "{}/history_log_transform/log_history/batch_number",
+            self.tenant_id
+        )
+    }
+
+    /// The batch checkpoint is advanced only after every phase succeeds. Tables that configure
+    /// additional phases must keep them replay-safe so a partial failure can retry the batch.
+    async fn execute_transforms(&self, sqls: &[String]) -> Result<()> {
+        for sql in sqls {
+            self.execute_sql(sql).await?;
         }
         Ok(())
     }
@@ -550,6 +575,7 @@ impl GlobalHistoryLog {
 
     async fn run_table_transform_loop(&self, table: Arc<HistoryTable>, meta_key: String) {
         let mut backoff = RetryBackoff::default();
+        let mut window = CatchUpWindow::default();
         loop {
             // 1. Acquire heartbeat
             let heartbeat_key = format!("{}/{}", meta_key, table.name);
@@ -588,11 +614,13 @@ impl GlobalHistoryLog {
                     info!("{} lost heartbeat, releasing and retrying", table.name);
                     break;
                 }
-                match self.transform(&table, &meta_key).await {
-                    Ok(()) => {
+                match self.transform(&table, &meta_key, &mut window).await {
+                    Ok(has_more) => {
                         backoff.reset();
                         transform_cnt += 1;
-                        sleep(self.transform_sleep_duration()).await;
+                        if !has_more {
+                            sleep(self.transform_sleep_duration()).await;
+                        }
                         // Release heartbeat periodically to allow other nodes in the cluster
                         // to take over and ensure even task distribution across the cluster.
                         // Errors keep the heartbeat so retry backoff is not reset by a handover.
@@ -703,7 +731,6 @@ mod tests {
     use databend_common_config::GlobalConfig;
     use databend_common_exception::Result;
     use databend_common_meta_app::principal::StageInfo;
-    use databend_common_meta_app::storage::StorageFsConfig;
     use databend_common_meta_app::storage::StorageParams;
     use databend_common_meta_app::tenant::Tenant;
     use databend_common_meta_store::MetaStore;
@@ -717,16 +744,15 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::GlobalHistoryLog;
+    use crate::history_tables::catch_up::CatchUpWindow;
     use crate::history_tables::external::get_external_storage_connection;
     use crate::history_tables::meta::HistoryMetaHandle;
     use crate::sessions::TableContextTableAccess;
     use crate::test_kits::ConfigBuilder;
     use crate::test_kits::TestFixture;
 
-    fn fs_storage(dir: &tempfile::TempDir) -> StorageParams {
-        StorageParams::Fs(StorageFsConfig {
-            root: format!("{}/", dir.path().display()),
-        })
+    fn test_storage() -> StorageParams {
+        crate::test_kits::MockS3::instance().storage_params()
     }
 
     async fn history_log(
@@ -773,9 +799,9 @@ mod tests {
         config.storage.allow_insecure = false;
         let fixture = TestFixture::setup_with_config(&config).await?;
         let tenant = fixture.default_tenant();
-        let history_dir = tempfile::tempdir()?;
+        let history_storage = test_storage();
         let (history_log, _store) =
-            history_log(&tenant, "history_stage", fs_storage(&history_dir)).await?;
+            history_log(&tenant, "history_stage", history_storage.clone()).await?;
         history_log.prepare().await?;
         assert!(history_log.tables.len() > 1);
         for table in history_log.tables.iter() {
@@ -808,25 +834,80 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_transform_loads_backlog_in_steps() -> Result<()> {
+        let mut config = ConfigBuilder::create().config();
+        config.storage.allow_insecure = false;
+        let fixture = TestFixture::setup_with_config(&config).await?;
+        let tenant = fixture.default_tenant();
+        let (history_log, _store) = history_log(&tenant, "history_stage", test_storage()).await?;
+        history_log.prepare().await?;
+
+        let table = history_log
+            .tables
+            .iter()
+            .find(|t| t.name == "query_history")
+            .unwrap();
+        let meta_key = format!("{}/history_log_transform", history_log.tenant_id);
+        let checkpoint_key = format!("{meta_key}/query_history/batch_number");
+        let meta = &history_log.meta_handle;
+        meta.set_u64_to_meta(&history_log.log_history_batch_number_key(), 1000)
+            .await?;
+
+        let mut window = CatchUpWindow::default();
+        for (has_more, checkpoint) in [(true, 512), (false, 1000), (false, 1000)] {
+            assert_eq!(
+                history_log.transform(table, &meta_key, &mut window).await?,
+                has_more
+            );
+            assert_eq!(
+                meta.get_u64_from_meta(&checkpoint_key).await?,
+                Some(checkpoint)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_prepare_leaves_views_alone() -> Result<()> {
+        let mut config = ConfigBuilder::create().config();
+        config.storage.allow_insecure = false;
+        let fixture = TestFixture::setup_with_config(&config).await?;
+        let tenant = fixture.default_tenant();
+        let (history_log, _store) = history_log(&tenant, "history_stage", test_storage()).await?;
+        history_log.prepare().await?;
+
+        history_log
+            .execute_sql("DROP TABLE system_history.query_history")
+            .await?;
+        history_log
+            .execute_sql("CREATE VIEW system_history.query_history AS SELECT 'q' AS query_id")
+            .await?;
+        history_log.prepare().await?;
+
+        assert!(!history_log.is_history_table("query_history").await?);
+        history_log.check_transform_tables("log_history").await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn test_prepare_recreates_stage_and_trusts_history_tables() -> Result<()> {
         let mut config = ConfigBuilder::create().config();
         config.storage.allow_insecure = false;
         let fixture = TestFixture::setup_with_config(&config).await?;
         let tenant = fixture.default_tenant();
         let stage_name = "history_stage";
+        let history_storage = test_storage();
 
-        let history_dir = tempfile::tempdir()?;
-        let other_dir = tempfile::tempdir()?;
         // A stage left with other storage, e.g. before the configured
         // storage changed.
-        let other_stage = StageInfo::new_external_stage(fs_storage(&other_dir), false)
-            .with_stage_name(stage_name);
+        let other_stage =
+            StageInfo::new_external_stage(test_storage(), false).with_stage_name(stage_name);
         UserApiProvider::instance()
             .add_stage(&tenant, other_stage, false, None)
             .await?;
 
         let (history_log, _store) =
-            history_log(&tenant, stage_name, fs_storage(&history_dir)).await?;
+            history_log(&tenant, stage_name, history_storage.clone()).await?;
         history_log.prepare().await?;
 
         let stage = UserApiProvider::instance()

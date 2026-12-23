@@ -121,10 +121,8 @@ impl PendingColumn {
                 data_type: pending_type,
                 rows: pending_rows,
                 ..
-            } if pending == scalar
-                && pending_type == data_type
-                // SQL equality alone cannot prove that presentation offsets are identical.
-                && !data_type.contains_timestamp_tz() =>
+            } if pending_type == data_type
+                && pending.as_ref().same_stored_value(&scalar.as_ref()) =>
             {
                 *pending_rows += rows;
                 true
@@ -248,8 +246,8 @@ type ConstSize = Option<(Scalar, DataType, ExpandedSize)>;
 
 fn cached_const_size(cache: &mut ConstSize, scalar: &Scalar, data_type: &DataType) -> ExpandedSize {
     if let Some((s, t, size)) = cache.as_ref()
-        && s == scalar
         && t == data_type
+        && s.as_ref().same_stored_value(&scalar.as_ref())
     {
         return *size;
     }

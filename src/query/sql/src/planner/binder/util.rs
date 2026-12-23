@@ -123,6 +123,38 @@ impl Binder {
     }
 }
 
+/// Normalize MySQL-style catalog and database identifiers.
+///
+/// This handles the special case where MySQL clients may emit `db`.``.`table`,
+/// where the empty middle segment should be treated as the absence of a catalog,
+/// and the first segment should be interpreted as the database name.
+///
+/// Returns: (Option<catalog_name>, Option<database_name>)
+/// - Empty string identifiers are filtered out (treated as None)
+/// - If database is None but catalog is Some, catalog is promoted to database
+pub(crate) fn normalize_mysql_catalog_database_pair(
+    name_resolution_ctx: &NameResolutionContext,
+    catalog: &Option<Identifier>,
+    database: &Option<Identifier>,
+) -> (Option<String>, Option<String>) {
+    // Normalize and filter out empty strings
+    let mut catalog_name = catalog
+        .as_ref()
+        .map(|ident| normalize_identifier(ident, name_resolution_ctx).name)
+        .filter(|name| !name.is_empty());
+    let mut database_name = database
+        .as_ref()
+        .map(|ident| normalize_identifier(ident, name_resolution_ctx).name)
+        .filter(|name| !name.is_empty());
+
+    // Handle MySQL's `db`.``.`table` syntax by promoting catalog to database
+    if database_name.is_none() && catalog_name.is_some() {
+        database_name = catalog_name.take();
+    }
+
+    (catalog_name, database_name)
+}
+
 pub struct TableIdentifier {
     catalog: Identifier,
     database: Identifier,
@@ -154,17 +186,43 @@ impl TableIdentifier {
         table: &Identifier,
         table_alias: &Option<TableAlias>,
     ) -> TableIdentifier {
-        // Use the common normalization logic to handle MySQL-style identifiers.
-        // This handles the special case: `db`.``.`table` -> database="db", catalog=current
-        let (catalog_name, database_name) =
-            binder.normalize_mysql_catalog_database_pair(catalog, database);
-
         let Binder {
             ctx,
             name_resolution_ctx,
             dialect,
+            definition_scope,
             ..
         } = binder;
+        let default_namespace = definition_scope
+            .namespace()
+            .cloned()
+            .unwrap_or_else(|| (ctx.get_current_catalog(), ctx.get_current_database()));
+        Self::new_in_namespace(
+            name_resolution_ctx,
+            *dialect,
+            default_namespace,
+            catalog,
+            database,
+            table,
+            table_alias,
+        )
+    }
+
+    /// Names the table as [`Self::new`] does, for a caller without a binder. An omitted catalog
+    /// or database is the one of `default_namespace`.
+    pub(crate) fn new_in_namespace(
+        name_resolution_ctx: &NameResolutionContext,
+        dialect: Dialect,
+        (default_catalog, default_database): (String, String),
+        catalog: &Option<Identifier>,
+        database: &Option<Identifier>,
+        table: &Identifier,
+        table_alias: &Option<TableAlias>,
+    ) -> TableIdentifier {
+        // Use the common normalization logic to handle MySQL-style identifiers.
+        // This handles the special case: `db`.``.`table` -> database="db", catalog=current
+        let (catalog_name, database_name) =
+            normalize_mysql_catalog_database_pair(name_resolution_ctx, catalog, database);
 
         // Reconstruct Identifier objects from the normalized names
         let catalog = match catalog_name {
@@ -176,11 +234,7 @@ impl TableIdentifier {
             },
             None => Identifier {
                 span: None,
-                name: binder
-                    .definition_scope
-                    .namespace()
-                    .map(|(catalog, _)| catalog.clone())
-                    .unwrap_or_else(|| ctx.get_current_catalog()),
+                name: default_catalog,
                 quote: Some(dialect.default_ident_quote()),
                 ident_type: IdentifierType::None,
             },
@@ -194,11 +248,7 @@ impl TableIdentifier {
             },
             None => Identifier {
                 span: None,
-                name: binder
-                    .definition_scope
-                    .namespace()
-                    .map(|(_, database)| database.clone())
-                    .unwrap_or_else(|| ctx.get_current_database()),
+                name: default_database,
                 quote: Some(dialect.default_ident_quote()),
                 ident_type: IdentifierType::None,
             },
@@ -217,7 +267,7 @@ impl TableIdentifier {
             database,
             table,
             table_alias: table_alias.clone(),
-            dialect: *dialect,
+            dialect,
             name_resolution_ctx: name_resolution_ctx.clone(),
         }
     }

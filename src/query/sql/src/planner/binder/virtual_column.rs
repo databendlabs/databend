@@ -185,28 +185,30 @@ impl Binder {
     }
 
     fn parse_refresh_virtual_column_selection(&self, expr: &Expr) -> Result<RefreshSelection> {
-        match expr {
-            Expr::BinaryOp {
-                op, left, right, ..
-            } if op == &BinaryOperator::Eq => {
-                if let Some(selection) =
-                    self.try_build_selection_from_operands(left.as_ref(), right.as_ref())?
-                {
-                    return Ok(selection);
-                }
-                if let Some(selection) =
-                    self.try_build_selection_from_operands(right.as_ref(), left.as_ref())?
-                {
-                    return Ok(selection);
-                }
-                Err(ErrorCode::BadArguments(
-                    "Only equality predicate between segment_location, block_location and string literal is supported",
-                ))
-            }
-            _ => Err(ErrorCode::BadArguments(
+        self.try_parse_refresh_location_selection(expr)?.ok_or_else(|| {
+            ErrorCode::BadArguments(
                 "Only equality predicate between segment_location, block_location and string literal is supported",
-            )),
+            )
+        })
+    }
+
+    pub(super) fn try_parse_refresh_location_selection(
+        &self,
+        expr: &Expr,
+    ) -> Result<Option<RefreshSelection>> {
+        let Expr::BinaryOp {
+            op: BinaryOperator::Eq,
+            left,
+            right,
+            ..
+        } = expr
+        else {
+            return Ok(None);
+        };
+        if let Some(sel) = self.try_build_selection_from_operands(left, right)? {
+            return Ok(Some(sel));
         }
+        self.try_build_selection_from_operands(right, left)
     }
 
     fn try_build_selection_from_operands(
@@ -534,6 +536,9 @@ struct MaterializedCteAliasCollector<'a> {
 }
 
 impl Visitor for MaterializedCteAliasCollector<'_> {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -592,6 +597,9 @@ struct MaterializedCteSourceChecker {
 }
 
 impl Visitor for MaterializedCteSourceChecker {
+    type Error = !;
+    type Break = ();
+
     fn visit_table_reference(
         &mut self,
         table_ref: &TableReference,
@@ -627,6 +635,9 @@ struct MaterializedCteVirtualColumnRewriter {
 }
 
 impl VisitorMut for MaterializedCteVirtualColumnRewriter {
+    type Error = !;
+    type Break = ();
+
     fn visit_expr(&mut self, expr: &mut Expr) -> std::result::Result<VisitControl, !> {
         if is_nested_query_expr(expr) {
             return Ok(VisitControl::SkipChildren);

@@ -14,12 +14,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
+use crate::ColumnSet;
 use crate::IndexType;
 use crate::optimizer::cost::CostContext;
+use crate::optimizer::cost::row_width::SubtreeSummary;
 use crate::optimizer::ir::StatInfo;
 use crate::optimizer::ir::expr::MExpr;
 use crate::optimizer::ir::property::RelationalProperty;
@@ -35,6 +38,39 @@ pub enum GroupState {
 impl GroupState {
     pub fn explored(&self) -> bool {
         matches!(self, GroupState::Explored)
+    }
+}
+
+/// Top-down required-column estimate for a Memo group during Cascades search.
+///
+/// Forms a monotone lattice (`Unset < Subset < All`) so multi-parent groups
+/// always retain a safe superset of columns needed by their consumers.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum RequiredColumns {
+    #[default]
+    Unset,
+    Subset(ColumnSet),
+    All,
+}
+
+impl RequiredColumns {
+    pub(crate) fn merge_subset(&mut self, cols: &ColumnSet) {
+        match self {
+            Self::Unset => *self = Self::Subset(cols.clone()),
+            Self::Subset(existing) => existing.extend(cols.iter().copied()),
+            Self::All => {}
+        }
+    }
+
+    pub(crate) fn mark_all(&mut self) {
+        *self = Self::All;
+    }
+
+    pub(crate) fn as_subset(&self) -> Option<&ColumnSet> {
+        match self {
+            Self::Subset(cols) => Some(cols),
+            Self::Unset | Self::All => None,
+        }
     }
 }
 
@@ -55,6 +91,12 @@ pub struct Group {
     pub(crate) stat_info: Arc<StatInfo>,
 
     pub(crate) state: GroupState,
+
+    /// Estimated columns required from this group by parent consumers.
+    pub(crate) required_columns: RequiredColumns,
+
+    /// Cached row-width & base-table summary for Cascades cost evaluation.
+    pub(crate) subtree_summary: OnceLock<Arc<SubtreeSummary>>,
 }
 
 impl Group {
@@ -70,6 +112,8 @@ impl Group {
             best_props: Default::default(),
             stat_info,
             state: GroupState::Init,
+            required_columns: RequiredColumns::Unset,
+            subtree_summary: OnceLock::new(),
         }
     }
 

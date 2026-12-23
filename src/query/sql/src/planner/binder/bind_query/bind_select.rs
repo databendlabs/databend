@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -58,12 +59,10 @@ use crate::planner::binder::BindContext;
 use crate::planner::binder::Binder;
 use crate::planner::binder::GroupedSelectItems;
 use crate::planner::binder::GroupingScopeState;
-use crate::planner::binder::ScalarFoldingPolicy;
 use crate::planner::binder::SelectClauseExprs;
 use crate::planner::binder::SelectClauses;
 use crate::planner::binder::SelectItemForms;
 use crate::planner::binder::SelectItems;
-use crate::planner::binder::aggregate::ExpandedGroup;
 use crate::planner::binder::project::SelectInfo;
 use crate::planner::binder::select::SelectAliasCatalog;
 use crate::planner::binder::select::SelectList;
@@ -168,13 +167,12 @@ impl Binder {
         s_expr: SExpr,
         mut from_context: BindContext,
         clauses: &'a SelectClauseExprs<'a>,
+        aggregates: SelectAggregates,
     ) -> Result<SelectPreparation<'a>> {
-        // Whether the SELECT is grouped depends on all of its clauses, which are
-        // bound later, so it is decided from their lowered forms.
         let SelectAggregates {
             udaf_names,
             contains_aggregate,
-        } = self.analyze_select_aggregates(&from_context, clauses)?;
+        } = aggregates;
         let (mut select_list, grouped) = if clauses.group_by().is_some() || contains_aggregate {
             let (select_list, grouped) =
                 self.bind_grouped_select_list(&mut from_context, clauses, &udaf_names)?;
@@ -229,13 +227,8 @@ impl Binder {
         clauses: &'a SelectClauseExprs<'a>,
         udaf_names: &HashSet<String>,
     ) -> Result<(SelectList<'a>, GroupedSelect<'a>)> {
-        let group_by = self.expand_group_by(clauses, udaf_names, from_context);
-        // The keys, and every pre-aggregate form matched against them, are
-        // bound with the policy of the scope.
-        let folding_policy = group_by
-            .as_ref()
-            .map_or(ScalarFoldingPolicy::Normal, ExpandedGroup::folding_policy);
-        Self::open_grouping_scope(from_context, folding_policy);
+        let group_by = self.expand_group_by(clauses, udaf_names);
+        Self::open_grouping_scope(from_context);
         let mut items = GroupedSelectItems::new(clauses);
         if let Some(group_by) = &group_by {
             self.analyze_group_items(
@@ -400,7 +393,8 @@ impl Binder {
 
         let (s_expr, from_context) = self.bind_select_from(bind_context, stmt)?;
         // The clauses after FROM are lowered once, and bound from these nodes.
-        let clauses = self.lower_select_clauses(&from_context, SelectClauses {
+        let ast_pool = self.ast_pool.share();
+        let mut clauses = self.lower_select_clauses(&ast_pool, &from_context, SelectClauses {
             select_list: &stmt.select_list,
             selection: stmt.selection.as_ref(),
             group_by: stmt.group_by.as_ref(),
@@ -408,7 +402,14 @@ impl Binder {
             qualify: stmt.qualify.as_ref(),
             order_by,
         })?;
-        let preparation = self.prepare_select_binding(s_expr, from_context, &clauses)?;
+        // Whether the SELECT is grouped depends on all of its clauses, which are
+        // bound later, so it is decided from their lowered forms. Their names
+        // are resolved before they are bound.
+        let aggregates = self.analyze_select_aggregates(&from_context, &clauses)?;
+        let grouped = clauses.group_by().is_some() || aggregates.contains_aggregate;
+        self.resolve_select_names(&from_context, &mut clauses, &aggregates.udaf_names, grouped);
+        let preparation =
+            self.prepare_select_binding(s_expr, from_context, &clauses, aggregates)?;
         let AnalyzedSelect {
             mut s_expr,
             mut from_context,
@@ -477,6 +478,7 @@ impl Binder {
             .cte_context
             .set_cte_context(from_context.cte_context.clone());
         output_context.allow_virtual_column = from_context.allow_virtual_column;
+        output_context.null_padded_tables = from_context.null_padded_tables;
         output_context.columns = from_context.columns;
 
         Ok((s_expr, output_context))
@@ -943,6 +945,9 @@ impl MaxColumnPosition {
 }
 
 impl Visitor for MaxColumnPosition {
+    type Error = !;
+    type Break = ();
+
     fn visit_expr(&mut self, expr: &Expr) -> std::result::Result<VisitControl, !> {
         if let Expr::ColumnRef { column, .. } = expr {
             match &column.column {

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 
+use crate::ColumnSet;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::ir::Distribution;
 use crate::optimizer::ir::PExpr;
@@ -32,6 +33,7 @@ use crate::plans::Exchange;
 /// TODO(leiysky): Consider deprecating this in favor of cascades planner for distributed optimization.
 pub struct DistributedOptimizer {
     ctx: Arc<dyn TableContext>,
+    output_columns: Option<ColumnSet>,
 }
 
 impl DistributedOptimizer {
@@ -39,6 +41,7 @@ impl DistributedOptimizer {
     pub fn new(opt_ctx: Arc<OptimizerContext>) -> Self {
         Self {
             ctx: opt_ctx.get_table_ctx(),
+            output_columns: opt_ctx.get_output_columns(),
         }
     }
 
@@ -53,7 +56,11 @@ impl DistributedOptimizer {
 
         // Step 2: Enforce the property
         let enforcer = PropertyEnforcer::new(self.ctx.clone());
-        let mut result = enforcer.require_property(&required, s_expr)?;
+        let mut result = enforcer.require_property_with_columns(
+            &required,
+            s_expr,
+            self.output_columns.as_ref(),
+        )?;
 
         // Step 3: Check if the result satisfies the required distribution property
         let rel_expr = RelExpr::with_p_expr(&result);

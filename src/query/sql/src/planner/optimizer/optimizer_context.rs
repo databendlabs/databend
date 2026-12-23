@@ -24,6 +24,8 @@ use databend_common_settings::Settings;
 use educe::Educe;
 use parking_lot::RwLock;
 
+use crate::ColumnSet;
+use crate::IndexType;
 use crate::Metadata;
 use crate::MetadataRef;
 use crate::optimizer::ir::StatContext;
@@ -51,7 +53,6 @@ pub struct OptimizerContext {
     enable_top_n: RwLock<bool>,
     enable_aggregate_final_top_n: RwLock<bool>,
     skip_list: HashSet<String>,
-    skip_list_str: String,
     grouping_sets_to_union: bool,
 
     #[educe(Debug(ignore))]
@@ -64,6 +65,15 @@ pub struct OptimizerContext {
     // Enable optimizer tracing
     #[educe(Debug(ignore))]
     enable_trace: RwLock<bool>,
+
+    // Authoritative query/mutation root output columns for top-down required-column estimation.
+    #[educe(Debug(ignore))]
+    output_columns: RwLock<Option<ColumnSet>>,
+
+    // Target table index of a `MERGE INTO` whose source is the preserved side (`Right`/`RightAnti`),
+    // so join-commutation rules keep `source` as build when its linear-width memory fits in budget.
+    #[educe(Debug(ignore))]
+    merge_target_table_index: RwLock<Option<IndexType>>,
 }
 
 impl OptimizerContext {
@@ -75,15 +85,12 @@ impl OptimizerContext {
         let settings = table_ctx.get_settings();
         let grouping_sets_to_union = settings.get_grouping_sets_to_union().unwrap_or_default();
 
-        let (skip_list_str, skip_list) = match settings.get_optimizer_skip_list() {
-            Ok(skip_list_str) if !skip_list_str.is_empty() => {
-                let skip_list = skip_list_str
-                    .split(',')
-                    .map(|item| item.trim().to_lowercase())
-                    .collect::<HashSet<_>>();
-                (skip_list_str, skip_list)
-            }
-            _ => ("".to_string(), HashSet::new()),
+        let skip_list = match settings.get_optimizer_skip_list() {
+            Ok(skip_list_str) if !skip_list_str.is_empty() => skip_list_str
+                .split(',')
+                .map(|item| item.trim().to_lowercase())
+                .collect::<HashSet<_>>(),
+            _ => HashSet::new(),
         };
 
         Arc::new(Self {
@@ -101,10 +108,11 @@ impl OptimizerContext {
             enable_aggregate_final_top_n: RwLock::new(false),
             sample_executor: RwLock::new(None),
             skip_list,
-            skip_list_str,
             grouping_sets_to_union,
             flags: RwLock::new(HashMap::new()),
             enable_trace: RwLock::new(false),
+            output_columns: RwLock::new(None),
+            merge_target_table_index: RwLock::new(None),
         })
     }
 
@@ -210,6 +218,22 @@ impl OptimizerContext {
         *self.enable_trace.read()
     }
 
+    pub fn set_output_columns(&self, output_columns: Option<ColumnSet>) {
+        *self.output_columns.write() = output_columns;
+    }
+
+    pub fn get_output_columns(&self) -> Option<ColumnSet> {
+        self.output_columns.read().clone()
+    }
+
+    pub fn set_merge_target_table_index(&self, target_table_index: Option<IndexType>) {
+        *self.merge_target_table_index.write() = target_table_index;
+    }
+
+    pub fn get_merge_target_table_index(&self) -> Option<IndexType> {
+        *self.merge_target_table_index.read()
+    }
+
     /// Check if a rule is disabled. Equivalent to `is_optimizer_disabled(&rule_id.to_string())`,
     /// but avoids formatting the rule name when the skip list is empty.
     pub fn is_rule_disabled(&self, rule_id: RuleID) -> bool {
@@ -242,15 +266,6 @@ impl OptimizerContext {
             return false;
         }
 
-        let name_lower = name.to_lowercase();
-        let is_disabled = self.skip_list.contains(&name_lower);
-        if is_disabled {
-            log::warn!(
-                "Skipping optimizer component: {} (found in optimizer_skip_list: {})",
-                name,
-                self.skip_list_str
-            );
-        }
-        is_disabled
+        self.skip_list.contains(&name.to_lowercase())
     }
 }

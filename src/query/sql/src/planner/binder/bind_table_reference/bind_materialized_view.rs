@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::sync::Arc;
 
 use databend_common_ast::ast::Query;
@@ -41,7 +42,7 @@ use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
-use databend_enterprise_materialized_view::get_materialized_view_handler;
+use databend_enterprise_features::materialized_view::get_materialized_view_handler;
 use databend_storages_common_table_meta::table::ChangeType;
 use databend_storages_common_table_meta::table::MATERIALIZED_VIEW_SOURCE_SCHEMA_CHANGED_REASON;
 use databend_storages_common_table_meta::table::OPT_KEY_MATERIALIZED_VIEW_SOURCE_SNAPSHOT_LOCATION;
@@ -112,6 +113,7 @@ struct MaterializedViewChangeScanSampler<'a> {
 
 impl VisitorMut for MaterializedViewChangeScanSampler<'_> {
     type Error = !;
+    type Break = ();
 
     fn visit_table_reference(
         &mut self,
@@ -128,6 +130,7 @@ impl VisitorMut for MaterializedViewChangeScanSampler<'_> {
 
 impl Visitor for MaterializedViewChangeScanFinder {
     type Error = !;
+    type Break = ();
 
     fn visit_table_reference(
         &mut self,
@@ -731,7 +734,8 @@ impl Binder {
             self.name_resolution_ctx.clone(),
             definition_metadata.clone(),
         )
-        .with_subquery_executor(self.subquery_executor.clone());
+        .with_subquery_executor(self.subquery_executor.clone())
+        .with_ast_pool(self.ast_pool.share());
         let mut definition_context = BindContext::new();
         definition_context.binding_depth = bind_context.next_depth()?;
         let (definition_expr, _) = definition_binder

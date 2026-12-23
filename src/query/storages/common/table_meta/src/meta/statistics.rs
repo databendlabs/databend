@@ -37,10 +37,12 @@ use uuid::Uuid;
 use crate::meta::ClusterStatistics;
 use crate::meta::ColumnStatistics;
 use crate::meta::CompactSegmentInfo;
+use crate::meta::PackedVectorColumnStatistics;
 use crate::meta::SegmentStatistics;
 use crate::meta::SpatialStatistics;
 use crate::meta::VectorColumnStatistics;
 use crate::meta::VectorDistanceType;
+use crate::meta::add_sum_statistics;
 use crate::meta::format::MetaEncoding;
 use crate::meta::format::compress;
 use crate::meta::format::encode;
@@ -56,6 +58,8 @@ pub type StatisticsOfColumns = HashMap<ColumnId, ColumnStatistics>;
 pub type StatisticsOfSpatialColumns = HashMap<ColumnId, SpatialStatistics>;
 pub type StatisticsOfVectorColumns =
     HashMap<(ColumnId, VectorDistanceType), VectorColumnStatistics>;
+pub type PackedStatisticsOfVectorColumns =
+    HashMap<(ColumnId, VectorDistanceType), PackedVectorColumnStatistics>;
 pub type BlockHLL = HashMap<ColumnId, MetaHLL>;
 pub type BlockTopN = HashMap<ColumnId, ColumnTopN>;
 pub type BlockCountMinSketch = HashMap<ColumnId, ColumnCountMinSketch>;
@@ -212,8 +216,18 @@ pub fn merge_column_statistics<'a>(
     let mut null_count = 0;
     let mut in_memory_size = 0;
     let mut distinct_of_values = Some(0);
+    // The sum is known only if the sum of every input is.
+    let mut sum = None;
+    let mut first = true;
 
     for stats in inputs {
+        sum = if first {
+            stats.sum.clone()
+        } else {
+            sum.zip(stats.sum.as_ref())
+                .and_then(|(sum, other)| add_sum_statistics(&sum, other))
+        };
+        first = false;
         null_count += stats.null_count;
         in_memory_size += stats.in_memory_size;
         distinct_of_values = distinct_of_values
@@ -233,6 +247,7 @@ pub fn merge_column_statistics<'a>(
         in_memory_size,
         distinct_of_values,
     )
+    .with_sum(sum)
 }
 
 pub fn reduce_cluster_statistics<T: Borrow<Option<ClusterStatistics>>>(
@@ -716,7 +731,7 @@ impl ColumnCountMinSketch {
     }
 
     pub fn add_with_count(&mut self, scalar: ScalarRef<'_>, count: u64) {
-        if count == 0 || matches!(scalar, ScalarRef::Null) || self.width == 0 || self.depth == 0 {
+        if count == 0 || matches!(scalar, ScalarRef::Null) || !self.has_valid_shape() {
             return;
         }
 
@@ -731,7 +746,7 @@ impl ColumnCountMinSketch {
 
     pub fn estimate(&self, scalar: &Scalar) -> Option<u64> {
         let scalar = scalar.as_ref();
-        if matches!(scalar, ScalarRef::Null) || self.width == 0 || self.depth == 0 {
+        if matches!(scalar, ScalarRef::Null) || !self.has_valid_shape() {
             return None;
         }
 
@@ -744,6 +759,13 @@ impl ColumnCountMinSketch {
 
     pub fn is_empty(&self) -> bool {
         self.counters.iter().all(|counter| *counter == 0)
+    }
+
+    // A decoded sketch is untrusted, and `depth` bounds the loops over it.
+    fn has_valid_shape(&self) -> bool {
+        self.width > 0
+            && self.depth > 0
+            && self.width.checked_mul(self.depth) == Some(self.counters.len())
     }
 
     pub fn error_bound(&self, total_count: u64) -> u64 {
@@ -1461,6 +1483,21 @@ mod tests {
     }
 
     #[test]
+    fn count_min_sketch_ignores_decoded_sketch_with_invalid_shape() {
+        let scalar = uint_scalar(7);
+        for (width, depth, len) in [(1, usize::MAX, 1), (usize::MAX, 2, 1), (0, 5, 0), (4, 0, 0)] {
+            let mut sketch = ColumnCountMinSketch {
+                width,
+                depth,
+                counters: vec![1; len],
+            };
+            assert_eq!(sketch.estimate(&scalar), None);
+            sketch.add_with_count(scalar.as_ref(), 1);
+            assert_eq!(sketch.counters, vec![1; len]);
+        }
+    }
+
+    #[test]
     fn count_min_sketch_batched_update_does_not_underestimate() {
         let mut sketch = ColumnCountMinSketch::new(64, 4);
         let scalar = uint_scalar(7);
@@ -1576,5 +1613,61 @@ mod tests {
             (&string_scalar("a"), &Scalar::Null)
         );
         assert_eq!(folded.null_count, 7);
+    }
+
+    fn int64_scalar(value: i64) -> Scalar {
+        Scalar::Number(NumberScalar::Int64(value))
+    }
+
+    /// Statistics written before sums were kept, without the `sum` field.
+    fn legacy_column_stats() -> ColumnStatistics {
+        #[derive(Serialize)]
+        struct LegacyColumnStatistics {
+            min: databend_common_expression::converts::meta::IndexScalar,
+            max: databend_common_expression::converts::meta::IndexScalar,
+            null_count: u64,
+            in_memory_size: u64,
+            distinct_of_values: Option<u64>,
+        }
+        let legacy = LegacyColumnStatistics {
+            min: int64_scalar(1).try_into().unwrap(),
+            max: int64_scalar(4).try_into().unwrap(),
+            null_count: 0,
+            in_memory_size: 8,
+            distinct_of_values: Some(1),
+        };
+        let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        let stats: ColumnStatistics = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(stats.sum, None);
+        stats
+    }
+
+    /// A sum is known only if the sum of every input is: rows written before sums
+    /// were kept, or whose sum overflowed, make the sum of all of them unknown.
+    #[test]
+    fn merge_column_statistics_sums_only_known_sums() {
+        let summed = |sum: i64| {
+            ColumnStatistics::new(int64_scalar(1), int64_scalar(4), 0, 8, Some(1))
+                .with_sum(Some(int64_scalar(sum)))
+        };
+        let legacy = legacy_column_stats();
+        let (a, b) = (summed(5), summed(-2));
+
+        assert_eq!(merge_column_statistics([&a, &b]).sum, Some(int64_scalar(3)));
+        for inputs in [[&legacy, &a, &b], [&a, &legacy, &b], [&a, &b, &legacy]] {
+            assert_eq!(merge_column_statistics(inputs).sum, None);
+            let mut folded = inputs[0].clone();
+            for stats in &inputs[1..] {
+                folded = merge_column_statistics([&folded, *stats]);
+            }
+            assert_eq!(folded.sum, None);
+        }
+
+        // Sums of different types, e.g. of a column whose type changed, are unknown.
+        let unsigned = summed(1).with_sum(Some(uint_scalar(1)));
+        assert_eq!(merge_column_statistics([&a, &unsigned]).sum, None);
+        // A sum that leaves its type is unknown.
+        let max = summed(i64::MAX);
+        assert_eq!(merge_column_statistics([&max, &summed(1)]).sum, None);
     }
 }

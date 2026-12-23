@@ -359,6 +359,17 @@ pub struct SettingsItem {
     pub range: Option<SettingRange>,
 }
 
+impl SettingsItem {
+    /// The type shown by `system.settings`: a float range is stored as a string.
+    pub fn type_name(&self) -> &'static str {
+        match (&self.range, &self.user_value) {
+            (Some(SettingRange::Float { .. }), _) => "Float",
+            (_, UserSettingValue::UInt64(_)) => "UInt64",
+            (_, UserSettingValue::String(_)) => "String",
+        }
+    }
+}
+
 pub struct SettingsIter<'a> {
     settings: &'a Settings,
     inner: std::vec::IntoIter<(String, DefaultSettingValue)>,
@@ -482,6 +493,24 @@ mod tests {
         );
         settings.set_setting("enable_recluster_multiway_merge".into(), "0".into())?;
         assert!(!settings.get_enable_recluster_multiway_merge()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_range_recluster_setting() -> Result<()> {
+        let settings = Settings::create(Tenant::new_literal("test_tenant"));
+        assert!(settings.get_enable_range_recluster()?);
+        settings.set_setting("enable_range_recluster".into(), "0".into())?;
+        assert!(!settings.get_enable_range_recluster()?);
+        let remote: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        assert!(!remote.get_enable_range_recluster()?);
+        assert!(
+            settings
+                .set_setting("enable_range_recluster".into(), "2".into())
+                .is_err()
+        );
+        settings.set_setting("enable_range_recluster".into(), "1".into())?;
+        assert!(settings.get_enable_range_recluster()?);
         Ok(())
     }
 
@@ -623,6 +652,34 @@ mod tests {
         Ok(())
     }
 
+    /// A global value this version cannot read, such as a fraction or a value out
+    /// of the range written by a newer version, is skipped: the others still apply,
+    /// and the session starts.
+    #[test]
+    fn test_unreadable_global_values_are_skipped() -> Result<()> {
+        let global = |name: &str, value: UserSettingValue| UserSetting {
+            name: name.to_string(),
+            value,
+        };
+        let string = |v: &str| UserSettingValue::String(v.to_string());
+        let settings = settings_with_configs(HashMap::new());
+        settings.apply_global_changes(vec![
+            global("max_threads", string("abc")),
+            global("max_block_size", UserSettingValue::UInt64(1024)),
+            global("vector_refine_factor", string("1.5")),
+        ])?;
+        assert_eq!(
+            settings.get_max_threads()?,
+            DefaultSettings::try_get_u64("max_threads")?
+        );
+        assert_eq!(settings.get_max_block_size()?, 1024);
+        assert_eq!(settings.get_vector_refine_factor()?, 1.5);
+
+        settings.apply_global_changes(vec![global("vector_refine_factor", string("17"))])?;
+        assert_eq!(settings.get_vector_refine_factor()?, 2.0);
+        Ok(())
+    }
+
     #[test]
     fn test_unset_setting_keeps_global_value() -> Result<()> {
         let key = "max_threads";
@@ -697,6 +754,72 @@ mod tests {
 
         let settings = settings_with_configs(configs);
         assert_eq!(settings.get_max_threads()?, 8);
+
+        // A decimal setting is checked as `SET` checks it: a whole number becomes
+        // UInt64 and a fraction a string; out of the range or not a number, dropped.
+        for (value, expected) in [
+            ("2", Some(UserSettingValue::UInt64(2))),
+            ("2.0", Some(UserSettingValue::UInt64(2))),
+            ("1.5", Some(string("1.5"))),
+            ("abc", None),
+            ("17", None),
+            ("0.5", None),
+            ("inf", None),
+        ] {
+            let key = "vector_refine_factor".to_string();
+            let configs =
+                Settings::normalize_config_settings(HashMap::from([(key.clone(), string(value))]));
+            assert_eq!(configs.get(&key), expected.as_ref(), "{value}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_http_handler_result_timeout_secs_layer_precedence() -> Result<()> {
+        let key = "http_handler_result_timeout_secs";
+        let timeout = |level, secs| ChangeValue {
+            level,
+            value: UserSettingValue::UInt64(secs),
+        };
+
+        // Fallback default when neither changes nor [query.settings] configs are present.
+        let settings = settings_with_configs(HashMap::new());
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 60);
+        assert_eq!(settings.get_http_handler_nonzero_result_timeout_secs()?, 60);
+
+        // Global setting overrides the fallback default; global 0 is skipped by nonzero lookup.
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Global, 120));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 120);
+        assert_eq!(
+            settings.get_http_handler_nonzero_result_timeout_secs()?,
+            120
+        );
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Global, 0));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 0);
+        assert_eq!(settings.get_http_handler_nonzero_result_timeout_secs()?, 60);
+
+        // [query.settings] config takes precedence over global, and session overrides config.
+        let configs = HashMap::from([(key.to_string(), UserSettingValue::UInt64(300))]);
+        let settings = settings_with_configs(configs);
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 300);
+        assert_eq!(
+            settings.get_http_handler_nonzero_result_timeout_secs()?,
+            300
+        );
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Global, 120));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 300);
+        assert_eq!(
+            settings.get_http_handler_nonzero_result_timeout_secs()?,
+            300
+        );
+        settings.apply_change(key.to_string(), timeout(ScopeLevel::Session, 3600));
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 3600);
+
+        // [query.settings] config = 0 is also skipped by the nonzero baseline lookup.
+        let zero_configs = HashMap::from([(key.to_string(), UserSettingValue::UInt64(0))]);
+        let settings = settings_with_configs(zero_configs);
+        assert_eq!(settings.get_http_handler_result_timeout_secs()?, 0);
+        assert_eq!(settings.get_http_handler_nonzero_result_timeout_secs()?, 60);
         Ok(())
     }
 }

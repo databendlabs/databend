@@ -1,0 +1,24 @@
+statement ok
+create or replace database db_09_0076
+
+statement ok
+use db_09_0076
+
+statement ok
+create or replace table t (a int not null, s string not null) row_per_block = 10000
+
+statement ok
+insert into t select number, concat(repeat('x', 100), (number % 10)::string) from numbers(10000)
+
+query T
+settings (enable_encoded_columns = 0) explain analyze select s from t where a = 5
+----
+<slt:ignore>bytes scanned: 1.15 MiB<slt:ignore>
+
+query T
+settings (enable_encoded_columns = 1) explain analyze select s from t where a = 5
+----
+<slt:ignore>bytes scanned: 1.15 MiB<slt:ignore>
+
+statement ok
+drop database db_09_0076

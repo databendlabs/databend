@@ -44,6 +44,7 @@ mod dict_chunk;
 mod encode;
 mod length_chunk;
 mod page_header;
+mod page_locations;
 mod row_selection;
 
 pub use adapter::RowGroupImplBuilder;
@@ -56,7 +57,15 @@ use dict_chunk::read_string_dictionary_chunk;
 pub use encode::ColumnEncoding;
 use length_chunk::StringLengths;
 use length_chunk::read_string_lengths_chunk;
+pub use page_header::DATA_PAGE;
+pub use page_header::DATA_PAGE_V2;
+pub use page_header::DICTIONARY_PAGE;
+pub use page_header::PageCut;
+pub use page_header::PageHeader;
+pub use page_header::chunk_parts;
+pub use page_header::cut_page;
 use page_header::dictionary_len;
+pub use page_header::pages;
 use parquet::basic::Compression as ParquetCompression;
 pub use row_selection::RowSelection;
 
@@ -111,6 +120,7 @@ impl BlockReader {
         files: &DataFileLookup,
         chunk_of: impl Fn(ColumnId) -> Option<&'a Buffer>,
         selection: Option<&RowSelection>,
+        exclude_column_ids: &HashSet<ColumnId>,
     ) -> databend_common_exception::Result<HashMap<ColumnId, StringLengths>> {
         let mut columns = HashMap::new();
         if self.length_only_columns.is_empty() {
@@ -122,7 +132,10 @@ impl BlockReader {
             .iter()
             .zip(self.project_column_nodes.iter())
         {
-            if !self.length_only_columns.contains(&field.column_id) || column_node.is_nested {
+            if !self.length_only_columns.contains(&field.column_id)
+                || exclude_column_ids.contains(&field.column_id)
+                || column_node.is_nested
+            {
                 continue;
             }
             let Some(chunk) = chunk_of(field.column_id) else {
@@ -183,6 +196,14 @@ impl BlockReader {
     /// Deserializes the column chunks a block read from `files`. Each chunk is decompressed
     /// with the codec of the file that stores its column. `field_levels` is a cache from
     /// [`Self::field_levels_cache`], if the caller keeps one.
+    fn missing_stored_info(&self, files: &DataFileLookup) -> (Vec<usize>, HashSet<ColumnId>) {
+        self.stored_fallback
+            .as_deref()
+            .map_or_else(Default::default, |fb| {
+                fb.missing_with_deps(|id| files.contains_column(*id))
+            })
+    }
+
     pub fn deserialize_parquet_files(
         &self,
         num_rows: usize,
@@ -202,6 +223,8 @@ impl BlockReader {
             return Ok(DataBlock::empty_with_schema(&self.data_schema()));
         }
 
+        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files);
+
         // The dictionary encoded chunks of the string columns kept as dictionaries, and the
         // chunks of the columns of which only the lengths are read, are read without the arrow
         // reader, see `dict_chunk` and `length_chunk`.
@@ -217,6 +240,7 @@ impl BlockReader {
                     .as_raw_data()
             },
             selection,
+            &exclude_length_only,
         )?;
         let arrow_chunks;
         let arrow_chunks = if dictionary_chunks.is_empty() && length_columns.is_empty() {
@@ -240,7 +264,7 @@ impl BlockReader {
             arrow_chunks,
             files.default_compression(),
             |column_id| files.compression_of(column_id),
-            selection.map(|s| s.selection.clone()),
+            selection.map(RowSelection::to_parquet),
         )?;
         self.record_batch_to_block(
             &record_batch,
@@ -249,6 +273,7 @@ impl BlockReader {
             &column_chunks,
             &dictionary_chunks,
             &length_columns,
+            &missing_stored,
             num_rows,
             selection,
         )
@@ -282,9 +307,7 @@ impl BlockReader {
         let data_files = part.data_files();
         let files = DataFileLookup::new(&data_files);
         let rows = selection.map_or(part.nums_rows, |s| s.selected_rows);
-        // Cap the reader batch size by the selected/total row count so sparse pushdowns
-        // do not over-allocate output column buffers retained downstream.
-        let reader_batch_rows = rows.min(batch_rows);
+        let (missing_stored, exclude_length_only) = self.missing_stored_info(&files);
         // The columns of which only the lengths are read are read whole, for the selected rows,
         // and sliced as the batches of the others.
         let lengths = self.length_columns(
@@ -292,9 +315,28 @@ impl BlockReader {
             &files,
             |column_id| column_chunks.get(&column_id),
             selection,
+            &exclude_length_only,
         )?;
         // The reader decodes the other chunks; the length-only columns are built from `lengths`.
         column_chunks.retain(|column_id, _| !lengths.contains_key(column_id));
+        // Cap the reader batch size by the selected/total row count so sparse pushdowns
+        // do not over-allocate output column buffers retained downstream. When a sparse
+        // RowSelection spans an oversized block decoding StringView columns, also scale
+        // the batch down so each Arrow decode covers roughly `batch_rows` raw rows instead
+        // of pinning every decompressed Parquet data page of the whole block simultaneously.
+        let cap = rows.min(batch_rows);
+        let reader_batch_rows = if selection.is_some()
+            && part.nums_rows > batch_rows
+            && self.projected_schema.fields.iter().any(|f| {
+                column_chunks.contains_key(&f.column_id)
+                    && table_data_type_contains_string(f.data_type())
+            }) {
+            let scaled =
+                ((batch_rows as u128 * rows as u128) / part.nums_rows.max(1) as u128) as usize;
+            scaled.max(1024).min(cap)
+        } else {
+            cap
+        };
         // With every chunk read for its lengths, the reader reads no column but still counts
         // the rows of each batch.
         let reader = column_chunks_record_reader(
@@ -305,7 +347,7 @@ impl BlockReader {
             &column_chunks,
             files.default_compression(),
             |column_id| files.compression_of(column_id),
-            selection.map(|s| s.selection.clone()),
+            selection.map(RowSelection::to_parquet),
             reader_batch_rows,
         )?;
         Ok(ParquetBatches {
@@ -313,6 +355,7 @@ impl BlockReader {
             column_chunks,
             reader,
             lengths,
+            missing_stored,
             start: 0,
         })
     }
@@ -328,6 +371,7 @@ impl BlockReader {
         column_chunks: &HashMap<ColumnId, DataItem>,
         dictionary_chunks: &HashSet<ColumnId>,
         length_columns: &HashMap<ColumnId, StringLengths>,
+        missing_stored: &[usize],
         num_rows: usize,
         selection: Option<&RowSelection>,
     ) -> databend_common_exception::Result<DataBlock> {
@@ -469,6 +513,21 @@ impl BlockReader {
             };
             entries.push(BlockEntry::new(value, || (data_type, result_rows)));
         }
+        if let Some(fb) = self
+            .stored_fallback
+            .as_deref()
+            .filter(|_| !missing_stored.is_empty())
+        {
+            fb.fill_missing_entries(
+                missing_stored,
+                &mut entries,
+                record_batch,
+                |id| column_chunks.get(id).cloned(),
+                &self.all_field_default_vals,
+                result_rows,
+                selection,
+            )?;
+        }
         Ok(DataBlock::new(entries, result_rows))
     }
 }
@@ -481,6 +540,8 @@ pub(crate) struct ParquetBatches {
     reader: ParquetRecordBatchReader,
     /// The lengths of the selected rows of the columns read for their lengths.
     lengths: HashMap<ColumnId, StringLengths>,
+    /// Indices into `block_reader.stored_fallback` targets absent from this block.
+    missing_stored: Vec<usize>,
     /// The selected rows decoded so far.
     start: usize,
 }
@@ -512,6 +573,25 @@ impl ParquetBatches {
                 };
                 entries.push(BlockEntry::new(value, || (data_type, rows.len())));
             }
+            if let Some(fb) = reader
+                .stored_fallback
+                .as_deref()
+                .filter(|_| !self.missing_stored.is_empty())
+            {
+                fb.fill_missing_entries(
+                    &self.missing_stored,
+                    &mut entries,
+                    &batch,
+                    |id| {
+                        self.column_chunks
+                            .get(id)
+                            .map(|b| DataItem::RawData(b.clone()))
+                    },
+                    &reader.all_field_default_vals,
+                    rows.len(),
+                    None,
+                )?;
+            }
             Ok(DataBlock::new(entries, rows.len()))
         };
         Some(block())
@@ -540,6 +620,11 @@ impl<'a> DataFileLookup<'a> {
         }
     }
 
+    fn contains_column(&self, column_id: ColumnId) -> bool {
+        self.file_of(column_id)
+            .is_some_and(|file| file.col_metas.contains_key(&column_id))
+    }
+
     fn file_of(&self, column_id: ColumnId) -> Option<&BlockDataFile<'a>> {
         match &self.file_of_column {
             None => self.files.first(),
@@ -560,7 +645,20 @@ impl<'a> DataFileLookup<'a> {
     }
 }
 
-fn column_by_name(record_batch: &RecordBatch, names: &[String]) -> ArrayRef {
+fn table_data_type_contains_string(ty: &TableDataType) -> bool {
+    match ty {
+        TableDataType::String => true,
+        TableDataType::Nullable(inner)
+        | TableDataType::Array(inner)
+        | TableDataType::Map(inner) => table_data_type_contains_string(inner),
+        TableDataType::Tuple { fields_type, .. } => {
+            fields_type.iter().any(table_data_type_contains_string)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn column_by_name(record_batch: &RecordBatch, names: &[String]) -> ArrayRef {
     let mut array = record_batch.column_by_name(&names[0]).unwrap().clone();
     if names.len() > 1 {
         for name in &names[1..] {

@@ -29,7 +29,7 @@ use crate::optimizer::optimizers::rule::Rule;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::TransformResult;
 use crate::plans::BoundColumnRef;
-use crate::plans::Filter;
+use crate::plans::RelOperator;
 use crate::plans::Scan;
 use crate::plans::SubqueryExpr;
 use crate::plans::VisitorMut;
@@ -174,16 +174,21 @@ impl Rule for RulePushDownFilterScan {
     }
 
     fn apply(&self, s_expr: &SExpr, state: &mut TransformResult) -> Result<()> {
-        let filter: Filter = s_expr.plan().clone().try_into()?;
+        let RelOperator::Filter(filter) = s_expr.plan() else {
+            return Ok(());
+        };
         let child = s_expr.child(0)?;
 
-        let mut scan: Scan = child.plan().clone().try_into()?;
+        let RelOperator::Scan(scan) = child.plan() else {
+            return Ok(());
+        };
         // New predicates would filter the input of the scan's predicates.
         if scan.depends_on_other_rows() {
             return Ok(());
         }
 
-        let add_filters = self.find_push_down_predicates(&filter.predicates, &scan)?;
+        let add_filters = self.find_push_down_predicates(&filter.predicates, scan)?;
+        let mut scan = scan.clone();
         match scan.push_down_predicates.as_mut() {
             Some(existing_filters) => {
                 // Add `add_filters` to existing_filters if it's not already there.
@@ -199,7 +204,7 @@ impl Rule for RulePushDownFilterScan {
 
         let scan_expr = SExpr::create_leaf(Arc::new(scan.into()));
 
-        let mut result = SExpr::create_unary(Arc::new(filter.into()), Arc::new(scan_expr));
+        let mut result = SExpr::create_unary(s_expr.plan.clone(), Arc::new(scan_expr));
         result.set_applied_rule(&self.id);
         state.add_result(result);
         Ok(())

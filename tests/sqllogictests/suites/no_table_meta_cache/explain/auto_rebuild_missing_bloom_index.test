@@ -6,10 +6,10 @@ use test_auto_rebuild_missing;
 
 
 statement ok
-create or replace table t(c int) 'fs:///tmp/test_auto_rebuild_missing/';
+create or replace table t(c int) 's3://testbucket/test_auto_rebuild_missing/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
-create or replace stage rebuild_missing_bloom_index_stage 'fs:///tmp/test_auto_rebuild_missing/';
+create or replace stage rebuild_missing_bloom_index_stage 's3://testbucket/test_auto_rebuild_missing/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 # check table meta cache is disabled
 query TT

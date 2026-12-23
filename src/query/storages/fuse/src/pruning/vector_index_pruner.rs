@@ -22,11 +22,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use databend_common_catalog::plan::Filters;
+use databend_common_catalog::plan::Projection;
+use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::VectorIndexInfo;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::BlockThresholds;
 use databend_common_expression::Column;
+use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
@@ -48,16 +52,22 @@ use databend_common_metrics::storage::metrics_inc_bytes_block_vector_index_pruni
 use databend_common_metrics::storage::metrics_inc_bytes_block_vector_index_pruning_before;
 use databend_storages_common_index::DistanceType;
 use databend_storages_common_index::FixedLengthPriorityQueue;
+use databend_storages_common_index::Fp16QueryScorer;
 use databend_storages_common_index::ScoredPointOffset;
+use databend_storages_common_index::default_search_ef;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::IndexMatches;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::IndexFileLocation;
 use databend_storages_common_table_meta::meta::VectorDistanceType;
+use log::debug;
 use log::info;
+use log::warn;
 use tokio::sync::OwnedSemaphorePermit;
 
+use crate::FuseStorageFormat;
+use crate::io::BlockReader;
 use crate::io::VectorIndexSearchOptions;
 use crate::io::read::VectorIndexIdentity;
 use crate::io::read::VectorIndexReader;
@@ -229,10 +239,109 @@ pub struct VectorIndexPruner {
     pruning_ctx: Arc<PruningContext>,
     vector_index: VectorIndexInfo,
     vector_reader: VectorIndexReader,
+    /// For reading the vector column of blocks without an index file.
+    schema: TableSchemaRef,
+    read_settings: ReadSettings,
+    distance_type: DistanceType,
+    /// Only used to report blocks that REFRESH would index in this session.
+    build_threshold: usize,
+    block_thresholds: BlockThresholds,
     query_values: Vec<f32>,
     vector_distance_type: VectorDistanceType,
     vector_topn_param: Option<VectorTopNParam>,
     refine_options: VectorIndexSearchOptions,
+    centroid_budget: Option<CentroidSearchBudget>,
+}
+
+/// Up to this many blocks with vector statistics all search alike.
+const MAX_BLOCKS_WITHOUT_BUDGET: usize = 8;
+/// At least this many blocks are near.
+const MIN_NEAR_BLOCKS: usize = 4;
+/// Percent of the ranked blocks that are near: the nearest centroids.
+const NEAR_BLOCK_PERCENT: usize = 25;
+/// Percent of the candidates and of the ef that far blocks search with.
+const FAR_PERCENT: usize = 25;
+/// The HNSW ef of a block grows up to this many times with its rows.
+const MAX_EF_FACTOR: f64 = 4.0;
+
+/// `(limit, ef)` of each block.
+type BlockSearchBudgets = Arc<Vec<(usize, usize)>>;
+
+/// HNSW search budget of each block of a vector TopN:
+/// - the ef grows by `1 + log2(rows / base_rows)`, up to [`MAX_EF_FACTOR`];
+/// - above [`MAX_BLOCKS_WITHOUT_BUDGET`] blocks, the [`NEAR_BLOCK_PERCENT`] with the
+///   nearest centroids (at least [`MIN_NEAR_BLOCKS`]) search fully, the others with
+///   [`FAR_PERCENT`] of the candidates and of the ef.
+///
+/// Only for the vector cluster key column, and only the blocks written under that
+/// cluster key (one region of the layout model each) with packed vector statistics
+/// are ranked; other blocks search as near ones.
+#[derive(Clone, Copy, Debug)]
+struct CentroidSearchBudget {
+    /// Default rows per block for the vector dimension.
+    base_rows: usize,
+    /// The table's cluster key: blocks written under another, or none, are not ranked.
+    cluster_key_id: u32,
+}
+
+impl CentroidSearchBudget {
+    fn scale(value: usize, percent: usize) -> usize {
+        value.saturating_mul(percent).div_ceil(100)
+    }
+
+    /// The HNSW ef of a block with `rows` rows, for `ef`.
+    fn block_ef(&self, ef: usize, rows: usize) -> usize {
+        if rows <= self.base_rows {
+            return ef;
+        }
+        let factor = (1.0 + (rows as f64 / self.base_rows as f64).log2()).min(MAX_EF_FACTOR);
+        (ef as f64 * factor).ceil() as usize
+    }
+
+    /// The number of near blocks among `blocks` ranked ones.
+    fn near_blocks(blocks: usize) -> usize {
+        Self::scale(blocks, NEAR_BLOCK_PERCENT)
+            .max(MIN_NEAR_BLOCKS)
+            .min(blocks)
+    }
+
+    /// The `(limit, ef)` of a far block, for the `(limit, ef)` of a near one.
+    fn far(limit: usize, ef: usize) -> (usize, usize) {
+        let limit = Self::scale(limit, FAR_PERCENT).max(1);
+        (limit, Self::scale(ef, FAR_PERCENT).max(limit))
+    }
+
+    /// `(limit, ef)` of each block from its rank (`None` without statistics) and
+    /// rows; `None` when all blocks search alike.
+    fn block_budgets(
+        &self,
+        blocks: &[(Option<f32>, usize)],
+        candidate_limit: usize,
+        ef: usize,
+    ) -> Option<Vec<(usize, usize)>> {
+        let mut ranked = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(block_idx, (rank, _))| rank.map(|rank| (rank, block_idx)))
+            .collect::<Vec<_>>();
+        if ranked.len() <= MAX_BLOCKS_WITHOUT_BUDGET {
+            return None;
+        }
+        ranked.sort_by(|left, right| left.0.total_cmp(&right.0));
+        let near_blocks = Self::near_blocks(ranked.len());
+        let mut budgets = blocks
+            .iter()
+            .map(|(_, rows)| {
+                let ef = self.block_ef(ef, *rows).max(candidate_limit);
+                (candidate_limit, ef)
+            })
+            .collect::<Vec<_>>();
+        for &(_, block_idx) in ranked.iter().skip(near_blocks) {
+            let (limit, ef) = budgets[block_idx];
+            budgets[block_idx] = Self::far(limit, ef);
+        }
+        Some(budgets)
+    }
 }
 
 impl VectorIndexPruner {
@@ -240,10 +349,13 @@ impl VectorIndexPruner {
         pruning_ctx: Arc<PruningContext>,
         schema: TableSchemaRef,
         vector_index: VectorIndexInfo,
-        filters: Option<Filters>,
-        sort: Vec<(RemoteExpr<String>, bool, bool)>,
-        limit: Option<usize>,
+        push_down: &PushDownInfo,
+        cluster_column: Option<(ColumnId, u32)>,
+        block_thresholds: BlockThresholds,
     ) -> Result<Self> {
+        let filters = push_down.effective_filters(&BUILTIN_FUNCTIONS);
+        let sort = &push_down.order_by;
+        let limit = push_down.limit;
         let func_ctx = pruning_ctx.ctx.get_function_context()?;
 
         let settings = ReadSettings::from_ctx(&pruning_ctx.ctx)?;
@@ -258,6 +370,14 @@ impl VectorIndexPruner {
         let vector_distance_type = distance_type.vector_distance_type();
 
         let query_settings = pruning_ctx.ctx.get_settings();
+        // See `CentroidSearchBudget` for why only the vector cluster key column.
+        let centroid_budget = cluster_column
+            .filter(|(column_id, _)| *column_id == vector_index.column_id)
+            .map(|(_, cluster_key_id)| CentroidSearchBudget {
+                base_rows: BlockThresholds::default_vector_min_rows(query_values.len()),
+                cluster_key_id,
+            });
+        let build_threshold = query_settings.get_vector_index_build_threshold()? as usize;
         let refine_options = VectorIndexSearchOptions::new(
             &vector_index.index_options,
             query_settings.get_vector_refine_factor()?,
@@ -286,17 +406,20 @@ impl VectorIndexPruner {
             {
                 // Prepare the budget once for all pruning batches. Saturation treats
                 // an overflowing budget as effectively unlimited.
-                let candidate_limit = match refine_options.refine_factor {
-                    Some(factor) => limit.saturating_mul(factor),
-                    None => limit,
-                };
-                TopNStrategy::try_create(&pruning_ctx, &func_ctx, schema, filters.as_ref(), *asc)?
-                    .map(|strategy| VectorTopNParam {
-                        strategy,
-                        limit,
-                        candidate_limit,
-                        keep_ties: has_tie_breaker(&sort),
-                    })
+                let candidate_limit = refine_options.candidates(limit);
+                TopNStrategy::try_create(
+                    &pruning_ctx,
+                    &func_ctx,
+                    schema.clone(),
+                    filters.as_ref(),
+                    *asc,
+                )?
+                .map(|strategy| VectorTopNParam {
+                    strategy,
+                    limit,
+                    candidate_limit,
+                    keep_ties: has_tie_breaker(sort),
+                })
             }
             _ => None,
         };
@@ -306,10 +429,16 @@ impl VectorIndexPruner {
             pruning_ctx,
             vector_index,
             vector_reader,
+            schema,
+            read_settings: settings,
+            distance_type,
+            build_threshold,
+            block_thresholds,
             query_values,
             vector_distance_type,
             vector_topn_param,
             refine_options,
+            centroid_budget,
         })
     }
 
@@ -401,36 +530,38 @@ impl VectorIndexPruner {
             None => (self.prune_by_vector_stats(metas, param.limit)?, None),
         };
 
-        // Each block returns its `candidate_limit` nearest passing rows, and
-        // their ties with `keep_ties`.
-        let mut results = self
-            .score_blocks(metas, move |reader, block_idx, row_count, location| {
-                let block_modes = block_modes.clone();
-                async move {
-                    let mode = block_modes
-                        .as_ref()
-                        .map(|block_modes| &block_modes[block_idx]);
-                    let rows = mode.and_then(BlockSearchMode::rows);
-                    if !matches!(mode, Some(BlockSearchMode::BruteForce(_))) {
-                        let found = reader
-                            .prune(candidate_limit, keep_ties, row_count, &location, rows)
-                            .await?;
-                        // A filtered search may find fewer than `candidate_limit` rows
-                        // although more pass. The rows it misses would be output with
-                        // the placeholder score: score them all instead.
-                        if rows.is_none() || found.len() >= candidate_limit {
-                            return Ok(found);
-                        }
-                    }
-                    let mut scores = reader.generate_scores(row_count, &location, rows).await?;
-                    if !keep_ties && scores.len() > candidate_limit {
-                        scores.sort_by(|a, b| a.score.total_cmp(&b.score));
-                        scores.truncate(candidate_limit);
-                    }
-                    Ok(scores)
-                }
-            })
-            .await?;
+        // Far blocks return fewer candidates. Column filters break the budget's
+        // assumption that passing rows are near the centroid.
+        let mut budgets = match columns {
+            Some(_) => None,
+            None => self.block_search_budgets(&metas, candidate_limit)?,
+        };
+        let mut metas = metas;
+        let mut results = loop {
+            let results = self
+                .score_candidates(
+                    metas,
+                    block_modes.clone(),
+                    budgets.clone(),
+                    candidate_limit,
+                    keep_ties,
+                )
+                .await?;
+            if budgets.is_none() || !short_of_limit(&results, param.limit) {
+                break results;
+            }
+            // Far blocks may hold the rows that are missing: search again without a
+            // budget, so that short of the limit every valid row is scored.
+            debug!(
+                "Vector centroid budget left fewer than {} candidates, searching without it",
+                param.limit
+            );
+            budgets = None;
+            metas = results
+                .into_iter()
+                .map(|result| (result.block_meta_index, result.block_meta))
+                .collect();
+        };
 
         if self.refine_options.refine_factor.is_some() {
             results = self
@@ -447,6 +578,50 @@ impl VectorIndexPruner {
         // the TopN (such as NULL vectors) with the placeholder score.
         let rows_only = scan_top_rows_only(&top_scores, param.limit);
         Ok(topn_block_metas(results, top_scores, rows_only))
+    }
+
+    /// The candidates of each block of a TopN: its `candidate_limit` nearest rows (the
+    /// `(limit, ef)` of `budgets`, if any), and their ties with `keep_ties`.
+    async fn score_candidates(
+        &self,
+        metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
+        block_modes: Option<Arc<Vec<BlockSearchMode>>>,
+        budgets: Option<BlockSearchBudgets>,
+        candidate_limit: usize,
+        keep_ties: bool,
+    ) -> Result<Vec<VectorPruneResult>> {
+        self.score_blocks(metas, move |reader, block_idx, row_count, source| {
+            let block_modes = block_modes.clone();
+            let budgets = budgets.clone();
+            async move {
+                let mode = block_modes
+                    .as_ref()
+                    .map(|block_modes| &block_modes[block_idx]);
+                let rows = mode.and_then(BlockSearchMode::rows);
+                // A block without an index file is scored row by row.
+                if let BlockVectors::Index(location) = &source
+                    && !matches!(mode, Some(BlockSearchMode::BruteForce(_)))
+                {
+                    let budget = budgets.as_ref().map(|budgets| budgets[block_idx]);
+                    let limit = budget.map_or(candidate_limit, |(limit, _)| limit);
+                    let ef = budget.map(|(_, ef)| ef);
+                    let found = reader
+                        .prune_with_ef(limit, ef, keep_ties, row_count, location, rows)
+                        .await?;
+                    // A filtered search may miss passing rows: score all of them instead.
+                    if rows.is_none() || found.len() >= limit {
+                        return Ok(found);
+                    }
+                }
+                let mut scores = source.scores(&reader, row_count, rows, false).await?;
+                if !keep_ties && scores.len() > candidate_limit {
+                    scores.sort_by(|a, b| a.score.total_cmp(&b.score));
+                    scores.truncate(candidate_limit);
+                }
+                Ok(scores)
+            }
+        })
+        .await
     }
 
     /// Ascending TopN under an upper bound on the score, from the scores (FP16
@@ -480,19 +655,13 @@ impl VectorIndexPruner {
         };
         let refine = self.refine_options.refine_factor.is_some();
         let results = self
-            .score_blocks(metas, move |reader, block_idx, row_count, location| {
+            .score_blocks(metas, move |reader, block_idx, row_count, source| {
                 let block_rows = block_rows.clone();
                 async move {
                     let rows = block_rows
                         .as_ref()
                         .and_then(|block_rows| block_rows[block_idx].as_ref());
-                    if refine {
-                        reader
-                            .generate_refined_scores(row_count, &location, rows)
-                            .await
-                    } else {
-                        reader.generate_scores(row_count, &location, rows).await
-                    }
+                    source.scores(&reader, row_count, rows, refine).await
                 }
             })
             .await?;
@@ -580,14 +749,8 @@ impl VectorIndexPruner {
         // refinement, the FP16 data of each block is read whole.
         let refine = self.refine_options.refine_factor.is_some();
         let results = self
-            .score_blocks(metas, move |reader, _, row_count, location| async move {
-                if refine {
-                    reader
-                        .generate_refined_scores(row_count, &location, None)
-                        .await
-                } else {
-                    reader.generate_scores(row_count, &location, None).await
-                }
+            .score_blocks(metas, move |reader, _, row_count, source| async move {
+                source.scores(&reader, row_count, None, refine).await
             })
             .await?;
 
@@ -610,10 +773,9 @@ impl VectorIndexPruner {
             .collect())
     }
 
-    /// Rescores with FP16 data the `candidate_limit` rows with the lowest
-    /// approximate scores across all blocks, and their ties with `keep_ties`.
-    /// Returns every block in the same order: the blocks without candidates have
-    /// no score left.
+    /// Rescores with FP16 the `candidate_limit` best approximate candidates of all
+    /// blocks, and their ties with `keep_ties`. Blocks without an index file keep
+    /// their exact scores. Returns every block, in order.
     async fn refine_candidates(
         &self,
         mut results: Vec<VectorPruneResult>,
@@ -622,24 +784,30 @@ impl VectorIndexPruner {
     ) -> Result<Vec<VectorPruneResult>> {
         debug_assert!(results.iter().enumerate().all(|(i, r)| r.block_idx == i));
         let start = Instant::now();
-        // The candidate rows of each block. The budget is global: a block may
-        // hold all of them.
-        let top_scores = topn_with_ties(all_scores(&results), candidate_limit, keep_ties);
+        // Candidates of indexed blocks only: the exact scores of the others do not
+        // rank against SQ8 scores.
+        let indexed_scores = results
+            .iter()
+            .filter(|result| result.indexed)
+            .flat_map(|result| result.scores.iter().copied());
+        let top_scores = topn_with_ties(indexed_scores, candidate_limit, keep_ties);
         let candidate_rows = top_scores.len();
-        let mut candidates: Vec<Vec<u32>> = vec![Vec::new(); results.len()];
+        let mut candidates: Vec<Vec<VectorScore>> = vec![Vec::new(); results.len()];
         for score in top_scores {
-            candidates[score.index].push(score.row_idx);
+            candidates[score.index].push(score);
         }
-        // The blocks with candidates: their position in `results`, and their
-        // offsets in the order `score_blocks` numbers them.
+        // Indexed blocks with candidates: position in `results`, and offsets.
         let mut block_indexes = Vec::new();
-        let mut block_offsets = Vec::new();
+        let mut block_offsets: Vec<Vec<u32>> = Vec::new();
         let mut metas = Vec::new();
-        for (result, offsets) in results.iter_mut().zip(candidates) {
+        for (result, candidates) in results.iter_mut().zip(candidates) {
+            if !result.indexed {
+                continue;
+            }
             result.scores.clear();
-            if !offsets.is_empty() {
+            if !candidates.is_empty() {
                 block_indexes.push(result.block_idx);
-                block_offsets.push(offsets);
+                block_offsets.push(candidates.iter().map(|score| score.row_idx).collect());
                 // Given back below.
                 let block_meta_index = std::mem::take(&mut result.block_meta_index);
                 metas.push((block_meta_index, result.block_meta.clone()));
@@ -647,9 +815,12 @@ impl VectorIndexPruner {
         }
         let block_offsets = Arc::new(block_offsets);
         let refined_results = self
-            .score_blocks(metas, move |reader, block_idx, row_count, location| {
+            .score_blocks(metas, move |reader, block_idx, row_count, source| {
                 let block_offsets = block_offsets.clone();
                 async move {
+                    let BlockVectors::Index(location) = source else {
+                        return Err(ErrorCode::Internal("Refining a block without index file"));
+                    };
                     let offsets = &block_offsets[block_idx];
                     reader.refine_scores(row_count, &location, offsets).await
                 }
@@ -717,14 +888,8 @@ impl VectorIndexPruner {
         // With refinement, FP16 scores as in a refined TopN, so a row's score does
         // not depend on the query having a limit.
         let refine = self.refine_options.refine_factor.is_some();
-        let scoring = self.score_blocks(metas, move |reader, _, row_count, location| async move {
-            if refine {
-                reader
-                    .generate_refined_scores(row_count, &location, None)
-                    .await
-            } else {
-                reader.generate_scores(row_count, &location, None).await
-            }
+        let scoring = self.score_blocks(metas, move |reader, _, row_count, source| async move {
+            source.scores(&reader, row_count, None, refine).await
         });
         let results = self
             .pruning_ctx
@@ -743,46 +908,157 @@ impl VectorIndexPruner {
         Ok(metas)
     }
 
-    /// The index file of a block, or an error asking to refresh the index.
-    fn index_file(&self, block_meta: &BlockMeta) -> Result<IndexFileLocation> {
-        let index = &self.vector_index;
-        block_meta
-            .vector_index_file(&index.index_name, &index.index_version)
-            .ok_or_else(|| {
-                ErrorCode::StorageUnavailable(format!(
-                    "vector index {} file don't exist, need refresh",
-                    index.index_name
-                ))
+    /// `(limit, ef)` of each block, see [`CentroidSearchBudget`]; `None` when all alike.
+    fn block_search_budgets(
+        &self,
+        metas: &[(BlockMetaIndex, Arc<BlockMeta>)],
+        candidate_limit: usize,
+    ) -> Result<Option<BlockSearchBudgets>> {
+        let Some(budget) = self.centroid_budget else {
+            return Ok(None);
+        };
+        let blocks = metas
+            .iter()
+            .map(|(_, block_meta)| {
+                let rows = block_meta.row_count as usize;
+                if !written_under_cluster_key(block_meta, budget.cluster_key_id) {
+                    return Ok((None, rows));
+                }
+                let Some(stats) = block_meta.packed_vector_column_statistics(
+                    self.vector_index.column_id,
+                    self.vector_distance_type,
+                ) else {
+                    return Ok((None, rows));
+                };
+                let distance =
+                    stats.centroid_distance(&self.query_values, self.vector_distance_type)?;
+                Ok((Some(distance), rows))
             })
+            .collect::<Result<Vec<_>>>()?;
+        // As the HNSW search without an ef.
+        let ef = self
+            .refine_options
+            .search_ef
+            .unwrap_or_else(|| default_search_ef(candidate_limit))
+            .max(candidate_limit);
+        let Some(budgets) = budget.block_budgets(&blocks, candidate_limit, ef) else {
+            return Ok(None);
+        };
+        let far = budgets
+            .iter()
+            .filter(|(limit, _)| *limit < candidate_limit)
+            .count();
+        let max_ef = budgets.iter().map(|(_, ef)| *ef).max().unwrap_or(ef);
+        info!(
+            "Vector centroid budget {budget:?}: blocks={}, far={far}, without_stats={}, candidates={candidate_limit}, ef={ef}, max ef={max_ef}, far limit={:?}",
+            metas.len(),
+            blocks.iter().filter(|(rank, _)| rank.is_none()).count(),
+            budgets
+                .iter()
+                .map(|(limit, _)| *limit)
+                .filter(|limit| *limit < candidate_limit)
+                .min(),
+        );
+        Ok(Some(Arc::new(budgets)))
     }
 
-    /// Runs `op` on the index file of every block, concurrently (bounded by the
-    /// pruning semaphore), and returns the scores of each block in block order.
-    /// `op` gets the block position in `metas` as `block_idx`.
+    /// Reads and scores the vector column of blocks without an index file.
+    fn column_reader(&self) -> Result<VectorColumnReader> {
+        let column_id = self.vector_index.column_id;
+        let index = self
+            .schema
+            .fields()
+            .iter()
+            .position(|field| field.column_id() == column_id)
+            .ok_or_else(|| {
+                ErrorCode::Internal(format!("Vector index column {column_id} not in schema"))
+            })?;
+        let reader = BlockReader::create(
+            self.pruning_ctx.ctx.clone(),
+            self.pruning_ctx.file_owner.clone(),
+            self.pruning_ctx.dal.clone(),
+            self.schema.clone(),
+            Projection::Columns(vec![index]),
+            self.pruning_ctx.ctx.cache_policy(),
+        )?;
+        Ok(VectorColumnReader {
+            reader,
+            settings: self.read_settings,
+            scorer: Fp16QueryScorer::new(self.query_values.clone(), self.distance_type),
+            as_fp16: self.refine_options.refine_factor.is_some(),
+        })
+    }
+
+    /// Runs `op` on every block concurrently, returning the scores in block order.
+    /// `op` gets the block position, and its index file or, without one, its vector column.
     async fn score_blocks<F, Fut>(
         &self,
         metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
         op: F,
     ) -> Result<Vec<VectorPruneResult>>
     where
-        F: Fn(VectorIndexReader, usize, usize, IndexFileLocation) -> Fut + Clone + Send + 'static,
+        F: Fn(VectorIndexReader, usize, usize, BlockVectors) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Vec<ScoredPointOffset>>> + Send,
     {
-        let mut metas = metas.into_iter().enumerate();
+        let index = &self.vector_index;
+        let mut column_reader: Option<Arc<VectorColumnReader>> = None;
+        let (mut column_blocks, mut column_rows, mut unbuilt_blocks) = (0, 0, 0);
+        let mut sources = Vec::with_capacity(metas.len());
+        for (_, block_meta) in &metas {
+            let source = match block_meta.vector_index_file(&index.index_name, &index.index_version)
+            {
+                Some(location) => BlockVectors::Index(location),
+                None => {
+                    // The writer may have used different thresholds, or the index is ASYNC.
+                    if self.block_thresholds.should_build_vector_index(
+                        self.build_threshold,
+                        block_meta.row_count as usize,
+                        block_meta.block_size as usize,
+                        block_meta.file_size as usize,
+                    ) {
+                        unbuilt_blocks += 1;
+                    }
+                    column_blocks += 1;
+                    column_rows += block_meta.row_count;
+                    let column_reader = match &column_reader {
+                        Some(column_reader) => column_reader.clone(),
+                        None => column_reader
+                            .insert(Arc::new(self.column_reader()?))
+                            .clone(),
+                    };
+                    BlockVectors::Column(column_reader, block_meta.clone())
+                }
+            };
+            sources.push(source);
+        }
+        if unbuilt_blocks > 0 {
+            warn!(
+                "Vector index {}: {column_blocks} of {} blocks without index file, {column_rows} rows scored from the vector column; REFRESH VECTOR INDEX would index {unbuilt_blocks} of them",
+                index.index_name,
+                metas.len()
+            );
+        } else if column_blocks > 0 {
+            info!(
+                "Vector index {}: {column_blocks} of {} blocks without index file, {column_rows} rows scored from the vector column",
+                index.index_name,
+                metas.len()
+            );
+        }
+        let mut metas = metas.into_iter().zip(sources).enumerate();
         let tasks = std::iter::from_fn(|| {
             if self.pruning_ctx.check_aborting().is_err() {
                 return None;
             }
-            let (block_idx, (block_meta_index, block_meta)) = metas.next()?;
+            let (block_idx, ((block_meta_index, block_meta), source)) = metas.next()?;
             let reader = self.vector_reader.clone();
-            let location = self.index_file(&block_meta);
             let op = op.clone();
             let pruning_ctx = self.pruning_ctx.clone();
             Some(move |permit: OwnedSemaphorePermit| async move {
                 let _permit = permit;
                 pruning_ctx.check_aborting()?;
                 let row_count = block_meta.row_count as usize;
-                let scores = op(reader, block_idx, row_count, location?)
+                let indexed = matches!(source, BlockVectors::Index(_));
+                let scores = op(reader, block_idx, row_count, source)
                     .await?
                     .into_iter()
                     .map(|score| VectorScore {
@@ -794,6 +1070,7 @@ impl VectorIndexPruner {
                 Ok(VectorPruneResult {
                     block_idx,
                     scores,
+                    indexed,
                     block_meta_index,
                     block_meta,
                 })
@@ -896,11 +1173,8 @@ impl VectorIndexPruner {
         &self,
         block_meta: &BlockMeta,
     ) -> Result<Option<((f32, f32), u64)>> {
-        let Some(vector_stats) = block_meta.vector_stats.as_ref() else {
-            return Ok(None);
-        };
-        let Some(vector_stat) =
-            vector_stats.get(&(self.vector_index.column_id, self.vector_distance_type))
+        let Some(vector_stat) = block_meta
+            .vector_column_statistics(self.vector_index.column_id, self.vector_distance_type)
         else {
             return Ok(None);
         };
@@ -911,9 +1185,7 @@ impl VectorIndexPruner {
     }
 }
 
-/// Blocks passing at most this percent of their rows are scored row by row. On
-/// 1M Cohere 768-dim rows in 66k-row blocks, this beats the filtered graph
-/// search (ACORN) up to about 20% and loses beyond 25%.
+/// Score passing rows directly when at most this percentage of the block passes.
 const BRUTE_FORCE_PERCENT: usize = 20;
 
 /// Blocks passing at most this many rows are scored row by row, whatever their
@@ -973,11 +1245,74 @@ impl BlockSearchMode {
     }
 }
 
-/// The scores of every block of `results`, in block order.
-fn all_scores(results: &[VectorPruneResult]) -> impl Iterator<Item = VectorScore> + Clone + '_ {
-    results
-        .iter()
-        .flat_map(|result| result.scores.iter().copied())
+/// Whether `block_meta` was written under the cluster key `cluster_key_id`, so its
+/// rows were laid out by the vector layout model.
+fn written_under_cluster_key(block_meta: &BlockMeta, cluster_key_id: u32) -> bool {
+    block_meta
+        .cluster_stats
+        .as_ref()
+        .is_some_and(|stats| stats.cluster_key_id == cluster_key_id)
+}
+
+/// A block's index file, or its vector column when it has none.
+#[derive(Clone)]
+enum BlockVectors {
+    Index(IndexFileLocation),
+    Column(Arc<VectorColumnReader>, Arc<BlockMeta>),
+}
+
+impl BlockVectors {
+    /// Scores of the valid rows of `rows` (all valid rows without it): SQ8, or FP16
+    /// with `refined`, from the index file; see [`VectorColumnReader`] otherwise.
+    async fn scores(
+        &self,
+        reader: &VectorIndexReader,
+        row_count: usize,
+        rows: Option<&Bitmap>,
+        refined: bool,
+    ) -> Result<Vec<ScoredPointOffset>> {
+        match self {
+            Self::Index(location) if refined => {
+                reader
+                    .generate_refined_scores(row_count, location, rows)
+                    .await
+            }
+            Self::Index(location) => reader.generate_scores(row_count, location, rows).await,
+            Self::Column(column_reader, block_meta) => column_reader.scores(block_meta, rows).await,
+        }
+    }
+}
+
+/// Scores the vector column of blocks without an index file. It is read on every
+/// query and not cached: such blocks wait for compaction, recluster or REFRESH, and
+/// their vectors would evict those of indexed blocks.
+struct VectorColumnReader {
+    /// Reads the vector column alone.
+    reader: Arc<BlockReader>,
+    settings: ReadSettings,
+    /// With the original query, as refinement.
+    scorer: Fp16QueryScorer,
+    /// With refinement, scores as FP16 like refined candidates; exactly otherwise.
+    as_fp16: bool,
+}
+
+impl VectorColumnReader {
+    /// Scores of the valid rows of `rows`, or of all valid rows without it.
+    async fn scores(
+        &self,
+        block_meta: &BlockMeta,
+        rows: Option<&Bitmap>,
+    ) -> Result<Vec<ScoredPointOffset>> {
+        let block = self
+            .reader
+            .read_by_meta(&self.settings, block_meta, &FuseStorageFormat::Parquet)
+            .await?;
+        if block.num_rows() != block_meta.row_count as usize || block.num_columns() != 1 {
+            return Err(ErrorCode::StorageOther("Invalid vector column read"));
+        }
+        let column = block.get_by_offset(0).to_column();
+        self.scorer.score_column(&column, rows, self.as_fp16)
+    }
 }
 
 /// Scores that pass the score filter, ranked so that the best is the lowest
@@ -1002,6 +1337,15 @@ fn ranked_scores<'a>(
                     },
                 )
         })
+}
+
+/// Whether the blocks returned fewer than `limit` candidates in all.
+fn short_of_limit(results: &[VectorPruneResult], limit: usize) -> bool {
+    results
+        .iter()
+        .map(|result| result.scores.len())
+        .sum::<usize>()
+        < limit
 }
 
 /// Whether the scan needs only the rows of `top_scores`: `limit` rows or more,
@@ -1089,6 +1433,8 @@ struct VectorPruneResult {
     /// refinement.
     block_idx: usize,
     scores: Vec<VectorScore>,
+    /// Scored from the index file; otherwise exactly, from the vector column.
+    indexed: bool,
     block_meta_index: BlockMetaIndex,
     block_meta: Arc<BlockMeta>,
 }
@@ -1164,6 +1510,7 @@ mod tests {
     use databend_common_expression::types::NumberScalar;
     use databend_common_expression::types::VectorColumn;
     use databend_storages_common_index::HNSWIndex;
+    use databend_storages_common_table_meta::meta::ClusterStatistics;
     use databend_storages_common_table_meta::meta::Compression;
 
     use super::*;
@@ -1314,10 +1661,8 @@ mod tests {
         assert_eq!(mode(1001, 2000, 10, 1000), "graph");
     }
 
-    /// A block passing more than `MIN_GRAPH_SEARCH_ROWS` rows is searched
-    /// through the graph, which finds the nearest passing rows as scanning them
-    /// does. As in qdrant's `test_filterable_hnsw`, the search is approximate and
-    /// the graph random, so a few queries out of 100 may miss a row.
+    /// Compare filtered graph search with an exact scan. The graph is random
+    /// and the search approximate, so a few queries out of 100 may miss a row.
     #[test]
     fn test_filtered_graph_search_of_block() -> Result<()> {
         use rand::Rng as _;
@@ -1444,6 +1789,7 @@ mod tests {
         VectorPruneResult {
             block_idx,
             scores: Vec::new(),
+            indexed: true,
             block_meta_index: BlockMetaIndex::default(),
             block_meta: Arc::new(BlockMeta::new(
                 0,
@@ -1467,6 +1813,87 @@ mod tests {
                 None,
             )),
         }
+    }
+
+    /// 8 blocks with 1 candidate and a far block cut to 25 are short of a limit of
+    /// 100, so the TopN searches again without a budget; 100 candidates are not.
+    #[test]
+    fn test_short_of_limit() {
+        let candidates = |block_idx: usize, rows: u32| {
+            let mut result = prune_result(block_idx);
+            result.scores = (0..rows)
+                .map(|row_idx| VectorScore {
+                    index: block_idx,
+                    row_idx,
+                    score: F32::from(row_idx as f32),
+                })
+                .collect();
+            result
+        };
+        let mut results = (0..8).map(|block| candidates(block, 1)).collect::<Vec<_>>();
+        results.push(candidates(8, 25));
+        assert!(short_of_limit(&results, 100));
+        assert!(!short_of_limit(&results, 33));
+        results[8] = candidates(8, 100);
+        assert!(!short_of_limit(&results, 100));
+    }
+
+    /// Only blocks written under the table's cluster key are ranked by centroid.
+    #[test]
+    fn test_written_under_cluster_key() {
+        let mut block_meta = (*prune_result(0).block_meta).clone();
+        assert!(!written_under_cluster_key(&block_meta, 3));
+        block_meta.cluster_stats = Some(ClusterStatistics::new(3, vec![], vec![], 0));
+        assert!(written_under_cluster_key(&block_meta, 3));
+        assert!(!written_under_cluster_key(&block_meta, 4));
+    }
+
+    #[test]
+    fn test_centroid_search_budgets() {
+        let budget = CentroidSearchBudget {
+            base_rows: 1000,
+            cluster_key_id: 0,
+        };
+        // The ef grows with the log of the rows beyond 1000, up to 4 times.
+        assert_eq!(budget.block_ef(40, 500), 40);
+        assert_eq!(budget.block_ef(40, 1000), 40);
+        assert_eq!(budget.block_ef(40, 4000), 120);
+        assert_eq!(budget.block_ef(40, 64000), 160);
+        // 25% of the blocks are near, at least 4.
+        assert_eq!(CentroidSearchBudget::near_blocks(9), 4);
+        assert_eq!(CentroidSearchBudget::near_blocks(37), 10);
+        assert_eq!(CentroidSearchBudget::near_blocks(97), 25);
+        // Far blocks search with 25% of the candidates and of the ef, at least 1.
+        assert_eq!(CentroidSearchBudget::far(200, 800), (50, 200));
+        assert_eq!(CentroidSearchBudget::far(100, 100), (25, 25));
+        assert_eq!(CentroidSearchBudget::far(1, 1), (1, 1));
+
+        // Up to 8 blocks with statistics all search alike.
+        let blocks = (0..8)
+            .map(|rank| (Some(rank as f32), 1000))
+            .chain([(None, 1000)])
+            .collect::<Vec<_>>();
+        assert_eq!(budget.block_budgets(&blocks, 10, 40), None);
+
+        // 40 blocks, ranked by their index in reverse: blocks 30 to 39 are near.
+        // Block 39 has 4000 rows and block 0 64000; block 40 has no statistics.
+        let mut blocks = (0..40)
+            .map(|block_idx| (Some((40 - block_idx) as f32), 1000))
+            .chain([(None, 1000)])
+            .collect::<Vec<_>>();
+        blocks[39].1 = 4000;
+        blocks[0].1 = 64000;
+        let budgets = budget.block_budgets(&blocks, 100, 400).unwrap();
+        // The 30 far blocks search with 25 candidates and a quarter of the ef.
+        assert_eq!(budgets[0], (25, 400));
+        assert!(budgets[1..30].iter().all(|budget| *budget == (25, 100)));
+        assert!(budgets[30..39].iter().all(|budget| *budget == (100, 400)));
+        assert_eq!(budgets[39], (100, 1200));
+        assert_eq!(budgets[40], (100, 400));
+        // The ef never drops below the candidates.
+        let budgets = budget.block_budgets(&blocks, 100, 100).unwrap();
+        assert_eq!(budgets[1], (25, 25));
+        assert_eq!(budgets[30], (100, 100));
     }
 
     #[test]

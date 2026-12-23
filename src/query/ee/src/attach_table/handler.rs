@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableSchema;
@@ -30,10 +29,9 @@ use databend_common_storages_fuse::FUSE_OPT_KEY_ATTACH_COLUMN_IDS;
 use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_storages_fuse::io::SnapshotReader;
 use databend_common_storages_fuse::operations::load_last_snapshot_hint;
-use databend_enterprise_attach_table::AttachTableHandler;
-use databend_enterprise_attach_table::AttachTableHandlerWrapper;
+use databend_query::ee_features::AttachTableHandler;
+use databend_query::ee_features::set_attach_table_handler;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 
 pub struct RealAttachTableHandler {}
@@ -68,9 +66,13 @@ impl AttachTableHandler for RealAttachTableHandler {
         options.insert(OPT_KEY_SNAPSHOT_LOCATION.to_string(), snapshot_loc.clone());
 
         let reader = SnapshotReader::new(operator.clone());
+        let snapshot_version =
+            databend_common_storages_fuse::io::TableMetaLocationGenerator::snapshot_version(
+                &snapshot_loc,
+            );
         let snapshot = FuseCaches::instance()
             .snapshots
-            .get(&reader, snapshot_loc.clone(), TableSnapshot::VERSION)
+            .get(&reader, snapshot_loc.clone(), snapshot_version)
             .await?;
         let stat = TableStatistics {
             number_of_rows: snapshot.summary.row_count,
@@ -130,9 +132,7 @@ impl AttachTableHandler for RealAttachTableHandler {
 
 impl RealAttachTableHandler {
     pub fn init() -> databend_common_exception::Result<()> {
-        let rm = RealAttachTableHandler {};
-        let wrapper = AttachTableHandlerWrapper::new(Box::new(rm));
-        GlobalInstance::set(Arc::new(wrapper));
+        set_attach_table_handler(Arc::new(RealAttachTableHandler {}));
         Ok(())
     }
 

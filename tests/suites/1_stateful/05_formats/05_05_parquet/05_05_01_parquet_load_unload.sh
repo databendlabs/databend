@@ -33,8 +33,9 @@
  test_format() {
  	rm -rf /tmp/test_load_unload
  	mkdir /tmp/test_load_unload
+ 	aws_s3 rm --recursive s3://testbucket/test_load_unload_parquet/
  	stmt "drop stage if exists s1"
- 	stmt "create stage s1 url='fs:///tmp/test_load_unload/'"
+ 	stmt "create stage s1 url='s3://testbucket/test_load_unload_parquet/' ${S3_CONNECTION}"
  	stmt "truncate table test_load_unload"
 
  	# insert data
@@ -44,7 +45,9 @@
  	query "select * from test_load_unload"
  	query "select * from test_load_unload" > /tmp/test_load_unload/select1.txt
  	stmt "copy into @s1/unload1/ from test_load_unload" | cut -d$'\t' -f1,2
+ 	aws_s3 cp --recursive s3://testbucket/test_load_unload_parquet/unload1/ /tmp/test_load_unload/unload1/
  	mv `ls /tmp/test_load_unload/unload1/*` /tmp/test_load_unload/unload1.parquet
+ 	aws_s3 cp /tmp/test_load_unload/unload1.parquet s3://testbucket/test_load_unload_parquet/unload1.parquet
 
  	# reload with copy into table
  	stmt "truncate table test_load_unload"
@@ -58,6 +61,7 @@
 	echo "end diff"
 
  	stmt "copy into @s1/unload2/ from test_load_unload" | cut -d$'\t' -f1,2
+ 	aws_s3 cp --recursive s3://testbucket/test_load_unload_parquet/unload2/ /tmp/test_load_unload/unload2/
  	mv `ls /tmp/test_load_unload/unload2/*` /tmp/test_load_unload/unload2.parquet
 
 

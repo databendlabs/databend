@@ -12,17 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use itertools::Itertools;
 
 use crate::ColumnSet;
 use crate::ScalarExpr;
 use crate::optimizer::ir::SExpr;
-use crate::plans::Filter;
 use crate::plans::FunctionCall;
+use crate::plans::Operator;
 
 pub fn rewrite_predicates(s_expr: &SExpr) -> Result<Vec<ScalarExpr>> {
-    let filter: Filter = s_expr.plan().clone().try_into()?;
+    let Some(filter) = s_expr.plan().as_filter() else {
+        return Err(ErrorCode::Internal(format!(
+            "Cannot downcast {:?} to Filter",
+            s_expr.plan().rel_op()
+        )));
+    };
     let join = s_expr.unary_child();
     let mut new_predicates = Vec::new();
     let mut origin_predicates = filter.predicates.clone();

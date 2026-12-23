@@ -304,7 +304,7 @@ impl<'a> SegmentCompactor<'a> {
         for locations in segments.rchunks(chunk_size) {
             let chunk_start = chunk_end - locations.len();
             chunk_end = chunk_start;
-            let mut chunk = SegmentsIO::read_segments_with_semaphore::<Arc<CompactSegmentInfo>>(
+            let mut chunk = SegmentsIO::read_segments_with_semaphore(
                 self.operator.clone(),
                 self.schema.clone(),
                 locations,
