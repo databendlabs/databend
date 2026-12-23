@@ -281,7 +281,12 @@ async fn compact_table(
                     secondary_index: compact_target.secondary_index.clone(),
                     limit: Some(settings.get_auto_compaction_segments_limit()? as usize),
                     selection: None,
-                    is_final: false,
+                    // A refresh adds a sorted run over the key range of the hidden table of
+                    // a SECONDARY index, and its blocks are full: one round of a recluster,
+                    // around one overlap, leaves the rest for a refresh that may not come.
+                    // A FINAL recluster passes over the table once, round by round, each
+                    // within the memory budget, until the overlap is within its depth.
+                    is_final: compact_target.secondary_index.is_some(),
                 };
                 let allow_segment_claims = lock_opt != LockTableOption::NoLock;
                 let recluster_interpreter = ReclusterTableInterpreter::try_create(

@@ -28,4 +28,5 @@ pub use mutation_generator::MutationGenerator;
 pub use snapshot_generator::SnapshotGenerator;
 pub use snapshot_generator::decorate_snapshot;
 pub(crate) use snapshot_generator::set_compaction_num_block_hint;
+pub(crate) use snapshot_generator::set_maintenance_hint;
 pub use truncate_generator::TruncateGenerator;

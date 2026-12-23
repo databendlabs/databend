@@ -42,8 +42,10 @@ mod predicate;
 mod prune;
 mod refresh;
 mod rewrite;
+mod sorted_runs;
 
-pub use build::CommitMetaSlot;
+pub use build::IndexRowsSlot;
+pub use build::WrittenIndexRows;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;

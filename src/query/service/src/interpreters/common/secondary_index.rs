@@ -24,7 +24,9 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableMeta;
+use databend_common_storages_fuse::FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER;
 use databend_common_storages_fuse::FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS;
+use databend_common_storages_fuse::FUSE_OPT_KEY_RECLUSTER_DEPTH;
 use databend_common_storages_fuse::operations::set_backoff;
 use databend_common_storages_fuse::secondary_index::RefreshPlan;
 use databend_common_storages_fuse::secondary_index::SecondaryIndexRefresh;
@@ -43,10 +45,17 @@ use crate::sessions::TableContextSession;
 
 /// Snapshots of the hidden table are kept for an hour, whatever the base table keeps.
 const INDEX_TABLE_RETENTION_HOURS: &str = "1";
+/// The depth of `index_key` ranges a recluster of the hidden table leaves alone: about
+/// the hidden blocks a lookup of one key reads. Fuse defaults to 1 up to 1000 blocks and
+/// to 16 above, which would leave a key in up to 16 blocks. 2, at any size, lets one
+/// overlapping sorted run, as a daily refresh adds, wait to be merged with the next one,
+/// instead of rewriting the blocks it overlaps after every refresh.
+const INDEX_TABLE_RECLUSTER_DEPTH: &str = "2";
 
 /// The hidden table of a SECONDARY index on column `column_id` of a table with `base` meta:
 /// a Fuse table in the same database and storage, of the index key, of the type of the
-/// column made nullable, and the block ID, clustered by the index key.
+/// column made nullable, and the block ID, clustered by the index key, with the recluster
+/// options of a table created with a cluster key.
 pub fn secondary_index_table_meta(base: &TableMeta, column_id: ColumnId) -> Result<TableMeta> {
     let field = base.schema.field_of_column_id(column_id)?;
     let schema = TableSchema::new(vec![
@@ -62,6 +71,8 @@ pub fn secondary_index_table_meta(base: &TableMeta, column_id: ColumnId) -> Resu
             FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS,
             INDEX_TABLE_RETENTION_HOURS,
         ),
+        (FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER, "1"),
+        (FUSE_OPT_KEY_RECLUSTER_DEPTH, INDEX_TABLE_RECLUSTER_DEPTH),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))

@@ -15,6 +15,7 @@
 //! One attempt of `REFRESH INDEX`: bind the hidden table, align the directory with the base
 //! table snapshot, and commit the index rows and the new directory in one snapshot.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use databend_common_catalog::catalog::Catalog;
@@ -24,6 +25,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableField;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
@@ -39,6 +41,7 @@ use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use futures::future::try_join_all;
@@ -49,11 +52,11 @@ use uuid::Uuid;
 use crate::FuseTable;
 use crate::io::FuseCaches;
 use crate::io::SegmentInfoReader;
-use crate::operations::CommitMeta;
 use crate::operations::ConflictResolveContext;
 use crate::operations::is_auto_vacuum_enabled;
-use crate::operations::set_compaction_num_block_hint;
+use crate::operations::set_maintenance_hint;
 use crate::operations::vacuum_tables_from_info;
+use crate::secondary_index::WrittenIndexRows;
 use crate::secondary_index::directory::BlocksReader;
 use crate::secondary_index::directory::BlocksWriter;
 use crate::secondary_index::directory::read_segments;
@@ -63,6 +66,24 @@ use crate::secondary_index::index_block_id;
 use crate::secondary_index::merge::DirectoryMerger;
 use crate::secondary_index::merge::align_segments;
 use crate::statistics::reducers::merge_statistics_mut;
+
+/// Whether the cluster key ranges of the blocks `a` and `b` summarize overlap, so that a
+/// recluster would merge them; also when either does not tell its range.
+fn key_ranges_overlap(a: &Statistics, b: &Statistics) -> bool {
+    if a.row_count == 0 || b.row_count == 0 {
+        return false;
+    }
+    let (Some(a), Some(b)) = (&a.cluster_stats, &b.cluster_stats) else {
+        return true;
+    };
+    let le = |x: &[Scalar], y: &[Scalar]| {
+        x.iter()
+            .map(Scalar::as_ref)
+            .cmp(y.iter().map(Scalar::as_ref))
+            != Ordering::Greater
+    };
+    a.cluster_key_id != b.cluster_key_id || (le(&a.min, &b.max) && le(&b.min, &a.max))
+}
 
 /// Segments whose metadata is read concurrently.
 const SEGMENT_READ_BATCH: usize = 64;
@@ -502,6 +523,11 @@ impl SecondaryIndexRefresh {
     /// Commits a snapshot of the hidden table with the index rows `written` adds, if any, and
     /// `directory`, expecting the version of the hidden table the attempt started from.
     ///
+    /// Automatic maintenance follows a commit that leaves enough imperfect blocks, as after
+    /// any write, or index rows whose `index_key` ranges overlap: of sorted runs that overlap
+    /// each other, or the rows the hidden table had. Full blocks do not count as imperfect,
+    /// so only the recluster of the maintenance merges such runs.
+    ///
     /// Fails with `TableVersionMismatched` if another statement committed to the hidden table
     /// meanwhile; DROP INDEX does too, as it drops the hidden table. The index is checked
     /// again first, so an attempt that outlives its index ends with an error instead.
@@ -509,7 +535,7 @@ impl SecondaryIndexRefresh {
         &self,
         ctx: Arc<dyn TableContext>,
         directory: BlockDirectoryMeta,
-        written: Option<CommitMeta>,
+        written: Option<WrittenIndexRows>,
     ) -> Result<()> {
         let base_info = self.base.get_table_info();
         let catalog = ctx.get_catalog(base_info.catalog()).await?;
@@ -533,6 +559,7 @@ impl SecondaryIndexRefresh {
         let cluster_key_info = hidden.cluster_key_info();
         let seq = Some(hidden.get_table_info().ident.seq);
         let previous = self.previous.clone();
+        let mut overlapping = false;
         let mut snapshot = match written {
             None => match &previous {
                 Some(previous) => TableSnapshot::try_from_previous(
@@ -554,12 +581,23 @@ impl SecondaryIndexRefresh {
             },
             Some(written) => {
                 let ConflictResolveContext::AppendOnly((merged, _)) =
-                    written.conflict_resolve_context
+                    written.commit_meta.conflict_resolve_context
                 else {
                     return Err(ErrorCode::Internal(
                         "index rows of a SECONDARY index are not an append",
                     ));
                 };
+                overlapping = written.sorted_runs > 1
+                    || previous.as_ref().is_some_and(|previous| {
+                        key_ranges_overlap(&previous.summary, &merged.merged_statistics)
+                    });
+                info!(
+                    "index rows of index table {}: {} rows in {} blocks of {} sorted runs, overlapping: {overlapping}",
+                    hidden.get_table_info().desc,
+                    merged.merged_statistics.row_count,
+                    merged.merged_statistics.block_count,
+                    written.sorted_runs
+                );
                 let mut segments = merged.merged_segments;
                 let mut summary = merged.merged_statistics;
                 let mut table_statistics_location = None;
@@ -598,9 +636,12 @@ impl SecondaryIndexRefresh {
                 &hidden.get_operator(),
             )
             .await?;
-        // As a commit of any write does: automatic maintenance compacts the hidden table
-        // once enough of its blocks are imperfect.
-        set_compaction_num_block_hint(ctx.as_ref(), hidden.get_table_info(), imperfect_blocks);
+        set_maintenance_hint(
+            ctx.as_ref(),
+            hidden.get_table_info(),
+            imperfect_blocks,
+            overlapping,
+        );
         self.purge_history(ctx).await;
         Ok(())
     }

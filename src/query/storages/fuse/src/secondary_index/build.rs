@@ -18,13 +18,17 @@
 //! 1. Async I/O ([`IndexColumnSource`]): read the chunks of the indexed column of a block.
 //! 2. Sync CPU ([`BuildIndexRows`]): decode them and keep each distinct key once, NULL
 //!    included, with the block ID.
-//! 3. The append of the hidden table, which sorts rows by its cluster key `index_key`, writes
-//!    blocks and segments, and collects them in one `CommitMeta` ([`CommitMetaSlot`]).
+//! 3. Sync CPU ([`SortedRunWriter`], [`SortedRunMerger`]): merge the rows, sorted by
+//!    `index_key` within each block, into sorted runs of blocks that do not overlap.
+//! 4. The serializers and the commit meta of the hidden table, which write the blocks in
+//!    parallel and collect them in segments, in one `CommitMeta` ([`IndexRowsSlot`]).
 
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::Projection;
@@ -36,6 +40,8 @@ use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataSchema;
+use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
 use databend_common_expression::SortColumnDescription;
@@ -49,10 +55,12 @@ use databend_common_pipeline::sinks::Sink;
 use databend_common_pipeline::sinks::Sinker;
 use databend_common_pipeline::sources::PrefetchAsyncSource;
 use databend_common_pipeline::sources::PrefetchAsyncSourcer;
+use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::processors::BlockMetaTransform;
 use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
 use databend_common_pipeline_transforms::processors::UnknownMode;
 use databend_common_sql::DefaultExprBinder;
+use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -63,28 +71,47 @@ use crate::BlockReadResult;
 use crate::FuseStorageFormat;
 use crate::io::BlockReader;
 use crate::operations::CommitMeta;
+use crate::operations::TransformSerializeBlock;
 use crate::secondary_index::refresh::IndexBlock;
 use crate::secondary_index::refresh::SecondaryIndexRefresh;
+use crate::secondary_index::sorted_runs::SortedRunLayout;
+use crate::secondary_index::sorted_runs::SortedRunMerger;
+use crate::secondary_index::sorted_runs::SortedRunWriter;
+use crate::secondary_index::sorted_runs::run_memory_budget;
 
-/// Holds the `CommitMeta` of the index rows once the pipeline finished.
+/// What the pipeline of the index rows wrote.
+pub struct WrittenIndexRows {
+    pub commit_meta: CommitMeta,
+    /// The sorted runs the blocks form. Blocks of different runs may overlap in `index_key`.
+    pub sorted_runs: usize,
+}
+
+/// Holds what the pipeline of the index rows wrote once it finished.
 #[derive(Clone, Default)]
-pub struct CommitMetaSlot(Arc<Mutex<Option<CommitMeta>>>);
+pub struct IndexRowsSlot {
+    commit_meta: Arc<Mutex<Option<CommitMeta>>>,
+    sorted_runs: Arc<AtomicUsize>,
+}
 
-impl CommitMetaSlot {
-    pub fn take(&self) -> Result<CommitMeta> {
-        self.0
-            .lock()
-            .take()
-            .ok_or_else(|| ErrorCode::Internal("index rows were written without a commit meta"))
+impl IndexRowsSlot {
+    pub fn take(&self) -> Result<WrittenIndexRows> {
+        let commit_meta =
+            self.commit_meta.lock().take().ok_or_else(|| {
+                ErrorCode::Internal("index rows were written without a commit meta")
+            })?;
+        Ok(WrittenIndexRows {
+            commit_meta,
+            sorted_runs: self.sorted_runs.load(Ordering::Relaxed),
+        })
     }
 }
 
-impl Sink for CommitMetaSlot {
+impl Sink for IndexRowsSlot {
     const NAME: &'static str = "SecondaryIndexCommitMetaSink";
 
     fn consume(&mut self, block: DataBlock) -> Result<()> {
         let meta = CommitMeta::try_from(block)?;
-        if self.0.lock().replace(meta).is_some() {
+        if self.commit_meta.lock().replace(meta).is_some() {
             return Err(ErrorCode::Internal(
                 "index rows were written with more than one commit meta",
             ));
@@ -101,7 +128,7 @@ impl SecondaryIndexRefresh {
         ctx: Arc<dyn TableContext>,
         blocks: Vec<IndexBlock>,
         pipeline: &mut Pipeline,
-    ) -> Result<CommitMetaSlot> {
+    ) -> Result<IndexRowsSlot> {
         let base = self.base();
         let field = self.field();
         let column_id = field.column_id();
@@ -144,11 +171,34 @@ impl SecondaryIndexRefresh {
             .map(|field| DataType::from(field.data_type()))
             .ok_or_else(|| ErrorCode::Internal("the index table has no index key"))?;
         let field_type = DataType::from(field.data_type());
+        let settings = ctx.get_settings();
         let read_settings = ReadSettings::from_ctx(&ctx)?;
-        let max_threads = (ctx.get_settings().get_max_threads()? as usize)
-            .min(blocks.len())
-            .max(1);
+        let max_threads = settings.get_max_threads()? as usize;
+        let read_threads = max_threads.min(blocks.len()).max(1);
         let queue = Arc::new(Mutex::new(VecDeque::from(blocks)));
+
+        // The statistics of the blocks are those of any append of the hidden table, clustered
+        // by `index_key`, of which a string key keeps a prefix: rows in the order of
+        // `index_key` are in the order of the cluster key, and their key ranges are tight.
+        let thresholds = hidden.get_block_thresholds();
+        let schema: DataSchemaRef =
+            DataSchema::from(&hidden.schema().remove_virtual_computed_fields()).into();
+        let cluster_stats_gen =
+            hidden.get_cluster_stats_gen(ctx.clone(), 0, thresholds, schema.clone())?;
+        let order = SortColumnDescription {
+            offset: 0,
+            asc: true,
+            nulls_first: false,
+        };
+        let clustered = matches!(
+            &cluster_stats_gen.sort_descs()[..],
+            [desc] if desc.asc == order.asc && desc.nulls_first == order.nulls_first
+        );
+        if !clustered {
+            return Err(ErrorCode::Internal(
+                "the index table is not clustered by its index key",
+            ));
+        }
 
         pipeline.add_source(
             |output| {
@@ -160,7 +210,7 @@ impl SecondaryIndexRefresh {
                 };
                 PrefetchAsyncSourcer::create(ctx.get_scan_progress(), output, source)
             },
-            max_threads,
+            read_threads,
         )?;
         let storage_format = base.get_storage_format();
         pipeline.add_block_meta_transformer(|| BuildIndexRows {
@@ -170,11 +220,65 @@ impl SecondaryIndexRefresh {
             field_type: field_type.clone(),
             key_type: key_type.clone(),
             missing: missing.clone(),
+            sort_desc: order.clone(),
         });
 
-        hidden.do_append_data(ctx.clone(), pipeline, self.timestamps())?;
-        hidden.add_append_commit_meta(ctx, pipeline, self.timestamps())?;
-        let slot = CommitMetaSlot::default();
+        let slot = IndexRowsSlot::default();
+        let lanes = max_threads.max(1);
+        let layout = SortedRunLayout {
+            schema: schema.clone(),
+            sort_desc: Arc::new([order]),
+            thresholds,
+            budget: run_memory_budget(
+                settings.get_max_memory_usage()?,
+                settings.get_max_query_memory_usage()?,
+            ),
+            partitions: lanes,
+            enable_fixed_rows: settings.get_enable_fixed_rows_sort()?,
+            enable_loser_tree: settings.get_enable_loser_tree_merge_sort()?,
+            runs: slot.sorted_runs.clone(),
+        };
+        // One writer buffers each run and cuts it by key into partitions, which the mergers
+        // merge in parallel, so the blocks of a run do not overlap. The serializers keep the
+        // cluster statistics of each sorted block.
+        pipeline.try_resize(1)?;
+        pipeline.add_transform(|input, output| {
+            Ok(ProcessorPtr::create(SortedRunWriter::create(
+                input,
+                output,
+                layout.clone(),
+            )))
+        })?;
+        pipeline.try_resize(lanes)?;
+        pipeline.add_transform(|input, output| {
+            Ok(ProcessorPtr::create(SortedRunMerger::create(
+                input,
+                output,
+                layout.clone(),
+            )))
+        })?;
+        if !cluster_stats_gen.eval_operators.is_empty() {
+            let operators = cluster_stats_gen.eval_operators.clone();
+            let func_ctx = cluster_stats_gen.func_ctx.clone();
+            let num_columns = schema.num_fields();
+            pipeline.add_transformer(move || {
+                CompoundBlockOperator::new(operators.clone(), func_ctx.clone(), num_columns)
+            });
+        }
+        let timestamps = self.timestamps();
+        pipeline.add_transform(|input, output| {
+            TransformSerializeBlock::try_create(
+                ctx.clone(),
+                input,
+                output,
+                hidden,
+                cluster_stats_gen.clone(),
+                MutationKind::Insert,
+                timestamps,
+            )?
+            .into_processor()
+        })?;
+        hidden.add_append_commit_meta(ctx, pipeline, timestamps)?;
         pipeline.add_sink(|input| Ok(ProcessorPtr::create(Sinker::create(input, slot.clone()))))?;
         Ok(slot)
     }
@@ -243,6 +347,8 @@ struct BuildIndexRows {
     field_type: DataType,
     key_type: DataType,
     missing: Option<Scalar>,
+    /// The order of `index_key`.
+    sort_desc: SortColumnDescription,
 }
 
 impl BlockMetaTransform<IndexColumnRead> for BuildIndexRows {
@@ -279,7 +385,7 @@ impl BlockMetaTransform<IndexColumnRead> for BuildIndexRows {
                 ColumnBuilder::repeat(&missing.as_ref(), 1, &self.field_type).build()
             }
         };
-        let keys = distinct_keys(column)?;
+        let keys = distinct_keys(column, &self.sort_desc)?;
         let keys = match keys.data_type() == self.key_type {
             true => keys,
             false => keys.wrap_nullable(None),
@@ -296,20 +402,13 @@ impl BlockMetaTransform<IndexColumnRead> for BuildIndexRows {
     }
 }
 
-/// The distinct values of `column`, NULL included, sorted. Values are compared as the
-/// comparison functions do, so a float key equal to another under `=` is kept once.
-fn distinct_keys(column: Column) -> Result<Column> {
+/// The distinct values of `column`, NULL included, in the order `sort_desc`. Values are
+/// compared as the comparison functions do, so a float key equal to another under `=` is
+/// kept once.
+fn distinct_keys(column: Column, sort_desc: &SortColumnDescription) -> Result<Column> {
     let rows = column.len();
     let block = DataBlock::new_from_columns(vec![column]);
-    let sorted = DataBlock::sort(
-        &block,
-        &[SortColumnDescription {
-            offset: 0,
-            asc: true,
-            nulls_first: true,
-        }],
-        None,
-    )?;
+    let sorted = DataBlock::sort(&block, std::slice::from_ref(sort_desc), None)?;
     let column = sorted.get_by_offset(0).to_column();
     let mut keep = MutableBitmap::with_capacity(rows);
     let mut previous = None;
@@ -328,13 +427,20 @@ mod tests {
 
     use super::*;
 
+    /// The order of the cluster key of a hidden table.
+    const CLUSTER_ORDER: SortColumnDescription = SortColumnDescription {
+        offset: 0,
+        asc: true,
+        nulls_first: false,
+    };
+
     #[test]
-    fn test_distinct_keys_keeps_one_null() -> Result<()> {
+    fn test_distinct_keys_keeps_one_null_last() -> Result<()> {
         let column = Int32Type::from_opt_data(vec![Some(42), Some(42), None, None, Some(7)]);
-        let keys = distinct_keys(column)?;
+        let keys = distinct_keys(column, &CLUSTER_ORDER)?;
         assert_eq!(
             keys,
-            Int32Type::from_opt_data(vec![None, Some(7), Some(42)])
+            Int32Type::from_opt_data(vec![Some(7), Some(42), None])
         );
         Ok(())
     }
@@ -343,7 +449,7 @@ mod tests {
     fn test_distinct_keys_compares_floats_as_equality_does() -> Result<()> {
         let values = [0.0, -0.0, f64::NAN, f64::NAN, 1.5];
         let column = Float64Type::from_data(values.to_vec());
-        let keys = distinct_keys(column)?;
+        let keys = distinct_keys(column, &CLUSTER_ORDER)?;
         assert_eq!(keys.len(), 3);
         Ok(())
     }
