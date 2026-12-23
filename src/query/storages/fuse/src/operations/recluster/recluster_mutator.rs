@@ -477,6 +477,7 @@ impl ReclusterMutator {
             block_thresholds,
             cluster_key_info,
             memory_threshold,
+            ctx.get_function_context()?,
         )?;
 
         let task_budget = if properties.cluster_key_info.cluster_type == ClusterType::Linear

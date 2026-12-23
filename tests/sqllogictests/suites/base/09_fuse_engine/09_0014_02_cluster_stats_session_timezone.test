@@ -1,0 +1,46 @@
+# Cluster stats that a block does not carry are rebuilt from its column stats. Writes
+# evaluate the cluster keys in the session time zone, so the rebuild must too: east of
+# UTC, `to_date(ts)` of a block written before CLUSTER BY used to get the previous day.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0014_02
+
+statement ok
+CREATE DATABASE db_09_0014_02
+
+statement ok
+USE db_09_0014_02
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+CREATE TABLE t(ts TIMESTAMP)
+
+# Written before CLUSTER BY: the block has no cluster stats, so they are rebuilt.
+statement ok
+INSERT INTO t VALUES ('2024-01-10 03:00:00')
+
+statement ok
+ALTER TABLE t CLUSTER BY (to_date(ts))
+
+# Written after CLUSTER BY: the block carries the cluster stats of the write.
+statement ok
+INSERT INTO t VALUES ('2024-01-10 03:00:00')
+
+query TT
+SELECT min, max FROM clustering_statistics('db_09_0014_02', 't')
+----
+['2024-01-10'] ['2024-01-10']
+['2024-01-10'] ['2024-01-10']
+
+query T
+SELECT DISTINCT to_date(ts) FROM t
+----
+2024-01-10
+
+statement ok
+UNSET timezone
+
+statement ok
+DROP DATABASE db_09_0014_02
