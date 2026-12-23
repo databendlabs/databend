@@ -834,6 +834,74 @@ DROP TABLE t_spa_clone
 statement ok
 DROP TABLE t_spa_clone_src
 
+# Metadata-only `_vb_v2` detachment and reclamation after `enable_virtual_column = false`
+# without rewriting base Parquet blocks.
+statement ok
+CREATE TABLE t_vc_disable_reclaim (
+    id INT,
+    v VARIANT
+) 's3://testbucket/vacuum_all_complete/t_vc_disable_reclaim/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' ENABLE_VIRTUAL_COLUMN = true DATA_RETENTION_PERIOD_IN_HOURS = 0 APPROX_DISTINCT_COLUMNS = 'id'
+
+statement ok
+INSERT INTO t_vc_disable_reclaim VALUES
+    (1, PARSE_JSON('{"a":"x","b":10}')),
+    (2, PARSE_JSON('{"a":"y","b":20}'))
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc_disable_reclaim
+
+query II
+SELECT
+    count(),
+    (SELECT count() FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_disable_reclaim') WHERE virtual_column_size > 0)
+FROM list_stage(location => '@stage_vacuum_all_complete')
+WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v2/%'
+----
+1 1
+
+statement ok
+ALTER TABLE t_vc_disable_reclaim SET OPTIONS (enable_virtual_column = false)
+
+# Metadata-only detach clears `virtual_block_meta` on the head snapshot without deleting `_vb_v2`
+# while the historical snapshot is still retained, then `VACUUM TABLE` prunes the expired snapshot
+# and reclaims `_vb_v2` without rewriting the base Parquet block.
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc_disable_reclaim
+----
+0
+
+statement ok
+VACUUM TABLE t_vc_disable_reclaim
+
+query IIII
+SELECT
+    (SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v2/%'),
+    (SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc_disable_reclaim/%/_b/%'),
+    (SELECT count() FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_disable_reclaim') WHERE virtual_column_size IS NOT NULL),
+    (SELECT count() FROM system.tables WHERE database = 'db_03_vacuum_all_complete' AND name = 't_vc_disable_reclaim' AND virtual_column_size IS NOT NULL)
+----
+0 1 0 0
+
+# Second run is a clean idempotent no-op, HLL stats remain intact, and queries fall back to base VARIANT.
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc_disable_reclaim
+----
+0
+
+query I
+SELECT APPROX_COUNT_DISTINCT(id) FROM t_vc_disable_reclaim
+----
+2
+
+query IT
+SELECT id, v['a']::STRING FROM t_vc_disable_reclaim ORDER BY id
+----
+1 x
+2 y
+
+statement ok
+DROP TABLE t_vc_disable_reclaim
+
 # Cleanup
 statement ok
 REMOVE @stage_vacuum_all_complete
@@ -845,7 +913,19 @@ statement ok
 DROP DATABASE db_03_vacuum_all_complete
 
 statement ok
-SET enable_experimental_clone_table = 0
+UNSET data_retention_time_in_days
 
 statement ok
-SET enable_experimental_table_ref = 0
+UNSET enable_table_snapshot_stats
+
+statement ok
+UNSET vector_index_build_threshold
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+UNSET enable_experimental_clone_table
+
+statement ok
+UNSET enable_experimental_table_ref

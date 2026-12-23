@@ -539,6 +539,7 @@ fn build_virtual_column_field(
         key_paths,
         data_type: Box::new(data_type),
         is_try: true,
+        null_only: false,
     }
 }
 

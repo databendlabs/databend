@@ -404,6 +404,19 @@ pub fn wrap_cast(scalar: &ScalarExpr, target_type: &DataType) -> ScalarExpr {
     })
 }
 
+/// Widens a resolved `VIRTUAL` computed-column expression from `T` to `Nullable(T)` when its
+/// declared column type is `Nullable(T)`.
+pub fn widen_virtual_expr_to_declared_type(
+    (scalar, ty): (ScalarExpr, DataType),
+    declared_type: &DataType,
+) -> (ScalarExpr, DataType) {
+    if &ty != declared_type && &ty.wrap_nullable() == declared_type {
+        (wrap_cast(&scalar, declared_type), declared_type.clone())
+    } else {
+        (scalar, ty)
+    }
+}
+
 pub fn wrap_nullable(scalar: ScalarExpr, source_type: &DataType) -> ScalarExpr {
     if source_type.is_nullable_or_null() {
         scalar
