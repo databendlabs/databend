@@ -253,6 +253,11 @@ set max_threads = 1;
 statement ok
 set max_storage_io_requests = 1;
 
+# On object storage a scan runs up to 4x max_storage_io_requests readers unless
+# max_memory_usage caps them at 64 MiB each (adjust_io_request_for_plan).
+statement ok
+set max_memory_usage = 67108863;
+
 # Only the 6 rows of [1, 1002], [2] and [3] are scanned out of 56.
 query T
 explain analyze partial select a from t_top_n_interleaved order by a limit 3
@@ -361,6 +366,9 @@ select a from t_top_n_interleaved_desc order by a desc limit 3
 10
 9
 8
+
+statement ok
+unset max_memory_usage;
 
 statement ok
 unset max_storage_io_requests;

@@ -62,8 +62,8 @@ GRANT OWNERSHIP ON attach_priv_db.* TO ROLE attach_priv_owner;
 echo "CREATE-only role can create ordinary tables"
 user_sql attach_priv_creator "CREATE TABLE attach_priv_db.ordinary (a INT)"
 
-# Use a valid local source so binding can finish before the execution access check.
-attach_sql="ATTACH TABLE attach_priv_db.attached 'fs:///tmp/1/2'"
+# Use a valid source so binding can finish before the execution access check.
+attach_sql="ATTACH TABLE attach_priv_db.attached 's3://testbucket/18_0020/1/2' ${S3_CONNECTION}"
 echo "CREATE and SUPER do not imply ATTACH TABLE"
 expect_error attach_priv_creator '\[1063\].*\[AttachTable\]' "$attach_sql"
 echo "Database ownership does not imply ATTACH TABLE"

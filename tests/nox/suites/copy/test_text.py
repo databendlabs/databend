@@ -1,16 +1,11 @@
 import pytest
 
+from ..utils import S3Dir
+
 from .copy_utils import unload_and_read_stage_text
 from .copy_utils import run_all
 
 
-def _quote_sql_string(value):
-    value = str(value)
-    return value.replace("'", "''")
-
-
-def _stage_fs_url(path):
-    return f"fs://{_quote_sql_string(path)}/"
 
 
 @pytest.mark.parametrize("type_name", ["tsv", "text"])
@@ -313,14 +308,14 @@ def test_text_trim_space_after_escape_decode(copy_env, tmp_path):
     conn = copy_env.conn
     stage_name = copy_env.uniq_name
     table_name = f"{stage_name}_t"
-    stage_dir = tmp_path / stage_name
-    stage_dir.mkdir()
-    path = stage_dir / "trim_escaped_space.txt"
+    stage_dir = S3Dir(tmp_path / stage_name, stage_name)
+    path = stage_dir.local / "trim_escaped_space.txt"
     path.write_bytes(b"abc\\ \n")
 
+    stage_dir.upload()
     conn.exec(
         f"create or replace stage {stage_name} "
-        f"url='{_stage_fs_url(stage_dir)}' "
+        f"url={stage_dir.location()} "
         "file_format=(type=text trim_space=true)"
     )
     conn.exec(f"create or replace table {table_name} (a string)")

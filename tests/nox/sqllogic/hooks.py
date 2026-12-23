@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -81,6 +82,31 @@ class DatabendConnection:
         self.connection.close()
 
 
+# The S3 server of the test deployments, see scripts/ci/ci-setup-minio.sh. The
+# query server has no local filesystem storage, so local data is uploaded to
+# `testbucket` before it is loaded.
+S3_ENDPOINT = os.environ.get("STORAGE_S3_ENDPOINT_URL", "http://127.0.0.1:9900")
+S3_CONNECTION = (
+    "CONNECTION = (ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin' "
+    f"ENDPOINT_URL = '{S3_ENDPOINT}')"
+)
+
+
+def upload_to_s3(local: Path, prefix: str) -> str:
+    """Syncs `local` to `s3://testbucket/<prefix>/` and returns that URL."""
+    url = f"s3://testbucket/{prefix}/"
+    env = dict(
+        os.environ,
+        AWS_ACCESS_KEY_ID="minioadmin",
+        AWS_SECRET_ACCESS_KEY="minioadmin",
+        AWS_EC2_METADATA_DISABLED="true",
+    )
+    subprocess.run(
+        ["aws", "--endpoint-url", S3_ENDPOINT, "s3", "sync", "--only-show-errors", str(local), url],
+        env=env,
+        check=True,
+    )
+    return url
 def data_is_loaded(connection: DatabendConnection, database: str, table: str) -> bool:
     if os.environ.get("DATABEND_SQLLOGICTEST_FORCE_LOAD", "0") != "0":
         return False
@@ -149,9 +175,9 @@ def prepare_tpch(connection: DatabendConnection) -> None:
     connection.execute(f"USE {database}")
     connection.execute_script((HOOK_DIR / "tpch.sql").read_text())
 
-    data_dir = generate_duckdb_data("tpch", 1)
+    data_url = upload_to_s3(generate_duckdb_data("tpch", 1), "sqllogic/tpch_1")
     connection.execute("DROP STAGE IF EXISTS s1")
-    connection.execute(f"CREATE STAGE s1 URL='fs://{data_dir}/'")
+    connection.execute(f"CREATE STAGE s1 URL='{data_url}' {S3_CONNECTION}")
     for table in TPCH_TABLES:
         print(table)
         connection.execute(
@@ -170,9 +196,9 @@ def prepare_tpcds(connection: DatabendConnection) -> None:
     connection.execute(f"CREATE OR REPLACE DATABASE {database}")
     connection.execute_script((HOOK_DIR / "tpcds.sql").read_text())
 
-    data_dir = generate_duckdb_data("tpcds", 1)
+    data_url = upload_to_s3(generate_duckdb_data("tpcds", 1), "sqllogic/tpcds_1")
     connection.execute("DROP STAGE IF EXISTS s1")
-    connection.execute(f"CREATE STAGE s1 URL='fs://{data_dir}/'")
+    connection.execute(f"CREATE STAGE s1 URL='{data_url}' {S3_CONNECTION}")
     for table in TPCDS_TABLES:
         print(table)
         connection.execute(
@@ -184,9 +210,6 @@ def prepare_tpcds(connection: DatabendConnection) -> None:
 
 
 def prepare_stage(connection: DatabendConnection) -> None:
-    storage = os.environ.get("TEST_STAGE_STORAGE", "fs")
-    if storage not in {"fs", "s3"}:
-        raise ValueError(f"unknown TEST_STAGE_STORAGE value: {storage}")
     dedup = os.environ.get("TEST_STAGE_DEDUP", "full_path")
     if dedup not in {"full_path", "sub_path"}:
         raise ValueError("TEST_STAGE_DEDUP must be 'full_path' or 'sub_path'")
@@ -194,7 +217,7 @@ def prepare_stage(connection: DatabendConnection) -> None:
     if size not in {"small", "large"}:
         raise ValueError("TEST_STAGE_SIZE must be 'small' or 'large'")
 
-    data_url = f"fs://{DATA_DIR.resolve()}/"
+    upload_to_s3(DATA_DIR, "data")
     connection.execute("DROP STAGE IF EXISTS data")
     connection.execute(
         "CREATE OR REPLACE CONNECTION my_conn_s3 STORAGE_TYPE = 's3' "
@@ -207,20 +230,10 @@ def prepare_stage(connection: DatabendConnection) -> None:
         "FILE_FORMAT = (TYPE = PARQUET)"
     )
     connection.execute(
-        f"CREATE OR REPLACE STAGE data_fs URL = '{data_url}' "
+        "CREATE OR REPLACE STAGE data URL = 's3://testbucket/data/' "
+        "CONNECTION = (CONNECTION_NAME = 'my_conn_s3') "
         "FILE_FORMAT = (TYPE = PARQUET)"
     )
-    if storage == "fs":
-        connection.execute(
-            f"CREATE OR REPLACE STAGE data URL = '{data_url}' "
-            "FILE_FORMAT = (TYPE = PARQUET)"
-        )
-    else:
-        connection.execute(
-            "CREATE OR REPLACE STAGE data URL = 's3://testbucket/data/' "
-            "CONNECTION = (CONNECTION_NAME = 'my_conn_s3') "
-            "FILE_FORMAT = (TYPE = PARQUET)"
-        )
 
     connection.execute("DROP TABLE IF EXISTS ontime")
     connection.execute_script((DATA_DIR / "ddl" / "ontime.sql").read_text())

@@ -53,12 +53,12 @@ c	CREATE TABLE c (
 ) ENGINE=FUSE CLUSTER BY (a, a % 3)
 <<<<
 >>>> 
-CREATE OR REPLACE TABLE test.d (a int not null) ENGINE=FUSE 'fs:///tmp/load/files/' CONNECTION=(access_key_id='1a2b3c' aws_secret_key='4x5y6z') CLUSTER BY (a, a % 3) COMPRESSION='lz4' STORAGE_FORMAT='parquet'
+CREATE OR REPLACE TABLE test.d (a int not null) ENGINE=FUSE 's3://testbucket/02_0001/load/files/' CONNECTION=(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='http://127.0.0.1:9900') CLUSTER BY (a, a % 3) COMPRESSION='lz4' STORAGE_FORMAT='parquet'
 
 >>>> SHOW CREATE TABLE test.d
 d	CREATE TABLE d (
   a INT NOT NULL
-) ENGINE=FUSE CLUSTER BY (a, a % 3) 'fs | root=/tmp/load/files/' 
+) ENGINE=FUSE CLUSTER BY (a, a % 3) 's3 | bucket=testbucket,root=/02_0001/load/files/,endpoint=http://127.0.0.1:9900,ak=mi***in,iam_role=' 
 <<<<
 >>>> SHOW CREATE TABLE test.c
 c	CREATE TABLE c (

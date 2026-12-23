@@ -5,9 +5,8 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # https://github.com/datafuselabs/databend/issues/15039
 
-rm -rf /tmp/00_0002_issue_15039
-mkdir -p /tmp/00_0002_issue_15039
-cat << EOF > /tmp/00_0002_issue_15039/i0.csv
+aws_s3 rm --recursive s3://testbucket/00_0002_issue_15039/
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0002_issue_15039/i0.csv
 1,1
 2,2
 EOF
@@ -16,7 +15,7 @@ stmt "drop table if exists ii"
 stmt "create table ii(a int, b int)"
 
 stmt "drop stage if exists s_ii"
-stmt "create stage s_ii url='fs:///tmp/00_0002_issue_15039/';"
+stmt "create stage s_ii url='s3://testbucket/00_0002_issue_15039/' ${S3_CONNECTION};"
 
 query "copy into ii from @s_ii file_format = (type = CSV) purge = true"
 
@@ -25,7 +24,7 @@ query "list @s_ii"
 stmt "select * from ii"
 
 # put file i0 into the stage again
-cat << EOF > /tmp/00_0002_issue_15039/i0.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0002_issue_15039/i0.csv
 1,1
 2,2
 EOF

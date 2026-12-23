@@ -16,7 +16,6 @@ use crate::Config;
 use crate::StorageConfig;
 use crate::config::AzblobStorageConfig;
 use crate::config::CosStorageConfig;
-use crate::config::FsStorageConfig;
 use crate::config::GcsStorageConfig;
 use crate::config::LogConfig;
 use crate::config::MetaConfig;
@@ -114,12 +113,6 @@ impl MetaConfig {
     }
 }
 
-impl FsStorageConfig {
-    fn mask_display(&self) -> Self {
-        self.clone()
-    }
-}
-
 impl GcsStorageConfig {
     fn mask_display(&self) -> Self {
         let mut masked_config = self.clone();
@@ -187,10 +180,6 @@ impl CosStorageConfig {
 impl StorageConfig {
     fn mask_display(&self) -> Self {
         match &self.typ.to_lowercase()[..] {
-            "fs" => Self {
-                fs: self.fs.mask_display(),
-                ..self.clone()
-            },
             "gcs" => Self {
                 gcs: self.gcs.mask_display(),
                 ..self.clone()

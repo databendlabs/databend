@@ -116,7 +116,11 @@ impl InnerConfig {
     ///
     /// This function is served for tests only.
     pub fn load_for_test() -> Result<Self> {
-        Config::load_with_config_file("")?.try_into()
+        let mut config = Config::load_with_config_file("")?;
+        if config.storage.typ.is_empty() {
+            config.storage.typ = "memory".to_string();
+        }
+        config.try_into()
     }
 
     /// The server memory limit in bytes: `max_server_memory_usage`, or when that is 0,

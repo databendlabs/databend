@@ -22,7 +22,7 @@ jobs:
   info:
     # Start only when a CI label is the one being added; other label changes
     # (e.g. hold-ci) must not relaunch release builds or benchmarks.
-    if: contains(fromJSON('["ci-cloud", "ci-benchmark", "ci-benchmark-cloud", "ci-benchmark-load", "ci-benchmark-local"]'), github.event.label.name)
+    if: contains(fromJSON('["ci-cloud", "ci-benchmark", "ci-benchmark-cloud", "ci-benchmark-load"]'), github.event.label.name)
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
@@ -44,8 +44,6 @@ jobs:
             echo "target=cloud" >> $GITHUB_OUTPUT
           elif ${{ contains(github.event.pull_request.labels.*.name, 'ci-benchmark-load') }}; then
             echo "target=load" >> $GITHUB_OUTPUT
-          elif ${{ contains(github.event.pull_request.labels.*.name, 'ci-benchmark-local') }}; then
-            echo "target=local" >> $GITHUB_OUTPUT
           fi
 
   build:

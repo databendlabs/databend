@@ -56,7 +56,7 @@ statement ok
 SET enable_experimental_table_ref = 1
 
 statement ok
-CREATE OR REPLACE STAGE stage_vacuum_all_complete URL = 'fs:///tmp/vacuum_all_complete/'
+CREATE OR REPLACE STAGE stage_vacuum_all_complete URL = 's3://testbucket/vacuum_all_complete/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 REMOVE @stage_vacuum_all_complete
@@ -65,7 +65,7 @@ REMOVE @stage_vacuum_all_complete
 # Case 1: Orphaned `_vb_v2/` sidecars reclaimed cleanly & idempotently
 # ----------------------------------------------------------------------
 statement ok
-CREATE TABLE t_vc (id INT, v VARIANT) 'fs:///tmp/vacuum_all_complete/t_vc/' storage_format = 'parquet' enable_virtual_column = true
+CREATE TABLE t_vc (id INT, v VARIANT) 's3://testbucket/vacuum_all_complete/t_vc/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 INSERT INTO t_vc VALUES (1, '{"a":1, "b":2}'), (2, '{"a":3, "b":4}')
@@ -139,7 +139,7 @@ CREATE TABLE t_idx (
     VECTOR INDEX idx_vec (emb) m = 10 ef_construct = 40 distance = 'cosine',
     SPATIAL INDEX idx_spa (geom),
     SPATIAL INDEX idx_spa2 (geom2)
-) 'fs:///tmp/vacuum_all_complete/t_idx/'
+) 's3://testbucket/vacuum_all_complete/t_idx/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 INSERT INTO t_idx VALUES
@@ -192,7 +192,7 @@ CREATE TABLE t_replace_idx (
     INVERTED INDEX idx_r_inv (body),
     VECTOR INDEX idx_r_vec (emb) m = 10 ef_construct = 40 distance = 'cosine',
     SPATIAL INDEX idx_r_spa (geom)
-) 'fs:///tmp/vacuum_all_complete/t_replace_idx/'
+) 's3://testbucket/vacuum_all_complete/t_replace_idx/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 INSERT INTO t_replace_idx VALUES
@@ -240,7 +240,7 @@ CREATE TABLE t_spatial_active (
     id INT,
     geom GEOMETRY,
     SPATIAL INDEX idx_geo (geom)
-) 'fs:///tmp/vacuum_all_complete/t_spatial_active/'
+) 's3://testbucket/vacuum_all_complete/t_spatial_active/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 INSERT INTO t_spatial_active VALUES (1, TO_GEOMETRY('POINT(10 10)')), (2, TO_GEOMETRY('POINT(11 11)'))
@@ -257,7 +257,7 @@ statement ok
 DELETE FROM t_spatial_active WHERE id <= 2
 
 statement ok
-CREATE TABLE t_stats (id INT, k INT) 'fs:///tmp/vacuum_all_complete/t_stats/'
+CREATE TABLE t_stats (id INT, k INT) 's3://testbucket/vacuum_all_complete/t_stats/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 INSERT INTO t_stats VALUES (1, 10), (2, 20)
@@ -341,7 +341,7 @@ CREATE TABLE t_ret (
     body VARCHAR,
     v VARIANT,
     INVERTED INDEX idx_ret (body)
-) 'fs:///tmp/vacuum_all_complete/t_ret/' storage_format = 'parquet' enable_virtual_column = true data_retention_period_in_hours = 24
+) 's3://testbucket/vacuum_all_complete/t_ret/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true data_retention_period_in_hours = 24
 
 statement ok
 INSERT INTO t_ret VALUES (1, 'keep retention token', '{"x":1}')

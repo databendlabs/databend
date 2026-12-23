@@ -34,14 +34,20 @@ fn missing_input_reports_error_and_exits_with_failure() -> std::io::Result<()> {
 }
 
 #[test]
-fn config_backed_fs_inspection_initializes_runtime_without_panicking() -> std::io::Result<()> {
+fn config_backed_s3_inspection_initializes_runtime_without_panicking() -> std::io::Result<()> {
+    let mock_s3 = databend_query::test_kits::MockS3::instance();
     let dir = tempfile::tempdir()?;
     let config_path = dir.path().join("query.toml");
     std::fs::write(
         &config_path,
         format!(
-            "[storage]\ntype = \"fs\"\nallow_insecure = true\n[storage.fs]\ndata_path = {:?}\n",
-            dir.path().to_string_lossy()
+            "[storage]\ntype = \"s3\"\nallow_insecure = true\n[storage.s3]\nendpoint_url = {:?}\nbucket = {:?}\nregion = {:?}\naccess_key_id = {:?}\nsecret_access_key = {:?}\nroot = {:?}\n",
+            mock_s3.endpoint_url(),
+            databend_query::test_kits::MOCK_S3_BUCKET,
+            databend_query::test_kits::MOCK_S3_REGION,
+            databend_query::test_kits::MOCK_S3_ACCESS_KEY_ID,
+            databend_query::test_kits::MOCK_S3_SECRET_ACCESS_KEY,
+            databend_query::test_kits::MockS3::unique_root(),
         ),
     )?;
 

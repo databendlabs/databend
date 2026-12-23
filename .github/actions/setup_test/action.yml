@@ -63,6 +63,10 @@ runs:
         docker ps -a
         docker images
 
+    # The test deployments keep their data on this S3 server, see
+    # scripts/ci/deploy/config.
+    - uses: ./.github/actions/setup_minio
+
     - name: setup env
       shell: bash
       run: |
