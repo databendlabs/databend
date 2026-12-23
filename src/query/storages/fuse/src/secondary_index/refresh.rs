@@ -16,6 +16,7 @@
 //! table snapshot, and commit the index rows and the new directory in one snapshot.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_catalog::catalog::Catalog;
@@ -24,6 +25,7 @@ use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableField;
@@ -40,6 +42,8 @@ use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
+use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -213,6 +217,59 @@ pub async fn bound_index_tables(ctx: &dyn TableContext, base: &FuseTable) -> Vec
 pub struct IndexBlock {
     pub block_id: Uuid,
     pub meta: Arc<BlockMeta>,
+}
+
+/// The parts of `meta` that reading the chunk of the column `column_id` needs. A refresh
+/// holds the meta of each block it indexes until it builds the index rows: of a table of many
+/// columns, the statistics and chunks of the other columns would take most of that memory.
+fn index_read_meta(meta: &BlockMeta, column_id: ColumnId) -> BlockMeta {
+    let chunk_of = |metas: &HashMap<ColumnId, ColumnMeta>| {
+        metas
+            .get(&column_id)
+            .map(|chunk| HashMap::from([(column_id, chunk.clone())]))
+            .unwrap_or_default()
+    };
+    // A split block keeps its groups, so it is read as one; only a group with the
+    // column has a chunk to read.
+    let column_groups = meta
+        .column_groups
+        .iter()
+        .map(|group| ColumnGroupFileMeta {
+            location: group.location.clone(),
+            file_size: group.file_size,
+            leaf_column_metas: chunk_of(&group.leaf_column_metas),
+            bloom: None,
+            compression: group.compression,
+        })
+        .collect();
+    BlockMeta {
+        row_count: meta.row_count,
+        block_size: meta.block_size,
+        file_size: meta.file_size,
+        col_stats: HashMap::new(),
+        col_metas: chunk_of(&meta.col_metas),
+        cluster_stats: None,
+        partition_stats: None,
+        location: meta.location.clone(),
+        bloom_filter_index_location: None,
+        bloom_filter_index_size: 0,
+        inverted_index_size: None,
+        inverted_index_metas: None,
+        ngram_filter_index_size: None,
+        vector_index_size: None,
+        vector_index_location: None,
+        vector_index_metas: None,
+        spatial_index_size: None,
+        spatial_index_location: None,
+        spatial_stats: None,
+        vector_stats: None,
+        packed_vector_stats: None,
+        virtual_block_meta: None,
+        virtual_path_statistics: None,
+        column_groups,
+        compression: meta.compression,
+        create_on: meta.create_on,
+    }
 }
 
 /// What an attempt found: nothing to commit, or a written directory and the blocks of the
@@ -471,7 +528,8 @@ impl SecondaryIndexRefresh {
         })
     }
 
-    /// `(block_id, new segment_idx, meta)` of every block of `segments`, sorted by block ID.
+    /// `(block_id, new segment_idx, meta)` of every block of `segments`, sorted by block ID,
+    /// each meta cut to the indexed column (see [`index_read_meta`]).
     ///
     /// The block ID is the UUID of the file the indexed column is stored in, which a partial
     /// update of other columns does not change; of the block itself if it does not store the
@@ -510,7 +568,11 @@ impl SecondaryIndexRefresh {
                             base.get_table_info().name
                         )));
                     };
-                    blocks.push((block_id, segment_idx, meta.clone()));
+                    blocks.push((
+                        block_id,
+                        segment_idx,
+                        Arc::new(index_read_meta(&meta, column_id)),
+                    ));
                 }
             }
         }
@@ -678,5 +740,82 @@ impl SecondaryIndexRefresh {
                 hidden.get_table_info().desc
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::types::NumberScalar;
+    use databend_storages_common_table_meta::meta::ColumnStatistics;
+    use databend_storages_common_table_meta::meta::Compression;
+    use databend_storages_common_table_meta::meta::SingleColumnMeta;
+
+    use super::*;
+
+    fn chunk(offset: u64) -> ColumnMeta {
+        ColumnMeta::Parquet(SingleColumnMeta::new(offset, 10, 100))
+    }
+
+    fn block(col_metas: HashMap<ColumnId, ColumnMeta>) -> BlockMeta {
+        let stats = (0..3)
+            .map(|id| {
+                let value = Scalar::Number(NumberScalar::Int32(1));
+                (id, ColumnStatistics::new(value.clone(), value, 0, 4, None))
+            })
+            .collect();
+        BlockMeta::new(
+            100,
+            400,
+            300,
+            stats,
+            col_metas,
+            None,
+            ("1/2/_b/a.parquet".to_string(), 0),
+            Some(("1/2/_i_b_v2/a.parquet".to_string(), 0)),
+            10,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Compression::Zstd,
+            None,
+        )
+    }
+
+    #[test]
+    fn test_index_read_meta_keeps_the_indexed_chunk() {
+        let meta = block((0..3).map(|id| (id, chunk(id as u64 * 10))).collect());
+        let slim = index_read_meta(&meta, 1);
+        assert!(slim.col_stats.is_empty());
+        assert_eq!(slim.col_metas.len(), 1);
+        assert_eq!(slim.column_meta(&1), meta.column_meta(&1));
+        assert_eq!(slim.row_count, meta.row_count);
+        assert_eq!(slim.location, meta.location);
+        assert_eq!(slim.bloom_filter_index_location, None);
+
+        // A split block: the chunk is in the second group, which stays where it is.
+        let mut meta = block(HashMap::new());
+        meta.column_groups = (0..2)
+            .map(|group| ColumnGroupFileMeta {
+                location: (format!("1/2/_b/g{group}.parquet"), 0),
+                file_size: 30,
+                leaf_column_metas: HashMap::from([(group, chunk(0)), (group + 2, chunk(10))]),
+                bloom: None,
+                compression: Compression::Zstd,
+            })
+            .collect();
+        let slim = index_read_meta(&meta, 1);
+        assert!(slim.is_split());
+        let chunk = slim.column_chunk(&1).unwrap();
+        assert_eq!(chunk.location, "1/2/_b/g1.parquet");
+        let files = slim.data_files();
+        assert_eq!(files.len(), 2);
+        assert!(files[0].col_metas.is_empty());
+        assert_eq!(files[1].col_metas.len(), 1);
+        assert!(slim.column_chunk(&3).is_none());
     }
 }

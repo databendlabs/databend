@@ -23,17 +23,23 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_meta_app::schema::SecondaryIndexBinding;
 use databend_common_meta_app::schema::TableMeta;
 use databend_common_storages_fuse::FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER;
 use databend_common_storages_fuse::FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS;
 use databend_common_storages_fuse::FUSE_OPT_KEY_RECLUSTER_DEPTH;
+use databend_common_storages_fuse::FUSE_OPT_KEY_ROW_PER_BLOCK;
+use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::set_backoff;
 use databend_common_storages_fuse::secondary_index::RefreshPlan;
 use databend_common_storages_fuse::secondary_index::SecondaryIndexRefresh;
+use databend_common_storages_fuse::secondary_index::bind_index_table_by_id;
+use databend_common_storages_fuse::segment_zone_map::RefreshOutcome;
 use databend_storages_common_session::TxnTableHook;
 use databend_storages_common_table_meta::table::FUSE_ENGINE;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
 use log::info;
+use log::warn;
 
 use crate::interpreters::common::table_maintenance::execute_pipeline;
 use crate::interpreters::hook::compact_hook::compact_after_write_enabled;
@@ -42,6 +48,7 @@ use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextSession;
+use crate::sessions::TableContextSettings;
 
 /// Snapshots of the hidden table are kept for an hour, whatever the base table keeps.
 const INDEX_TABLE_RETENTION_HOURS: &str = "1";
@@ -51,6 +58,11 @@ const INDEX_TABLE_RETENTION_HOURS: &str = "1";
 /// overlapping sorted run, as a daily refresh adds, wait to be merged with the next one,
 /// instead of rewriting the blocks it overlaps after every refresh.
 const INDEX_TABLE_RECLUSTER_DEPTH: &str = "2";
+/// The rows of a block of the hidden table. A lookup reads and decodes each hidden block
+/// that holds a matching key whole, before it reads the base table: a quarter of Fuse's
+/// default of 1,000,000 rows cuts what a key not cached yet costs by as much, and a large
+/// hidden table still has fewer blocks than its base table.
+const INDEX_TABLE_ROWS_PER_BLOCK: &str = "262144";
 
 /// The hidden table of a SECONDARY index on column `column_id` of a table with `base` meta:
 /// a Fuse table in the same database and storage, of the index key, of the type of the
@@ -73,6 +85,7 @@ pub fn secondary_index_table_meta(base: &TableMeta, column_id: ColumnId) -> Resu
         ),
         (FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER, "1"),
         (FUSE_OPT_KEY_RECLUSTER_DEPTH, INDEX_TABLE_RECLUSTER_DEPTH),
+        (FUSE_OPT_KEY_ROW_PER_BLOCK, INDEX_TABLE_ROWS_PER_BLOCK),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -134,6 +147,7 @@ pub async fn refresh_secondary_index(
             .txn_mgr()
             .lock()
             .buffered_snapshot_location(hidden.ident.table_id);
+        let wrote = written.is_some();
         match refresh.commit(ctx.clone(), directory, written).await {
             Ok(()) => {}
             Err(e) if e.code() == ErrorCode::TABLE_VERSION_MISMATCHED => {
@@ -177,6 +191,50 @@ pub async fn refresh_secondary_index(
                 .await;
             }
         }
+        if wrote {
+            refresh_index_zone_map(ctx, base.catalog(), database, &refresh.binding()).await;
+        }
         return Ok(refreshed);
+    }
+}
+
+/// Brings the segment zone map of the hidden table of the SECONDARY index `binding` up to the
+/// segments a refresh wrote, unless it has one segment, which the zone map cannot prune.
+/// Otherwise only a recluster round refreshes it, and a refresh whose sorted runs need no
+/// recluster would leave every lookup reading all the segments of the hidden table. Failures
+/// do not fail the refresh.
+async fn refresh_index_zone_map(
+    ctx: &Arc<QueryContext>,
+    catalog: &str,
+    database: &str,
+    binding: &SecondaryIndexBinding,
+) {
+    let result = async {
+        if !ctx.get_settings().get_enable_segment_zone_map()? {
+            return Ok(RefreshOutcome::Skipped);
+        }
+        let table = bind_index_table_by_id(ctx.as_ref(), catalog, database, binding).await?;
+        let hidden = FuseTable::try_from_table(table.as_ref())?;
+        let segments = hidden
+            .read_table_snapshot()
+            .await?
+            .map_or(0, |snapshot| snapshot.segments.len());
+        if segments <= 1 {
+            return Ok(RefreshOutcome::Skipped);
+        }
+        // Every query that uses the index reads the hidden table: each full segment counts.
+        hidden.refresh_segment_zone_map(ctx.clone(), 0).await
+    }
+    .await;
+    match result {
+        Ok(RefreshOutcome::Skipped) => {}
+        Ok(outcome) => info!(
+            "segment zone map of the index table of SECONDARY index {} refreshed: {outcome:?}",
+            binding.index_name
+        ),
+        Err(e) => warn!(
+            "failed to refresh the segment zone map of the index table of SECONDARY index {}: {e}",
+            binding.index_name
+        ),
     }
 }

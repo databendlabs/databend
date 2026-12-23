@@ -271,7 +271,17 @@ async fn compact_table(
                 // Spill is disabled to keep this synchronous hook fast (spilling adds
                 // disk IO). Admission must then keep tasks inside the memory budget.
                 // TODO: remove once the async hook is enabled.
-                ctx.set_enable_sort_spill(false);
+                // The hidden table of a SECONDARY index is reclustered FINAL over all of
+                // its segments, which merges whole sorted runs: it keeps the spill of the
+                // session, so a large table does not run out of memory.
+                let secondary_index = compact_target.secondary_index.is_some();
+                if !secondary_index {
+                    ctx.set_enable_sort_spill(false);
+                }
+                let limit = match secondary_index {
+                    true => None,
+                    false => Some(settings.get_auto_compaction_segments_limit()? as usize),
+                };
                 let recluster = ReclusterPlan {
                     catalog: compact_target.catalog.clone(),
                     database: compact_target.database.clone(),
@@ -279,14 +289,14 @@ async fn compact_table(
                     target,
                     expected_table_id: Some(compact_target.table_id),
                     secondary_index: compact_target.secondary_index.clone(),
-                    limit: Some(settings.get_auto_compaction_segments_limit()? as usize),
+                    limit,
                     selection: None,
                     // A refresh adds a sorted run over the key range of the hidden table of
                     // a SECONDARY index, and its blocks are full: one round of a recluster,
                     // around one overlap, leaves the rest for a refresh that may not come.
                     // A FINAL recluster passes over the table once, round by round, each
                     // within the memory budget, until the overlap is within its depth.
-                    is_final: compact_target.secondary_index.is_some(),
+                    is_final: secondary_index,
                 };
                 let allow_segment_claims = lock_opt != LockTableOption::NoLock;
                 let recluster_interpreter = ReclusterTableInterpreter::try_create(

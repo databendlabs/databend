@@ -53,6 +53,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::try_extract_uuid_str_from_path;
 pub use prune::KeptBlock;
 pub use prune::SecondaryIndexPruner;
+pub use prune::SegmentCoverage;
 pub use prune::pin_secondary_indexes;
 pub use prune::prune_cache_key;
 pub use refresh::IndexBlock;

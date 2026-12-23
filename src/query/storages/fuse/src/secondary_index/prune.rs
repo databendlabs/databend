@@ -277,14 +277,27 @@ impl SecondaryIndexPruner {
 
     /// Whether the segment at `location` may hold a block to keep. Reads no segment metadata.
     pub async fn keep_segment(&self, pruning_ctx: &PruningContext, location: &str) -> Result<bool> {
+        Ok(self.segment_coverage(pruning_ctx, location).await? != SegmentCoverage::Missed)
+    }
+
+    /// What the indexes tell about the segment at `location`, reading no segment metadata:
+    /// `Missed` if one drops it, else `Hit` if one covers it, else `Uncovered`.
+    pub async fn segment_coverage(
+        &self,
+        pruning_ctx: &PruningContext,
+        location: &str,
+    ) -> Result<SegmentCoverage> {
+        let mut result = SegmentCoverage::Uncovered;
         for index in &self.indexes {
             if let Some(coverage) = index.coverage(pruning_ctx).await? {
-                if coverage.segment(location) == SegmentCoverage::Missed {
-                    return Ok(false);
+                match coverage.segment(location) {
+                    SegmentCoverage::Missed => return Ok(SegmentCoverage::Missed),
+                    SegmentCoverage::Hit => result = SegmentCoverage::Hit,
+                    SegmentCoverage::Uncovered => {}
                 }
             }
         }
-        Ok(true)
+        Ok(result)
     }
 
     /// The blocks of the segment at `location` to keep, in order, of `blocks`, each
@@ -354,8 +367,9 @@ struct Coverage {
     blocks: Arc<BlocksReader>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum SegmentCoverage {
+/// What a SECONDARY index tells about a segment of the base table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentCoverage {
     /// Covered, with a hit in it: of its blocks, the hits are kept.
     Hit,
     /// Covered, without a hit: dropped.
@@ -701,7 +715,15 @@ async fn hidden_segments(
     )
     .await;
     match pruned {
-        Ok(kept) => Ok(kept),
+        Ok(kept) => {
+            info!(
+                "segment zone map of index table {}: {} to {} segments",
+                hidden.get_table_info().desc,
+                segments.len(),
+                kept.len()
+            );
+            Ok(kept)
+        }
         Err(e) => {
             check_pruning_aborted(ctx.as_ref())?;
             warn!(

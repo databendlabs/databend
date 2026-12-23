@@ -128,6 +128,7 @@ use crate::pruning_pipeline::SyncBlockPruneTransform;
 use crate::pruning_pipeline::TopNPruneTransform;
 use crate::pruning_pipeline::VectorIndexPruneTransform;
 use crate::secondary_index::SecondaryIndexPruner;
+use crate::secondary_index::SegmentCoverage;
 use crate::secondary_index::pin_secondary_indexes;
 use crate::secondary_index::prune_cache_key as secondary_index_prune_cache_key;
 use crate::segment_format_from_location;
@@ -179,13 +180,13 @@ impl SnapshotReadInfo {
         self.segment_locations.len()
     }
 
-    fn into_pruning_segments(self) -> Vec<SegmentLocation> {
-        let snapshot_loc = Some(self.snapshot_location);
+    fn pruning_segments(&self) -> Vec<SegmentLocation> {
+        let snapshot_loc = Some(self.snapshot_location.clone());
         self.segment_locations
-            .into_iter()
+            .iter()
             .map(|(segment_idx, location)| SegmentLocation {
-                segment_idx,
-                location,
+                segment_idx: *segment_idx,
+                location: location.clone(),
                 snapshot_loc: snapshot_loc.clone(),
             })
             .collect()
@@ -246,7 +247,10 @@ fn vector_prune_settings(
 ///   out: it differs per query, and functions that read it are
 ///   non-deterministic, so their push-downs are not cached;
 /// - the settings that change vector index pruning (`vector_prune_settings`);
-/// - the snapshots of the SECONDARY indexes pruning with, which a refresh changes.
+/// - the snapshots of the SECONDARY indexes pruning with, which a refresh changes;
+/// - whether the result is of a whole scan, pruned where it is planned, or of the lazy
+///   segments of one node, whose statistics cover only them: both may prune the same
+///   segments.
 ///
 /// Returns `None` (do not cache) for a non-deterministic push-down, or if the
 /// push-down cannot be serialized.
@@ -256,6 +260,7 @@ fn deterministic_prune_cache_key(
     push_downs: &PushDownInfo,
     vector_settings: Option<VectorPruneSettings>,
     secondary_index_tables: &[TableInfo],
+    whole_scan: bool,
 ) -> Option<String> {
     if !push_downs.is_deterministic {
         return None;
@@ -291,11 +296,60 @@ fn deterministic_prune_cache_key(
         func_ctx.as_bytes(),
         vector_settings.as_bytes(),
         secondary_indexes.as_bytes(),
+        &[u8::from(whole_scan)],
     ] {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part);
     }
     Some(format!("{:x}", hasher.finalize()))
+}
+
+/// The most segments the SECONDARY indexes of a scan may leave for it to be pruned on the
+/// node that plans it, instead of on every node. Of a segment an index hits, only the blocks
+/// it names are kept, without reading their Bloom filters of the indexed column, so pruning
+/// it costs about its segment file.
+const MAX_LOCAL_SECONDARY_INDEX_SEGMENTS: usize = 256;
+/// The most segments per node no index covers for a scan to be pruned on the node that plans
+/// it: all their blocks go through the other pruners, as the blocks of a table without index.
+const MAX_LOCAL_UNCOVERED_SEGMENTS_PER_NODE: usize = 4;
+
+/// Drops from `segments` those the SECONDARY indexes of `pruner` drop, loading them. Returns
+/// whether the scan is to be pruned on this node, by `pruner`, rather than on each of
+/// `nodes_num` nodes.
+async fn prune_segments_by_secondary_indexes(
+    pruner: &FusePruner,
+    segments: &mut Vec<(usize, Location)>,
+    nodes_num: usize,
+) -> Result<bool> {
+    let pruning_ctx = &pruner.pruning_ctx;
+    let Some(indexes) = &pruning_ctx.secondary_index_pruner else {
+        return Ok(false);
+    };
+    let start = Instant::now();
+    let before = segments.len();
+    let mut uncovered = 0;
+    let mut kept = Vec::with_capacity(before);
+    for (segment_idx, location) in std::mem::take(segments) {
+        pruning_ctx.check_aborting()?;
+        match indexes.segment_coverage(pruning_ctx, &location.0).await? {
+            SegmentCoverage::Missed => {}
+            SegmentCoverage::Hit => kept.push((segment_idx, location)),
+            SegmentCoverage::Uncovered => {
+                uncovered += 1;
+                kept.push((segment_idx, location));
+            }
+        }
+    }
+    let local = kept.len() <= MAX_LOCAL_SECONDARY_INDEX_SEGMENTS
+        && uncovered <= nodes_num * MAX_LOCAL_UNCOVERED_SEGMENTS_PER_NODE;
+    info!(
+        "SECONDARY indexes keep {} of {before} segments, {uncovered} not covered, cost {:?}: pruned on {}",
+        kept.len(),
+        start.elapsed(),
+        if local { "this node" } else { "every node" },
+    );
+    *segments = kept;
+    Ok(local)
 }
 
 impl FuseTable {
@@ -443,10 +497,49 @@ impl FuseTable {
                     nodes_num = cluster.nodes.len();
                 }
 
-                if pruning_mode == ReadPartitionsPruningMode::Normal
+                let mut distribute = pruning_mode == ReadPartitionsPruningMode::Normal
                     && (self.is_column_oriented()
-                        || (segment_len > nodes_num && distributed_pruning))
-                {
+                        || (segment_len > nodes_num && distributed_pruning));
+                // Every node that prunes lazy segments would load the SECONDARY indexes of the
+                // scan again: they prune the segments here, once, and a scan they leave few
+                // segments to is pruned here, its blocks shuffled to the nodes.
+                let mut pruner = None;
+                if distribute && !secondary_index_tables.is_empty() {
+                    let cache_key = self.snapshot_prune_cache_key(
+                        &ctx,
+                        &push_downs,
+                        pruning_mode,
+                        &read_info.pruning_segments(),
+                        &secondary_index_tables,
+                    )?;
+                    if let Some((mut statistics, partitions)) = Self::check_prune_cache(&cache_key)
+                    {
+                        info!("Retrieved snapshot block pruning result from cache");
+                        if let Some(pruning) = zone_map_pruning {
+                            pruning.record(&mut statistics.pruning_stats);
+                        }
+                        return Ok((statistics, partitions, None));
+                    }
+                    let loaded = self.build_fuse_pruner(
+                        ctx.clone(),
+                        push_downs.clone(),
+                        self.schema_with_stream(),
+                        self.operator.clone(),
+                        &secondary_index_tables,
+                    )?;
+                    let mut kept = read_info.segment_locations.clone();
+                    if prune_segments_by_secondary_indexes(&loaded, &mut kept, nodes_num).await? {
+                        // Pruned with the segments it dropped, which cost nothing, so that
+                        // the result is cached under the key checked above.
+                        distribute = false;
+                        pruner = Some(loaded);
+                    } else {
+                        read_info.segment_locations = kept;
+                    }
+                }
+
+                if distribute {
+                    let segment_len = read_info.segment_count();
                     let snapshot_location = read_info.snapshot_location;
                     let mut segments = Vec::with_capacity(read_info.segment_locations.len());
                     for (idx, segment_location) in read_info.segment_locations.into_iter() {
@@ -475,10 +568,10 @@ impl FuseTable {
 
                 let table_schema = self.schema_with_stream();
                 let summary = read_info.block_count;
-                let segments_location = read_info.into_pruning_segments();
+                let segments_location = read_info.pruning_segments();
 
                 let (mut statistics, partitions, reusable) = self
-                    .prune_snapshot_blocks(
+                    .prune_snapshot_blocks_with(
                         ctx.clone(),
                         push_downs.clone(),
                         table_schema,
@@ -487,6 +580,7 @@ impl FuseTable {
                         pruning_mode,
                         reusable_pruned_metas,
                         secondary_index_tables,
+                        pruner,
                     )
                     .await?;
                 if let Some(pruning) = zone_map_pruning {
@@ -550,6 +644,7 @@ impl FuseTable {
                 push_downs,
                 vector_prune_settings(&ctx, push_downs)?,
                 &plan.statistics.secondary_index_tables,
+                false,
             ),
             _ => None,
         };
@@ -647,6 +742,61 @@ impl FuseTable {
         reusable_pruned_metas: Option<ReusablePrunedMetas>,
         secondary_index_tables: Vec<TableInfo>,
     ) -> Result<(PartStatistics, Partitions, Option<ReusablePrunedMetas>)> {
+        self.prune_snapshot_blocks_with(
+            ctx,
+            push_downs,
+            table_schema,
+            segments_location,
+            summary,
+            pruning_mode,
+            reusable_pruned_metas,
+            secondary_index_tables,
+            None,
+        )
+        .await
+    }
+
+    /// The key of the pruning result of `segments_location` in the prune cache, if it may
+    /// be cached.
+    fn snapshot_prune_cache_key(
+        &self,
+        ctx: &Arc<dyn TableContext>,
+        push_downs: &Option<PushDownInfo>,
+        pruning_mode: ReadPartitionsPruningMode,
+        segments_location: &[SegmentLocation],
+        secondary_index_tables: &[TableInfo],
+    ) -> Result<Option<String>> {
+        match push_downs {
+            Some(push_downs) if enable_prune_cache_for_query(ctx)? => {
+                let mut push_downs = push_downs.clone();
+                push_downs.read_partitions_pruning_mode = pruning_mode;
+                Ok(deterministic_prune_cache_key(
+                    &ctx.get_function_context()?,
+                    segments_location,
+                    &push_downs,
+                    vector_prune_settings(ctx, &push_downs)?,
+                    secondary_index_tables,
+                    true,
+                ))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::prune_snapshot_blocks`] with `pruner`, of the same scan, if one is built.
+    #[allow(clippy::too_many_arguments)]
+    async fn prune_snapshot_blocks_with(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        push_downs: Option<PushDownInfo>,
+        table_schema: TableSchemaRef,
+        segments_location: Vec<SegmentLocation>,
+        summary: usize,
+        pruning_mode: ReadPartitionsPruningMode,
+        reusable_pruned_metas: Option<ReusablePrunedMetas>,
+        secondary_index_tables: Vec<TableInfo>,
+        pruner: Option<FusePruner>,
+    ) -> Result<(PartStatistics, Partitions, Option<ReusablePrunedMetas>)> {
         let num_segments_to_prune = segments_location.len();
         let start = Instant::now();
         info!(
@@ -658,20 +808,13 @@ impl FuseTable {
         let dal = self.operator.clone();
 
         let enable_prune_cache = enable_prune_cache_for_query(&ctx)?;
-        let derterministic_cache_key = match &push_downs {
-            Some(push_downs) if enable_prune_cache => {
-                let mut push_downs = push_downs.clone();
-                push_downs.read_partitions_pruning_mode = pruning_mode;
-                deterministic_prune_cache_key(
-                    &ctx.get_function_context()?,
-                    &segments_location,
-                    &push_downs,
-                    vector_prune_settings(&ctx, &push_downs)?,
-                    &secondary_index_tables,
-                )
-            }
-            _ => None,
-        };
+        let derterministic_cache_key = self.snapshot_prune_cache_key(
+            &ctx,
+            &push_downs,
+            pruning_mode,
+            &segments_location,
+            &secondary_index_tables,
+        )?;
         if enable_prune_cache
             && let Some(cached_result) = Self::check_prune_cache(&derterministic_cache_key)
         {
@@ -679,13 +822,16 @@ impl FuseTable {
             return Ok((cached_result.0, cached_result.1, None));
         }
 
-        let mut pruner = self.build_fuse_pruner(
-            ctx.clone(),
-            push_downs.clone(),
-            table_schema.clone(),
-            dal.clone(),
-            &secondary_index_tables,
-        )?;
+        let mut pruner = match pruner {
+            Some(pruner) => pruner,
+            None => self.build_fuse_pruner(
+                ctx.clone(),
+                push_downs.clone(),
+                table_schema.clone(),
+                dal.clone(),
+                &secondary_index_tables,
+            )?,
+        };
 
         let current_segment_locations = segments_location.clone();
         let reusable_pruned_metas =
@@ -1918,7 +2064,20 @@ mod tests {
 
     fn cache_key(func_ctx: &FunctionContext, push_downs: &PushDownInfo) -> String {
         let segments = vec![segment_location(0, "segment-a", "snapshot-a")];
-        deterministic_prune_cache_key(func_ctx, &segments, push_downs, None, &[]).unwrap()
+        deterministic_prune_cache_key(func_ctx, &segments, push_downs, None, &[], true).unwrap()
+    }
+
+    // A whole scan and the lazy segments of one node may prune the same segments, and
+    // must not share a result: the statistics of a node cover only its segments.
+    #[test]
+    fn test_prune_cache_key_tells_whole_scans_from_lazy_segments() {
+        let func_ctx = FunctionContext::default();
+        let push_downs = float_filter_push_downs(0.0);
+        let segments = vec![segment_location(0, "segment-a", "snapshot-a")];
+        let key = |whole_scan| {
+            deterministic_prune_cache_key(&func_ctx, &segments, &push_downs, None, &[], whole_scan)
+        };
+        assert_ne!(key(true), key(false));
     }
 
     // Regression test for https://github.com/databendlabs/databend/issues/20774:
@@ -1974,7 +2133,8 @@ mod tests {
                 &segments,
                 &push_downs,
                 None,
-                &[]
+                &[],
+                true
             )
             .is_none()
         );
