@@ -16,7 +16,6 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Expr;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -381,22 +380,6 @@ where A: TypeCheckAdapter
             grouping_aliases,
             udaf_scripts,
             lambda_params: env.lambda_params.clone(),
-        })
-    }
-
-    /// `ClauseScope::script_value` where the expression being bound is written.
-    pub(super) fn script_value_here(
-        &self,
-        column: &ColumnRef,
-        lambda_params: &[Vec<String>],
-        hide_aliases: bool,
-    ) -> Result<Option<Expr>> {
-        if matches!(self.scope.kind, ScopeKind::Definition(_)) {
-            return Ok(None);
-        }
-        let env = self.name_env_here();
-        self.with_clause_scope(&env, &HashSet::new(), |scope| {
-            scope.script_value(column, lambda_params, hide_aliases)
         })
     }
 

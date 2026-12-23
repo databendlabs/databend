@@ -116,6 +116,7 @@ impl<'a> CoreExprArena<'a> {
             aggregate_function_registry,
             name_resolution_ctx: name_resolution_ctx.clone(),
             script_var_ref_calls: Vec::new(),
+            script_var_values: HashMap::new(),
         }
     }
 

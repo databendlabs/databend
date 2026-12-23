@@ -154,6 +154,10 @@ impl DefinitionScope {
             .map(|name| &name.value)
     }
 
+    pub(crate) fn has_script_var_refs(&self) -> bool {
+        self.script_var_refs.is_some()
+    }
+
     /// Replace script variable references with their values where SQL expects a literal.
     pub(crate) fn read_literal_script_var_refs(&self, stmt: &mut Statement) {
         if self.script_var_refs.is_some() {

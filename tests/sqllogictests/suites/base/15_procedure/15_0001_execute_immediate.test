@@ -751,6 +751,23 @@ statement ok
 DROP FUNCTION f_script_subquery;
 
 statement ok
+CREATE OR REPLACE FUNCTION f_script_having AS (a) -> sum(1) + a;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT count(*) AS x FROM numbers(3) HAVING f_script_having(sum(x)) = 303);
+    RETURN y;
+END;
+$$;
+----
+3
+
+statement ok
+DROP FUNCTION f_script_having;
+
+statement ok
 CREATE OR REPLACE FUNCTION f_script_sum AS (a) -> sum(a);
 
 statement ok

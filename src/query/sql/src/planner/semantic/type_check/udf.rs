@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,8 +28,6 @@ use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::LambdaArgument;
 use databend_common_ast::ast::Query;
-use databend_common_ast::ast::SelectTarget;
-use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UriLocation;
 use databend_common_ast::parser::Dialect;
@@ -803,7 +802,7 @@ where A: super::TypeCheckAdapter
             return Err(aggregate_in_definition(kind).set_span(span));
         }
         if let Some(body) = aggregating_body {
-            return self.resolve_aggregating_sql_udf(span, udf, body, ast_args);
+            return self.resolve_aggregating_sql_udf(span, udf, body, arena, ast_args);
         }
 
         let is_udaf = matches!(&udf.definition, UDFDefinition::UDAFScript(_));
@@ -895,6 +894,7 @@ where A: super::TypeCheckAdapter
         span: Span,
         udf: UserDefinedFunction,
         body: Expr,
+        arena: &CoreExprArena<'_>,
         args: &[Expr],
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         let (parameters, return_type): (Vec<(String, Option<TypeName>)>, _) = match &udf.definition
@@ -931,15 +931,7 @@ where A: super::TypeCheckAdapter
             .into_iter()
             .zip(args)
             .map(|((name, target_type), arg)| {
-                let mut arg = arg.clone();
-                arg.walk_mut(&mut CallerScriptVarRefs {
-                    script_value: |column: &ColumnRef, lambda_params: &[Vec<String>], hide| {
-                        self.script_value_here(column, lambda_params, hide)
-                    },
-                    name_resolution_ctx: self.object_names(),
-                    lambda_params: Vec::new(),
-                    in_subquery: false,
-                })?;
+                let arg = arena.substitute_script_var_refs(arg)?;
                 let arg = match target_type {
                     Some(target_type) => Expr::Cast {
                         span: arg.span(),
@@ -1669,98 +1661,53 @@ impl SqlUdfParameterSubstitution<'_> {
     }
 }
 
-/// Resolves script variable references of a UDF argument at the call site,
-/// before the argument moves into the body, whose scopes name other things.
-struct CallerScriptVarRefs<'a, F> {
-    script_value: F,
-    name_resolution_ctx: &'a NameResolutionContext,
-    lambda_params: Vec<Vec<String>>,
-    in_subquery: bool,
+impl CoreExprArena<'_> {
+    fn substitute_script_var_refs(&self, arg: &Expr) -> Result<Expr> {
+        let mut result = arg.clone();
+        if !self.script_var_values.is_empty() {
+            let mut substitutions = ScriptVarSubstitutions {
+                values: &self.script_var_values,
+                replacements: VecDeque::new(),
+            };
+            arg.walk(&mut substitutions)?;
+            result.walk_mut(&mut substitutions)?;
+            debug_assert!(substitutions.replacements.is_empty());
+        }
+        Ok(result)
+    }
 }
 
-impl<F> AstVisitorMut for CallerScriptVarRefs<'_, F>
-where F: Fn(&ColumnRef, &[Vec<String>], bool) -> Result<Option<Expr>>
-{
+// Collect by AST identity before cloning; apply in the same traversal order.
+struct ScriptVarSubstitutions<'a> {
+    values: &'a HashMap<usize, Result<&'a Expr>>,
+    replacements: VecDeque<Option<&'a Expr>>,
+}
+
+impl AstVisitor for ScriptVarSubstitutions<'_> {
+    type Error = ErrorCode;
+    type Break = ();
+
+    fn visit_expr(&mut self, expr: &Expr) -> Result<VisitControl> {
+        if let Expr::ColumnRef { column, .. } = expr {
+            let value = self.values.get(&std::ptr::from_ref(column).addr());
+            self.replacements.push_back(value.cloned().transpose()?);
+        }
+        Ok(VisitControl::Continue)
+    }
+}
+
+impl AstVisitorMut for ScriptVarSubstitutions<'_> {
     type Error = ErrorCode;
     type Break = ();
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
-        match expr {
-            Expr::ColumnRef { column, .. } => {
-                // Lambda bodies and subqueries see no SELECT alias.
-                let hide_aliases = self.in_subquery || !self.lambda_params.is_empty();
-                if let Some(value) = (self.script_value)(column, &self.lambda_params, hide_aliases)?
-                {
-                    *expr = value;
-                }
-                Ok(VisitControl::SkipChildren)
+        if matches!(expr, Expr::ColumnRef { .. }) {
+            if let Some(value) = self.replacements.pop_front().unwrap() {
+                *expr = value.clone();
             }
-            Expr::FunctionCall { func, .. } if func.lambda.is_some() => {
-                // Only the reading that `try_lower_lambda` picks.
-                let ASTFunctionCall {
-                    name, args, lambda, ..
-                } = func;
-                let (args, lambda) = match lambda {
-                    Some(LambdaArgument::Lambda(lambda)) => (&mut args[..], Some(lambda)),
-                    Some(LambdaArgument::Ambiguous(lambda))
-                        if GENERAL_LAMBDA_FUNCTIONS.contains(&Ascii::new(name.name.as_str())) =>
-                    {
-                        let ordinary = args.len().saturating_sub(1);
-                        (&mut args[..ordinary], Some(lambda))
-                    }
-                    _ => (&mut args[..], None),
-                };
-                for arg in args {
-                    arg.walk_mut(self)?;
-                }
-                if let Some(lambda) = lambda {
-                    self.lambda_params.push(
-                        self.name_resolution_ctx
-                            .normalize_lambda_params(&lambda.params),
-                    );
-                    let result = lambda.expr.walk_mut(self);
-                    self.lambda_params.pop();
-                    result?;
-                }
-                Ok(VisitControl::SkipChildren)
-            }
-            // `nextval` takes a sequence name.
-            Expr::FunctionCall { func, .. } if func.name.name.eq_ignore_ascii_case("nextval") => {
-                Ok(VisitControl::SkipChildren)
-            }
-            _ => Ok(VisitControl::Continue),
+            return Ok(VisitControl::SkipChildren);
         }
-    }
-
-    fn visit_query(&mut self, query: &mut Query) -> Result<VisitControl> {
-        if let Some(expr) = plain_select_expr(query) {
-            let in_subquery = std::mem::replace(&mut self.in_subquery, true);
-            let result = expr.walk_mut(self);
-            self.in_subquery = in_subquery;
-            result?;
-        }
-        Ok(VisitControl::SkipChildren)
-    }
-}
-
-/// The item of `SELECT expr` alone, whose names all come from outer scopes.
-fn plain_select_expr(query: &mut Query) -> Option<&mut Expr> {
-    let SetExpr::Select(select) = &mut query.body else {
-        return None;
-    };
-    let plain = query.with.is_none()
-        && query.order_by.is_empty()
-        && query.limit.is_empty()
-        && query.offset.is_none()
-        && select.from.is_empty()
-        && select.selection.is_none()
-        && select.group_by.is_none()
-        && select.having.is_none()
-        && select.window_list.is_none()
-        && select.qualify.is_none();
-    match select.select_list.as_mut_slice() {
-        [SelectTarget::AliasedExpr { expr, alias: None }] if plain => Some(expr),
-        _ => None,
+        Ok(VisitControl::Continue)
     }
 }
 
