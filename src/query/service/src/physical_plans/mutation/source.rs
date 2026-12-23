@@ -22,7 +22,6 @@ use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -176,8 +175,6 @@ impl IPhysicalPlan for MutationSource {
             );
         }
 
-        let read_partition_columns = self.read_partition_fields.clone();
-
         let is_lazy = self.partitions.partitions_type() == PartInfoType::LazyLevel && is_delete;
         let partition_receiver = if is_lazy {
             let mut segment_locations = Vec::with_capacity(self.partitions.partitions.len());
@@ -190,13 +187,11 @@ impl IPhysicalPlan for MutationSource {
                     snapshot_loc: None,
                 });
             }
-            let projection = Projection::Columns(read_partition_columns);
             if builder.ctx.get_settings().get_enable_prune_pipeline()? {
                 // Prune the segments while the query is running and stream the deletion tasks.
                 let (prune_pipeline, partition_receiver) = table.build_mutation_prune_pipeline(
                     builder.ctx.clone(),
                     self.filters.clone(),
-                    projection,
                     segment_locations,
                 )?;
                 builder.pipelines.push(prune_pipeline);
@@ -213,13 +208,7 @@ impl IPhysicalPlan for MutationSource {
                 Runtime::with_worker_threads(2, Some("do_mutation_block_pruning".to_string()))?
                     .block_on(async move {
                         let (_, partitions) = table
-                            .do_mutation_block_pruning(
-                                ctx.clone(),
-                                filters,
-                                projection,
-                                prune_ctx,
-                                true,
-                            )
+                            .do_mutation_block_pruning(ctx.clone(), filters, prune_ctx, true)
                             .await?;
                         ctx.set_partitions(partitions)
                     })?;
