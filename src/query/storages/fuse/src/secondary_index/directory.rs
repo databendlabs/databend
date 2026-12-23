@@ -410,6 +410,31 @@ impl BlocksReader {
         self.parquet().num_row_groups()
     }
 
+    /// The number of blocks the file holds, from its footer.
+    pub fn num_blocks(&self) -> usize {
+        usize::try_from(self.parquet().file_metadata().num_rows()).unwrap_or(usize::MAX)
+    }
+
+    /// Every `block_id` of the file, strictly ascending, reading `ROW_GROUP_READS` row groups
+    /// at a time.
+    pub async fn read_block_ids(&self) -> Result<Vec<Uuid>> {
+        let mut ids = Vec::with_capacity(self.num_blocks());
+        let mut reads = futures::stream::iter(0..self.num_row_groups())
+            .map(|group| self.read_row_group(group))
+            .buffered(ROW_GROUP_READS);
+        while let Some(rows) = reads.try_next().await? {
+            if ids
+                .last()
+                .is_some_and(|last| rows.ids.first() <= Some(last))
+                || !rows.ids.is_sorted_by(|a, b| a < b)
+            {
+                return Err(invalid(&self.path, "blocks are not strictly ascending"));
+            }
+            ids.extend_from_slice(&rows.ids);
+        }
+        Ok(ids)
+    }
+
     /// The `block_id` and `segment_idx` columns of row group `group`: from the cache, or in
     /// one range read.
     pub async fn read_row_group(&self, group: usize) -> Result<DirectoryRows> {

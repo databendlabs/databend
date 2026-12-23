@@ -783,10 +783,7 @@ impl ReclusterTableInterpreter {
         } else {
             ReclusterMode::Conservative
         };
-        // The range recluster does not drop the stale rows of the hidden table of a
-        // SECONDARY index (see `IndexRowFilter`): the linear one does.
         let use_range = self.plan.is_final
-            && self.plan.secondary_index.is_none()
             && self.ctx.get_settings().get_enable_range_recluster()?
             && !self
                 .ctx
@@ -962,6 +959,7 @@ impl ReclusterTableInterpreter {
                 let sink = PhysicalPlan::new(ReclusterRangeSink {
                     meta: PhysicalPlanMeta::new("ReclusterRangeSink"),
                     input: sink_input,
+                    block_directory: IndexRowFilter::directory_of(&table_info, &snapshot)?,
                     table_info: table_info.clone(),
                     table_meta_timestamps,
                     level: plan.level,

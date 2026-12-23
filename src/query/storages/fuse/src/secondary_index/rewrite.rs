@@ -16,6 +16,7 @@
 //! planned index snapshot. Only rewritten blocks participate in this semi join.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -25,6 +26,7 @@ use databend_common_base::runtime::Runtime;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::table::Table;
 use databend_common_column::bitmap::Bitmap;
+use databend_common_column::bitmap::MutableBitmap;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -85,13 +87,26 @@ pub(crate) async fn validate_index_table_binding(
     Ok(())
 }
 
-/// The pipes of one rewrite share the directory footer and count dropped rows together.
+/// Directories of at most this many blocks are read into memory once per rewrite: 16 bytes
+/// per block, plus the hash table, about 40 MiB at the limit, which covers about 400B rows
+/// of the base table. Larger ones are looked up per data block instead.
+const IN_MEMORY_DIRECTORY_BLOCKS: usize = 2_000_000;
+
+/// The blocks the directory of the planned snapshot covers.
+enum CoveredBlocks {
+    /// Every `block_id` of the directory, read once.
+    Loaded(HashSet<u128, ahash::RandomState>),
+    /// Too large to load: the IDs of each data block are looked up.
+    Lookup(BlocksReader),
+}
+
+/// The pipes of one rewrite share the covered blocks and count dropped rows together.
 pub struct IndexRowFilter {
     operator: Operator,
     directory: BlockDirectoryMeta,
-    blocks: OnceCell<BlocksReader>,
+    covered: OnceCell<CoveredBlocks>,
     /// Looked up, not filled: a rewrite reads the whole directory once.
-    cache: SecondaryIndexCache,
+    cache: Option<SecondaryIndexCache>,
     block_id_offset: usize,
     filtered: AtomicU64,
     runtime: Arc<Runtime>,
@@ -114,28 +129,59 @@ impl IndexRowFilter {
         })
     }
 
-    pub fn try_add(
-        pipeline: &mut Pipeline,
+    /// The filter of a rewrite of `table` planned on a snapshot with `directory`, if any.
+    /// `block_id` is at the same offset in the rewritten blocks as in the table schema.
+    pub fn try_create(
         table: &FuseTable,
         directory: Option<&BlockDirectoryMeta>,
     ) -> Result<Option<Arc<Self>>> {
         let Some(directory) = directory else {
             return Ok(None);
         };
-        let filter = Arc::new(Self {
-            operator: table.get_operator(),
-            directory: directory.clone(),
-            blocks: OnceCell::new(),
-            cache: FuseCaches::instance()
-                .secondary_index
-                .with_policy(CachePolicy::READ_ONLY),
-            block_id_offset: table.schema().index_of("block_id")?,
+        let runtime = GlobalPruningRuntime::try_instance()
+            .ok_or_else(|| ErrorCode::Internal("the global pruning runtime is not set up"))?;
+        Ok(Some(Arc::new(Self::new(
+            table.get_operator(),
+            directory.clone(),
+            table.schema().index_of("block_id")?,
+            Some(
+                FuseCaches::instance()
+                    .secondary_index
+                    .with_policy(CachePolicy::READ_ONLY),
+            ),
+            runtime,
+        ))))
+    }
+
+    fn new(
+        operator: Operator,
+        directory: BlockDirectoryMeta,
+        block_id_offset: usize,
+        cache: Option<SecondaryIndexCache>,
+        runtime: Arc<Runtime>,
+    ) -> Self {
+        Self {
+            operator,
+            directory,
+            covered: OnceCell::new(),
+            cache,
+            block_id_offset,
             filtered: AtomicU64::new(0),
-            runtime: GlobalPruningRuntime::try_instance()
-                .ok_or_else(|| ErrorCode::Internal("the global pruning runtime is not set up"))?,
-        });
-        pipeline.add_async_accumulating_transformer(|| TransformIndexRowFilter(filter.clone()));
-        Ok(Some(filter))
+            runtime,
+        }
+    }
+
+    /// Filters every block of `pipeline`, if the rewrite has a directory.
+    pub fn try_add(
+        pipeline: &mut Pipeline,
+        table: &FuseTable,
+        directory: Option<&BlockDirectoryMeta>,
+    ) -> Result<Option<Arc<Self>>> {
+        let filter = Self::try_create(table, directory)?;
+        if let Some(filter) = &filter {
+            pipeline.add_async_accumulating_transformer(|| TransformIndexRowFilter(filter.clone()));
+        }
+        Ok(filter)
     }
 
     /// After all serializers finish, report the count even if no data block survived.
@@ -145,24 +191,90 @@ impl IndexRowFilter {
         Ok(())
     }
 
-    async fn filter(&self, block: DataBlock) -> Result<Option<DataBlock>> {
-        let (ids, rows) = block_ids(&block, self.block_id_offset)?;
-        let blocks = self
-            .blocks
-            .get_or_try_init(|| {
-                BlocksReader::open(
+    /// `blocks` without the rows of blocks the directory does not cover, and without the
+    /// blocks left empty. The directory read and the row work run on the pruning runtime,
+    /// off IO-worker, and outstanding reads abort if the pipeline is cancelled.
+    pub async fn filter_blocks(self: &Arc<Self>, blocks: Vec<DataBlock>) -> Result<Vec<DataBlock>> {
+        let filter = self.clone();
+        let task = self
+            .runtime
+            .spawn(async move { filter.filter_on_runtime(blocks).await });
+        Runtime::try_join_all([task]).await?.pop().unwrap()
+    }
+
+    async fn filter_on_runtime(&self, blocks: Vec<DataBlock>) -> Result<Vec<DataBlock>> {
+        let mut kept = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let (block, dropped) = match self.covered().await? {
+                CoveredBlocks::Loaded(ids) => keep_loaded(block, self.block_id_offset, ids)?,
+                CoveredBlocks::Lookup(reader) => {
+                    let (ids, rows) = block_ids(&block, self.block_id_offset)?;
+                    let covered = reader.contains(&ids).await?;
+                    keep_covered(block, &rows, &covered)?
+                }
+            };
+            self.filtered.fetch_add(dropped, Ordering::Relaxed);
+            if !block.is_empty() {
+                kept.push(block);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Reads the directory on first use: whole if it is small enough, else only its footer.
+    async fn covered(&self) -> Result<&CoveredBlocks> {
+        self.covered
+            .get_or_try_init(|| async {
+                let reader = BlocksReader::open(
                     &self.operator,
                     &self.directory.blocks_location,
                     self.directory.blocks_footer_offset,
-                    Some(self.cache.clone()),
+                    self.cache.clone(),
                 )
+                .await?;
+                if reader.num_blocks() > IN_MEMORY_DIRECTORY_BLOCKS {
+                    return Ok(CoveredBlocks::Lookup(reader));
+                }
+                let ids = reader.read_block_ids().await?;
+                let mut set = HashSet::with_capacity_and_hasher(ids.len(), Default::default());
+                set.extend(ids.iter().map(Uuid::as_u128));
+                Ok(CoveredBlocks::Loaded(set))
             })
-            .await?;
-        let covered = blocks.contains(&ids).await?;
-        let (block, dropped) = keep_covered(block, &rows, &covered)?;
-        self.filtered.fetch_add(dropped, Ordering::Relaxed);
-        Ok((!block.is_empty()).then_some(block))
+            .await
     }
+}
+
+/// `block` without the rows whose block ID `covered` does not hold, and how many those were.
+fn keep_loaded(
+    block: DataBlock,
+    offset: usize,
+    covered: &HashSet<u128, ahash::RandomState>,
+) -> Result<(DataBlock, u64)> {
+    let column = block.get_by_offset(offset).to_column();
+    let column = column
+        .as_binary()
+        .ok_or_else(|| ErrorCode::Internal("index block IDs are not binary"))?;
+    // Rows of one indexed block are often adjacent: test each run of equal IDs once.
+    let mut last: Option<(&[u8], bool)> = None;
+    let mut keep = MutableBitmap::with_capacity(block.num_rows());
+    for value in column.iter() {
+        let hit = match last {
+            Some((id, hit)) if id == value => hit,
+            _ => {
+                let id = <[u8; 16]>::try_from(value).map_err(|_| {
+                    ErrorCode::StorageOther(format!(
+                        "invalid block ID of {} bytes in index rows",
+                        value.len()
+                    ))
+                })?;
+                let hit = covered.contains(&u128::from_be_bytes(id));
+                last = Some((value, hit));
+                hit
+            }
+        };
+        keep.push(hit);
+    }
+    keep_bitmap(block, keep.into())
 }
 
 /// The distinct block IDs of the rows of `block`, strictly ascending, and the position among
@@ -196,11 +308,15 @@ fn block_ids(block: &DataBlock, offset: usize) -> Result<(Vec<Uuid>, Vec<u32>)> 
 
 /// `block` without the rows whose ID `covered` does not hold, and how many those were.
 /// `rows[i]` is the position in `covered` of the ID of row `i`.
-fn keep_covered(mut block: DataBlock, rows: &[u32], covered: &[bool]) -> Result<(DataBlock, u64)> {
+fn keep_covered(block: DataBlock, rows: &[u32], covered: &[bool]) -> Result<(DataBlock, u64)> {
     let keep = rows
         .iter()
         .map(|&position| covered[position as usize])
         .collect::<Bitmap>();
+    keep_bitmap(block, keep)
+}
+
+fn keep_bitmap(mut block: DataBlock, keep: Bitmap) -> Result<(DataBlock, u64)> {
     let dropped = keep.null_count() as u64;
     if dropped == 0 {
         return Ok((block, 0));
@@ -222,14 +338,7 @@ impl AsyncAccumulatingTransform for TransformIndexRowFilter {
             return Ok(Some(block));
         }
 
-        // Directory lookup also decodes Parquet. Keep it and the row work off IO-worker,
-        // and abort outstanding reads if the pipeline is cancelled.
-        let filter = self.0.clone();
-        let task = self
-            .0
-            .runtime
-            .spawn(async move { filter.filter(block).await });
-        Runtime::try_join_all([task]).await?.pop().unwrap()
+        Ok(self.0.filter_blocks(vec![block]).await?.pop())
     }
 }
 
@@ -263,6 +372,7 @@ mod tests {
     use databend_common_expression::types::Int32Type;
 
     use super::*;
+    use crate::secondary_index::directory::BlocksWriter;
 
     /// The rows of blocks X and Y of the example of the design: E is no longer covered.
     #[test]
@@ -304,5 +414,76 @@ mod tests {
         ]);
         assert!(block_ids(&invalid, 1).is_err());
         Ok(())
+    }
+
+    /// The first filtered block reads the whole directory into memory: later blocks are
+    /// filtered without it, even once its file is gone, and the dropped rows add up.
+    #[test]
+    fn test_directory_is_read_once_into_memory() -> Result<()> {
+        let runtime = Arc::new(Runtime::with_worker_threads(2, None)?);
+        runtime.block_on(async {
+            let op = Operator::new(opendal::services::Memory::default())?.finish();
+            let live = (0..10u128)
+                .map(|i| Uuid::from_u128(i * 3 + 1))
+                .collect_vec();
+            let stale = Uuid::from_u128(2);
+            let mut writer =
+                BlocksWriter::create(&op, ("t/_bd/b".to_string(), BlockDirectoryMeta::VERSION))
+                    .await?
+                    .with_row_group_rows(4);
+            writer
+                .push(&live.iter().map(|id| (*id, 0)).collect_vec())
+                .await?;
+            let (blocks_location, blocks_footer_offset) = writer.finish().await?;
+            let directory = BlockDirectoryMeta {
+                segments_location: ("t/_bd/s".to_string(), BlockDirectoryMeta::VERSION),
+                blocks_location: blocks_location.clone(),
+                blocks_footer_offset,
+            };
+            let filter = Arc::new(IndexRowFilter::new(
+                op.clone(),
+                directory,
+                1,
+                None,
+                runtime.clone(),
+            ));
+            let rows = |keys: Vec<i32>, ids: &[Uuid]| {
+                DataBlock::new_from_columns(vec![
+                    Int32Type::from_data(keys),
+                    BinaryType::from_data(
+                        ids.iter()
+                            .map(|id| id.as_bytes().as_slice())
+                            .collect::<Vec<_>>(),
+                    ),
+                ])
+            };
+
+            let first = rows(vec![0, 1, 2, 3, 4, 5], &[
+                live[9], stale, stale, live[0], live[0], live[4],
+            ]);
+            let kept = filter.filter_blocks(vec![first]).await?;
+            let expected = rows(vec![0, 3, 4, 5], &[live[9], live[0], live[0], live[4]]);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].columns(), expected.columns());
+            assert!(matches!(
+                filter.covered.get(),
+                Some(CoveredBlocks::Loaded(ids)) if ids.len() == live.len()
+            ));
+
+            op.delete(&blocks_location.0).await?;
+            let all_stale = rows(vec![6, 7], &[stale, stale]);
+            let mixed = rows(vec![8, 9], &[live[3], stale]);
+            let kept = filter.filter_blocks(vec![all_stale, mixed]).await?;
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].columns(), rows(vec![8], &[live[3]]).columns());
+            assert_eq!(filter.filtered.load(Ordering::Relaxed), 5);
+
+            let invalid = DataBlock::new_from_columns(vec![
+                Int32Type::from_data(vec![1]),
+                BinaryType::from_data(vec![[0u8; 15].as_slice()]),
+            ]);
+            assert!(filter.filter_blocks(vec![invalid]).await.is_err());
+            Ok(())
+        })
     }
 }
