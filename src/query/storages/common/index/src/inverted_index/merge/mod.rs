@@ -24,6 +24,7 @@ mod window;
 
 pub use engine::MergeOptions;
 pub use engine::MergeOutput;
+pub use engine::estimate_index_merge_resident_bytes;
 pub use engine::estimate_index_merge_writer_bytes;
 pub use engine::merge_in_process;
 pub use engine::merge_sources_parallel;

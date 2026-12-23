@@ -51,6 +51,7 @@ use super::plan::scan_source_field_spans;
 use super::source::MergeSource;
 use super::source::MergeSourceReader;
 use super::source::open_merge_source;
+use super::source::streaming_chunk_size;
 use super::window::OutputSlice;
 use super::window::WindowMemoryLimits;
 use super::window::merge_window;
@@ -60,19 +61,66 @@ use crate::inverted_index::bundle_builder::BundleSizes;
 use crate::inverted_index::output_directory::INVERTED_INDEX_STREAM_THRESHOLD;
 
 /// Upper-bound live-writer memory estimate across `estimated_outputs` simultaneous `OutputWriter`s.
+///
+/// Small/medium per-output bundles (`<= 16 MiB`) hold up to their full size in memory before
+/// flushing; large per-output bundles (`> 16 MiB`) stream `.idx`/`.pos` out in `8 MiB` chunks while
+/// retaining `.fast` + `.term` + active buffers (~25% of excess bytes, capped at `256 MiB`/output).
 pub fn estimate_index_merge_writer_bytes(
     estimated_outputs: usize,
     total_index_bytes: u64,
 ) -> usize {
+    if total_index_bytes == 0 {
+        return 0;
+    }
     let outputs = estimated_outputs.max(1);
     outputs.saturating_mul(per_output_writer_bytes(outputs, total_index_bytes))
 }
 
+/// Estimates peak resident source + in-flight term-window working bytes during
+/// [`merge_sources_parallel`] (excluding live `OutputWriter` buffers).
+///
+/// Small source bundles (`<= 16 MiB`) stay mostly inline in memory; large source bundles stream
+/// `.idx`/`.pos` via `4 * streaming_chunk_size(num_sources)` ring buffers per source while holding
+/// `.term`/`.fast`/`.fieldnorm` (~1/3 of bytes above `16 MiB`) plus bounded in-flight term windows.
+pub fn estimate_index_merge_resident_bytes(
+    num_sources: usize,
+    threads: usize,
+    total_index_bytes: u64,
+) -> usize {
+    if total_index_bytes == 0 || num_sources == 0 {
+        return 0;
+    }
+    let total = usize::try_from(total_index_bytes).unwrap_or(usize::MAX);
+    let sources = num_sources.max(1);
+    let avg_src = total.div_ceil(sources);
+    let inline_base = 16 << 20;
+    let per_src_resident = if avg_src <= inline_base {
+        avg_src
+    } else {
+        inline_base
+            .saturating_add((avg_src - inline_base) / 3)
+            .saturating_add(4usize.saturating_mul(streaming_chunk_size(sources) as usize))
+            .min(avg_src)
+    };
+    let src_bytes = sources.saturating_mul(per_src_resident).min(total);
+    let max_inflight = (threads.max(1) + threads.max(1) / 2).max(4);
+    let window_bytes = max_inflight
+        .saturating_mul(WindowMemoryLimits::DEFAULT.decoded_limit / 2)
+        .min(total / 2);
+    src_bytes.saturating_add(window_bytes)
+}
+
 #[inline]
 fn per_output_writer_bytes(num_outputs: usize, total_index_bytes: u64) -> usize {
-    (total_index_bytes as usize)
-        .div_ceil(num_outputs.max(1))
-        .clamp(64 << 10, 16 << 20)
+    let avg = usize::try_from(total_index_bytes)
+        .unwrap_or(usize::MAX)
+        .div_ceil(num_outputs.max(1));
+    let base = 16 << 20;
+    if avg <= base {
+        avg.max(64 << 10)
+    } else {
+        (base + (avg - base) / 4).min(256 << 20)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1212,19 +1260,27 @@ mod tests {
             .is_err()
         );
 
-        // Writer budget estimator bounds.
+        // Writer and working-set budget estimator bounds across tiny, medium, and giant bundles.
+        assert_eq!(estimate_index_merge_writer_bytes(4, 0), 0);
         assert_eq!(
             estimate_index_merge_writer_bytes(512, 8 << 30),
             512 * (16 << 20)
         );
+        let medium_avg = (851usize << 20).div_ceil(34);
         assert_eq!(
             estimate_index_merge_writer_bytes(34, 851 << 20),
-            34 * (16 << 20)
+            34 * ((16 << 20) + (medium_avg - (16 << 20)) / 4)
         );
         assert_eq!(
             estimate_index_merge_writer_bytes(240, 2 << 20),
             240 * (64 << 10)
         );
+        // Giant 680 MiB per-output bundles (.fast + .term > 16 MiB) must scale above 16 MiB/output
+        // while capping at 256 MiB/output, and stream .idx/.pos rather than charging 100% resident.
+        let giant_writer = estimate_index_merge_writer_bytes(6, 4080 << 20);
+        assert!(giant_writer > 6 * (150 << 20) && giant_writer <= 6 * (256 << 20));
+        let giant_resident = estimate_index_merge_resident_bytes(6, 32, 4080 << 20);
+        assert!(giant_resident > (1 << 30) && giant_resident < (3 << 30));
 
         // Worker panic unwind must abort MergeScheduler and wake sibling waiters without hanging.
         let sched = Arc::new(MergeScheduler::new(10, 2, 2));
