@@ -68,7 +68,6 @@ struct UdfRequestContext {
     index: usize,
     total: usize,
     rows: usize,
-    arg_bytes: usize,
     request_batch_rows: usize,
     request_max_threads: usize,
     retry_times: usize,
@@ -91,7 +90,7 @@ impl UdfRequestContext {
         ));
     }
 
-    fn describe(&self, elapsed: Duration, err: &ErrorCode) -> String {
+    fn describe(&self, elapsed: Duration, arg_bytes: usize, err: &ErrorCode) -> String {
         let retries = if retry_on(err) {
             format!(
                 "gave up after {}/{} retries",
@@ -113,7 +112,7 @@ impl UdfRequestContext {
             self.index,
             self.total,
             self.rows,
-            self.arg_bytes,
+            arg_bytes,
             elapsed.as_secs_f64(),
             self.request_batch_rows,
             self.request_max_threads,
@@ -135,7 +134,8 @@ fn abbreviate(text: &str, head: usize, tail: usize) -> String {
     )
 }
 
-/// In-memory size of the argument columns of one request.
+/// In-memory size of the argument columns of one request. It walks the string views, so
+/// it is computed only when a request fails.
 fn arg_bytes(block: &DataBlock, arg_indices: &[usize]) -> usize {
     arg_indices
         .iter()
@@ -313,7 +313,6 @@ impl AsyncTransform for TransformUdfServer {
                         index: index + 1,
                         total,
                         rows: mini_batch.num_rows(),
-                        arg_bytes: arg_bytes(&mini_batch, &func.arg_indices),
                         request_batch_rows: self.request_batch_rows,
                         request_max_threads: self.request_max_threads,
                         retry_times: self.retry_times,
@@ -328,9 +327,16 @@ impl AsyncTransform for TransformUdfServer {
                         let semaphore = self.semaphore.clone();
                         let func = func.clone();
                         let name = func.name.clone();
+                        let backoff = ExponentialBuilder::default()
+                            .with_min_delay(Duration::from_millis(50))
+                            .with_factor(2.0)
+                            .with_max_delay(Duration::from_secs(30))
+                            .with_max_times(self.retry_times);
 
-                        let f = {
-                            move || {
+                        async move {
+                            // Borrows `func` and `mini_batch`, so the error path can still
+                            // read the arguments after the retries end.
+                            let f = || {
                                 Self::transform_inner(
                                     ctx.clone(),
                                     user_api.clone(),
@@ -340,15 +346,7 @@ impl AsyncTransform for TransformUdfServer {
                                     func.clone(),
                                     mini_batch.clone(),
                                 )
-                            }
-                        };
-                        let backoff = ExponentialBuilder::default()
-                            .with_min_delay(Duration::from_millis(50))
-                            .with_factor(2.0)
-                            .with_max_delay(Duration::from_secs(30))
-                            .with_max_times(self.retry_times);
-
-                        async move {
+                            };
                             let started = Instant::now();
                             let result = f
                                 .retry(backoff)
@@ -370,7 +368,8 @@ impl AsyncTransform for TransformUdfServer {
                             result.map_err(|err| {
                                 // Classify the server's error before the context is appended.
                                 record_error_external(name, error_kind(&err.message()));
-                                let context = request.describe(started.elapsed(), &err);
+                                let arg_bytes = arg_bytes(&mini_batch, &func.arg_indices);
+                                let context = request.describe(started.elapsed(), arg_bytes, &err);
                                 err.add_message_back(context)
                             })
                         }
@@ -402,7 +401,6 @@ mod tests {
             index: 2,
             total: 3,
             rows: 8,
-            arg_bytes: 5_000_000,
             request_batch_rows: 8,
             request_max_threads: 256,
             retry_times: 3,
@@ -415,7 +413,7 @@ mod tests {
         // A transport error is not retried.
         let transport_error = ErrorCode::UDFDataError("h2 protocol error");
         assert_eq!(
-            request.describe(Duration::from_millis(5_400), &transport_error),
+            request.describe(Duration::from_millis(5_400), 5_000_000, &transport_error),
             "UDF request 2/3 of this block: 8 rows, 5000000 bytes of arguments, failed after \
              5.400s (external_server_request_batch_rows=8, external_server_request_max_threads=256); \
              this error is not retried (earlier retries: 1); last retried error: PoolTimeout"
@@ -423,7 +421,7 @@ mod tests {
 
         request.record_retry(&server_error);
         request.record_retry(&server_error);
-        let text = request.describe(Duration::ZERO, &server_error);
+        let text = request.describe(Duration::ZERO, 5_000_000, &server_error);
         assert!(
             text.ends_with("; gave up after 3/3 retries; last retried error: PoolTimeout"),
             "{text}"
