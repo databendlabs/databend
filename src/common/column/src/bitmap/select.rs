@@ -118,6 +118,8 @@ fn expand_with(outer: &Bitmap, inner: &Bitmap, deposit: impl Fn(u64, u64) -> u64
         let word = deposit(reader.take(mask.count_ones()), mask);
         bytes.extend_from_slice(&word.to_ne_bytes());
     }
+    // Keep only the bytes of the rows, as the other bitmap builders do.
+    bytes.truncate(outer.len().div_ceil(8));
     Bitmap::from_u8_vec(bytes, outer.len())
 }
 
@@ -274,6 +276,8 @@ impl BitWriter {
             self.bytes
                 .extend_from_slice(&(self.buffer as u64).to_ne_bytes());
         }
+        // Keep only the bytes of the rows, as the other bitmap builders do.
+        self.bytes.truncate(self.len.div_ceil(8));
         Bitmap::from_u8_vec(self.bytes, self.len)
     }
 }
@@ -374,6 +378,12 @@ mod tests {
             let compressed = compress_with(&outer, &rows, extract);
             prop_assert_eq!(&compressed, &expected);
             prop_assert_eq!(compressed.null_count(), expected.null_count());
+
+            // The buffers hold only the bytes of the rows.
+            for bitmap in [expanded, compressed] {
+                let (bytes, _, len, _) = bitmap.into_inner();
+                prop_assert_eq!(bytes.len(), len.div_ceil(8));
+            }
         }
     }
 }
