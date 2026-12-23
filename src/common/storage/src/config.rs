@@ -271,7 +271,6 @@ pub fn history_log_storage_matches(actual: &StorageParams, expected: &StoragePar
         let mut params = params.clone();
         match &mut params {
             StorageParams::S3(cfg) => {
-                cfg.disable_credential_loader = false;
                 cfg.allow_credential_chain = None;
                 if ignore_region {
                     cfg.region.clear();
@@ -286,7 +285,7 @@ pub fn history_log_storage_matches(actual: &StorageParams, expected: &StoragePar
     normalize(actual) == normalize(expected)
 }
 
-/// Rejects insecure storage (e.g. `fs://`, plain `http://`) unless allowed.
+/// Rejects insecure storage (e.g. plain `http://`) unless allowed.
 pub fn ensure_secure_storage_params(
     params: &StorageParams,
     allow_insecure: bool,

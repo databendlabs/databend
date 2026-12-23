@@ -472,8 +472,12 @@ impl Binder {
                 let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
                 let expr = parse_expr(&sql_tokens, self.dialect)?;
 
-                let (scalar, _) = scalar_binder.bind(&expr)?;
-                scalar
+                let resolved = scalar_binder.bind(&expr)?;
+                crate::binder::widen_virtual_expr_to_declared_type(
+                    resolved,
+                    &column_binding.data_type,
+                )
+                .0
             }
             None => {
                 let policy = {

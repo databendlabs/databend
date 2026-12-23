@@ -79,11 +79,6 @@ impl HttpHandler {
             .cert_from_file(config.query.common.http_handler_tls_server_cert.as_str())
             .key_from_file(config.query.common.http_handler_tls_server_key.as_str());
 
-        // if Path::new(&config.query.http_handler_tls_server_root_ca_cert).exists() {
-        //     cfg = cfg.client_auth_required(std::fs::read(
-        //         config.query.http_handler_tls_server_root_ca_cert.as_str(),
-        //     )?);
-        // }
         Ok(cfg)
     }
 

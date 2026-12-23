@@ -44,7 +44,6 @@ fn run_covar_samp_cases(file: &mut impl Write, simulator: impl AggregationSimula
     let columns = columns.as_slice();
 
     write_aggregate_expr_case(file, "covar_samp(a, b)", columns, simulator, vec![]);
-    write_aggregate_expr_case(file, "var_samp(a, b)", columns, simulator, vec![]);
     write_aggregate_expr_case(file, "covar_samp(f, b)", columns, simulator, vec![]);
     write_aggregate_expr_case(file, "covar_samp(a, NULL)", columns, simulator, vec![]);
     write_aggregate_expr_case(file, "covar_samp(a, x_null)", columns, simulator, vec![]);

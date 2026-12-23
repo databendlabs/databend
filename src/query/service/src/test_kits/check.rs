@@ -15,12 +15,11 @@
 use std::str;
 
 use databend_common_catalog::table::Table;
-use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::SendableDataBlockStream;
 use databend_common_expression::block_debug::assert_blocks_sorted_eq_with_name;
-use databend_common_meta_app::storage::StorageParams;
+use databend_common_storage::DataOperator;
 use databend_common_storages_fuse::FUSE_TBL_BLOCK_PREFIX;
 use databend_common_storages_fuse::FUSE_TBL_SEGMENT_PREFIX;
 use databend_common_storages_fuse::FUSE_TBL_SEGMENT_STATISTICS_PREFIX;
@@ -30,7 +29,6 @@ use databend_common_storages_fuse::FUSE_TBL_XOR_BLOOM_INDEX_PREFIX;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::load_last_snapshot_hint;
 use futures::TryStreamExt;
-use walkdir::WalkDir;
 
 use crate::test_kits::TestFixture;
 
@@ -84,11 +82,6 @@ pub async fn check_data_dir(
     check_last_snapshot: Option<()>,
     check_table_statistic_file: Option<()>,
 ) -> Result<()> {
-    let data_path = match &GlobalConfig::instance().storage.params {
-        StorageParams::Fs(v) => v.root.clone(),
-        _ => panic!("storage type is not fs"),
-    };
-    let root = data_path.as_str();
     let mut ss_count = 0;
     let mut ts_count = 0;
     let mut sg_count = 0;
@@ -102,27 +95,30 @@ pub async fn check_data_dir(
     let prefix_block = FUSE_TBL_BLOCK_PREFIX;
     let prefix_index = FUSE_TBL_XOR_BLOOM_INDEX_PREFIX;
     let prefix_segment_stats = FUSE_TBL_SEGMENT_STATISTICS_PREFIX;
-    for entry in WalkDir::new(root) {
-        let entry = entry.unwrap();
-        if entry.file_type().is_file() {
-            let (_, entry_path) = entry.path().to_str().unwrap().split_at(root.len());
-            // trim the leading prefix, e.g. "/db_id/table_id/"
-            let path = entry_path.split('/').skip(3).collect::<Vec<_>>();
-            let path = path[0];
-            if path.starts_with(prefix_snapshot) {
-                ss_count += 1;
-            } else if path.starts_with(prefix_segment) {
-                sg_count += 1;
-            } else if path.starts_with(prefix_block) {
-                b_count += 1;
-            } else if path.starts_with(prefix_index) {
-                i_count += 1;
-            } else if path.starts_with(prefix_snapshot_statistics) {
-                ts_count += 1;
-                table_statistic_files.push(entry_path.to_string());
-            } else if path.starts_with(prefix_segment_stats) {
-                hs_count += 1;
-            }
+    let operator = DataOperator::instance().operator();
+    let mut lister = operator.lister_with("/").recursive(true).await?;
+    while let Some(entry) = lister.try_next().await? {
+        if !entry.metadata().is_file() {
+            continue;
+        }
+        // Paths are relative to the storage root: "db_id/table_id/<prefix>/...".
+        let entry_path = entry.path();
+        let Some(path) = entry_path.split('/').nth(2) else {
+            continue;
+        };
+        if path.starts_with(prefix_snapshot) {
+            ss_count += 1;
+        } else if path.starts_with(prefix_segment) {
+            sg_count += 1;
+        } else if path.starts_with(prefix_block) {
+            b_count += 1;
+        } else if path.starts_with(prefix_index) {
+            i_count += 1;
+        } else if path.starts_with(prefix_snapshot_statistics) {
+            ts_count += 1;
+            table_statistic_files.push(entry_path.to_string());
+        } else if path.starts_with(prefix_segment_stats) {
+            hs_count += 1;
         }
     }
 

@@ -1,36 +1,60 @@
 #!/usr/bin/env python3
 
 import os
+import subprocess
 import sys
 import mysql.connector
 import time
-import shutil
-import glob
 
 CURDIR = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(CURDIR, "../../../helpers"))
 
-from native_client import NativeClient
-from native_client import prompt
+
+
+# The S3 server of the test deployments, see scripts/ci/ci-setup-minio.sh.
+S3_ENDPOINT = os.environ.get("STORAGE_S3_ENDPOINT_URL", "http://127.0.0.1:9900")
+S3_CONNECTION = (
+    "connection=(access_key_id='minioadmin' secret_access_key='minioadmin' "
+    f"endpoint_url='{S3_ENDPOINT}')"
+)
+
+
+def aws_s3(*args):
+    env = dict(
+        os.environ,
+        AWS_ACCESS_KEY_ID="minioadmin",
+        AWS_SECRET_ACCESS_KEY="minioadmin",
+        AWS_EC2_METADATA_DISABLED="true",
+    )
+    return subprocess.run(
+        ["aws", "--endpoint-url", S3_ENDPOINT, "s3", *args],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
 
 
 def cleanup_test_directory(test_dir):
     """Clean up test directory"""
-    if os.path.exists(test_dir):
-        shutil.rmtree(test_dir)
+    aws_s3("rm", "--recursive", "--only-show-errors", test_dir)
 
 
-def count_files_in_directory(test_dir, pattern="*"):
-    """Count files matching pattern in directory"""
-    if not os.path.exists(test_dir):
+def count_files_in_directory(test_dir):
+    """Count the objects under the test prefix"""
+    try:
+        listing = aws_s3("ls", "--recursive", test_dir)
+    except subprocess.CalledProcessError:
+        # Nothing under the prefix.
         return 0, []
-    files = glob.glob(os.path.join(test_dir, "**", pattern), recursive=True)
-    # Filter out directories and verification files
+    # Filter out verification files
     files = [
-        f
-        for f in files
-        if os.path.isfile(f)
-        and not os.path.basename(f).startswith("_v_d77aa11285c22e0e1d4593a035c98c0d")
+        line.split()[-1]
+        for line in listing.splitlines()
+        if line.strip()
+        and not os.path.basename(line.split()[-1]).startswith(
+            "_v_d77aa11285c22e0e1d4593a035c98c0d"
+        )
     ]
     return len(files), files
 
@@ -39,16 +63,13 @@ def test_external_temp_table_cleanup():
     """Test cleanup of external location temp tables when session ends"""
 
     # Test directory
-    test_dir = "/tmp/databend_test_session_cleanup"
+    test_dir = "s3://testbucket/databend_test_session_cleanup/"
 
     print("====== Testing External Temp Table Session Cleanup ======")
 
     try:
         # Clean up any existing test directory
         cleanup_test_directory(test_dir)
-
-        # Create test directory
-        os.makedirs(test_dir, exist_ok=True)
 
         # Create temp table in session and verify cleanup
         print("-- Create external temp table")
@@ -61,7 +82,7 @@ def test_external_temp_table_cleanup():
 
         # Create temp table with external location
         session_cursor.execute(
-            f"CREATE OR REPLACE TEMP TABLE temp_external (id INT, data STRING) 'fs://{test_dir}/';"
+            f"CREATE OR REPLACE TEMP TABLE temp_external (id INT, data STRING) '{test_dir}' {S3_CONNECTION};"
         )
         session_cursor.fetchall()
 

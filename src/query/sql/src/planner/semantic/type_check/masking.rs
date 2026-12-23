@@ -34,6 +34,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::types::DataType;
+use databend_common_functions::scalars::SANITIZE_NULLABLE;
 
 use super::AstPool;
 use super::TypeCheckAdapter;
@@ -197,7 +198,28 @@ where A: TypeCheckAdapter
                 });
             arguments.push(argument);
         }
-        self.apply_definition(&definition, arguments).map(Some)
+        let (scalar, data_type) = *self.apply_definition(&definition, arguments)?;
+        self.sanitize_masked_value(scalar, data_type).map(Some)
+    }
+
+    /// The value of a masking policy, in `__sanitize_nullable`: the rows it does not show may
+    /// still hold the value of the masked column, as in `CASE WHEN .. THEN val ELSE .. END`.
+    ///
+    /// A policy that folds to a column or a constant, as `CASE WHEN current_role() IN (..)`
+    /// does, hides nothing in any row, and is left as it is, so that the column keeps its
+    /// index pruning.
+    fn sanitize_masked_value(
+        &self,
+        scalar: ScalarExpr,
+        data_type: DataType,
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
+        if matches!(
+            scalar,
+            ScalarExpr::BoundColumnRef(_) | ScalarExpr::ConstantExpr(_)
+        ) {
+            return Ok(Box::new((scalar, data_type)));
+        }
+        self.resolve_scalar_function_call(None, SANITIZE_NULLABLE, vec![], vec![scalar])
     }
 
     /// What a parameter of a policy that stands for the column `column_id`
@@ -220,12 +242,16 @@ where A: TypeCheckAdapter
                     ColumnEntry::BaseTableColumn(column)
                         if column.column_id == column_id && column.path_indices.is_none() =>
                     {
-                        Some((column.column_name.clone(), column.virtual_expr.clone()?))
+                        Some((
+                            column.column_name.clone(),
+                            DataType::from(&column.data_type),
+                            column.virtual_expr.clone()?,
+                        ))
                     }
                     _ => None,
                 })
         };
-        let Some((name, expr)) = virtual_expr else {
+        let Some((name, declared_type, expr)) = virtual_expr else {
             return self
                 .resolve_input_column(table_index, column_id)
                 .map(DefinitionArgument::Column);
@@ -257,7 +283,11 @@ where A: TypeCheckAdapter
         }
         expanding.pop();
         self.apply_definition(&definition, arguments)
-            .map(DefinitionArgument::Expr)
+            .map(|resolved| {
+                DefinitionArgument::Expr(Box::new(
+                    crate::binder::widen_virtual_expr_to_declared_type(*resolved, &declared_type),
+                ))
+            })
     }
 
     /// The column of the masked table `table_index` that `param`, an implicit

@@ -678,6 +678,12 @@ impl PhysicalPlanBuilder {
                     )
                 });
                 if !all_true {
+                    plan = super::scan_read_hints::apply_fuse_scan_read_hints(
+                        plan,
+                        &predicates,
+                        &projections,
+                        false,
+                    );
                     plan = PhysicalPlan::new(crate::physical_plans::Filter {
                         meta: PhysicalPlanMeta::new("Filter"),
                         projections,
@@ -1031,6 +1037,7 @@ impl PhysicalPlanBuilder {
                 key_paths: virtual_column.key_paths.clone(),
                 data_type: Box::new(virtual_column.data_type.clone()),
                 is_try: virtual_column.is_try,
+                null_only: false,
             };
             virtual_column_fields.push(virtual_column_field);
         }

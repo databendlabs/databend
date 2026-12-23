@@ -3,17 +3,12 @@
 CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CURDIR"/../../../shell_env.sh
 
-WAREHOUSE_PATH="${PAIMON_WAREHOUSE_PATH:-${TESTS_DATA_DIR}/paimon_warehouse}"
-
 "${CURDIR}"/../../../sqllogictests/scripts/prepare_paimon_fs_data.sh >/dev/null 2>&1
 
 echo "DROP CATALOG IF EXISTS paimon_fs" | bendsql_connect_root
 
 cat <<EOF | bendsql_connect_root
-CREATE CATALOG paimon_fs TYPE = PAIMON CONNECTION = (
-    METASTORE = 'filesystem',
-    WAREHOUSE = '${WAREHOUSE_PATH}'
-);
+CREATE CATALOG paimon_fs TYPE = PAIMON CONNECTION = (${PAIMON_CATALOG_CONNECTION});
 EOF
 
 # System-table names contain '$'; queries are single-quoted so the shell leaves

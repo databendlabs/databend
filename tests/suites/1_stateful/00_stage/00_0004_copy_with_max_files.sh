@@ -29,21 +29,21 @@ CREATE TABLE ${table} (
 	done
 done
 
-rm -rf /tmp/00_0004
-mkdir -p /tmp/00_0004
+# A COPY transform can not take a connection, so it reads through a stage.
+stmt "create or replace stage s_00_0004 url='s3://testbucket/00_0004/' ${S3_CONNECTION}"
 
 gen_files() {
-cat << EOF > /tmp/00_0004/f1.csv
+cat << EOF | aws_s3 cp - s3://testbucket/00_0004/f1.csv
 1,1
 2,2
 EOF
 
-cat << EOF > /tmp/00_0004/f2.csv
+cat << EOF | aws_s3 cp - s3://testbucket/00_0004/f2.csv
 3,3
 4,4
 EOF
 
-cat << EOF > /tmp/00_0004/f3.csv
+cat << EOF | aws_s3 cp - s3://testbucket/00_0004/f3.csv
 5,5
 6,6
 EOF
@@ -61,12 +61,12 @@ do
 			do
 				table="test_max_files_force_${force}_purge_${purge}_transform_${transform}"
 				if [ "$transform" = true ]; then
-					copied=$(echo "copy into ${table} from 'fs:///tmp/00_0004/' FILE_FORMAT = (type = CSV) max_files=2 force=${force} purge=${purge}" | bendsql_connect_root | wc -l |  sed 's/ //g')
+					copied=$(echo "copy into ${table} from @s_00_0004 FILE_FORMAT = (type = CSV) max_files=2 force=${force} purge=${purge}" | bendsql_connect_root | wc -l |  sed 's/ //g')
         else
-					copied=$(echo "copy into ${table} from (select \$1, \$2 from 'fs:///tmp/00_0004/') FILE_FORMAT = (type = CSV) max_files=2 force=${force} purge=${purge}" | bendsql_connect_root | wc -l |  sed 's/ //g')
+					copied=$(echo "copy into ${table} from (select \$1, \$2 from @s_00_0004) FILE_FORMAT = (type = CSV) max_files=2 force=${force} purge=${purge}" | bendsql_connect_root | wc -l |  sed 's/ //g')
         fi
 				copied_rows=$(echo "select count(*) from ${table}" | bendsql_connect_root)
-				remain=$(ls -1 /tmp/00_0004/ | wc -l |  sed 's/ //g')
+				remain=$(aws_s3 ls s3://testbucket/00_0004/ | wc -l |  sed 's/ //g')
 				echo "copied ${copied} files with ${copied_rows} rows, remain ${remain} files"
 			done
 		done
@@ -99,8 +99,10 @@ for i in {1..15001}
 do
 	echo "${i},1" > ${DIR}/f${i}.csv
 done
+aws_s3 rm --recursive s3://testbucket/00_0004_2/
+aws_s3 sync ${DIR} s3://testbucket/00_0004_2/
 
-stmt "copy into ${TABLE} from 'fs://${DIR}/' FILE_FORMAT = (type = CSV)"
-stmt "copy into ${TABLE} from 'fs://${DIR}/' FILE_FORMAT = (type = CSV) force=true"
-query "copy into ${TABLE} from 'fs://${DIR}/' FILE_FORMAT = (type = CSV) force=true purge=true return_failed_only=true"
+stmt "copy into ${TABLE} from 's3://testbucket/00_0004_2/' ${S3_CONNECTION} FILE_FORMAT = (type = CSV)"
+stmt "copy into ${TABLE} from 's3://testbucket/00_0004_2/' ${S3_CONNECTION} FILE_FORMAT = (type = CSV) force=true"
+query "copy into ${TABLE} from 's3://testbucket/00_0004_2/' ${S3_CONNECTION} FILE_FORMAT = (type = CSV) force=true purge=true return_failed_only=true"
 query "drop table ${TABLE}"

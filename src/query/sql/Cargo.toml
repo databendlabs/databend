@@ -8,7 +8,6 @@ edition = { workspace = true }
 
 [features]
 default = []
-storage-hdfs = ["databend-common-config/storage-hdfs"]
 
 [dependencies]
 databend-common-ast = { workspace = true }

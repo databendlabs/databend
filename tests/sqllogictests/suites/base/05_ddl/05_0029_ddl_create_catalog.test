@@ -18,6 +18,35 @@ SHOW CATALOGS LIKE 'a''b%'
 statement error 1001
 CREATE CATALOG ctl TYPE=ICEBERG CONNECTION=(TYPE='REST' ADDRESS='http://127.0.0.1:1000' WAREHOUSE='default' );
 
+# Local filesystem warehouses are rejected across Iceberg and Paimon catalogs.
+statement error iceberg catalog warehouse "/tmp/iceberg" is on the local filesystem, which is not supported
+CREATE CATALOG ctl TYPE=ICEBERG CONNECTION=(TYPE='REST' ADDRESS='http://127.0.0.1:1000' WAREHOUSE='/tmp/iceberg');
+
+statement error iceberg catalog warehouse "file:///tmp/iceberg" is on the local filesystem, which is not supported
+CREATE CATALOG ctl TYPE=ICEBERG CONNECTION=(TYPE='REST' ADDRESS='http://127.0.0.1:1000' WAREHOUSE='file:///tmp/iceberg');
+
+statement error iceberg catalog warehouse "fs:///tmp/iceberg" is on the local filesystem, which is not supported
+CREATE CATALOG ctl TYPE=ICEBERG CONNECTION=(TYPE='HIVE' ADDRESS='thrift://127.0.0.1:9083' WAREHOUSE='fs:///tmp/iceberg');
+
+statement error paimon catalog warehouse "/tmp/paimon" is on the local filesystem, which is not supported
+CREATE CATALOG ctl TYPE=PAIMON CONNECTION=(WAREHOUSE='/tmp/paimon');
+
+statement error paimon catalog warehouse "file:///tmp/paimon" is on the local filesystem, which is not supported
+CREATE CATALOG ctl TYPE=PAIMON CONNECTION=(WAREHOUSE='file:///tmp/paimon');
+
+statement error paimon catalog warehouse "fs:///tmp/paimon" is on the local filesystem, which is not supported
+CREATE CATALOG ctl TYPE=PAIMON CONNECTION=(WAREHOUSE='fs:///tmp/paimon');
+
+statement error paimon catalog warehouse "relative/paimon" is on the local filesystem, which is not supported
+CREATE CATALOG ctl TYPE=PAIMON CONNECTION=(METASTORE='filesystem' WAREHOUSE='relative/paimon');
+
+statement error paimon catalog warehouse "/tmp/paimon" is on the local filesystem, which is not supported
+CREATE CATALOG ctl TYPE=PAIMON CONNECTION=(METASTORE='rest' URI='http://127.0.0.1:1000' WAREHOUSE='/tmp/paimon');
+
+# Paimon REST catalogs allow non-URI warehouse identifiers and proceed past local-path rejection.
+statement error uri for paimon rest catalog is not specified
+CREATE CATALOG ctl TYPE=PAIMON CONNECTION=(METASTORE='rest' WAREHOUSE='default');
+
 statement ok
 CREATE DATABASE db1;
 

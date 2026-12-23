@@ -60,6 +60,14 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("div", &["intdiv"]);
     registry.register_aliases("modulo", &["mod"]);
     registry.register_aliases("pow", &["power"]);
+    registry.register_aliases("to_float64", &["to_double"]);
+    registry.register_aliases("try_to_float64", &["try_to_double"]);
+    registry.register_aliases("bit_and", &["bitand"]);
+    registry.register_aliases("bit_or", &["bitor"]);
+    registry.register_aliases("bit_xor", &["bitxor"]);
+    registry.register_aliases("bit_not", &["bitnot"]);
+    registry.register_aliases("bit_shift_left", &["bitshiftleft"]);
+    registry.register_aliases("bit_shift_right", &["bitshiftright"]);
 
     register_unary_minus(registry);
     registry.register_rounding_dependent(register_string_to_number);

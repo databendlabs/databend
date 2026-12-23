@@ -44,7 +44,6 @@ fn run_covar_pop_cases(file: &mut impl Write, simulator: impl AggregationSimulat
     let columns = columns.as_slice();
 
     write_aggregate_expr_case(file, "covar_pop(a, b)", columns, simulator, vec![]);
-    write_aggregate_expr_case(file, "var_pop(a, b)", columns, simulator, vec![]);
     write_aggregate_expr_case(file, "covar_pop(f, b)", columns, simulator, vec![]);
     write_aggregate_expr_case(file, "covar_pop(NULL, b)", columns, simulator, vec![]);
     write_aggregate_expr_case(file, "covar_pop(a, x_null)", columns, simulator, vec![]);
