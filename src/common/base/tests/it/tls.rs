@@ -122,12 +122,33 @@ fn test_default_policy_negotiates_hybrid_post_quantum() {
 }
 
 #[test]
-fn test_default_classical_fallback_is_p384() {
-    // A peer without post-quantum support that prefers X25519. The default client neither
-    // lists X25519 nor sends an X25519 key share, so the peer cannot pick it.
+fn test_default_classical_fallback_keeps_ring_groups() {
+    // Peers without post-quantum support that could connect to the ring provider still
+    // connect with the default policy.
     let classical_server = policy(&["X25519", "secp256r1", "secp384r1"], "1.2");
     let server = handshake(
         client_config(&TlsPolicy::default(), BOTH),
+        server_config(&classical_server),
+    )
+    .unwrap();
+    assert_eq!(negotiated(&server).0, NamedGroup::X25519);
+
+    let p256_only = policy(&["secp256r1"], "1.2");
+    let server = handshake(
+        client_config(&TlsPolicy::default(), BOTH),
+        server_config(&p256_only),
+    )
+    .unwrap();
+    assert_eq!(negotiated(&server).0, NamedGroup::secp256r1);
+}
+
+#[test]
+fn test_strict_policy_falls_back_to_p384_only() {
+    // Without the 256-bit curves, a peer without post-quantum support gets P-384.
+    let strict = policy(&["X25519MLKEM768", "secp384r1"], "1.2");
+    let classical_server = policy(&["X25519", "secp256r1", "secp384r1"], "1.2");
+    let server = handshake(
+        client_config(&strict, BOTH),
         server_config(&classical_server),
     )
     .unwrap();
@@ -135,13 +156,7 @@ fn test_default_classical_fallback_is_p384() {
 
     // A peer with neither post-quantum support nor P-384 is refused.
     let x25519_only = policy(&["X25519", "secp256r1"], "1.2");
-    assert!(
-        handshake(
-            client_config(&TlsPolicy::default(), BOTH),
-            server_config(&x25519_only),
-        )
-        .is_err()
-    );
+    assert!(handshake(client_config(&strict, BOTH), server_config(&x25519_only)).is_err());
 }
 
 #[test]
@@ -158,15 +173,28 @@ fn test_server_follows_client_order() {
 }
 
 #[test]
-fn test_default_server_retries_x25519_client_with_p384() {
-    // A classical client that prefers X25519 and sends only an X25519 key share. The
-    // default server does not accept X25519 and asks for P-384 with a HelloRetryRequest.
+fn test_server_retries_x25519_client_with_p384_without_x25519() {
+    // A classical client that prefers X25519 and sends only an X25519 key share.
     let client_policy = policy(&["X25519", "secp384r1"], "1.2");
+
+    // The default server accepts it as is.
     let server = handshake(
         client_config(&client_policy, BOTH),
         server_config(&TlsPolicy::default()),
     )
     .unwrap();
+    assert_eq!(
+        negotiated(&server),
+        (
+            NamedGroup::X25519,
+            ProtocolVersion::TLSv1_3,
+            HandshakeKind::Full
+        )
+    );
+
+    // A server without X25519 asks for P-384 with a HelloRetryRequest.
+    let strict = policy(&["X25519MLKEM768", "secp384r1"], "1.2");
+    let server = handshake(client_config(&client_policy, BOTH), server_config(&strict)).unwrap();
     assert_eq!(
         negotiated(&server),
         (
@@ -206,7 +234,7 @@ fn test_tls12() {
         ProtocolVersion::TLSv1_2,
         "TLS 1.2 is accepted by default"
     );
-    assert_eq!(negotiated(&server).0, NamedGroup::secp384r1);
+    assert_eq!(negotiated(&server).0, NamedGroup::X25519);
 
     let tls13_only = policy(&DEFAULT_KEY_EXCHANGE_GROUPS, "1.3");
     assert!(handshake(client_config(&default, tls12), server_config(&tls13_only)).is_err());
