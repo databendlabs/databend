@@ -676,8 +676,7 @@ $$;
 statement ok
 DROP FUNCTION f_script_capture;
 
-# An argument moved into a subquery of the body reads the script variable
-# where the call is, though the subquery names a column of the same name.
+# UDF arguments read script variables at the call site.
 statement ok
 CREATE OR REPLACE FUNCTION f_script_subquery AS (a) -> sum(a) + (SELECT a FROM (SELECT 1 AS x));
 
@@ -693,7 +692,47 @@ $$;
 400
 
 statement ok
+CREATE OR REPLACE FUNCTION f_script_subquery_arg AS (a) -> sum(1) + (SELECT a FROM (SELECT 1 AS x));
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_subquery_arg((SELECT x)) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+103
+
+statement ok
+DROP FUNCTION f_script_subquery_arg;
+
+statement ok
 DROP FUNCTION f_script_subquery;
+
+statement ok
+CREATE OR REPLACE FUNCTION f_script_sum AS (a) -> sum(a);
+
+statement ok
+CREATE OR REPLACE SEQUENCE s_script_names;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET s_script_names := 10;
+    LET y := (SELECT f_script_sum(nextval(s_script_names)) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+6
+
+statement ok
+DROP SEQUENCE s_script_names;
+
+statement ok
+DROP FUNCTION f_script_sum;
 
 # A script name in brackets is the value, for a tuple too, which only a
 # literal index reads.

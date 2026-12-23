@@ -27,6 +27,8 @@ use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
 use databend_common_ast::ast::Identifier;
 use databend_common_ast::ast::LambdaArgument;
 use databend_common_ast::ast::Query;
+use databend_common_ast::ast::SelectTarget;
+use databend_common_ast::ast::SetExpr;
 use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UriLocation;
 use databend_common_ast::parser::Dialect;
@@ -929,9 +931,6 @@ where A: super::TypeCheckAdapter
             .into_iter()
             .zip(args)
             .map(|((name, target_type), arg)| {
-                // The arguments are written where the call is, so their
-                // script variable references resolve there, not in the body
-                // they move into, see `CallerScriptVarRefs`.
                 let mut arg = arg.clone();
                 arg.walk_mut(&mut CallerScriptVarRefs {
                     script_value: &|column| self.script_value_here(column),
@@ -1665,12 +1664,8 @@ impl SqlUdfParameterSubstitution<'_> {
     }
 }
 
-/// Puts in place of each script variable reference of an argument of a SQL UDF
-/// call the value it stands for where the call is, if SQL names nothing by
-/// it there: the body that the argument moves into, such as a subquery or a
-/// lambda of it, names other things. A reference that SQL names something by
-/// is left, to be rejected as ambiguous; so is one in a subquery or a lambda
-/// of the argument, which resolves where it is.
+/// Resolves script variable references of a UDF argument at the call site,
+/// before the argument moves into the body, whose scopes name other things.
 struct CallerScriptVarRefs<'a> {
     script_value: &'a dyn Fn(&ColumnRef) -> Option<Expr>,
 }
@@ -1696,13 +1691,33 @@ impl AstVisitorMut for CallerScriptVarRefs<'_> {
                 }
                 Ok(VisitControl::SkipChildren)
             }
+            // `nextval` takes a sequence name.
+            Expr::FunctionCall { func, .. } if func.name.name.eq_ignore_ascii_case("nextval") => {
+                Ok(VisitControl::SkipChildren)
+            }
             _ => Ok(VisitControl::Continue),
         }
     }
 
-    fn visit_query(&mut self, _query: &mut Query) -> Result<VisitControl> {
-        Ok(VisitControl::SkipChildren)
+    fn visit_query(&mut self, query: &mut Query) -> Result<VisitControl> {
+        Ok(match names_nothing_itself(query) {
+            true => VisitControl::Continue,
+            false => VisitControl::SkipChildren,
+        })
     }
+}
+
+/// No FROM, CTE or SELECT alias, so all its names come from outer scopes.
+fn names_nothing_itself(query: &Query) -> bool {
+    let SetExpr::Select(select) = &query.body else {
+        return false;
+    };
+    query.with.is_none()
+        && select.from.is_empty()
+        && select
+            .select_list
+            .iter()
+            .all(|target| matches!(target, SelectTarget::AliasedExpr { alias: None, .. }))
 }
 
 /// Finds the first unqualified name of an expression that is free in it and
