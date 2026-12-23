@@ -634,6 +634,17 @@ $$;
 ----
 10
 
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT [(10, 20)][number + 1][k] FROM numbers(1));
+    RETURN y;
+END;
+$$;
+----
+10
+
 # A script name of an internal column is the value where no table has it.
 query I
 EXECUTE IMMEDIATE $$
@@ -692,6 +703,15 @@ EXECUTE IMMEDIATE $$
 BEGIN
     LET _row_id := 7;
     LET y := (SELECT 5 AS _row_id WHERE _row_id = 7);
+    RETURN y;
+END;
+$$;
+
+statement error `_row_id` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET _row_id := 7;
+    LET y := (SELECT (SELECT _row_id) FROM (SELECT 5 AS _row_id) AS t);
     RETURN y;
 END;
 $$;

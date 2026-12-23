@@ -345,32 +345,22 @@ where A: super::TypeCheckAdapter
                 let mut result_type = data_type;
                 for (index, path_id) in path_ids.into_iter().enumerate() {
                     let string_result = string_result && index == last_index;
-                    // A tuple is read by a literal index or name, which a key
-                    // in brackets also is once its script name is read as the
-                    // value.
-                    if !string_result
-                        && matches!(result_type.remove_nullable(), DataType::Tuple(_))
-                        && let Some(path) = tuple_path_literal(arena, path_id)
-                    {
-                        let deref!((next_scalar, next_type)) = self
-                            .resolve_map_access_from_scalar(
-                                span,
-                                span,
-                                scalar,
-                                result_type,
-                                VecDeque::from([path]),
-                            )?;
-                        scalar = next_scalar;
-                        result_type = next_type;
-                        continue;
-                    }
                     let deref!((path_scalar, _)) = self.resolve_core(arena, path_id)?;
+                    let tuple_get = if string_result {
+                        None
+                    } else {
+                        self.try_resolve_tuple_get(span, &scalar, &result_type, &path_scalar)
+                    };
                     let func_name = if string_result { "get_string" } else { "get" };
-                    let deref!((next_scalar, next_type)) =
-                        self.resolve_scalar_function_call(span, func_name, vec![], vec![
-                            scalar,
-                            path_scalar,
-                        ])?;
+                    let deref!((next_scalar, next_type)) = match tuple_get {
+                        Some(result) => result?,
+                        None => {
+                            self.resolve_scalar_function_call(span, func_name, vec![], vec![
+                                scalar,
+                                path_scalar,
+                            ])?
+                        }
+                    };
                     scalar = next_scalar;
                     result_type = next_type;
                 }
@@ -744,6 +734,43 @@ where A: super::TypeCheckAdapter
                 FunctionCall::new(span, func_name, vec![], vec![scalar.clone()])?.into()
             }
         })
+    }
+
+    /// `get(tuple, key)` where `key` is a constant index or name, which reads
+    /// a tuple as `tuple[1]` does: a key in brackets is a constant once its
+    /// script name is read as the value, while only a literal index lowers to
+    /// a tuple access.
+    pub(super) fn try_resolve_tuple_get(
+        &mut self,
+        span: Span,
+        tuple: &ScalarExpr,
+        tuple_type: &DataType,
+        key: &ScalarExpr,
+    ) -> Option<Result<Box<(ScalarExpr, DataType)>>> {
+        if !matches!(tuple_type.remove_nullable(), DataType::Tuple(_)) {
+            return None;
+        }
+        let ScalarExpr::ConstantExpr(ConstantExpr {
+            span: key_span,
+            value,
+        }) = key
+        else {
+            return None;
+        };
+        let path = match value {
+            Scalar::String(name) => Literal::String(name.clone()),
+            Scalar::Number(number) => {
+                Literal::UInt64(u64::try_from(number.integer_to_i128()?).ok()?)
+            }
+            _ => return None,
+        };
+        Some(self.resolve_map_access_from_scalar(
+            span,
+            span,
+            tuple.clone(),
+            tuple_type.clone(),
+            VecDeque::from([(*key_span, path)]),
+        ))
     }
 
     pub(super) fn resolve_map_access_from_scalar(
@@ -1212,20 +1239,6 @@ impl StaticVariantAccess {
             _ => None,
         }
     }
-}
-
-/// The path of a tuple access that the literal at `id` is, as `t[1]` or
-/// `t['name']` writes it.
-fn tuple_path_literal(arena: &CoreExprArena<'_>, id: CoreExprId) -> Option<(Span, Literal)> {
-    let CoreExpr::Literal { span, value } = arena.get(id) else {
-        return None;
-    };
-    let literal = match value {
-        Scalar::String(name) => Literal::String(name.clone()),
-        Scalar::Number(number) => Literal::UInt64(u64::try_from(number.integer_to_i128()?).ok()?),
-        _ => return None,
-    };
-    Some((*span, literal))
 }
 
 fn keypath_from_scalar(value: &Scalar) -> Option<OwnedKeyPath> {

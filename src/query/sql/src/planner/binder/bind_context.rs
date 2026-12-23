@@ -400,8 +400,9 @@ struct NameResolutionCandidates {
     /// The internal column of the name, if no column has it, or the error
     /// finding its table.
     internal: Option<Result<ResolvedRef>>,
-    /// Whether that error is that no table has the internal column.
-    internal_without_table: bool,
+    /// Whether an internal column that no table has is no candidate, so that
+    /// the search goes on, rather than the error that its table is not found.
+    skip_internal_without_table: bool,
 }
 
 impl NameResolutionCandidates {
@@ -998,8 +999,6 @@ impl BindContext {
         column: &Identifier,
         available_aliases: AliasLookup<'_>,
         name_resolution_ctx: &NameResolutionContext,
-        // Whether an internal column that no table has is no candidate, so
-        // that the names of the later sources are searched.
         skip_internal_without_table: bool,
     ) -> Result<NameResolutionCandidates> {
         let name = &column.name;
@@ -1015,7 +1014,10 @@ impl BindContext {
             return Err(err.set_span(column.span));
         }
 
-        let mut result = NameResolutionCandidates::default();
+        let mut result = NameResolutionCandidates {
+            skip_internal_without_table,
+            ..Default::default()
+        };
         for source in order.sources() {
             match source {
                 NameSource::Columns => Self::search_bound_columns_in_context(
@@ -1042,10 +1044,6 @@ impl BindContext {
                         );
                     }
                 }
-            }
-            if skip_internal_without_table && result.internal_without_table {
-                result.internal = None;
-                result.internal_without_table = false;
             }
             if !result.is_empty() {
                 break;
@@ -1205,19 +1203,15 @@ impl BindContext {
                 table_name: table.map(|n| n.to_owned()),
                 internal_column,
             };
-            result.internal = Some(
-                match bind_context.find_internal_column_table_index(&column_binding) {
-                    Ok(Some(table_index)) => Ok(ResolvedRef::InternalColumn {
-                        table_index,
-                        column: column_binding.internal_column,
-                    }),
-                    Ok(None) => {
-                        result.internal_without_table = true;
-                        Err(internal_column_table_not_found(&column_binding))
-                    }
-                    Err(err) => Err(err),
-                },
-            );
+            result.internal = match bind_context.find_internal_column_table_index(&column_binding) {
+                Ok(Some(table_index)) => Some(Ok(ResolvedRef::InternalColumn {
+                    table_index,
+                    column: column_binding.internal_column,
+                })),
+                Ok(None) if result.skip_internal_without_table => None,
+                Ok(None) => Some(Err(internal_column_table_not_found(&column_binding))),
+                Err(err) => Some(Err(err)),
+            };
         }
     }
 
