@@ -726,6 +726,11 @@ pub struct CteInfo {
     pub columns: Vec<ColumnBinding>,
     pub materialized_cte_info: Option<Arc<MaterializedCTEInfo>>,
     pub user_specified_materialized: bool,
+    /// The scope that encloses the query owning the `WITH` clause, captured where the
+    /// CTE is defined. The body is bound with this as its parent, so a CTE inside a
+    /// correlated subquery can reference the outer query, but never columns that only
+    /// the referencing site provides.
+    pub definition_parent: Option<Arc<BindContext>>,
 }
 
 #[derive(Clone, Debug)]
