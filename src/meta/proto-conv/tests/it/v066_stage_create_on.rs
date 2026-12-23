@@ -46,7 +46,7 @@ fn test_decode_v66_stage() -> anyhow::Result<()> {
     let want = || mt::principal::StageInfo {
         stage_name: "stage_name".to_string(),
         stage_type: mt::principal::StageType::Internal,
-        user_stage: None,
+        stage_id: None,
         stage_params: mt::principal::StageParams {
             storage: StorageParams::S3(StorageS3Config {
                 bucket: "test".to_string(),

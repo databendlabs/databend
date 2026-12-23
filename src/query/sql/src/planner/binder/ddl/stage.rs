@@ -87,7 +87,7 @@ impl Binder {
             None => {
                 if stage_name == "~" {
                     let user = self.ctx.get_current_user()?;
-                    StageInfo::new_user_stage(&self.ctx.get_tenant(), &user.name, user.stage_id)
+                    StageInfo::new_user_stage(&user.name, user.stage_id)
                 } else {
                     StageInfo::new_internal_stage(stage_name)
                 }

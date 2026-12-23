@@ -225,7 +225,7 @@ const META_CHANGE_LOG: &[(u64, &str)] = &[
     (193, "2026-11-02: Add: CsvFileFormatParams quote_non_numeric quote style"),
     (194, "2026-11-25: Add: TableDataType TimestampNtz"),
     (195, "2026-12-16: Add: data_mask.proto/DatamaskMeta.strict"),
-    (196, "2026-12-21: Add: UserInfo.stage_id and StageInfo.user_stage"),
+    (196, "2026-12-21: Add: UserInfo.stage_id and StageInfo.stage_id"),
     // Dear developer:
     //      If you're gonna add a new metadata version, you'll have to add a test for it.
     //      You could just copy an existing test file(e.g., `../tests/it/v024_table_meta.rs`)

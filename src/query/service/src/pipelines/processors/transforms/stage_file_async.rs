@@ -289,7 +289,7 @@ impl StageFileAsyncContext {
 
         let mut stage_info = if stage_name == "~" {
             let user = ctx.get_current_user()?;
-            StageInfo::new_user_stage(&ctx.get_tenant(), &user.name, user.stage_id)
+            StageInfo::new_user_stage(&user.name, user.stage_id)
         } else {
             UserApiProvider::instance()
                 .get_stage(&ctx.get_tenant(), stage_name)

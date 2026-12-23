@@ -435,11 +435,7 @@ mod tests {
     fn user_stage_with_invalid_name_is_rejected() {
         // Rejected before touching the global DataOperator.
         for name in ["", ".", "..", "../..", "alice/", "/"] {
-            let stage = StageInfo::new_user_stage(
-                &databend_common_meta_app::tenant::Tenant::new_literal("test"),
-                name,
-                None,
-            );
+            let stage = StageInfo::new_user_stage(name, None);
             assert!(internal_stage_storage_params(&stage).is_err(), "{name:?}");
             assert!(init_stage_operator(&stage).is_err(), "{name:?}");
         }

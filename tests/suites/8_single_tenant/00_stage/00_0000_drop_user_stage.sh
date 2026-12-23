@@ -36,7 +36,7 @@ stage_prefix() {
 	local prefix
 	prefix=$(stage_s3_prefix @~ --user "$1" --password "$2") || return
 	# This regression intentionally checks the physical layout and instance ID.
-	[[ $prefix =~ /user_stage/[^/]+/$1/[0-9]+/$ ]] || return 1
+	[[ $prefix =~ /stage_v2/user/$1/[0-9]+/$ ]] || return 1
 	printf '%s\n' "$prefix"
 }
 
