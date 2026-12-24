@@ -7,6 +7,22 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
+        # Temporary rollout check: bypass preinstalled binaries and shared mirrors on this PR.
+        if [[ "$GITHUB_HEAD_REF" == "ci/bendsql-035-results" ]]; then
+          arch=$(dpkg --print-architecture)
+          case "$arch" in
+            arm64) sha=1d8178dd6bfbcc460af8b738fda80f407e6f66504f7f40f0b00f5415bb22a640 ;;
+            amd64) sha=ccf3d6aa40e5201ee179dd089bc7102655eca63b3102301d74b2914dc558d1b2 ;;
+            *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+          esac
+          deb="$RUNNER_TEMP/bendsql_0.35.0_${arch}.deb"
+          curl -fsSL --retry 3 "https://github.com/databendlabs/bendsql/releases/download/v0.35.0/${deb##*/}" -o "$deb"
+          echo "$sha  $deb" | sha256sum --check -
+          sudo dpkg -i "$deb"
+          hash -r
+          bendsql --version | grep -E '^bendsql 0\.35\.0(-| |$)'
+          exit 0
+        fi
         if command -v bendsql >/dev/null 2>&1; then
           bendsql --version
           exit 0
