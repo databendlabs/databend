@@ -14,6 +14,7 @@
 
 pub mod accumulator;
 mod cluster_statistics;
+mod column_defaults;
 mod column_statistic;
 mod endpoint_sort;
 mod hilbert;
@@ -35,6 +36,7 @@ pub use cluster_statistics::VectorClusterOperator;
 pub(crate) use cluster_statistics::calculate_block_depths;
 pub(crate) use cluster_statistics::cluster_key_types_for_depth;
 pub(crate) use cluster_statistics::cluster_stats_from_col_stats;
+pub(crate) use cluster_statistics::effective_cluster_level;
 pub(crate) use cluster_statistics::get_min_max_stats;
 pub(crate) use cluster_statistics::hilbert_bounds_for_diagnostics;
 pub(crate) use cluster_statistics::partition_values;
@@ -42,10 +44,12 @@ pub(crate) use cluster_statistics::prepare_cluster_key_exprs;
 pub(crate) use cluster_statistics::same_partition;
 pub use cluster_statistics::sort_by_cluster_stats;
 pub use cluster_statistics::vector_cluster_info_from_column;
+pub use column_defaults::ColumnDefaults;
 pub use column_statistic::END_OF_UNICODE_RANGE;
 pub use column_statistic::STATS_STRING_PREFIX_LEN;
 pub use column_statistic::Trim;
 pub use column_statistic::calc_column_distinct_of_values;
+pub use column_statistic::column_sums;
 pub use column_statistic::gen_columns_statistics;
 pub use column_statistic::scalar_min_max;
 pub(crate) use column_statistic::trim_column_min_max;

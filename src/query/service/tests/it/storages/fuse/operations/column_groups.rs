@@ -203,7 +203,7 @@ async fn split_blocks(fixture: &TestFixture, name: &str, drop_stats_of: &[&str])
                                 .iter()
                                 .map(|id| format!("v{id}"))
                                 .collect::<Vec<_>>();
-                            StringType::from_data(values.iter().map(String::as_str).collect())
+                            StringType::from_data(values.iter().map(String::as_str))
                                 .wrap_nullable(None)
                         }
                         _ => data.get_by_offset(*index).to_column(),
@@ -410,6 +410,20 @@ async fn test_range_pruning_split_block_without_column_stats() -> anyhow::Result
     setup(&fixture, &["s", "a"]).await?;
     assert_same(&fixture, "select id from {t} where s = 'v7'").await?;
     assert_same(&fixture, "select id from {t} where a = 7").await?;
+    Ok(())
+}
+
+/// Blocks that store a column without statistics are not taken for blocks that do not
+/// store it when COMPACT SEGMENT and ANALYZE reduce the summaries.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stats_of_blocks_storing_column_without_stats() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    setup(&fixture, &["s"]).await?;
+    for sql in ["optimize table {t} compact segment", "analyze table {t}"] {
+        execute_on_both(&fixture, sql).await?;
+        assert_same(&fixture, "select min(s), max(s) from {t}").await?;
+        assert_same(&fixture, "select id from {t} where s = 'v7'").await?;
+    }
     Ok(())
 }
 

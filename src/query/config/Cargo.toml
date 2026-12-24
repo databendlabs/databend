@@ -10,7 +10,6 @@ edition = { workspace = true }
 
 [features]
 default = []
-storage-hdfs = ["databend-common-storage/storage-hdfs"]
 
 [dependencies]
 anyhow = { workspace = true }

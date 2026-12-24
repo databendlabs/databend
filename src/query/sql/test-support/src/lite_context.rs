@@ -23,7 +23,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::Utc;
+use databend_common_ast::ast::ColumnExpr;
 use databend_common_ast::ast::CreateTableSource;
+use databend_common_ast::ast::Engine;
 use databend_common_ast::ast::Statement;
 use databend_common_base::base::BuildInfo;
 use databend_common_base::base::BuildInfoRef;
@@ -43,10 +45,10 @@ use databend_common_catalog::catalog::CatalogManager;
 use databend_common_catalog::cluster_info::Cluster;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::lock::LockTableOption;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::StreamColumn;
 use databend_common_catalog::query_kind::QueryKind;
 use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
@@ -66,15 +68,22 @@ use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BLOCK_NAME_COLUMN_ID;
+use databend_common_expression::CHANGE_ROW_ID_COLUMN_ID;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
+use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
+use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::ROW_ID_COLUMN_ID;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::VECTOR_SCORE_COLUMN_ID;
 use databend_common_expression::resolve_type_name;
 use databend_common_expression::types::NumberDataType;
 use databend_common_io::prelude::InputFormatSettings;
@@ -93,6 +102,7 @@ use databend_common_settings::Settings;
 use databend_common_sql::Metadata;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Planner;
+use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
 use databend_common_sql::normalize_identifier;
 use databend_common_sql::optimize;
 use databend_common_sql::optimizer::OptimizerContext;
@@ -122,6 +132,7 @@ use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::ChangeType;
+use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING;
 
 use crate::ReplayInput;
 use crate::ReplayRowAccessPolicy;
@@ -257,6 +268,46 @@ impl DummyCatalog {
             .insert((database.to_string(), table.name().to_string()), table);
     }
 
+    fn set_table_engine(&self, database: &str, table_name: &str, engine: &str) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            fake.table_info.meta.engine = engine.to_string();
+            tables.insert(key, Arc::new(fake));
+        }
+    }
+
+    fn add_table_index(&self, req: CreateTableIndexReq) -> Result<()> {
+        let mut tables = self.tables.write().unwrap();
+        for table in tables.values_mut() {
+            if table.get_id() == req.table_id
+                && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+            {
+                let mut fake = fake.clone();
+                fake.table_info.meta.indexes.insert(
+                    req.name.clone(),
+                    databend_common_meta_app::schema::TableIndex {
+                        name: req.name,
+                        version: "v1".to_string(),
+                        index_type: req.index_type,
+                        column_ids: req.column_ids,
+                        sync_creation: req.sync_creation,
+                        options: req.options,
+                    },
+                );
+                *table = Arc::new(fake);
+                return Ok(());
+            }
+        }
+        Err(ErrorCode::UnknownTableId(format!(
+            "Unknown table id {}",
+            req.table_id
+        )))
+    }
+
     fn clear_tables(&self) {
         self.tables.write().unwrap().clear();
     }
@@ -341,13 +392,47 @@ impl Table for FakeTable {
         }
     }
 
-    // for test MERGE INTO
+    // for test MERGE INTO, DELETE with `_block_name`, and Fuse search/vector internal columns
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
         column_id == ROW_ID_COLUMN_ID
+            || column_id == BLOCK_NAME_COLUMN_ID
+            || (self.support_index()
+                && column_id >= VECTOR_SCORE_COLUMN_ID
+                && column_id != CHANGE_ROW_ID_COLUMN_ID)
+    }
+
+    fn support_index(&self) -> bool {
+        self.table_info.engine().eq_ignore_ascii_case("FUSE")
+    }
+
+    fn change_tracking_enabled(&self) -> bool {
+        self.table_info
+            .meta
+            .options
+            .get(OPT_KEY_CHANGE_TRACKING)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    }
+
+    fn stream_columns(&self) -> Vec<StreamColumn> {
+        if !self.change_tracking_enabled() {
+            return vec![];
+        }
+        [
+            ORIGIN_VERSION_COL_NAME,
+            ORIGIN_BLOCK_ID_COL_NAME,
+            ORIGIN_BLOCK_ROW_NUM_COL_NAME,
+        ]
+        .into_iter()
+        .map(|name| STREAM_COLUMN_FACTORY.get_stream_column(name).unwrap())
+        .collect()
     }
 
     fn support_column_projection(&self) -> bool {
         true
+    }
+
+    fn supported_lazy_materialize(&self) -> bool {
+        self.table_info.engine().eq_ignore_ascii_case("FUSE")
     }
 
     fn has_exact_total_row_count(&self) -> bool {
@@ -578,8 +663,8 @@ impl Catalog for DummyCatalog {
         unsupported("catalog::set_table_row_access_policy")
     }
 
-    async fn create_table_index(&self, _req: CreateTableIndexReq) -> Result<()> {
-        unsupported("catalog::create_table_index")
+    async fn create_table_index(&self, req: CreateTableIndexReq) -> Result<()> {
+        self.add_table_index(req)
     }
 
     async fn drop_table_index(&self, _req: DropTableIndexReq) -> Result<()> {
@@ -667,35 +752,6 @@ impl Catalog for DummyCatalog {
         unsupported("catalog::get_mv_definition")
     }
 
-    async fn create_dictionary(&self, _req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
-        unsupported("catalog::create_dictionary")
-    }
-
-    async fn drop_dictionary(
-        &self,
-        _dict_ident: dictionary_name_ident::DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>> {
-        unsupported("catalog::drop_dictionary")
-    }
-
-    async fn get_dictionary(
-        &self,
-        _req: dictionary_name_ident::DictionaryNameIdent,
-    ) -> Result<Option<GetDictionaryReply>> {
-        Ok(None)
-    }
-
-    async fn list_dictionaries(
-        &self,
-        _req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>> {
-        Ok(vec![])
-    }
-
-    async fn rename_dictionary(&self, _req: RenameDictionaryReq) -> Result<()> {
-        unsupported("catalog::rename_dictionary")
-    }
-
     async fn get_autoincrement_next_value(
         &self,
         _req: GetAutoIncrementNextValueReq,
@@ -740,7 +796,6 @@ pub struct LiteTableContext {
     copy_state: CopyState,
     fragment_id: FragmentId,
     mutation_state: MutationState,
-    merge_into_join: RwLock<MergeIntoJoin>,
     read_block_thresholds: ReadBlockThresholdsState,
     result_cache_state: ResultCacheState,
     variables: RwLock<HashMap<String, Scalar>>,
@@ -938,7 +993,6 @@ impl LiteTableContext {
                     .await
                     .map_err(|err| ErrorCode::Internal(err.to_string()))?,
                 default_catalog: default_catalog_dyn,
-                external_catalogs: HashMap::<String, Arc<dyn Catalog>>::new(),
                 catalog_creators: HashMap::<CatalogType, Arc<dyn CatalogCreator>>::new(),
                 catalog_caches: Default::default(),
             });
@@ -990,7 +1044,6 @@ impl LiteTableContext {
             copy_state: Default::default(),
             fragment_id: Default::default(),
             mutation_state: Default::default(),
-            merge_into_join: RwLock::new(MergeIntoJoin::default()),
             read_block_thresholds: Default::default(),
             result_cache_state: Default::default(),
             variables: RwLock::new(HashMap::new()),
@@ -1289,7 +1342,14 @@ impl LiteTableContext {
                 PolicyType::RowAccessPolicy,
                 &self.tenant,
                 policy.policy_id,
-                || async move { Ok(RawPolicyDef { body, args }) },
+                || async move {
+                    // Only a data mask has a compatible syntax.
+                    Ok(RawPolicyDef {
+                        body,
+                        args,
+                        strict: true,
+                    })
+                },
             )
             .await?;
 
@@ -1313,7 +1373,9 @@ impl LiteTableContext {
         let extras = planner.parse_sql(sql)?;
 
         match &extras.statement {
-            Statement::CreateTable(_) => self.register_table_sql(sql).await,
+            Statement::CreateTable(_) | Statement::CreateTableIndex(_) => {
+                self.register_table_sql(sql).await
+            }
             Statement::CreateUDF(_) => {
                 let metadata = Metadata::default_ref();
                 let name_resolution_ctx =
@@ -1385,7 +1447,24 @@ impl LiteTableContext {
                             let name =
                                 normalize_identifier(&column.name, &name_resolution_ctx).name;
                             let data_type = resolve_type_name(&column.data_type, not_null)?;
-                            Ok(TableField::new(&name, data_type))
+                            let mut field = TableField::new(&name, data_type);
+                            match column.expr {
+                                Some(ColumnExpr::Default(expr)) => {
+                                    field = field.with_default_expr(Some(expr.to_string()));
+                                }
+                                Some(ColumnExpr::Virtual(expr)) => {
+                                    field = field.with_computed_expr(Some(ComputedExpr::Virtual(
+                                        expr.to_string(),
+                                    )));
+                                }
+                                Some(ColumnExpr::Stored(expr)) => {
+                                    field = field.with_computed_expr(Some(ComputedExpr::Stored(
+                                        expr.to_string(),
+                                    )));
+                                }
+                                _ => {}
+                            }
+                            Ok(field)
                         })
                         .collect::<Result<Vec<_>>>()?,
                     Some(CreateTableSource::Like { .. }) => {
@@ -1465,7 +1544,44 @@ impl LiteTableContext {
                     column_stats,
                     histograms,
                     stmt.table_options,
-                )
+                )?;
+                // `ENGINE = FUSE` marks the fake table as a fuse table, for the planning that
+                // depends on the engine.
+                if matches!(stmt.engine, Some(Engine::Fuse)) {
+                    self.default_catalog
+                        .set_table_engine(&database, &table_name, "FUSE");
+                }
+                Ok(())
+            }
+            Statement::CreateTableIndex(_) => {
+                let plan = self.bind_sql(sql).await?;
+                let Plan::CreateTableIndex(p) = plan else {
+                    unreachable!("create index statement must bind to CreateTableIndexPlan");
+                };
+                let index_type = match p.index_type {
+                    databend_common_ast::ast::TableIndexType::Inverted => {
+                        databend_common_meta_app::schema::TableIndexType::Inverted
+                    }
+                    databend_common_ast::ast::TableIndexType::Ngram => {
+                        databend_common_meta_app::schema::TableIndexType::Ngram
+                    }
+                    databend_common_ast::ast::TableIndexType::Vector => {
+                        databend_common_meta_app::schema::TableIndexType::Vector
+                    }
+                    databend_common_ast::ast::TableIndexType::Spatial => {
+                        databend_common_meta_app::schema::TableIndexType::Spatial
+                    }
+                };
+                self.default_catalog.add_table_index(CreateTableIndexReq {
+                    create_option: p.create_option,
+                    index_type,
+                    tenant: self.tenant.clone(),
+                    table_id: p.table_id,
+                    name: p.index_name,
+                    column_ids: p.column_ids,
+                    sync_creation: p.sync_creation,
+                    options: p.index_options,
+                })
             }
             _ => unsupported("lite sql harness table registration from non-DDL SQL"),
         }
@@ -1555,7 +1671,10 @@ impl TableContextSession for LiteTableContext {
 
 impl TableContextSettings for LiteTableContext {
     fn get_function_context(&self) -> Result<FunctionContext> {
+        let settings = self.get_settings();
         Ok(FunctionContext {
+            parse_datetime_ignore_remainder: settings.get_parse_datetime_ignore_remainder()?,
+            date_format_style: settings.get_date_format_style()?,
             query_specific_values: self.query_specific_values.clone(),
             ..Default::default()
         })
@@ -1756,34 +1875,6 @@ impl TableContextCte for LiteTableContext {
 
     async fn drop_m_cte_temp_table(&self) -> Result<()> {
         Ok(())
-    }
-
-    fn add_recursive_cte_temp_table(
-        &self,
-        _catalog_name: &str,
-        _database_name: &str,
-        _table_name: &str,
-    ) {
-        unimplemented!()
-    }
-
-    async fn drop_recursive_cte_temp_table(&self) -> Result<()> {
-        unsupported("table_ctx::drop_recursive_cte_temp_table")
-    }
-}
-
-impl TableContextMergeInto for LiteTableContext {
-    fn set_merge_into_join(&self, join: MergeIntoJoin) {
-        *self.merge_into_join.write().unwrap() = join;
-    }
-
-    fn get_merge_into_join(&self) -> MergeIntoJoin {
-        let join = self.merge_into_join.read().unwrap();
-        MergeIntoJoin {
-            merge_into_join_type: join.merge_into_join_type.clone(),
-            is_distributed: join.is_distributed,
-            target_tbl_idx: join.target_tbl_idx,
-        }
     }
 }
 

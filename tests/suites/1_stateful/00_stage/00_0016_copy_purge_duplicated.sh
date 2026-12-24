@@ -3,19 +3,18 @@
 CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CURDIR"/../../../shell_env.sh
 
-rm -rf /tmp/00_0016
-mkdir -p /tmp/00_0016
+aws_s3 rm --recursive s3://testbucket/00_0016/
 
 stmt "drop table if exists t16"
 stmt "create table t16(a int, b int)"
 
 stmt "drop stage if exists s16"
-stmt "create stage s16 url='fs:///tmp/00_0016/';"
+stmt "create stage s16 url='s3://testbucket/00_0016/' ${S3_CONNECTION};"
 stmt "unset global purge_duplicated_files_in_copy;"
 
 # setup
 # copy one file from test stage @s16, with purge enabled
-cat << EOF > /tmp/00_0016/i1.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i1.csv
 1,1
 2,2
 EOF
@@ -33,13 +32,13 @@ stmt "select * from t16"
 # and expects that only the new file i2 will be copied
 
 echo "duplicate file i1 into the stage"
-cat << EOF > /tmp/00_0016/i1.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i1.csv
 1,1
 2,2
 EOF
 
 echo "put the new file i2 into the stage"
-cat << EOF > /tmp/00_0016/i2.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i2.csv
 3,3
 4,4
 EOF
@@ -58,12 +57,12 @@ stmt "select * from t16 order by a"
 # these duplicated files should be removed from the stage
 
 echo "put the same files into the stage"
-cat << EOF > /tmp/00_0016/i1.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i1.csv
 1,1
 2,2
 EOF
 
-cat << EOF > /tmp/00_0016/i2.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i2.csv
 3,3
 4,4
 EOF
@@ -83,12 +82,12 @@ stmt "select * from t16 order by a"
 # note: this will trigger the "no files to be copied" shortcut
 
 echo "put the same files into the stage"
-cat << EOF > /tmp/00_0016/i1.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i1.csv
 1,1
 2,2
 EOF
 
-cat << EOF > /tmp/00_0016/i2.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i2.csv
 3,3
 4,4
 EOF
@@ -107,18 +106,18 @@ stmt "select * from t16 order by a"
 # even if the "purge_duplicated_files_in_copy" option is enabled
 
 echo "put the same files into the stage"
-cat << EOF > /tmp/00_0016/i1.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i1.csv
 1,1
 2,2
 EOF
 
-cat << EOF > /tmp/00_0016/i2.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i2.csv
 3,3
 4,4
 EOF
 
 echo "also put the a new file into the stage"
-cat << EOF > /tmp/00_0016/i3.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0016/i3.csv
 5,5
 6,6
 EOF

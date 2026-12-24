@@ -15,7 +15,6 @@
 mod global_cookie_store;
 mod http_client;
 mod mysql_client;
-mod ttc_client;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -25,29 +24,14 @@ pub use mysql_client::MySQLClient;
 use rand::Rng;
 use regex::Regex;
 use sqllogictest::DBOutput;
-pub use ttc_client::TTCClient;
 
 use crate::error::Result;
 use crate::util::ColumnType;
-
-#[derive(Debug, Clone, Copy)]
-pub enum QueryResultFormat {
-    Json,
-    #[allow(dead_code)]
-    Arrow,
-}
 
 #[derive(Debug, Clone)]
 pub enum ClientType {
     MySQL,
     Http,
-    // Tcp Testing Container
-    Ttc {
-        image: String,
-        port: u16,
-        query_result_format: QueryResultFormat,
-    },
-    Hybird,
 }
 
 impl fmt::Display for ClientType {
@@ -60,7 +44,6 @@ impl fmt::Display for ClientType {
 pub enum Client {
     MySQL(MySQLClient),
     Http(HttpClient),
-    Ttc(TTCClient),
 }
 
 impl Client {
@@ -69,7 +52,6 @@ impl Client {
         match self {
             Client::MySQL(client) => client.query(&sql).await,
             Client::Http(client) => client.query(&sql).await,
-            Client::Ttc(client) => client.query(&sql).await,
         }
     }
 
@@ -77,7 +59,6 @@ impl Client {
         match self {
             Client::MySQL(client) => client.debug = true,
             Client::Http(client) => client.debug = true,
-            Client::Ttc(client) => client.debug = true,
         }
     }
 
@@ -94,7 +75,6 @@ impl Client {
         match self {
             Client::MySQL(_) => "mysql",
             Client::Http(_) => "http",
-            Client::Ttc(ttcclient) => ttcclient.image.as_str(),
         }
     }
 }

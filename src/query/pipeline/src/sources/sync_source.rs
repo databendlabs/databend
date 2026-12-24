@@ -27,10 +27,6 @@ use crate::core::OutputPort;
 use crate::core::Processor;
 use crate::core::ProcessorPtr;
 
-pub trait ProgressCtx {
-    fn get_scan_progress(&self) -> Arc<Progress>;
-}
-
 /// Synchronized source. such as:
 ///     - Memory storage engine.
 ///     - SELECT * FROM numbers_mt(1000)

@@ -13,30 +13,29 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
-use databend_common_pipeline::basic::create_resize_item;
-use databend_common_pipeline::core::Pipe;
-use databend_common_pipeline::core::ProcessorPtr;
+use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline_transforms::BlockCompactBuilder;
+use databend_common_pipeline_transforms::TransformCompactBlock;
 use databend_common_pipeline_transforms::blocks::CastSchemaBranch;
 use databend_common_pipeline_transforms::blocks::TransformBranchedCastSchema;
 use databend_common_pipeline_transforms::blocks::build_cast_exprs;
+use databend_common_pipeline_transforms::build_compact_block_pipeline;
 use databend_common_pipeline_transforms::columns::TransformAddComputedColumns;
-use databend_common_pipeline_transforms::processors::AccumulatingTransformer;
-use databend_common_pipeline_transforms::processors::BlockCompactBuilder;
-use databend_common_pipeline_transforms::processors::BlockMetaTransformer;
-use databend_common_pipeline_transforms::processors::TransformCompactBlock;
 use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
-use databend_common_pipeline_transforms::processors::create_dummy_item;
 use databend_common_sql::DefaultExprBinder;
+use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::UnMatchedExprs;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::transforms::AsyncFunctionBranch;
@@ -45,245 +44,181 @@ use crate::pipelines::processors::transforms::TransformAsyncFunction;
 use crate::pipelines::processors::transforms::TransformBranchedAsyncFunction;
 use crate::pipelines::processors::transforms::TransformResortAddOnWithoutSourceSchema;
 use crate::pipelines::processors::transforms::build_expression_transform;
+use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 
 impl PipelineBuilder {
-    pub fn build_fill_columns_in_merge_into(
+    /// Writes the rows that a `MERGE INTO` appends (both `WHEN NOT MATCHED` rows on the in-place
+    /// and copy-on-write paths, and updated rows on the copy-on-write path) from `outputs` of the
+    /// main pipeline; the other outputs pass through unchanged.
+    ///
+    /// Missing columns of each `NOT MATCHED` clause are filled with defaults, stored computed
+    /// columns are evaluated, and blocks are laid out, compacted, and serialized over the stored
+    /// schema (`remove_virtual_computed_fields()`), preserving per-lane partition order when
+    /// `table.use_hash_write_distribution()` is enabled.
+    pub(crate) fn build_mutation_append(
         &mut self,
-        tbl: Arc<dyn Table>,
-        transform_len: usize,
-        need_match: bool,
-        unmatched: UnMatchedExprs,
+        tbl: &Arc<dyn Table>,
+        outputs: Range<usize>,
+        unmatched: &UnMatchedExprs,
+        table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
+        let ctx = self.ctx.clone();
         let table = FuseTable::try_from_table(tbl.as_ref())?;
+        self.main_pipeline.build_on_outputs(outputs, |pipeline| {
+            fill_mutation_append_columns(ctx.clone(), pipeline, tbl, unmatched)?;
 
-        // fill default columns
-        let table_default_schema = &table.schema_with_stream().remove_computed_fields();
-        let default_schema: DataSchemaRef = Arc::new(table_default_schema.into());
-
-        let mut expression_transforms = Vec::with_capacity(unmatched.len());
-        let mut data_schemas = HashMap::with_capacity(unmatched.len());
-        let mut trigger_non_null_errors = Vec::with_capacity(unmatched.len());
-        let mut async_function_branches = HashMap::with_capacity(unmatched.len());
-        let mut cast_schema_branches = HashMap::with_capacity(unmatched.len());
-        for (idx, item) in unmatched.iter().enumerate() {
-            let mut input_schema = item.0.clone();
-            let mut default_expr_binder = DefaultExprBinder::try_new(self.ctx.clone())?;
-            if let Some((async_funcs, new_default_schema, new_default_schema_no_cast)) =
-                default_expr_binder
-                    .split_async_default_exprs(input_schema.clone(), default_schema.clone())?
-            {
-                let async_func_states =
-                    TransformAsyncFunction::create_async_func_states(&async_funcs);
-                async_function_branches.insert(idx, AsyncFunctionBranch {
-                    async_func_descs: async_funcs,
-                    async_func_states,
-                });
-
-                if new_default_schema != new_default_schema_no_cast {
-                    cast_schema_branches.insert(idx, CastSchemaBranch {
-                        to_schema: new_default_schema.clone(),
-                        from_schema: new_default_schema_no_cast.clone(),
-                        exprs: build_cast_exprs(
-                            new_default_schema_no_cast,
-                            new_default_schema.clone(),
-                        )?,
-                    });
-                }
-                // update input_schema, which is used in `TransformResortAddOnWithoutSourceSchema`
-                input_schema = new_default_schema;
-            }
-
-            data_schemas.insert(idx, input_schema.clone());
-            match build_expression_transform(
-                input_schema,
-                default_schema.clone(),
-                tbl.clone(),
-                self.ctx.clone(),
-            ) {
-                Ok(expression_transform) => {
-                    expression_transforms.push(Some(expression_transform));
-                    trigger_non_null_errors.push(None);
-                }
-                Err(err) => {
-                    if err.code() != ErrorCode::BAD_ARGUMENTS {
-                        return Err(err);
-                    }
-
-                    expression_transforms.push(None);
-                    trigger_non_null_errors.push(Some(err));
-                }
-            };
-        }
-
-        if !async_function_branches.is_empty() {
-            let branches = Arc::new(async_function_branches);
-
-            let mut builder = self
-                .main_pipeline
-                .try_create_async_transform_pipeline_builder_with_len(
-                    || {
-                        Ok(TransformBranchedAsyncFunction {
-                            ctx: self.ctx.clone(),
-                            branches: branches.clone(),
-                            read_file_ctx: ReadFileContext::try_new(&self.ctx)?,
-                        })
-                    },
-                    transform_len,
-                )?;
-            if need_match {
-                builder.add_items_prepend(vec![create_dummy_item()]);
-            }
-            self.main_pipeline.add_pipe(builder.finalize());
-        }
-
-        if !cast_schema_branches.is_empty() {
-            let branches = Arc::new(cast_schema_branches);
-            let mut builder = self
-                .main_pipeline
-                .try_create_transform_pipeline_builder_with_len(
-                    || {
-                        Ok(TransformBranchedCastSchema {
-                            func_ctx: self.ctx.get_function_context()?,
-                            branches: branches.clone(),
-                        })
-                    },
-                    transform_len,
-                )?;
-            if need_match {
-                builder.add_items_prepend(vec![create_dummy_item()]);
-            }
-            self.main_pipeline.add_pipe(builder.finalize());
-        }
-
-        let mut builder = self
-            .main_pipeline
-            .try_create_transform_pipeline_builder_with_len(
-                || {
-                    TransformResortAddOnWithoutSourceSchema::try_new(
-                        self.ctx.clone(),
-                        Arc::new(DataSchema::from(table_default_schema)),
-                        tbl.clone(),
-                        Arc::new(DataSchema::from(table.schema_with_stream())),
-                        data_schemas.clone(),
-                        expression_transforms.clone(),
-                        trigger_non_null_errors.clone(),
-                    )
-                },
-                transform_len,
+            let stored_schema: DataSchemaRef = Arc::new(DataSchema::from(
+                &table.schema_with_stream().remove_virtual_computed_fields(),
+            ));
+            Self::build_table_write_layout_with_schema(
+                ctx.clone(),
+                pipeline,
+                table,
+                stored_schema.as_ref().clone(),
             )?;
-        if need_match {
-            builder.add_items_prepend(vec![create_dummy_item()]);
-        }
-        self.main_pipeline.add_pipe(builder.finalize());
-
-        // fill computed columns
-        let table_computed_schema = &table.schema_with_stream().remove_virtual_computed_fields();
-        let default_schema: DataSchemaRef = Arc::new(table_default_schema.into());
-        let computed_schema: DataSchemaRef = Arc::new(table_computed_schema.into());
-        if default_schema != computed_schema {
-            builder = self
-                .main_pipeline
-                .try_create_transform_pipeline_builder_with_len(
-                    || {
-                        TransformAddComputedColumns::try_new(
-                            self.ctx.clone(),
-                            default_schema.clone(),
-                            computed_schema.clone(),
-                        )
-                    },
-                    transform_len,
-                )?;
-            if need_match {
-                builder.add_items_prepend(vec![create_dummy_item()]);
+            // Avoid writing many small blocks, which is slow on object storage. When hash write
+            // distribution is active, keep the hash-partitioned sorted lanes intact instead of
+            // funneling all partitions back through a single `BlockCompactBuilder`.
+            let block_thresholds = table.get_block_thresholds();
+            if table.use_hash_write_distribution() {
+                pipeline
+                    .add_accumulating_transformer(|| BlockCompactBuilder::new(block_thresholds));
+                pipeline.add_block_meta_transformer(|| TransformCompactBlock);
+            } else {
+                build_compact_block_pipeline(pipeline, block_thresholds)?;
             }
-            self.main_pipeline.add_pipe(builder.finalize());
-        }
-        Ok(())
-    }
-
-    pub fn build_compact_and_cluster_sort_in_merge_into(
-        &mut self,
-        table: &FuseTable,
-        need_match: bool,
-        transform_len: usize,
-        block_thresholds: BlockThresholds,
-    ) -> Result<()> {
-        // Regroup hash-partitioned rows like a plain INSERT. The row_id port (index 0, present
-        // when `need_match`) carries no rows to write and must bypass the layout.
-        let data_start = usize::from(need_match);
-        let data_end = self.main_pipeline.output_len();
-        self.main_pipeline
-            .build_on_outputs(data_start..data_end, |data| {
-                Self::build_table_write_layout_with_schema(
-                    self.ctx.clone(),
-                    data,
+            let cluster_stats_gen = table.cluster_gen_for_append(
+                ctx.clone(),
+                pipeline,
+                block_thresholds,
+                Some(stored_schema),
+            )?;
+            if !table.use_hash_write_distribution() {
+                let max_threads = ctx.get_settings().get_max_threads()? as usize;
+                if pipeline.output_len() < max_threads {
+                    pipeline.try_resize(max_threads)?;
+                }
+            }
+            pipeline.add_transform(|input, output| {
+                TransformSerializeBlock::try_create(
+                    ctx.clone(),
+                    input,
+                    output,
                     table,
-                    DataSchema::from(&table.schema_with_stream().remove_virtual_computed_fields()),
-                )?;
-                data.try_resize(transform_len)
-            })?;
-
-        // we should avoid too much little block write, because for s3 write, there are too many
-        // little blocks, it will cause high latency.
-        let mut origin_len = transform_len;
-        let mut resize_len = 1;
-        let mut pipe_items = Vec::with_capacity(2);
-        if need_match {
-            origin_len += 1;
-            resize_len += 1;
-            pipe_items.push(create_dummy_item());
-        }
-        pipe_items.push(create_resize_item(transform_len, 1));
-        self.main_pipeline
-            .add_pipe(Pipe::create(origin_len, resize_len, pipe_items));
-
-        let mut builder = self.main_pipeline.add_transform_with_specified_len(
-            |transform_input_port, transform_output_port| {
-                Ok(ProcessorPtr::create(AccumulatingTransformer::create(
-                    transform_input_port,
-                    transform_output_port,
-                    BlockCompactBuilder::new(block_thresholds),
-                )))
-            },
-            1,
-        )?;
-        if need_match {
-            builder.add_items_prepend(vec![create_dummy_item()]);
-        }
-        self.main_pipeline.add_pipe(builder.finalize());
-
-        let mut pipe_items = Vec::with_capacity(2);
-        if need_match {
-            pipe_items.push(create_dummy_item());
-        }
-        pipe_items.push(create_resize_item(1, transform_len));
-        self.main_pipeline
-            .add_pipe(Pipe::create(resize_len, origin_len, pipe_items));
-
-        let mut builder = self.main_pipeline.add_transform_with_specified_len(
-            |transform_input_port, transform_output_port| {
-                Ok(ProcessorPtr::create(BlockMetaTransformer::create(
-                    transform_input_port,
-                    transform_output_port,
-                    TransformCompactBlock,
-                )))
-            },
-            transform_len,
-        )?;
-        if need_match {
-            builder.add_items_prepend(vec![create_dummy_item()]);
-        }
-        self.main_pipeline.add_pipe(builder.finalize());
-
-        // cluster sort
-        table.cluster_gen_for_append_with_specified_len(
-            self.ctx.clone(),
-            &mut self.main_pipeline,
-            block_thresholds,
-            transform_len,
-            need_match,
-        )?;
-        Ok(())
+                    cluster_stats_gen.clone(),
+                    MutationKind::MergeInto,
+                    table_meta_timestamps,
+                )?
+                .into_processor()
+            })
+        })
     }
+}
+
+/// Fills the default and stored computed columns of the rows of `pipeline`, see
+/// [`TransformResortAddOnWithoutSourceSchema`].
+fn fill_mutation_append_columns(
+    ctx: Arc<QueryContext>,
+    pipeline: &mut Pipeline,
+    tbl: &Arc<dyn Table>,
+    unmatched: &UnMatchedExprs,
+) -> Result<()> {
+    let table = FuseTable::try_from_table(tbl.as_ref())?;
+    let default_schema: DataSchemaRef =
+        Arc::new((&table.schema_with_stream().remove_computed_fields()).into());
+
+    let mut expression_transforms = Vec::with_capacity(unmatched.len());
+    let mut data_schemas = HashMap::with_capacity(unmatched.len());
+    let mut trigger_non_null_errors = Vec::with_capacity(unmatched.len());
+    let mut async_function_branches = HashMap::with_capacity(unmatched.len());
+    let mut cast_schema_branches = HashMap::with_capacity(unmatched.len());
+    for (idx, (source_schema, _, _)) in unmatched.iter().enumerate() {
+        let mut input_schema = source_schema.clone();
+        let mut default_expr_binder = DefaultExprBinder::try_new(ctx.clone())?;
+        if let Some((async_funcs, new_default_schema, new_default_schema_no_cast)) =
+            default_expr_binder
+                .split_async_default_exprs(input_schema.clone(), default_schema.clone())?
+        {
+            let async_func_states = TransformAsyncFunction::create_async_func_states(&async_funcs);
+            async_function_branches.insert(idx, AsyncFunctionBranch {
+                async_func_descs: async_funcs,
+                async_func_states,
+            });
+            if new_default_schema != new_default_schema_no_cast {
+                cast_schema_branches.insert(idx, CastSchemaBranch {
+                    to_schema: new_default_schema.clone(),
+                    from_schema: new_default_schema_no_cast.clone(),
+                    exprs: build_cast_exprs(
+                        new_default_schema_no_cast,
+                        new_default_schema.clone(),
+                    )?,
+                });
+            }
+            // The default values of the async functions are now columns of the input.
+            input_schema = new_default_schema;
+        }
+
+        data_schemas.insert(idx, input_schema.clone());
+        match build_expression_transform(
+            input_schema,
+            default_schema.clone(),
+            tbl.clone(),
+            ctx.clone(),
+        ) {
+            Ok(expression_transform) => {
+                expression_transforms.push(Some(expression_transform));
+                trigger_non_null_errors.push(None);
+            }
+            // A missing NOT NULL column without default fails when a row is inserted.
+            Err(err) if err.code() == ErrorCode::BAD_ARGUMENTS => {
+                expression_transforms.push(None);
+                trigger_non_null_errors.push(Some(err));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if !async_function_branches.is_empty() {
+        let branches = Arc::new(async_function_branches);
+        pipeline.try_add_async_transformer(|| {
+            Ok(TransformBranchedAsyncFunction {
+                ctx: ctx.clone(),
+                branches: branches.clone(),
+                read_file_ctx: ReadFileContext::try_new(&ctx)?,
+            })
+        })?;
+    }
+
+    if !cast_schema_branches.is_empty() {
+        let branches = Arc::new(cast_schema_branches);
+        pipeline.try_add_transformer(|| {
+            Ok(TransformBranchedCastSchema {
+                func_ctx: ctx.get_function_context()?,
+                branches: branches.clone(),
+            })
+        })?;
+    }
+
+    pipeline.try_add_transformer(|| {
+        TransformResortAddOnWithoutSourceSchema::try_new(
+            default_schema.clone(),
+            data_schemas.clone(),
+            expression_transforms.clone(),
+            trigger_non_null_errors.clone(),
+        )
+    })?;
+
+    let computed_schema: DataSchemaRef =
+        Arc::new((&table.schema_with_stream().remove_virtual_computed_fields()).into());
+    if default_schema != computed_schema {
+        pipeline.try_add_transformer(|| {
+            TransformAddComputedColumns::try_new(
+                ctx.clone(),
+                default_schema.clone(),
+                computed_schema.clone(),
+            )
+        })?;
+    }
+    Ok(())
 }

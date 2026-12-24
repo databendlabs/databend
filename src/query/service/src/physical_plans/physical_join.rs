@@ -109,6 +109,11 @@ fn physical_join(
         return Ok(PhysicalJoinType::Hash);
     }
 
+    if join.single_to_inner.is_some() {
+        // RangeJoin does not enforce scalar-subquery single-row cardinality checks.
+        return Ok(PhysicalJoinType::Hash);
+    }
+
     if is_single_row(&left_stat_info) || is_single_row(&right_stat_info) {
         // Prefer CROSS JOIN + FILTER when statistics prove or estimate one side at one row.
         // HashJoin remains correct if the estimate is wrong and avoids the result-block

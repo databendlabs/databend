@@ -15,10 +15,12 @@
 #![allow(clippy::collapsible_if, clippy::uninlined_format_args)]
 
 mod parquet_page;
+mod parquet_read;
 mod parquet_rs;
 mod parquet_writer;
 pub mod thrift_compact;
 pub use parquet_page::*;
+pub use parquet_read::*;
 pub use parquet_rs::*;
 pub use parquet_writer::*;
 pub mod memory;

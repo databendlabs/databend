@@ -16,7 +16,7 @@
 ## Vacuum virtual column test
 ##
 ## Verifies schema pruning and orphan _vb_v2 file cleanup.
-## Uses fs:// storage + list_stage to observe _vb_v2 files on disk.
+## Uses an external S3 location + list_stage to observe _vb_v2 files.
 ##
 ## Other vacuum behaviors (legacy _vb cleanup, detaching legacy block metas)
 ## are covered by integration tests in
@@ -36,10 +36,10 @@ statement ok
 set data_retention_time_in_days = 0;
 
 statement ok
-CREATE TABLE vacuum_test (id INT, v VARIANT) 'fs:///tmp/test_vacuum_virtual_column/' storage_format = 'parquet' enable_virtual_column = true;
+CREATE TABLE vacuum_test (id INT, v VARIANT) 's3://testbucket/test_vacuum_virtual_column/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true;
 
 statement ok
-CREATE OR REPLACE STAGE vb_stage url = 'fs:///tmp/test_vacuum_virtual_column/';
+CREATE OR REPLACE STAGE vb_stage url = 's3://testbucket/test_vacuum_virtual_column/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 # Batch 1: rows with fields a, b
 statement ok
@@ -81,15 +81,21 @@ show virtual columns from vacuum_test;
 test_vacuum_virtual_column vacuum_test v a UInt64
 test_vacuum_virtual_column vacuum_test v b UInt64
 
-# Purge old snapshots so orphan _vb_v2 files are no longer referenced.
+# Purge old snapshots and unreferenced _vb_v2 files in a single fuse_vacuum2 pass.
 statement ok
 select * from fuse_vacuum2('test_vacuum_virtual_column', 'vacuum_test') ignore_result;
 
-# Vacuum prunes unreferenced fields (c, d) and removes orphan _vb_v2 files.
+# Orphan _vb_v2 file already removed by fuse_vacuum2, only 1 remains
+query I
+select count() from list_stage(location=> '@vb_stage') where name like '%_vb_v2%';
+----
+1
+
+# Subsequent VACUUM VIRTUAL COLUMN is an idempotent no-op after fuse_vacuum2.
 query I
 VACUUM VIRTUAL COLUMN FROM vacuum_test;
 ----
-1
+0
 
 # After vacuum: only a and b remain in schema
 query TTTTT
@@ -98,14 +104,14 @@ show virtual columns from vacuum_test;
 test_vacuum_virtual_column vacuum_test v a UInt64
 test_vacuum_virtual_column vacuum_test v b UInt64
 
-# Orphan _vb_v2 file removed, only 1 remains
+# Still only 1 live _vb_v2 file
 query I
 select count() from list_stage(location=> '@vb_stage') where name like '%_vb_v2%';
 ----
 1
 
 # Data intact
-query II
+query IT
 select id, v['a'] from vacuum_test order by id;
 ----
 1 1

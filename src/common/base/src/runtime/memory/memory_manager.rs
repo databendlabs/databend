@@ -184,6 +184,25 @@ impl QueriesMemoryManager {
         self.reclaim_global(global);
     }
 
+    /// Reclaims cache memory until `global.get_memory_usage() < target_bytes` or the handler
+    /// cannot free more, flushing thread-local stat buffers so freed cache allocations are
+    /// immediately reflected in `global`. Caller must hold `LimitMemGuard::enter_unlimited()`.
+    pub(crate) fn reclaim_global_to_target(&self, global: &MemStat, target_bytes: usize) -> usize {
+        debug_assert!(LimitMemGuard::is_unlimited());
+        let Some(handler) = self.reclaim_handler.try_read().and_then(|h| h.clone()) else {
+            return global.get_memory_usage();
+        };
+        let under_target = || {
+            flush_thread_stat_buffers();
+            global.get_memory_usage() < target_bytes
+        };
+        if !under_target() {
+            handler(&under_target);
+            flush_thread_stat_buffers();
+        }
+        global.get_memory_usage()
+    }
+
     fn reclaim_global(&self, global: &MemStat) -> bool {
         // Without a handler nothing is done, not even flushing the stat buffers. Not waiting
         // for the lock either: it is only written while the handler is registered.
@@ -493,7 +512,7 @@ impl QueriesMemoryManager {
 /// Applies this thread's buffered allocation statistics to their memory stats. Runs inside
 /// `wait_memory`, where the limit is not enforced, so it neither fails nor waits.
 fn flush_thread_stat_buffers() {
-    let _ = MemStatBuffer::current().flush::<false>(0);
+    MemStatBuffer::flush_and_detach_current();
     let _ = GlobalStatBuffer::current().flush::<false>(0);
 }
 

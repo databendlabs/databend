@@ -12,17 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use databend_common_exception::Result;
-use databend_common_expression::Constant;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
-use databend_common_expression::Expr;
-use databend_common_expression::Scalar;
 pub use databend_common_expression::hash_util::hash_by_method;
 pub use databend_common_expression::hash_util::hash_by_method_for_bloom;
-use databend_common_expression::type_check::check_function;
-use databend_common_functions::BUILTIN_FUNCTIONS;
 
 pub(crate) fn build_schema_wrap_nullable(build_schema: &DataSchemaRef) -> DataSchemaRef {
     let mut nullable_field = Vec::with_capacity(build_schema.fields().len());
@@ -44,37 +38,4 @@ pub(crate) fn probe_schema_wrap_nullable(probe_schema: &DataSchemaRef) -> DataSc
         ));
     }
     DataSchemaRefExt::create(nullable_field)
-}
-
-pub(crate) fn min_max_filter(
-    min: Scalar,
-    max: Scalar,
-    probe_key: &Expr<String>,
-) -> Result<Expr<String>> {
-    let bound_type = probe_key.data_type().remove_nullable();
-    let min = Expr::Constant(Constant {
-        span: None,
-        scalar: min,
-        data_type: bound_type.clone(),
-    });
-    let max = Expr::Constant(Constant {
-        span: None,
-        scalar: max,
-        data_type: bound_type,
-    });
-    let gte = check_function(
-        probe_key.span(),
-        "gte",
-        &[],
-        vec![probe_key.clone(), min],
-        &BUILTIN_FUNCTIONS,
-    )?;
-    let lte = check_function(
-        probe_key.span(),
-        "lte",
-        &[],
-        vec![probe_key.clone(), max],
-        &BUILTIN_FUNCTIONS,
-    )?;
-    check_function(None, "and_filters", &[], vec![gte, lte], &BUILTIN_FUNCTIONS)
 }

@@ -17,11 +17,12 @@ use std::ops::Range;
 
 use binary::BinaryColumnBuilder;
 use databend_common_column::bitmap::Bitmap;
-use databend_common_column::buffer::Buffer;
+use databend_common_column::bitmap::TrueIdxIter;
 use databend_common_exception::Result;
 use string::StringColumnBuilder;
 
-use crate::BlockEntry;
+use super::row_selection::RowSelection;
+use super::row_selection::SelectionVisitor;
 use crate::Column;
 use crate::ColumnBuilder;
 use crate::DataBlock;
@@ -29,7 +30,6 @@ use crate::Value;
 use crate::kernels::mask_segments::Segment;
 use crate::kernels::mask_segments::for_each_segment;
 use crate::types::binary::BinaryColumn;
-use crate::types::nullable::NullableColumn;
 use crate::types::string::StringColumn;
 use crate::types::*;
 use crate::visitor::ValueVisitor;
@@ -48,24 +48,7 @@ impl DataBlock {
                     return Ok(self.slice(0..0));
                 }
 
-                let mut filter_visitor = FilterVisitor::new(bitmap);
-                let after_columns = self
-                    .columns()
-                    .iter()
-                    .map(|entry| {
-                        filter_visitor.visit_value(entry.value())?;
-                        let result = filter_visitor.result.take().unwrap();
-                        Ok(BlockEntry::new(result, || {
-                            (entry.data_type(), filter_visitor.filter_rows)
-                        }))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                Ok(DataBlock::new_with_meta(
-                    after_columns,
-                    filter_visitor.filter_rows,
-                    self.get_meta().cloned(),
-                ))
+                FilterVisitor::new(bitmap).select_block(&self)
             }
         }
     }
@@ -94,13 +77,7 @@ impl Column {
         filter_visitor
             .visit_value(Value::Column(self.clone()))
             .unwrap();
-        filter_visitor
-            .result
-            .take()
-            .unwrap()
-            .as_column()
-            .unwrap()
-            .clone()
+        filter_visitor.take_result().unwrap().into_column().unwrap()
     }
 }
 
@@ -139,219 +116,91 @@ impl IterationStrategy {
     }
 }
 
-pub struct FilterVisitor<'a> {
+pub struct FilterSelection<'a> {
     filter: &'a Bitmap,
-    result: Option<Value<AnyType>>,
-    filter_rows: usize,
-    original_rows: usize,
+    num_rows: usize,
     strategy: IterationStrategy,
 }
 
+pub type FilterVisitor<'a> = SelectionVisitor<FilterSelection<'a>>;
+
 impl<'a> FilterVisitor<'a> {
     pub fn new(filter: &'a Bitmap) -> Self {
-        let filter_rows = filter.len() - filter.null_count();
-        let strategy = IterationStrategy::default_strategy(filter.len(), filter_rows);
-        Self {
+        let num_rows = filter.len() - filter.null_count();
+        let strategy = IterationStrategy::default_strategy(filter.len(), num_rows);
+        SelectionVisitor::from_selection(FilterSelection {
             filter,
-            result: None,
-            filter_rows,
-            original_rows: filter.len(),
+            num_rows,
             strategy,
-        }
+        })
     }
 
     pub fn with_strategy(mut self, strategy: IterationStrategy) -> Self {
-        self.strategy = strategy;
+        self.selection.strategy = strategy;
         self
     }
-
-    pub fn take_result(&mut self) -> Option<Value<AnyType>> {
-        self.result.take()
-    }
 }
 
-impl ValueVisitor for FilterVisitor<'_> {
-    fn visit_value(&mut self, value: Value<AnyType>) -> Result<()> {
-        match value {
-            Value::Scalar(c) => self.visit_scalar(c),
-            Value::Column(c) => {
-                assert_eq!(c.len(), self.original_rows);
-                match self.strategy {
-                    IterationStrategy::None => self.result = Some(Value::Column(c.slice(0..0))),
-                    IterationStrategy::All => self.result = Some(Value::Column(c)),
-                    IterationStrategy::SlicesIterator | IterationStrategy::IndexIterator => {
-                        self.visit_column(c)?
-                    }
-                }
-                Ok(())
-            }
+impl RowSelection for FilterSelection<'_> {
+    fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+
+    fn rows(&self) -> impl Iterator<Item = usize> + '_ {
+        TrueIdxIter::new(self.filter.len(), Some(self.filter))
+    }
+
+    fn keeps_all(&self, column: &Column) -> Option<bool> {
+        assert_eq!(column.len(), self.filter.len());
+        match self.strategy {
+            IterationStrategy::None => Some(false),
+            IterationStrategy::All => Some(true),
+            IterationStrategy::SlicesIterator | IterationStrategy::IndexIterator => None,
         }
     }
 
-    fn visit_scalar(&mut self, scalar: crate::Scalar) -> Result<()> {
-        self.result = Some(Value::Scalar(scalar));
-        Ok(())
+    fn copies_strings(&self, _column: &StringColumn) -> bool {
+        matches!(self.strategy, IterationStrategy::IndexIterator)
     }
 
-    fn visit_nullable(&mut self, column: Box<NullableColumn<AnyType>>) -> Result<()> {
-        let (column, validity) = column.destructure();
-        self.visit_boolean(validity)?;
-        let validity =
-            BooleanType::try_downcast_column(self.result.take().unwrap().as_column().unwrap())
-                .unwrap();
-
-        self.visit_column(column)?;
-        let result = self.result.take().unwrap();
-        let result = result.as_column().unwrap();
-        self.result = Some(Value::Column(result.clone().wrap_nullable(Some(validity))));
-        Ok(())
-    }
-
-    fn visit_typed_column<T: ValueType>(
-        &mut self,
-        column: T::Column,
-        data_type: &DataType,
-    ) -> Result<()> {
-        let c = T::upcast_column_with_type(column.clone(), data_type);
-        let mut builder = ColumnBuilder::with_capacity(&c.data_type(), self.filter_rows);
-        filter_rows(self.filter, &mut TypedSink::<T> {
-            column: &column,
-            builder: T::downcast_builder(&mut builder),
-        });
-        self.result = Some(Value::Column(builder.build()));
-        Ok(())
-    }
-
-    fn visit_number<T: Number>(&mut self, buffer: Buffer<T>) -> Result<()> {
-        self.result = Some(Value::Column(NumberType::<T>::upcast_column(
-            self.filter_primitive_types(buffer),
-        )));
-        Ok(())
-    }
-
-    fn visit_timestamp(&mut self, buffer: Buffer<i64>) -> Result<()> {
-        self.result = Some(Value::Column(TimestampType::upcast_column(
-            self.filter_primitive_types(buffer),
-        )));
-        Ok(())
-    }
-
-    fn visit_timestamp_ntz(&mut self, buffer: Buffer<i64>) -> Result<()> {
-        self.result = Some(Value::Column(TimestampNtzType::upcast_column(
-            self.filter_primitive_types(buffer),
-        )));
-        Ok(())
-    }
-
-    fn visit_date(&mut self, buffer: Buffer<i32>) -> Result<()> {
-        self.result = Some(Value::Column(DateType::upcast_column(
-            self.filter_primitive_types(buffer),
-        )));
-        Ok(())
-    }
-
-    fn visit_decimal<T: crate::types::Decimal>(
-        &mut self,
-        buffer: Buffer<T>,
-        size: DecimalSize,
-    ) -> Result<()> {
-        self.result = Some(Value::Column(T::upcast_column(
-            self.filter_primitive_types(buffer),
-            size,
-        )));
-        Ok(())
-    }
-
-    fn visit_boolean(&mut self, mut bitmap: Bitmap) -> Result<()> {
-        // faster path for all bits set
-        if bitmap.null_count() == 0 {
-            bitmap.slice(0, self.filter_rows);
-            self.result = Some(Value::Column(BooleanType::upcast_column(bitmap)));
-            return Ok(());
-        }
-
-        self.result = Some(Value::Column(BooleanType::upcast_column(filter_bitmap(
-            self.filter,
-            &bitmap,
-        ))));
-        Ok(())
-    }
-
-    fn visit_binary(&mut self, col: BinaryColumn) -> Result<()> {
-        self.result = Some(Value::Column(BinaryType::upcast_column(
-            self.filter_binary_types(&col),
-        )));
-        Ok(())
-    }
-
-    fn visit_string(&mut self, column: StringColumn) -> Result<()> {
-        self.result = Some(Value::Column(StringType::upcast_column(
-            self.filter_string_types(&column),
-        )));
-        Ok(())
-    }
-
-    fn visit_variant(&mut self, column: BinaryColumn) -> Result<()> {
-        self.result = Some(Value::Column(VariantType::upcast_column(
-            self.filter_binary_types(&column),
-        )));
-        Ok(())
-    }
-
-    /// Filters the encoded values (keys / deltas) and keeps the encoding.
-    fn visit_encoded(&mut self, mut column: Box<EncodedColumn>) -> Result<()> {
-        // Reuses the box of the input column.
-        *column = column.map_codes(|codes| self.filter_narrow(codes));
-        self.result = Some(Value::Column(Column::Encoded(column)));
-        Ok(())
-    }
-}
-
-impl FilterVisitor<'_> {
-    fn filter_narrow(&mut self, buffer: NarrowBuffer) -> NarrowBuffer {
-        crate::map_narrow_buffer!(buffer, |b| self.filter_primitive_types(b))
-    }
-
-    fn filter_primitive_types<T: Copy>(&mut self, buffer: Buffer<T>) -> Buffer<T> {
+    fn select_values<T: Copy>(&self, values: &[T]) -> Vec<T> {
         let mut sink = FixedSink {
-            values: buffer.as_slice(),
-            out: Vec::with_capacity(self.filter_rows),
+            values,
+            out: Vec::with_capacity(self.num_rows),
         };
         filter_rows(self.filter, &mut sink);
-        sink.out.into()
+        sink.out
     }
 
-    fn filter_string_types(&mut self, values: &StringColumn) -> StringColumn {
-        match self.strategy {
-            IterationStrategy::IndexIterator => {
-                let mut sink = StringSink {
-                    values,
-                    builder: StringColumnBuilder::with_capacity(self.filter_rows),
-                };
-                filter_rows(self.filter, &mut sink);
-                sink.builder.build()
-            }
-            _ => {
-                // reuse the buffers
-                let new_views = self.filter_primitive_types(values.views().clone());
-                unsafe {
-                    StringColumn::new_unchecked_unknown_md(
-                        new_views,
-                        values.data_buffers().clone(),
-                        None,
-                    )
-                }
-            }
-        }
+    fn select_bits(&self, bitmap: &Bitmap) -> Bitmap {
+        filter_bitmap(self.filter, bitmap)
     }
 
-    fn filter_binary_types(&mut self, values: &BinaryColumn) -> BinaryColumn {
+    fn select_binary(&self, column: &BinaryColumn) -> BinaryColumn {
         let mut sink = BinarySink {
-            values,
-            builder: BinaryColumnBuilder::with_capacity(self.filter_rows, 0),
+            values: column,
+            builder: BinaryColumnBuilder::with_capacity(self.num_rows, 0),
         };
         filter_rows(self.filter, &mut sink);
         sink.builder.build()
+    }
+
+    fn copy_strings(&self, column: &StringColumn) -> StringColumn {
+        let mut sink = StringSink {
+            values: column,
+            builder: StringColumnBuilder::with_capacity(self.num_rows),
+        };
+        filter_rows(self.filter, &mut sink);
+        sink.builder.build()
+    }
+
+    fn select_typed<T: ValueType>(&self, column: &T::Column, data_type: &DataType) -> Column {
+        let mut builder = ColumnBuilder::with_capacity(data_type, self.num_rows);
+        filter_rows(self.filter, &mut TypedSink::<T> {
+            column,
+            builder: T::downcast_builder(&mut builder),
+        });
+        builder.build()
     }
 }
 

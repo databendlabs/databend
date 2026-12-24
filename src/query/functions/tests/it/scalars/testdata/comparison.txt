@@ -188,9 +188,9 @@ error:
   |          ^ no function matches signature `eq(Tuple(UInt8, String), Tuple(UInt8,))`, you might need to add explicit type casts.
 
 candidate functions:
-  eq(Variant, Variant) :: Boolean                               : unable to unify `Tuple(UInt8, String)` with `Variant`
-  eq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Tuple(UInt8, String)` with `Variant`
-  eq(String, String) :: Boolean                                 : unable to unify `Tuple(UInt8, String)` with `String`
+  eq(Variant, Variant) :: Boolean
+  eq(Variant NULL, Variant NULL) :: Boolean NULL
+  eq(String, String) :: Boolean
 ... and 80 more
 
 
@@ -502,9 +502,9 @@ error:
   |          ^^ no function matches signature `noteq(Tuple(UInt8, String), Tuple(UInt8,))`, you might need to add explicit type casts.
 
 candidate functions:
-  noteq(Variant, Variant) :: Boolean                               : unable to unify `Tuple(UInt8, String)` with `Variant`
-  noteq(Variant NULL, Variant NULL) :: Boolean NULL                : unable to unify `Tuple(UInt8, String)` with `Variant`
-  noteq(String, String) :: Boolean                                 : unable to unify `Tuple(UInt8, String)` with `String`
+  noteq(Variant, Variant) :: Boolean
+  noteq(Variant NULL, Variant NULL) :: Boolean NULL
+  noteq(String, String) :: Boolean
 ... and 80 more
 
 
@@ -2265,18 +2265,18 @@ ast            : lhs regexp rhs
 raw expr       : regexp(lhs::String, rhs::String)
 checked expr   : regexp<String, String>(lhs, rhs)
 evaluation:
-+--------+--------------+--------------+---------------+
-|        | lhs          | rhs          | Output        |
-+--------+--------------+--------------+---------------+
-| Type   | String       | String       | Boolean       |
-| Domain | {""..="abf"} | {""..="abe"} | {FALSE, TRUE} |
-| Row 0  | 'abc'        | '^a'         | true          |
-| Row 1  | 'abd'        | '^b'         | false         |
-| Row 2  | 'abe'        | 'abe'        | true          |
-| Row 3  | 'abf'        | 'a'          | true          |
-| Row 4  | 'abc'        | ''           | false         |
-| Row 5  | ''           | ''           | true          |
-+--------+--------------+--------------+---------------+
++--------+--------------+--------------+---------+
+|        | lhs          | rhs          | Output  |
++--------+--------------+--------------+---------+
+| Type   | String       | String       | Boolean |
+| Domain | {""..="abf"} | {""..="abe"} | Unknown |
+| Row 0  | 'abc'        | '^a'         | true    |
+| Row 1  | 'abd'        | '^b'         | false   |
+| Row 2  | 'abe'        | 'abe'        | true    |
+| Row 3  | 'abf'        | 'a'          | true    |
+| Row 4  | 'abc'        | ''           | false   |
+| Row 5  | ''           | ''           | true    |
++--------+--------------+--------------+---------+
 evaluation (internal):
 +--------+-------------------------------------------------+
 | Column | Data                                            |
@@ -2291,18 +2291,18 @@ ast            : lhs rlike rhs
 raw expr       : rlike(lhs::String, rhs::String)
 checked expr   : regexp<String, String>(lhs, rhs)
 evaluation:
-+--------+--------------+--------------+---------------+
-|        | lhs          | rhs          | Output        |
-+--------+--------------+--------------+---------------+
-| Type   | String       | String       | Boolean       |
-| Domain | {""..="abf"} | {""..="abe"} | {FALSE, TRUE} |
-| Row 0  | 'abc'        | '^a'         | true          |
-| Row 1  | 'abd'        | '^b'         | false         |
-| Row 2  | 'abe'        | 'abe'        | true          |
-| Row 3  | 'abf'        | 'a'          | true          |
-| Row 4  | 'abc'        | ''           | false         |
-| Row 5  | ''           | ''           | true          |
-+--------+--------------+--------------+---------------+
++--------+--------------+--------------+---------+
+|        | lhs          | rhs          | Output  |
++--------+--------------+--------------+---------+
+| Type   | String       | String       | Boolean |
+| Domain | {""..="abf"} | {""..="abe"} | Unknown |
+| Row 0  | 'abc'        | '^a'         | true    |
+| Row 1  | 'abd'        | '^b'         | false   |
+| Row 2  | 'abe'        | 'abe'        | true    |
+| Row 3  | 'abf'        | 'a'          | true    |
+| Row 4  | 'abc'        | ''           | false   |
+| Row 5  | ''           | ''           | true    |
++--------+--------------+--------------+---------+
 evaluation (internal):
 +--------+-------------------------------------------------+
 | Column | Data                                            |

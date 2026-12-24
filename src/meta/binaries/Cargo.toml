@@ -18,6 +18,7 @@ jemalloc = ["databend-common-base/jemalloc"]
 [dependencies]
 databend-base = { workspace = true }
 databend-common-base = { workspace = true }
+databend-common-expression = { workspace = true }
 databend-common-meta-api = { workspace = true }
 databend-common-meta-app = { workspace = true }
 databend-common-meta-control = { workspace = true }
@@ -52,12 +53,6 @@ tokio = { workspace = true }
 [[bin]]
 name = "databend-meta"
 path = "meta/ee_main.rs"
-doctest = false
-test = false
-
-[[bin]]
-name = "databend-meta-oss"
-path = "meta/oss_main.rs"
 doctest = false
 test = false
 

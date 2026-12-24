@@ -47,6 +47,7 @@ mod control;
 mod datetime;
 mod deep_expression;
 mod encoded;
+mod full_domain;
 mod geo;
 // NOTE:(everpcpc) result different on macos
 // TODO: fix this in running on linux
@@ -453,9 +454,9 @@ fn list_all_builtin_functions() {
         .funcs
         .values()
         .flatten()
-        .map(|(func, id)| {
+        .map(|(id, func)| {
             (
-                (func.signature.name.clone(), *id),
+                (func.signature.name.clone(), id.id()),
                 format!("{}", func.signature),
             )
         })

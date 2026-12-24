@@ -72,13 +72,19 @@ use crate::io::FuseCaches;
 use crate::io::InvertedIndexCache;
 
 const CACHE_PAGE_SIZE: usize = 64 * 1024;
-const MAX_MERGED_READ_SIZE: usize = 1024 * 1024;
-const MAX_MERGED_PAGES: usize = MAX_MERGED_READ_SIZE / CACHE_PAGE_SIZE;
-const MAX_FULL_LOOKUP_CACHE_SIZE: usize = MAX_MERGED_READ_SIZE;
+const MAX_FULL_LOOKUP_CACHE_SIZE: usize = 1024 * 1024;
 const LOOKUP_FULL_CACHE_KEY_PREFIX: &str = "ii-lookup-full-v1:";
 const LOOKUP_PAGE_CACHE_KEY_PREFIX: &str = "ii-lookup-page-v1:";
 const PAYLOAD_CACHE_KEY_PREFIX: &str = "ii-payload-page-v1:";
 const FULL_PAYLOAD_CACHE_KEY_PREFIX: &str = "ii-payload-full-v1:";
+
+/// Maximum number of contiguous 64 KiB pages merged into one storage request,
+/// derived from the caller's unified `ReadSettings::max_range_size`.
+fn max_merged_pages(read_settings: &ReadSettings) -> usize {
+    usize::try_from(read_settings.max_range_size / CACHE_PAGE_SIZE as u64)
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
 
 fn record_inverted_index_read(bytes: usize, elapsed: std::time::Duration) {
     metrics_inc_block_inverted_index_read_bytes(u64::try_from(bytes).unwrap_or(u64::MAX));
@@ -159,18 +165,32 @@ fn footer_fetch_lock(location: &str) -> Arc<FetchLock> {
     fetch_lock(format!("footer:{location}"))
 }
 
-tokio::task_local! {
-    static SEARCH_STORAGE: DiskCachedStorage;
+#[derive(Clone)]
+struct BundleSearchScope {
+    storage: DiskCachedStorage,
+    read_settings: ReadSettings,
 }
 
-/// Pins the warmed ranges and supplies the calling table's operator for any range misses.
-/// The cached searcher must not retain credentials or metrics from the query that opened it.
+tokio::task_local! {
+    static SEARCH_SCOPE: BundleSearchScope;
+}
+
+/// Pins the warmed ranges and supplies the calling table's operator and read settings for any
+/// range misses. The cached searcher must not retain credentials, settings, or metrics from the
+/// query that opened it.
 pub(crate) async fn with_bundle_search_scope<F: Future>(
     storage: DiskCachedStorage,
+    read_settings: ReadSettings,
     search: F,
 ) -> F::Output {
-    SEARCH_STORAGE
-        .scope(storage, with_search_scope(search))
+    SEARCH_SCOPE
+        .scope(
+            BundleSearchScope {
+                storage,
+                read_settings,
+            },
+            with_search_scope(search),
+        )
         .await
 }
 
@@ -391,6 +411,7 @@ impl RemoteBundleFileHandle {
     async fn fetch_page_group(
         &self,
         storage: &DiskCachedStorage,
+        read_settings: &ReadSettings,
         kind: PageCacheKind,
         first_page: usize,
         last_page: usize,
@@ -407,7 +428,14 @@ impl RemoteBundleFileHandle {
         };
         if storage.uses_disk(disk_kind, fill) {
             return self
-                .fetch_disk_pages(storage, disk_kind, fill, kind, first_page..=last_page)
+                .fetch_disk_pages(
+                    storage,
+                    read_settings,
+                    disk_kind,
+                    fill,
+                    kind,
+                    first_page..=last_page,
+                )
                 .await;
         }
 
@@ -436,6 +464,7 @@ impl RemoteBundleFileHandle {
     async fn fetch_disk_pages(
         &self,
         storage: &DiskCachedStorage,
+        read_settings: &ReadSettings,
         disk_kind: CacheKind,
         fill: CacheFill,
         kind: PageCacheKind,
@@ -446,10 +475,11 @@ impl RemoteBundleFileHandle {
             let id = u32::try_from(page_no).map_err(io::Error::other)?;
             units.push((id, self.absolute_range(&self.page_range(page_no)?)?));
         }
-        // Adjacent pages are always merged into one request of at most `MAX_MERGED_READ_SIZE`.
+        // Adjacent missing pages are merged up to `read_settings.max_range_size` without bridging
+        // across pages already cached on disk (`max_gap_size = 0`).
         let settings = ReadSettings {
             max_gap_size: 0,
-            max_range_size: MAX_MERGED_READ_SIZE as u64,
+            max_range_size: read_settings.max_range_size,
             parquet_fast_read_bytes: 0,
         };
         let start = Instant::now();
@@ -563,6 +593,7 @@ impl RemoteBundleFileHandle {
     async fn read_range(
         &self,
         storage: &DiskCachedStorage,
+        read_settings: &ReadSettings,
         range: Range<usize>,
     ) -> io::Result<OwnedBytes> {
         if range.end > self.len() {
@@ -606,7 +637,7 @@ impl RemoteBundleFileHandle {
                     }
                 }
                 if self.pages_kept(storage, kind, &range) {
-                    return self.read_pages(storage, kind, range).await;
+                    return self.read_pages(storage, read_settings, kind, range).await;
                 }
             }
             RangeCachePolicy::LookupWhole => {}
@@ -657,6 +688,7 @@ impl RemoteBundleFileHandle {
     async fn read_pages(
         &self,
         storage: &DiskCachedStorage,
+        read_settings: &ReadSettings,
         kind: PageCacheKind,
         range: Range<usize>,
     ) -> io::Result<OwnedBytes> {
@@ -669,8 +701,15 @@ impl RemoteBundleFileHandle {
                 request_pages.insert(page_no, page);
             }
         }
-        self.fill_missing_pages(storage, kind, first_page, last_page, &mut request_pages)
-            .await?;
+        self.fill_missing_pages(
+            storage,
+            read_settings,
+            kind,
+            first_page,
+            last_page,
+            &mut request_pages,
+        )
+        .await?;
 
         let mut output = Vec::with_capacity(range.len());
         for page_no in first_page..=last_page {
@@ -691,11 +730,13 @@ impl RemoteBundleFileHandle {
     async fn fill_missing_pages(
         &self,
         storage: &DiskCachedStorage,
+        read_settings: &ReadSettings,
         kind: PageCacheKind,
         first_page: usize,
         last_page: usize,
         request_pages: &mut HashMap<usize, Bytes>,
     ) -> io::Result<()> {
+        let max_pages = max_merged_pages(read_settings);
         let mut page_no = first_page;
         while page_no <= last_page {
             if request_pages.contains_key(&page_no) {
@@ -704,13 +745,20 @@ impl RemoteBundleFileHandle {
             }
             let missing_start = page_no;
             while page_no < last_page
-                && page_no - missing_start + 1 < MAX_MERGED_PAGES
+                && page_no - missing_start + 1 < max_pages
                 && !request_pages.contains_key(&(page_no + 1))
             {
                 page_no += 1;
             }
-            self.fetch_missing_run(storage, kind, missing_start, page_no, request_pages)
-                .await?;
+            self.fetch_missing_run(
+                storage,
+                read_settings,
+                kind,
+                missing_start,
+                page_no,
+                request_pages,
+            )
+            .await?;
             page_no += 1;
         }
         Ok(())
@@ -719,6 +767,7 @@ impl RemoteBundleFileHandle {
     async fn fetch_missing_run(
         &self,
         storage: &DiskCachedStorage,
+        read_settings: &ReadSettings,
         kind: PageCacheKind,
         first_page: usize,
         last_page: usize,
@@ -749,7 +798,7 @@ impl RemoteBundleFileHandle {
                 page_no += 1;
             }
             request_pages.extend(
-                self.fetch_page_group(storage, kind, fetch_start, page_no)
+                self.fetch_page_group(storage, read_settings, kind, fetch_start, page_no)
                     .await?,
             );
             page_no += 1;
@@ -773,10 +822,11 @@ impl FileHandle for RemoteBundleFileHandle {
     }
 
     async fn read_bytes_async(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
-        let storage = SEARCH_STORAGE.try_with(Clone::clone).map_err(|_| {
+        let scope = SEARCH_SCOPE.try_with(Clone::clone).map_err(|_| {
             io::Error::other("inverted-index range read outside a bundle search scope")
         })?;
-        self.read_range(&storage, range).await
+        self.read_range(&scope.storage, &scope.read_settings, range)
+            .await
     }
 }
 
@@ -1133,7 +1183,6 @@ mod tests {
     use databend_storages_common_cache::CacheKind;
     use databend_storages_common_cache::CachedItem;
     use databend_storages_common_cache::DiskCache;
-    use databend_storages_common_cache::DiskKey;
     use databend_storages_common_cache::kinds::inverted;
     use databend_storages_common_cache::legacy::LegacyCapacity;
     use databend_storages_common_cache::legacy::LegacyStore;
@@ -1390,7 +1439,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_page_reads_merge_misses_and_reuse_cache() -> Result<()> {
-        let requested_len = (MAX_MERGED_PAGES * 2 + 1) * CACHE_PAGE_SIZE;
+        let one_mib = 1024 * 1024;
+        let one_mib_pages = one_mib / CACHE_PAGE_SIZE;
+        let one_mib_settings = ReadSettings {
+            max_gap_size: 0,
+            max_range_size: one_mib as u64,
+            parquet_fast_read_bytes: 0,
+        };
+        let requested_len = (one_mib_pages * 2 + 1) * CACHE_PAGE_SIZE;
         let data = (0..requested_len + CACHE_PAGE_SIZE)
             .map(|index| index as u8)
             .collect::<Vec<_>>();
@@ -1405,7 +1461,9 @@ mod tests {
             }
             for _ in 0..2 {
                 assert_eq!(
-                    file.read_range(&storage, 0..requested_len).await?.as_ref(),
+                    file.read_range(&storage, &one_mib_settings, 0..requested_len)
+                        .await?
+                        .as_ref(),
                     &data[..requested_len]
                 );
             }
@@ -1415,11 +1473,23 @@ mod tests {
                 assert!(file.cached_page(PageCacheKind::Payload, 0)?.is_none());
             }
             assert_eq!(*ranges.lock().unwrap(), vec![
-                0..MAX_MERGED_READ_SIZE as u64,
-                MAX_MERGED_READ_SIZE as u64..(2 * MAX_MERGED_READ_SIZE) as u64,
-                (2 * MAX_MERGED_READ_SIZE) as u64..requested_len as u64,
+                0..one_mib as u64,
+                one_mib as u64..(2 * one_mib) as u64,
+                (2 * one_mib) as u64..requested_len as u64,
             ]);
         }
+
+        // With the unified default `ReadSettings` (`max_range_size = 8 MiB`), the same
+        // 2 MiB + 64 KiB read coalesces into a single GET.
+        let (file, storage, ranges) =
+            payload_file_handle("merged-pages-default", data.clone()).await?;
+        assert_eq!(
+            file.read_range(&storage, &ReadSettings::default(), 0..requested_len)
+                .await?
+                .as_ref(),
+            &data[..requested_len]
+        );
+        assert_eq!(*ranges.lock().unwrap(), vec![0..requested_len as u64]);
         Ok(())
     }
 
@@ -1428,7 +1498,14 @@ mod tests {
     /// memory cache gone, reads nothing from storage.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_pages_are_units_of_the_disk_cache() -> Result<()> {
-        let requested_len = (MAX_MERGED_PAGES + 1) * CACHE_PAGE_SIZE;
+        let one_mib = 1024 * 1024;
+        let one_mib_pages = one_mib / CACHE_PAGE_SIZE;
+        let one_mib_settings = ReadSettings {
+            max_gap_size: 0,
+            max_range_size: one_mib as u64,
+            parquet_fast_read_bytes: 0,
+        };
+        let requested_len = (one_mib_pages + 1) * CACHE_PAGE_SIZE;
         // One page more than read, so the read is not of the whole component.
         let data = (0..requested_len + CACHE_PAGE_SIZE)
             .map(|index| index as u8)
@@ -1444,12 +1521,14 @@ mod tests {
         let storage = DiskCachedStorage::with_disk(storage.operator().clone(), Some(disk.clone()));
 
         assert_eq!(
-            file.read_range(&storage, 0..requested_len).await?.as_ref(),
+            file.read_range(&storage, &one_mib_settings, 0..requested_len)
+                .await?
+                .as_ref(),
             &data[..requested_len]
         );
         assert_eq!(*ranges.lock().unwrap(), vec![
-            0..MAX_MERGED_READ_SIZE as u64,
-            MAX_MERGED_READ_SIZE as u64..requested_len as u64,
+            0..one_mib as u64,
+            one_mib as u64..requested_len as u64,
         ]);
         let last_page = requested_len / CACHE_PAGE_SIZE - 1;
         let on_disk = |page_no: usize| {
@@ -1457,7 +1536,7 @@ mod tests {
                 (page_no * CACHE_PAGE_SIZE) as u64..((page_no + 1) * CACHE_PAGE_SIZE) as u64;
             disk.contains(
                 CacheKind::of::<inverted::Payload>(),
-                &DiskKey::range("disk-pages", range),
+                &storage.key("disk-pages", Some(range)),
             )
         };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1475,7 +1554,9 @@ mod tests {
         }
         ranges.lock().unwrap().clear();
         assert_eq!(
-            file.read_range(&storage, 0..requested_len).await?.as_ref(),
+            file.read_range(&storage, &one_mib_settings, 0..requested_len)
+                .await?
+                .as_ref(),
             &data[..requested_len]
         );
         assert!(ranges.lock().unwrap().is_empty());
@@ -1483,14 +1564,16 @@ mod tests {
         // One page evicted from disk: one request, for that page alone.
         assert!(disk.evict(
             CacheKind::of::<inverted::Payload>(),
-            &DiskKey::range("disk-pages", 0..CACHE_PAGE_SIZE as u64),
+            &storage.key("disk-pages", Some(0..CACHE_PAGE_SIZE as u64)),
         ));
         for page_no in 0..=last_page {
             file.payload_cache
                 .evict(&file.page_key(PageCacheKind::Payload, page_no));
         }
         assert_eq!(
-            file.read_range(&storage, 0..requested_len).await?.as_ref(),
+            file.read_range(&storage, &one_mib_settings, 0..requested_len)
+                .await?
+                .as_ref(),
             &data[..requested_len]
         );
         assert_eq!(*ranges.lock().unwrap(), vec![0..CACHE_PAGE_SIZE as u64]);
@@ -1507,7 +1590,8 @@ mod tests {
         let lock = page_fetch_lock(&file.location, file.file_id, PageCacheKind::Payload, 0);
         let guard = lock.lock().await;
         let range = 7..5 * CACHE_PAGE_SIZE - 11;
-        let read = file.read_range(&storage, range.clone());
+        let settings = ReadSettings::default();
+        let read = file.read_range(&storage, &settings, range.clone());
         tokio::pin!(read);
         // Force the initial cache scan to finish, then populate pages while the read waits.
         assert!(futures::poll!(read.as_mut()).is_pending());
@@ -1644,7 +1728,7 @@ mod tests {
             fuzziness,
         )?;
         let term_infos = term_info_cache();
-        let mut rows = with_bundle_search_scope(storage.clone(), async {
+        let mut rows = with_bundle_search_scope(storage.clone(), ReadSettings::default(), async {
             warmup
                 .warm_searcher(&searcher, &term_infos, has_score)
                 .await?;
@@ -1817,7 +1901,7 @@ mod tests {
         let term_infos = term_info_cache();
         let collector = TopDocs::with_limit(100).order_by_score();
         let search = || {
-            with_bundle_search_scope(storage.clone(), async {
+            with_bundle_search_scope(storage.clone(), ReadSettings::default(), async {
                 let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
                 let warmed = searcher.searcher().search_with_statistics_provider(
                     query.as_ref(),
@@ -1885,7 +1969,7 @@ mod tests {
                 &[body],
                 None,
             )?;
-            let count = with_bundle_search_scope(storage.clone(), async {
+            let count = with_bundle_search_scope(storage.clone(), ReadSettings::default(), async {
                 let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
                 let searcher = searcher.searcher();
                 Ok::<_, ErrorCode>(searcher.search_with_statistics_provider(
@@ -1947,15 +2031,16 @@ mod tests {
                     &[body],
                     None,
                 )?;
-                let count = with_bundle_search_scope(storage.clone(), async {
-                    let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
-                    Ok::<_, ErrorCode>(searcher.searcher().search_with_statistics_provider(
-                        query.as_ref(),
-                        &Count,
-                        &statistics,
-                    )?)
-                })
-                .await?;
+                let count =
+                    with_bundle_search_scope(storage.clone(), ReadSettings::default(), async {
+                        let statistics = warmup.warm_searcher(&searcher, &term_infos, true).await?;
+                        Ok::<_, ErrorCode>(searcher.searcher().search_with_statistics_provider(
+                            query.as_ref(),
+                            &Count,
+                            &statistics,
+                        )?)
+                    })
+                    .await?;
                 counts.push(count);
             }
             assert_eq!(counts, [2000, 2000], "cached searcher: {cached}");
@@ -1993,7 +2078,7 @@ mod tests {
         let doc_freq = |policy| {
             let term_infos = term_infos.with_policy(policy);
             let (warmup, searcher, alpha) = (&warmup, &searcher, &alpha);
-            with_bundle_search_scope(storage.clone(), async move {
+            with_bundle_search_scope(storage.clone(), ReadSettings::default(), async move {
                 let statistics = warmup.warm_searcher(searcher, &term_infos, true).await?;
                 Ok::<_, ErrorCode>(statistics.doc_freq(alpha)?)
             })
@@ -2083,7 +2168,7 @@ mod tests {
             &fields,
             None,
         )?;
-        let count = with_bundle_search_scope(current, async {
+        let count = with_bundle_search_scope(current, ReadSettings::default(), async {
             warmup.warm_searcher(&hit, &caches.term_info, false).await?;
             Ok::<_, ErrorCode>(hit.searcher().search(query.as_ref(), &Count)?)
         })
@@ -2176,9 +2261,13 @@ mod tests {
                 capacity,
             )
             .await?;
-            file.read_range(&storage, 0..CACHE_PAGE_SIZE).await?;
+            let settings = ReadSettings::default();
+            file.read_range(&storage, &settings, 0..CACHE_PAGE_SIZE)
+                .await?;
             assert_eq!(
-                file.read_range(&storage, 0..data.len()).await?.as_ref(),
+                file.read_range(&storage, &settings, 0..data.len())
+                    .await?
+                    .as_ref(),
                 data
             );
             if !oversized {
@@ -2189,14 +2278,16 @@ mod tests {
             assert!(file.cached_page(PageCacheKind::Payload, 0)?.is_some());
             assert!(file.cached_page(PageCacheKind::Payload, 1)?.is_none());
             assert_eq!(
-                file.read_range(&storage, 0..CACHE_PAGE_SIZE)
+                file.read_range(&storage, &settings, 0..CACHE_PAGE_SIZE)
                     .await?
                     .as_ref(),
                 &data[..CACHE_PAGE_SIZE]
             );
             let partial = CACHE_PAGE_SIZE + 7..CACHE_PAGE_SIZE + 31;
             assert_eq!(
-                file.read_range(&storage, partial.clone()).await?.as_ref(),
+                file.read_range(&storage, &settings, partial.clone())
+                    .await?
+                    .as_ref(),
                 &data[partial]
             );
             assert_eq!(*ranges.lock().unwrap(), vec![
@@ -2231,7 +2322,9 @@ mod tests {
 
         let range = 7..31;
         assert_eq!(
-            file.read_range(&storage, range.clone()).await?.as_ref(),
+            file.read_range(&storage, &ReadSettings::default(), range.clone())
+                .await?
+                .as_ref(),
             &data[range]
         );
         assert_eq!(*ranges.lock().unwrap(), vec![7..31]);
@@ -2261,9 +2354,10 @@ mod tests {
         file.cache_policy = RangeCachePolicy::Pages(PageCacheKind::Lookup);
         file.lookup_cache = no_lookup_cache();
 
+        let settings = ReadSettings::default();
         let range = 7..39;
         for _ in 0..2 {
-            let read = file.read_range(&storage, range.clone()).await?;
+            let read = file.read_range(&storage, &settings, range.clone()).await?;
             assert_eq!(read.as_ref(), &data[range.clone()]);
         }
         assert_eq!(*ranges.lock().unwrap(), vec![7..39, 7..39]);
@@ -2271,7 +2365,7 @@ mod tests {
         let last = 4 * CACHE_PAGE_SIZE;
         let range = last + 7..last + 39;
         ranges.lock().unwrap().clear();
-        let read = file.read_range(&storage, range.clone()).await?;
+        let read = file.read_range(&storage, &settings, range.clone()).await?;
         assert_eq!(read.as_ref(), &data[range]);
         let last = last as u64;
         assert_eq!(*ranges.lock().unwrap(), vec![last..last + 1024]);
@@ -2298,12 +2392,13 @@ mod tests {
         file.cache_policy = RangeCachePolicy::LookupWhole;
         file.lookup_cache = no_lookup_cache();
 
+        let settings = ReadSettings::default();
         let range = 7..31;
-        let read = file.read_range(&storage, range.clone()).await?;
+        let read = file.read_range(&storage, &settings, range.clone()).await?;
         assert_eq!(read.as_ref(), &data[range.clone()]);
         let whole = 0..data.len() as u64;
         assert_eq!(*ranges.lock().unwrap(), vec![whole.clone()]);
-        let key = DiskKey::range("lookup-kept", whole);
+        let key = storage.key("lookup-kept", Some(whole));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !disk.contains(CacheKind::of::<inverted::Lookup>(), &key) {
             assert!(Instant::now() < deadline, "the component was not written");
@@ -2314,7 +2409,9 @@ mod tests {
         assert!(disk.contains(CacheKind::of::<inverted::Lookup>(), &key));
         ranges.lock().unwrap().clear();
         assert_eq!(
-            file.read_range(&storage, range.clone()).await?.as_ref(),
+            file.read_range(&storage, &settings, range.clone())
+                .await?
+                .as_ref(),
             &data[range]
         );
         assert!(ranges.lock().unwrap().is_empty());
@@ -2338,11 +2435,12 @@ mod tests {
             InvertedIndexLookupBytes::new(Bytes::from_static(b"invalid length")),
         );
 
+        let settings = ReadSettings::default();
         let first_range = 7..31;
         let second_range = CACHE_PAGE_SIZE + 5..CACHE_PAGE_SIZE + 12;
         let (first, second) = tokio::try_join!(
-            file.read_range(&storage, first_range.clone()),
-            file.read_range(&storage, second_range.clone()),
+            file.read_range(&storage, &settings, first_range.clone()),
+            file.read_range(&storage, &settings, second_range.clone()),
         )?;
         assert_eq!(first.as_ref(), &data[first_range]);
         assert_eq!(second.as_ref(), &data[second_range]);
@@ -2353,26 +2451,33 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_overlapping_reads_share_page_fetches() -> Result<()> {
-        let page_count = MAX_MERGED_PAGES + 8;
+        let one_mib = 1024 * 1024;
+        let one_mib_pages = one_mib / CACHE_PAGE_SIZE;
+        let one_mib_settings = ReadSettings {
+            max_gap_size: 0,
+            max_range_size: one_mib as u64,
+            parquet_fast_read_bytes: 0,
+        };
+        let page_count = one_mib_pages + 8;
         let data = (0..page_count * CACHE_PAGE_SIZE)
             .map(|index| index as u8)
             .collect::<Vec<_>>();
         let (file, storage, ranges) =
             payload_file_handle("overlapping-pages", data.clone()).await?;
-        let left_end = MAX_MERGED_PAGES * CACHE_PAGE_SIZE;
+        let left_end = one_mib_pages * CACHE_PAGE_SIZE;
         let right_start = 8 * CACHE_PAGE_SIZE;
         let right_end = page_count * CACHE_PAGE_SIZE;
 
         let (left, right) = tokio::try_join!(
-            file.read_range(&storage, 0..left_end),
-            file.read_range(&storage, right_start..right_end),
+            file.read_range(&storage, &one_mib_settings, 0..left_end),
+            file.read_range(&storage, &one_mib_settings, right_start..right_end),
         )?;
 
         assert_eq!(left.as_ref(), &data[..left_end]);
         assert_eq!(right.as_ref(), &data[right_start..right_end]);
         assert_eq!(*ranges.lock().unwrap(), vec![
-            0..MAX_MERGED_READ_SIZE as u64,
-            MAX_MERGED_READ_SIZE as u64..right_end as u64,
+            0..one_mib as u64,
+            one_mib as u64..right_end as u64,
         ]);
         Ok(())
     }
@@ -2565,9 +2670,13 @@ mod tests {
         assert_eq!(idx.len(), postings.len());
         let middle = CACHE_PAGE_SIZE + 10..2 * CACHE_PAGE_SIZE - 10;
         assert_eq!(
-            with_bundle_search_scope(storage.clone(), idx.read_bytes_async(middle.clone()))
-                .await?
-                .as_ref(),
+            with_bundle_search_scope(
+                storage.clone(),
+                ReadSettings::default(),
+                idx.read_bytes_async(middle.clone()),
+            )
+            .await?
+            .as_ref(),
             &postings[middle]
         );
         // The range is read from `index.idx` at its own offsets, not from the bundle object.
@@ -2575,7 +2684,12 @@ mod tests {
             CACHE_PAGE_SIZE as u64..(2 * CACHE_PAGE_SIZE) as u64
         ]);
         let term = remote.get_file_handle(Path::new("segment.term"))?;
-        let bytes = with_bundle_search_scope(storage, term.read_bytes_async(0..5)).await?;
+        let bytes = with_bundle_search_scope(
+            storage,
+            ReadSettings::default(),
+            term.read_bytes_async(0..5),
+        )
+        .await?;
         assert_eq!(bytes.as_ref(), b"terms");
         Ok(())
     }

@@ -24,6 +24,19 @@ USE test_ddl_computed_column
 statement ok
 create table t1(a string null default 'a', b string null as (concat(a, '-', c)) stored, c string null default 'c', d string null as (reverse(a)) virtual)
 
+# Reject nested expressions at bind time, even on an empty table with no backfill.
+statement error 1065
+alter table t1 add column g string null as (d) stored
+
+statement error 1065
+alter table t1 add column g string null as (upper(b)) virtual
+
+statement error 1065
+alter table t1 add column g string null as (b) stored
+
+statement error 1065
+alter table t1 add column g string null as (d) virtual
+
 statement ok
 insert into t1 values ('A1', 'C1'), ('A2', 'C2')
 
@@ -89,6 +102,219 @@ create table t3(a string, b string as (concat(a, '-')) stored)
 
 statement ok
 alter table t3 modify column a float
+
+# The MODIFY syntax has no computed expression: it would make a computed column normal,
+# dropping the values of a VIRTUAL one.
+statement ok
+create table t4(a string null, b string null as (concat(a, '-')) stored, c string null as (upper(a)) virtual)
+
+statement ok
+insert into t4(a) values ('x')
+
+statement error 1132
+alter table t4 modify column c string null
+
+statement error 1132
+alter table t4 modify column b string null
+
+query TTT
+select a, b, c from t4
+----
+x x- X
+
+# A transaction that wrote a STORED column commits after another session runs
+# DROP STORED: the column keeps the values the transaction computed.
+statement ok
+create table t5(a string, gap string, b string as (upper(a)) stored, tail string)
+
+statement ok
+insert into t5(a, gap, tail) values ('x', 'old_gap', 'old_tail')
+
+# Keep a gap before b and a retired ID after it to check next_column_id.
+statement ok
+alter table t5 drop column gap
+
+statement ok
+alter table t5 drop column tail
+
+statement ok
+begin
+
+statement ok
+insert into t5(a) values ('y')
+
+connection ddl
+statement ok
+use test_ddl_computed_column
+
+connection ddl
+statement ok
+alter table t5 modify column b drop stored
+
+statement ok
+commit
+
+query TT
+select a, b from t5 order by a
+----
+x X
+y Y
+
+statement ok
+alter table t5 add column d string default 'new'
+
+query TTT
+select a, b, d from t5 order by a
+----
+x X new
+y Y new
+
+# Adding a VIRTUAL column does not conflict with a transaction: no block stores it. Nor does
+# adding a STORED one: the blocks of the transaction compute it on read.
+statement ok
+begin
+
+statement ok
+insert into t4(a) values ('y')
+
+connection ddl
+statement ok
+alter table t4 add column v string null as (concat(a, '!')) virtual
+
+statement ok
+commit
+
+statement ok
+begin
+
+statement ok
+insert into t4(a) values ('z')
+
+connection ddl
+statement ok
+alter table t4 add column s string null as (concat(a, '+')) stored
+
+statement ok
+commit
+
+query TTTTT
+select a, b, c, v, s from t4 order by a
+----
+x x- X x! x+
+y y- Y y! y+
+z z- Z z! z+
+
+# Retry must use the current segment format, not the one at INSERT time.
+statement ok
+create table t6(a string null)
+
+statement ok
+insert into t6 values ('x')
+
+statement ok
+begin
+
+statement ok
+insert into t6 values ('y')
+
+connection ddl
+statement ok
+alter table t6 set options(segment_format = 'column_oriented')
+
+connection ddl
+statement ok
+alter table t6 add column s string null as (concat(a, '+')) stored
+
+statement error 4027
+commit
+
+query TT
+select a, s from t6
+----
+x x+
+
+# Implicit T -> Nullable(T) widening for STORED and VIRTUAL computed columns
+# when NOT NULL is omitted in CREATE TABLE / ALTER TABLE ADD COLUMN / MODIFY COLUMN.
+statement ok
+create table t_null_widen(
+    v variant not null,
+    a string not null,
+    has_id boolean as (v['id'] is not null) stored,
+    has_k boolean as (v['k'] is not null) virtual
+)
+
+statement ok
+alter table t_null_widen add column a_len bigint unsigned as (length(a)) stored
+
+statement ok
+alter table t_null_widen add column a_is_z boolean as (a = 'z') virtual
+
+statement error 1065
+alter table t_null_widen add column bad_type int as ('abc') stored
+
+statement ok
+insert into t_null_widen(v, a) values
+    (parse_json('{"id":"x1"}'), 'hello'),
+    (parse_json('{"k":1}'), 'z')
+
+query TBBBBBI
+select a, has_id, v['id'] is not null, has_k, v['k'] is not null, a_is_z, a_len
+from t_null_widen
+order by a
+----
+hello 1 1 0 0 0 5
+z 0 0 1 1 1 1
+
+query TT
+select typeof(has_id), typeof(has_k) from (select * from t_null_widen) limit 1
+----
+BOOLEAN NULL BOOLEAN NULL
+
+statement ok
+alter table t_null_widen modify column a string null
+
+query TII
+select a, a_len, length(a) from t_null_widen order by a
+----
+hello 5 5
+z 1 1
+
+# Table indexes must reject VIRTUAL computed columns (no persisted physical data)
+# across all four index types while allowing STORED computed columns.
+statement ok
+create table t_idx_guard(
+    raw_doc variant,
+    s_str string as (raw_doc['title']::string) stored,
+    v_str string as (raw_doc['title']::string) virtual,
+    s_vec vector(3) as ([1.0, 2.0, 3.0]::vector(3)) stored,
+    v_vec vector(3) as ([1.0, 2.0, 3.0]::vector(3)) virtual,
+    s_geo geometry as (to_geometry('POINT(1 2)')) stored,
+    v_geo geometry as (to_geometry('POINT(1 2)')) virtual
+)
+
+statement error 1601
+create inverted index idx_v_inv on t_idx_guard(v_str)
+
+statement error 1601
+create ngram index idx_v_ng on t_idx_guard(v_str)
+
+statement error 1601
+create vector index idx_v_vec on t_idx_guard(v_vec) distance='cosine'
+
+statement error 1601
+create spatial index idx_v_geo on t_idx_guard(v_geo)
+
+statement ok
+create inverted index idx_s_inv on t_idx_guard(s_str)
+
+statement ok
+create ngram index idx_s_ng on t_idx_guard(s_str)
+
+statement ok
+create vector index idx_s_vec on t_idx_guard(s_vec) distance='cosine'
+
+statement ok
+create spatial index idx_s_geo on t_idx_guard(s_geo)
 
 statement ok
 USE default

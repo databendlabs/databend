@@ -14,12 +14,11 @@ runs:
       run: |
         ./scripts/ci/ci-run-stateful-tests-cluster-minio.sh
 
-    - uses: wntrblm/nox@2025.05.01
     - name: Run nox test
       shell: bash
       run: nox -f tests/nox/noxfile.py -s test_suites -- suites/
 
-    - uses: actions/setup-python@v6
+    - uses: ./.github/actions/setup_python
       with:
         python-version: "3.9"
 

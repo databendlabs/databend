@@ -143,12 +143,6 @@ impl MemorySettings {
     }
 
     pub fn check_spill(&self) -> bool {
-        if let Some(remain) = self.check_global()
-            && remain <= 0
-        {
-            return true;
-        }
-
         if let Some(remain) = self.check_workload_group()
             && remain <= 0
         {
@@ -158,15 +152,26 @@ impl MemorySettings {
         if let Some(remain) = self.check_query()
             && remain <= 0
         {
+            return true;
+        }
+
+        if let Some(remain) = self.check_global(true)
+            && remain <= 0
+        {
             true
         } else {
             false
         }
     }
 
-    fn check_global(&self) -> Option<isize> {
+    fn check_global(&self, reclaim_cache: bool) -> Option<isize> {
         self.enable_global_level_spill.then(|| {
-            let usage = self.global_memory_tracking.get_memory_usage();
+            let mut usage = self.global_memory_tracking.get_memory_usage();
+            if reclaim_cache && usage >= self.max_memory_usage {
+                usage = self
+                    .global_memory_tracking
+                    .reclaim_to_target(self.max_memory_usage);
+            }
             if usage >= self.max_memory_usage {
                 -((usage - self.max_memory_usage) as isize)
             } else {
@@ -210,14 +215,14 @@ impl MemorySettings {
     }
 
     pub fn check_spill_remain(&self) -> Option<isize> {
-        [
-            self.check_global(),
-            self.check_workload_group(),
-            self.check_query(),
-        ]
-        .into_iter()
-        .flatten()
-        .reduce(|a, b| a.min(b))
+        let group = self.check_workload_group();
+        let query = self.check_query();
+        let already_spilling = group.is_some_and(|r| r <= 0) || query.is_some_and(|r| r <= 0);
+        let global = self.check_global(!already_spilling);
+        [global, group, query]
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| a.min(b))
     }
 }
 
@@ -369,5 +374,86 @@ mod tests {
             ..Default::default()
         };
         assert!(!settings.check_spill());
+    }
+
+    #[test]
+    fn global_spill_reclaims_cache_before_spilling() {
+        use std::sync::atomic::AtomicUsize;
+
+        use databend_common_base::runtime::LimitMemGuard;
+        use databend_common_base::runtime::QueriesMemoryManager;
+
+        static TEST_MANAGER: QueriesMemoryManager = QueriesMemoryManager::create();
+        static TEST_GLOBAL_MEM: MemStat = MemStat::global(&TEST_MANAGER);
+
+        let reclaim_calls = Arc::new(AtomicUsize::new(0));
+        let evictable_bytes = Arc::new(AtomicUsize::new(80));
+        TEST_MANAGER.set_reclaim_handle({
+            let reclaim_calls = reclaim_calls.clone();
+            let evictable_bytes = evictable_bytes.clone();
+            move |relieved| {
+                assert!(LimitMemGuard::is_unlimited());
+                reclaim_calls.fetch_add(1, Ordering::Relaxed);
+                let mut freed = 0;
+                while evictable_bytes.load(Ordering::Relaxed) >= 20 {
+                    evictable_bytes.fetch_sub(20, Ordering::Relaxed);
+                    TEST_GLOBAL_MEM.rollback(20);
+                    freed += 20;
+                    if relieved() {
+                        break;
+                    }
+                }
+                freed
+            }
+        });
+
+        let _ = TEST_GLOBAL_MEM.record_memory::<false>(130, 0);
+        let settings = MemorySettings {
+            enable_global_level_spill: true,
+            global_memory_tracking: &TEST_GLOBAL_MEM,
+            max_memory_usage: 100,
+            ..Default::default()
+        };
+
+        // Reclaims only two 20-byte batches (130 -> 90 < 100), leaving 40 bytes in cache.
+        assert!(!settings.check_spill());
+        assert_eq!(settings.check_spill_remain(), Some(10));
+        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(evictable_bytes.load(Ordering::Relaxed), 40);
+
+        // Query-level spill already triggered: must not evict shared cache.
+        let query_mem = create_mem_stat(100);
+        let _ = TEST_GLOBAL_MEM.record_memory::<false>(20, 0); // 110 >= 100
+        let query_exceeded = MemorySettings {
+            enable_global_level_spill: true,
+            global_memory_tracking: &TEST_GLOBAL_MEM,
+            max_memory_usage: 100,
+            enable_query_level_spill: true,
+            max_query_memory_usage: 100,
+            query_memory_tracking: Some(query_mem),
+            ..Default::default()
+        };
+        assert!(query_exceeded.check_spill());
+        assert_eq!(query_exceeded.check_spill_remain(), Some(-10));
+        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(evictable_bytes.load(Ordering::Relaxed), 40);
+
+        // Force-spill mode (`max_memory_usage = 0`): must spill without evicting cache.
+        let force_spill = MemorySettings {
+            enable_global_level_spill: true,
+            global_memory_tracking: &TEST_GLOBAL_MEM,
+            max_memory_usage: 0,
+            ..Default::default()
+        };
+        assert!(force_spill.check_spill());
+        assert_eq!(reclaim_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(evictable_bytes.load(Ordering::Relaxed), 40);
+
+        // Genuine memory pressure exceeding remaining evictable cache: reclaims remaining 40 bytes
+        // (150 -> 110 >= 100) and then triggers spill.
+        let _ = TEST_GLOBAL_MEM.record_memory::<false>(40, 0); // 150
+        assert!(settings.check_spill());
+        assert_eq!(settings.check_spill_remain(), Some(-10));
+        assert_eq!(evictable_bytes.load(Ordering::Relaxed), 0);
     }
 }

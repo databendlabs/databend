@@ -62,28 +62,20 @@
 //! lock cannot touch another request reusing that ID, even on the same session.
 //! Only that pinned context is canceled, never the connection's next statement.
 //!
-//! # Flight and rolling upgrades
+//! # Flight forwarding
 //!
-//! SUPER retains the legacy action, with upgraded senders appending optional
-//! requester access fields to the unchanged top-level plan fields. Upgraded
-//! receivers check that tenant; old receivers ignore the extra fields. Trusted
-//! old requests without access fields are limited to the receiver's configured
-//! tenant, not a wildcard. Their actual requester tenant cannot be recovered:
-//! identity-less old senders and old receivers remain an isolation limitation.
-//!
-//! Non-SUPER uses only `/actions/kill_query_v2`, carrying tenant, user identity
-//! and SUPER status. Unsupported v2 is treated as not found, with no legacy
-//! fallback. Old coordinators cannot resolve query-id KILL; use their actual
-//! session ids subject to the old node's privilege requirements.
+//! Cluster-wide `KILL` forwards [`KillQueryRequest`] over `/actions/kill_query`,
+//! carrying the requester's tenant, user identity, and global `SUPER` status so
+//! peer nodes enforce the same tenant and ownership authorization as local lookup.
 //!
 //! # HTTP query lifecycle
 //!
 //! SQL KILL does not call or change the HTTP query-kill endpoint. After stopping,
 //! `/page` and `/final` return normal HTTP 200 envelopes with `Failed` and
-//! `AbortedQuery` (1043). Query/session/MySQL-id KILL QUERY and explicit queue
-//! removal use `Query canceled by KILL`. KILL CONNECTION also closes a queued
-//! session after removal; other connection-kill/shutdown errors retain their semantics.
-//! Buffered rows do not make failure succeed; the query-log event is `Aborted`.
+//! `QueryKilled` (1150) for KILL QUERY, which uses `Query canceled by KILL`
+//! for running queries and explicit queue removal. KILL CONNECTION closes the
+//! session with `AbortedSession` (1042), including queries still queued.
+//! Buffered rows do not make failure succeed. Stops are logged as `Aborted`.
 //! Clients still finalize results: finalization
 //! decrements the active count, and HttpQueryManager removes retained records
 //! after its existing timeout. The HTTP `/kill` closed-query response is unchanged.
@@ -101,9 +93,7 @@ use crate::clusters::FlightParams;
 use crate::interpreters::Interpreter;
 use crate::pipelines::PipelineBuildResult;
 use crate::servers::flight::v1::actions::KILL_QUERY;
-use crate::servers::flight::v1::actions::KILL_QUERY_V2;
 use crate::servers::flight::v1::actions::KillQueryRequest;
-use crate::servers::flight::v1::actions::LegacyKillQueryRequest;
 use crate::sessions::INTERNAL_SESSION_ID_PREFIX;
 use crate::sessions::QueriesQueueManager;
 use crate::sessions::QueryContext;
@@ -180,37 +170,16 @@ impl KillInterpreter {
                 continue;
             }
 
-            let result = if access.is_super {
-                // Keep the legacy action for old receivers, which ignore the extra access
-                // field. Upgraded receivers enforce the sender's tenant for SUPER too.
-                let request = LegacyKillQueryRequest {
-                    plan: self.plan.clone(),
-                    access: Some(access.clone()),
-                };
-                let message = HashMap::from([(node_info.id.clone(), request)]);
-                warehouse
-                    .do_action::<_, bool>(KILL_QUERY, message, flight_params)
-                    .await
-            } else {
-                let request = KillQueryRequest {
-                    plan: self.plan.clone(),
-                    access: access.clone(),
-                };
-                let message = HashMap::from([(node_info.id.clone(), request)]);
-                warehouse
-                    .do_action::<_, bool>(KILL_QUERY_V2, message, flight_params)
-                    .await
+            let request = KillQueryRequest {
+                plan: self.plan.clone(),
+                access: access.clone(),
             };
-
-            match result {
-                Ok(res) if res.values().any(|found| *found) => {
-                    return Ok(PipelineBuildResult::create());
-                }
-                // During rolling upgrades an old node cannot authorize this request. Never
-                // fall back to the legacy action. Continue looking on other (upgraded) nodes.
-                Err(cause) if !access.is_super && cause.code() == ErrorCode::UNIMPLEMENTED => {}
-                Err(cause) => return Err(cause),
-                Ok(_) => {}
+            let message = HashMap::from([(node_info.id.clone(), request)]);
+            let res = warehouse
+                .do_action::<_, bool>(KILL_QUERY, message, flight_params)
+                .await?;
+            if res.values().any(|found| *found) {
+                return Ok(PipelineBuildResult::create());
             }
         }
 
@@ -291,7 +260,7 @@ impl KillInterpreter {
             ));
         }
 
-        let cause = ErrorCode::AbortedQuery("Query canceled by KILL");
+        let cause = ErrorCode::QueryKilled("Query canceled by KILL");
         if by_query_id {
             return match kill_session.force_kill_query_if_id(&self.plan.id, cause) {
                 true => Ok(PipelineBuildResult::create()),
@@ -299,21 +268,15 @@ impl KillInterpreter {
             };
         }
 
-        if let Some(key) = kill_session.get_current_query_queue_key() {
-            if QueriesQueueManager::instance().remove(key) {
-                if self.plan.kill_connection {
-                    // Close queued connections too. Use the removal cause for the
-                    // context so either the queue or its abort watcher reports it.
-                    kill_session.force_kill_query(cause);
-                    kill_session.kill();
-                }
-                return Ok(PipelineBuildResult::create());
-            }
-        }
-
+        let queue_key = kill_session.get_current_query_queue_key();
         if self.plan.kill_connection {
-            kill_session.force_kill_session();
-        } else {
+            // Record 1042 before waking the queued request. Its queue removal
+            // and abort notification must both report the session stop.
+            kill_session.force_kill_session(ErrorCode::AbortedSession("Session canceled by KILL"));
+            if let Some(key) = queue_key {
+                QueriesQueueManager::instance().remove(key);
+            }
+        } else if !queue_key.is_some_and(|key| QueriesQueueManager::instance().remove(key)) {
             kill_session.force_kill_query(cause);
         }
         Ok(PipelineBuildResult::create())

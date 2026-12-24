@@ -1,0 +1,25 @@
+name: AST
+
+on:
+  pull_request:
+    paths:
+      - "src/query/ast/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ast.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check AST and derive macros on the minimum supported Rust version
+        env:
+          # Hosted runners need not have the workspace's mold linker installed.
+          RUSTFLAGS: ""
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 check --locked --all-targets -p databend-common-ast -p databend-common-ast-visit-derive

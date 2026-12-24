@@ -5,14 +5,14 @@ This is Databend's [sqllogictest](https://www.sqlite.org/sqllogictest/doc/trunk/
 Before running the following commands, you should generate **databend-sqllogictests** binary file.
 
 ---
-Run all tests under the three handlers(mysql, http) in turn.
+Run all tests with the `mysql` and `http` handlers in turn.
 ```shell
 databend-sqllogictests
 ```
 ---
-Run all tests with specific handler.
+Run all tests with a specific handler (`mysql` or `http`). Use a comma-separated list to run both in the specified order.
 ```shell
-databend-sqllogictests --handlers <handler_name>
+databend-sqllogictests --handlers http,mysql
 ```
 ---
 Run tests by glob pattern.
@@ -39,7 +39,7 @@ databend-sqllogictests --run 'tests/sqllogictests/suites/base/**/*.test' --skip 
 ---
 Run one or more complete suites by paths relative to `--suites`.
 ```shell
-databend-sqllogictests --run_suite query,dictionaries
+databend-sqllogictests --run_suite query,stage
 ```
  It cannot be
 combined with `--run`, `--skip`, `--run_dir`, `--run_file`, `--skip_dir`, or
@@ -85,14 +85,12 @@ fails, cleanup is attempted for hooks that declare it, including the failing
 hook, which may have partially prepared resources. Cleanup is also attempted
 when SQL tests fail.
 
-Business-specific preparation for the built-in TPCH, TPCDS, Stage, native UDF,
-and Dictionaries suites is implemented under `tests/nox/sqllogic/` and requires
+Business-specific preparation for the built-in TPCH, TPCDS, Stage, and native UDF
+suites is implemented under `tests/nox/sqllogic/` and requires
 `nox==2025.5.1`. SQL hooks use the pinned Databend Python driver rather
 than the `bendsql` CLI; TPCH and TPCDS data generation uses the pinned DuckDB
 Python package. Generated CSV data is cached under `tests/nox/cache/` and reused
 when every expected table CSV exists and is non-empty; otherwise it is rebuilt.
-The Dictionaries suite is a top-level suite and can be selected with
-`--run_suite dictionaries`.
 
 ### Parallel
 If you want to run test files in parallel, please add the following args:

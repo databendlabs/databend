@@ -525,23 +525,19 @@ mod tests {
                 has_null: RwLock::new(false),
             },
             from_correlated_subquery: false,
+            mark_nulls_from_key: false,
+            mark_condition: None,
             runtime_filter: RuntimeFiltersDesc { filters: vec![] },
             build_projection: build_projection.clone(),
             probe_projection: BTreeSet::new(),
             probe_to_build: vec![],
             build_schema: schema.clone(),
             probe_schema: Arc::new(DataSchema::empty()),
+            broadcast_row_id_offset: None,
+            broadcast_right_sync_id: None,
         };
-        let state = HashJoinState::try_create(
-            ctx.clone(),
-            schema,
-            &build_projection,
-            desc,
-            &[],
-            false,
-            false,
-            None,
-        )?;
+        let state =
+            HashJoinState::try_create(ctx.clone(), schema, &build_projection, desc, &[], None)?;
         HashJoinBuildState::try_create(
             ctx.clone(),
             ctx.get_function_context()?,

@@ -217,9 +217,13 @@ pub enum TokenKind {
     #[regex(r#"\$[0-9]+"#)]
     ColumnPosition,
 
-    #[regex(r#"`([^`]|``)*`"#)]
-    #[regex(r#""([^"\\]|\\.|"")*""#)]
-    #[regex(r#"'([^'\\]|\\.|'')*'"#)]
+    // `(a|b)*` written as `a*(ba*)*`: logos lexes each repetition of `(a|b)*` with a call, which
+    // overflows the stack of a debug build on a literal of a few hundred KiB. Only the plain
+    // `[^']*` runs are lexed in a loop: each escape or doubled quote still takes a call, and so
+    // does each character of `$$ ... $$` below. Release builds turn the calls into a loop.
+    #[regex(r#"`[^`]*(``[^`]*)*`"#)]
+    #[regex(r#""[^"\\]*((\\.|"")[^"\\]*)*""#)]
+    #[regex(r#"'[^'\\]*((\\.|'')[^'\\]*)*'"#)]
     LiteralString,
 
     #[regex(r#"\$\$([^\$]|(\$[^\$]))*\$\$"#)]
@@ -484,6 +488,8 @@ pub enum TokenKind {
     BOTH,
     #[token("BY", ignore(ascii_case))]
     BY,
+    #[token("BYTEINT", ignore(ascii_case))]
+    BYTEINT,
     #[token("BROTLI", ignore(ascii_case))]
     BROTLI,
     #[token("BZ2", ignore(ascii_case))]
@@ -612,6 +618,8 @@ pub enum TokenKind {
     DAY,
     #[token("DECADE", ignore(ascii_case))]
     DECADE,
+    #[token("DEC", ignore(ascii_case))]
+    DEC,
     #[token("DECIMAL", ignore(ascii_case))]
     DECIMAL,
     #[token("DECLARE", ignore(ascii_case))]
@@ -670,6 +678,8 @@ pub enum TokenKind {
     ELSE,
     #[token("EMPTY_FIELD_AS", ignore(ascii_case))]
     EMPTY_FIELD_AS,
+    #[token("EMPTY_FIELD_AS_NULL", ignore(ascii_case))]
+    EMPTY_FIELD_AS_NULL,
     #[token("ENABLE", ignore(ascii_case))]
     ENABLE,
     #[token("ENABLE_VIRTUAL_HOST_STYLE", ignore(ascii_case))]
@@ -719,6 +729,8 @@ pub enum TokenKind {
     FIELDS,
     #[token("FIELD_DELIMITER", ignore(ascii_case))]
     FIELD_DELIMITER,
+    #[token("FIELD_OPTIONALLY_ENCLOSED_BY", ignore(ascii_case))]
+    FIELD_OPTIONALLY_ENCLOSED_BY,
     #[token("NAN_DISPLAY", ignore(ascii_case))]
     NAN_DISPLAY,
     #[token("NULL_DISPLAY", ignore(ascii_case))]
@@ -743,8 +755,12 @@ pub enum TokenKind {
     FLOAT,
     #[token("FLOAT32", ignore(ascii_case))]
     FLOAT32,
+    #[token("FLOAT4", ignore(ascii_case))]
+    FLOAT4,
     #[token("FLOAT64", ignore(ascii_case))]
     FLOAT64,
+    #[token("FLOAT8", ignore(ascii_case))]
+    FLOAT8,
     #[token("FOR", ignore(ascii_case))]
     FOR,
     #[token("FORCE", ignore(ascii_case))]
@@ -795,6 +811,8 @@ pub enum TokenKind {
     GZIP,
     #[token("HAVING", ignore(ascii_case))]
     HAVING,
+    #[token("HEADER", ignore(ascii_case))]
+    HEADER,
     #[token("HIGH", ignore(ascii_case))]
     HIGH,
     #[token("HILBERT", ignore(ascii_case))]
@@ -978,6 +996,8 @@ pub enum TokenKind {
     NON_DISPLAY,
     #[token("NATURAL", ignore(ascii_case))]
     NATURAL,
+    #[token("NCHAR", ignore(ascii_case))]
+    NCHAR,
     #[token("NETWORK", ignore(ascii_case))]
     NETWORK,
     #[token("DISABLED", ignore(ascii_case))]
@@ -1006,8 +1026,14 @@ pub enum TokenKind {
     NULL,
     #[token("NULLABLE", ignore(ascii_case))]
     NULLABLE,
+    #[token("NUMBER", ignore(ascii_case))]
+    NUMBER,
     #[token("NUMERIC", ignore(ascii_case))]
     NUMERIC,
+    #[token("NVARCHAR", ignore(ascii_case))]
+    NVARCHAR,
+    #[token("NVARCHAR2", ignore(ascii_case))]
+    NVARCHAR2,
     #[token("OBJECT", ignore(ascii_case))]
     OBJECT,
     #[token("OF", ignore(ascii_case))]
@@ -1144,6 +1170,8 @@ pub enum TokenKind {
     MERGE,
     #[token("MATCHED", ignore(ascii_case))]
     MATCHED,
+    #[token("MATCH_BY_COLUMN_NAME", ignore(ascii_case))]
+    MATCH_BY_COLUMN_NAME,
     #[token("MISSING_FIELD_AS", ignore(ascii_case))]
     MISSING_FIELD_AS,
     #[token("NULL_FIELD_AS", ignore(ascii_case))]
@@ -1362,6 +1390,8 @@ pub enum TokenKind {
     TIME,
     #[token("TIMESTAMP", ignore(ascii_case))]
     TIMESTAMP,
+    #[token("TIMESTAMP_LTZ", ignore(ascii_case))]
+    TIMESTAMP_LTZ,
     #[token("TIMESTAMP_NTZ", ignore(ascii_case))]
     TIMESTAMP_NTZ,
     #[token("TIMESTAMP_TZ", ignore(ascii_case))]
@@ -1442,6 +1472,8 @@ pub enum TokenKind {
     VARCHAR,
     #[token("VARIANT", ignore(ascii_case))]
     VARIANT,
+    #[token("VARYING", ignore(ascii_case))]
+    VARYING,
     #[token("VARIABLE", ignore(ascii_case))]
     VARIABLE,
     #[token("VECTOR", ignore(ascii_case))]
@@ -1608,10 +1640,6 @@ pub enum TokenKind {
     SECONDS,
     #[token("DAYS", ignore(ascii_case))]
     DAYS,
-    #[token("DICTIONARY", ignore(ascii_case))]
-    DICTIONARY,
-    #[token("DICTIONARIES", ignore(ascii_case))]
-    DICTIONARIES,
     #[token("PRIMARY", ignore(ascii_case))]
     PRIMARY,
     #[token("SOURCE", ignore(ascii_case))]
@@ -2042,6 +2070,67 @@ impl TokenKind {
             _ => self.is_reserved_ident(after_as),
         }
     }
+
+    /// Whether the keyword is not reserved as an identifier, but is not read as a column
+    /// reference at the start of an expression or of a select list: it is read as an
+    /// operator, as a function without parentheses or as `TOP`.
+    pub(crate) fn is_reserved_in_expr(&self) -> bool {
+        matches!(
+            self,
+            TokenKind::CURRENT_DATE
+                | TokenKind::CURRENT_TIME
+                | TokenKind::DIV
+                | TokenKind::ILIKE
+                | TokenKind::REGEXP
+                | TokenKind::RLIKE
+                | TokenKind::XOR
+                | TokenKind::TOP
+        )
+    }
+}
+
+/// The kind of the token that `name`, written unquoted, is lexed as, if it is lexed as
+/// one token.
+pub(crate) fn single_token_kind(name: &str) -> Option<TokenKind> {
+    let mut lexer = TokenKind::lexer(name);
+    let kind = lexer.next()?;
+    (lexer.span() == (0..name.len())).then_some(kind)
+}
+
+/// The kind of the identifier or keyword token that `name`, written unquoted, is lexed
+/// as, if it is lexed as one such token.
+///
+/// A name of identifier characters can still be more than one token: a keyword is
+/// matched by its ASCII letters only, so a keyword followed by a character that only
+/// continues an identifier past ASCII, such as `select列`, is that keyword and then an
+/// identifier.
+///
+/// `TokenKind::is_keyword` is true for every kind it does not list, such as
+/// `LiteralAtString` (`@stage`) or `ColumnPosition` (`$1`), so a keyword is also checked
+/// by its text: every keyword is spelled with ASCII letters, digits and `_`.
+pub(crate) fn word_token_kind(name: &str) -> Option<TokenKind> {
+    single_token_kind(name).filter(|kind| {
+        *kind == TokenKind::Ident
+            || (kind.is_keyword()
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    })
+}
+
+/// Whether `name`, written unquoted, is lexed as one identifier or keyword token, see
+/// [`word_token_kind`].
+pub fn is_ident_or_keyword_token(name: &str) -> bool {
+    word_token_kind(name).is_some()
+}
+
+/// Whether `name`, written unquoted, is lexed as one identifier token, not a keyword.
+///
+/// Wherever an identifier is accepted, an identifier token is read as that identifier.
+/// A keyword is not: even where it is not reserved, it can be read as something else
+/// depending on the tokens after it, such as `interval + 1` read as an interval, or
+/// `current_date` read as a function call.
+pub fn is_ident_token(name: &str) -> bool {
+    single_token_kind(name) == Some(TokenKind::Ident)
 }
 
 pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
@@ -2053,7 +2142,58 @@ pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
 
 #[cfg(test)]
 mod tests {
+    use logos::Logos;
+
+    use super::TokenKind;
     use super::all_reserved_keywords;
+
+    #[test]
+    fn test_long_quoted_string() {
+        let source = format!("SELECT '{}'", "a".repeat(1_000_000));
+        let tokens = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                TokenKind::lexer(&source)
+                    .spanned()
+                    .map(|(token, span)| (token, span.len()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(tokens[1..], [(TokenKind::LiteralString, 1_000_002)]);
+    }
+
+    #[test]
+    fn test_is_ident_or_keyword_token() {
+        use super::is_ident_or_keyword_token;
+
+        for name in [
+            "pan",
+            "select",
+            "Current_Date",
+            "列",
+            "列select",
+            "select$1",
+            "a列",
+        ] {
+            assert!(is_ident_or_keyword_token(name), "{name}");
+        }
+        for name in [
+            "select列",
+            "current_date列",
+            "FROMé",
+            "",
+            "a b",
+            "`a`",
+            "@s",
+            "$1",
+            "$abc",
+            "~",
+        ] {
+            assert!(!is_ident_or_keyword_token(name), "{name}");
+        }
+    }
 
     #[test]
     fn test_all_reserved_keywords_only_returns_reserved_keywords() {

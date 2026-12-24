@@ -72,7 +72,7 @@ fn test_select_like_over_dictionary() {
                 url.into(),
                 BooleanType::from_data(vec![true, true, false, false, true, true, false, true])
                     .into(),
-                Int32Type::from_data((0..num_rows as i32).collect()).into(),
+                Int32Type::from_data(0..num_rows as i32).into(),
             ],
             num_rows,
         );
@@ -195,7 +195,7 @@ fn test_select_like_over_constant_null() {
             BooleanType::from_data(vec![true, true, false, false, true, true, true, true]).into(),
             Int32Type::from_data(vec![1, 0, 1, 0, 1, 1, 0, 1]).into(),
             // Row id, to compare which rows were selected.
-            Int32Type::from_data((0..num_rows as i32).collect()).into(),
+            Int32Type::from_data(0..num_rows as i32).into(),
         ],
         num_rows,
     );
@@ -423,7 +423,7 @@ fn test_select_string_comparisons() {
         .map(|row| (row % 5 != 0).then_some(s[row]))
         .collect::<Vec<_>>();
     let block = DataBlock::new_from_columns(vec![
-        Int32Type::from_data((0..num_rows as i32).collect()),
+        Int32Type::from_data(0..num_rows as i32),
         StringType::from_data(s.clone()),
         StringType::from_data(t.clone()),
         StringType::from_opt_data(n.clone()),

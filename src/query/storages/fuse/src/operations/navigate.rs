@@ -63,6 +63,12 @@ use crate::io::TableMetaLocationGenerator;
 use crate::io::snapshot_history;
 use crate::operations::check_table_ref_access;
 
+#[derive(Clone, Copy)]
+pub enum SnapshotSchema {
+    Current,
+    Historical,
+}
+
 impl FuseTable {
     #[fastrace::trace]
     #[async_backtrace::framed]
@@ -202,6 +208,21 @@ impl FuseTable {
         format_version: u64,
         s3_storage_class: S3StorageClass,
     ) -> Result<Arc<FuseTable>> {
+        self.load_snapshot_table(
+            snapshot,
+            format_version,
+            s3_storage_class,
+            SnapshotSchema::Historical,
+        )
+    }
+
+    pub(super) fn load_snapshot_table(
+        &self,
+        snapshot: &TableSnapshot,
+        format_version: u64,
+        s3_storage_class: S3StorageClass,
+        schema: SnapshotSchema,
+    ) -> Result<Arc<FuseTable>> {
         // The `seq` of ident that we cloned here is JUST a place holder
         // we should NOT use it other than a pure place holder.
         let mut table_info = self.table_info.clone();
@@ -217,7 +238,9 @@ impl FuseTable {
             .meta_location_generator
             .gen_snapshot_location(&snapshot.snapshot_id, format_version)?;
 
-        if self.apply_snapshot_metadata_to_meta(&mut table_info.meta, snapshot)? {
+        if matches!(schema, SnapshotSchema::Historical)
+            && self.apply_snapshot_metadata_to_meta(&mut table_info.meta, snapshot)?
+        {
             // Read-only Time Travel discards root-specific virtual metadata and applies
             // best-effort policy projection, unlike persistent CLONE.
             table_info.meta.virtual_schema = None;
@@ -266,7 +289,14 @@ impl FuseTable {
         let s3_storage_class = ctx.get_settings().get_s3_storage_class()?;
 
         let vacuum_prefixes = [VACUUM2_OBJECT_KEY_PREFIX, ""];
-        let suffixes = ["_v4.mpk", "_v3.bincode", "_v2.json", "_v1.json", ""];
+        let suffixes = [
+            "_v5.mpk",
+            "_v4.mpk",
+            "_v3.bincode",
+            "_v2.json",
+            "_v1.json",
+            "",
+        ];
 
         for vac_prefix in &vacuum_prefixes {
             for suffix in &suffixes {
@@ -300,9 +330,9 @@ impl FuseTable {
         let op = self.get_operator();
         let s3_storage_class = ctx.get_settings().get_s3_storage_class()?;
 
-        // NO_CHECK only works with V4 snapshots (UUID v7 temporal ordering).
+        // NO_CHECK only works with V4/V5 snapshots (UUID v7 temporal ordering).
         if let Some(loc) = self.snapshot_loc() {
-            if !loc.ends_with("_v4.mpk") {
+            if !loc.ends_with("_v4.mpk") && !loc.ends_with("_v5.mpk") {
                 return Err(ErrorCode::TableHistoricalDataNotFound(
                     "NO_CHECK requires V4 format snapshots (UUID v7)",
                 ));
@@ -345,7 +375,7 @@ impl FuseTable {
                 .with_context(|| "navigate_to_time_point_unchecked")?;
             if entry.metadata().mode() == EntryMode::FILE {
                 let path = entry.path().to_string();
-                if path.ends_with("_v4.mpk") {
+                if path.ends_with("_v4.mpk") || path.ends_with("_v5.mpk") {
                     if !has_start_after && path.as_str() <= start_after_key.as_str() {
                         continue;
                     }

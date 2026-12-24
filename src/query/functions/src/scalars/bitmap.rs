@@ -166,7 +166,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<BitmapType, UInt64Type>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(try_vectorize_with_builder_1_arg_with_policy::<
             BitmapType,
             UInt64Type,
@@ -234,7 +234,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<BitmapType, UInt64Type, BooleanType, _, _>(
         "bitmap_contains",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg_with_policy::<BitmapType, UInt64Type, BooleanType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |b, item, builder, _| {
@@ -309,7 +309,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "bitmap_has_all",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg_with_policy::<BitmapType, BitmapType, BooleanType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |b, items, builder, _| {
@@ -329,7 +329,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "bitmap_has_any",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg_with_policy::<BitmapType, BitmapType, BooleanType, _>(
             PartialEvalPolicy::SkipInactiveRows,
             |b, items, builder, _| {

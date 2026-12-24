@@ -103,10 +103,15 @@ def write_config():
             auto_sync_interval = 60
 
             [storage]
-            type = "fs"
+            type = "s3"
+            allow_insecure = true
 
-            [storage.fs]
-            data_path = "{WORK_DIR / "data"}"
+            [storage.s3]
+            bucket = "testbucket"
+            root = "{TEST_NAME}"
+            endpoint_url = "http://127.0.0.1:9900"
+            access_key_id = "minioadmin"
+            secret_access_key = "minioadmin"
 
             [cache]
             data_cache_storage = "none"

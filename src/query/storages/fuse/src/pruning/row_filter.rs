@@ -26,9 +26,9 @@ use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::VECTOR_SCORE_COL_NAME;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::Bitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_storages_common_index::RangeIndex;
 use databend_storages_common_io::ReadSettings;
@@ -93,13 +93,7 @@ pub(crate) fn conjunction(mut exprs: Vec<Expr<String>>) -> Result<Option<Expr<St
     Ok(match exprs.len() {
         0 => None,
         1 => Some(cast_expr_to_non_null_boolean(exprs.pop().unwrap())?),
-        _ => Some(check_function(
-            None,
-            "and_filters",
-            &[],
-            exprs,
-            &BUILTIN_FUNCTIONS,
-        )?),
+        _ => Some(local_fn!("and_filters").call(exprs)?),
     })
 }
 
@@ -188,7 +182,7 @@ impl ColumnFilter {
             Projection::Columns(indices),
             pruning_ctx.ctx.cache_policy(),
         )?;
-        let inverse = check_function(None, "not", &[], vec![filter.clone()], &BUILTIN_FUNCTIONS)?;
+        let inverse = local_fn!("not").call(vec![filter.clone()])?;
         let data_schema = reader.data_schema();
         let expr = filter.project_column_ref(|name| data_schema.index_of(name))?;
         let read_settings = ReadSettings::from_ctx(&pruning_ctx.ctx)?;
@@ -264,6 +258,7 @@ mod tests {
     use databend_common_expression::ColumnRef;
     use databend_common_expression::Constant;
     use databend_common_expression::Scalar;
+    use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::F32;
     use databend_common_expression::types::NumberDataType;

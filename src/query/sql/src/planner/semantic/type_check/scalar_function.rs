@@ -51,6 +51,7 @@ use super::rewrite_function;
 use super::rewrite_function::rewrite_function_name;
 use super::scalar_fold::BoundScalar;
 use super::scalar_fold::ScalarFacts;
+use crate::binder::GROUPING_FUNC_NAME;
 use crate::planner::semantic::check_timestamp_ntz_enabled;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
@@ -115,6 +116,17 @@ impl<'a> CoreExprArena<'a> {
                 let args = self.lower_expr_args(args)?;
                 return Ok(self.call(span, func_name, args));
             }
+        }
+
+        // `grouping()` is bound by `TypeChecker::resolve_grouping`, which only
+        // sees a call, so it takes nothing but arguments. A call with
+        // parameters over the grouping id is the form that binding builds,
+        // see `AggregateInfo::grouping_of_keys`, and is never written.
+        if func_name == GROUPING_FUNC_NAME {
+            return Err(ErrorCode::SemanticError(
+                "grouping takes only arguments, without parameters or DISTINCT",
+            )
+            .set_span(span));
         }
 
         let Some(func_name) = builtin_scalar_function_name(func_name) else {
@@ -246,7 +258,7 @@ where A: TypeCheckAdapter
         func_name: &str,
         args: Vec<BoundScalar>,
     ) -> Result<BoundScalar> {
-        if Self::is_vector_function(func_name) {
+        if super::vector::is_vector_distance_function(func_name) {
             let scalars = args
                 .iter()
                 .map(|arg| arg.scalar.clone())
@@ -672,8 +684,15 @@ where A: TypeCheckAdapter
     }
 
     /// Check before constant folding, including implicit casts of arguments.
-    fn check_context_independent(&self, expr: &EExpr) -> Result<()> {
+    pub(super) fn check_context_independent(&self, expr: &EExpr) -> Result<()> {
         if self.require_context_independent && !expr.is_context_independent(&BUILTIN_FUNCTIONS) {
+            return Err(ErrorCode::SemanticError(
+                "The expression may depend on the session context",
+            ));
+        }
+        if let Some(validate) = self.pre_fold_expr_validator
+            && !validate(expr, &self.func_ctx)
+        {
             return Err(ErrorCode::SemanticError(
                 "The expression may depend on the session context",
             ));

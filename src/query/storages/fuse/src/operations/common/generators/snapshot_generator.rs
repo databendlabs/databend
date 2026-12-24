@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
-use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableInfo;
 use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
@@ -46,12 +45,15 @@ pub trait SnapshotGenerator {
         false
     }
 
-    async fn fill_default_values(
-        &mut self,
-        _schema: &TableSchema,
-        _snapshot: &Option<Arc<TableSnapshot>>,
-    ) -> Result<()> {
+    /// Validates refreshed table metadata before retrying a commit (e.g. rejects concurrent index DDL).
+    fn validate_commit(&self, _table_info: &TableInfo) -> Result<()> {
         Ok(())
+    }
+
+    /// Returns true if rebasing against `previous` leaves no effective segment mutations
+    /// to publish (e.g. every refreshed segment was concurrently replaced or removed).
+    fn is_noop_against(&self, _previous: &Option<Arc<TableSnapshot>>) -> bool {
+        false
     }
 
     fn generate_new_snapshot(

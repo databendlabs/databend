@@ -20,7 +20,6 @@ mod hash_join_build_state;
 mod hash_join_probe_state;
 mod hash_join_spiller;
 mod hash_join_state;
-mod merge_into_hash_join_optimization;
 mod probe_join;
 mod probe_state;
 mod result_blocks;

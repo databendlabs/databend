@@ -26,6 +26,7 @@ use crate::aggregates::registry::AGGR_REGISTRY;
 pub mod aggregates;
 mod cast_rules;
 mod casts;
+pub mod local;
 pub mod scalars;
 pub mod srfs;
 pub mod topk_count;
@@ -55,9 +56,8 @@ pub fn is_cacheable_function(name: &str) -> bool {
 #[ctor]
 pub static BUILTIN_FUNCTIONS: FunctionRegistry = builtin_functions();
 
-pub const ASYNC_FUNCTIONS: [Ascii<&str>; 4] = [
+pub const ASYNC_FUNCTIONS: [Ascii<&str>; 3] = [
     Ascii::new("nextval"),
-    Ascii::new("dict_get"),
     Ascii::new("read_file"),
     Ascii::new("sleep"),
 ];

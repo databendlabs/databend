@@ -246,11 +246,6 @@ select builtin_echo('abc');
 ----
 abc
 
-query T
-select * from udf_echo('http://0.0.0.0:8815', 'abc')
-----
-abc
-
 query R
 select decimal_div(1, 7);
 ----

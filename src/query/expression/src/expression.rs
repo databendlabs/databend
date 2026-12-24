@@ -122,11 +122,23 @@ impl Expr {
     }
 }
 
+fn same_stored_scalar(left: &Scalar, right: &Scalar) -> bool {
+    left.as_ref().same_stored_value(&right.as_ref())
+}
+
+fn hash_stored_scalar<H: std::hash::Hasher>(scalar: &Scalar, state: &mut H) {
+    scalar.as_ref().hash_stored_value(state);
+}
+
 #[derive(Debug, Educe, Clone)]
-#[educe(Hash(bound = false))]
+#[educe(PartialEq, Eq, Hash(bound = false))]
 pub struct Constant {
-    #[educe(Hash(ignore))]
+    #[educe(Hash(ignore), PartialEq(ignore))]
     pub span: Span,
+    #[educe(
+        PartialEq(method(same_stored_scalar)),
+        Hash(method(hash_stored_scalar))
+    )]
     pub scalar: Scalar,
     pub data_type: DataType,
 }
@@ -265,18 +277,7 @@ impl<Index: ColumnIndex> PartialEq for Expr<Index> {
     #[recursive::recursive]
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (
-                Expr::Constant(Constant {
-                    scalar: l_scalar,
-                    data_type: l_data_type,
-                    ..
-                }),
-                Expr::Constant(Constant {
-                    scalar: r_scalar,
-                    data_type: r_data_type,
-                    ..
-                }),
-            ) => l_scalar.eq(r_scalar) && l_data_type.eq(r_data_type),
+            (Expr::Constant(left), Expr::Constant(right)) => left.eq(right),
             (
                 Expr::ColumnRef(ColumnRef {
                     id: l_id,
@@ -517,6 +518,10 @@ pub enum RemoteExpr<Index: ColumnIndex = usize> {
     Constant {
         #[educe(Hash(ignore), PartialEq(ignore))]
         span: Span,
+        #[educe(
+            PartialEq(method(same_stored_scalar)),
+            Hash(method(hash_stored_scalar))
+        )]
         scalar: Scalar,
         data_type: DataType,
     },

@@ -21,7 +21,6 @@ use databend_common_catalog::table_context::TableContextQueryIdentity;
 use databend_common_catalog::table_context::TableContextQueryState;
 use databend_common_exception::ErrorCode;
 use databend_common_meta_app::principal::UserInfo;
-use databend_common_meta_app::tenant::Tenant;
 use databend_common_version::BUILD_INFO;
 use databend_query::sessions::QueriesQueueManager;
 use databend_query::sessions::QueryEntry;
@@ -111,11 +110,16 @@ async fn test_kill_queued_query_authorization() -> anyhow::Result<()> {
                 .get_abort_checker()
                 .try_check_aborting()
                 .unwrap_err();
-            assert_eq!(error.message(), "Query canceled by KILL");
+            assert_eq!(error.code(), ErrorCode::ABORTED_SESSION);
         }
         let error = acquire.await.unwrap_err();
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
-        assert_eq!(error.message(), "Query canceled by KILL");
+        let (code, message) = if kind == "CONNECTION" {
+            (ErrorCode::ABORTED_SESSION, "Session canceled by KILL")
+        } else {
+            (ErrorCode::QUERY_KILLED, "Query canceled by KILL")
+        };
+        assert_eq!(error.code(), code);
+        assert!(error.message().contains(message), "{error}");
         assert_eq!(queue.length(), 0);
     }
     Ok(())
@@ -200,8 +204,13 @@ async fn test_kill_queued_duplicate_query_ids_are_isolated() -> anyhow::Result<(
             );
         }
         let error = own_acquire.await.unwrap_err();
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
-        assert_eq!(error.message(), "Query canceled by KILL");
+        let (code, message) = if kind == "CONNECTION" {
+            (ErrorCode::ABORTED_SESSION, "Session canceled by KILL")
+        } else {
+            (ErrorCode::QUERY_KILLED, "Query canceled by KILL")
+        };
+        assert_eq!(error.code(), code);
+        assert!(error.message().contains(message), "{error}");
         assert!(futures::poll!(other_acquire.as_mut()).is_pending());
         assert!(!other.is_aborting());
         assert!(
@@ -228,7 +237,7 @@ async fn test_kill_queued_duplicate_query_ids_are_isolated() -> anyhow::Result<(
             assert_eq!(queue.length(), 0);
             assert_eq!(
                 other_acquire.await.unwrap_err().code(),
-                ErrorCode::ABORTED_QUERY
+                ErrorCode::QUERY_KILLED
             );
             assert!(other_ctx.get_abort_checker().try_check_aborting().is_err());
             continue;
@@ -276,9 +285,11 @@ async fn test_kill_with_super_from_role() -> anyhow::Result<()> {
             .get_abort_checker()
             .try_check_aborting()
             .unwrap_err();
-        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
         if kind == "QUERY" {
+            assert_eq!(error.code(), ErrorCode::QUERY_KILLED);
             assert_eq!(error.message(), "Query canceled by KILL");
+        } else {
+            assert_eq!(error.code(), ErrorCode::ABORTED_SESSION);
         }
     }
     Ok(())
@@ -289,12 +300,12 @@ async fn test_kill_super_respects_tenant_before_queue_removal() -> anyhow::Resul
     let mut config = ConfigBuilder::create().config();
     config.query.common.max_running_queries = 1;
     config.query.common.global_statement_queue = false;
+    config.query.common.internal_enable_sandbox_tenant = true;
     let fixture = TestFixture::setup_with_config(&config).await?;
     fixture.execute_command("CREATE ROLE kill_admin").await?;
     fixture
         .execute_command("GRANT SUPER ON *.* TO ROLE kill_admin")
         .await?;
-    let manager = SessionManager::instance();
     let queue = QueriesQueueManager::instance();
     for role_super in [false, true] {
         for queued in [false, true] {
@@ -309,9 +320,12 @@ async fn test_kill_super_respects_tenant_before_queue_removal() -> anyhow::Resul
                 } else {
                     None
                 };
-                let mut target = manager.create_session(SessionType::Local).await?;
-                target.set_current_tenant(Tenant::new_literal("other_tenant"))?;
-                let target = manager.register_session(target)?;
+                let target = fixture
+                    .new_session_with_type(SessionType::HTTPQuery)
+                    .await?;
+                target
+                    .get_settings()
+                    .set_setting("sandbox_tenant".to_string(), "other_tenant".to_string())?;
                 target
                     .set_authed_user(UserInfo::new_no_auth("u1", "%"), None)
                     .await?;
@@ -370,7 +384,7 @@ async fn test_kill_client_query_id_formats() -> anyhow::Result<()> {
             .get_abort_checker()
             .try_check_aborting()
             .unwrap_err();
-        assert_eq!(err.code(), ErrorCode::ABORTED_QUERY);
+        assert_eq!(err.code(), ErrorCode::QUERY_KILLED);
         assert!(err.message().contains("canceled"));
         assert!(!target.is_aborting());
     }
@@ -388,7 +402,6 @@ async fn test_kill_legacy_session_fallback() -> anyhow::Result<()> {
         SessionType::MySQL,
         Box::new(SessionContext::try_create(
             fixture.default_session().get_settings(),
-            SessionType::MySQL,
             None,
         )?),
         Some(manager.alloc_mysql_conn_id()),
@@ -460,7 +473,6 @@ async fn test_kill_prefix_lookup_priority_and_no_permission_fallback() -> anyhow
             SessionType::MySQL,
             Box::new(SessionContext::try_create(
                 fixture.default_session().get_settings(),
-                SessionType::MySQL,
                 None,
             )?),
             Some(manager.alloc_mysql_conn_id()),

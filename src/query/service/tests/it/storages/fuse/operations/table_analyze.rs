@@ -37,10 +37,7 @@ use databend_common_storages_fuse::io::SnapshotStatsReader;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::operations::AnalyzeHistogramInfo;
 use databend_common_storages_fuse::operations::AnalyzeOptions;
-use databend_common_storages_fuse::operations::commit_refresh_virtual_column;
-use databend_common_storages_fuse::operations::prepare_refresh_virtual_column;
 use databend_common_storages_fuse::statistics::reducers::merge_statistics_mut;
-use databend_query::pipelines::PipelineBuildResult;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelineCompleteExecutor;
 use databend_query::sessions::QueryContext;
@@ -612,6 +609,76 @@ fn table_options_with_histogram(
     )
 }
 
+// ANALYZE completes the snapshot summary from the blocks, and keeps the segments.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_analyze_completes_added_column_snapshot_stats() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    for sql in [
+        "set enable_compact_after_write = 0",
+        "create table t_added(id int) enable_auto_analyze = 0",
+        "insert into t_added values (1)",
+        "insert into t_added values (2)",
+        "alter table t_added add column c int default 5",
+        "insert into t_added values (3, 10)",
+        // Removes a segment whole, whose summary lacks `c`.
+        "delete from t_added where id = 1",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    let table = latest_fuse_table(&ctx, "t_added").await?;
+    let before = table.read_table_snapshot().await?.unwrap();
+    assert!(!before.summary.col_stats.contains_key(&1));
+
+    fixture
+        .execute_command("analyze table t_added noscan")
+        .await?;
+    let table = latest_fuse_table(&ctx, "t_added").await?;
+    let after = table.read_table_snapshot().await?.unwrap();
+    assert_eq!(after.segments, before.segments);
+    let int = |v| Scalar::Number(NumberScalar::Int32(v));
+    assert_eq!(after.summary.col_stats[&1].min(), &int(5));
+    assert_eq!(after.summary.col_stats[&1].max(), &int(10));
+    Ok(())
+}
+
+// A column without statistics can still hold values, as after DELETE removes a segment that
+// lacks them: append Top-N must not be built from the inserted rows alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_append_top_n_needs_column_statistics() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let ctx = fixture.new_query_ctx().await?;
+    for sql in [
+        "set enable_table_snapshot_stats = 1",
+        "set enable_compact_after_write = 0",
+        "create table t_top(a int) approx_distinct_columns = '' enable_auto_analyze = 0",
+        "insert into t_top select number::int from numbers(100)",
+        "alter table t_top add column b int null",
+        "alter table t_top set options(analyze_frequency_columns = 'b', analyze_top_n_size = 2)",
+        "insert into t_top select number::int + 100, 1 from numbers(100)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    // ADD COLUMN gives `b` the statistics of the rows before it: all NULL.
+    assert!(has_top_n(&ctx, "t_top", 1).await?);
+
+    // Removes the segment written before ADD COLUMN whole: its summary lacks `b`.
+    for sql in [
+        "delete from t_top where a < 100",
+        "insert into t_top select number::int, 7 from numbers(10)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    assert!(!has_top_n(&ctx, "t_top", 1).await?);
+    Ok(())
+}
+
+async fn has_top_n(ctx: &Arc<QueryContext>, name: &str, column_id: ColumnId) -> Result<bool> {
+    let table = latest_fuse_table(ctx, name).await?;
+    let provider = table.column_statistics_provider(ctx.clone()).await?;
+    Ok(provider.top_n(column_id).is_some())
+}
+
 /// The hook path: NOSCAN, HLL and column statistics only.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_analyze_rebases_append_only_snapshot() -> anyhow::Result<()> {
@@ -910,18 +977,9 @@ async fn test_analyze_does_not_publish_virtual_column_statistics() -> anyhow::Re
 
     // INSERT alone does not materialize the virtual columns. Refresh the blocks first so
     // the two segment summaries contain virtual stats to exercise the ANALYZE path.
-    let table = latest_fuse_table(&ctx, name).await?;
-    let results = prepare_refresh_virtual_column(ctx.clone(), &table, None, true, None).await?;
-    assert_eq!(results.len(), 2);
-    let mut build_res = PipelineBuildResult::create();
-    commit_refresh_virtual_column(ctx.clone(), &table, &mut build_res.main_pipeline, results)
+    fixture
+        .execute_command(&format!("REFRESH VIRTUAL COLUMN ON {name} OVERWRITE"))
         .await?;
-    build_res.set_max_threads(ctx.get_settings().get_max_threads()? as usize);
-    let settings = ExecutorSettings::try_create(ctx.clone())?;
-    let executor =
-        PipelineCompleteExecutor::from_pipelines(vec![build_res.main_pipeline], settings)?;
-    ctx.set_executor(executor.get_inner())?;
-    executor.execute().await?;
 
     let table = latest_fuse_table(&ctx, name).await?;
     let snapshot = table.read_table_snapshot().await?.unwrap();

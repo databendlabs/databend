@@ -69,7 +69,8 @@ pub mod register_vectorize;
 pub mod stat_distribution;
 
 pub type AutoCastRules<'a> = &'a [(DataType, DataType)];
-pub type DynamicCastRules = Vec<Arc<dyn Fn(&DataType, &DataType) -> bool + Send + Sync>>;
+pub type DynamicCastRule = Arc<dyn Fn(&DataType, &DataType) -> bool + Send + Sync>;
+pub type DynamicCastRules = Vec<DynamicCastRule>;
 
 /// A function to build function depending on the const parameters and the type of arguments (before coercion).
 ///
@@ -421,7 +422,7 @@ pub(crate) fn cast_key(data_type: &DataType) -> DataType {
 
 #[derive(Default)]
 pub struct FunctionRegistry {
-    pub funcs: HashMap<String, Vec<(Arc<Function>, usize)>>,
+    pub funcs: HashMap<String, Vec<(FunctionID, Arc<Function>)>>,
     #[allow(clippy::type_complexity)]
     pub factories: HashMap<String, Vec<(FunctionFactory, usize)>>,
 
@@ -447,6 +448,9 @@ pub struct FunctionRegistry {
     /// per overload avoids disabling context-free folding for unrelated overloads that share a
     /// name, such as numeric and timestamp arithmetic.
     context_dependent_functions: HashMap<String, HashSet<usize>>,
+    /// Subset of `context_dependent_functions` whose evaluation or domain calculation reads
+    /// [`FunctionContext`] *only* through `FunctionContext::rounding_mode`.
+    rounding_dependent_functions: HashMap<String, HashSet<usize>>,
     /// How overloads take nullable arguments where their signatures do not,
     /// see [`NullableInput`]. The key is the canonical function name and the
     /// registry-local function ID, as for `context_dependent_functions`.
@@ -511,8 +515,8 @@ impl FunctionRegistry {
                 .funcs
                 .get(name.as_str())?
                 .iter()
-                .find(|(_, func_id)| func_id == id)
-                .map(|(func, _)| func.clone()),
+                .find(|(func_id, _)| func_id.id() == *id)
+                .map(|(_, func)| func.clone()),
             FunctionID::Factory {
                 name,
                 id,
@@ -587,25 +591,20 @@ impl FunctionRegistry {
         name: &str,
         params: &[Scalar],
         args: &[Expr<Index>],
-    ) -> SmallVec<[(FunctionID, Arc<Function>); 1]> {
+    ) -> SmallVec<[Cow<'_, (FunctionID, Arc<Function>)>; 1]> {
         let name = name.to_lowercase();
 
-        let mut candidates: SmallVec<[(FunctionID, Arc<Function>); 1]> = SmallVec::new();
+        let mut candidates: SmallVec<[Cow<'_, (FunctionID, Arc<Function>)>; 1]> = SmallVec::new();
 
         if let Some(funcs) = self.funcs.get(&name) {
-            candidates.extend(funcs.iter().filter_map(|(func, id)| {
-                if func.signature.name == name && func.signature.args_type.len() == args.len() {
-                    Some((
-                        FunctionID::Builtin {
-                            name: name.to_string(),
-                            id: *id,
-                        },
-                        func.clone(),
-                    ))
-                } else {
-                    None
-                }
-            }));
+            candidates.extend(
+                funcs
+                    .iter()
+                    .filter(|(_, func)| {
+                        func.signature.name == name && func.signature.args_type.len() == args.len()
+                    })
+                    .map(Cow::Borrowed),
+            );
         }
 
         if let Some(factories) = self.factories.get(&name) {
@@ -615,11 +614,11 @@ impl FunctionRegistry {
                 .cloned()
                 .collect::<Vec<_>>();
             candidates.extend(factories.iter().filter_map(|(factory, id)| {
-                Self::create_by_factory(factory, &name, *id, params, &args_type)
+                Self::create_by_factory(factory, &name, *id, params, &args_type).map(Cow::Owned)
             }));
         }
 
-        candidates.sort_by_key(|(id, _)| id.id());
+        candidates.sort_by_key(|candidate| candidate.0.id());
 
         candidates
     }
@@ -683,10 +682,72 @@ impl FunctionRegistry {
             .is_some_and(|ids| ids.contains(&id.id()))
     }
 
+    /// Register a group of numeric/decimal conversion functions whose result or domain can
+    /// depend on [`FunctionContext`] *only* through `FunctionContext::rounding_mode`.
+    ///
+    /// Registered overloads remain marked context-dependent for partition/cluster keys, while
+    /// persisted `STORED` column routing can allow single-value conversions when the session
+    /// uses the default `rounding_mode`.
+    pub fn register_rounding_dependent(&mut self, register: impl FnOnce(&mut FunctionRegistry)) {
+        let existing = self.registered_function_ids();
+        register(self);
+
+        for (name, id) in self.registered_function_ids().difference(&existing) {
+            self.context_dependent_functions
+                .entry(name.clone())
+                .or_default()
+                .insert(*id);
+            self.rounding_dependent_functions
+                .entry(name.clone())
+                .or_default()
+                .insert(*id);
+        }
+    }
+
+    pub fn is_rounding_dependent(&self, id: &FunctionID) -> bool {
+        self.rounding_dependent_functions
+            .get(id.name().as_ref())
+            .is_some_and(|ids| ids.contains(&id.id()))
+    }
+
+    /// Whether invoking `id` (`sig_name`, `args_type`) is deterministic and session-safe for
+    /// transparent routing to a persisted `STORED` column in `func_ctx`.
+    pub fn is_stored_eval_safe_function(
+        &self,
+        id: &FunctionID,
+        sig_name: &str,
+        args_type: &[DataType],
+        func_ctx: &FunctionContext,
+    ) -> bool {
+        let Some(property) = self.get_property(sig_name) else {
+            return false;
+        };
+        if property.kind != crate::FunctionKind::Scalar
+            || property.non_deterministic
+            || !property.context_deps.is_empty()
+        {
+            return false;
+        }
+        if !self.is_context_dependent(id) {
+            return true;
+        }
+        func_ctx.rounding_mode
+            && self.is_rounding_dependent(id)
+            && args_type.len() == 1
+            && matches!(
+                args_type[0].remove_nullable(),
+                DataType::String
+                    | DataType::Number(_)
+                    | DataType::Decimal(_)
+                    | DataType::Boolean
+                    | DataType::Variant
+            )
+    }
+
     fn registered_function_ids(&self) -> HashSet<(String, usize)> {
         self.funcs
             .iter()
-            .flat_map(|(name, funcs)| funcs.iter().map(|(_, id)| (name.clone(), *id)))
+            .flat_map(|(name, funcs)| funcs.iter().map(|(id, _)| (name.clone(), id.id())))
             .chain(
                 self.factories
                     .iter()
@@ -697,11 +758,14 @@ impl FunctionRegistry {
 
     pub fn register_function(&mut self, func: Function) {
         let name = func.signature.name.clone();
-        let id = self.next_function_id(&name);
+        let id = FunctionID::Builtin {
+            name: name.clone(),
+            id: self.next_function_id(&name),
+        };
         self.funcs
             .entry(name)
             .or_default()
-            .push((Arc::new(func), id));
+            .push((id, Arc::new(func)));
     }
 
     pub fn register_function_factory(&mut self, name: &str, factory: FunctionFactory) {
@@ -854,7 +918,7 @@ impl FunctionRegistry {
     fn registered_builtin_ids(&self) -> HashSet<(String, usize)> {
         self.funcs
             .iter()
-            .flat_map(|(name, funcs)| funcs.iter().map(|(_, id)| (name.clone(), *id)))
+            .flat_map(|(name, funcs)| funcs.iter().map(|(id, _)| (name.clone(), id.id())))
             .collect()
     }
 
@@ -903,11 +967,10 @@ impl FunctionRegistry {
             .push(rule);
     }
 
-    pub fn get_dynamic_cast_rules(&self, fn_name: &str) -> DynamicCastRules {
+    pub fn get_dynamic_cast_rules(&self, fn_name: &str) -> &[DynamicCastRule] {
         self.dynamic_cast_rules
             .get(fn_name)
-            .cloned()
-            .unwrap_or_default()
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Registers that a cast step from `src` to `dest` runs the conversion function of `dest`;
@@ -1001,36 +1064,37 @@ impl FunctionRegistry {
         for (name, funcs) in &self.funcs {
             let auto_cast_rules = self.get_auto_cast_rules(name);
             let dynamic_cast_rules = self.get_dynamic_cast_rules(name);
-            for (former, former_id) in funcs {
+            for (former_id, former) in funcs {
+                let former_id = former_id.id();
                 for latter in funcs
                     .iter()
-                    .filter(|(_, id)| id > former_id)
-                    .map(|(func, _)| func.clone())
+                    .filter(|(id, _)| id.id() > former_id)
+                    .map(|(_, func)| func.clone())
                     .chain(
                         self.factories
                             .get(name)
                             .map(Vec::as_slice)
                             .unwrap_or(&[])
                             .iter()
-                            .filter(|(_, id)| id > former_id)
+                            .filter(|(_, id)| *id > former_id)
                             .filter_map(|(factory, _)| {
                                 factory.create(&[], &former.signature.args_type)
                             }),
                     )
                 {
                     if former.signature.args_type.len() == latter.signature.args_type.len() {
-                        if let Ok(subst) = try_unify_signature(
+                        if let Some(subst) = try_unify_signature(
                             latter.signature.args_type.iter(),
                             former.signature.args_type.iter(),
                             auto_cast_rules,
-                            &dynamic_cast_rules,
+                            dynamic_cast_rules,
                         ) {
-                            if subst.apply(&former.signature.return_type).is_ok()
+                            if subst.apply(&former.signature.return_type).is_some()
                                 && former
                                     .signature
                                     .args_type
                                     .iter()
-                                    .all(|sig_ty| subst.apply(sig_ty).is_ok())
+                                    .all(|sig_ty| subst.apply(sig_ty).is_some())
                             {
                                 panic!(
                                     "Ambiguous signatures for function:\n- {}\n- {}\n\
@@ -1273,19 +1337,20 @@ mod tests {
     use super::EvalContext;
     use super::EvalErrors;
     use super::FunctionContext;
+    use super::FunctionID;
+    use super::FunctionRegistry;
     use super::ScalarFunction;
     use crate::Constant;
     use crate::Expr;
     use crate::FromData;
+    use crate::FunctionDomain;
     use crate::Scalar;
-    use crate::combine_nullable_1_arg;
     use crate::function::function_factory::PassthroughNullable;
-    use crate::passthrough_nullable_1_arg;
     use crate::scalar_evaluator;
     use crate::types::AnyType;
     use crate::types::DataType;
     use crate::types::Int64Type;
-    use crate::types::NullableType;
+    use crate::types::NumberDataType;
     use crate::types::NumberScalar;
     use crate::utils::display::MAX_ERROR_ARG_CHARS;
     use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
@@ -1331,43 +1396,58 @@ mod tests {
     /// rows of the caller.
     #[test]
     fn call_function_scopes_errors_to_the_rows_that_ran() {
-        let wrappers: [(&str, Box<dyn ScalarFunction>); 3] = [
+        let mut registry = FunctionRegistry::empty();
+        registry.register_passthrough_nullable_1_arg::<Int64Type, Int64Type, _>(
+            "passthrough",
+            |_, _| FunctionDomain::Full,
+            |value, ctx| {
+                ctx.set_all_error("error");
+                value
+            },
+        );
+        registry.register_combine_nullable_1_arg::<Int64Type, Int64Type, _, _>(
+            "combine",
+            |_, _| FunctionDomain::Full,
+            |_, ctx| {
+                ctx.set_all_error("error");
+                Value::Scalar(Some(1))
+            },
+        );
+        // The overload 1 of a function registered with its nullable variant is the variant.
+        let nullable_variant = |name: &str| {
+            registry
+                .get(&FunctionID::Builtin {
+                    name: name.to_string(),
+                    id: 1,
+                })
+                .unwrap()
+        };
+        let passthrough = nullable_variant("passthrough");
+        let combine = nullable_variant("combine");
+        let wrappers: [(&str, &dyn ScalarFunction); 3] = [
             (
                 "PassthroughNullable",
-                Box::new(PassthroughNullable(
+                &PassthroughNullable(
                     |_: &[Value<AnyType>], ctx: &mut EvalContext| {
                         ctx.set_all_error("error");
                         Value::Scalar(Scalar::Number(NumberScalar::Int64(1)))
                     },
-                )),
+                    DataType::Number(NumberDataType::Int64),
+                ),
             ),
             (
-                "passthrough_nullable_1_arg",
-                scalar_evaluator(|args, ctx| {
-                    let arg = args[0].try_downcast::<NullableType<Int64Type>>().unwrap();
-                    passthrough_nullable_1_arg::<Int64Type, Int64Type>(|value, ctx| {
-                        ctx.set_all_error("error");
-                        value
-                    })(arg, ctx)
-                    .upcast()
-                }),
+                "register_passthrough_nullable_1_arg",
+                passthrough.eval.as_scalar().unwrap().2.as_ref(),
             ),
             (
-                "combine_nullable_1_arg",
-                scalar_evaluator(|args, ctx| {
-                    let arg = args[0].try_downcast::<NullableType<Int64Type>>().unwrap();
-                    combine_nullable_1_arg::<Int64Type, Int64Type>(|_, ctx| {
-                        ctx.set_all_error("error");
-                        Value::Scalar(Some(1))
-                    })(arg, ctx)
-                    .upcast()
-                }),
+                "register_combine_nullable_1_arg",
+                combine.eval.as_scalar().unwrap().2.as_ref(),
             ),
         ];
         let scalar = || Value::Scalar(Scalar::Number(NumberScalar::Int64(10)));
         let column = || Value::Column(Int64Type::from_opt_data(vec![Some(1), None, Some(3)]));
         let func_ctx = FunctionContext::default();
-        for (name, function) in &wrappers {
+        for (name, function) in wrappers {
             for (arg, not_null) in [(scalar(), [true; 3]), (column(), [true, false, true])] {
                 for validity in [
                     None,
@@ -1376,7 +1456,7 @@ mod tests {
                 ] {
                     let mut ctx = context(&func_ctx, 3);
                     ctx.validity = validity.clone();
-                    ctx.call_function(function.as_ref(), name, std::slice::from_ref(&arg));
+                    ctx.call_function(function, name, std::slice::from_ref(&arg));
                     let expected = (0..3)
                         .map(|row| {
                             not_null[row] && validity.as_ref().is_none_or(|v| v.get_bit(row))
@@ -1388,12 +1468,32 @@ mod tests {
             }
 
             let mut ctx = context(&func_ctx, 0);
-            ctx.call_function(function.as_ref(), name, &[scalar()]);
+            ctx.call_function(function, name, &[scalar()]);
             assert_eq!(
                 ctx.errors, None,
                 "{name}: a call without rows fails for none"
             );
         }
+    }
+
+    /// A kernel that returns a scalar on a column with NULLs: the column of the result takes the
+    /// declared return type, which the type inferred from the scalar is not.
+    #[test]
+    fn passthrough_nullable_builds_the_declared_return_type() {
+        let return_type = DataType::Tuple(vec![
+            DataType::Number(NumberDataType::Int64).wrap_nullable(),
+        ]);
+        let function = PassthroughNullable(
+            |_: &[Value<AnyType>], _: &mut EvalContext| {
+                Value::Scalar(Scalar::Tuple(vec![Scalar::Null]))
+            },
+            return_type.clone(),
+        );
+        let func_ctx = FunctionContext::default();
+        let mut ctx = context(&func_ctx, 3);
+        let arg = Value::Column(Int64Type::from_opt_data(vec![Some(1), None, Some(3)]));
+        let column = function.eval(&[arg], &mut ctx).into_column().unwrap();
+        assert_eq!(column.data_type(), return_type.wrap_nullable());
     }
 
     #[cfg(debug_assertions)]

@@ -22,7 +22,7 @@ use databend_common_sql::plans::UnsetOptionsPlan;
 use databend_meta_client::types::MatchSeq;
 
 use crate::interpreters::Interpreter;
-use crate::interpreters::common::check_maintenance_target;
+use crate::interpreters::common::check_table_options_target;
 use crate::interpreters::common::table_option_validation::UNSET_TABLE_OPTIONS_WHITE_LIST;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
@@ -58,7 +58,7 @@ impl Interpreter for UnsetOptionsInterpreter {
             let table = catalog
                 .get_table(&self.ctx.get_tenant(), database, table_name)
                 .await?;
-            check_maintenance_target(table.as_ref(), &self.plan.target)?;
+            check_table_options_target(table.as_ref(), &self.plan.target, &self.plan.options)?;
 
             let table_version = table.get_table_info().ident.seq;
 

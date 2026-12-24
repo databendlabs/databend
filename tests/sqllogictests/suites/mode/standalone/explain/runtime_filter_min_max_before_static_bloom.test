@@ -5,9 +5,6 @@ statement ok
 set enable_join_runtime_filter = 1;
 
 statement ok
-set enable_bloom_runtime_filter = 0;
-
-statement ok
 set inlist_runtime_filter_threshold = 0;
 
 statement ok
@@ -117,7 +114,7 @@ HashJoin
     ├── read size: <slt:ignore>
     ├── partitions total: 10
     ├── partitions scanned: 1
-    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 10 to 10 cost: <slt:ignore>>, blocks: <range pruning: 10 to 10 cost: <slt:ignore>, bloom pruning: 1 to 1 cost: <slt:ignore>>]
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 10 to 10 cost: <slt:ignore>>, blocks: <range pruning: 1 to 1 cost: <slt:ignore>, bloom pruning: 1 to 1 cost: <slt:ignore>>]
     ├── push downs: [filters: [rf_min_max_probe.tag (#1) = 'keep'], limit: NONE]
     ├── apply join filters: [#0]
     └── estimated rows: 10000.00
@@ -193,7 +190,7 @@ HashJoin
     ├── read size: <slt:ignore>
     ├── partitions total: 10
     ├── partitions scanned: 2
-    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 10 to 10 cost: <slt:ignore>>, blocks: <range pruning: 10 to 10 cost: <slt:ignore>, bloom pruning: 2 to 2 cost: <slt:ignore>>]
+    ├── pruning stats: [segments: <read cost: <slt:ignore>, range pruning: 10 to 10 cost: <slt:ignore>>, blocks: <range pruning: 2 to 2 cost: <slt:ignore>, bloom pruning: 2 to 2 cost: <slt:ignore>>]
     ├── push downs: [filters: [rf_min_max_probe.tag (#1) = 'keep'], limit: NONE]
     ├── apply join filters: [#0]
     └── estimated rows: 10000.00

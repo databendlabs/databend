@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cluster parallel write regression for fixed-bucket partitioned PK tables.
-# Requires a shared absolute local filesystem warehouse (prepared below).
+# Requires a shared warehouse on the test S3 server (prepared below).
 # Must FAIL clearly if catalog/warehouse init fails — do not skip.
 #
 # Row-count assertions use $snapshots / $partitions metadata: a direct SELECT on
@@ -18,14 +18,6 @@ sql() {
 	bendsql_connect_root -n --query="$1"
 }
 
-WAREHOUSE_PATH="${PAIMON_WAREHOUSE_PATH:-${TESTS_DATA_DIR}/paimon_warehouse}"
-if [[ ! -d "${WAREHOUSE_PATH}" ]]; then
-	mkdir -p "${WAREHOUSE_PATH}" || {
-		echo "FAIL: cannot create paimon warehouse path: ${WAREHOUSE_PATH}"
-		exit 1
-	}
-fi
-WAREHOUSE_PATH="$(cd "${WAREHOUSE_PATH}" && pwd)"
 
 echo "===== prepare warehouse ====="
 prepare_log=$(mktemp)
@@ -38,8 +30,8 @@ echo "prepare_ok"
 
 sql "DROP CATALOG IF EXISTS paimon_fs" >/dev/null
 
-if ! sql "CREATE CATALOG paimon_fs TYPE = PAIMON CONNECTION = (METASTORE = 'filesystem', WAREHOUSE = '${WAREHOUSE_PATH}')" >/dev/null; then
-	echo "FAIL: paimon catalog init failed for warehouse ${WAREHOUSE_PATH}"
+if ! sql "CREATE CATALOG paimon_fs TYPE = PAIMON CONNECTION = (${PAIMON_CATALOG_CONNECTION})" >/dev/null; then
+	echo "FAIL: paimon catalog init failed for warehouse ${PAIMON_WAREHOUSE_PATH}"
 	exit 1
 fi
 

@@ -648,6 +648,15 @@ impl<T: StatNumberValue, Op: StatComparisonOp> HistogramBucketComparison<'_, T, 
                 (false, false) => parts.strict_greater_count,
                 (false, true) => parts.strict_greater_count + parts.equality_count,
             };
+            let ndv = self.bucket.num_distinct();
+            if Op::INCLUDE_EQUAL && selected_value_count == 1.0 && ndv > 0.0 {
+                // An inclusive boundary slice selecting a single discrete point (`x <= lower` or
+                // `x >= upper`) carries one distinct value's equality mass (`1 / ndv`).
+                let min_selectivity = 1.0 / ndv.max(1.0);
+                if selected_value_count / parts.value_count < min_selectivity {
+                    return StatEstimate::exact(self.num_values() * min_selectivity);
+                }
+            }
             return StatEstimate::exact(
                 selected_value_count * (self.num_values() / parts.value_count),
             );
@@ -1867,6 +1876,13 @@ fn register_like(registry: &mut FunctionRegistry) {
         .entry("like".to_string())
         .or_default()
         .dictionary_eval = true;
+    for (name, start) in [("like", 2), ("ilike", 2), ("like_any", 1), ("ilike_any", 1)] {
+        registry
+            .properties
+            .entry(name.to_string())
+            .or_default()
+            .scalar_args_from = Some(start);
+    }
     registry.register_aliases("regexp", &["rlike"]);
 
     registry.register_passthrough_nullable_2_arg::<VariantType, StringType, BooleanType, _, _>(
@@ -1948,7 +1964,7 @@ fn register_like(registry: &mut FunctionRegistry) {
             };
             Some(Arc::new(Function::with_passthrough_nullable(
                 signature,
-                FunctionDomain::Full,
+                FunctionDomain::MayThrow,
                 like_any_fn,
                 None,
                 is_nullable,
@@ -1991,7 +2007,7 @@ fn register_like(registry: &mut FunctionRegistry) {
             };
             Some(Arc::new(Function::with_passthrough_nullable(
                 signature,
-                FunctionDomain::Full,
+                FunctionDomain::MayThrow,
                 ilike_any_fn,
                 None,
                 is_nullable,
@@ -2047,7 +2063,7 @@ fn register_like(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<StringType, StringType, BooleanType, _, _>(
         "regexp",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         vectorize_regexp(
             PartialEvalPolicy::SkipInactiveRows,
             |str, pat, builder, _, map, _| {
@@ -2600,7 +2616,7 @@ fn vectorize_regexp<E: std::fmt::Display>(
 fn register_bitmap_cmp(registry: &mut FunctionRegistry) {
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "eq",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
             |lhs, rhs, builder, _| {
                 let equals = compare_bitmap_bytes(lhs, rhs);
@@ -2611,7 +2627,7 @@ fn register_bitmap_cmp(registry: &mut FunctionRegistry) {
     );
     registry.register_passthrough_nullable_2_arg::<BitmapType, BitmapType, BooleanType, _, _>(
         "noteq",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<BitmapType, BitmapType, BooleanType, _>(
             |lhs, rhs, builder, _| {
                 let equals = compare_bitmap_bytes(lhs, rhs);
@@ -2898,6 +2914,29 @@ mod tests {
                 prop_assert_eq!(sparse.get_bit(index), validity[index] && dense_result);
             }
         }
+    }
+
+    #[test]
+    fn test_sparse_discrete_histogram_partial_bucket_uses_ndv_equality_mass() {
+        // Sparse microsecond-timestamp bucket: 1 distinct value over 1e11 microseconds, 428M rows.
+        let bucket = TypedHistogramBucket::new(0_i64, 100_000_000_000_i64, 428_000_000.0, 1.0);
+        let at_upper = 100_000_000_000_i64;
+        let gte = HistogramBucketComparison::<_, GteOp> {
+            bucket: &bucket,
+            constant: &at_upper,
+            row_scale: 1.0,
+            _op: PhantomData,
+        };
+        assert!((gte.number_selected_count().expected - 428_000_000.0).abs() < 1.0);
+
+        let at_lower = 0_i64;
+        let lte = HistogramBucketComparison::<_, LteOp> {
+            bucket: &bucket,
+            constant: &at_lower,
+            row_scale: 1.0,
+            _op: PhantomData,
+        };
+        assert!((lte.number_selected_count().expected - 428_000_000.0).abs() < 1.0);
     }
 
     #[test]

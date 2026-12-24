@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod block_format;
-mod condition_cache;
+pub mod condition_cache;
 mod fuse_rows_fetcher;
 pub mod fuse_source;
 pub mod length_only;
@@ -25,6 +24,7 @@ mod read_data_transform;
 mod read_state;
 pub(crate) mod runtime_filter_wait;
 pub mod top_n_boundary_cache;
+mod two_phase_rf;
 
 mod block_partition_meta;
 mod data_source_with_meta;
@@ -32,11 +32,12 @@ mod partition_stream;
 mod util;
 
 pub use block_partition_meta::BlockPartitionMeta;
+pub use fuse_rows_fetcher::RowFetchSemaphores;
 pub use fuse_rows_fetcher::row_fetch_processor;
 pub use fuse_source::build_fuse_source_pipeline;
 pub use parquet_data_source_deserializer::DeserializeDataTransform;
 pub use read_state::BlockScanStats;
 pub use read_state::ReadState;
 pub use read_state::ReadStateOutput;
-pub use util::need_reserve_block_info;
+pub use read_state::RuntimeFilterPredicateRef;
 pub use util::selected_row_offsets;

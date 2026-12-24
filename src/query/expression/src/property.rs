@@ -68,6 +68,9 @@ pub struct FunctionProperty {
     /// preceding rows. Removing input rows before the function is evaluated can change its
     /// result for the rows that remain, so a filter must not be moved below it.
     pub depends_on_other_rows: bool,
+    /// First argument index (`Some(start)`) from which an overload expects scalar (constant)
+    /// arguments and may error or change behavior when given a column.
+    pub scalar_args_from: Option<usize>,
     /// Pure, row-local scalar functions that may be evaluated once per dictionary entry.
     /// Reducing the number of calls, or evaluating unreferenced entries, must have no side
     /// effects. Errors in unreferenced entries are ignored; referenced errors report
@@ -108,6 +111,11 @@ impl FunctionProperty {
         self
     }
 
+    pub fn scalar_args_from(mut self, start: usize) -> Self {
+        self.scalar_args_from = Some(start);
+        self
+    }
+
     pub fn monotonicity(mut self) -> Self {
         self.monotonicity = true;
         self
@@ -135,6 +143,7 @@ impl Default for FunctionProperty {
             non_deterministic: false,
             context_deps: ContextDeps::EMPTY,
             depends_on_other_rows: false,
+            scalar_args_from: None,
             dictionary_eval: false,
             monotonicity: false,
             monotonicity_by_type: vec![],
@@ -162,12 +171,15 @@ pub enum FunctionDomain<T: AccessType> {
     /// A call counts it as `MayThrow`: a row that fails is an error, so the call has no domain.
     /// The domain is used by a cast step under `TRY_CAST`, and by `error_to_null`, where a failed
     /// row is NULL. Only the number casts and `to_date(String)` return it. Other functions that
-    /// compute a domain but may fail still return `MayThrow`, e.g. the decimal casts, and the
-    /// nullable variants of `register_passthrough_nullable_2_arg` and wider lose it through
-    /// `normalize`; neither is changed for now.
+    /// compute a domain but may fail still return `MayThrow`, e.g. the decimal casts; this is
+    /// not changed for now.
     MayThrowDomain(T::Domain),
     /// The function must not return error, and the return value can be
     /// any valid value the type can represent.
+    ///
+    /// The nullable variant of the function is then NULL only where an argument is, so that
+    /// `f(x) IS NULL` may fold to FALSE without evaluating `f`. A function that may fail returns
+    /// `MayThrow` instead.
     Full,
     /// The function must not return error, and have further information
     /// about the range of the output value.
@@ -392,6 +404,20 @@ impl Domain {
 
     pub fn merge(&self, other: &Domain) -> Domain {
         match (self, other) {
+            (
+                Domain::Number(NumberDomain::Float32(this)),
+                Domain::Number(NumberDomain::Float32(other)),
+            ) => Domain::Number(NumberDomain::Float32(SimpleDomain {
+                min: crate::types::number::float_domain_min(this.min, other.min),
+                max: crate::types::number::float_domain_max(this.max, other.max),
+            })),
+            (
+                Domain::Number(NumberDomain::Float64(this)),
+                Domain::Number(NumberDomain::Float64(other)),
+            ) => Domain::Number(NumberDomain::Float64(SimpleDomain {
+                min: crate::types::number::float_domain_min(this.min, other.min),
+                max: crate::types::number::float_domain_max(this.max, other.max),
+            })),
             (Domain::Number(this), Domain::Number(other)) => {
                 with_number_type!(|TYPE| match (this, other) {
                     (NumberDomain::TYPE(this), NumberDomain::TYPE(other)) =>
@@ -429,6 +455,12 @@ impl Domain {
             }),
             (Domain::Timestamp(this), Domain::Timestamp(other)) => {
                 Domain::Timestamp(SimpleDomain {
+                    min: this.min.min(other.min),
+                    max: this.max.max(other.max),
+                })
+            }
+            (Domain::TimestampTz(this), Domain::TimestampTz(other)) => {
+                Domain::TimestampTz(SimpleDomain {
                     min: this.min.min(other.min),
                     max: this.max.max(other.max),
                 })
@@ -549,13 +581,16 @@ impl Domain {
             Domain::Number(NumberDomain::UInt64(SimpleDomain { min, max })) if min == max => {
                 Some(Scalar::Number(NumberScalar::UInt64(*min)))
             }
+            // Require identical IEEE-754 bit patterns so mixed `[-0.0, +0.0]` domains
+            // (`min = -0.0, max = +0.0`) never collapse to a single sign bit, while pure
+            // `[+0.0]` or `[-0.0]` singletons still fold cleanly.
             Domain::Number(NumberDomain::Float32(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() =>
+                if min.to_bits() == max.to_bits() && !min.is_nan() =>
             {
                 Some(Scalar::Number(NumberScalar::Float32(*min)))
             }
             Domain::Number(NumberDomain::Float64(SimpleDomain { min, max }))
-                if min == max && !min.is_nan() =>
+                if min.to_bits() == max.to_bits() && !min.is_nan() =>
             {
                 Some(Scalar::Number(NumberScalar::Float64(*min)))
             }
@@ -583,16 +618,13 @@ impl Domain {
             Domain::Timestamp(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::Timestamp(*min))
             }
-            Domain::TimestampTz(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::TimestampTz(*min))
-            }
             Domain::TimestampNtz(SimpleDomain { min, max }) if min == max => {
                 Some(Scalar::TimestampNtz(*min))
             }
             Domain::Date(SimpleDomain { min, max }) if min == max => Some(Scalar::Date(*min)),
-            Domain::Interval(SimpleDomain { min, max }) if min == max => {
-                Some(Scalar::Interval(*min))
-            }
+            // `TimestampTz` and `Interval` order by UTC instant / `total_micros()`, so `min == max`
+            // does not identify a unique stored timezone offset or `(months, days, micros)` triple.
+            Domain::TimestampTz(_) | Domain::Interval(_) => None,
             Domain::Nullable(NullableDomain {
                 has_null: true,
                 value: None,

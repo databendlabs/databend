@@ -145,6 +145,10 @@ impl TableContextAuthorization for QueryContext {
     async fn get_db_table_grant_checker(&self) -> Result<GrantObjectVisibilityChecker> {
         self.shared.session.get_db_table_grant_checker().await
     }
+
+    fn ownerships_listed(&self) -> bool {
+        self.shared.ownerships_listed()
+    }
 }
 
 #[async_trait::async_trait]
@@ -285,6 +289,10 @@ impl TableContextQueryState for QueryContext {
         self.shared.get_nodes_memory_usage()
     }
 
+    fn get_max_node_memory_usage(&self) -> usize {
+        self.shared.get_max_node_memory_usage()
+    }
+
     fn push_warning(&self, warn: String) {
         self.shared.push_warning(warn)
     }
@@ -308,7 +316,7 @@ impl TableContextSession for QueryContext {
     }
 
     fn session_state(&self) -> Result<SessionState> {
-        self.shared.session.session_ctx.session_state()
+        self.shared.session_state()
     }
 
     fn get_session_type(&self) -> SessionType {

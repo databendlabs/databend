@@ -17,6 +17,7 @@ use std::sync::Arc;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchemaRef;
 
+use super::mutation_locality::finalize_distributed_mutation_input;
 use super::optimizer::query_logical_pipeline;
 use crate::binder::MutationStrategy;
 use crate::binder::MutationType;
@@ -25,18 +26,13 @@ use crate::optimizer::PhysicalPlanner;
 use crate::optimizer::ir::MutationPlan;
 use crate::optimizer::ir::PExpr;
 use crate::optimizer::ir::SExpr;
-use crate::optimizer::optimizers::distributed::BroadcastToShuffleOptimizer;
 use crate::optimizer::optimizers::recursive::RecursiveRuleOptimizer;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::pipeline::configure_distributed_optimization;
-use crate::plans::Join;
-use crate::plans::JoinType;
 use crate::plans::MatchedEvaluator;
 use crate::plans::Mutation;
-use crate::plans::Operator;
 use crate::plans::PhysicalRelOperator;
 use crate::plans::Plan;
-use crate::plans::RelOp;
 use crate::plans::RelOperator;
 
 /// Mutation-specific logical state, ready for input-plan selection. Keep preparation
@@ -52,6 +48,14 @@ impl PreparedMutation {
         let mut mutation: Mutation = s_expr.plan().clone().try_into()?;
         // Logical simplification must not change the statement's result columns.
         let schema = mutation.schema();
+        // Seed required columns before logical passes so DPhyp and RuleCommuteJoin
+        // compute accurate projected row widths (especially with lazy MERGE columns).
+        opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
+        if mutation.mutation_type == MutationType::Merge
+            && mutation.strategy == MutationStrategy::MixedMatched
+        {
+            opt_ctx.set_merge_target_table_index(Some(mutation.target_table_index));
+        }
         let mut pipeline =
             query_logical_pipeline(opt_ctx.clone(), s_expr.child(0)?.clone(), None).await?;
         let input = pipeline.execute().await?;
@@ -105,6 +109,7 @@ pub(super) async fn optimize_mutation(
         input,
         schema,
     } = PreparedMutation::prepare(opt_ctx.clone(), &s_expr).await?;
+    opt_ctx.set_output_columns(Some((*mutation.required_columns).clone()));
     let mut planned_input = plan_input(opt_ctx.clone(), input.clone(), false).await?;
 
     // Apply the mutation consumer policy until requirements are part of
@@ -116,38 +121,7 @@ pub(super) async fn optimize_mutation(
         planned_input = plan_input(opt_ctx.clone(), input, true).await?;
     }
     mutation.distributed = opt_ctx.get_enable_distributed_optimization();
-    let inner_rel_op = planned_input.plan.rel_op();
-    planned_input = match mutation.mutation_type {
-        MutationType::Merge => {
-            if mutation.distributed && inner_rel_op == RelOp::Join {
-                let join = Join::try_from(planned_input.plan().clone())?;
-                let broadcast_to_shuffle = BroadcastToShuffleOptimizer::create();
-                let is_broadcast = broadcast_to_shuffle.matcher.matches(&planned_input)
-                    && broadcast_to_shuffle.is_broadcast(&planned_input)?;
-
-                // If the mutation strategy is matched only, the join type is inner join, if it is a broadcast
-                // join and the target table on the probe side, we can avoid row id shuffle after the join.
-                let target_probe = target_probe(&planned_input, mutation.target_table_index)?;
-                if is_broadcast
-                    && target_probe
-                    && mutation.strategy == MutationStrategy::MatchedOnly
-                {
-                    mutation.row_id_shuffle = false;
-                }
-
-                // Change broadcast join to shuffle join if the join type is left or left-anti join, because
-                // broadcast join can not deduplicate row ids.
-                if is_broadcast && matches!(join.join_type, JoinType::Left | JoinType::LeftAnti) {
-                    broadcast_to_shuffle.optimize(&planned_input)?
-                } else {
-                    planned_input
-                }
-            } else {
-                planned_input
-            }
-        }
-        MutationType::Update | MutationType::Delete => planned_input,
-    };
+    planned_input = finalize_distributed_mutation_input(planned_input, &mut mutation)?;
 
     Ok(Plan::DataMutation {
         schema,
@@ -177,7 +151,9 @@ fn prepare_empty_input(input: &SExpr, mutation: &mut Mutation) {
                         condition: None,
                         update: None,
                     }];
-                    mutation.can_try_update_column_only = false;
+                    if mutation.strategy != MutationStrategy::Direct {
+                        mutation.refresh_clause_required_columns();
+                    }
                     break;
                 }
             }
@@ -213,22 +189,4 @@ fn prepare_direct_source(s_expr: &SExpr, mutation: &mut Mutation) -> Result<Opti
         }
         _ => Ok(None),
     }
-}
-
-fn target_probe(s_expr: &PExpr, target_table_index: usize) -> Result<bool> {
-    if !matches!(s_expr.plan(), PhysicalRelOperator::Join(_)) {
-        return Ok(false);
-    }
-
-    fn contains_target_table(s_expr: &PExpr, target_table_index: usize) -> bool {
-        if let PhysicalRelOperator::Scan(scan) = s_expr.plan() {
-            scan.table_index == target_table_index
-        } else {
-            s_expr
-                .children()
-                .any(|child| contains_target_table(child, target_table_index))
-        }
-    }
-
-    Ok(contains_target_table(s_expr.child(0)?, target_table_index))
 }

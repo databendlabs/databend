@@ -22,7 +22,6 @@ use bstr::ByteSlice;
 use chrono_tz::Tz;
 use databend_common_column::types::months_days_micros;
 use databend_common_column::types::timestamp_tz;
-use databend_common_exception::ErrorCode;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::Domain;
@@ -36,10 +35,12 @@ use databend_common_expression::FunctionSignature;
 use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
+use databend_common_expression::TableDataType;
 use databend_common_expression::Value;
 use databend_common_expression::display::error_value;
 use databend_common_expression::display::scalar_ref_to_string;
 use databend_common_expression::domain_evaluator;
+use databend_common_expression::infer_schema_type;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg_with_policy;
 use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
@@ -64,7 +65,6 @@ use databend_common_expression::types::NumberType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::VariantType;
-use databend_common_expression::types::binary::BinaryColumn;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_expression::types::date::clamp_date;
 use databend_common_expression::types::interval::string_to_interval;
@@ -73,11 +73,12 @@ use databend_common_expression::types::nullable::NullableColumnBuilder;
 use databend_common_expression::types::nullable::NullableDomain;
 use databend_common_expression::types::number::*;
 use databend_common_expression::types::string::StringColumnBuilder;
-use databend_common_expression::types::timestamp::MICROS_PER_SEC;
 use databend_common_expression::types::timestamp::check_timestamp;
 use databend_common_expression::types::timestamp::clamp_timestamp;
 use databend_common_expression::types::timestamp_tz::TimestampTzType;
 use databend_common_expression::types::variant::JSONB_NULL;
+use databend_common_expression::types::variant::try_cast_column_to_variants;
+use databend_common_expression::types::variant::try_cast_nested_column_to_variants;
 use databend_common_expression::types::variant::try_cast_scalar_to_variant;
 use databend_common_expression::utils::auto_detect_datetime::parse_date_with_auto;
 use databend_common_expression::utils::auto_detect_datetime::parse_timestamp_tz_with_auto;
@@ -101,7 +102,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("array_except", &["json_array_except"]);
     registry.register_aliases("array_insert", &["json_array_insert"]);
     registry.register_aliases("array_intersection", &["json_array_intersection"]);
-    registry.register_aliases("array_overlap", &["json_array_overlap"]);
+    registry.register_aliases("array_overlap", &["json_array_overlap", "arrays_overlap"]);
     registry.register_aliases("object_keys", &["json_object_keys"]);
     registry.register_aliases("object_insert", &["json_object_insert"]);
     registry.register_aliases("object_delete", &["json_object_delete"]);
@@ -150,6 +151,14 @@ pub fn register(registry: &mut FunctionRegistry) {
             |s, output, _| try_parse_json_text(s.as_bytes(), ParseOptions::new(), output),
         ),
     );
+
+    for name in ["parse_json", "try_parse_json"] {
+        registry
+            .properties
+            .entry(name.to_string())
+            .or_default()
+            .scalar_args_from = Some(1);
+    }
 
     // The nullable forms handle NULL themselves, so the parameter is checked
     // even when every input is NULL, and a NULL parameter fails. An invalid
@@ -345,29 +354,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "get",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<
-            VariantType,
-            StringType,
-            NullableType<VariantType>,
-            _,
-        >(
-            PartialEvalPolicy::SkipInactiveRows,
-            |val, name, output, _| {
-                match RawJsonb::new(val).get_by_name(name, false) {
-                    Ok(Some(v)) => {
-                        output.push(v.as_ref());
-                    }
-                    Ok(None) => {
-                        output.push_null();
-                    }
-                    Err(err) => {
-                        output.push_null();
-                        return Err(err.to_string());
-                    }
-                }
-                Ok(())
-            },
-        ),
+        super::variant_jsonb::get_by_name_fast,
     );
 
     registry.register_combine_nullable_2_arg::<VariantType, Int64Type, VariantType, _, _>(
@@ -603,25 +590,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<VariantType, StringType, VariantType, _, _>(
         "get_path",
         |_, _, _| FunctionDomain::MayThrow,
-        try_vectorize_with_builder_2_arg_with_policy::<
-            VariantType,
-            StringType,
-            NullableType<VariantType>,
-            _,
-        >(PartialEvalPolicy::SkipInactiveRows, |v, path, output, _| {
-            let result = parse_json_path(path.as_bytes())
-                .map_err(|_| format!("Invalid JSON Path '{}'", error_value(path)))
-                .and_then(|json_path| {
-                    RawJsonb::new(v)
-                        .select_value_by_path(&json_path)
-                        .map_err(|err| format!("Select json path failed err: {}", err))
-                });
-            match &result {
-                Ok(Some(owned_jsonb)) => output.push(owned_jsonb.as_ref()),
-                _ => output.push_null(),
-            }
-            result.map(|_| ())
-        }),
+        super::variant_jsonb::get_path_fast,
     );
 
     registry.register_combine_nullable_2_arg::<StringType, StringType, StringType, _, _>(
@@ -1179,6 +1148,10 @@ pub fn register(registry: &mut FunctionRegistry) {
     }));
     registry.register_context_dependent(|registry| {
         registry.register_function_factory("to_variant", to_variant);
+    });
+    registry.register_context_dependent(|registry| {
+        registry.register_function_factory("nested_to_variant", nested_to_variant(false));
+        registry.register_function_factory("try_nested_to_variant", nested_to_variant(true));
     });
 
     registry.register_context_dependent(|registry| {
@@ -2708,22 +2681,212 @@ fn variant_encode_may_fail(domain: &Domain) -> bool {
     }
 }
 
-/// Encodes each row of `col` as JSONB. A row whose value exceeds the JSONB
-/// limits holds JSON null and is passed to `on_error`.
-fn try_cast_column_to_variants(
-    col: &Column,
-    tz: &Tz,
-    mut on_error: impl FnMut(usize, ErrorCode),
-) -> BinaryColumn {
-    let mut builder = BinaryColumnBuilder::with_capacity(col.len(), 0);
-    for (row, scalar) in col.iter().enumerate() {
-        if let Err(err) = try_cast_scalar_to_variant(scalar, tz, &mut builder.data, None) {
-            builder.put_slice(JSONB_NULL);
-            on_error(row, err);
-        }
-        builder.commit_row();
+/// The name and parameters of the function casting a nested value of `table_data_type` to
+/// VARIANT with its STRUCT member names, or `None` if the type holds no STRUCT.
+///
+/// `nested_to_variant(<names>)(x)` (`try_nested_to_variant` for TRY_CAST) is how a cast of a
+/// nested table column to VARIANT keeps the member names: the casts only see the positions.
+/// The parameters are the member names of every STRUCT of the type, in the order a depth-first
+/// walk meets them. A NULL value is a NULL VARIANT.
+pub fn nested_to_variant_function(
+    table_data_type: &TableDataType,
+    is_try: bool,
+) -> Option<(&'static str, Vec<Scalar>)> {
+    if !table_type_contains_tuple(table_data_type) {
+        return None;
     }
-    builder.build()
+    let mut names = vec![];
+    collect_tuple_names(table_data_type, &mut names);
+    let name = if is_try {
+        "try_nested_to_variant"
+    } else {
+        "nested_to_variant"
+    };
+    Some((name, names))
+}
+
+fn table_type_contains_tuple(table_data_type: &TableDataType) -> bool {
+    match table_data_type {
+        TableDataType::Tuple { .. } => true,
+        TableDataType::Nullable(inner) | TableDataType::Array(inner) => {
+            table_type_contains_tuple(inner)
+        }
+        // The entries of a MAP are (key, value) tuples, only a STRUCT value has member names.
+        TableDataType::Map(entry) => match entry.as_ref() {
+            TableDataType::Tuple { fields_type, .. } => {
+                fields_type.iter().any(table_type_contains_tuple)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn collect_tuple_names(table_data_type: &TableDataType, names: &mut Vec<Scalar>) {
+    match table_data_type {
+        TableDataType::Tuple {
+            fields_name,
+            fields_type,
+        } => {
+            names.extend(fields_name.iter().cloned().map(Scalar::String));
+            for field_type in fields_type {
+                collect_tuple_names(field_type, names);
+            }
+        }
+        TableDataType::Nullable(inner)
+        | TableDataType::Array(inner)
+        | TableDataType::Map(inner) => collect_tuple_names(inner, names),
+        _ => {}
+    }
+}
+
+/// The inverse of [`collect_tuple_names`]: names the STRUCT members of `table_data_type` after
+/// `names`. Returns `false` if a name is missing or is not a string.
+fn apply_tuple_names<'a>(
+    table_data_type: &mut TableDataType,
+    names: &mut impl Iterator<Item = &'a Scalar>,
+) -> bool {
+    match table_data_type {
+        TableDataType::Tuple {
+            fields_name,
+            fields_type,
+        } => {
+            for field_name in fields_name.iter_mut() {
+                let Some(Scalar::String(name)) = names.next() else {
+                    return false;
+                };
+                field_name.clone_from(name);
+            }
+            fields_type
+                .iter_mut()
+                .all(|field_type| apply_tuple_names(field_type, names))
+        }
+        TableDataType::Nullable(inner)
+        | TableDataType::Array(inner)
+        | TableDataType::Map(inner) => apply_tuple_names(inner, names),
+        _ => true,
+    }
+}
+
+fn nested_to_variant(is_try: bool) -> FunctionFactory {
+    FunctionFactory::Closure(Box::new(
+        move |params: &[Scalar], args_type: &[DataType]| {
+            let [arg_type] = args_type else {
+                return None;
+            };
+            // The parameters can be written by hand in SQL: they have to name every STRUCT
+            // member of the argument, no more and no less.
+            let mut table_data_type = infer_schema_type(&arg_type.remove_nullable()).ok()?;
+            let mut names = params.iter();
+            if !table_type_contains_tuple(&table_data_type)
+                || !apply_tuple_names(&mut table_data_type, &mut names)
+                || names.next().is_some()
+            {
+                return None;
+            }
+            let (name, return_type) = if is_try {
+                (
+                    "try_nested_to_variant",
+                    DataType::Nullable(Box::new(DataType::Variant)),
+                )
+            } else if arg_type.is_nullable_or_null() {
+                (
+                    "nested_to_variant",
+                    DataType::Nullable(Box::new(DataType::Variant)),
+                )
+            } else {
+                ("nested_to_variant", DataType::Variant)
+            };
+            Some(Arc::new(Function {
+                signature: FunctionSignature {
+                    name: name.to_string(),
+                    args_type: vec![arg_type.clone()],
+                    return_type,
+                },
+                eval: FunctionEval::Scalar {
+                    calc_domain: domain_evaluator(move |_, args_domain| {
+                        let may_fail = variant_encode_may_fail(&args_domain[0]);
+                        match &args_domain[0] {
+                            _ if may_fail && !is_try => FunctionDomain::MayThrow,
+                            Domain::Nullable(nullable_domain) => {
+                                FunctionDomain::Domain(Domain::Nullable(NullableDomain {
+                                    has_null: nullable_domain.has_null || may_fail,
+                                    value: Some(Box::new(Domain::Undefined)),
+                                }))
+                            }
+                            _ if is_try => {
+                                FunctionDomain::Domain(Domain::Nullable(NullableDomain {
+                                    has_null: may_fail,
+                                    value: Some(Box::new(Domain::Undefined)),
+                                }))
+                            }
+                            _ => FunctionDomain::Domain(Domain::Undefined),
+                        }
+                    }),
+                    eval: scalar_evaluator(move |args, ctx| {
+                        eval_nested_to_variant(&args[0], &table_data_type, is_try, ctx)
+                    }),
+                    derive_stat: None,
+                },
+            }))
+        },
+    ))
+}
+
+fn eval_nested_to_variant(
+    arg: &Value<AnyType>,
+    table_data_type: &TableDataType,
+    is_try: bool,
+    ctx: &mut EvalContext,
+) -> Value<AnyType> {
+    let tz = ctx.func_ctx.tz;
+    match arg {
+        Value::Scalar(Scalar::Null) => Value::Scalar(Scalar::Null),
+        Value::Scalar(scalar) => {
+            let mut buf = Vec::new();
+            match try_cast_scalar_to_variant(scalar.as_ref(), &tz, &mut buf, Some(table_data_type))
+            {
+                Ok(()) => Value::Scalar(Scalar::Variant(buf)),
+                Err(_) if is_try => Value::Scalar(Scalar::Null),
+                Err(err) => {
+                    ctx.set_all_error(err.message());
+                    Value::Scalar(Scalar::Variant(JSONB_NULL.to_vec()))
+                }
+            }
+        }
+        Value::Column(col) => {
+            // NULL rows are written as JSON null by the encoder and masked by the validity.
+            let mut failed = vec![];
+            let encoded =
+                try_cast_nested_column_to_variants(col, table_data_type, &tz, |row, err| {
+                    if is_try {
+                        failed.push(row);
+                    } else {
+                        ctx.set_error(row, err.message());
+                    }
+                });
+            let validity = match col {
+                Column::Nullable(nullable) => Some(nullable.validity().clone()),
+                _ if is_try => Some(Bitmap::new_constant(true, col.len())),
+                _ => None,
+            };
+            let validity = validity.map(|validity| {
+                if failed.is_empty() {
+                    return validity;
+                }
+                let mut validity: MutableBitmap = validity.iter().collect();
+                for row in failed {
+                    validity.set(row, false);
+                }
+                validity.into()
+            });
+            let encoded = Column::Variant(encoded);
+            Value::Column(match validity {
+                Some(validity) => encoded.wrap_nullable(Some(validity)),
+                None => encoded,
+            })
+        }
+    }
 }
 
 fn array_construct_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
@@ -2769,6 +2932,17 @@ fn object_construct_keep_null_fn(args: &[Value<AnyType>], ctx: &mut EvalContext)
 }
 
 fn object_construct_impl_fn(
+    args: &[Value<AnyType>],
+    ctx: &mut EvalContext,
+    keep_null: bool,
+) -> Value<AnyType> {
+    if let Some(res) = super::variant_jsonb::try_object_construct_fast(args, ctx, keep_null) {
+        return res;
+    }
+    object_construct_impl_legacy(args, ctx, keep_null)
+}
+
+pub(super) fn object_construct_impl_legacy(
     args: &[Value<AnyType>],
     ctx: &mut EvalContext,
     keep_null: bool,
@@ -2936,6 +3110,17 @@ fn delete_by_keypath_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value
 }
 
 fn get_by_keypath_fn(
+    args: &[Value<AnyType>],
+    ctx: &mut EvalContext,
+    string_res: bool,
+) -> Value<AnyType> {
+    if let Some(res) = super::variant_jsonb::try_get_by_keypath_fast(args, ctx, string_res) {
+        return res;
+    }
+    get_by_keypath_legacy(args, ctx, string_res)
+}
+
+pub(super) fn get_by_keypath_legacy(
     args: &[Value<AnyType>],
     ctx: &mut EvalContext,
     string_res: bool,
@@ -3406,15 +3591,13 @@ fn cast_to_timestamp_tz(
             Ok(Some(timestamp_tz::new(ts.value, ts.offset)))
         }
         JsonbValue::Timestamp(ts) => {
+            // A VARIANT timestamp holds the UTC instant, as TIMESTAMP does, so the cast keeps
+            // it and only takes the offset of the session time zone at that instant.
             let mut value = ts.value;
             clamp_timestamp(&mut value);
-            let components = components_from_timestamp(value, tz);
-            let offset = components.offset_seconds;
-            Ok(Some(timestamp_tz::new(
-                check_timestamp(value - i64::from(offset) * MICROS_PER_SEC)
-                    .map_err(jsonb::Error::Message)?,
-                offset,
-            )))
+            let value = check_timestamp(value).map_err(jsonb::Error::Message)?;
+            let offset = components_from_timestamp(value, tz).offset_seconds;
+            Ok(Some(timestamp_tz::new(value, offset)))
         }
         JsonbValue::String(s) => {
             parse_timestamp_tz_with_auto(&s, tz, enable_auto_detect_datetime_format)

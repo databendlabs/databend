@@ -2050,7 +2050,12 @@ impl DecimalColumn {
     }
 
     pub fn try_from_arrow_data(array: ArrayData) -> Result<Self> {
-        let buffer = array.buffers()[0].clone();
+        let Some(buffer) = array.buffers().first().cloned() else {
+            return Err(ErrorCode::Unimplemented(format!(
+                "Unsupported data type: {:?} into decimal column",
+                array.data_type()
+            )));
+        };
         match array.data_type() {
             arrow_schema::DataType::Decimal64(p, s) => {
                 let decimal_size = DecimalSize {
@@ -2910,6 +2915,23 @@ const MIN_DECIMAL256_BYTES_FOR_EACH_PRECISION: [i256; 76] = [
 #[allow(non_camel_case_types)]
 #[repr(C)]
 pub struct i256(pub ethnum::I256);
+
+unsafe impl databend_common_hashtable::HashtableKeyable for i256 {
+    #[inline(always)]
+    fn is_zero(this: &std::mem::MaybeUninit<Self>) -> bool {
+        unsafe { this.assume_init_ref().0 == ethnum::I256::ZERO }
+    }
+
+    #[inline(always)]
+    fn equals_zero(this: &Self) -> bool {
+        this.0 == ethnum::I256::ZERO
+    }
+
+    #[inline(always)]
+    fn hash(&self) -> u64 {
+        databend_common_hashtable::HashtableKeyable::hash(&self.0)
+    }
+}
 
 impl i256 {
     /// The additive identity for this integer type, i.e. `0`.

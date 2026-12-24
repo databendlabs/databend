@@ -27,7 +27,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_api::AutoIncrementApi;
 use databend_common_meta_api::DatabaseApi;
-use databend_common_meta_api::DictionaryApi;
 use databend_common_meta_api::GarbageCollectionApi;
 use databend_common_meta_api::IndexApi;
 use databend_common_meta_api::LockApi2;
@@ -47,8 +46,6 @@ use databend_common_meta_app::schema::CommitTableMetaReply;
 use databend_common_meta_app::schema::CommitTableMetaReq;
 use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
-use databend_common_meta_app::schema::CreateDictionaryReply;
-use databend_common_meta_app::schema::CreateDictionaryReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -61,7 +58,6 @@ use databend_common_meta_app::schema::DatabaseInfo;
 use databend_common_meta_app::schema::DatabaseMeta;
 use databend_common_meta_app::schema::DatabaseType;
 use databend_common_meta_app::schema::DeleteLockRevReq;
-use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
 use databend_common_meta_app::schema::DropSequenceReply;
@@ -76,7 +72,6 @@ use databend_common_meta_app::schema::GcDroppedTableReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
 use databend_common_meta_app::schema::GetDatabaseReq;
-use databend_common_meta_app::schema::GetDictionaryReply;
 use databend_common_meta_app::schema::GetMarkedDeletedTableIndexesReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
@@ -87,7 +82,6 @@ use databend_common_meta_app::schema::GetTableCopiedFileReq;
 use databend_common_meta_app::schema::GetTableTagReq;
 use databend_common_meta_app::schema::LeastVisibleTime;
 use databend_common_meta_app::schema::ListDatabaseReq;
-use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListDroppedTableReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
@@ -104,7 +98,6 @@ use databend_common_meta_app::schema::MVInfo;
 use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
-use databend_common_meta_app::schema::RenameDictionaryReq;
 use databend_common_meta_app::schema::RenameTableReply;
 use databend_common_meta_app::schema::RenameTableReq;
 use databend_common_meta_app::schema::SetTableColumnMaskPolicyReply;
@@ -113,9 +106,11 @@ use databend_common_meta_app::schema::SetTableRowAccessPolicyReply;
 use databend_common_meta_app::schema::SetTableRowAccessPolicyReq;
 use databend_common_meta_app::schema::SwapTableReply;
 use databend_common_meta_app::schema::SwapTableReq;
+use databend_common_meta_app::schema::TableIdHint;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
+use databend_common_meta_app::schema::TableNameIdent;
 use databend_common_meta_app::schema::TableTag;
 use databend_common_meta_app::schema::TruncateTableReply;
 use databend_common_meta_app::schema::TruncateTableReq;
@@ -128,25 +123,23 @@ use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
-use databend_common_meta_app::schema::dictionary_id_ident::DictionaryId;
-use databend_common_meta_app::schema::dictionary_id_ident::DictionaryIdIdent;
-use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_store::MetaStoreProvider;
 use databend_common_users::GrantObjectVisibilityChecker;
-use databend_meta_client::types::Change;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
 use fastrace::func_name;
 use log::info;
 use log::warn;
 
+use crate::catalogs::default::TableIdHints;
 use crate::catalogs::default::catalog_context::CatalogContext;
 use crate::databases::Database;
 use crate::databases::DatabaseContext;
 use crate::databases::DatabaseFactory;
+use crate::databases::DefaultDatabase;
 use crate::meta_service_error;
 use crate::meta_txn_error;
 use crate::sessions::TableContext;
@@ -221,6 +214,7 @@ impl MutableCatalog {
             meta,
             storage_factory: Arc::new(storage_factory),
             database_factory: Arc::new(database_factory),
+            table_id_hints: Arc::new(TableIdHints::new()),
         };
         Ok(MutableCatalog {
             ctx,
@@ -575,9 +569,41 @@ impl Catalog for MutableCatalog {
         db_name: &str,
         table_name: &str,
     ) -> Result<(Arc<dyn Table>, Option<u64>)> {
-        let db = self.get_database(tenant, db_name).await?;
-        let table = db.get_table(table_name).await?;
-        Ok((table, Some(db.get_db_info().database_id.db_id)))
+        let name = TableNameIdent::new(tenant.clone(), db_name, table_name);
+        let hints = &self.ctx.table_id_hints;
+        let hint = hints.get(&name);
+        // Most lookups resolve to what the hint tells: write it only when it changes.
+        let set_hint = |resolved: Option<TableIdHint>| {
+            if resolved != hint {
+                hints.set(&name, resolved);
+            }
+        };
+        let (db_info, table_niv) = match self.ctx.meta.get_table_with_db(&name, hint).await {
+            Ok(res) => res,
+            Err(err) => {
+                set_hint(None);
+                return Err(err.into());
+            }
+        };
+        let db = self.build_db_instance(&db_info)?;
+        let db_id = db_info.database_id.db_id;
+
+        // Only a default database keeps its tables under the names `get_table_with_db` reads.
+        if !DefaultDatabase::is_default_engine(db_info.engine()) {
+            set_hint(None);
+            return Ok((db.get_table(table_name).await?, Some(db_id)));
+        }
+        let Some(table_niv) = table_niv else {
+            set_hint(None);
+            return Err(DefaultDatabase::unknown_table_error(db_name, table_name));
+        };
+        let (_, id, meta) = table_niv.unpack();
+        set_hint(Some(TableIdHint {
+            db_id,
+            table_id: id.table_id,
+        }));
+        let table_info = DefaultDatabase::table_info(db_name, table_name, id, meta);
+        Ok((db.get_table_by_info(&table_info)?, Some(db_id)))
     }
 
     #[async_backtrace::framed]
@@ -965,77 +991,6 @@ impl Catalog for MutableCatalog {
         Ok(self.ctx.meta.drop_sequence(req).await?)
     }
 
-    /// Dictionary
-    #[async_backtrace::framed]
-    async fn create_dictionary(&self, req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
-        Ok(self.ctx.meta.create_dictionary(req).await?)
-    }
-
-    #[async_backtrace::framed]
-    async fn get_dictionary_id(
-        &self,
-        dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryId>>> {
-        Ok(self
-            .ctx
-            .meta
-            .get_dictionary_id(&dict_ident)
-            .await
-            .map_err(meta_service_error)?)
-    }
-
-    #[async_backtrace::framed]
-    async fn update_dictionary_by_id(
-        &self,
-        id_ident: DictionaryIdIdent,
-        dictionary_meta: DictionaryMeta,
-    ) -> Result<Change<DictionaryMeta>> {
-        Ok(self
-            .ctx
-            .meta
-            .update_dictionary_by_id(id_ident, dictionary_meta)
-            .await
-            .map_err(meta_service_error)?)
-    }
-
-    #[async_backtrace::framed]
-    async fn drop_dictionary(
-        &self,
-        dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>> {
-        let reply = self.ctx.meta.drop_dictionary(dict_ident.clone()).await;
-        let reply = reply.map_err(KVAppError::from)?;
-        Ok(reply)
-    }
-
-    #[async_backtrace::framed]
-    async fn get_dictionary(&self, req: DictionaryNameIdent) -> Result<Option<GetDictionaryReply>> {
-        let reply = self
-            .ctx
-            .meta
-            .get_dictionary(req.clone())
-            .await
-            .map_err(meta_service_error)?;
-        Ok(reply.map(|(seq_id, seq_meta)| GetDictionaryReply {
-            dictionary_id: *seq_id.data,
-            dictionary_meta: seq_meta.data,
-            dictionary_meta_seq: seq_meta.seq,
-        }))
-    }
-
-    #[async_backtrace::framed]
-    async fn list_dictionaries(
-        &self,
-        req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>> {
-        Ok(self
-            .ctx
-            .meta
-            .list_dictionaries(req)
-            .await
-            .map_err(meta_service_error)?)
-    }
-
     async fn set_table_lvt(
         &self,
         name_ident: &LeastVisibleTimeIdent,
@@ -1061,12 +1016,6 @@ impl Catalog for MutableCatalog {
         name_ident: &LeastVisibleTimeIdent,
     ) -> Result<Option<SeqV<LeastVisibleTime>>> {
         Ok(self.ctx.meta.get_table_lvt(name_ident).await?)
-    }
-
-    #[async_backtrace::framed]
-    async fn rename_dictionary(&self, req: RenameDictionaryReq) -> Result<()> {
-        let res = self.ctx.meta.rename_dictionary(req).await?;
-        Ok(res)
     }
 
     fn transform_udtf_as_table_function(

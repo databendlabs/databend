@@ -1,39 +1,20 @@
 # Repository Guidelines
 
-This file is the top-level guide for repository-specific working rules. Start by confirming the target area and what outputs are expected to remain in the branch. Prefer a closer `AGENTS.md` when one exists, then read the matching detail documents in `agents/`. If maintainer guidance conflicts with repository docs or current practice, treat the maintainer's explicit guidance as the primary source of intent.
-
-## Core Workflow
-- Build context from the codebase first. Databend is a multi-crate Rust workspace, so understand the affected module boundaries before editing.
-- Agents may open PRs directly, but every PR must name a responsible human on the author side who has read the full diff, can explain the changes, and answers review questions. Fill in the "AI assistance" section of the PR template. See [`AI_POLICY.md`](AI_POLICY.md).
-- For code issues inside the repository, default to best-effort root cause analysis. Do not stop at symptom-only fixes when the underlying cause can be found with reasonable investigation.
-- When guidance, lower-level docs, and repository practice conflict or are ambiguous, identify the specific conflict that affects the current decision instead of assuming one source is automatically correct.
-- Validate incrementally. Run the smallest relevant checks early, and scale verification to the parts that will remain in the branch and enter review.
-- Treat tests as part of the change. Planner, executor, storage, and behavior changes should come with regression coverage.
-- Rust unit tests live in one `#[cfg(test)] mod tests` block at the end of the file, never interleaved with the implementation. Prefer the crate's existing `tests/it/` directory when it has one. See [`agents/coding-style.md`](agents/coding-style.md).
-- Keep contributions reviewable. Commits should stay scoped, and pull requests should follow the repository's expected collaboration workflow.
-- Follow the PR template. Keep `## Summary` concise and clear. Avoid long blocks of prose; prefer short bullets for changes and tables for comparisons or test results. For behavior changes, show what happens on `main` and in this PR for the same input; use a small ASCII diagram if it makes the difference clearer. Keep the [Harden skill](https://github.com/evotai/evot-skills/blob/main/skills/harden/SKILL.md) link visible under `## Harden Review`; the review must pass before merge. See [`agents/commit-and-pr.md`](agents/commit-and-pr.md).
-
-## Submission Intent
-- Judge the quality bar by what will remain in the branch and enter review, not by an abstract task label.
-- Temporary investigation outputs such as notes, logs, measurements, or ad hoc scripts only need purpose-driven polish, but they should still aim for correct conclusions. If they become branch-retained code, tests, or docs, raise them to the repository's normal review bar before handoff.
-- If a relevant repository pattern already exists, follow it without overstating a local pattern as a global hard rule. If no clear pattern exists, call out the gap, request the missing guidance, and use the best task-specific judgment you can defend.
-- If constraints force a partial fix, record the constraint and keep the unresolved issue visible.
-
-## Common Commands
-- `make build`: build debug binaries for local development.
-- `make run-debug`: build and launch a local standalone deployment.
-- `make lint`: run formatting, clippy, and repository linters.
-- For additional commands and selection guidance, see [`agents/development-commands.md`](agents/development-commands.md).
-
-## Repository Gotchas
-- A clean full build of the workspace can take about 20 minutes. Prefer the smallest relevant build or test step first, then scale validation up before handoff.
-
-## Detail Index
-- [`AI_POLICY.md`](AI_POLICY.md) for AI-assisted contribution rules: human accountability, declaration, and what gets PRs closed.
-- [`agents/repository-structure.md`](agents/repository-structure.md) for workspace layout and where code, tests, tooling, and fixtures live.
-- [`agents/development-commands.md`](agents/development-commands.md) for setup, build, run, test, format, and lint commands.
-- [`agents/coding-style.md`](agents/coding-style.md) for Rust, Python, shell, naming, error handling, and observability conventions.
-- [`agents/debug-and-validation.md`](agents/debug-and-validation.md) for clippy expectations and testing strategy.
-- [`agents/commit-and-pr.md`](agents/commit-and-pr.md) for commit format, PR requirements, and the Databend PR template example.
-- [`agents/agents-md-alignment.md`](agents/agents-md-alignment.md) for keeping `AGENTS.md` aligned with maintainer intent, repository practice, and lower-level documentation.
-- If important development or testing guidance is missing from this index and the linked documents, call out the gap, request the missing guidance, and keep it visible in your summary if it remains unresolved.
+- **Precedence**: Maintainer explicit guidance overrides docs and repository practice.
+- **Build & Layout**: Full builds take ~20 min; iterate with `cargo check -p <crate>`, `cargo test -p <crate>`, and `make lint-fast` (avoid full `make lint`). Core `databend-meta` server code lives in the `databend-meta` repo (`src/meta/` holds types, protos, compat, and tooling).
+- **Architecture**:
+  - Unify duplicate paths and delete redundant work or dead code instead of adding workarounds, glue layers, or settings/flags for tests, fallbacks, or A/B toggles.
+  - Extract sizable or separable logic into standalone modules/files rather than tangling it into existing code; refactor poor legacy file/directory layouts when touching them.
+  - Repo-internal APIs, error text, and golden files may change for cleaner design (regenerate golden files; ask if keeping an existing behavior forces extra complexity).
+- **Compatibility**:
+  - Never break SQL syntax/user-visible semantics or persisted formats (Parquet blocks, segments, snapshots, indexes, Meta KV/metadata).
+  - Cluster-internal `databend-query` Flight RPC upgrades atomically per query cluster (no mixed-version query nodes): evolve Flight messages directly without compatibility shims.
+- **Runtime**: Keep synchronous CPU work (Parquet decode/encode, virtual-column/Bloom/expression eval) off `GlobalIORuntime` (`Event::Async`, `Async*`, `IO-worker`); run it in `Processor::process` (`Event::Sync` on `QueryWorkerPool`) or a dedicated CPU runtime.
+- **Testing**:
+  - `sqllogictests` (`tests/sqllogictests/suites/`): cover all SQL-reachable behavior (results/errors only, never `EXPLAIN`). Put topology-dependent checks in `tests/sqllogictests/suites/mode/standalone/` or `tests/sqllogictests/suites/mode/cluster/` (`tests/sqllogictests/suites/base/` runs on both), `UNSET` session settings before a file ends, and refactor brittle tests instead of working around them.
+  - Planner golden tests (e.g. `src/query/sql/tests/it/optimizer/`): assert plan shape (joins, exchanges, rewrites).
+  - Unit tests: single-unit isolation or states SQL cannot produce (e.g. corrupted metadata)—never create tables, commit snapshots, or run full SQL.
+- **Storage & Sandbox Verification**: Run `databend-query` verification, reproductions, and A/B benchmarks in a sandbox against real S3 (`[storage] type = "s3"`, using preconfigured `~/.aws/config` bucket/root/region without static keys; ask if unavailable), and clean up temporary S3 data afterward. State the storage backend and related-path non-regression results in PRs.
+- **PRs**: Follow [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) and [`AI_POLICY.md`](AI_POLICY.md); fetch the current PR body before editing, preserve untouched sections/checkboxes, and clear placeholders before marking ready.
+  - `## Summary` uses up to three compact blocks: (1) **What & Why** (1–2 sentence lead-in or 2–4 single-line bullets); (2) optional **`Execution Paths (main vs this PR)` ASCII diagram** when runtime plan/dataflow changes (`<= 12` lines, `<= 88` cols: start with a 1–2 line synthetic SQL scenario + scale, keep one abstraction level, and align `main` vs `this PR` stage-for-stage with data/count changes and short `[delta]` tags—no internal helper names, `Step N:` labels, or sentences; for SQL-surface-only changes, show a minimal synthetic SQL snippet instead); (3) compact **`main` vs `This PR` table** (behavior diff or S3 latency/IO + non-regression).
+  - Hard bans in `## Summary`: NO walls of prose (outside or inside diagrams), NO `Key Changes` / `Subsystems` / file-by-file diff lists, NO `Validation` / `Test Plan` command dumps, and NEVER include customer/org names or non-synthetic identifiers.

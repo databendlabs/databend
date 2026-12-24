@@ -31,6 +31,7 @@ use futures::TryStreamExt;
 use log::warn;
 use opendal::EntryMode;
 
+use super::SnapshotSchema;
 use super::changes::estimate_change_rows;
 use crate::FUSE_TBL_SNAPSHOT_PREFIX;
 use crate::FuseTable;
@@ -40,6 +41,7 @@ use crate::io::TableMetaLocationGenerator;
 use crate::io::snapshot_history;
 
 const V4_SNAPSHOT_SUFFIX: &str = "_v4.mpk";
+const V5_SNAPSHOT_SUFFIX: &str = "_v5.mpk";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StreamBatchCandidate {
@@ -171,6 +173,10 @@ impl FuseTable {
     ///
     /// The limit is a hint: a single commit larger than it is selected so the consumer can always
     /// make progress. Snapshot selection is shared by STREAM and materialized-view refresh.
+    ///
+    /// With `SnapshotSchema::Current`, the returned table reads the snapshot with the current schema
+    /// and policies, so a stream returns the same columns with or without a batch. Otherwise it
+    /// takes the schema recorded in the snapshot, as time travel does.
     pub async fn find_stream_batch_snapshot(
         &self,
         base_location: Option<&String>,
@@ -178,6 +184,7 @@ impl FuseTable {
         batch_limit: u64,
         enable_snapshot_forward_scan: bool,
         s3_storage_class: S3StorageClass,
+        schema: SnapshotSchema,
     ) -> Result<Option<(Arc<FuseTable>, u64)>> {
         let base_snapshot = match base_location {
             Some(location) => Some(self.changes_read_offset_snapshot(location).await?),
@@ -248,8 +255,13 @@ impl FuseTable {
                 let source_seq = snapshot
                     .prev_table_seq
                     .map_or(self.get_table_info().ident.seq, |seq| seq + 1);
-                self.load_table_by_snapshot(snapshot.as_ref(), format_version, s3_storage_class)
-                    .map(|table| (table, source_seq))
+                self.load_snapshot_table(
+                    snapshot.as_ref(),
+                    format_version,
+                    s3_storage_class,
+                    schema,
+                )
+                .map(|table| (table, source_seq))
             })
             .transpose()
     }
@@ -267,7 +279,7 @@ impl FuseTable {
             return Ok(None);
         };
         let latest_version = TableMetaLocationGenerator::snapshot_version(&latest_location);
-        if latest_version != TableSnapshot::VERSION {
+        if latest_version < TableSnapshot::VERSION {
             return Ok(None);
         }
 
@@ -280,7 +292,7 @@ impl FuseTable {
 
         let (base_snapshot_id, start_after) = match base_snapshot {
             Some(base) => {
-                if base.format_version != TableSnapshot::VERSION || !is_uuid_v7(&base.snapshot_id) {
+                if base.format_version < TableSnapshot::VERSION || !is_uuid_v7(&base.snapshot_id) {
                     return Ok(None);
                 }
                 if base.snapshot_id == latest_snapshot.snapshot_id {
@@ -288,7 +300,7 @@ impl FuseTable {
                 }
                 let location = self
                     .meta_location_generator()
-                    .gen_snapshot_location(&base.snapshot_id, TableSnapshot::VERSION)?;
+                    .gen_snapshot_location(&base.snapshot_id, base.format_version)?;
                 (Some(base.snapshot_id), location)
             }
             None => {
@@ -330,7 +342,7 @@ impl FuseTable {
             if location.as_str() > latest_location.as_str() {
                 break;
             }
-            if !location.ends_with(V4_SNAPSHOT_SUFFIX) {
+            if !location.ends_with(V4_SNAPSHOT_SUFFIX) && !location.ends_with(V5_SNAPSHOT_SUFFIX) {
                 continue;
             }
 
@@ -340,7 +352,7 @@ impl FuseTable {
                 SnapshotsIO::read_snapshot(location.clone(), operator.clone(), CachePolicy::DEFAULT)
                     .await?
             };
-            if format_version != TableSnapshot::VERSION || !is_uuid_v7(&snapshot.snapshot_id) {
+            if format_version < TableSnapshot::VERSION || !is_uuid_v7(&snapshot.snapshot_id) {
                 return Ok(None);
             }
 

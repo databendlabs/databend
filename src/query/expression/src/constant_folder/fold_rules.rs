@@ -350,6 +350,17 @@ impl FoldRules {
             first_arg_type,
             arg_domains,
         );
+        let monotonicity_domain = || {
+            calculate_monotonicity_domain(
+                func_ctx,
+                return_type,
+                first_arg_type?,
+                arg_domains.first()?,
+                generics,
+                &function.signature.name,
+                eval.as_ref(),
+            )
+        };
         match (res, monotonic) {
             // `is_monotonic` only holds for exactly one argument.
             //
@@ -360,19 +371,30 @@ impl FoldRules {
             (
                 FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_) | FunctionDomain::Full,
                 true,
-            ) => calculate_monotonicity_domain(
-                func_ctx,
-                return_type,
-                first_arg_type?,
-                arg_domains.first()?,
-                generics,
-                &function.signature.name,
-                eval.as_ref(),
-            ),
+            ) => monotonicity_domain(),
+            // A domain that knows only where the call is NULL, as the nullable variant of a call
+            // that may return any value has, is refined as `Full` is.
+            (FunctionDomain::Domain(domain), true)
+                if Self::has_full_values(&domain, return_type) =>
+            {
+                monotonicity_domain().or(Some(domain))
+            }
             (FunctionDomain::MayThrow | FunctionDomain::MayThrowDomain(_), _) => None,
             (FunctionDomain::Full, _) => Some(Domain::full(return_type)),
             (FunctionDomain::Domain(domain), _) => Some(domain),
         }
+    }
+
+    /// Whether `domain`, of a value of `data_type`, may take every value that is not NULL.
+    fn has_full_values(domain: &Domain, data_type: &DataType) -> bool {
+        let value = match domain {
+            Domain::Nullable(NullableDomain {
+                value: Some(value), ..
+            }) => value.as_ref(),
+            Domain::Nullable(NullableDomain { value: None, .. }) => return false,
+            domain => domain,
+        };
+        *value == Domain::full(&data_type.remove_nullable())
     }
 
     /// Decides how constant conditions simplify an `if` call with `arg_count`

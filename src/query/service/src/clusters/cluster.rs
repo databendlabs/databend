@@ -52,11 +52,9 @@ use databend_common_meta_store::MetaStoreProvider;
 use databend_common_metrics::cluster::*;
 use databend_common_settings::FlightKeepAliveParams;
 use databend_common_settings::Settings;
-use databend_common_telemetry::report_node_telemetry;
 use databend_common_version::DATABEND_TELEMETRY_API_KEY;
 use databend_common_version::DATABEND_TELEMETRY_ENDPOINT;
 use databend_common_version::DATABEND_TELEMETRY_SOURCE;
-use databend_enterprise_resources_management::ResourcesManagement;
 use databend_meta_client::types::NodeInfo;
 use databend_meta_client::types::SeqV;
 use databend_storages_common_cache::CacheManager;
@@ -78,6 +76,8 @@ use tokio::time::sleep as tokio_async_sleep;
 use tokio::time::sleep;
 
 use super::control_channel::ControlChannel;
+use super::telemetry::report_node_telemetry;
+use crate::ee_features::ResourcesManagement;
 use crate::servers::flight::FlightClient;
 use crate::servers::flight::FlightOperation;
 use crate::servers::flight::add_flight_error_context;
@@ -104,6 +104,7 @@ pub trait ClusterHelper {
     fn is_local(&self, node: &NodeInfo) -> bool;
     fn local_id(&self) -> String;
     fn ordered_index(&self) -> usize;
+    fn ordered_rank_and_count(&self) -> (usize, usize);
     fn index_of_nodeid(&self, node_id: &str) -> Option<usize>;
 
     fn get_nodes(&self) -> Vec<Arc<NodeInfo>>;
@@ -146,12 +147,18 @@ impl ClusterHelper for Cluster {
     }
 
     fn ordered_index(&self) -> usize {
+        self.ordered_rank_and_count().0
+    }
+
+    fn ordered_rank_and_count(&self) -> (usize, usize) {
         let mut nodes = self.get_nodes();
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
-        nodes
+        nodes.dedup_by(|a, b| a.id == b.id);
+        let rank = nodes
             .iter()
             .position(|x| x.id == self.local_id)
-            .unwrap_or(0)
+            .unwrap_or(0);
+        (rank, nodes.len().max(1))
     }
 
     fn index_of_nodeid(&self, node_id: &str) -> Option<usize> {
@@ -332,7 +339,7 @@ impl ClusterDiscovery {
             if common.cluster_id.is_empty() {
                 // A system-managed node: the warehouse management assigns its cluster at runtime
                 // and can move it, so there is no fixed cluster to watch.
-                warn!(
+                info!(
                     "cluster_node in cache.meta_service_caches needs a configured cluster_id: this node reads its cluster from meta-service"
                 );
             } else {
@@ -488,16 +495,10 @@ impl ClusterDiscovery {
     }
 
     pub async fn single_node_cluster(&self, config: &InnerConfig) -> Result<Arc<Cluster>> {
-        // For embedded/local mode with empty cluster_id and warehouse_id, skip meta lookup
-        let use_embedded_mode = databend_common_config::GlobalConfig::is_embedded_mode();
-
-        let node_info_opt = if use_embedded_mode {
-            None // Skip meta lookup for embedded mode
-        } else {
-            self.warehouse_manager
-                .get_node_info(&config.query.node_id)
-                .await?
-        };
+        let node_info_opt = self
+            .warehouse_manager
+            .get_node_info(&config.query.node_id)
+            .await?;
 
         match node_info_opt {
             None => {
@@ -514,15 +515,8 @@ impl ClusterDiscovery {
                     String::new(),
                     String::new(),
                 );
-
-                // For embedded mode, set virtual cluster/warehouse IDs to make node "assigned"
-                if use_embedded_mode {
-                    node_info.cluster_id = "embedded_cluster".to_string();
-                    node_info.warehouse_id = "embedded_warehouse".to_string();
-                } else {
-                    node_info.cluster_id = config.query.common.cluster_id.clone();
-                    node_info.warehouse_id = config.query.common.warehouse_id.clone();
-                }
+                node_info.cluster_id = config.query.common.cluster_id.clone();
+                node_info.warehouse_id = config.query.common.warehouse_id.clone();
                 Ok(Cluster::empty(node_info))
             }
             Some(v) => Ok(Cluster::create(
@@ -861,13 +855,10 @@ impl ClusterDiscovery {
                 "enable_table_meta_cache": cfg.cache.enable_table_meta_cache,
                 "table_meta_snapshot_count": cfg.cache.table_meta_snapshot_count,
                 "table_meta_segment_bytes": cfg.cache.table_meta_segment_bytes,
-                "block_meta_count": cfg.cache.block_meta_count,
                 "segment_block_metas_count": cfg.cache.segment_block_metas_count,
                 "table_meta_statistic_count": cfg.cache.table_meta_statistic_count,
                 "segment_statistics_bytes": cfg.cache.segment_statistics_bytes,
-                "enable_table_index_bloom": cfg.cache.enable_table_index_bloom,
                 "table_bloom_index_meta_count": cfg.cache.table_bloom_index_meta_count,
-                "table_bloom_index_filter_count": cfg.cache.table_bloom_index_filter_count,
                 "table_bloom_index_filter_size": cfg.cache.table_bloom_index_filter_size,
                 "table_prune_partitions_count": cfg.cache.table_prune_partitions_count,
                 "inverted_index_meta_count": cfg.cache.inverted_index_meta_count,
@@ -876,8 +867,6 @@ impl ClusterDiscovery {
                 "vector_index_meta_count": cfg.cache.vector_index_meta_count,
                 "vector_index_filter_size": cfg.cache.vector_index_filter_size,
                 "vector_index_refine_size": cfg.cache.vector_index_refine_size,
-                "data_cache_in_memory_bytes": cfg.cache.data_cache_in_memory_bytes,
-                "table_data_cache_population_queue_size": cfg.cache.table_data_cache_population_queue_size,
                 "table_data_deserialized_data_bytes": cfg.cache.table_data_deserialized_data_bytes,
                 "disk_cache_max_bytes": CacheManager::instance().disk().map_or(0, |disk| disk.max_bytes()),
                 "disk_cache_sync_data": cfg.cache.disk_cache_config.sync_data
@@ -898,7 +887,6 @@ impl ClusterDiscovery {
                 "storage_allow_insecure": cfg.storage.allow_insecure
             },
             "meta_config": {
-                "meta_embedded": cfg.meta.embedded_dir.is_empty(),
                 "meta_client_timeout": cfg.meta.client_timeout_in_second,
                 "rpc_client_timeout_secs": cfg.query.common.rpc_client_timeout_secs,
                 "endpoints": cfg.meta.endpoints,

@@ -64,21 +64,19 @@ impl MockDataGen {
     }
 
     pub fn o_orderkey(rows: usize) -> Column {
-        Int64Type::from_data((0..rows).map(|i| 215898241 + i as i64).collect())
+        Int64Type::from_data((0..rows).map(|i| 215898241 + i as i64))
     }
 
     pub fn o_custkey(rows: usize) -> Column {
         let mut rng = rand::thread_rng();
-        Int64Type::from_data((0..rows).map(|_| rng.gen_range(1..15000000)).collect())
+        Int64Type::from_data((0..rows).map(|_| rng.gen_range(1..15000000)))
     }
 
     pub fn o_orderstatus(rows: usize) -> Column {
         let mut rng = rand::thread_rng();
         let statuses = ["O", "F", "P"];
         StringType::from_data(
-            (0..rows)
-                .map(|_| statuses[rng.gen_range(0..statuses.len())].to_string())
-                .collect(),
+            (0..rows).map(|_| statuses[rng.gen_range(0..statuses.len())].to_string()),
         )
     }
 
@@ -120,22 +118,16 @@ impl MockDataGen {
         let mut rng = rand::thread_rng();
         let priorities = ["1-URGENT", "2-HIGH", "3-MEDIUM", "4-NOT SPECIFIED", "5-LOW"];
         StringType::from_data(
-            (0..rows)
-                .map(|_| priorities[rng.gen_range(0..priorities.len())].to_string())
-                .collect(),
+            (0..rows).map(|_| priorities[rng.gen_range(0..priorities.len())].to_string()),
         )
     }
 
     pub fn o_clerk(rows: usize) -> Column {
         let mut rng = rand::thread_rng();
-        StringType::from_data(
-            (0..rows)
-                .map(|_| {
-                    let clerk_id = rng.gen_range(1..1000000);
-                    format!("Clerk#{:09}", clerk_id)
-                })
-                .collect(),
-        )
+        StringType::from_data((0..rows).map(|_| {
+            let clerk_id = rng.gen_range(1..1000000);
+            format!("Clerk#{:09}", clerk_id)
+        }))
     }
 
     pub fn o_shippriority(rows: usize) -> Column {
@@ -172,17 +164,13 @@ impl MockDataGen {
             "few",
         ];
 
-        StringType::from_data(
-            (0..rows)
-                .map(|_| {
-                    let num_words = rng.gen_range(3..8);
-                    let words: Vec<&str> = (0..num_words)
-                        .map(|_| comment_parts[rng.gen_range(0..comment_parts.len())])
-                        .collect();
-                    words.join(" ")
-                })
-                .collect(),
-        )
+        StringType::from_data((0..rows).map(|_| {
+            let num_words = rng.gen_range(3..8);
+            let words: Vec<&str> = (0..num_words)
+                .map(|_| comment_parts[rng.gen_range(0..comment_parts.len())])
+                .collect();
+            words.join(" ")
+        }))
     }
 }
 

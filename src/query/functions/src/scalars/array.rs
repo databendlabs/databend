@@ -125,6 +125,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("length", &["array_length", "array_size"]);
     registry.register_aliases("slice", &["array_slice"]);
     registry.register_aliases("range", &["array_generate_range"]);
+    registry.register_aliases("array_concat", &["array_cat"]);
 
     register_array_aggr(registry);
 
@@ -329,7 +330,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         _,
     >(
         "range",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<
             NumberType<i64>,
             NumberType<i64>,
@@ -347,7 +348,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         _,
     >(
         "range",
-        |_, _, _, _| FunctionDomain::Full,
+        |_, _, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_3_arg::<
             NumberType<i64>,
             NumberType<i64>,

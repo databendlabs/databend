@@ -35,9 +35,10 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline::core::SourcePipeBuilder;
 use log::info;
 
-use super::block_format::FuseParquetBlockFormat;
+use super::condition_cache;
 use super::read_block_context::ReadBlockContext;
 use super::read_data_transform::ReadDataTransform;
+use super::two_phase_rf::TwoPhaseRfGate;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::fuse_part::FuseBlockPartInfo;
@@ -146,36 +147,40 @@ pub(crate) fn build_fuse_read_transform_pipeline(
 ) -> Result<()> {
     pipeline.try_resize(max_io_requests)?;
 
-    let block_format = match storage_format {
-        FuseStorageFormat::Parquet => FuseParquetBlockFormat::create(),
-        FuseStorageFormat::Unsupported => {
-            return Err(crate::unsupported_storage_format_error());
-        }
-    };
+    if matches!(storage_format, FuseStorageFormat::Unsupported) {
+        return Err(crate::unsupported_storage_format_error());
+    }
 
     let read_block_context = ReadBlockContext::create(
         ctx.clone(),
         storage_format,
         block_reader.read_context(),
-        block_format,
         virtual_reader.clone(),
     )?;
-    let prewhere_info = plan
-        .push_downs
+    // Freeze the bound once: lookup, evaluation and insertion must agree even
+    // as the runtime filter tightens. Statistics only prove the original filter.
+    let condition_cache = condition_cache::enabled(ctx.as_ref(), plan)?;
+    let bounded = if condition_cache && virtual_reader.is_none() {
+        condition_cache::bounded_prewhere(ctx.as_ref(), plan, &block_reader.original_schema)
+    } else {
+        None
+    };
+    let prewhere_info = bounded
         .as_ref()
-        .and_then(|push_downs| push_downs.prewhere.as_ref());
+        .or_else(|| plan.push_downs.as_ref()?.prewhere.as_ref());
     // The output columns, read where the prewhere filter is true for every row. Virtual columns
     // are read apart from the block, see `DeserializeDataTransform`.
     let all_true_read_block_context = match prewhere_info {
-        Some(prewhere_info) if virtual_reader.is_none() => Some(ReadBlockContext::create(
-            ctx.clone(),
-            storage_format,
-            block_reader
-                .change_projection(prewhere_info.output_columns.clone())?
-                .read_context(),
-            FuseParquetBlockFormat::create(),
-            virtual_reader.clone(),
-        )?),
+        Some(prewhere_info) if virtual_reader.is_none() && bounded.is_none() => {
+            Some(ReadBlockContext::create(
+                ctx.clone(),
+                storage_format,
+                block_reader
+                    .change_projection(prewhere_info.output_columns.clone())?
+                    .read_context(),
+                virtual_reader.clone(),
+            )?)
+        }
         _ => None,
     };
 
@@ -191,7 +196,6 @@ pub(crate) fn build_fuse_read_transform_pipeline(
         && block_reader.schema().fields().is_empty()
         && plan.block_meta_options.query_internal_columns
         && !plan.block_meta_options.update_stream_columns
-        && !plan.block_meta_options.reserve_block_index
         && ctx.get_settings().get_enable_top_n()?
     {
         plan.push_downs
@@ -200,6 +204,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
     } else {
         None
     };
+    let two_phase_rf_gate = Arc::new(TwoPhaseRfGate::default());
     pipeline.add_transform(|input, output| {
         ReadDataTransform::create(
             plan.scan_id,
@@ -209,8 +214,10 @@ pub(crate) fn build_fuse_read_transform_pipeline(
             block_reader.clone(),
             read_block_context.clone(),
             all_true_read_block_context.clone(),
+            two_phase_rf_gate.clone(),
             record_partitions,
             prewhere_info,
+            condition_cache,
             outputs_columns,
             input,
             output,
@@ -239,6 +246,7 @@ pub(crate) fn build_fuse_read_transform_pipeline(
                     ctx.clone(),
                     block_reader.clone(),
                     plan,
+                    bounded.clone(),
                     transform_input,
                     transform_output,
                     virtual_reader.clone(),

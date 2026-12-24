@@ -23,7 +23,9 @@ use databend_common_catalog::table::TableStatistics;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Scalar;
 use databend_common_expression::stat_distribution::StatCardinality;
+use databend_common_expression::types::DataType;
 use databend_common_statistics::Histogram;
 use databend_storages_common_table_meta::meta::ColumnCountMinSketch;
 use databend_storages_common_table_meta::meta::ColumnTopN;
@@ -67,6 +69,10 @@ pub struct ScanColumnStatistics {
     /// Domain unit for lazy synthesis; Datum no longer carries the logical type.
     /// Sampled histograms do not use this construction input.
     pub histogram_spacing_unit: f64,
+    /// The exact sum of the non-NULL values of the column over all the rows of
+    /// the table, typed as `sum` returns it without the Nullable wrapper. Only a
+    /// scan that reads every row, unfiltered, may use it.
+    pub sum: Option<Scalar>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +88,9 @@ pub struct Statistics {
     /// rows they summarize. Only a hint for heuristics, see
     /// `ColumnStatisticsProvider::approx_top_n`.
     pub approx_top_n: HashMap<Symbol, (ColumnTopN, u64)>,
+    pub column_data_types: HashMap<Symbol, DataType>,
+    pub virtual_columns: ColumnSet,
+    pub total_table_columns: usize,
 }
 
 impl Statistics {
@@ -169,6 +178,19 @@ impl Scan {
             .filter(|(col, _)| columns.contains(*col))
             .map(|(col, top_n)| (*col, top_n.clone()))
             .collect();
+        let column_data_types = self
+            .statistics
+            .column_data_types
+            .iter()
+            .filter(|(col, _)| columns.contains(*col))
+            .map(|(col, data_type)| (*col, data_type.clone()))
+            .collect();
+        let virtual_columns = self
+            .statistics
+            .virtual_columns
+            .intersection(&columns)
+            .copied()
+            .collect();
 
         Scan {
             table_index: self.table_index,
@@ -184,6 +206,9 @@ impl Scan {
                 top_n,
                 count_min_sketch,
                 approx_top_n,
+                column_data_types,
+                virtual_columns,
+                total_table_columns: self.statistics.total_table_columns,
             }),
             prewhere,
             change_type: self.change_type.clone(),
@@ -520,6 +545,7 @@ mod tests {
                             histogram_spacing_unit: Statistics::histogram_spacing_unit(
                                 &DataType::Timestamp,
                             ),
+                            sum: None,
                         }),
                     ),
                     (
@@ -529,6 +555,7 @@ mod tests {
                             histogram_spacing_unit: Statistics::histogram_spacing_unit(
                                 &DataType::TimestampTz.wrap_nullable(),
                             ),
+                            sum: None,
                         }),
                     ),
                     (Symbol::new(3), None),
@@ -686,6 +713,7 @@ mod tests {
                     Some(ScanColumnStatistics {
                         basic,
                         histogram_spacing_unit: 1.0,
+                        sum: None,
                     }),
                 )]
                 .into_iter()

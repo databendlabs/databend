@@ -18,6 +18,7 @@ use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
 use databend_common_column::buffer::Buffer;
 use databend_common_column::types::Index;
+use databend_common_exception::Result;
 
 use crate::BlockEntry;
 use crate::Column;
@@ -120,10 +121,8 @@ impl PendingColumn {
                 data_type: pending_type,
                 rows: pending_rows,
                 ..
-            } if pending == scalar
-                && pending_type == data_type
-                // SQL equality alone cannot prove that presentation offsets are identical.
-                && !data_type.contains_timestamp_tz() =>
+            } if pending_type == data_type
+                && pending.as_ref().same_stored_value(&scalar.as_ref()) =>
             {
                 *pending_rows += rows;
                 true
@@ -247,8 +246,8 @@ type ConstSize = Option<(Scalar, DataType, ExpandedSize)>;
 
 fn cached_const_size(cache: &mut ConstSize, scalar: &Scalar, data_type: &DataType) -> ExpandedSize {
     if let Some((s, t, size)) = cache.as_ref()
-        && s == scalar
         && t == data_type
+        && s.as_ref().same_stored_value(&scalar.as_ref())
     {
         return *size;
     }
@@ -318,10 +317,13 @@ impl BlockPartitionStream {
         indices: Vec<u64>,
         block: DataBlock,
         out_ready: bool,
-    ) -> Vec<(usize, DataBlock)> {
+    ) -> Result<Vec<(usize, DataBlock)>> {
         if block.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
+
+        let scatter_indices =
+            DataBlock::divide_indices_by_scatter_size(&indices, self.scatter_size)?;
 
         if !self.initialize {
             self.initialize = true;
@@ -343,9 +345,6 @@ impl BlockPartitionStream {
             }
             self.const_sizes = vec![None; block.num_columns()];
         }
-
-        let scatter_indices =
-            DataBlock::divide_indices_by_scatter_size(&indices, self.scatter_size);
 
         for (partition_id, indices) in scatter_indices.iter().enumerate() {
             self.partitions[partition_id].num_rows += indices.len();
@@ -386,7 +385,7 @@ impl BlockPartitionStream {
         }
 
         if !out_ready {
-            return vec![];
+            return Ok(vec![]);
         }
 
         let mut ready_blocks = Vec::with_capacity(self.partitions.len());
@@ -398,7 +397,7 @@ impl BlockPartitionStream {
             }
         }
 
-        ready_blocks
+        Ok(ready_blocks)
     }
 
     /// Bytes buffered in all partitions, with pending constants counted as if

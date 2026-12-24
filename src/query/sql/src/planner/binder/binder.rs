@@ -43,6 +43,7 @@ use databend_common_meta_app::schema::MVInfo;
 use databend_storages_common_table_meta::table::is_stream_name;
 
 use super::Any;
+use crate::AstPool;
 use crate::BindContext;
 use crate::ColumnBinding;
 use crate::DefinitionScope;
@@ -56,6 +57,7 @@ use crate::binder::bind_query::ExpressionScanContext;
 use crate::binder::parse_file_format;
 use crate::binder::show::get_show_options;
 use crate::binder::util::illegal_ident_name;
+use crate::binder::util::normalize_mysql_catalog_database_pair;
 use crate::normalize_identifier;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::ScanRequiredColumns;
@@ -91,6 +93,9 @@ pub(crate) type MVSourceBindings = HashMap<(String, u64), Arc<Vec<MVInfo>>>;
 /// - Build `Metadata`
 #[derive(Clone)]
 pub struct Binder {
+    /// The pool of the statement, which owns the ASTs built while binding it.
+    /// The binders of a statement share it, see `with_ast_pool`.
+    pub(crate) ast_pool: AstPool,
     pub ctx: Arc<dyn TableContext>,
     pub dialect: Dialect,
     pub catalogs: Arc<CatalogManager>,
@@ -114,7 +119,54 @@ pub struct Binder {
 
     pub enable_materialized_view_rewrite: bool,
 
+    /// The statement maintains the stored data for another statement that holds the table
+    /// lock, such as the UPDATE that fills the existing rows after ADD COLUMN: a mutation
+    /// reads every stored row, not only those a row access policy shows, and acquires no
+    /// table lock of its own.
+    pub(crate) maintains_stored_data: bool,
+
     pub subquery_executor: Option<Arc<dyn QueryExecutor>>,
+}
+
+/// Rejects `unquoted_ident_case_sensitive = 1` with `quoted_ident_case_sensitive = 0`.
+///
+/// In that combination a quoted identifier is matched less strictly than an unquoted
+/// one: `DIV` names `DIV`, but `"DIV"` names `div`. No other database works this way,
+/// and SQL text that code writes from resolved names cannot always be read back as the
+/// same names, so the combination is not supported. Statements that inspect or change
+/// settings still run, so that a session can leave the combination.
+pub(crate) fn check_supported_ident_case_settings(
+    ctx: &dyn TableContext,
+    stmt: &Statement,
+) -> Result<()> {
+    if is_settings_statement(stmt) {
+        return Ok(());
+    }
+    let settings = ctx.get_settings();
+    if settings.get_unquoted_ident_case_sensitive()?
+        && !settings.get_quoted_ident_case_sensitive()?
+        && !settings.get_allow_unsupported_ident_case_settings()?
+    {
+        return Err(ErrorCode::InvalidArgument(
+            "unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0 is not \
+             supported: a quoted identifier would be matched less strictly than an unquoted \
+             one. Migrate by hand: choose a supported combination of these settings, and \
+             rename the objects that cannot be named with it. Setting \
+             allow_unsupported_ident_case_settings = 1 skips this check, but the behavior is \
+             then undefined, with no guarantee across versions.",
+        ));
+    }
+    Ok(())
+}
+
+fn is_settings_statement(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::SetStmt { .. }
+        | Statement::UnSetStmt { .. }
+        | Statement::ShowSettings { .. } => true,
+        Statement::StatementWithSettings { stmt, .. } => is_settings_statement(stmt),
+        _ => false,
+    }
 }
 
 impl Binder {
@@ -134,6 +186,7 @@ impl Binder {
             .get_enable_materialized_view_rewrite()
             .unwrap_or(true);
         Binder {
+            ast_pool: AstPool::new(),
             ctx,
             dialect,
             catalogs,
@@ -146,8 +199,16 @@ impl Binder {
             definition_scope: DefinitionScope::session(),
             enable_result_cache,
             enable_materialized_view_rewrite,
+            maintains_stored_data: false,
             subquery_executor: None,
         }
+    }
+
+    /// Share `ast_pool`, the pool of the statement that this binder binds a
+    /// part of, such as a subquery.
+    pub(crate) fn with_ast_pool(mut self, ast_pool: AstPool) -> Self {
+        self.ast_pool = ast_pool;
+        self
     }
 
     pub fn with_definition_scope(mut self, scope: DefinitionScope) -> Self {
@@ -171,6 +232,11 @@ impl Binder {
         self
     }
 
+    pub(crate) fn maintaining_stored_data(mut self) -> Self {
+        self.maintains_stored_data = true;
+        self
+    }
+
     pub(crate) fn with_pre_resolved_mv_bindings(mut self, bindings: MVSourceBindings) -> Self {
         self.pre_resolved_mv_bindings = bindings;
         self
@@ -187,6 +253,7 @@ impl Binder {
     #[async_backtrace::framed]
     #[fastrace::trace]
     pub async fn bind(mut self, stmt: &Statement) -> Result<Plan> {
+        check_supported_ident_case_settings(self.ctx.as_ref(), stmt)?;
         let start = Instant::now();
         self.ctx
             .set_status_info("[SQL-BINDER] Binding SQL statement");
@@ -377,14 +444,6 @@ impl Binder {
             }
             Statement::AnalyzeTable(stmt) => self.bind_analyze_table(stmt).await?,
             Statement::ExistsTable(stmt) => self.bind_exists_table(stmt).await?,
-            // Dictionaries
-            Statement::CreateDictionary(stmt) => self.bind_create_dictionary(stmt).await?,
-            Statement::DropDictionary(stmt) => self.bind_drop_dictionary(stmt).await?,
-            Statement::ShowCreateDictionary(stmt) => self.bind_show_create_dictionary(stmt).await?,
-            Statement::ShowDictionaries(stmt) => {
-                self.bind_show_dictionaries(bind_context, stmt).await?
-            }
-            Statement::RenameDictionary(stmt) => self.bind_rename_dictionary(stmt).await?,
             // Views
             Statement::CreateView(stmt) => self.bind_create_view(stmt).await?,
             Statement::AlterView(stmt) => self.bind_alter_view(stmt).await?,
@@ -428,6 +487,9 @@ impl Binder {
             Statement::ShowVirtualColumns(stmt) => {
                 self.bind_show_virtual_columns(bind_context, stmt).await?
             }
+
+            // Stored Columns
+            Statement::RefreshStoredColumn(stmt) => self.bind_refresh_stored_column(stmt).await?,
 
             // Users
             Statement::CreateUser(stmt) => self.bind_create_user(stmt).await?,
@@ -1009,38 +1071,6 @@ impl Binder {
             .build()
     }
 
-    /// Normalize MySQL-style catalog and database identifiers.
-    ///
-    /// This handles the special case where MySQL clients may emit `db`.``.`table`,
-    /// where the empty middle segment should be treated as the absence of a catalog,
-    /// and the first segment should be interpreted as the database name.
-    ///
-    /// Returns: (Option<catalog_name>, Option<database_name>)
-    /// - Empty string identifiers are filtered out (treated as None)
-    /// - If database is None but catalog is Some, catalog is promoted to database
-    pub(crate) fn normalize_mysql_catalog_database_pair(
-        &self,
-        catalog: &Option<Identifier>,
-        database: &Option<Identifier>,
-    ) -> (Option<String>, Option<String>) {
-        // Normalize and filter out empty strings
-        let mut catalog_name = catalog
-            .as_ref()
-            .map(|ident| self.normalize_identifier(ident).name)
-            .filter(|name| !name.is_empty());
-        let mut database_name = database
-            .as_ref()
-            .map(|ident| self.normalize_identifier(ident).name)
-            .filter(|name| !name.is_empty());
-
-        // Handle MySQL's `db`.``.`table` syntax by promoting catalog to database
-        if database_name.is_none() && catalog_name.is_some() {
-            database_name = catalog_name.take();
-        }
-
-        (catalog_name, database_name)
-    }
-
     /// Normalize [[<catalog>].<database>].<object>
     /// object like table, view ...
     pub fn normalize_object_identifier_triple(
@@ -1050,7 +1080,7 @@ impl Binder {
         object: &Identifier,
     ) -> (String, String, String) {
         let (catalog_name, database_name) =
-            self.normalize_mysql_catalog_database_pair(catalog, database);
+            normalize_mysql_catalog_database_pair(&self.name_resolution_ctx, catalog, database);
 
         let catalog_name = catalog_name.unwrap_or_else(|| self.ctx.get_current_catalog());
         let database_name = database_name.unwrap_or_else(|| self.ctx.get_current_database());

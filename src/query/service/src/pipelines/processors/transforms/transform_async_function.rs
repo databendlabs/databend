@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -22,7 +21,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::table_context::TableContext;
@@ -58,15 +56,14 @@ use databend_common_sql::binder::parse_stage_location;
 use databend_common_sql::binder::parse_stage_name;
 use databend_common_sql::binder::validate_stage_path_traversal_policy;
 use databend_common_storage::init_stage_operator;
+use databend_common_storage::is_history_log_stage;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
-use log::LevelFilter;
 use opendal::Operator;
 use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
 
-use crate::pipelines::processors::transforms::transform_dictionary::DictionaryOperator;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextAuthorization;
 use crate::sessions::TableContextSettings;
@@ -241,9 +238,7 @@ impl ReadFileContext {
     }
 
     fn apply_credential_chain(stage_info: &mut StageInfo) {
-        if ThreadTracker::capture_log_settings()
-            .is_some_and(|settings| settings.level == LevelFilter::Off)
-        {
+        if is_history_log_stage(stage_info) {
             stage_info.allow_credential_chain = true;
         }
     }
@@ -337,9 +332,7 @@ impl ReadFileContext {
                 .await?
         };
 
-        if ThreadTracker::capture_log_settings()
-            .is_some_and(|settings| settings.level == LevelFilter::Off)
-        {
+        if is_history_log_stage(&stage_info) {
             stage_info.allow_credential_chain = true;
         }
 
@@ -687,8 +680,6 @@ impl ReadFileContext {
 
 pub struct TransformAsyncFunction {
     ctx: Arc<QueryContext>,
-    // key is the index of async_func_desc
-    pub(crate) operators: BTreeMap<usize, Arc<DictionaryOperator>>,
     async_func_descs: Vec<AsyncFunctionDesc>,
     // Pipeline-level state aligned with async_func_descs.
     pub(crate) async_func_states: AsyncFunctionStates,
@@ -700,7 +691,6 @@ impl TransformAsyncFunction {
     pub(crate) fn new(
         ctx: Arc<QueryContext>,
         async_func_descs: Vec<AsyncFunctionDesc>,
-        operators: BTreeMap<usize, Arc<DictionaryOperator>>,
         async_func_states: AsyncFunctionStates,
     ) -> Result<Self> {
         let read_file_ctx = if async_func_descs
@@ -714,7 +704,6 @@ impl TransformAsyncFunction {
         Ok(Self {
             ctx,
             async_func_descs,
-            operators,
             async_func_states,
             read_file_ctx,
         })
@@ -733,9 +722,7 @@ impl TransformAsyncFunction {
                 AsyncFunctionArgument::Sleep => {
                     AsyncFunctionState::Sleep(Arc::new(OnceCell::new()))
                 }
-                AsyncFunctionArgument::DictGetFunction(_) | AsyncFunctionArgument::ReadFile(_) => {
-                    AsyncFunctionState::Stateless
-                }
+                AsyncFunctionArgument::ReadFile(_) => AsyncFunctionState::Stateless,
             })
             .collect()
     }
@@ -1006,16 +993,6 @@ impl AsyncTransform for TransformAsyncFunction {
                             key: key.clone(),
                             expr: expr.clone(),
                         },
-                    )
-                    .await?;
-                }
-                AsyncFunctionArgument::DictGetFunction(dict_arg) => {
-                    self.transform_dict_get(
-                        i,
-                        &mut data_block,
-                        dict_arg,
-                        &async_func_desc.arg_indices,
-                        &async_func_desc.data_type,
                     )
                     .await?;
                 }

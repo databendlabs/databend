@@ -107,6 +107,8 @@ struct GcRootSnapshotCtx {
     protected_segments: HashSet<Location>,
     /// Segment zone map files referenced by the gc root or by tagged snapshots.
     protected_segment_zone_maps: HashSet<String>,
+    /// Table snapshot statistics files referenced by protected snapshots, clones, or tags.
+    protected_table_statistics: HashSet<String>,
     snapshots_to_gc: Vec<String>,
 }
 
@@ -137,6 +139,7 @@ pub async fn do_vacuum2(
         gc_root_meta_ts,
         protected_segments,
         protected_segment_zone_maps,
+        protected_table_statistics,
         snapshots_to_gc,
     }) = vacuum_base_snapshot_phase(fuse_table, &ctx, respect_flash_back).await?
     else {
@@ -147,16 +150,36 @@ pub async fn do_vacuum2(
     let table_info = fuse_table.get_table_info();
 
     let start = std::time::Instant::now();
-    let segments_before_gc_root = fuse_table
-        .list_files_until_timestamp(
-            fuse_table
-                .meta_location_generator()
-                .segment_location_prefix(),
+    let target_segment_prefix = fuse_table
+        .meta_location_generator()
+        .segment_location_prefix();
+    let segment_zone_map_prefix = fuse_table
+        .meta_location_generator()
+        .segment_zone_map_location_prefix();
+    let table_statistics_prefix = fuse_table
+        .meta_location_generator()
+        .snapshot_statistics_location_prefix();
+    let (segment_entries, segment_zone_map_entries, table_statistics_entries) = futures_util::try_join!(
+        fuse_table.list_files_until_timestamp(
+            target_segment_prefix,
             gc_root_timestamp,
             false,
             Some(gc_root_meta_ts),
-        )
-        .await?
+        ),
+        fuse_table.list_files_until_timestamp(
+            segment_zone_map_prefix,
+            gc_root_timestamp,
+            false,
+            Some(gc_root_meta_ts),
+        ),
+        fuse_table.list_files_until_timestamp(
+            table_statistics_prefix,
+            gc_root_timestamp,
+            false,
+            Some(gc_root_meta_ts),
+        ),
+    )?;
+    let segments_before_gc_root = segment_entries
         .into_iter()
         .map(|v| v.path().to_owned())
         .collect::<Vec<_>>();
@@ -165,15 +188,12 @@ pub async fn do_vacuum2(
         "Listed segments before gc_root for table {}, elapsed: {:?}, segment_dir: {:?}, gc_root_timestamp: {:?}, segments: {:?}",
         table_info.desc,
         start.elapsed(),
-        fuse_table.meta_location_generator().segment_location_prefix(),
+        target_segment_prefix,
         gc_root_timestamp,
         slice_summary(&segments_before_gc_root)
     ));
 
     let start = std::time::Instant::now();
-    let target_segment_prefix = fuse_table
-        .meta_location_generator()
-        .segment_location_prefix();
     let protected_seg_paths = protected_segments
         .iter()
         .map(|(path, _)| path)
@@ -199,14 +219,8 @@ pub async fn do_vacuum2(
     // prefix) and referenced only by snapshots, so the same selection applies:
     // everything before the gc root that no protected snapshot points to.
     let start = std::time::Instant::now();
-    let prefix = fuse_table
-        .meta_location_generator()
-        .segment_zone_map_location_prefix();
     let mut segment_zone_maps_to_gc = Vec::new();
-    for entry in fuse_table
-        .list_files_until_timestamp(prefix, gc_root_timestamp, false, Some(gc_root_meta_ts))
-        .await?
-    {
+    for entry in segment_zone_map_entries {
         if !protected_segment_zone_maps.contains(entry.path()) {
             segment_zone_maps_to_gc.push(entry.path().to_owned());
         }
@@ -216,6 +230,20 @@ pub async fn do_vacuum2(
         table_info.desc,
         start.elapsed(),
         slice_summary(&segment_zone_maps_to_gc)
+    ));
+
+    let start = std::time::Instant::now();
+    let mut table_statistics_to_gc = Vec::new();
+    for entry in table_statistics_entries {
+        if !protected_table_statistics.contains(entry.path()) {
+            table_statistics_to_gc.push(entry.path().to_owned());
+        }
+    }
+    ctx.set_status_info(&format!(
+        "Listed table statistics before gc_root for table {}, elapsed: {:?}, table_statistics_to_gc: {:?}",
+        table_info.desc,
+        start.elapsed(),
+        slice_summary(&table_statistics_to_gc)
     ));
 
     let start = std::time::Instant::now();
@@ -245,6 +273,14 @@ pub async fn do_vacuum2(
         .block_vector_index_prefix();
     // Bundles (`vector_index_metas`) and legacy combined files (`vector_index_location`).
     let mut protected_vector_locations = HashSet::new();
+    let target_spatial_index_prefix = fuse_table
+        .meta_location_generator()
+        .block_spatial_index_prefix();
+    let mut protected_spatial_locations = HashSet::new();
+    let target_virtual_block_prefix = fuse_table
+        .meta_location_generator()
+        .virtual_block_location_prefix();
+    let mut protected_virtual_locations = HashSet::new();
     for (chunk_idx, segment_chunk) in protected_segments
         .chunks(VACUUM2_SEGMENT_READ_CHUNK_SIZE)
         .enumerate()
@@ -298,6 +334,20 @@ pub async fn do_vacuum2(
                         .filter(|meta| meta.location.0.starts_with(target_inverted_index_prefix))
                         .map(|meta| meta.location.0.clone()),
                 );
+                if let Some((path, _)) = block.spatial_index_location.as_ref()
+                    && path.starts_with(target_spatial_index_prefix)
+                {
+                    protected_spatial_locations.insert(path.clone());
+                }
+                if let Some(virtual_block_meta) = block.virtual_block_meta.as_ref() {
+                    let path = virtual_block_meta
+                        .virtual_location
+                        .0
+                        .trim_start_matches('/');
+                    if path.starts_with(target_virtual_block_prefix) {
+                        protected_virtual_locations.insert(path.to_owned());
+                    }
+                }
             }
         }
         ctx.set_status_info(&format!(
@@ -318,54 +368,8 @@ pub async fn do_vacuum2(
         protected_inverted_index_locations.len(),
     ));
 
-    let start = std::time::Instant::now();
-    let removed_inverted_index_v2 = purge_inverted_index_v2_objects(
-        fuse_table.get_operator_ref(),
-        &ctx,
-        target_inverted_index_prefix,
-        &protected_inverted_index_locations,
-        gc_root_timestamp,
-        gc_root_meta_ts,
-    )
-    .await?;
-    ctx.set_status_info(&format!(
-        "Removed unreferenced inverted-index V2 objects for table {}, elapsed: {:?}, removed: {}",
-        table_info.desc,
-        start.elapsed(),
-        removed_inverted_index_v2,
-    ));
-
-    // Column-oriented segments do not carry `vector_index_metas` yet. Never sweep
-    // the namespace based on an incomplete reference set.
-    let start = std::time::Instant::now();
-    let mut removed_vector_index = 0;
-    if !fuse_table.is_column_oriented() {
-        for (prefix, legacy) in [
-            (target_vector_index_prefix, false),
-            (target_legacy_vector_index_prefix, true),
-        ] {
-            removed_vector_index += purge_vector_index_objects(
-                fuse_table.get_operator_ref(),
-                &ctx,
-                prefix,
-                legacy,
-                &protected_vector_locations,
-                gc_root_timestamp,
-                gc_root_meta_ts,
-            )
-            .await?;
-        }
-    }
-    ctx.set_status_info(&format!(
-        "Removed unreferenced vector-index objects for table {}, elapsed: {:?}, removed: {}",
-        table_info.desc,
-        start.elapsed(),
-        removed_vector_index,
-    ));
-
     // User dictionaries are referenced by index definitions in the table meta, not by snapshots:
     // pruning always tokenizes with the dictionary of the current index definition.
-    let start = std::time::Instant::now();
     let protected_dictionaries = table_info
         .meta
         .indexes
@@ -377,20 +381,105 @@ pub async fn do_vacuum2(
                 .cloned()
         })
         .collect::<HashSet<_>>();
-    let removed_dictionaries = purge_inverted_index_dict_objects(
-        fuse_table.get_operator_ref(),
-        &ctx,
-        fuse_table
-            .meta_location_generator()
-            .inverted_index_dict_location_prefix(),
-        &protected_dictionaries,
-        gc_root_timestamp,
-    )
-    .await?;
+
+    // Sweep all disjoint derived-object prefixes concurrently so empty namespaces overlap
+    // into a single object-store LIST round-trip while still completing before segment and
+    // snapshot removal. Column-oriented segments do not carry vector/spatial/virtual-column
+    // block metas yet, so those three namespaces are skipped for column-oriented tables.
+    let start = std::time::Instant::now();
+    let operator = fuse_table.get_operator_ref();
+    let is_column_oriented = fuse_table.is_column_oriented();
+    let target_dict_prefix = fuse_table
+        .meta_location_generator()
+        .inverted_index_dict_location_prefix();
+    let (
+        removed_inverted_index_v2,
+        removed_vector_index,
+        removed_spatial_index,
+        removed_virtual_column,
+        removed_dictionaries,
+    ) = futures_util::try_join!(
+        purge_inverted_index_v2_objects(
+            operator,
+            &ctx,
+            target_inverted_index_prefix,
+            &protected_inverted_index_locations,
+            gc_root_timestamp,
+            gc_root_meta_ts,
+        ),
+        async {
+            if is_column_oriented {
+                Ok(0)
+            } else {
+                let (v2, legacy) = futures_util::try_join!(
+                    purge_vector_index_objects(
+                        operator,
+                        &ctx,
+                        target_vector_index_prefix,
+                        false,
+                        &protected_vector_locations,
+                        gc_root_timestamp,
+                        gc_root_meta_ts,
+                    ),
+                    purge_vector_index_objects(
+                        operator,
+                        &ctx,
+                        target_legacy_vector_index_prefix,
+                        true,
+                        &protected_vector_locations,
+                        gc_root_timestamp,
+                        gc_root_meta_ts,
+                    ),
+                )?;
+                Ok(v2 + legacy)
+            }
+        },
+        async {
+            if is_column_oriented {
+                Ok(0)
+            } else {
+                purge_spatial_index_objects(
+                    operator,
+                    &ctx,
+                    target_spatial_index_prefix,
+                    &protected_spatial_locations,
+                    gc_root_timestamp,
+                    gc_root_meta_ts,
+                )
+                .await
+            }
+        },
+        async {
+            if is_column_oriented {
+                Ok(0)
+            } else {
+                purge_virtual_column_objects(
+                    operator,
+                    &ctx,
+                    target_virtual_block_prefix,
+                    &protected_virtual_locations,
+                    gc_root_timestamp,
+                    gc_root_meta_ts,
+                )
+                .await
+            }
+        },
+        purge_inverted_index_dict_objects(
+            operator,
+            &ctx,
+            target_dict_prefix,
+            &protected_dictionaries,
+            gc_root_timestamp,
+        ),
+    )?;
     ctx.set_status_info(&format!(
-        "Removed unreferenced inverted-index user dictionaries for table {}, elapsed: {:?}, removed: {}",
+        "Removed unreferenced index/virtual-column objects for table {}, elapsed: {:?}, inverted_v2: {}, vector: {}, spatial: {}, virtual_column: {}, dictionaries: {}",
         table_info.desc,
         start.elapsed(),
+        removed_inverted_index_v2,
+        removed_vector_index,
+        removed_spatial_index,
+        removed_virtual_column,
         removed_dictionaries,
     ));
 
@@ -459,6 +548,15 @@ pub async fn do_vacuum2(
     //   resolve potential issues.
     // The disk cache drops them with the delete.
     let snapshot_cache = &FuseCaches::instance().snapshots;
+    if !table_statistics_to_gc.is_empty() {
+        for path in &table_statistics_to_gc {
+            snapshot_cache.evict_stats(path);
+        }
+        file_remover
+            .remove_file_in_batch(&table_statistics_to_gc)
+            .await?;
+    }
+
     for path in snapshots_to_gc.iter() {
         snapshot_cache.evict(path);
     }
@@ -466,10 +564,14 @@ pub async fn do_vacuum2(
 
     let removed_files = removed_inverted_index_v2
         + removed_vector_index
+        + removed_spatial_index
+        + removed_virtual_column
+        + removed_dictionaries
         + block_gc_stats.removed_files
         + stats_to_gc.len()
         + segments_to_gc.len()
         + segment_zone_maps_to_gc.len()
+        + table_statistics_to_gc.len()
         + snapshots_to_gc.len();
     ctx.set_status_info(&format!(
         "Removed files for table {}, elapsed: {:?}, files removed: {}",
@@ -479,6 +581,14 @@ pub async fn do_vacuum2(
     ));
 
     Ok(())
+}
+
+/// UUID v7 object names encode millisecond precision; floor `gc_root_timestamp` to the
+/// same millisecond boundary as `FuseTable::vacuum2_until_prefix` so objects written later
+/// within the same millisecond are never treated as older than `gc_root`.
+fn uuid_v7_cutoff(gc_root_timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(gc_root_timestamp.timestamp_millis())
+        .unwrap_or(gc_root_timestamp)
 }
 
 /// Removes user dictionary objects under `prefix` that no current index definition references.
@@ -492,6 +602,7 @@ async fn purge_inverted_index_dict_objects(
     gc_root_timestamp: DateTime<Utc>,
 ) -> Result<usize> {
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
     let mut lister = operator.lister_with(prefix).recursive(true).await?;
     let mut pending = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
     let mut removed = 0;
@@ -514,7 +625,7 @@ async fn purge_inverted_index_dict_objects(
             continue;
         }
         match try_extract_uuid_v7_timestamp_from_path(entry.path()) {
-            Ok(Some(timestamp)) if timestamp < gc_root_timestamp => {}
+            Ok(Some(timestamp)) if timestamp < uuid_cutoff => {}
             Ok(_) => continue,
             Err(error) => {
                 warn!(
@@ -555,6 +666,7 @@ async fn purge_vector_index_objects(
     gc_root_meta_ts: DateTime<Utc>,
 ) -> Result<usize> {
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
     let mut lister = operator.lister_with(prefix).recursive(true).await?;
     let mut pending = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
     let mut removed = 0;
@@ -570,7 +682,7 @@ async fn purge_vector_index_objects(
         }
         if !legacy {
             match try_extract_uuid_v7_timestamp_from_path(entry.path()) {
-                Ok(Some(timestamp)) if timestamp < gc_root_timestamp => {}
+                Ok(Some(timestamp)) if timestamp < uuid_cutoff => {}
                 Ok(_) => continue,
                 Err(error) => {
                     warn!(
@@ -587,12 +699,177 @@ async fn purge_vector_index_objects(
         }
         pending.push(entry.path().to_string());
         if pending.len() == VACUUM2_BLOCK_DELETE_CHUNK_SIZE {
+            let vector_meta_cache = &FuseCaches::instance().index_metas.vector;
+            for path in &pending {
+                vector_meta_cache.evict(path);
+            }
             file_remover.remove_file_in_batch(&pending).await?;
             removed += pending.len();
             pending.clear();
         }
     }
     if !pending.is_empty() {
+        let vector_meta_cache = &FuseCaches::instance().index_metas.vector;
+        for path in &pending {
+            vector_meta_cache.evict(path);
+        }
+        file_remover.remove_file_in_batch(&pending).await?;
+        removed += pending.len();
+    }
+    Ok(removed)
+}
+
+/// Removes spatial index files under `prefix` not referenced by protected blocks.
+///
+/// New spatial index files (`h{uuid_v7}_v1.parquet`) are candidates when their UUID v7
+/// timestamp precedes the GC root. Legacy files (`{uuid}_v1.parquet`, sorting before `h`)
+/// remain candidates once last modified a full transaction before the GC root.
+async fn purge_spatial_index_objects(
+    operator: &Operator,
+    ctx: &Arc<dyn TableContext>,
+    prefix: &str,
+    protected_locations: &HashSet<String>,
+    gc_root_timestamp: DateTime<Utc>,
+    gc_root_meta_ts: DateTime<Utc>,
+) -> Result<usize> {
+    let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
+    let until = FuseTable::vacuum2_until_prefix(prefix, gc_root_timestamp);
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
+    let mut lister = match operator.lister(prefix).await {
+        Ok(lister) => lister,
+        Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut pending = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
+    let mut removed = 0;
+
+    while let Some(entry) = lister.try_next().await? {
+        if let Err(err) = ctx.check_aborting() {
+            return Err(err.with_context(format!(
+                "aborted while scanning spatial-index objects under {prefix}"
+            )));
+        }
+        if entry.metadata().is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if path >= until.as_str() {
+            break;
+        }
+        if protected_locations.contains(path) {
+            continue;
+        }
+        let last_part = path.rsplit('/').next().unwrap_or_default();
+        if last_part.starts_with(VACUUM2_OBJECT_KEY_PREFIX) {
+            match try_extract_uuid_v7_timestamp_from_path(path) {
+                Ok(Some(timestamp)) if timestamp < uuid_cutoff => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    warn!(
+                        "skip spatial-index object with unparsable UUID during vacuum: path={}, error={}",
+                        path, error
+                    );
+                    continue;
+                }
+            }
+        } else if !is_gc_candidate_segment_block(&entry, operator, gc_root_meta_ts).await? {
+            continue;
+        }
+        pending.push(path.to_string());
+        if pending.len() == VACUUM2_BLOCK_DELETE_CHUNK_SIZE {
+            let spatial_meta_cache = &FuseCaches::instance().index_metas.spatial;
+            for p in &pending {
+                spatial_meta_cache.evict(p);
+            }
+            file_remover.remove_file_in_batch(&pending).await?;
+            removed += pending.len();
+            pending.clear();
+        }
+    }
+    if !pending.is_empty() {
+        let spatial_meta_cache = &FuseCaches::instance().index_metas.spatial;
+        for p in &pending {
+            spatial_meta_cache.evict(p);
+        }
+        file_remover.remove_file_in_batch(&pending).await?;
+        removed += pending.len();
+    }
+    Ok(removed)
+}
+
+/// Removes virtual-column sidecar files under `_vb_v2/` not referenced by protected blocks.
+///
+/// New sidecars (`h{uuid_v7}.parquet`) carry the writer's `segment_block_timestamp` lease and
+/// are candidates once their UUID v7 timestamp precedes the GC root. Legacy non-`h` sidecars
+/// (`{uuid}.parquet`, sorting before `h`) remain candidates once last modified a full
+/// transaction before the GC root.
+async fn purge_virtual_column_objects(
+    operator: &Operator,
+    ctx: &Arc<dyn TableContext>,
+    prefix: &str,
+    protected_locations: &HashSet<String>,
+    gc_root_timestamp: DateTime<Utc>,
+    gc_root_meta_ts: DateTime<Utc>,
+) -> Result<usize> {
+    let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
+    let until = FuseTable::vacuum2_until_prefix(prefix, gc_root_timestamp);
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
+    let mut lister = match operator.lister(prefix).await {
+        Ok(lister) => lister,
+        Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut pending = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
+    let mut removed = 0;
+
+    while let Some(entry) = lister.try_next().await? {
+        if let Err(err) = ctx.check_aborting() {
+            return Err(err.with_context(format!(
+                "aborted while scanning virtual-column objects under {prefix}"
+            )));
+        }
+        if entry.metadata().is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if path >= until.as_str() {
+            break;
+        }
+        if protected_locations.contains(path) {
+            continue;
+        }
+        let last_part = path.rsplit('/').next().unwrap_or_default();
+        if last_part.starts_with(VACUUM2_OBJECT_KEY_PREFIX) {
+            match try_extract_uuid_v7_timestamp_from_path(path) {
+                Ok(Some(timestamp)) if timestamp < uuid_cutoff => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    warn!(
+                        "skip virtual-column sidecar with unparsable UUID during vacuum: path={}, error={}",
+                        path, error
+                    );
+                    continue;
+                }
+            }
+        } else if !is_gc_candidate_segment_block(&entry, operator, gc_root_meta_ts).await? {
+            continue;
+        }
+        pending.push(path.to_string());
+        if pending.len() == VACUUM2_BLOCK_DELETE_CHUNK_SIZE {
+            let virtual_meta_cache = &FuseCaches::instance().index_metas.virtual_column;
+            for p in &pending {
+                virtual_meta_cache.evict(p);
+            }
+            file_remover.remove_file_in_batch(&pending).await?;
+            removed += pending.len();
+            pending.clear();
+        }
+    }
+    if !pending.is_empty() {
+        let virtual_meta_cache = &FuseCaches::instance().index_metas.virtual_column;
+        for p in &pending {
+            virtual_meta_cache.evict(p);
+        }
         file_remover.remove_file_in_batch(&pending).await?;
         removed += pending.len();
     }
@@ -608,6 +885,7 @@ async fn purge_inverted_index_v2_objects(
     gc_root_meta_ts: DateTime<Utc>,
 ) -> Result<usize> {
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
+    let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
     let mut lister = operator.lister_with(prefix).recursive(true).await?;
     let mut pending = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
     let mut removed = 0;
@@ -645,7 +923,7 @@ async fn purge_inverted_index_v2_objects(
                 continue;
             }
         };
-        if object_timestamp >= gc_root_timestamp {
+        if object_timestamp >= uuid_cutoff {
             continue;
         }
         if !is_gc_candidate_segment_block(&entry, operator, gc_root_meta_ts).await? {
@@ -678,56 +956,7 @@ fn block_path_hash(path: &str) -> u128 {
 async fn purge_blocks_before_gc_root(block_gc: &BlockGcContext<'_>) -> Result<BlockGcStats> {
     info!("Listing block files until prefix: {}", block_gc.until);
 
-    match block_gc.dal.info().scheme() {
-        scheme if scheme == opendal::Scheme::Fs.into_static() => {
-            purge_blocks_before_gc_root_fs(block_gc).await
-        }
-        _ => purge_blocks_before_gc_root_object_store_streaming(block_gc).await,
-    }
-}
-
-async fn purge_blocks_before_gc_root_fs(block_gc: &BlockGcContext<'_>) -> Result<BlockGcStats> {
-    let file_remover = TableFiles::create(Arc::clone(block_gc.ctx), block_gc.dal.clone());
-    let blocks_before_gc_root = list_gc_candidate_paths_until_prefix_fs(
-        block_gc.dal,
-        block_gc.block_location_prefix,
-        &block_gc.until,
-        block_gc.gc_root_meta_ts,
-    )
-    .await?;
-    let scanned_blocks = blocks_before_gc_root.len();
-    block_gc.ctx.set_status_info(&format!(
-        "Listed block paths before gc_root for table {}, elapsed: {:?}, block_location_prefix: {:?}, gc_root_timestamp: {:?}, blocks: {:?}",
-        block_gc.table_desc,
-        block_gc.start.elapsed(),
-        block_gc.block_location_prefix,
-        block_gc.gc_root_timestamp,
-        slice_summary(&blocks_before_gc_root)
-    ));
-
-    let mut stats = BlockGcStats {
-        scanned_blocks,
-        removed_blocks: 0,
-        removed_files: 0,
-    };
-    let mut block_chunk = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
-    for block_path in blocks_before_gc_root {
-        if !block_gc
-            .gc_root_blocks
-            .contains(&block_path_hash(&block_path))
-        {
-            block_chunk.push(block_path);
-            if block_chunk.len() == VACUUM2_BLOCK_DELETE_CHUNK_SIZE {
-                purge_block_chunk(&file_remover, block_gc, &block_chunk, &mut stats).await?;
-                block_chunk.clear();
-            }
-        }
-    }
-    if !block_chunk.is_empty() {
-        purge_block_chunk(&file_remover, block_gc, &block_chunk, &mut stats).await?;
-    }
-
-    Ok(stats)
+    purge_blocks_before_gc_root_object_store_streaming(block_gc).await
 }
 
 async fn purge_blocks_before_gc_root_object_store_streaming(
@@ -779,34 +1008,6 @@ async fn purge_blocks_before_gc_root_object_store_streaming(
     }
 
     Ok(stats)
-}
-
-async fn list_gc_candidate_paths_until_prefix_fs(
-    dal: &Operator,
-    path: &str,
-    until: &str,
-    gc_root_meta_ts: DateTime<Utc>,
-) -> Result<Vec<String>> {
-    let mut lister = dal.lister(path).await?;
-    let mut entries = Vec::new();
-    while let Some(item) = lister.try_next().await? {
-        if item.metadata().is_file() {
-            entries.push(item);
-        }
-    }
-    entries.sort_by(|l, r| l.path().cmp(r.path()));
-
-    let mut res = Vec::new();
-    for entry in entries {
-        if entry.path() >= until {
-            info!("entry path: {} >= until: {}", entry.path(), until);
-            break;
-        }
-        if is_gc_candidate_segment_block(&entry, dal, gc_root_meta_ts).await? {
-            res.push(entry.path().to_owned());
-        }
-    }
-    Ok(res)
 }
 
 async fn purge_block_chunk(
@@ -943,6 +1144,7 @@ async fn vacuum_base_snapshot_phase(
             .segment_zone_map_path()
             .map(str::to_string),
     );
+    let mut protected_table_statistics = selection.protected_table_statistics;
     let mut updates = std::mem::take(&mut mark.lvt_updates);
     // Validate the owner's original fence too: FLASHBACK can change its head while descendants
     // are being marked. Existing clone bindings always use this one LVT publication protocol.
@@ -974,12 +1176,14 @@ async fn vacuum_base_snapshot_phase(
     {
         return Ok(None);
     }
+    protected_table_statistics.extend(mark.protected_table_statistics);
     fuse_table
-        .extend_clone_descendant_tag_segments(
+        .extend_clone_descendant_tag_references(
             &catalog,
             &mark.descendant_ids,
             concurrency,
             &mut protected_segments,
+            &mut protected_table_statistics,
             ctx.cache_policy(),
         )
         .await?;
@@ -990,6 +1194,7 @@ async fn vacuum_base_snapshot_phase(
             &mut selection.snapshots_to_gc,
             &mut protected_segments,
             &mut protected_segment_zone_maps,
+            &mut protected_table_statistics,
             ctx.cache_policy(),
         )
         .await?;
@@ -1004,6 +1209,7 @@ async fn vacuum_base_snapshot_phase(
         gc_root_meta_ts: selection.gc_root_meta_ts,
         protected_segments,
         protected_segment_zone_maps,
+        protected_table_statistics,
         snapshots_to_gc: selection.snapshots_to_gc,
     }))
 }
@@ -1033,8 +1239,6 @@ mod tests {
     }
 
     mod memory {
-        use opendal::Scheme;
-
         use super::*;
 
         #[tokio::test(flavor = "multi_thread")]
@@ -1146,6 +1350,396 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread")]
+        async fn sub_millisecond_gc_root_preserves_same_ms_recursive_index_objects()
+        -> anyhow::Result<()> {
+            let fixture = TestFixture::setup_with_custom(EESetup::new()).await?;
+            let query_ctx = fixture.new_query_ctx().await?;
+            let ctx: Arc<dyn TableContext> = query_ctx;
+            let dal = Operator::new(Memory::default())?.finish();
+
+            let base_ms = Utc
+                .with_ymd_and_hms(2025, 1, 2, 0, 0, 0)
+                .single()
+                .expect("valid base timestamp");
+            let sub_ms_gc_root = base_ms + chrono::Duration::microseconds(500);
+            let old_uuid = databend_storages_common_table_meta::meta::uuid_from_date_time(
+                base_ms - chrono::Duration::milliseconds(1),
+            );
+            let same_ms_uuid = databend_storages_common_table_meta::meta::uuid_from_date_time(
+                base_ms + chrono::Duration::microseconds(900),
+            );
+
+            let inv_prefix = "1/2/_i_i_v2/";
+            let inv_old = format!("{inv_prefix}v1/h{}.index", old_uuid.simple());
+            let inv_same_ms = format!("{inv_prefix}v1/h{}.index", same_ms_uuid.simple());
+
+            let vec_prefix = "1/2/_i_v_v2/";
+            let vec_old = format!("{vec_prefix}v1/h{}.index", old_uuid.simple());
+            let vec_same_ms = format!("{vec_prefix}v1/h{}.index", same_ms_uuid.simple());
+
+            let dict_prefix = "1/2/_i_i_d/";
+            let dict_old = format!("{dict_prefix}h{}.csv", old_uuid.simple());
+            let dict_same_ms = format!("{dict_prefix}h{}.csv", same_ms_uuid.simple());
+
+            for path in [
+                &inv_old,
+                &inv_same_ms,
+                &vec_old,
+                &vec_same_ms,
+                &dict_old,
+                &dict_same_ms,
+            ] {
+                dal.write(path, vec![1]).await?;
+            }
+
+            let empty = HashSet::new();
+            let future_meta_ts = Utc::now() + chrono::Duration::days(4);
+            assert_eq!(
+                purge_inverted_index_v2_objects(
+                    &dal,
+                    &ctx,
+                    inv_prefix,
+                    &empty,
+                    sub_ms_gc_root,
+                    future_meta_ts,
+                )
+                .await?,
+                1
+            );
+            assert_eq!(
+                purge_vector_index_objects(
+                    &dal,
+                    &ctx,
+                    vec_prefix,
+                    false,
+                    &empty,
+                    sub_ms_gc_root,
+                    future_meta_ts,
+                )
+                .await?,
+                1
+            );
+            assert_eq!(
+                purge_inverted_index_dict_objects(&dal, &ctx, dict_prefix, &empty, sub_ms_gc_root)
+                    .await?,
+                1
+            );
+
+            for removed in [&inv_old, &vec_old, &dict_old] {
+                assert!(!dal.exists(removed).await?, "expected {removed} removed");
+            }
+            for preserved in [&inv_same_ms, &vec_same_ms, &dict_same_ms] {
+                assert!(
+                    dal.exists(preserved).await?,
+                    "expected same-ms {preserved} preserved"
+                );
+            }
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn spatial_index_gc_keeps_protected_and_recent_objects() -> anyhow::Result<()> {
+            const PREFIX: &str = "1/2/_i_s/";
+
+            let fixture = TestFixture::setup_with_custom(EESetup::new()).await?;
+            let query_ctx = fixture.new_query_ctx().await?;
+            let ctx: Arc<dyn TableContext> = query_ctx;
+            let dal = Operator::new(Memory::default())?.finish();
+
+            let gc_root_timestamp = Utc
+                .with_ymd_and_hms(2025, 1, 2, 0, 0, 0)
+                .single()
+                .expect("valid gc-root timestamp");
+            let mk_h_path = |ts| {
+                let uuid = databend_storages_common_table_meta::meta::uuid_from_date_time(ts);
+                format!("{PREFIX}h{}_v1.parquet", uuid.simple())
+            };
+
+            let protected = mk_h_path(gc_root_timestamp - chrono::Duration::minutes(2));
+            let orphan = mk_h_path(gc_root_timestamp - chrono::Duration::minutes(1));
+            let at_cutoff = mk_h_path(gc_root_timestamp);
+            let after_cutoff = mk_h_path(gc_root_timestamp + chrono::Duration::seconds(1));
+            let malformed_h = format!("{PREFIX}h000000000000-not-a-uuid_v1.parquet");
+            let outside = "1/2/_b/outside.parquet".to_string();
+
+            for path in [
+                &protected,
+                &orphan,
+                &at_cutoff,
+                &after_cutoff,
+                &malformed_h,
+                &outside,
+            ] {
+                dal.write(path, vec![1]).await?;
+            }
+
+            let protected_locations = HashSet::from([protected.clone()]);
+
+            // On an object-store-like operator, h-prefixed orphans before cutoff are removed
+            // while protected, cutoff, after-cutoff, and malformed entries survive.
+            let removed = purge_spatial_index_objects(
+                &dal,
+                &ctx,
+                PREFIX,
+                &protected_locations,
+                gc_root_timestamp,
+                Utc::now(),
+            )
+            .await?;
+            assert_eq!(removed, 1);
+            assert!(!dal.exists(&orphan).await?);
+            for path in [
+                &protected,
+                &at_cutoff,
+                &after_cutoff,
+                &malformed_h,
+                &outside,
+            ] {
+                assert!(dal.exists(path).await?, "expected {path} to survive");
+            }
+
+            // Legacy non-h spatial index files rely on `last_modified` + ASSUMPTION_MAX_TXN_DURATION.
+            // OpenDAL's Fs service populates `last_modified` (Memory does not).
+            let fs_dir = tempfile::tempdir()?;
+            let fs_dal = Operator::new(
+                opendal::services::Fs::default().root(fs_dir.path().to_str().unwrap()),
+            )?
+            .finish();
+            let legacy = format!("{PREFIX}0123456789abcdef41238123456789ab_v1.parquet");
+            fs_dal.write(&legacy, vec![1]).await?;
+            fs_dal.write(&protected, vec![1]).await?;
+
+            // Recent gc_root_meta_ts: legacy file is within ASSUMPTION_MAX_TXN_DURATION and survives.
+            let removed_recent = purge_spatial_index_objects(
+                &fs_dal,
+                &ctx,
+                PREFIX,
+                &protected_locations,
+                gc_root_timestamp,
+                Utc::now(),
+            )
+            .await?;
+            assert_eq!(removed_recent, 0);
+            assert!(fs_dal.exists(&legacy).await?);
+            assert!(fs_dal.exists(&protected).await?);
+
+            // Once gc_root_meta_ts advances past ASSUMPTION_MAX_TXN_DURATION, legacy file is removed.
+            let removed_legacy = purge_spatial_index_objects(
+                &fs_dal,
+                &ctx,
+                PREFIX,
+                &protected_locations,
+                gc_root_timestamp,
+                Utc::now() + chrono::Duration::days(4),
+            )
+            .await?;
+            assert_eq!(removed_legacy, 1);
+            assert!(!fs_dal.exists(&legacy).await?);
+            assert!(fs_dal.exists(&protected).await?);
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn streaming_virtual_column_gc_respects_protection_and_cutoff() -> anyhow::Result<()>
+        {
+            const CANDIDATE_SIDECARS: usize = VACUUM2_BLOCK_DELETE_CHUNK_SIZE + 2;
+            const PREFIX: &str = "1/2/_vb_v2/";
+
+            let fixture = TestFixture::setup_with_custom(EESetup::new()).await?;
+            let query_ctx = fixture.new_query_ctx().await?;
+            let ctx: Arc<dyn TableContext> = query_ctx;
+            let dal = Operator::new(Memory::default())?.finish();
+
+            let gc_root_timestamp = Utc
+                .with_ymd_and_hms(2025, 1, 2, 0, 0, 0)
+                .single()
+                .expect("valid gc-root timestamp");
+            let mk_h_path = |ts| {
+                let uuid = databend_storages_common_table_meta::meta::uuid_from_date_time(ts);
+                format!("{PREFIX}h{}.parquet", uuid.simple())
+            };
+
+            let old_start = gc_root_timestamp - chrono::Duration::minutes(2);
+            let mut candidates = Vec::with_capacity(CANDIDATE_SIDECARS);
+            for i in 0..CANDIDATE_SIDECARS {
+                let path = mk_h_path(old_start + chrono::Duration::milliseconds(i as i64));
+                dal.write(&path, vec![1]).await?;
+                candidates.push(path);
+            }
+            let protected = candidates[0].clone();
+            let at_cutoff = mk_h_path(gc_root_timestamp);
+            let after_cutoff = mk_h_path(gc_root_timestamp + chrono::Duration::seconds(1));
+            let malformed_h = format!("{PREFIX}h000000000000-not-a-uuid.parquet");
+            let outside = "1/2/_b/outside.parquet".to_string();
+            for path in [&at_cutoff, &after_cutoff, &malformed_h, &outside] {
+                dal.write(path, vec![1]).await?;
+            }
+
+            let protected_locations = HashSet::from([protected.clone()]);
+            let removed = purge_virtual_column_objects(
+                &dal,
+                &ctx,
+                PREFIX,
+                &protected_locations,
+                gc_root_timestamp,
+                Utc::now(),
+            )
+            .await?;
+            assert_eq!(removed, CANDIDATE_SIDECARS - 1);
+            for path in candidates.iter().skip(1) {
+                assert!(!dal.exists(path).await?, "orphan sidecar survived: {path}");
+            }
+            for path in [
+                &protected,
+                &at_cutoff,
+                &after_cutoff,
+                &malformed_h,
+                &outside,
+            ] {
+                assert!(dal.exists(path).await?, "expected {path} to survive");
+            }
+
+            // Legacy non-h sidecars rely on `last_modified` + ASSUMPTION_MAX_TXN_DURATION.
+            let fs_dir = tempfile::tempdir()?;
+            let fs_dal = Operator::new(
+                opendal::services::Fs::default().root(fs_dir.path().to_str().unwrap()),
+            )?
+            .finish();
+            let legacy = format!("{PREFIX}0123456789abcdef41238123456789ab.parquet");
+            fs_dal.write(&legacy, vec![1]).await?;
+            fs_dal.write(&protected, vec![1]).await?;
+
+            let removed_recent = purge_virtual_column_objects(
+                &fs_dal,
+                &ctx,
+                PREFIX,
+                &protected_locations,
+                gc_root_timestamp,
+                Utc::now(),
+            )
+            .await?;
+            assert_eq!(removed_recent, 0);
+            assert!(fs_dal.exists(&legacy).await?);
+
+            let removed_legacy = purge_virtual_column_objects(
+                &fs_dal,
+                &ctx,
+                PREFIX,
+                &protected_locations,
+                gc_root_timestamp,
+                Utc::now() + chrono::Duration::days(4),
+            )
+            .await?;
+            assert_eq!(removed_legacy, 1);
+            assert!(!fs_dal.exists(&legacy).await?);
+            assert!(fs_dal.exists(&protected).await?);
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn dropped_spatial_index_removal_respects_before_timestamp() -> anyhow::Result<()> {
+            let fixture = TestFixture::setup_with_custom(EESetup::new()).await?;
+            let query_ctx = fixture.new_query_ctx().await?;
+            let ctx: Arc<dyn TableContext> = query_ctx;
+            let loc_gen = TableMetaLocationGenerator::new("1/2".to_string());
+            let prefix = loc_gen.block_spatial_index_prefix();
+
+            let cutoff = Utc
+                .with_ymd_and_hms(2025, 3, 1, 12, 0, 0)
+                .single()
+                .expect("valid cutoff");
+            let mk_h = |ts| {
+                format!(
+                    "{prefix}h{}_v1.parquet",
+                    databend_storages_common_table_meta::meta::uuid_from_date_time(ts).simple()
+                )
+            };
+            let old_h = mk_h(cutoff - chrono::Duration::seconds(5));
+            let at_cutoff_h = mk_h(cutoff);
+            let concurrent_new_h = mk_h(cutoff + chrono::Duration::seconds(5));
+            let malformed_h = format!("{prefix}h000000000000-not-a-uuid_v1.parquet");
+
+            let mem = Operator::new(Memory::default())?.finish();
+            for path in [&old_h, &at_cutoff_h, &concurrent_new_h, &malformed_h] {
+                mem.write(path, vec![1]).await?;
+            }
+
+            let (removed, complete) = FuseTable::remove_spatial_index_files_by_op(
+                ctx.clone(),
+                &mem,
+                &loc_gen,
+                cutoff + chrono::Duration::microseconds(500),
+            )
+            .await?;
+            assert_eq!((removed, complete), (1, false));
+            assert!(!mem.exists(&old_h).await?);
+            assert!(mem.exists(&at_cutoff_h).await?);
+            assert!(mem.exists(&concurrent_new_h).await?);
+            assert!(mem.exists(&malformed_h).await?);
+
+            // Sub-millisecond cutoff within the same millisecond must not sweep `at_cutoff_h`
+            // because UUID v7 timestamps truncate to millisecond precision.
+            let (removed_same_ms, complete_same_ms) = FuseTable::remove_spatial_index_files_by_op(
+                ctx.clone(),
+                &mem,
+                &loc_gen,
+                cutoff + chrono::Duration::microseconds(900),
+            )
+            .await?;
+            assert_eq!((removed_same_ms, complete_same_ms), (0, false));
+            assert!(mem.exists(&at_cutoff_h).await?);
+
+            // Once `before_timestamp` advances past the previously leased objects, cleanup
+            // removes them and reports `complete = true` (malformed anomalies do not block
+            // tombstone reclamation).
+            let (removed_after_lease, complete_after_lease) =
+                FuseTable::remove_spatial_index_files_by_op(
+                    ctx.clone(),
+                    &mem,
+                    &loc_gen,
+                    cutoff + chrono::Duration::seconds(10),
+                )
+                .await?;
+            assert_eq!((removed_after_lease, complete_after_lease), (2, true));
+            assert!(!mem.exists(&at_cutoff_h).await?);
+            assert!(!mem.exists(&concurrent_new_h).await?);
+            assert!(mem.exists(&malformed_h).await?);
+
+            let dir = tempfile::tempdir()?;
+            let fs =
+                Operator::new(opendal::services::Fs::default().root(dir.path().to_str().unwrap()))?
+                    .finish();
+            let legacy = format!("{prefix}0123456789abcdef41238123456789ab_v1.parquet");
+            fs.write(&legacy, vec![1]).await?;
+
+            // Legacy non-h file written after `before_timestamp` survives concurrent cleanup
+            // and leaves `complete = false` so its tombstone is retained for retry.
+            let (removed_before_write, complete_before_write) =
+                FuseTable::remove_spatial_index_files_by_op(
+                    ctx.clone(),
+                    &fs,
+                    &loc_gen,
+                    Utc::now() - chrono::Duration::minutes(1),
+                )
+                .await?;
+            assert_eq!((removed_before_write, complete_before_write), (0, false));
+            assert!(fs.exists(&legacy).await?);
+
+            // Legacy non-h file written before `before_timestamp` is removed and completes.
+            let (removed_after_write, complete_after_write) =
+                FuseTable::remove_spatial_index_files_by_op(
+                    ctx,
+                    &fs,
+                    &loc_gen,
+                    Utc::now() + chrono::Duration::minutes(1),
+                )
+                .await?;
+            assert_eq!((removed_after_write, complete_after_write), (1, true));
+            assert!(!fs.exists(&legacy).await?);
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
         async fn streaming_block_gc_keeps_protected_and_cutoff_blocks() -> anyhow::Result<()> {
             const CANDIDATE_BLOCKS: usize = VACUUM2_BLOCK_DELETE_CHUNK_SIZE + 2;
             const BLOCK_PREFIX: &str = "1/2/_b/";
@@ -1197,7 +1791,6 @@ mod tests {
                 gc_root_blocks: &protected_blocks,
                 start: std::time::Instant::now(),
             };
-            assert_ne!(dal.info().scheme(), Scheme::Fs.into_static());
 
             let stats = purge_blocks_before_gc_root(&block_gc).await?;
 

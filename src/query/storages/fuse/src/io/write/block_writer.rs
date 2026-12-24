@@ -25,6 +25,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
+use databend_common_expression::BlockSize;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FieldIndex;
@@ -58,6 +59,7 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::encode_column_hll;
+use databend_storages_common_table_meta::meta::pack_vector_statistics;
 use opendal::Buffer;
 use opendal::Operator;
 
@@ -68,14 +70,14 @@ use crate::io::FuseCaches;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::write::JsonPathStatisticsBuilder;
 use crate::io::write::SpatialIndexState;
+use crate::io::write::VirtualColumnBuilder;
+use crate::io::write::VirtualColumnState;
 use crate::io::write::WriteSettings;
 use crate::io::write::block_index::BlockIndexSpec;
 use crate::io::write::block_index::BlockIndexWriteContext;
 use crate::io::write::block_index::PendingBlockIndexOutput;
 use crate::io::write::block_index::PendingIndexFile;
-use crate::io::write::block_index::collect_inverted_index_metas;
-use crate::io::write::virtual_column_builder::VirtualColumnBuilder;
-use crate::io::write::virtual_column_builder::VirtualColumnState;
+use crate::io::write::block_index::collect_block_index_metas;
 use crate::operations::column_parquet_metas;
 use crate::statistics::ClusterStatsGenerator;
 use crate::statistics::ClusterStatsState;
@@ -95,6 +97,7 @@ pub fn serialize_block_with_column_stats(
     column_stats: Option<&StatisticsOfColumns>,
     block: DataBlock,
 ) -> Result<(HashMap<ColumnId, ColumnMeta>, Buffer)> {
+    GlobalIORuntime::debug_assert_not_on_io_runtime("parquet block serialize");
     let schema = Arc::new(schema.remove_virtual_computed_fields());
     match write_settings.storage_format {
         FuseStorageFormat::Parquet => {
@@ -166,6 +169,9 @@ pub struct BlockBuilder {
     pub serialize_hll: bool,
     /// Writes column group files, under the column group prefix, instead of block files.
     pub column_group_file: bool,
+    /// Reset partial blocks to level 0 so they remain compactable. Recluster preserves
+    /// the level because it tracks passes over the data.
+    pub demote_partial_level: bool,
 }
 
 impl BlockBuilder {
@@ -191,6 +197,7 @@ impl BlockBuilder {
             func_ctx: self.ctx.get_function_context()?,
             physical_schema: self.source_schema.clone(),
             meta_locations: self.meta_locations.clone(),
+            table_meta_timestamps: self.table_meta_timestamps,
             bloom_location: self.meta_locations.block_bloom_index_location(&block_id),
             operator: self.operator.clone(),
             write_settings: self.write_settings.clone(),
@@ -201,10 +208,16 @@ impl BlockBuilder {
             .map(|spec| spec.new_writer(index_context.clone()))
             .collect::<Result<Vec<_>>>()?;
 
+        let block_size = data_block.estimate_block_size(data_block.num_columns());
         let mut block_indexes = PendingBlockIndexOutput::default();
+        let mut deferred = Vec::new();
         for mut index_writer in index_writers {
             index_writer.write(&data_block)?;
-            block_indexes.merge(index_writer.finish()?)?;
+            if index_writer.needs_file_size(data_block.num_rows(), block_size) {
+                deferred.push(index_writer);
+            } else {
+                block_indexes.merge(index_writer.finish(block_size, 0)?)?;
+            }
         }
 
         let mut column_distinct_count = block_indexes
@@ -236,10 +249,6 @@ impl BlockBuilder {
             }
         }
 
-        let vector_stats = block_indexes
-            .vector
-            .as_mut()
-            .and_then(|vector| vector.statistics.take());
         let spatial_stats = block_indexes
             .spatial
             .as_mut()
@@ -249,8 +258,12 @@ impl BlockBuilder {
             if let Some(ref virtual_column_builder) = self.virtual_column_builder {
                 let mut virtual_column_builder = virtual_column_builder.clone();
                 virtual_column_builder.add_block(&data_block)?;
-                let virtual_column_state =
-                    virtual_column_builder.finalize(&self.write_settings, &block_location)?;
+                let virtual_column_state = virtual_column_builder.finalize_for_table(
+                    &self.write_settings,
+                    &block_location,
+                    &self.meta_locations,
+                    Some(self.table_meta_timestamps),
+                )?;
                 Some(virtual_column_state)
             } else {
                 None
@@ -276,25 +289,42 @@ impl BlockBuilder {
             column_min_max,
         )?;
 
-        let block_size = data_block.estimate_block_size(data_block.num_columns()) as u64;
         let (col_metas, buffer) = serialize_block_with_column_stats(
             &self.write_settings,
             &self.source_schema,
             Some(&col_stats),
             data_block,
         )?;
-        let file_size = buffer.len() as u64;
+        for writer in deferred {
+            block_indexes.merge(writer.finish(block_size, buffer.len())?)?;
+        }
+        let (packed_vector_stats, vector_stats) = pack_vector_statistics(
+            block_indexes
+                .vector
+                .as_mut()
+                .and_then(|vector| vector.statistics.take()),
+        );
         let mut inverted_index_size = None;
         let mut inverted_index_metas = Vec::with_capacity(block_indexes.inverted.len());
         for inverted in &block_indexes.inverted {
             inverted_index_size = Some(inverted_index_size.unwrap_or(0) + inverted.total_size);
             inverted_index_metas.push(inverted.to_block_index_meta());
         }
-        let inverted_index_metas = collect_inverted_index_metas(inverted_index_metas);
+        let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
+        let mut cluster_stats = cluster_stats;
+        if self.demote_partial_level
+            && let Some(stats) = cluster_stats.as_mut()
+            && !self
+                .cluster_stats_gen
+                .block_thresholds()
+                .is_full(BlockSize::new(row_count as usize, block_size, buffer.len()))
+        {
+            stats.level = 0;
+        }
         let block_meta = BlockMeta {
             row_count,
-            block_size,
-            file_size,
+            block_size: block_size as u64,
+            file_size: buffer.len() as u64,
             col_stats,
             col_metas,
             cluster_stats,
@@ -316,7 +346,7 @@ impl BlockBuilder {
                 .filter(|v| !v.files.is_empty())
                 .map(|v| v.files.iter().map(|(_, file)| file.size()).sum()),
             vector_index_location: None,
-            vector_index_metas: Some(collect_inverted_index_metas(
+            vector_index_metas: Some(collect_block_index_metas(
                 block_indexes
                     .vector
                     .as_ref()
@@ -335,6 +365,7 @@ impl BlockBuilder {
                 .map(|file| file.location.clone()),
             spatial_stats,
             vector_stats,
+            packed_vector_stats,
             compression: self.write_settings.table_compression.into(),
             inverted_index_size,
             inverted_index_metas: Some(inverted_index_metas),
@@ -369,21 +400,17 @@ impl BlockBuilder {
 pub struct BlockWriter;
 
 impl BlockWriter {
-    pub async fn write_down(
-        dal: &Operator,
-        serialized: BlockSerialization,
-    ) -> Result<ExtendedBlockMeta> {
-        let block_meta = serialized.block_meta;
-        let column_hlls = serialized.column_hlls;
-        let column_top_n = serialized.column_top_n;
-        let block_location = block_meta.location.0.clone();
-
+    fn build_extended_block_meta(
+        block_meta: BlockMeta,
+        column_hlls: Option<BlockHLLState>,
+        column_top_n: Option<BlockTopN>,
+        virtual_column_state: Option<&VirtualColumnState>,
+        path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
+    ) -> ExtendedBlockMeta {
         let draft_virtual_block_meta = match (
-            serialized
-                .virtual_column_state
-                .as_ref()
+            virtual_column_state
                 .and_then(|state| state.draft_virtual_block_meta.virtual_columns.clone()),
-            serialized.path_statistics.clone(),
+            path_statistics,
         ) {
             (None, None) => None,
             (virtual_columns, path_statistics) => Some(DraftVirtualBlockMeta {
@@ -391,16 +418,54 @@ impl BlockWriter {
                 path_statistics,
             }),
         };
-        let extended_block_meta = ExtendedBlockMeta {
+        ExtendedBlockMeta {
             block_meta,
             draft_virtual_block_meta,
             column_hlls,
             column_top_n,
-        };
+        }
+    }
+
+    pub async fn write_down(
+        dal: &Operator,
+        serialized: BlockSerialization,
+    ) -> Result<ExtendedBlockMeta> {
+        let block_location = serialized.block_meta.location.0.clone();
+        let extended_block_meta = Self::build_extended_block_meta(
+            serialized.block_meta,
+            serialized.column_hlls,
+            serialized.column_top_n,
+            serialized.virtual_column_state.as_ref(),
+            serialized.path_statistics,
+        );
 
         Self::write_down_data_block(dal, serialized.block_raw_data, &block_location).await?;
         Self::write_down_block_indexes(dal, serialized.block_indexes).await?;
         Self::write_down_virtual_column_state(dal, serialized.virtual_column_state).await?;
+
+        Ok(extended_block_meta)
+    }
+
+    /// Concurrent counterpart to [`Self::write_down`]: writes the serialized data block,
+    /// block indexes, and virtual column state in parallel.
+    pub async fn write_down_serialized_block_concurrent(
+        dal: &Operator,
+        serialized: BlockSerialization,
+    ) -> Result<ExtendedBlockMeta> {
+        let block_location = serialized.block_meta.location.0.clone();
+        let extended_block_meta = Self::build_extended_block_meta(
+            serialized.block_meta,
+            serialized.column_hlls,
+            serialized.column_top_n,
+            serialized.virtual_column_state.as_ref(),
+            serialized.path_statistics,
+        );
+
+        tokio::try_join!(
+            Self::write_down_data_block(dal, serialized.block_raw_data, &block_location),
+            Self::write_down_block_indexes(dal, serialized.block_indexes),
+            Self::write_down_virtual_column_state(dal, serialized.virtual_column_state),
+        )?;
 
         Ok(extended_block_meta)
     }

@@ -208,6 +208,7 @@ impl From<std::io::Error> for ErrorCode {
         match error.kind() {
             ErrorKind::NotFound => ErrorCode::StorageNotFound(msg),
             ErrorKind::PermissionDenied => ErrorCode::StoragePermissionDenied(msg),
+            ErrorKind::OutOfMemory => ErrorCode::MemoryExceedsLimit(msg),
             _ => ErrorCode::StorageOther(msg),
         }
     }
@@ -396,7 +397,9 @@ impl From<tonic::Status> for ErrorCode {
             // UNAVAILABLE: a connect error while reconnecting, a connection reset,
             // or an expired keep-alive PING. None of these is an application error.
             tonic::Code::Unavailable => ErrorCode::CannotConnectNode(status.to_string()),
-            _ => ErrorCode::Unimplemented(status.to_string()),
+            tonic::Code::Unimplemented => ErrorCode::Unimplemented(status.to_string()),
+            // Other RPC failures do not imply a missing feature or a retryable connection loss.
+            _ => ErrorCode::Internal(status.to_string()),
         }
     }
 }
@@ -426,18 +429,6 @@ impl From<ErrorCode> for tonic::Status {
             }
             Err(error) => tonic::Status::unknown(error.to_string()),
         }
-    }
-}
-
-impl From<sqlx::Error> for ErrorCode {
-    fn from(error: sqlx::Error) -> Self {
-        ErrorCode::DictionarySourceError(format!("Dictionary Sqlx Error, cause: {}", error))
-    }
-}
-
-impl From<redis::RedisError> for ErrorCode {
-    fn from(error: redis::RedisError) -> Self {
-        ErrorCode::DictionarySourceError(format!("Dictionary Redis Error, cause: {}", error))
     }
 }
 

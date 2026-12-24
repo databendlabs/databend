@@ -41,7 +41,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt64Type, KvPair<Float64Type, Float64Type>>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(try_vectorize_with_builder_1_arg::<
             UInt64Type,
             KvPair<Float64Type, Float64Type>,
@@ -66,7 +66,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt64Type, ArrayType<KvPair<Float64Type, Float64Type>>>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(try_vectorize_with_row_builder_1_arg::<
             UInt64Type,
             ArrayType<KvPair<Float64Type, Float64Type>>,
@@ -88,7 +88,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry
         .register_passthrough_nullable_2_arg::<UInt64Type, UInt32Type, ArrayType<UInt64Type>, _, _>(
             "h3_k_ring",
-            |_, _, _| FunctionDomain::Full,
+            |_, _, _| FunctionDomain::MayThrow,
             try_vectorize_with_row_builder_2_arg::<
                 UInt64Type,
                 UInt32Type,
@@ -126,7 +126,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt64Type, UInt8Type>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<UInt64Type, UInt8Type, _>(|h3, builder, _| {
                 match CellIndex::try_from(h3) {
@@ -146,7 +146,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt8Type, Float64Type>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<UInt8Type, Float64Type, _>(|r, builder, _| {
                 match Resolution::try_from(r) {
@@ -166,7 +166,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt8Type, Float64Type>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<UInt8Type, Float64Type, _>(|r, builder, _| {
                 match Resolution::try_from(r) {
@@ -186,7 +186,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt64Type, UInt8Type>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<UInt64Type, UInt8Type, _>(|h3, builder, _| {
                 match CellIndex::try_from(h3) {
@@ -206,7 +206,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt8Type, Float64Type>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<UInt8Type, Float64Type, _>(|r, builder, _| {
                 match Resolution::try_from(r) {
@@ -226,7 +226,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt8Type, Float64Type>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<UInt8Type, Float64Type, _>(|r, builder, _| {
                 match Resolution::try_from(r) {
@@ -243,7 +243,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<UInt64Type, UInt64Type, BooleanType, _, _>(
         "h3_indexes_are_neighbors",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<UInt64Type, UInt64Type, BooleanType, _>(
             |h3, a_h3, builder, _| {
                 match CellIndex::try_from(h3)
@@ -267,7 +267,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry
         .register_passthrough_nullable_2_arg::<UInt64Type, UInt8Type, ArrayType<UInt64Type>, _, _>(
             "h3_to_children",
-            |_, _, _| FunctionDomain::Full,
+            |_, _, _| FunctionDomain::MayThrow,
             try_vectorize_with_row_builder_2_arg::<
                 UInt64Type,
                 UInt8Type,
@@ -285,7 +285,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<UInt64Type, UInt8Type, UInt64Type, _, _>(
         "h3_to_parent",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<UInt64Type, UInt8Type, UInt64Type, _>(
             |h3, r, builder, _| {
                 match CellIndex::try_from(h3)
@@ -317,7 +317,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt64Type, StringType>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<UInt64Type, StringType, _>(|h3, builder, _| {
                 match CellIndex::try_from(h3) {
@@ -337,7 +337,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<StringType, UInt64Type>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<StringType, UInt64Type, _>(|h3_str, builder, _| {
                 match h3_str.parse::<CellIndex>() {
@@ -357,7 +357,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt64Type, BooleanType>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<UInt64Type, BooleanType, _>(|h3, builder, _| {
                 match CellIndex::try_from(h3) {
@@ -377,7 +377,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt64Type, BooleanType>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(
             try_vectorize_with_builder_1_arg::<UInt64Type, BooleanType, _>(|h3, builder, _| {
                 match CellIndex::try_from(h3) {
@@ -397,7 +397,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<UInt64Type, ArrayType<UInt8Type>>()
         .passthrough_nullable()
-        .calc_domain(|_, _| FunctionDomain::Full)
+        .calc_domain(|_, _| FunctionDomain::MayThrow)
         .vectorized(try_vectorize_with_row_builder_1_arg::<
             UInt64Type,
             ArrayType<UInt8Type>,
@@ -416,7 +416,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, Float64Type, _>(
         "h3_cell_area_m2",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt64Type, Float64Type, _>(|h3, builder, _| {
             match CellIndex::try_from(h3) {
                 Ok(index) => builder.push(index.area_m2().into()),
@@ -431,7 +431,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, Float64Type, _>(
         "h3_cell_area_rads2",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt64Type, Float64Type, _>(|h3, builder, _| {
             match CellIndex::try_from(h3) {
                 Ok(index) => builder.push(index.area_rads2().into()),
@@ -446,7 +446,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<UInt64Type, UInt8Type, UInt64Type, _, _>(
         "h3_to_center_child",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<UInt64Type, UInt8Type, UInt64Type, _>(
             |h3, r, builder, _| {
                 match CellIndex::try_from(h3)
@@ -475,7 +475,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, Float64Type, _>(
         "h3_exact_edge_length_m",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt64Type, Float64Type, _>(|h3, builder, _| {
             match DirectedEdgeIndex::try_from(h3) {
                 Ok(index) => builder.push(index.length_m().into()),
@@ -490,7 +490,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, Float64Type, _>(
         "h3_exact_edge_length_km",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt64Type, Float64Type, _>(|h3, builder, _| {
             match DirectedEdgeIndex::try_from(h3) {
                 Ok(index) => builder.push(index.length_km().into()),
@@ -505,7 +505,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, Float64Type, _>(
         "h3_exact_edge_length_rads",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt64Type, Float64Type, _>(|h3, builder, _| {
             match DirectedEdgeIndex::try_from(h3) {
                 Ok(index) => builder.push(index.length_rads().into()),
@@ -520,7 +520,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt8Type, UInt64Type, _>(
         "h3_num_hexagons",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt8Type, UInt64Type, _>(|r, builder, _| {
             match Resolution::try_from(r) {
                 Ok(rr) => builder.push(rr.cell_count()),
@@ -536,7 +536,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry
         .register_passthrough_nullable_2_arg::<UInt64Type, UInt64Type, ArrayType<UInt64Type>, _, _>(
             "h3_line",
-            |_, _, _| FunctionDomain::Full,
+            |_, _, _| FunctionDomain::MayThrow,
             try_vectorize_with_row_builder_2_arg::<
                 UInt64Type,
                 UInt64Type,
@@ -554,7 +554,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<UInt64Type, UInt64Type, Int32Type, _, _>(
         "h3_distance",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<UInt64Type, UInt64Type, Int32Type, String>(
             |h3, a_h3, builder, _| {
                 let result = CellIndex::try_from(h3)
@@ -572,7 +572,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry
         .register_passthrough_nullable_2_arg::<UInt64Type, UInt32Type, ArrayType<UInt64Type>, _, _>(
             "h3_hex_ring",
-            |_, _, _| FunctionDomain::Full,
+            |_, _, _| FunctionDomain::MayThrow,
             try_vectorize_with_row_builder_2_arg::<UInt64Type, UInt32Type, ArrayType<UInt64Type>, _>(PartialEvalPolicy::EvaluateAll, |h3, k, builder, _| {
                 let index_iter = CellIndex::try_from(h3)
                     .map_err(|e| e.to_string())
@@ -595,7 +595,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_2_arg::<UInt64Type, UInt64Type, UInt64Type, _, _>(
         "h3_get_unidirectional_edge",
-        |_, _, _| FunctionDomain::Full,
+        |_, _, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_2_arg::<UInt64Type, UInt64Type, UInt64Type, _>(
             |h3, a_h3, builder, _| {
                 match CellIndex::try_from(h3)
@@ -633,7 +633,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, UInt64Type, _>(
         "h3_get_origin_index_from_unidirectional_edge",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt64Type, UInt64Type, _>(|h3, builder, _| {
             match DirectedEdgeIndex::try_from(h3) {
                 Ok(edge) => builder.push(edge.origin().into()),
@@ -648,7 +648,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, UInt64Type, _>(
         "h3_get_destination_index_from_unidirectional_edge",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt64Type, UInt64Type, _>(|h3, builder, _| {
             match DirectedEdgeIndex::try_from(h3) {
                 Ok(edge) => builder.push(edge.destination().into()),
@@ -663,7 +663,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, KvPair<UInt64Type, UInt64Type>, _>(
         "h3_get_indexes_from_unidirectional_edge",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt64Type, KvPair<UInt64Type, UInt64Type>, _>(
             |h3, builder, _| {
                 match DirectedEdgeIndex::try_from(h3) {
@@ -683,7 +683,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, ArrayType<UInt64Type>, _>(
         "h3_get_unidirectional_edges_from_hexagon",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_row_builder_1_arg::<UInt64Type, ArrayType<UInt64Type>, String>(
             PartialEvalPolicy::EvaluateAll,
             |h3, builder, _| {
@@ -698,7 +698,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt64Type, ArrayType<KvPair<Float64Type, Float64Type>>, _>(
         "h3_get_unidirectional_edge_boundary",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_row_builder_1_arg::<UInt64Type, ArrayType<KvPair<Float64Type, Float64Type>>, String>(PartialEvalPolicy::EvaluateAll, |h3, builder, _| {
             let index = DirectedEdgeIndex::try_from(h3).map_err(|err| err.to_string())?;
             for coord in index.boundary().iter() {
@@ -710,7 +710,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
     registry.register_passthrough_nullable_1_arg::<UInt8Type, Float64Type, _>(
         "h3_edge_angle",
-        |_, _| FunctionDomain::Full,
+        |_, _| FunctionDomain::MayThrow,
         try_vectorize_with_builder_1_arg::<UInt8Type, Float64Type, _>(|r, builder, _| {
             match Resolution::try_from(r) {
                 Ok(rr) => {

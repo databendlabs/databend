@@ -22,7 +22,7 @@ jobs:
   info:
     # Start only when a CI label is the one being added; other label changes
     # (e.g. hold-ci) must not relaunch release builds or benchmarks.
-    if: contains(fromJSON('["ci-cloud", "ci-benchmark", "ci-benchmark-cloud", "ci-benchmark-load", "ci-benchmark-local"]'), github.event.label.name)
+    if: contains(fromJSON('["ci-cloud", "ci-benchmark", "ci-benchmark-cloud", "ci-benchmark-load"]'), github.event.label.name)
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
@@ -44,8 +44,6 @@ jobs:
             echo "target=cloud" >> $GITHUB_OUTPUT
           elif ${{ contains(github.event.pull_request.labels.*.name, 'ci-benchmark-load') }}; then
             echo "target=load" >> $GITHUB_OUTPUT
-          elif ${{ contains(github.event.pull_request.labels.*.name, 'ci-benchmark-local') }}; then
-            echo "target=local" >> $GITHUB_OUTPUT
           fi
 
   build:
@@ -60,8 +58,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - { arch: x86_64, runner: X64, opt_level: s }
-          - { arch: aarch64, runner: ARM64, opt_level: 3 }
+          - { arch: x86_64, runner: X64 }
+          - { arch: aarch64, runner: ARM64 }
     steps:
       - uses: actions/checkout@v6
         with:
@@ -76,7 +74,6 @@ jobs:
           DATABEND_TELEMETRY_ENDPOINT: ${{ secrets.DATABEND_TELEMETRY_ENDPOINT}}
           DATABEND_TELEMETRY_API_KEY: ${{ secrets.DATABEND_TELEMETRY_API_KEY}}
           DATABEND_TELEMETRY_SOURCE: "pr-test"
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt_level }}
         with:
           sha: ${{ needs.info.outputs.sha }}
           target: ${{ matrix.arch }}-unknown-linux-gnu

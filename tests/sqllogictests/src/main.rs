@@ -18,39 +18,36 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Parser;
-use client::TTCClient;
 use futures_util::StreamExt;
 use futures_util::stream;
 use rand::Rng;
 use rand::distributions::Alphanumeric;
 use sqllogictest::DBOutput;
-use sqllogictest::Location;
-use sqllogictest::QueryExpect;
 use sqllogictest::Record;
 use sqllogictest::Runner;
 use sqllogictest::default_validator;
 use sqllogictest::parse_file;
-use testcontainers::ContainerAsync;
-use testcontainers::GenericImage;
-use testcontainers::Image;
 
 use crate::arg::SqlLogicTestArgs;
 use crate::client::Client;
 use crate::client::ClientType;
 use crate::client::HttpClient;
 use crate::client::MySQLClient;
-use crate::client::QueryResultFormat;
 use crate::diagnostics::capture_failure_diagnostics;
 use crate::error::DSqlLogicTestError;
 use crate::error::Result;
 use crate::hook::Hooks;
 use crate::report::ErrorRecord;
 use crate::report::RunReport;
+use crate::schedule::ScheduledFile;
+use crate::schedule::ScheduledGroup;
+use crate::schedule::build_execution_plan;
 use crate::settings_matrix::SettingsGroup;
 use crate::settings_matrix::collect_settings_passes;
 use crate::util::ColumnType;
 use crate::util::collect_test_files;
-use crate::util::run_ttc_container;
+use crate::util::column_type_validator;
+use crate::util::set_lenient_column_types;
 
 mod arg;
 mod client;
@@ -58,38 +55,12 @@ mod diagnostics;
 mod error;
 mod hook;
 mod report;
+mod schedule;
 mod settings_matrix;
 mod util;
 
 const HANDLER_MYSQL: &str = "mysql";
 const HANDLER_HTTP: &str = "http";
-const HANDLER_HYBRID: &str = "hybrid";
-const TTC_PORT_START: u16 = 9902;
-
-use std::sync::LazyLock;
-
-static HYBRID_CONFIGS: LazyLock<Vec<(Box<ClientType>, usize)>> = LazyLock::new(|| {
-    vec![
-        (Box::new(ClientType::MySQL), 3),
-        // disable for now due to client change
-        // (
-        //     Box::new(ClientType::Ttc {
-        //         image: "ghcr.io/databendlabs/ttc-rust:latest".to_string(),
-        //         port: TTC_PORT_START,
-        //         query_result_format: QueryResultFormat::Arrow,
-        //     }),
-        //     5,
-        // ),
-        (
-            Box::new(ClientType::Ttc {
-                image: "ghcr.io/databendlabs/ttc-rust:latest".to_string(),
-                port: TTC_PORT_START + 1,
-                query_result_format: QueryResultFormat::Json,
-            }),
-            5,
-        ),
-    ]
-});
 
 pub struct Databend {
     client: Client,
@@ -129,9 +100,20 @@ pub async fn main() -> Result<()> {
         std::env::args().skip(1).collect::<Vec<String>>().join(" ")
     );
     let args = SqlLogicTestArgs::parse();
+    set_lenient_column_types(args.skip_column_type_check);
     let handlers = match &args.handlers {
-        Some(hs) => hs.iter().map(|s| s.as_str()).collect(),
-        None => vec![HANDLER_MYSQL, HANDLER_HTTP],
+        Some(handlers) => handlers
+            .iter()
+            .map(|handler| match handler.as_str() {
+                HANDLER_MYSQL => Ok((HANDLER_MYSQL, ClientType::MySQL)),
+                HANDLER_HTTP => Ok((HANDLER_HTTP, ClientType::Http)),
+                _ => Err(format!("Unknown test handler: {handler}").into()),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => vec![
+            (HANDLER_MYSQL, ClientType::MySQL),
+            (HANDLER_HTTP, ClientType::Http),
+        ],
     };
     let files = collect_test_files(&args)?;
     let hooks = Hooks::discover(Path::new(&args.suites), &files)?;
@@ -149,48 +131,13 @@ pub async fn main() -> Result<()> {
         hooks.prepare(&hook_env)?
     };
 
-    // Run every requested handler even if an earlier one fails, so a failure in
-    // `http` does not hide the `hybrid` result when several handlers share one
-    // job. Errors are aggregated and reported together at the end.
+    // Run every requested handler even if an earlier one fails. Errors are
+    // aggregated and reported together at the end.
     let test_result = async {
-        let mut containers = vec![];
         let mut failures: Vec<(String, DSqlLogicTestError)> = vec![];
-        for handler in handlers.iter() {
-            let result = match *handler {
-                HANDLER_MYSQL => run_mysql_client(args.clone(), &files).await,
-                HANDLER_HTTP => run_http_client(args.clone(), &files).await,
-                HANDLER_HYBRID => run_hybrid_client(args.clone(), &files, &mut containers).await,
-                handler if handler.starts_with("ttc") => {
-                    let image_result = if handler != "ttc_dev" {
-                        let image = format!("ghcr.io/databendlabs/{handler}:latest");
-                        run_ttc_container(
-                            &image,
-                            TTC_PORT_START,
-                            args.port,
-                            &mut containers,
-                            QueryResultFormat::Json,
-                        )
-                        .await
-                    } else {
-                        Ok(())
-                    };
-                    match image_result {
-                        Ok(()) => {
-                            run_ttc_client(args.clone(), &files, ClientType::Ttc {
-                                image: handler.to_string(),
-                                port: TTC_PORT_START,
-                                query_result_format: QueryResultFormat::Json,
-                            })
-                            .await
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                _ => {
-                    return Err(format!("Unknown test handler: {handler}").into());
-                }
-            };
-            if let Err(e) = result {
+        for (handler, client_type) in handlers {
+            println!("{client_type} client starts to run with: {args:?}");
+            if let Err(e) = run_suits(args.clone(), &files, client_type).await {
                 println!("Handler {handler} failed: {e}");
                 failures.push((handler.to_string(), e));
             }
@@ -222,64 +169,6 @@ pub async fn main() -> Result<()> {
     }
 }
 
-async fn run_mysql_client(args: SqlLogicTestArgs, files: &[PathBuf]) -> Result<()> {
-    println!("MySQL client starts to run with: {:?}", args);
-    run_suits(args, files, ClientType::MySQL).await?;
-    Ok(())
-}
-
-async fn run_http_client(args: SqlLogicTestArgs, files: &[PathBuf]) -> Result<()> {
-    println!("Http client starts to run with: {:?}", args);
-    run_suits(args, files, ClientType::Http).await?;
-    Ok(())
-}
-async fn run_ttc_client(
-    args: SqlLogicTestArgs,
-    files: &[PathBuf],
-    client_type: ClientType,
-) -> Result<()> {
-    println!("Http client starts to run with: {:?}", args);
-    run_suits(args, files, client_type).await?;
-    Ok(())
-}
-
-async fn run_hybrid_client(
-    args: SqlLogicTestArgs,
-    files: &[PathBuf],
-    cs: &mut Vec<ContainerAsync<GenericImage>>,
-) -> Result<()> {
-    println!("Hybird client starts to run with: {:?}", args);
-
-    for (c, _) in HYBRID_CONFIGS.iter() {
-        match c.as_ref() {
-            ClientType::MySQL | ClientType::Http => {}
-            ClientType::Ttc {
-                image,
-                port,
-                query_result_format,
-            } => {
-                run_ttc_container(image, *port, args.port, cs, *query_result_format).await?;
-            }
-            ClientType::Hybird => panic!("Can't run hybrid client in hybrid client"),
-        }
-    }
-
-    if let Err(e) = run_suits(args, files, ClientType::Hybird).await {
-        for c in cs {
-            println!("{}", c.id());
-            println!("{}", c.image().name());
-            if let Ok(log) = c.stderr_to_vec().await {
-                println!("stderr: {}", String::from_utf8_lossy(&log));
-            }
-            if let Ok(log) = c.stdout_to_vec().await {
-                println!("stdout: {}", String::from_utf8_lossy(&log));
-            }
-        }
-        Err(e)?
-    }
-    Ok(())
-}
-
 // Allocate once per file execution, not per connection or derived from its path.
 // Re-running the same file in another CI job also gets an independent random name.
 fn new_sandbox_name(enabled: bool) -> Option<String> {
@@ -293,7 +182,6 @@ fn new_sandbox_name(enabled: bool) -> Option<String> {
 }
 
 // Create new databend with client type
-#[async_recursion::async_recursion(#[recursive::recursive])]
 async fn create_databend(
     client_type: &ClientType,
     filename: &str,
@@ -312,31 +200,6 @@ async fn create_databend(
         }
         ClientType::Http => {
             client = Client::Http(HttpClient::create(args.port).await?);
-        }
-
-        ClientType::Ttc {
-            image,
-            port,
-            query_result_format: _,
-        } => {
-            let conn = format!("127.0.0.1:{port}");
-            client = Client::Ttc(TTCClient::create(image, &conn).await?);
-        }
-
-        ClientType::Hybird => {
-            let ts = &HYBRID_CONFIGS;
-            let totals: usize = ts.iter().map(|t| t.1).sum();
-            let r = rand::thread_rng().gen_range(0..totals);
-
-            let mut acc = 0;
-            for (t, s) in ts.iter() {
-                acc += s;
-
-                if acc >= r {
-                    return create_databend(t.as_ref(), filename, sandbox_name, settings).await;
-                }
-            }
-            unreachable!()
         }
     }
     if let Some(sandbox_name) = sandbox_name {
@@ -372,26 +235,26 @@ async fn run_suits(
 ) -> Result<()> {
     // Todo: set validator to process regex
     let mut num_of_tests = 0;
-    let mut files = vec![];
+    let mut files = Vec::with_capacity(selected_paths.len());
     let start = Instant::now();
     for suit_file in selected_paths.iter().cloned() {
-        let records_in_file = parse_file::<ColumnType>(&suit_file)
-            .map_err(|error| {
-                DSqlLogicTestError::SelfError(format!(
-                    "failed to parse {}: {error}",
-                    suit_file.display()
-                ))
-            })?
-            .len();
+        let records = parse_file::<ColumnType>(&suit_file).map_err(|error| {
+            DSqlLogicTestError::SelfError(format!(
+                "failed to parse {}: {error}",
+                suit_file.display()
+            ))
+        })?;
         // Each `# run-with-settings:` directive reruns the whole file once more.
         let settings_passes = collect_settings_passes(&suit_file)?;
-        num_of_tests += records_in_file * (1 + settings_passes.len());
-        files.push((suit_file, settings_passes));
+        let scheduled = ScheduledFile::from_records(suit_file, &records, settings_passes);
+        num_of_tests += scheduled.work_units;
+        files.push(scheduled);
     }
     let selected_files = files.len();
 
     if args.complete {
-        for (file, _) in files {
+        for scheduled in files {
+            let file = scheduled.path;
             let file_name = file.file_name().unwrap().to_str().unwrap().to_string();
 
             let col_separator = " ";
@@ -407,7 +270,7 @@ async fn run_suits(
                     col_separator,
                     validator,
                     sqllogictest::default_normalizer,
-                    |actual, expected| actual == expected,
+                    column_type_validator,
                 )
                 .await
                 .map_err(|error| {
@@ -419,25 +282,27 @@ async fn run_suits(
         }
     } else {
         // Every file runs once with default settings, plus once per
-        // `# run-with-settings:` directive. Files run in parallel, but the
-        // passes of one file run sequentially: each pass gets its own sandbox
-        // tenant, yet some state (e.g. internal stage storage paths) is not
-        // tenant-scoped, so concurrent passes of the same file could pollute
-        // each other.
-        let mut tasks = Vec::with_capacity(files.len());
-        for (file, settings_passes) in &files {
-            let client_type = client_type.clone();
-            tasks.push(async move {
-                let mut error_records = vec![];
-                let passes = std::iter::once(None).chain(settings_passes.iter().map(Some));
-                for settings in passes {
-                    error_records
-                        .extend(run_file_async(&client_type, args.bench, file, settings).await?);
-                }
-                Ok(error_records)
-            });
+        // `# run-with-settings:` directive. Independent groups run in parallel
+        // (LPT order), while passes of one file, files sharing stateful
+        // `include` targets, and global-cache tests are serialized by the
+        // execution plan so non-tenant-scoped stage paths and `system.caches`
+        // state cannot collide across concurrent workers.
+        let plan = build_execution_plan(files, args.parallel);
+        let parallel_tasks: Vec<_> = plan
+            .parallel_groups
+            .iter()
+            .map(|group| run_scheduled_group(group, client_type.clone(), args.bench))
+            .collect();
+        let mut error_records =
+            run_parallel_async(parallel_tasks, args.parallel, args.no_fail_fast).await;
+        if args.no_fail_fast || error_records.is_empty() {
+            let exclusive_tasks: Vec<_> = plan
+                .exclusive_groups
+                .iter()
+                .map(|group| run_scheduled_group(group, client_type.clone(), args.bench))
+                .collect();
+            error_records.extend(run_parallel_async(exclusive_tasks, 1, args.no_fail_fast).await);
         }
-        let error_records = run_parallel_async(tasks).await;
         let report = RunReport::new(
             selected_files,
             num_of_tests,
@@ -464,40 +329,32 @@ async fn run_suits(
     Ok(())
 }
 
-fn column_validator(loc: Location, actual: Vec<ColumnType>, expected: Vec<ColumnType>) {
-    if actual.is_empty() {
-        return;
+async fn run_scheduled_group(
+    group: &ScheduledGroup,
+    client_type: ClientType,
+    bench: bool,
+) -> std::result::Result<Vec<ErrorRecord>, ErrorRecord> {
+    let mut error_records = vec![];
+    for scheduled in &group.files {
+        let passes = std::iter::once(None).chain(scheduled.settings_passes.iter().map(Some));
+        for settings in passes {
+            error_records
+                .extend(run_file_async(&client_type, bench, &scheduled.path, settings).await?);
+        }
     }
-    let equals = if actual.len() != expected.len() {
-        false
-    } else {
-        actual.iter().zip(expected.iter()).all(|x| {
-            use ColumnType::*;
-            matches!(
-                x,
-                (Bool, Bool)
-                    | (Text, Text)
-                    | (Integer, Integer)
-                    | (FloatingPoint, FloatingPoint)
-                    | (Any, _)
-                    | (_, Any)
-            )
-        })
-    };
-    if !equals {
-        println!(
-            "warn: column type not match, actual: {actual:?}, expected: {expected:?}, loc: {loc}"
-        );
-    }
+    Ok(error_records)
 }
 
 async fn run_parallel_async(
     tasks: Vec<impl Future<Output = std::result::Result<Vec<ErrorRecord>, ErrorRecord>>>,
+    parallel: usize,
+    no_fail_fast: bool,
 ) -> Vec<ErrorRecord> {
-    let args = SqlLogicTestArgs::parse();
-    let jobs = tasks.len().clamp(1, args.parallel);
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let jobs = tasks.len().min(parallel.max(1));
     let tasks = stream::iter(tasks).buffer_unordered(jobs);
-    let no_fail_fast = args.no_fail_fast;
     if !no_fail_fast {
         tasks
             .filter_map(|result| async { result.err() })
@@ -535,53 +392,38 @@ async fn run_file_async(
     let mut runner = Runner::new(|| async {
         create_databend(client_type, filename, sandbox_name.as_deref(), settings).await
     });
+    if !args.skip_column_type_check {
+        runner.with_column_validator(column_type_validator);
+    }
     for record in records.into_iter() {
         if let Record::Halt { .. } = record {
             break;
         }
         // Capture error record and continue to run next records
-        let expected_types = if let Record::Query {
-            loc,
-            expected: QueryExpect::Results { types, .. },
-            ..
-        } = &record
-        {
-            Some((loc.clone(), types.clone()))
-        } else {
-            None
-        };
-
-        match (runner.run_async(record).await, expected_types) {
-            (
-                Ok(sqllogictest::RecordOutput::Query { types: actual, .. }),
-                Some((loc, expected)),
-            ) => column_validator(loc, actual, expected),
-            (Err(e), _) => {
-                // Skip query result error in bench
-                if bench
-                    && matches!(
-                        e.kind(),
-                        sqllogictest::TestErrorKind::QueryResultMismatch { .. }
-                    )
-                {
-                    continue;
-                }
-
-                let diagnostics = capture_failure_diagnostics(&mut runner).await;
-                let error_record = ErrorRecord::new(
-                    pass_name.clone(),
-                    e,
-                    diagnostics.query_id,
-                    diagnostics.non_default_settings,
-                );
-
-                if no_fail_fast {
-                    error_records.push(error_record);
-                } else {
-                    return Err(error_record);
-                }
+        if let Err(e) = runner.run_async(record).await {
+            // Skip query result error in bench
+            if bench
+                && matches!(
+                    e.kind(),
+                    sqllogictest::TestErrorKind::QueryResultMismatch { .. }
+                )
+            {
+                continue;
             }
-            _ => {}
+
+            let diagnostics = capture_failure_diagnostics(&mut runner).await;
+            let error_record = ErrorRecord::new(
+                pass_name.clone(),
+                e,
+                diagnostics.query_id,
+                diagnostics.non_default_settings,
+            );
+
+            if no_fail_fast {
+                error_records.push(error_record);
+            } else {
+                return Err(error_record);
+            }
         }
     }
     let run_file_status = match error_records.is_empty() {

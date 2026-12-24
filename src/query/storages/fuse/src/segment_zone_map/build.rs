@@ -37,7 +37,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use backoff::backoff::Backoff;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
@@ -51,7 +50,6 @@ use databend_storages_common_cache::CompactSegmentInfo;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentZoneMapMeta;
-use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use log::info;
 use log::warn;
@@ -420,7 +418,7 @@ impl FuseTable {
                 if stats.is_fresh_for(&latest) {
                     let mut stats = stats.as_ref().clone();
                     stats.snapshot_id = latest.snapshot_id;
-                    let (id, version) = (SnapshotId::now_v7(), stats.format_version());
+                    let (id, version) = (snapshot.snapshot_id, stats.format_version());
                     let location =
                         generator.snapshot_statistics_location_from_uuid(&id, version)?;
                     snapshot.table_statistics_location = Some(location);

@@ -762,6 +762,44 @@ where T: Number
     }
 }
 
+/// Orders `-0.0` before `+0.0` while preserving `OrderedFloat`'s `NaN` ordering so float domains
+/// distinguish mixed `[-0.0, +0.0]` ranges from pure `[-0.0]` or `[+0.0]` singletons.
+#[inline]
+pub fn float_domain_min<T: num_traits::float::FloatCore>(
+    a: OrderedFloat<T>,
+    b: OrderedFloat<T>,
+) -> OrderedFloat<T> {
+    match a.cmp(&b) {
+        std::cmp::Ordering::Less => a,
+        std::cmp::Ordering::Greater => b,
+        std::cmp::Ordering::Equal => {
+            if a.is_sign_negative() {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn float_domain_max<T: num_traits::float::FloatCore>(
+    a: OrderedFloat<T>,
+    b: OrderedFloat<T>,
+) -> OrderedFloat<T> {
+    match a.cmp(&b) {
+        std::cmp::Ordering::Greater => a,
+        std::cmp::Ordering::Less => b,
+        std::cmp::Ordering::Equal => {
+            if a.is_sign_positive() {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}
+
 impl NumberColumn {
     pub fn len(&self) -> usize {
         crate::with_number_type!(|NUM_TYPE| match self {
@@ -803,15 +841,35 @@ impl NumberColumn {
 
     pub fn domain(&self) -> NumberDomain {
         assert!(self.len() > 0);
-        crate::with_number_type!(|NUM_TYPE| match self {
-            NumberColumn::NUM_TYPE(col) => {
-                let (min, max) = col.iter().minmax().into_option().unwrap();
-                NumberDomain::NUM_TYPE(SimpleDomain {
-                    min: *min,
-                    max: *max,
-                })
+        match self {
+            NumberColumn::Float32(col) => {
+                let mut min = col[0];
+                let mut max = col[0];
+                for &v in &col[1..] {
+                    min = float_domain_min(min, v);
+                    max = float_domain_max(max, v);
+                }
+                NumberDomain::Float32(SimpleDomain { min, max })
             }
-        })
+            NumberColumn::Float64(col) => {
+                let mut min = col[0];
+                let mut max = col[0];
+                for &v in &col[1..] {
+                    min = float_domain_min(min, v);
+                    max = float_domain_max(max, v);
+                }
+                NumberDomain::Float64(SimpleDomain { min, max })
+            }
+            _ => crate::with_number_type!(|NUM_TYPE| match self {
+                NumberColumn::NUM_TYPE(col) => {
+                    let (min, max) = col.iter().minmax().into_option().unwrap();
+                    NumberDomain::NUM_TYPE(SimpleDomain {
+                        min: *min,
+                        max: *max,
+                    })
+                }
+            }),
+        }
     }
 
     pub fn arrow_buffer(&self) -> arrow_buffer::Buffer {
@@ -844,7 +902,12 @@ impl NumberColumn {
     }
 
     pub fn try_from_arrow_data(array: ArrayData) -> Result<Self> {
-        let buffer = array.buffers()[0].clone();
+        let Some(buffer) = array.buffers().first().cloned() else {
+            return Err(ErrorCode::Unimplemented(format!(
+                "Unsupported data type: {:?} into number column",
+                array.data_type()
+            )));
+        };
         match array.data_type() {
             arrow_schema::DataType::UInt8 => Ok(NumberColumn::UInt8(buffer.into())),
             arrow_schema::DataType::UInt16 => Ok(NumberColumn::UInt16(buffer.into())),

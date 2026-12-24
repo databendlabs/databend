@@ -28,8 +28,6 @@ use databend_common_meta_app::schema::UpdateStreamMetaReq;
 use databend_common_meta_app::schema::UpsertTableCopiedFileReq;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_storage::StorageMetrics;
-use databend_storages_common_blocks::memory::IN_MEMORY_R_CTE_DATA;
-use databend_storages_common_blocks::memory::InMemoryDataKey;
 use databend_storages_common_blocks::memory::InMemoryRecursiveDataEntry;
 use databend_storages_common_blocks::memory::InMemoryRecursiveState;
 use databend_storages_common_blocks::memory::RecursiveReaderState;
@@ -46,26 +44,9 @@ pub struct RecursiveCteMemoryTable {
 
 impl RecursiveCteMemoryTable {
     pub fn try_create(table_info: TableInfo) -> Result<Box<dyn Table>> {
-        let table_id = table_info.ident.table_id;
-        let temp_prefix = table_info
-            .options()
-            .get(databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX)
-            .cloned();
-        let blocks = {
-            let mut in_mem_data = IN_MEMORY_R_CTE_DATA.write();
-            let key = InMemoryDataKey {
-                temp_prefix,
-                table_id,
-            };
-            in_mem_data
-                .entry(key)
-                .or_insert_with(|| Arc::new(InMemoryRecursiveDataEntry::default()))
-                .clone()
-        };
-
         Ok(Box::new(Self {
             table_info,
-            blocks,
+            blocks: Arc::new(InMemoryRecursiveDataEntry::default()),
             data_metrics: Arc::new(StorageMetrics::default()),
         }))
     }

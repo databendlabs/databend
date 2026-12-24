@@ -813,8 +813,10 @@ mod tests {
             None
         );
         // Other backends keep the original unsupported error.
-        let fs = StorageParams::Fs(databend_common_meta_app::storage::StorageFsConfig::default());
-        assert_eq!(user_delegation_config(Some(fs), Some(&id)), None);
+        assert_eq!(
+            user_delegation_config(Some(StorageParams::Memory), Some(&id)),
+            None
+        );
     }
 
     #[test]

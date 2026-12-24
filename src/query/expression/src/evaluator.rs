@@ -63,6 +63,7 @@ use crate::types::VariantType;
 use crate::types::VectorScalar;
 use crate::types::any::AnyType;
 use crate::types::array::ArrayColumn;
+use crate::types::binary::BinaryColumnBuilder;
 use crate::types::nullable::NullableColumn;
 use crate::utils::display::MAX_ERROR_MESSAGE_CHARS;
 use crate::utils::display::truncated_display;
@@ -212,6 +213,18 @@ fn merge_eval_errors(target: &mut Option<EvalErrors>, source: Option<EvalErrors>
         }
     });
 }
+
+/// A builder for the elements or member values of the VARIANT values in `col`, which take
+/// about the bytes of those values without their offsets.
+fn variant_values_builder(col: &BinaryColumn) -> BinaryColumnBuilder {
+    let capacity = col
+        .memory_size()
+        .saturating_sub(col.len() * 8)
+        .min(256 << 20);
+    BinaryColumnBuilder::with_capacity(col.len(), capacity)
+}
+
+mod lambda;
 
 pub struct Evaluator<'a> {
     data_block: &'a DataBlock,
@@ -1438,17 +1451,21 @@ impl<'a> Evaluator<'a> {
     /// not an array has no elements, and neither has a row outside `validity`. A value that is
     /// not valid JSON is an error, or, with `invalid_as_null`, a row without elements that is
     /// unset in the returned bitmap, which is `None` when every value is valid.
-    fn variant_array_elements(
+    pub(crate) fn variant_array_elements(
         col: &BinaryColumn,
         validity: Option<&Bitmap>,
         invalid_as_null: bool,
     ) -> Result<(Column, Vec<u64>, Option<Bitmap>)> {
         let mut offsets = Vec::with_capacity(col.len() + 1);
         offsets.push(0);
-        let mut builder = VariantType::create_builder(col.len(), &[]);
+        let mut builder = variant_values_builder(col);
         let mut invalid_rows: Option<MutableBitmap> = None;
         for (idx, x) in col.iter().enumerate() {
-            if validity.is_none_or(|validity| validity.get_bit(idx)) {
+            if validity.is_none_or(|validity| validity.get_bit(idx))
+                && jsonb::RawJsonb::new(x)
+                    .array_values_to(&mut builder.data, |end| builder.offsets.push(end as u64))
+                    .is_err()
+            {
                 match jsonb::from_slice(x) {
                     Ok(value) => {
                         for v in value.as_array().into_iter().flatten() {
@@ -1481,7 +1498,7 @@ impl<'a> Evaluator<'a> {
 
     /// The keys and values of each JSON object in `col`, with the offsets of each row, following
     /// the rules of [`Self::variant_array_elements`].
-    fn variant_object_entries(
+    pub(crate) fn variant_object_entries(
         col: &BinaryColumn,
         validity: Option<&Bitmap>,
         invalid_as_null: bool,
@@ -1489,10 +1506,17 @@ impl<'a> Evaluator<'a> {
         let mut offsets = Vec::with_capacity(col.len() + 1);
         offsets.push(0);
         let mut key_builder = StringType::create_builder(col.len(), &[]);
-        let mut value_builder = VariantType::create_builder(col.len(), &[]);
+        let mut value_builder = variant_values_builder(col);
         let mut invalid_rows: Option<MutableBitmap> = None;
         for (idx, x) in col.iter().enumerate() {
-            if validity.is_none_or(|validity| validity.get_bit(idx)) {
+            if validity.is_none_or(|validity| validity.get_bit(idx))
+                && jsonb::RawJsonb::new(x)
+                    .object_each_to(&mut value_builder.data, |key, end| {
+                        key_builder.put_and_commit(key);
+                        value_builder.offsets.push(end as u64);
+                    })
+                    .is_err()
+            {
                 match jsonb::from_slice(x) {
                     Ok(value) => {
                         for (k, v) in value.as_object().into_iter().flatten() {
@@ -1996,6 +2020,9 @@ impl<'a> Evaluator<'a> {
     }
 
     fn eval_lambda_block(&self, block: &DataBlock, expr: &Expr) -> Result<Column> {
+        if block.num_rows() == 0 {
+            return Ok(ColumnBuilder::with_capacity(expr.data_type(), 0).build());
+        }
         let evaluator = Evaluator::new(block, self.func_ctx, self.fn_registry);
         let result = evaluator.run(expr)?;
         Ok(result.convert_to_full_column(expr.data_type(), block.num_rows()))
@@ -2099,36 +2126,15 @@ impl<'a> Evaluator<'a> {
             return Ok(res);
         }
 
-        // If there is only one column, we can extract the inner column and execute on all rows at once
-        if args.len() == 1 && matches!(args[0], Value::Column(_)) {
-            let keep_outer_validity = data_types[0].is_nullable_or_null();
-            let (inner_col, offsets, validity) = match &args[0] {
-                Value::Column(Column::Array(deref!(array_col))) => (
-                    array_col.underlying_column(),
-                    array_col.underlying_offsets(),
-                    None,
-                ),
-                Value::Column(Column::Map(deref!(map_col))) => (
-                    map_col.underlying_column(),
-                    map_col.underlying_offsets(),
-                    None,
-                ),
-                Value::Column(Column::Nullable(nullable_col)) => match nullable_col.column() {
-                    Column::Array(deref!(array_col)) => (
-                        array_col.underlying_column(),
-                        array_col.underlying_offsets(),
-                        keep_outer_validity.then(|| nullable_col.validity().clone()),
-                    ),
-                    Column::Map(deref!(map_col)) => (
-                        map_col.underlying_column(),
-                        map_col.underlying_offsets(),
-                        keep_outer_validity.then(|| nullable_col.validity().clone()),
-                    ),
-                    _ => unreachable!(),
-                },
-                _ => unreachable!(),
-            };
-
+        let lambda_idx = args.len() - 1;
+        if let Some((inner_col, offsets, validity, mut entries)) = lambda::prepare(
+            self.fn_registry,
+            self.func_ctx.random_function_seed,
+            &args,
+            &data_types,
+            lambda_idx,
+            expr,
+        )? {
             if matches!(
                 func_name,
                 "map_filter" | "map_transform_keys" | "map_transform_values"
@@ -2137,22 +2143,20 @@ impl<'a> Evaluator<'a> {
                     Column::Tuple(t) => (t[0].clone(), t[1].clone()),
                     _ => unreachable!(),
                 };
-                let block = DataBlock::new(
-                    vec![key_col.clone().into(), value_col.clone().into()],
-                    inner_col.len(),
-                );
+                entries.push(key_col.clone().into());
+                entries.push(value_col.clone().into());
+                let block = DataBlock::new(entries, inner_col.len());
                 let result_col = self.eval_lambda_block(&block, expr)?;
 
                 let map_col = match func_name {
                     "map_filter" => {
-                        let result_col = result_col.remove_nullable();
-                        let bitmap = result_col.as_boolean().unwrap();
+                        let bitmap = lambda::filter_bitmap(result_col);
                         let (filtered_key_col, filtered_value_col) =
-                            (key_col.filter(bitmap), value_col.filter(bitmap));
+                            (key_col.filter(&bitmap), value_col.filter(&bitmap));
                         let inner_column =
                             Column::Tuple(vec![filtered_key_col, filtered_value_col]);
                         let offsets =
-                            Self::build_filtered_offsets(offsets.as_slice(), bitmap).into();
+                            Self::build_filtered_offsets(offsets.as_slice(), &bitmap).into();
                         Column::Map(Box::new(ArrayColumn::new(inner_column, offsets)))
                     }
                     "map_transform_keys" => {
@@ -2168,18 +2172,17 @@ impl<'a> Evaluator<'a> {
                 };
                 return Ok(Self::wrap_lambda_column(map_col, validity));
             } else {
-                let entry = inner_col.clone().into();
-                let block = DataBlock::new(vec![entry], inner_col.len());
+                entries.push(inner_col.clone().into());
+                let block = DataBlock::new(entries, inner_col.len());
                 let result_col = self.eval_lambda_block(&block, expr)?;
 
                 let array_col = if func_name == "array_filter" {
-                    let result_col = result_col.remove_nullable();
-                    let bitmap = result_col.as_boolean().unwrap();
-                    let filtered_inner_col = inner_col.filter(bitmap);
+                    let bitmap = lambda::filter_bitmap(result_col);
+                    let filtered_inner_col = inner_col.filter(&bitmap);
 
                     Column::Array(Box::new(ArrayColumn::new(
                         filtered_inner_col,
-                        Self::build_filtered_offsets(offsets.as_slice(), bitmap).into(),
+                        Self::build_filtered_offsets(offsets.as_slice(), &bitmap).into(),
                     )))
                 } else {
                     Column::Array(Box::new(ArrayColumn::new(result_col, offsets)))
@@ -2216,12 +2219,11 @@ impl<'a> Evaluator<'a> {
                     let result_col = self.eval_lambda_block(&block, expr)?;
 
                     let val = if func_name == "array_filter" {
-                        let result_col = result_col.remove_nullable();
-                        let bitmap = result_col.as_boolean().unwrap();
+                        let bitmap = lambda::filter_bitmap(result_col);
 
                         let src_entry = block.get_by_offset(lambda_idx);
                         let src_col = src_entry.as_column().unwrap();
-                        let filtered_col = src_col.filter(bitmap);
+                        let filtered_col = src_col.filter(&bitmap);
                         Scalar::Array(filtered_col)
                     } else {
                         Scalar::Array(result_col)
@@ -2243,8 +2245,7 @@ impl<'a> Evaluator<'a> {
                     let result_col = self.eval_lambda_block(&block, expr)?;
                     let val = match func_name {
                         "map_filter" => {
-                            let result_col = result_col.remove_nullable();
-                            let bitmap = result_col.as_boolean().unwrap();
+                            let bitmap = lambda::filter_bitmap(result_col);
 
                             let (key_entry, value_entry) = (
                                 block.get_by_offset(lambda_idx),
@@ -2255,7 +2256,7 @@ impl<'a> Evaluator<'a> {
                                 value_entry.as_column().unwrap(),
                             );
                             let (filtered_key_col, filtered_value_col) =
-                                (key_col.filter(bitmap), value_col.filter(bitmap));
+                                (key_col.filter(&bitmap), value_col.filter(&bitmap));
                             Scalar::Map(Column::Tuple(vec![filtered_key_col, filtered_value_col]))
                         }
                         "map_transform_keys" => {
@@ -2752,10 +2753,16 @@ impl CheckStrictValue {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_column::bitmap::Bitmap;
     use databend_common_column::bitmap::MutableBitmap;
 
     use super::merge_eval_errors;
+    use crate::Column;
     use crate::EvalErrors;
+    use crate::Evaluator;
+    use crate::types::BinaryColumn;
+    use crate::types::binary::BinaryColumnBuilder;
+    use crate::types::variant::JSONB_NULL;
 
     fn rows(failed: &[bool], message: &str) -> Option<EvalErrors> {
         Some(EvalErrors::Rows(
@@ -2784,5 +2791,152 @@ mod tests {
             merge_eval_errors(&mut merged, source);
             assert_eq!(merged, expected);
         }
+    }
+
+    const ARRAY: u32 = 0x8000_0000;
+    const OBJECT: u32 = 0x4000_0000;
+    const SCALAR: u32 = 0x2000_0000;
+    const STRING: u32 = 0x1000_0000;
+    const NUMBER: u32 = 0x2000_0000;
+    const TRUE: u32 = 0x4000_0000;
+    const CONTAINER: u32 = 0x5000_0000;
+    const EXTENSION: u32 = 0x6000_0000;
+
+    /// JSONB bytes from a header word, `JEntry` words and payload.
+    fn jsonb_bytes(words: &[u32], payload: &[u8]) -> Vec<u8> {
+        let mut v: Vec<u8> = words.iter().flat_map(|x| x.to_be_bytes()).collect();
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn enc(json: &str) -> Vec<u8> {
+        jsonb::parse_owned_jsonb(json.as_bytes()).unwrap().to_vec()
+    }
+
+    fn variant_column(rows: &[Vec<u8>]) -> BinaryColumn {
+        let mut b = BinaryColumnBuilder::with_capacity(rows.len(), 64);
+        for r in rows {
+            b.put_slice(r);
+            b.commit_row();
+        }
+        b.build()
+    }
+
+    fn texts(c: &Column) -> String {
+        let v = c.as_variant().unwrap();
+        let it = v.iter().map(|b| jsonb::from_slice(b).unwrap().to_string());
+        it.collect::<Vec<_>>().join(",")
+    }
+
+    #[test]
+    fn variant_elements_and_entries() {
+        let validity = Bitmap::from([true, true, true, true, true, false, true]);
+        let invalid = Some(Bitmap::from([true, true, true, true, true, true, false]));
+
+        let bad_array = jsonb_bytes(&[ARRAY | 2, TRUE, STRING | 99], &[]);
+        let arrays = variant_column(&[
+            enc(r#"[null,true,false,42,"hi",[1,2],{"a":"b"}]"#),
+            enc("[]"),
+            JSONB_NULL.to_vec(),
+            enc(r#"{"k":1}"#),
+            enc("123"),
+            vec![9; 2],
+            bad_array,
+        ]);
+        assert!(Evaluator::variant_array_elements(&arrays, Some(&validity), false).is_err());
+        let (el, off, inv) =
+            Evaluator::variant_array_elements(&arrays, Some(&validity), true).unwrap();
+        assert_eq!(texts(&el), r#"null,true,false,42,"hi",[1,2],{"a":"b"}"#);
+        assert_eq!((off, inv), (vec![0, 7, 7, 7, 7, 7, 7, 7], invalid.clone()));
+
+        let bad_object = jsonb_bytes(
+            &[OBJECT | 2, STRING | 1, STRING | 1, TRUE, STRING | 50],
+            b"km",
+        );
+        let objects = variant_column(&[
+            enc(r#"{"a":1,"b":"hi","c":null,"d":[10],"e":{"x":true}}"#),
+            enc("{}"),
+            JSONB_NULL.to_vec(),
+            enc("[1,2]"),
+            enc("42"),
+            vec![9; 2],
+            bad_object,
+        ]);
+        assert!(Evaluator::variant_object_entries(&objects, Some(&validity), false).is_err());
+        let (ks, vs, off, inv) =
+            Evaluator::variant_object_entries(&objects, Some(&validity), true).unwrap();
+        let keys: Vec<_> = ks.as_string().unwrap().iter().collect();
+        assert_eq!(keys, ["a", "b", "c", "d", "e"]);
+        assert_eq!(texts(&vs), r#"1,"hi",null,[10],{"x":true}"#);
+        assert_eq!((off, inv), (vec![0, 5, 5, 5, 5, 5, 5, 5], invalid));
+    }
+
+    #[test]
+    fn variant_elements_check_what_from_slice_checks() {
+        // Run on a 16 MiB stack because debug builds of `jsonb::from_slice` recurse 512 frames.
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(check_variant_elements_like_from_slice)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_variant_elements_like_from_slice() {
+        let nested = |depth: usize| {
+            let mut cur = jsonb_bytes(&[ARRAY], &[]);
+            for _ in 1..depth {
+                cur = jsonb_bytes(&[ARRAY | 1, CONTAINER | cur.len() as u32], &cur);
+            }
+            cur
+        };
+        let depth_512 = nested(512);
+        let depth_513 = nested(513);
+        assert!(jsonb::from_slice(&depth_512).is_ok());
+        let (el, off, inv) =
+            Evaluator::variant_array_elements(&variant_column(&[depth_512]), None, false).unwrap();
+        assert_eq!((el.len(), off, inv), (1, vec![0, 1], None));
+
+        // Each value fails `jsonb::from_slice`, so the cast fails, or TRY_CAST makes it NULL
+        // instead of returning some of its elements.
+        let bad = [
+            // A reserved JEntry type.
+            jsonb_bytes(&[ARRAY | 1, 0x7000_0000], &[]),
+            jsonb_bytes(&[ARRAY | 1, NUMBER | 1], &[0xFF]),
+            // A date is 4 bytes after its type byte.
+            jsonb_bytes(&[ARRAY | 1, EXTENSION | 2], &[0x10, 0x01]),
+            // An object with a bad number, which is not an array but still checked.
+            jsonb_bytes(&[OBJECT | 1, STRING | 1, NUMBER | 1], &[b'a', 0xFF]),
+            depth_513,
+            jsonb_bytes(&[SCALAR, NUMBER | 1], &[0xFF]),
+        ];
+        for value in &bad {
+            assert!(jsonb::from_slice(value).is_err(), "{value:x?}");
+        }
+        let col = variant_column(&bad);
+        assert!(Evaluator::variant_array_elements(&col, None, false).is_err());
+        let (el, off, inv) = Evaluator::variant_array_elements(&col, None, true).unwrap();
+        assert_eq!((el.len(), off), (0, vec![0; bad.len() + 1]));
+        assert_eq!(inv, Some(Bitmap::from_iter(bad.iter().map(|_| false))));
+
+        let bad_array = jsonb_bytes(&[ARRAY | 1, NUMBER | 1], &[0xFF]);
+        let col = variant_column(&[bad_array]);
+        assert!(Evaluator::variant_object_entries(&col, None, false).is_err());
+        let (_, _, _, inv) = Evaluator::variant_object_entries(&col, None, true).unwrap();
+        assert_eq!(inv, Some(Bitmap::from([false])));
+
+        // A duplicate key is decoded by `jsonb::from_slice`: the last value wins.
+        let dup = jsonb_bytes(
+            &[OBJECT | 2, STRING | 1, STRING | 1, NUMBER | 2, NUMBER | 2],
+            &[b'k', b'k', 0x40, 1, 0x40, 2],
+        );
+        let expected = jsonb::from_slice(&dup).unwrap();
+        let expected = expected.as_object().unwrap();
+        let col = variant_column(&[dup.clone()]);
+        let (ks, vs, off, inv) = Evaluator::variant_object_entries(&col, None, true).unwrap();
+        assert_eq!(ks.as_string().unwrap().iter().collect::<Vec<_>>(), ["k"]);
+        assert_eq!((off, inv), (vec![0, expected.len() as u64], None));
+        let value = vs.as_variant().unwrap().index(0).unwrap();
+        assert_eq!(jsonb::from_slice(value).unwrap(), expected["k"]);
     }
 }

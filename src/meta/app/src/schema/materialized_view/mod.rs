@@ -45,6 +45,14 @@ pub const OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ: &str = "materialized_view_
 pub const OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON: &str = "materialized_view_invalid_reason";
 /// Internal table option holding the source columns the MV reads, as JSON.
 pub const OPT_KEY_MATERIALIZED_VIEW_SOURCE_COLUMNS: &str = "materialized_view_source_columns";
+/// Internal table option on a source table: how many materialized views read it.
+///
+/// Written by the meta API only: `0` when a FUSE table is created, the number of source bindings
+/// whenever CREATE or DROP of a materialized view changes them, and on the first metadata commit
+/// of a table created before the option existed. Absent means unknown, so readers must list the
+/// bindings. A count may exceed the bindings (garbage collection removes bindings without
+/// rewriting the source), never fall below them while every writer records it.
+pub const OPT_KEY_MATERIALIZED_VIEW_COUNT: &str = "materialized_view_count";
 /// Hidden physical column used to match source DELETE/UPDATE rows during refresh.
 pub const MATERIALIZED_VIEW_SOURCE_ROW_ID_COLUMN: &str = "_mv_source_row_id";
 
@@ -162,6 +170,28 @@ impl TableMeta {
     pub fn is_valid_materialized_view(&self) -> bool {
         self.materialized_view_invalid_reason().is_none()
     }
+
+    /// The number of materialized views reading this table, see
+    /// [`OPT_KEY_MATERIALIZED_VIEW_COUNT`]. `None` when it is not recorded or not a number.
+    pub fn materialized_view_count(&self) -> Option<u64> {
+        self.options
+            .get(OPT_KEY_MATERIALIZED_VIEW_COUNT)?
+            .parse::<u64>()
+            .ok()
+    }
+
+    /// Whether a materialized view may read this table: `false` only when the recorded count is
+    /// 0, so a caller can skip listing the source bindings.
+    pub fn may_have_materialized_views(&self) -> bool {
+        self.materialized_view_count() != Some(0)
+    }
+
+    pub fn set_materialized_view_count(&mut self, count: u64) {
+        self.options.insert(
+            OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+            count.to_string(),
+        );
+    }
 }
 
 /// Definition associated with a materialized-view table.
@@ -235,6 +265,7 @@ pub struct ListedMaterializedView {
 
 #[cfg(test)]
 mod tests {
+    use super::OPT_KEY_MATERIALIZED_VIEW_COUNT;
     use super::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
     use super::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_SEQ;
     use crate::schema::TableMeta;
@@ -275,5 +306,29 @@ mod tests {
             "42".to_string(),
         );
         assert_eq!(table_meta.materialized_view_source_table_seq().unwrap(), 42);
+    }
+
+    #[test]
+    fn test_materialized_view_count() {
+        let mut table_meta = TableMeta::default();
+
+        // A table of an older version records no count: it may have materialized views.
+        assert_eq!(table_meta.materialized_view_count(), None);
+        assert!(table_meta.may_have_materialized_views());
+
+        table_meta.options.insert(
+            OPT_KEY_MATERIALIZED_VIEW_COUNT.to_string(),
+            "invalid".to_string(),
+        );
+        assert_eq!(table_meta.materialized_view_count(), None);
+        assert!(table_meta.may_have_materialized_views());
+
+        table_meta.set_materialized_view_count(0);
+        assert_eq!(table_meta.materialized_view_count(), Some(0));
+        assert!(!table_meta.may_have_materialized_views());
+
+        table_meta.set_materialized_view_count(2);
+        assert_eq!(table_meta.materialized_view_count(), Some(2));
+        assert!(table_meta.may_have_materialized_views());
     }
 }

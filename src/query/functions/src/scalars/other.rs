@@ -35,6 +35,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::domain_evaluator;
 use databend_common_expression::error_to_null;
+use databend_common_expression::reset_null_values;
 use databend_common_expression::scalar_evaluator;
 use databend_common_expression::try_vectorize_with_builder_1_arg;
 use databend_common_expression::try_vectorize_with_row_builder_1_arg;
@@ -68,13 +69,16 @@ use rand::Rng;
 use rand::SeedableRng;
 use uuid::Uuid;
 
+/// The internal function that resets the values under the NULL rows of a masking policy value.
+pub const SANITIZE_NULLABLE: &str = "__sanitize_nullable";
+
 pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("inet_aton", &["ipv4_string_to_num"]);
     registry.register_aliases("try_inet_aton", &["try_ipv4_string_to_num"]);
     registry.register_aliases("inet_ntoa", &["ipv4_num_to_string"]);
     registry.register_aliases("try_inet_ntoa", &["try_ipv4_num_to_string"]);
     registry.register_aliases("assume_not_null", &["remove_nullable"]);
-    registry.register_aliases("gen_random_uuid", &["uuid"]);
+    registry.register_aliases("gen_random_uuid", &["uuid", "uuid_string"]);
 
     register_inet_aton(registry);
     register_inet_ntoa(registry);
@@ -160,6 +164,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .scalar_builder("typeof")
         .function()
         .typed_1_arg::<GenericType<0>, StringType>()
+        .calc_domain(|_, _| FunctionDomain::Full)
         .vectorized(|_, ctx| Value::Scalar(ctx.generics[0].sql_name()))
         .register();
 
@@ -205,6 +210,49 @@ pub fn register(registry: &mut FunctionRegistry) {
         }))
     }));
     registry.register_function_factory("__runtime_filter", runtime_filter);
+
+    // Wraps the value of a masking policy, which may still hold the masked value in rows that it
+    // does not show: under the NULL rows it returns, and in the rows outside the validity of the
+    // call, which `if` leaves as they are when it returns a branch for the rows it selects. An
+    // outer `if(cond, masked, NULL)` turns the latter into NULL rows too, and a function that
+    // reads past the validity, such as `assume_not_null`, would return them. Those rows become
+    // NULL rows, or hold the default value for a type that is not nullable. The domain is the
+    // one of the argument: the rows of the caller are left as they are.
+    let sanitize_nullable = FunctionFactory::Closure(Box::new(|params, args_type: &[DataType]| {
+        if !params.is_empty() || args_type.len() != 1 {
+            return None;
+        }
+        Some(Arc::new(Function {
+            signature: FunctionSignature {
+                name: SANITIZE_NULLABLE.to_string(),
+                args_type: args_type.to_vec(),
+                return_type: args_type[0].clone(),
+            },
+            eval: FunctionEval::Scalar {
+                calc_domain: domain_evaluator(|_, args_domain| {
+                    FunctionDomain::Domain(args_domain[0].clone())
+                }),
+                eval: scalar_evaluator(|args, ctx| match &args[0] {
+                    Value::Scalar(scalar) => Value::Scalar(scalar.clone()),
+                    Value::Column(col) => {
+                        // The active rows, when some rows are not.
+                        let active = ctx.validity.as_ref().filter(|v| v.null_count() > 0);
+                        Value::Column(match active {
+                            None => reset_null_values(col.clone()),
+                            Some(active) => {
+                                let nullable = matches!(col, Column::Nullable(_));
+                                let col = col.clone().wrap_nullable(Some(active.clone()));
+                                let col = reset_null_values(col);
+                                if nullable { col } else { col.remove_nullable() }
+                            }
+                        })
+                    }
+                }),
+                derive_stat: None,
+            },
+        }))
+    }));
+    registry.register_function_factory(SANITIZE_NULLABLE, sanitize_nullable);
 
     registry.register_1_arg_core::<NullableType<GenericType<0>>, GenericType<0>, _, _>(
         "assume_not_null",

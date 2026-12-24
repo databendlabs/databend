@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::ColumnID;
@@ -33,6 +34,9 @@ use databend_common_expression::Value;
 use databend_common_expression::eval_function;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
+use databend_common_meta_app::schema::TableInfo;
+use databend_meta_client::types::MetaId;
 use parking_lot::RwLock;
 
 use super::expression_parser::bind_context_from_schema;
@@ -41,9 +45,66 @@ use crate::ScalarBinder;
 use crate::planner::semantic::NameResolutionContext;
 use crate::planner::semantic::PersistedTypeCheckAdapter;
 
-/// A TTL is either an absolute expiration column or a retention column plus
-/// a nonnegative, single-unit interval literal. Keep this classification shared
-/// by definition admission, schema revalidation and manual cleanup.
+/// Keep the original binding across table refreshes, including the refresh under
+/// the commit lock. A replacement column can have the same name and type.
+pub struct TtlBinding {
+    pub definition: String,
+    table_id: MetaId,
+    schema: TableSchemaRef,
+    column_name: OnceLock<Option<String>>,
+}
+
+impl TtlBinding {
+    pub fn new(table: &TableInfo, definition: String) -> Self {
+        Self {
+            definition,
+            table_id: table.ident.table_id,
+            schema: table.schema(),
+            column_name: OnceLock::new(),
+        }
+    }
+
+    pub fn validate(&self, table: &TableInfo) -> Result<()> {
+        if table.ident.table_id != self.table_id {
+            return Err(ErrorCode::UnresolvableConflict(
+                "TTL target table changed; retry the statement",
+            ));
+        }
+        if table.meta.ttl.as_deref() != Some(self.definition.as_str()) {
+            return Err(ErrorCode::UnresolvableConflict(
+                "TTL definition changed; retry the statement",
+            ));
+        }
+        if Arc::ptr_eq(&self.schema, &table.meta.schema) {
+            return Ok(());
+        }
+        // Parse only on refresh, at most once across RECLUSTER FINAL rounds.
+        let name = self
+            .column_name
+            .get_or_init(|| ttl_column_name(&self.definition).ok());
+        if let Some(name) = name
+            && let Ok(old) = self.schema.field_with_name(name)
+            && let Ok(new) = table.meta.schema.field_with_name(name)
+            && old == new
+        {
+            return Ok(());
+        }
+        Err(ErrorCode::UnresolvableConflict(
+            "TTL column changed; retry the statement",
+        ))
+    }
+}
+
+/// Stored identifiers are already normalized, independent of the current session.
+fn ttl_column_name(sql: &str) -> Result<String> {
+    let ast = parse_expr(&tokenize_sql(sql)?, Dialect::default())?;
+    let (AstExpr::ColumnRef { column, .. }, _) = ttl_parts(&ast)? else {
+        return Err(invalid_ttl());
+    };
+    Ok(column.column.name().to_owned())
+}
+
+/// A TTL is a time column, optionally plus a nonnegative single-unit interval.
 fn ttl_parts(expr: &AstExpr) -> Result<(&AstExpr, Option<&AstExpr>)> {
     let (column, interval) = match expr {
         AstExpr::ColumnRef { .. } => (expr, None),
@@ -141,7 +202,7 @@ fn timestamp_literal(micros: i64) -> Result<AstExpr> {
 /// Build a column-to-constant DELETE predicate, preserving ordinary SQL time-zone
 /// arithmetic. Retention TTL uses column < cutoff - interval, not column +
 /// interval <= cutoff: these are deliberately different at calendar boundaries.
-pub(crate) fn materialize_ttl_predicate(
+pub fn materialize_ttl_predicate(
     ctx: Arc<dyn TableContext>,
     schema: &TableSchemaRef,
     sql: &str,
@@ -156,9 +217,7 @@ pub(crate) fn materialize_ttl_predicate(
     let func_ctx = ctx.get_function_context()?;
     let cutoff = func_ctx.now.timestamp_micros();
     let (op, threshold) = if let Some(interval) = interval {
-        let (value, _) = eval_function(
-            None,
-            "minus",
+        let (value, _) = local_fn!("minus").eval(
             [
                 (
                     Value::Scalar(Scalar::Timestamp(cutoff)),
@@ -168,7 +227,6 @@ pub(crate) fn materialize_ttl_predicate(
             ],
             &func_ctx,
             1,
-            &BUILTIN_FUNCTIONS,
         )?;
         let Some(ScalarRef::Timestamp(threshold)) = value.index(0) else {
             return Err(ErrorCode::Internal("TTL cutoff must be a TIMESTAMP"));
@@ -188,4 +246,67 @@ pub(crate) fn materialize_ttl_predicate(
         }),
         right: Box::new(timestamp_literal(threshold)?),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchema;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_meta_app::schema::TableIdent;
+    use databend_common_meta_app::schema::TableMeta;
+
+    use super::*;
+
+    fn table_info(table_id: u64, schema: TableSchema, ttl: &str) -> TableInfo {
+        TableInfo {
+            ident: TableIdent::new(table_id, 1),
+            meta: TableMeta {
+                schema: Arc::new(schema),
+                ttl: Some(ttl.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Statements deleting expired rows check the table again on commit retries, and
+    /// MATERIALIZE TTL also after taking its lock.
+    #[test]
+    fn test_ttl_binding_revalidation() -> Result<()> {
+        let schema = TableSchema::new(vec![
+            TableField::new("ts", TableDataType::Timestamp),
+            TableField::new("next_ts", TableDataType::Timestamp),
+        ]);
+        let bound = table_info(1, schema.clone(), "ts");
+        let binding = TtlBinding::new(&bound, "ts".to_string());
+        binding.validate(&bound)?;
+
+        let mut unrelated = schema.clone();
+        unrelated.add_columns(&[TableField::new(
+            "unrelated",
+            TableDataType::Number(NumberDataType::Int32),
+        )])?;
+        binding.validate(&table_info(1, unrelated, "ts"))?;
+
+        // RENAME COLUMN ts TO old_ts, then next_ts TO ts: same name and type, another column.
+        let mut swapped = schema.clone();
+        swapped.rename_field(0, "old_ts");
+        swapped.rename_field(1, "ts");
+        for (changed, message) in [
+            (
+                table_info(1, schema.clone(), "ts + INTERVAL 1 DAY"),
+                "TTL definition changed",
+            ),
+            (table_info(1, swapped, "ts"), "TTL column changed"),
+            // CREATE OR REPLACE TABLE.
+            (table_info(2, schema, "ts"), "TTL target table changed"),
+        ] {
+            let err = binding.validate(&changed).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::UNRESOLVABLE_CONFLICT, "{err}");
+            assert!(err.message().contains(message), "{err}");
+        }
+        Ok(())
+    }
 }

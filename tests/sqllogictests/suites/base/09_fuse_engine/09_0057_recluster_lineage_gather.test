@@ -1,0 +1,385 @@
+# Recluster ordered Parquet blocks through the unified range + key-first lineage gather path.
+# Rows of all types (including wide multi-page strings, nested arrays/maps/tuples, variants,
+# later-added default columns, and dictionary-disabled columns) must survive unchanged and
+# converge to low clustering depth.
+
+statement ok
+DROP DATABASE IF EXISTS db_09_0057_lineage
+
+statement ok
+CREATE DATABASE db_09_0057_lineage
+
+statement ok
+USE db_09_0057_lineage
+
+statement ok
+SET max_threads = 4
+
+statement ok
+SET enable_range_recluster = 1
+
+statement ok
+CREATE TABLE t(k int not null, payload string not null) CLUSTER BY(k) row_per_block=1000
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 0) % 1000, concat('a', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 1) % 1000, concat('b', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 2) % 1000, concat('c', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 3) % 1000, concat('d', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 4) % 1000, concat('e', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 5) % 1000, concat('f', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 6) % 1000, concat('g', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t SELECT (number * 37 + 7) % 1000, concat('h', to_string(number)) FROM numbers(1000)
+
+query IIII
+SELECT count(), sum(k), sum(length(payload)), count(DISTINCT (k, payload)) FROM t
+----
+8000 3996000 31120 8000
+
+statement ok
+ALTER TABLE t RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(k), sum(length(payload)), count(DISTINCT (k, payload)) FROM t
+----
+8000 3996000 31120 8000
+
+query II
+SELECT k, count() FROM t WHERE k IN (0, 499, 999) GROUP BY k ORDER BY k
+----
+0 8
+499 8
+999 8
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0057_lineage','t')
+----
+1
+
+# A computed cluster key adds an extra key column; a later column reads as a default.
+statement ok
+ALTER TABLE t ADD COLUMN extra string DEFAULT 'default-value'
+
+statement ok
+ALTER TABLE t CLUSTER BY(-k)
+
+statement ok
+INSERT INTO t(k, payload) SELECT number, concat('i', to_string(number)) FROM numbers(1000)
+
+statement ok
+ALTER TABLE t RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(k), count(DISTINCT (k, payload)), count_if(extra = 'default-value') FROM t
+----
+9000 4495500 9000 9000
+
+# Wide rows with a large multi-page string column (~19 MiB/block) across 12 overlapping blocks
+# (~235 MiB total > 64 MiB recluster_block_size) exercise the streaming key-first lineage gather
+# path on both single-node and multi-node clusters, covering variants, arrays, maps, tuples,
+# nulls, and dictionary-encoded columns.
+statement ok
+SET recluster_block_size = 67108864
+
+statement ok
+CREATE TABLE w(
+    k int not null,
+    s string not null,
+    v variant null,
+    a array(int null) null,
+    m map(string, int) null,
+    hm map(string, string) null,
+    tup tuple(int, string) null,
+    n int null,
+    d string not null
+) CLUSTER BY(k) row_per_block=6000 data_page_rows=97
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 0) % 6000, concat(sha2(to_string(number * 24 + 0), 512), sha2(to_string(number * 24 + 1), 512), sha2(to_string(number * 24 + 2), 512), sha2(to_string(number * 24 + 3), 512), sha2(to_string(number * 24 + 4), 512), sha2(to_string(number * 24 + 5), 512), sha2(to_string(number * 24 + 6), 512), sha2(to_string(number * 24 + 7), 512), sha2(to_string(number * 24 + 8), 512), sha2(to_string(number * 24 + 9), 512), sha2(to_string(number * 24 + 10), 512), sha2(to_string(number * 24 + 11), 512), sha2(to_string(number * 24 + 12), 512), sha2(to_string(number * 24 + 13), 512), sha2(to_string(number * 24 + 14), 512), sha2(to_string(number * 24 + 15), 512), sha2(to_string(number * 24 + 16), 512), sha2(to_string(number * 24 + 17), 512), sha2(to_string(number * 24 + 18), 512), sha2(to_string(number * 24 + 19), 512), sha2(to_string(number * 24 + 20), 512), sha2(to_string(number * 24 + 21), 512), sha2(to_string(number * 24 + 22), 512), sha2(to_string(number * 24 + 23), 512)), parse_json(concat('{"id":', to_string(number), ',"tag":"', md5(to_string(number)), '"}')), if(number % 5 = 0, NULL, [number::int, NULL, (number % 3)::int]), if(number % 4 = 0, NULL, map(['k', concat('k', to_string(number % 3))], [number::int, 1])), map([md5(to_string(number))], [md5(to_string(number * 3))]), if(number % 6 = 0, NULL, (number::int, to_string(number))), if(number % 3 = 0, NULL, number::int), concat('d', to_string(number % 4)) FROM numbers(6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 1) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 2) % 6000, s, NULL, [], map([], []), hm, (number::int, ''), NULL, 'd' FROM (SELECT row_number() OVER () - 1 AS number, s, hm FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 3) % 6000, s, parse_json(to_string(number)), [number::int], map(['x', 'y'], [1, 2]), NULL, NULL, number::int, concat('d', to_string(number % 2)) FROM (SELECT row_number() OVER () - 1 AS number, s FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 4) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 5) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 6) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 7) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 8) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 9) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 10) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+INSERT INTO w SELECT (number * 7919 + 11) % 6000, s, v, a, m, hm, tup, n, d FROM (SELECT row_number() OVER () - 1 AS number, s, v, a, m, hm, tup, n, d FROM w LIMIT 6000)
+
+statement ok
+CREATE TABLE w_before AS SELECT count() AS c, sum(k) AS sk, sum(crc32(concat(k::string, s, ifnull(v::string, 'N'), ifnull(to_variant(a)::string, 'N'), ifnull(to_variant(m)::string, 'N'), ifnull(to_variant(hm)::string, 'N'), ifnull(to_variant(tup)::string, 'N'), ifnull(n::string, 'N'), d))) AS chk FROM w
+
+# Two workers keep three outputs in flight.
+statement ok
+SET max_threads = 2
+
+statement ok
+ALTER TABLE w RECLUSTER FINAL
+
+statement ok
+SET max_threads = 4
+
+query I
+SELECT (a.c = b.c AND a.sk = b.sk AND a.chk = b.chk)::INT FROM w_before a CROSS JOIN (SELECT count() AS c, sum(k) AS sk, sum(crc32(concat(k::string, s, ifnull(v::string, 'N'), ifnull(to_variant(a)::string, 'N'), ifnull(to_variant(m)::string, 'N'), ifnull(to_variant(hm)::string, 'N'), ifnull(to_variant(tup)::string, 'N'), ifnull(n::string, 'N'), d))) AS chk FROM w) b
+----
+1
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0057_lineage','w')
+----
+1
+
+# Without dictionaries, map pages do not tell their rows: each map field of a run is decoded
+# at once, and array pages are counted by the rows they decode.
+statement ok
+CREATE TABLE w2(
+    k int not null,
+    s string not null,
+    v variant null,
+    a array(int null) null,
+    m map(string, int) null,
+    hm map(string, string) null,
+    tup tuple(int, string) null,
+    n int null,
+    d string not null
+) CLUSTER BY(k) row_per_block=6000 data_page_rows=97 enable_parquet_dictionary=false
+
+statement ok
+SET max_threads = 1
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 0
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 1
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 2
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 3
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 4
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 5
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 6
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 7
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 8
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 9
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 10
+
+statement ok
+INSERT INTO w2 SELECT * FROM w WHERE k % 12 = 11
+
+# With a TTL, FINAL also drops an expired segment. The blocks written before the TTL
+# column was added read its default, which has not expired, so every earlier row stays.
+statement ok
+ALTER TABLE w2 ADD COLUMN expires TIMESTAMP DEFAULT '2099-01-01 00:00:00'
+
+statement ok
+ALTER TABLE w2 SET TTL expires
+
+statement ok
+INSERT INTO w2 SELECT *, '2000-01-01 00:00:00'::TIMESTAMP FROM w LIMIT 1
+
+statement ok
+SET max_threads = 4
+
+statement ok
+ALTER TABLE w2 RECLUSTER FINAL
+
+query I
+SELECT (a.c = b.c AND a.sk = b.sk AND a.chk = b.chk)::INT FROM w_before a CROSS JOIN (SELECT count() AS c, sum(k) AS sk, sum(crc32(concat(k::string, s, ifnull(v::string, 'N'), ifnull(to_variant(a)::string, 'N'), ifnull(to_variant(m)::string, 'N'), ifnull(to_variant(hm)::string, 'N'), ifnull(to_variant(tup)::string, 'N'), ifnull(n::string, 'N'), d))) AS chk FROM w2) b
+----
+1
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0057_lineage','w2')
+----
+1
+
+# Session-dependent cluster keys (e.g., to_date(ts) across timezones) can make blocks written
+# under one timezone appear unordered under another; lineage gather must fall back cleanly to
+# range shuffle on the next FINAL round and preserve all rows.
+# The 20-block staggered chain triggers lineage_gather=true on both single-node and 3-node
+# clusters (testing both local and remote-worker fallback + segment-claim release before retry).
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE tz_t(
+    ts timestamp not null,
+    id int not null,
+    s string not null
+) CLUSTER BY(to_date(ts), id) row_per_block=6000
+
+statement ok
+CREATE TABLE tz_src AS SELECT row_number() OVER () - 1 AS rn, s FROM w LIMIT 6000
+
+statement ok
+SET max_threads = 1
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (0 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (1 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (2 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (3 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (4 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (5 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (6 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (7 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (8 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (9 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (10 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (11 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (12 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (13 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (14 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (15 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (16 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (17 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (18 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+INSERT INTO tz_t SELECT if(rn % 2 = 0, '2025-01-01 20:00:00'::timestamp, '2025-01-01 02:00:00'::timestamp), (19 * 5990 + rn)::int, s FROM tz_src
+
+statement ok
+SET max_threads = 4
+
+statement ok
+CREATE TABLE tz_before AS SELECT count() AS c, sum(id) AS sid, sum(crc32(concat(to_unix_timestamp(ts)::string, ':', id::string, ':', s))) AS chk FROM tz_t
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+statement ok
+ALTER TABLE tz_t RECLUSTER FINAL
+
+query I
+SELECT (a.c = b.c AND a.sid = b.sid AND a.chk = b.chk)::INT FROM tz_before a CROSS JOIN (SELECT count() AS c, sum(id) AS sid, sum(crc32(concat(to_unix_timestamp(ts)::string, ':', id::string, ':', s))) AS chk FROM tz_t) b
+----
+1
+
+query I
+SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0057_lineage','tz_t')
+----
+1
+
+statement ok
+UNSET timezone
+
+# Change tracking falls back cleanly and preserves origin identities.
+statement ok
+CREATE TABLE tracked(k int, payload string) CLUSTER BY(k) row_per_block=100 change_tracking=true
+
+statement ok
+INSERT INTO tracked VALUES (3, 'c'), (1, 'a')
+
+statement ok
+INSERT INTO tracked VALUES (4, 'd'), (2, 'b')
+
+statement ok
+ALTER TABLE tracked RECLUSTER FINAL
+
+query III
+SELECT count(), count(DISTINCT (_origin_block_id, _origin_block_row_num)), count(_origin_version) FROM tracked
+----
+4 4 4
+
+statement ok
+UNSET recluster_block_size
+
+statement ok
+UNSET enable_range_recluster
+
+statement ok
+UNSET max_threads
+
+statement ok
+DROP DATABASE db_09_0057_lineage

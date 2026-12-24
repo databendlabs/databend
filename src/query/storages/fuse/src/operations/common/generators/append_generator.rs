@@ -16,23 +16,18 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ColumnId;
-use databend_common_expression::Scalar;
-use databend_common_expression::TableDataType;
+use databend_common_expression::ComputedExpr;
+use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
-use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableInfo;
-use databend_common_sql::DefaultExprBinder;
+use databend_common_sql::is_session_independent_default;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
-use databend_storages_common_table_meta::meta::ColumnStatistics;
-use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use log::warn;
 
+use crate::FuseTable;
 use crate::operations::common::ConflictResolveContext;
 use crate::operations::common::SnapshotGenerator;
 use crate::operations::common::SnapshotMerged;
@@ -41,18 +36,13 @@ use crate::statistics::reducers::merge_statistics_mut;
 
 #[derive(Clone)]
 pub struct AppendGenerator {
-    pub(crate) ctx: Arc<dyn TableContext>,
-
-    leaf_default_values: HashMap<ColumnId, Scalar>,
     overwrite: bool,
     conflict_resolve_ctx: ConflictResolveContext,
 }
 
 impl AppendGenerator {
-    pub fn new(ctx: Arc<dyn TableContext>, overwrite: bool) -> Self {
+    pub fn new(overwrite: bool) -> Self {
         AppendGenerator {
-            ctx,
-            leaf_default_values: HashMap::new(),
             overwrite,
             conflict_resolve_ctx: ConflictResolveContext::None,
         }
@@ -60,24 +50,6 @@ impl AppendGenerator {
 
     pub fn is_overwrite(&self) -> bool {
         self.overwrite
-    }
-
-    fn check_fill_default(&self, summary: &Statistics) -> Result<bool> {
-        let mut fill_default_values = false;
-        // check if need to fill default value in statistics
-        for column_id in self
-            .conflict_resolve_ctx()?
-            .0
-            .merged_statistics
-            .col_stats
-            .keys()
-        {
-            if !summary.col_stats.contains_key(column_id) {
-                fill_default_values = true;
-                break;
-            }
-        }
-        Ok(fill_default_values)
     }
 }
 
@@ -113,24 +85,6 @@ impl SnapshotGenerator for AppendGenerator {
         (0, deleted_rows)
     }
 
-    async fn fill_default_values(
-        &mut self,
-        schema: &TableSchema,
-        previous: &Option<Arc<TableSnapshot>>,
-    ) -> Result<()> {
-        if let Some(snapshot) = previous {
-            if !self.overwrite && self.check_fill_default(&snapshot.summary)? {
-                let mut default_values = Vec::with_capacity(schema.num_fields());
-                for field in schema.fields() {
-                    default_values
-                        .push(DefaultExprBinder::try_new(self.ctx.clone())?.get_scalar(field)?);
-                }
-                self.leaf_default_values = schema.field_leaf_default_values(&default_values);
-            }
-        }
-        Ok(())
-    }
-
     fn do_generate_new_snapshot(
         &self,
         table_info: &TableInfo,
@@ -141,7 +95,9 @@ impl SnapshotGenerator for AppendGenerator {
     ) -> Result<TableSnapshot> {
         let table_schema = table_info.schema().as_ref().clone();
         let (snapshot_merged, expected_schema) = self.conflict_resolve_ctx()?;
-        if is_column_type_modified(&table_schema, expected_schema) {
+        // A retry may see a different segment format as well as a new schema.
+        let stored_on_read = FuseTable::computes_stored_on_read(table_info)?;
+        if !is_write_schema_compatible(expected_schema, &table_schema, stored_on_read) {
             return Err(ErrorCode::UnresolvableConflict(format!(
                 "schema was changed during insert, expected:{:?}, actual:{:?}",
                 expected_schema, table_schema
@@ -152,52 +108,9 @@ impl SnapshotGenerator for AppendGenerator {
 
         if let Some(snapshot) = previous {
             if !self.overwrite {
-                let mut summary = snapshot.summary.clone();
-
-                let leaf_fields = table_schema.leaf_fields();
-                let column_data_types: HashMap<ColumnId, &TableDataType> =
-                    HashMap::from_iter(leaf_fields.iter().map(|f| (f.column_id, &f.data_type)));
-
-                if self.check_fill_default(&summary)? {
-                    self.leaf_default_values
-                        .iter()
-                        .for_each(|(col_id, default_value)| {
-                            if let Some(data_type) = column_data_types.get(col_id) {
-                                if !summary.col_stats.contains_key(col_id) {
-                                    assert!(
-                                        default_value
-                                            .as_ref()
-                                            .is_value_of_type(&DataType::from(*data_type)),
-                                        "default value: {:?} is not of type: {:?}",
-                                        default_value,
-                                        data_type
-                                    );
-                                    if let Some((min, max)) = crate::statistics::scalar_min_max(
-                                        &DataType::from(*data_type),
-                                        default_value.clone(),
-                                    ) {
-                                        let (null_count, distinct_of_values) =
-                                            if default_value.is_null() {
-                                                (summary.row_count, Some(0))
-                                            } else {
-                                                (0, Some(1))
-                                            };
-                                        let col_stat = ColumnStatistics::new(
-                                            min,
-                                            max,
-                                            null_count,
-                                            0,
-                                            distinct_of_values,
-                                        );
-                                        summary.col_stats.insert(*col_id, col_stat);
-                                    }
-                                }
-                            } else {
-                                warn!("column id:{} not found in schema, while populating min/max values. the schema is {:?}", col_id, table_schema);
-                            }
-                        });
-                }
-
+                // ADD COLUMN completes the statistics of the rows that do not store the
+                // column. A summary without them cannot tell such rows from rows that
+                // store the column without statistics, so it is not completed here.
                 new_segments = snapshot_merged
                     .merged_segments
                     .iter()
@@ -205,7 +118,11 @@ impl SnapshotGenerator for AppendGenerator {
                     .cloned()
                     .collect();
 
-                merge_statistics_mut(&mut new_summary, &summary, cluster_key_info.as_ref());
+                merge_statistics_mut(
+                    &mut new_summary,
+                    &snapshot.summary,
+                    cluster_key_info.as_ref(),
+                );
             }
         }
 
@@ -218,6 +135,16 @@ impl SnapshotGenerator for AppendGenerator {
             }
         }
         new_summary.additional_stats_meta = table_stats_gen.additional_stats_meta();
+        let has_unmaterialized_stored = new_summary.block_count > 0
+            && table_schema.fields().iter().any(|f| {
+                matches!(
+                    f.computed_expr(),
+                    Some(databend_common_expression::ComputedExpr::Stored(_))
+                ) && expected_schema
+                    .fields()
+                    .iter()
+                    .all(|ef| ef.column_id != f.column_id)
+            });
         let mut snapshot = TableSnapshot::try_new(
             Some(table_info.ident.seq),
             previous.clone(),
@@ -232,19 +159,78 @@ impl SnapshotGenerator for AppendGenerator {
             // No previous segment survives an overwrite.
             snapshot.segment_zone_map = None;
         }
-        Ok(snapshot)
+        Ok(if has_unmaterialized_stored {
+            snapshot.with_format_version(TableSnapshot::UNMATERIALIZED_STORED_VERSION)
+        } else {
+            snapshot
+        })
     }
 }
 
-fn is_column_type_modified(schema: &TableSchema, expected_schema: &TableSchema) -> bool {
-    let expected: HashMap<_, _> = expected_schema
-        .fields()
-        .iter()
-        .map(|f| (f.column_id, &f.data_type))
-        .collect();
-    schema.fields().iter().any(|f| {
-        expected
-            .get(&f.column_id)
-            .is_some_and(|ty| **ty != f.data_type)
-    })
+/// Blocks written under `expected` must remain readable under `current`. Written columns
+/// already contain their defaults; newly added columns need stable missing values.
+/// A STORED column added meanwhile is computed on read if `stored_on_read`, see
+/// `FuseTable::computes_stored_on_read`. A MODIFY that changes the leaf count replaces
+/// column IDs. The two schemas alone cannot distinguish that from a DROP plus ADD, so
+/// reject both.
+pub(crate) fn is_write_schema_compatible(
+    expected: &TableSchema,
+    current: &TableSchema,
+    stored_on_read: bool,
+) -> bool {
+    fn physical(schema: &TableSchema) -> impl Iterator<Item = &TableField> {
+        schema
+            .fields()
+            .iter()
+            .filter(|f| !matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_))))
+    }
+    let mut written: HashMap<_, _> = physical(expected).map(|f| (f.column_id, f)).collect();
+    let mut added = false;
+    let compatible = physical(current).all(|f| match written.remove(&f.column_id) {
+        Some(old) => {
+            // DROP STORED keeps the values the writer computed.
+            old.data_type == f.data_type
+                && (f.computed_expr.is_none() || old.computed_expr == f.computed_expr)
+                && old.auto_increment_expr == f.auto_increment_expr
+        }
+        None => {
+            added = true;
+            match f.computed_expr {
+                Some(_) => stored_on_read,
+                None => {
+                    f.auto_increment_expr.is_none()
+                        && (current.initial_default(f.column_id).is_some()
+                            || is_session_independent_default(f))
+                }
+            }
+        }
+    });
+    compatible && (!added || written.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::types::NumberDataType;
+
+    use super::*;
+
+    // Without an initial default, buffered blocks cannot read a stable value of now().
+    #[test]
+    fn test_write_schema_requires_initial_clock_default() -> Result<()> {
+        let written = TableSchema::new(vec![TableField::new(
+            "id",
+            TableDataType::Number(NumberDataType::Int32),
+        )]);
+        let mut current = written.clone();
+        let clock = TableField::new("d", TableDataType::Timestamp)
+            .with_default_expr(Some("now()".to_string()));
+        current.add_column(&clock, 1)?;
+        assert!(!is_write_schema_compatible(&written, &current, true));
+
+        let clock_id = current.field(1).column_id;
+        current.set_initial_default(clock_id, "'2026-01-01 00:00:00.000000+00:00'".to_string());
+        assert!(is_write_schema_compatible(&written, &current, true));
+        Ok(())
+    }
 }

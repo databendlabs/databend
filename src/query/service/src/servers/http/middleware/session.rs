@@ -35,7 +35,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_metrics::http::metrics_incr_http_response_errors_count;
-use databend_enterprise_resources_management::ResourcesManagement;
 use databend_meta_client::types::NodeInfo;
 use fastrace::func_name;
 use headers::authorization::Basic;
@@ -69,7 +68,7 @@ use uuid::Uuid;
 use crate::auth::AuthMgr;
 use crate::auth::Credential;
 use crate::clusters::ClusterDiscovery;
-use crate::servers::HttpHandlerKind;
+use crate::ee_features::ResourcesManagement;
 use crate::servers::http::error::HttpErrorCode;
 use crate::servers::http::error::JsonErrorOnly;
 use crate::servers::http::error::QueryError;
@@ -81,6 +80,8 @@ use crate::servers::http::v1::HttpQueryContext;
 use crate::servers::http::v1::HttpQueryManager;
 use crate::servers::http::v1::HttpSessionConf;
 use crate::servers::http::v1::QueryResponse;
+use crate::servers::http::v1::outcome_unknown_response;
+use crate::servers::http::v1::submission_attempt;
 use crate::servers::login_history::LoginEventType;
 use crate::servers::login_history::LoginHandler;
 use crate::servers::login_history::LoginHistory;
@@ -96,7 +97,6 @@ pub enum EndpointKind {
     HeartBeat,
     StartQuery,
     PollQuery,
-    NoAuth,
     Verify,
     UploadToStage,
     SystemInfo,
@@ -119,16 +119,14 @@ impl EndpointKind {
 }
 
 pub struct HTTPSessionMiddleware {
-    pub kind: HttpHandlerKind,
     pub endpoint_kind: EndpointKind,
     pub auth_manager: Arc<AuthMgr>,
 }
 
 impl HTTPSessionMiddleware {
-    pub fn create(kind: HttpHandlerKind, endpoint_kind: EndpointKind) -> HTTPSessionMiddleware {
+    pub fn create(endpoint_kind: EndpointKind) -> HTTPSessionMiddleware {
         let auth_manager = AuthMgr::instance();
         HTTPSessionMiddleware {
-            kind,
             endpoint_kind,
             auth_manager,
         }
@@ -166,14 +164,7 @@ fn extract_baggage_from_headers(headers: &HeaderMap) -> Option<Vec<(String, Stri
     Some(result)
 }
 
-fn get_credential(
-    req: &Request,
-    _kind: HttpHandlerKind,
-    endpoint_kind: EndpointKind,
-) -> Result<Credential> {
-    if matches!(endpoint_kind, EndpointKind::NoAuth) {
-        return Ok(Credential::NoNeed);
-    }
+fn get_credential(req: &Request) -> Result<Credential> {
     let std_auth_headers: Vec<_> = req.headers().get_all(AUTHORIZATION).iter().collect();
     if std_auth_headers.len() > 1 {
         let msg = &format!(
@@ -308,7 +299,6 @@ impl<E: Endpoint> Middleware<E> for HTTPSessionMiddleware {
     fn transform(&self, ep: E) -> Self::Output {
         HTTPSessionEndpoint {
             ep,
-            kind: self.kind,
             endpoint_kind: self.endpoint_kind,
             auth_manager: self.auth_manager.clone(),
         }
@@ -317,7 +307,6 @@ impl<E: Endpoint> Middleware<E> for HTTPSessionMiddleware {
 
 pub struct HTTPSessionEndpoint<E> {
     ep: E,
-    pub kind: HttpHandlerKind,
     pub endpoint_kind: EndpointKind,
     pub auth_manager: Arc<AuthMgr>,
 }
@@ -369,7 +358,7 @@ impl<E> HTTPSessionEndpoint<E> {
 
         login_history.user_agent = user_agent.clone().unwrap_or_default();
 
-        let credential = get_credential(req, self.kind, self.endpoint_kind)?;
+        let credential = get_credential(req)?;
         login_history.auth_type = credential.type_name();
 
         // Extract and record username from credential before authenticate
@@ -619,9 +608,23 @@ async fn sticky_node_lost_response(
     mut req: Request,
     sticky_node_id: &str,
     endpoint_kind: EndpointKind,
+    client_query_id: Option<&String>,
 ) -> Response {
+    // A retried submission may have run on the lost node: its outcome is unknown,
+    // which a failed start would deny. Its metadata is validated as on a live
+    // node first. See `docs/designs/http-query-attempt.md`.
+    let is_retried_submission = if matches!(endpoint_kind, EndpointKind::StartQuery) {
+        match submission_attempt(req.headers(), client_query_id) {
+            Ok(attempt) => attempt.is_some_and(|attempt| attempt > 0),
+            Err(err) => return HttpErrorCode::bad_request(err).as_response(),
+        }
+    } else {
+        false
+    };
     let session = match endpoint_kind {
-        EndpointKind::StartQuery => request_body_session_conf(&mut req).await,
+        EndpointKind::StartQuery if !is_retried_submission => {
+            request_body_session_conf(&mut req).await
+        }
         _ => None,
     };
     let msg = format!(
@@ -629,6 +632,11 @@ async fn sticky_node_lost_response(
         get_request_info(req)
     );
     warn!("{}", msg);
+    if is_retried_submission {
+        return outcome_unknown_response(ErrorCode::QuerySubmissionOutcomeUnknown(format!(
+            "Query submission outcome unknown: sticky node '{sticky_node_id}' not found in cluster"
+        )));
+    }
     let err = ErrorCode::SessionNodeLost(msg);
     metrics_incr_http_response_errors_count(err.name(), err.code());
     // Built here instead of returned as Err: the outer `json_response`
@@ -734,10 +742,13 @@ impl<E: Endpoint> Endpoint for HTTPSessionEndpoint<E> {
                         );
                         forward_request(req, node).await
                     } else {
-                        Ok(
-                            sticky_node_lost_response(req, &sticky_node_id, self.endpoint_kind)
-                                .await,
+                        Ok(sticky_node_lost_response(
+                            req,
+                            &sticky_node_id,
+                            self.endpoint_kind,
+                            is_query_id_from_client.then_some(&query_id),
                         )
+                        .await)
                     };
                 }
             } else if let Some(warehouse) = headers.get(HEADER_WAREHOUSE) {
@@ -903,6 +914,7 @@ pub async fn json_response<E: Endpoint>(next: E, req: Request) -> PoemResult<Res
             Json(JsonErrorOnly {
                 error: QueryError {
                     code: err.status().as_u16(),
+                    sql_state: None,
                     message: err.to_string(),
                     detail: None,
                 },

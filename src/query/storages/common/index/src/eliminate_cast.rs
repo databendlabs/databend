@@ -32,6 +32,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::visit_expr;
 use databend_common_expression::with_integer_mapped_type;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 
 pub(super) struct RewriteVisitor<'a> {
     pub input_domains: HashMap<String, Domain>,
@@ -197,13 +198,9 @@ impl RewriteVisitor<'_> {
         match expr.as_cast() {
             Some(cast) => self.try_rewrite(span, cast, constant),
             None => {
-                let Ok(func_expr) = check_function(
-                    span,
-                    "eq",
-                    &[],
-                    vec![(**expr).clone(), constant.into()],
-                    self.fn_registry,
-                ) else {
+                let Ok(func_expr) =
+                    local_fn!("eq").call_with_span(span, vec![(**expr).clone(), constant.into()])
+                else {
                     return Ok(None);
                 };
 
@@ -267,13 +264,9 @@ impl RewriteVisitor<'_> {
             data_type: column.data_type.clone(),
         };
 
-        let Ok(func_expr) = check_function(
-            span,
-            "eq",
-            &[],
-            vec![column.clone().into(), constant.into()],
-            self.fn_registry,
-        ) else {
+        let Ok(func_expr) =
+            local_fn!("eq").call_with_span(span, vec![column.clone().into(), constant.into()])
+        else {
             return Ok(None);
         };
 

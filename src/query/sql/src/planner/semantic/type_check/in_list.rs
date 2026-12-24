@@ -77,18 +77,21 @@ where A: super::TypeCheckAdapter
         let inlist_to_join_threshold = self.adapter.inlist_to_join_threshold()?;
         // A lambda body is evaluated per element and cannot host a subquery.
         let in_lambda = !self.lambda_params.is_empty();
-        // A grouping key and the forms compared with it keep the list: a new
-        // subquery each time would never compare equal, and binding one is
-        // an effect that matching must not have.
-        let in_grouping_key = self.grouping_key_input_scope().is_some()
+        // A grouping key and the forms of the SELECT items it may name keep
+        // the list: a new subquery each time would never compare equal.
+        let in_grouping_key = self.binding_item_form()
             || matches!(self.bind_context.expr_context, ExprContext::GroupClaue);
         // A persisted table key keeps the list too: it is evaluated on written
         // blocks, where a subquery cannot run, and the threshold is a setting of
-        // the session that binds it.
+        // the session that binds it. The body of a SQL UDF keeps the list as
+        // well: it is bound with a metadata of its own, which the query never
+        // sees, so the columns of the subquery would be unknown to the plan.
         if list.len() >= inlist_to_join_threshold
             && !in_lambda
             && !in_grouping_key
             && !self.binding_table_key
+            && !self.binding_udf_body
+            && self.pre_fold_expr_validator.is_none()
         {
             let deref!((expr_scalar, expr_ty)) = self.resolve_core(arena, expr)?;
             let deref!((subquery, data_type)) =

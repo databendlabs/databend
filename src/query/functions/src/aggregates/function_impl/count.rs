@@ -279,20 +279,11 @@ impl AggregateEval for CountEval {
     }
 
     fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
-        input.states.for_each_state::<CountState>(None, |state| {
-            input.builders[0].push(ScalarRef::Number(NumberScalar::UInt64(state.count)));
-        })
+        serialize_counts(input.states, &mut input.builders[0])
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        input.for_each_state::<CountState>(|state, row| {
-            let ScalarRef::Number(NumberScalar::UInt64(count)) =
-                super::serialized_scalar_at(input.state, row, 0)
-            else {
-                unreachable!()
-            };
-            state.count += count;
-        })
+        merge_serialized_field::<CountState, UInt64Type>(input, |state, count| state.count += count)
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {
@@ -349,6 +340,14 @@ where T: ValueType
         Ok(())
     }
 
+    fn serialize_batch(
+        states: AggregateStateSet<'_>,
+        builder: &mut ColumnBuilder,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        serialize_counts(states, builder)
+    }
+
     fn merge_serialized(
         &mut self,
         value: ScalarRef<'_>,
@@ -360,4 +359,18 @@ where T: ValueType
         self.count += count;
         Ok(())
     }
+
+    fn merge_serialized_batch(
+        input: MergeSerializedInput<'_>,
+        _function_info: &Self::FunctionInfo,
+    ) -> Result<()> {
+        merge_serialized_field::<CountState, UInt64Type>(input, |state, count| state.count += count)
+    }
+}
+
+fn serialize_counts(states: AggregateStateSet<'_>, builder: &mut ColumnBuilder) -> Result<()> {
+    let mut builder = UInt64Type::downcast_builder(builder);
+    states.for_each_state::<CountState>(None, |state| {
+        builder.push_item(state.count);
+    })
 }

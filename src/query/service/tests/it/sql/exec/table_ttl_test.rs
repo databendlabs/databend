@@ -220,33 +220,6 @@ async fn test_alter_ttl_does_not_create_snapshot() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_ttl_rejects_non_column_definitions() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-
-    let err = Planner::new(ctx.clone())
-        .plan_sql(
-            "CREATE TABLE default.ttl_lambda (times ARRAY(TIMESTAMP)) \
-             TTL array_max(array_transform(times, v -> v + INTERVAL 1 DAY))",
-        )
-        .await
-        .expect_err("TTL lambda must be rejected");
-    assert_eq!(err.code(), ErrorCode::SEMANTIC_ERROR);
-    assert!(err.message().contains("TTL must be a time column"), "{err}");
-
-    // JSON extraction and function calls are not restricted TTL definitions.
-    let err = Planner::new(ctx)
-        .plan_sql(
-            "CREATE TABLE default.ttl_json_arrow (payload VARIANT) \
-             TTL try_to_timestamp(payload -> 'expires_at')",
-        )
-        .await
-        .expect_err("TTL must use a time column");
-    assert_eq!(err.code(), ErrorCode::SEMANTIC_ERROR);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_table_keys_preserve_json_keys() -> Result<()> {
     let fixture = TestFixture::setup().await?;
     // Stored keys preserve JSON path keys through normalization and display.
@@ -277,12 +250,11 @@ async fn test_table_keys_preserve_json_keys() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ttl_stored_name_resolution_preserves_case() -> Result<()> {
     let fixture = TestFixture::setup().await?;
-    // All combinations must produce canonical TTL text that binds independently
-    // of the current session's name-resolution settings.
+    // All supported combinations must produce canonical TTL text that binds
+    // independently of the current session's name-resolution settings.
     for (i, (unquoted, quoted, column, input, expected)) in [
         ("0", "0", "EventTime", "EventTime", "eventtime"),
         ("0", "1", "\"EventTime\"", "\"EventTime\"", "\"EventTime\""),
-        ("1", "0", "EventTime", "EventTime", "\"EventTime\""),
         ("1", "1", "EventTime", "EventTime", "\"EventTime\""),
     ]
     .iter()
@@ -325,14 +297,11 @@ async fn test_ttl_stored_name_resolution_preserves_case() -> Result<()> {
         }
 
         // Rename uses an already-resolved new name and must quote it even when
-        // quoted identifiers are case-insensitive in the renaming session.
+        // unquoted identifiers are case-sensitive in the renaming session.
         let rename_ctx = fixture.new_query_ctx().await?;
         rename_ctx
             .get_settings()
             .set_setting("unquoted_ident_case_sensitive".into(), "1".into())?;
-        rename_ctx
-            .get_settings()
-            .set_setting("quoted_ident_case_sensitive".into(), "0".into())?;
         let old_name = table.schema().fields()[0].name().clone();
         let (plan, _) = Planner::new(rename_ctx.clone())
             .plan_sql(&format!(

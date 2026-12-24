@@ -44,7 +44,7 @@ use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_fuse::FUSE_OPT_KEY_ATTACH_COLUMN_IDS;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_storages_stream::stream_table::StreamTable;
-use databend_enterprise_materialized_view::get_materialized_view_handler;
+use databend_enterprise_features::materialized_view::get_materialized_view_handler;
 use databend_storages_common_table_meta::table::LINEAR_CLUSTER_TYPE;
 use databend_storages_common_table_meta::table::OPT_KEY_AS_QUERY;
 use databend_storages_common_table_meta::table::OPT_KEY_CLUSTER_TYPE;
@@ -404,7 +404,9 @@ impl ShowCreateTableInterpreter {
             table_create_sql.push_str(&Self::format_table_options(options));
         }
 
-        if engine != "ICEBERG" && !table_info.is_shared() {
+        // CREATE DYNAMIC TABLE has no location clause: the location comes from the
+        // database defaults, so printing it would make the statement unparsable.
+        if engine != "ICEBERG" && engine != DYNAMIC_TABLE_ENGINE && !table_info.is_shared() {
             if let Some(sp) = &table_info.meta.storage_params {
                 table_create_sql.push_str(format!(" '{}' ", sp).as_str());
             }

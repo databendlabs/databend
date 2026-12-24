@@ -14,4 +14,5 @@
 
 mod executor_graph;
 mod pipeline_executor;
+mod pipeline_executor_fairness;
 mod pipeline_pulling_executor;

@@ -440,6 +440,7 @@ fn test_bloom_filter_rewrites_string_literal_integer_comparison() {
                 null_count: 0,
                 in_memory_size: 0,
                 distinct_of_values: None,
+                sum: None,
             }))
         })
         .collect();
@@ -1032,6 +1033,7 @@ fn eval_index_expr(
                 null_count,
                 in_memory_size: 0,
                 distinct_of_values: None,
+                sum: None,
             }))
         })
         .collect();

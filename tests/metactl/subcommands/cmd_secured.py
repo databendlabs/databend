@@ -4,7 +4,7 @@
 A profile starts one databend-meta node, runs every distinct gRPC client
 creation path with a valid credential, and runs the authentication failure
 matrix once against `get`. The TLS profile also runs the TLS failure matrix.
-Admin HTTP commands are out of scope.
+Admin HTTP commands are tested by `cmd_secured_admin.py`.
 """
 
 import dataclasses

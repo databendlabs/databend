@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod null_only;
+mod parquet_reader;
+mod plan_eval;
+mod shared_map;
 mod virtual_column_reader;
-mod virtual_column_reader_parquet;
 
+pub use parquet_reader::VirtualBlockReadResult;
+pub use parquet_reader::VirtualParquetSchemaCache;
 pub use virtual_column_reader::VirtualColumnReader;
 pub use virtual_column_reader::load_virtual_column_file_meta;
-pub use virtual_column_reader_parquet::VirtualBlockReadResult;

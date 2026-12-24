@@ -123,6 +123,43 @@ select dt from test_merge_on_read_deletes;
 2023-03-12
 2023-03-30
 
+# test_equality_deletes_composite: equality deletes on (id, name) with the rows
+# (1, 'a'), (NULL, 'n') and (4, NULL). A row is deleted only when both columns
+# match, and NULL matches NULL.
+query ITT rowsort
+select * from test_equality_deletes_composite;
+----
+1 b r2
+2 a r3
+3 n r6
+4 x r8
+NULL NULL r9
+NULL m r5
+
+# the delete columns are not projected
+query T rowsort
+select note from test_equality_deletes_composite;
+----
+r2
+r3
+r5
+r6
+r8
+r9
+
+# test_position_deletes_shared: data files A (ids 1..4) and B (ids 11..14), and
+# position delete files (A, 1), (B, 2) and (A, 1), (A, 3). A delete file applies
+# only its positions of the data file being read, and a position deleted twice
+# deletes one row.
+query IT rowsort
+select * from test_position_deletes_shared;
+----
+1 pos 0
+11 pos 0
+12 pos 1
+14 pos 3
+3 pos 2
+
 # ========================================
 # Iceberg Table Write Tests
 # ========================================

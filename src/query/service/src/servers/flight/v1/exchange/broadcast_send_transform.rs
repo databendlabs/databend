@@ -16,7 +16,6 @@ use std::any::Any;
 use std::sync::Arc;
 use std::task::Poll;
 
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::EventCause;
@@ -28,11 +27,12 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use petgraph::prelude::NodeIndex;
 
+use crate::servers::flight::SendOutcome;
 use crate::servers::flight::v1::network::SyncTaskHandle;
 use crate::servers::flight::v1::network::SyncTaskSet;
 use crate::servers::flight::v1::network::outbound::BlockSender;
 
-type BroadcastSendResults = Vec<(usize, Result<()>)>;
+type BroadcastSendResults = Vec<(usize, Result<SendOutcome>)>;
 
 pub struct BroadcastSendTransform {
     id: NodeIndex,
@@ -79,8 +79,8 @@ impl BroadcastSendTransform {
     fn handle_send_results(&mut self, results: BroadcastSendResults) -> Result<()> {
         for (idx, result) in results {
             match result {
-                Ok(()) => {}
-                Err(cause) if cause.code() == ErrorCode::ABORTED_QUERY => {
+                Ok(SendOutcome::Accepted) => {}
+                Ok(SendOutcome::ReceiverClosed) => {
                     // Release this sender's buffer reference so the remaining
                     // destinations can receive EOF before the pipeline is dropped.
                     self.senders[idx].take();
@@ -217,6 +217,8 @@ impl Processor for BroadcastSendTransform {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_exception::ErrorCode;
+
     use super::*;
     use crate::servers::flight::v1::network::inbound::ExchangeReceiveChannels;
     use crate::servers::flight::v1::network::outbound::create_local_block_senders;
@@ -240,8 +242,17 @@ mod tests {
             handle: None,
         };
 
-        transform
-            .handle_send_results(vec![(1, Err(ErrorCode::AbortedQuery("receiver closed")))])?;
+        // A remote query abort must not retire the sender as if it saw EOF.
+        let error = transform
+            .handle_send_results(vec![(
+                1,
+                Err(ErrorCode::AbortedQuery("remote query failed")),
+            )])
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ABORTED_QUERY);
+        assert!(!receivers[1].is_closed());
+
+        transform.handle_send_results(vec![(1, Ok(SendOutcome::ReceiverClosed))])?;
         assert!(receivers[1].is_closed());
         assert!(!receivers[0].is_closed());
 

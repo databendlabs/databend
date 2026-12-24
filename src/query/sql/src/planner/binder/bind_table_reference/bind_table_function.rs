@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -146,6 +147,7 @@ impl Binder {
             params,
             named_params,
             &self.subquery_executor,
+            &self.definition_scope,
         )?;
 
         let tenant = self.ctx.get_tenant();
@@ -186,7 +188,8 @@ impl Binder {
                         self.name_resolution_ctx.clone(),
                         self.metadata.clone(),
                     )
-                    .with_subquery_executor(self.subquery_executor.clone());
+                    .with_subquery_executor(self.subquery_executor.clone())
+                    .with_ast_pool(self.ast_pool.share());
                     let plan = binder.bind(&stmt).await?;
 
                     let Plan::Query {
@@ -545,8 +548,9 @@ impl Binder {
                         expr: Box::new(srf.clone()),
                         alias: None,
                     }];
+                    let ast_pool = self.ast_pool.share();
                     let mut select_list =
-                        self.normalize_select_list(&mut bind_context, &select_list)?;
+                        self.normalize_select_list(&ast_pool, &mut bind_context, &select_list)?;
                     // analyze Set-returning functions.
                     self.analyze_project_set_select(&mut bind_context, &mut select_list)?;
                     // bind Set-returning functions.

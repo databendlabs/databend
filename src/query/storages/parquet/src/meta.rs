@@ -44,6 +44,13 @@ pub async fn read_metadata_async_cached(
     dedup_key: &str,
 ) -> Result<Arc<ParquetMetaData>> {
     let info = operator.info();
+    // Memory storage supplies no ETag, MD5, or mtime for `dedup_key`, and its bytes are already
+    // in memory, so skip footer caching to avoid stale metadata after equal-sized overwrites.
+    if info.scheme() == opendal::Scheme::Memory.into_static() {
+        return Ok(Arc::new(
+            read_metadata_async(path, operator, file_size).await?,
+        ));
+    }
     let location = format!("{dedup_key}:{}/{}/{}", info.name(), info.root(), path);
     let reader = ParquetMetaReader {
         operator: operator.clone(),

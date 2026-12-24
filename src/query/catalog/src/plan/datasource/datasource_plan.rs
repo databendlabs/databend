@@ -27,8 +27,6 @@ use crate::table_args::TableArgs;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct BlockMetaOptions {
-    // for merge_into target build.
-    pub reserve_block_index: bool,
     // Whether to update stream columns.
     pub update_stream_columns: bool,
     // used to query internal columns.
@@ -36,11 +34,6 @@ pub struct BlockMetaOptions {
 }
 
 impl BlockMetaOptions {
-    pub fn set_reserve_block_index(mut self, reserve_block_index: bool) -> Self {
-        self.reserve_block_index = reserve_block_index;
-        self
-    }
-
     pub fn set_update_stream_columns(mut self, update_stream_columns: bool) -> Self {
         self.update_stream_columns = update_stream_columns;
         self

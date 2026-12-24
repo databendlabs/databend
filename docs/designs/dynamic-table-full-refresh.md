@@ -108,8 +108,19 @@ vacuum; there is no rollback by public table name.
 
 Creation checks access to the defining query before staging; refresh checks the exact source plan
 it executes after acquiring the target lock. Both require source SELECT privileges, in addition to
-the target privileges. Physical compaction and vacuum operate on owned dynamic-table data while
-user DML remains blocked; shared and attached data remain ineligible for maintenance.
+the target privileges. Physical compaction, vacuum and fail-safe recovery operate on owned
+dynamic-table data while user DML remains blocked; shared and attached data remain ineligible for
+maintenance.
+
+### Storage location
+
+Like a base table, a Dynamic Table is stored at its own database's `DEFAULT_STORAGE_CONNECTION` /
+`DEFAULT_STORAGE_PATH` when both are set, and on the internal storage otherwise. On external storage
+it takes `S3_STORAGE_CLASS` from its own options, then from the database's
+`DEFAULT_S3_STORAGE_CLASS` captured at creation, never from its sources. `ALTER TABLE SET/UNSET
+OPTIONS` is accepted on a Dynamic Table only when it touches `S3_STORAGE_CLASS` alone: the class
+only selects how later refreshes write objects, so it is physical maintenance. `SHOW CREATE TABLE`
+omits the location, since `CREATE DYNAMIC TABLE` takes it from the database.
 
 ### Known limitation: no snapshot pinning
 
@@ -160,6 +171,10 @@ deliberately reintroduced checkpoint.
 - `tests/sqllogictests/suites/base/05_ddl/05_0066_ddl_dynamic_table.test` covers stale
   reads, full refresh, empty results, joins, aggregates, source identity, read-only guards,
   no-op creation, failed replacement, cross-database source resolution and compaction.
+- `tests/sqllogictests/suites/base/05_ddl/05_0070_ddl_dynamic_table_external_storage.test` covers
+  database default locations, storage-class inheritance and ALTER, and SHOW CREATE round trips.
+  `03_0025_vacuum_dynamic_table_external_storage.test` (EE) and
+  `tests/suites/5_ee/07_failsafe/07_0001_amend_dynamic_table.sh` cover vacuum and fail-safe there.
 - `tests/suites/0_stateless/02_ddl/02_0002_dynamic_table.py` checks source SELECT privileges
   on creation and refresh, and round-trips SHOW CREATE with target types, comments, options,
   transient status and quoted identifiers.

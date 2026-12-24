@@ -23,6 +23,8 @@ use std::sync::Arc;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::DataBlock;
+use databend_common_expression::DataSchema;
+use databend_common_expression::SortColumnDescription;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
@@ -33,6 +35,8 @@ use databend_common_settings::Settings;
 
 use super::WindowPartitionMeta;
 use super::window_partition_buffer::WindowPartitionBuffer;
+use super::window_partition_top1::WindowPartitionTop1;
+use crate::physical_plans::WindowPartitionTopNFunc;
 use crate::pipelines::processors::transforms::DataProcessorStrategy;
 use crate::sessions::QueryContext;
 
@@ -53,6 +57,7 @@ pub struct TransformWindowPartitionCollect<S: DataProcessorStrategy> {
 
     index_map: Vec<usize>,
     buffer: WindowPartitionBuffer,
+    top1: Option<WindowPartitionTop1>,
     strategy: S,
     // Merged output of the partition being emitted; it owns the open runs.
     current: Option<SortedBlockIterator>,
@@ -101,21 +106,40 @@ impl<S: DataProcessorStrategy> TransformWindowPartitionCollect<S> {
             output_data_blocks: VecDeque::new(),
             index_map,
             buffer,
+            top1: None,
             strategy,
             current: None,
             step: Step::Collect,
         })
     }
 
-    fn collect_data_block(&mut self, data_block: DataBlock) {
+    pub fn maybe_with_top1(
+        mut self,
+        schema: &DataSchema,
+        pby: &[usize],
+        oby: &[SortColumnDescription],
+        top_n: Option<(usize, WindowPartitionTopNFunc)>,
+    ) -> Self {
+        self.top1 =
+            WindowPartitionTop1::try_new(self.buffer.num_partitions(), schema, pby, oby, top_n);
+        self
+    }
+
+    fn collect_data_block(&mut self, data_block: DataBlock) -> Result<()> {
         if let Some(meta) = data_block
             .get_owned_meta()
             .and_then(WindowPartitionMeta::downcast_from)
         {
             for (id, block) in meta.partitioned_data {
-                self.buffer.add_data_block(self.index_map[id], block);
+                let slot = self.index_map[id];
+                if let Some(top1) = &mut self.top1 {
+                    top1.add_block(slot, block, &mut self.buffer)?;
+                } else {
+                    self.buffer.add_data_block(slot, block);
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -149,7 +173,10 @@ impl<S: DataProcessorStrategy> Processor for TransformWindowPartitionCollect<S> 
                 Ok(Event::NeedData)
             }
             Step::Output => {
-                if self.buffer.need_spill() {
+                if self.buffer.need_spill()
+                    || (self.top1.as_ref().is_some_and(|t| t.has_in_memory_slots())
+                        && self.buffer.check_spill())
+                {
                     return Ok(Event::Sync);
                 }
 
@@ -162,7 +189,11 @@ impl<S: DataProcessorStrategy> Processor for TransformWindowPartitionCollect<S> 
                     return Ok(Event::NeedConsume);
                 }
 
-                if self.current.is_none() && self.buffer.is_empty() {
+                let done = self
+                    .top1
+                    .as_ref()
+                    .map_or(self.buffer.is_empty(), |t| t.is_exhausted());
+                if self.current.is_none() && done {
                     self.output.finish();
                     return Ok(Event::Finished);
                 }
@@ -176,15 +207,24 @@ impl<S: DataProcessorStrategy> Processor for TransformWindowPartitionCollect<S> 
         match self.step {
             Step::Collect => {
                 let data_block = self.input.pull_data().unwrap()?;
-                self.collect_data_block(data_block);
-
-                // Spill if memory pressure is high.
-                while self.buffer.need_spill() {
-                    self.buffer.spill(&self.strategy)?;
+                self.collect_data_block(data_block)?;
+                if let Some(top1) = &mut self.top1 {
+                    top1.maybe_reclaim_or_spill(&mut self.buffer, &self.strategy)?;
+                } else {
+                    while self.buffer.need_spill() {
+                        self.buffer.spill(&self.strategy)?;
+                    }
                 }
                 Ok(())
             }
             Step::Output => {
+                if let Some(top1) = &mut self.top1
+                    && (self.buffer.need_spill()
+                        || (top1.has_in_memory_slots() && self.buffer.check_spill()))
+                {
+                    top1.maybe_reclaim_or_spill(&mut self.buffer, &self.strategy)?;
+                    return Ok(());
+                }
                 if self.buffer.need_spill() {
                     self.buffer.spill(&self.strategy)?;
                     return Ok(());
@@ -198,8 +238,10 @@ impl<S: DataProcessorStrategy> Processor for TransformWindowPartitionCollect<S> 
                     return Ok(());
                 }
 
-                // Restore and merge the next non-empty partition.
-                self.current = self.buffer.restore(&self.strategy)?;
+                self.current = match &mut self.top1 {
+                    Some(top1) => top1.next_partition(&mut self.buffer, &self.strategy)?,
+                    None => self.buffer.restore(&self.strategy)?,
+                };
                 Ok(())
             }
         }

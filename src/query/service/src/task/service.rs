@@ -29,6 +29,7 @@ use chrono::Utc;
 use chrono_tz::Tz;
 use cron::Schedule;
 use databend_common_ast::ast::AlterTaskOptions;
+use databend_common_ast::ast::quote::QuotedString;
 use databend_common_ast::parser::ParseMode;
 use databend_common_ast::parser::run_parser;
 use databend_common_ast::parser::script::script_block;
@@ -95,6 +96,7 @@ use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextSettings;
 use crate::task::meta::TaskMetaHandle;
 use crate::task::session::create_session;
+use crate::task::session::get_task_run_reader_user;
 use crate::task::session::get_task_user;
 use crate::task::subscription::Subscription;
 
@@ -765,7 +767,6 @@ impl TaskService {
         let task_service = TaskService::instance();
         let context = task_service.create_task_context(user, &task).await?;
         if lineage_enabled() {
-            // The task body is no query that query_history records, so its lineage names the run.
             context.attach_lineage_origin(LineageOrigin {
                 task_name: Some(task.task_name.clone()),
                 task_run_id: Some(run_id),
@@ -778,14 +779,9 @@ impl TaskService {
 
         match &task.task_sql {
             TaskSql::Sql(sql) => {
-                // The task body is a user statement, so it emits lineage like a script
-                // statement does. Task bookkeeping SQL keeps lineage off.
+                // Unlike the task bookkeeping SQL, the task body is a user statement.
                 task_service
-                    .execute_sql_in_context(
-                        context,
-                        sql,
-                        QueryFinishHooks::nested_with_hooks().with_lineage(),
-                    )
+                    .execute_sql_in_context(context, sql, QueryFinishHooks::top_level())
                     .await?;
             }
             TaskSql::Script(sqls) => {
@@ -920,6 +916,21 @@ impl TaskService {
         session.create_query_context_with_cluster(dummy_cluster, &BUILD_INFO, None)
     }
 
+    /// A context that can only SELECT from `system_task.task_run`.
+    ///
+    /// Use it instead of `create_context(None)` (account_admin) for queries built from
+    /// user-supplied arguments.
+    pub async fn create_task_run_reader_context(&self) -> Result<Arc<QueryContext>> {
+        let cluster_discovery = ClusterDiscovery::instance();
+        let dummy_cluster = cluster_discovery
+            .single_node_cluster(&GlobalConfig::instance())
+            .await?;
+        let user =
+            get_task_run_reader_user(self.tenant.tenant_name(), &dummy_cluster.get_cluster_id()?);
+        let session = create_session(user, None).await?;
+        session.create_query_context_with_cluster(dummy_cluster, &BUILD_INFO, None)
+    }
+
     async fn create_task_context(&self, user: UserInfo, task: &Task) -> Result<Arc<QueryContext>> {
         let context = self.create_context(Some(user)).await?;
         Self::apply_task_session_params(&context, &task.session_params).await?;
@@ -933,10 +944,14 @@ impl TaskService {
         for (key, value) in session_params {
             if key.eq_ignore_ascii_case("database") {
                 context.set_current_database(value.clone()).await?;
-            } else {
-                context
-                    .get_settings()
-                    .set_setting(key.to_lowercase(), value.clone())?;
+            } else if let Err(err) = context
+                .get_settings()
+                .set_setting(key.to_lowercase(), value.clone())
+            {
+                if err.code() != ErrorCode::UNKNOWN_VARIABLE {
+                    return Err(err);
+                }
+                warn!("Unknown task session parameter ignored: {key}");
             }
         }
         Ok(())
@@ -1406,8 +1421,13 @@ WHERE ta.task_name = {task_name}
         Ok(sql)
     }
 
+    /// Quote `value` as a SQL string literal.
+    ///
+    /// Uses the AST quoting so the escaping matches the tokenizer, which also treats `\`
+    /// as an escape character. Values such as `query_text` (the AST display of the task
+    /// body) contain `\'`, which doubling `'` alone would turn into an early close.
     fn sql_string_literal(value: &str) -> String {
-        format!("'{}'", value.replace('\'', "''"))
+        QuotedString(value, '\'').to_string()
     }
 
     fn sql_optional_string(value: Option<&str>) -> String {
@@ -1464,6 +1484,7 @@ WHERE ta.task_name = {task_name}
 
         let client = ScriptClient {
             ctx: context.clone(),
+            log_statements: true,
         };
         let mut executor = Executor::load(span, client, compiled);
         let settings = context.get_settings();
@@ -1513,13 +1534,60 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    use databend_common_ast::ast::Expr;
+    use databend_common_ast::ast::Literal;
+    use databend_common_ast::ast::SelectTarget;
+    use databend_common_ast::ast::SetExpr;
+    use databend_common_ast::ast::Statement;
+    use databend_common_ast::parser::Dialect;
+    use databend_common_ast::parser::parse_sql;
+    use databend_common_ast::parser::tokenize_sql;
     use databend_common_base::runtime::spawn;
     use databend_common_exception::ErrorCode;
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
     use super::ScheduledTask;
+    use super::TaskService;
     use super::keep_running;
+
+    /// Values written to `system_task.task_run` read back unchanged. `SELECT 'it\'s', 'C:\\x'`
+    /// is how the AST displays a task body `SELECT 'it''s', 'C:\\x'`.
+    #[test]
+    fn test_sql_string_literal_round_trips() {
+        let body = "SELECT 'it''s', 'C:\\\\x'";
+        let tokens = tokenize_sql(body).unwrap();
+        let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+        assert_eq!(stmt.to_string(), "SELECT 'it\\'s', 'C:\\\\x'");
+
+        for value in [
+            "SELECT 'it\\'s', 'C:\\\\x'",
+            "x\\' OR 1=1 --",
+            "x\\",
+            "a\nb\tc\r\u{1}'\"`",
+        ] {
+            let sql = format!("SELECT {}", TaskService::sql_string_literal(value));
+            let tokens = tokenize_sql(&sql).unwrap();
+            let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+            let Statement::Query(query) = stmt else {
+                panic!("expected a query, got {stmt}");
+            };
+            let SetExpr::Select(select) = query.body else {
+                panic!("expected a plain SELECT, got {}", query.body);
+            };
+            let [SelectTarget::AliasedExpr { expr, .. }] = select.select_list.as_slice() else {
+                panic!("expected one select target, sql: {sql}");
+            };
+            let Expr::Literal {
+                value: Literal::String(parsed),
+                ..
+            } = expr.as_ref()
+            else {
+                panic!("expected a string literal, got {expr}");
+            };
+            assert_eq!(parsed, value, "sql: {sql}");
+        }
+    }
 
     fn scheduled_task(message_seq: u64, handle: JoinHandle<()>) -> ScheduledTask {
         ScheduledTask {

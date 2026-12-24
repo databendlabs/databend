@@ -20,12 +20,13 @@ mod metadata;
 mod planner;
 mod semantic;
 mod statement_settings;
+mod table_maintenance;
 
 pub mod binder;
-pub mod dataframe;
 mod execution;
 mod expression;
 pub mod optimizer;
+mod plan_cache_params;
 mod planner_cache;
 pub mod plans;
 
@@ -39,6 +40,7 @@ pub use binder::DefinitionScope;
 pub use binder::ScalarBinder;
 pub use binder::SelectBuilder;
 pub use binder::Visibility;
+pub use binder::is_session_independent_default;
 pub use binder::parse_result_scan_args;
 pub use context_values::resolve_context_values;
 pub use execution::*;
@@ -57,3 +59,4 @@ pub use plans::ScalarExpr;
 pub use plans::UPDATE_NAME;
 pub use semantic::*;
 pub use statement_settings::apply_statement_settings;
+pub use table_maintenance::RewriteItem;

@@ -8,7 +8,6 @@ edition = { workspace = true }
 
 [features]
 default = []
-storage-hdfs = ["databend-common-config/storage-hdfs"]
 
 [dependencies]
 databend-common-ast = { workspace = true }
@@ -20,6 +19,7 @@ databend-common-config = { workspace = true }
 databend-common-exception = { workspace = true }
 databend-common-expression = { workspace = true }
 databend-common-functions = { workspace = true }
+databend-common-io = { workspace = true }
 databend-common-license = { workspace = true }
 databend-common-management = { workspace = true }
 databend-common-meta-api = { workspace = true }
@@ -33,9 +33,7 @@ databend-common-storage = { workspace = true }
 databend-common-storages-basic = { workspace = true }
 databend-common-tracing = { workspace = true }
 databend-common-users = { workspace = true }
-databend-enterprise-data-mask-feature = { workspace = true }
-databend-enterprise-materialized-view = { workspace = true }
-databend-enterprise-row-access-policy-feature = { workspace = true }
+databend-enterprise-features = { workspace = true }
 databend-meta-client = { workspace = true }
 databend-storages-common-cache = { workspace = true }
 databend-storages-common-stage = { workspace = true }
@@ -68,7 +66,6 @@ opendal = { workspace = true }
 parking_lot = { workspace = true }
 prqlc = { workspace = true }
 recursive = { workspace = true }
-regex = { workspace = true }
 roaring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

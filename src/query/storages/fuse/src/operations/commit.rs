@@ -50,6 +50,7 @@ use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::meta::decode_column_hll;
 use databend_storages_common_table_meta::meta::merge_column_hll_mut;
 use databend_storages_common_table_meta::meta::merge_column_top_n_mut;
+use databend_storages_common_table_meta::meta::uuid_from_date_time;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
 use databend_storages_common_table_meta::table::OPT_KEY_LEGACY_SNAPSHOT_LOC;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
@@ -139,7 +140,7 @@ impl FuseTable {
             )
         });
 
-        let snapshot_gen = AppendGenerator::new(ctx.clone(), overwrite);
+        let snapshot_gen = AppendGenerator::new(overwrite);
         pipeline.add_sink(|input| {
             CommitSink::try_create(
                 self,
@@ -172,7 +173,7 @@ impl FuseTable {
         operator: &Operator,
     ) -> Result<()> {
         let snapshot_location = location_generator
-            .gen_snapshot_location(&snapshot.snapshot_id, TableSnapshot::VERSION)?;
+            .gen_snapshot_location(&snapshot.snapshot_id, snapshot.format_version)?;
         let need_to_save_statistics =
             snapshot.table_statistics_location.is_some() && table_statistics.is_some();
 
@@ -335,6 +336,7 @@ impl FuseTable {
         table_options.remove(OPT_KEY_LEGACY_SNAPSHOT_LOC);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn generate_table_stats(
         &self,
         snapshot: &Option<Arc<TableSnapshot>>,
@@ -342,6 +344,7 @@ impl FuseTable {
         statistics_rows: u64,
         insert_top_n: &BlockTopN,
         refresh_top_n: bool,
+        segment_block_timestamp: DateTime<Utc>,
         policy: CachePolicy,
     ) -> Result<TableStatsGenerator> {
         // Extract previous stats meta (row_count / hll, etc.) from snapshot.
@@ -404,15 +407,17 @@ impl FuseTable {
                         .await?;
                     if prev_stats.row_count == 0 {
                         // Fallback to snapshot for real row count
-                        let snapshot_loc = self.meta_location_generator().gen_snapshot_location(
-                            &prev_stats.snapshot_id,
-                            TableSnapshot::VERSION,
-                        )?;
+                        let prev_version = snapshot
+                            .as_ref()
+                            .map_or(TableSnapshot::VERSION, |s| s.format_version);
+                        let snapshot_loc = self
+                            .meta_location_generator()
+                            .gen_snapshot_location(&prev_stats.snapshot_id, prev_version)?;
                         let prev_snapshot = FuseTable::read_table_snapshot_at(
                             &caches.snapshots,
                             self.get_operator(),
                             Some(snapshot_loc),
-                            TableSnapshot::VERSION,
+                            prev_version,
                         )
                         .await
                         .ok()
@@ -461,7 +466,8 @@ impl FuseTable {
             None
         };
         if let Some(stats) = &table_statistics {
-            prev_stats_location = Some(self.new_table_statistics_location(stats)?);
+            prev_stats_location =
+                Some(self.new_table_statistics_location(stats, segment_block_timestamp)?);
             if stats.hll.is_empty()
                 && match next_stats_meta.as_ref().and_then(|meta| meta.hll.as_ref()) {
                     Some(hll) => decode_column_hll(hll)?.is_none_or(|hll| hll.is_empty()),
@@ -486,9 +492,14 @@ impl FuseTable {
         ))
     }
 
-    fn new_table_statistics_location(&self, stats: &TableSnapshotStatistics) -> Result<String> {
+    fn new_table_statistics_location(
+        &self,
+        stats: &TableSnapshotStatistics,
+        segment_block_timestamp: DateTime<Utc>,
+    ) -> Result<String> {
+        let stats_uuid = uuid_from_date_time(segment_block_timestamp);
         self.meta_location_generator
-            .snapshot_statistics_location_from_uuid(&SnapshotId::now_v7(), stats.format_version())
+            .snapshot_statistics_location_from_uuid(&stats_uuid, stats.format_version())
     }
 
     async fn build_append_top_n_statistics(
@@ -568,12 +579,12 @@ fn append_top_n_merge_input(
     let previous_summary = previous_summary.filter(|summary| summary.row_count != 0);
     let mut append_top_n = HashMap::new();
 
-    for (&column_id, field) in columns {
+    for &column_id in columns.keys() {
         let Some(column_top_n) = insert_top_n.get(&column_id).cloned() else {
             continue;
         };
         if previous_top_n.contains_key(&column_id)
-            || column_has_no_previous_values(previous_summary, column_id, field)
+            || column_has_no_previous_values(previous_summary, column_id)
         {
             append_top_n.insert(column_id, column_top_n);
         }
@@ -582,22 +593,20 @@ fn append_top_n_merge_input(
     append_top_n
 }
 
+/// Whether the previous rows hold no value of the column: its statistics count them all as
+/// NULL. Without statistics it is unknown, as they are also dropped when rows that lack them
+/// are removed; ADD COLUMN gives a new column its statistics.
 fn column_has_no_previous_values(
     previous_summary: Option<&Statistics>,
     column_id: ColumnId,
-    field: &TableField,
 ) -> bool {
     let Some(summary) = previous_summary else {
         return true;
     };
-    match summary.col_stats.get(&column_id) {
-        Some(stats) => stats.null_count == summary.row_count,
-        None => {
-            // A nullable column added without a default has no old column stats;
-            // historical rows read as NULL and should not block append TopN.
-            field.default_expr().is_none() && field.is_nullable_or_null()
-        }
-    }
+    summary
+        .col_stats
+        .get(&column_id)
+        .is_some_and(|stats| stats.null_count == summary.row_count)
 }
 
 pub(crate) fn is_fresh_table_snapshot_top_n(

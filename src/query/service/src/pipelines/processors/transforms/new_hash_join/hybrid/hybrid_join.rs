@@ -94,16 +94,40 @@ impl HybridHashJoin {
         }
     }
 
+    /// Records the facts a mark join needs about its subquery side as a whole. The first level sees
+    /// every row of each side before any of them is spilled.
+    fn record_subquery_facts(&self, data: &DataBlock, subquery_is_build: bool) -> Result<()> {
+        if self.state.level != 0 || !self.desc.mark_nulls_from_key {
+            return Ok(());
+        }
+
+        let key = match (self.join_type, subquery_is_build) {
+            (JoinType::RightMark, true) => &self.desc.build_keys[0],
+            (JoinType::LeftMark, false) => &self.desc.probe_keys[0],
+            _ => return Ok(()),
+        };
+        self.state
+            .factory
+            .subquery_facts()
+            .record(key, data, &self.function_ctx)
+    }
+
     fn add_transition_work(&self) -> Result<()> {
         // Use basic_state.mutex to protect both basic_state and hybrid state fields
         let locked = self.basic_state.mutex.lock();
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
         // Clear other BasicHashJoinState fields
+        self.basic_state
+            .columns_finalized
+            .store(false, Ordering::Release);
         *self.basic_state.build_rows.as_mut() = 0;
+        *self.basic_state.projected_row_bytes.as_mut() = 0;
         self.basic_state.build_queue.as_mut().clear();
         self.basic_state.scan_map.as_mut().clear();
+        self.basic_state.mark_nulls.as_mut().clear();
         self.basic_state.scan_queue.as_mut().clear();
+        self.basic_state.broadcast_row_ids.as_mut().clear();
 
         // Move chunks to transition_queue
         for memory_block in std::mem::take(self.basic_state.chunks.as_mut()) {
@@ -179,6 +203,10 @@ impl Join for HybridHashJoin {
             self.switch_to_grace_mode(false)?;
         }
 
+        if let Some(data) = &data {
+            self.record_subquery_facts(data, true)?;
+        }
+
         let finished = data.is_none();
         // 2. Process data based on current mode
         match &mut self.mode {
@@ -196,6 +224,7 @@ impl Join for HybridHashJoin {
                 // partition, so spilling cannot shrink the working set and would only round-trip
                 // both sides (possibly blocks without any columns) through storage.
                 if self.state.can_next_layer_join()
+                    && self.desc.broadcast_right_sync_id.is_none()
                     && !self.desc.build_keys.is_empty()
                     && (self.memory_settings.check_spill() || self.state.check_spilled())
                 {
@@ -227,12 +256,16 @@ impl Join for HybridHashJoin {
             JoinType::Inner
                 | JoinType::LeftSemi
                 | JoinType::Right
+                | JoinType::RightSingle
                 | JoinType::RightSemi
                 | JoinType::RightAnti
+                | JoinType::LeftMark
         )
     }
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
+        self.record_subquery_facts(&data, false)?;
+
         match &mut self.mode {
             HybridJoinMode::Memory(join) => join.probe_block(data),
             HybridJoinMode::Grace(join) => join.probe_block(data),
@@ -269,17 +302,7 @@ impl GraceMemoryJoin for HybridHashJoin {
             }
             HybridJoinMode::Grace(_) => {
                 // Grace mode: need to reset back to Memory mode on the same basic_state
-
-                // Ensure basic_state is clean
-                {
-                    let locked = self.basic_state.mutex.lock();
-                    let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-                    self.basic_state.chunks.as_mut().clear();
-                    *self.basic_state.build_rows.as_mut() = 0;
-                    self.basic_state.build_queue.as_mut().clear();
-                    self.basic_state.scan_map.as_mut().clear();
-                    self.basic_state.scan_queue.as_mut().clear();
-                }
+                self.basic_state.reset();
 
                 // Create new memory join
                 let new_memory_join = self

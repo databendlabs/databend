@@ -29,6 +29,11 @@ pub trait Optimizer<Expr = SExpr>: Send + Sync {
     /// Consume the given expression and return the optimized version.
     async fn optimize(&mut self, expr: Expr) -> Result<Expr>;
 
+    /// Counters of the last `optimize` call, logged with its duration.
+    fn stats(&self) -> Option<String> {
+        None
+    }
+
     /// Set the trace collector for this optimizer.
     /// Default implementation does nothing.
     fn set_trace_collector(&mut self, _collector: Arc<OptimizerTraceCollector>) {

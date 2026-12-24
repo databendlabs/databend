@@ -68,6 +68,7 @@ use databend_common_users::UserApiProvider;
 
 use crate::meta_service_error;
 use crate::sessions::TableContext;
+use crate::table_functions::table_visibility::check_table_visible;
 
 const TAG_REFERENCES_FUNC: &str = "tag_references";
 const TAG_REFERENCES_ENGINE: &str = "TAG_REFERENCES";
@@ -265,21 +266,16 @@ async fn collect_tag_references(
             let db_id = db.get_db_info().database_id.db_id;
             let table = catalog.get_table(&tenant, &db_name, &table_name).await?;
             let table_id = table.get_table_info().ident.table_id;
-            // Check table visibility
-            let visibility_checker = ctx.get_visibility_checker(false, Object::All).await?;
-            if !visibility_checker.check_table_visibility(
+            check_table_visible(
+                &ctx,
                 &catalog_name,
                 &db_name,
-                &table_name,
                 db_id,
+                &table_name,
                 table_id,
-            ) {
-                return Err(ErrorCode::PermissionDenied(format!(
-                    "Permission denied: No privilege on table '{}' for user '{}'",
-                    table_name,
-                    ctx.get_current_user()?.identity().display(),
-                )));
-            }
+                "table",
+            )
+            .await?;
             (
                 TaggableObject::Table { table_id },
                 Some(db_name),
@@ -423,20 +419,16 @@ async fn collect_tag_references(
                 )));
             }
             let table_id = table.get_table_info().ident.table_id;
-            let visibility_checker = ctx.get_visibility_checker(false, Object::All).await?;
-            if !visibility_checker.check_table_visibility(
+            check_table_visible(
+                &ctx,
                 &catalog_name,
                 &db_name,
-                &view_name,
                 db_id,
+                &view_name,
                 table_id,
-            ) {
-                return Err(ErrorCode::PermissionDenied(format!(
-                    "Permission denied: No privilege on view '{}' for user '{}'",
-                    view_name,
-                    ctx.get_current_user()?.identity().display(),
-                )));
-            }
+                "view",
+            )
+            .await?;
             (
                 TaggableObject::Table { table_id },
                 Some(db_name),
@@ -457,20 +449,16 @@ async fn collect_tag_references(
                 )));
             }
             let table_id = table.get_table_info().ident.table_id;
-            let visibility_checker = ctx.get_visibility_checker(false, Object::All).await?;
-            if !visibility_checker.check_table_visibility(
+            check_table_visible(
+                &ctx,
                 &catalog_name,
                 &db_name,
-                &stream_name,
                 db_id,
+                &stream_name,
                 table_id,
-            ) {
-                return Err(ErrorCode::PermissionDenied(format!(
-                    "Permission denied: No privilege on stream '{}' for user '{}'",
-                    stream_name,
-                    ctx.get_current_user()?.identity().display(),
-                )));
-            }
+                "stream",
+            )
+            .await?;
             (
                 TaggableObject::Table { table_id },
                 Some(db_name),

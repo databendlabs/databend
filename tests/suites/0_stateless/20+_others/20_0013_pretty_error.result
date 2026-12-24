@@ -26,8 +26,8 @@ Error: APIError: QueryFailed: [1065]error:
   |        ^^^^^^^^^^^^ no function matches signature `to_base64(UInt8)`, you might need to add explicit type casts.
 
 candidate functions:
-  to_base64(Binary) :: String            : unable to unify `UInt8` with `Binary`
-  to_base64(Binary NULL) :: String NULL  : unable to unify `UInt8` with `Binary`
+  to_base64(Binary) :: String
+  to_base64(Binary NULL) :: String NULL
 
 
 Error: APIError: QueryFailed: [1006]invalid digit found in string while evaluating function `to_uint64('xx')` in expr `CAST('xx' AS UInt64)`

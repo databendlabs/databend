@@ -17,40 +17,69 @@ use std::fmt::Formatter;
 use std::iter::Peekable;
 use std::str::FromStr;
 
+use crate::ast::ColumnID;
+use crate::ast::ColumnRef;
+use crate::ast::Expr;
 use crate::parser::Dialect;
-use crate::parser::token::is_ident_continue;
-use crate::parser::token::is_ident_start;
+use crate::parser::parse_expr;
+use crate::parser::token::TokenKind;
+use crate::parser::token::word_token_kind;
+use crate::parser::tokenize_sql;
 
-// An identifier does not need quoting if it matches the rules defined by
-// is_ident_start / is_ident_continue (ASCII letters, underscore, digits, `$`,
-// plus any Unicode Alphabetic character — CJK, Cyrillic, etc.).
-//
-// There are also two known special cases in Databend which do not require quoting:
-// - "~" is a valid stage name
-// - '$' is a valid character in some system functions
 pub fn ident_needs_quote(ident: &str) -> bool {
-    if ident.is_empty() {
-        return true;
-    }
+    // `~` is also a valid stage name. Check tokens, not just characters:
+    // the lexer splits `not列` into `NOT` and `列`.
+    ident != "~" && word_token_kind(ident).is_none()
+}
 
-    // avoid quote the special identifier "~" which is an available stage name
-    if ident == "~" {
-        return false;
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamePosition {
+    Ident,
+    AfterAs,
+    ColumnQualifier,
+}
 
-    let mut chars = ident.chars();
-    let first = chars.next().unwrap();
-    if !is_ident_start(first) {
-        return true;
-    }
-
-    for c in chars {
-        if !is_ident_continue(c) {
-            return true;
+/// A resolved name inserted by the planner must be legal at its new position.
+pub fn ident_needs_quote_at(name: &str, position: NamePosition) -> bool {
+    match word_token_kind(name) {
+        None => true,
+        Some(TokenKind::Ident) => false,
+        Some(kind) => {
+            kind.is_reserved_ident(position == NamePosition::AfterAs)
+                || (position == NamePosition::ColumnQualifier && kind.is_reserved_in_expr())
         }
     }
+}
 
-    false
+/// Preserve the text of existing valid keys (compared by string), but quote
+/// keywords that read back as a literal, a function or no column at all.
+pub fn stored_key_column_quote(name: &str) -> Option<char> {
+    let dialect = Dialect::default();
+    let quote = Some(dialect.default_ident_quote());
+    if name != name.to_lowercase() {
+        return quote;
+    }
+    match word_token_kind(name) {
+        Some(TokenKind::Ident) => None,
+        None => quote,
+        Some(_) => match tokenize_sql(name).and_then(|tokens| parse_expr(&tokens, dialect)) {
+            Ok(Expr::ColumnRef {
+                column:
+                    ColumnRef {
+                        column: ColumnID::Name(ident),
+                        ..
+                    },
+                ..
+            }) if ident.name == name => None,
+            _ => quote,
+        },
+    }
+}
+
+/// Table options such as bloom_index_columns use the parser's `ident` rule.
+pub fn stored_ident_list_quote(name: &str) -> Option<char> {
+    (name != name.to_lowercase() || ident_needs_quote_at(name, NamePosition::Ident))
+        .then(|| Dialect::default().default_ident_quote())
 }
 
 pub fn display_ident(

@@ -33,6 +33,8 @@ use databend_common_expression::types::VectorColumn;
 use databend_common_expression::types::VectorColumnBuilder;
 use databend_common_expression::types::VectorScalar;
 use log::error;
+use rand::Rng;
+use rand::seq::SliceRandom;
 use rand::thread_rng;
 use rayon::ThreadPool;
 use rayon::ThreadPoolBuilder;
@@ -56,6 +58,7 @@ use crate::hnsw_index::quantization::DistanceType;
 use crate::hnsw_index::quantization::EncodedVectorsU8;
 use crate::hnsw_index::quantization::VectorParameters;
 use crate::hnsw_index::quantization::encoded_vectors::EncodedVectors;
+use crate::vector::as_f32_slice;
 
 const SINGLE_THREADED_HNSW_BUILD_THRESHOLD: usize = 256;
 
@@ -138,14 +141,20 @@ pub struct HNSWIndex {
     validity: Option<Bitmap>,
 }
 
-/// Maximum selectivity of filters to enable ACORN: the share of the points of
-/// the graph (the non-NULL rows of a block) that pass them. ACORN improves the recall of searches with
-/// low-selectivity filters, at cost of performance. Qdrant's default; measured
-/// on 1M Cohere 768-dim rows in 66k-row blocks, ACORN keeps recall@100 at 0.994
-/// up to 25% of the rows and 0.975 at 40%, where the plain search gets 0.953 at
-/// 1.5 times the throughput. Beyond, ACORN costs 30% to 45% of the throughput
-/// for 2 to 3 points of recall.
+/// Maximum fraction of non-NULL rows that may pass the filter for ACORN to run.
+/// Above this threshold, the recall gain rarely justifies the extra graph traversal.
 pub const ACORN_MAX_SELECTIVITY: f64 = 0.4;
+
+/// Fewest candidates the HNSW search keeps without `vector_search_ef`: a small
+/// LIMIT needs many more than a multiple of it.
+pub const MIN_DEFAULT_SEARCH_EF: usize = 800;
+
+/// The HNSW ef without `vector_search_ef`, for `limit` candidates: twice them, at
+/// least [`MIN_DEFAULT_SEARCH_EF`]. Beyond twice, a large LIMIT gains little recall
+/// for much more time.
+pub fn default_search_ef(limit: usize) -> usize {
+    limit.saturating_mul(2).max(MIN_DEFAULT_SEARCH_EF)
+}
 
 /// The graph search algorithm for a filter that passes `passing` of the `points`
 /// of the graph: ACORN when it passes at most `max_selectivity` of them, as the
@@ -328,11 +337,10 @@ impl HNSWIndex {
             vector: &self.encoded_vectors,
         });
 
-        // ef is used to maintain the size of the set of candidate points in the search process,
-        // the larger the search precision is higher, the smaller the speed is faster,
-        // take 4 times the limit is a more balanced parameter.
+        // ef is the size of the candidate set of the search: larger finds more of the
+        // nearest rows, smaller is faster. See `default_search_ef`.
         let ef = search_ef
-            .unwrap_or_else(|| limit.saturating_mul(4))
+            .unwrap_or_else(|| default_search_ef(limit))
             .max(limit);
         let query_filter_scorer = FilteredScorer::new(&raw_scorer, rows);
 
@@ -449,7 +457,7 @@ impl HNSWIndex {
             graph_layers_builder.set_levels(vector_id, level);
         }
 
-        let mut ids: Vec<usize> = TrueIdxIter::new(column.len(), validity.as_ref()).collect();
+        let mut ids = insertion_order(column.len(), validity.as_ref(), &mut rng);
         let first_few_ids: Vec<usize> = ids
             .drain(..SINGLE_THREADED_HNSW_BUILD_THRESHOLD.min(ids.len()))
             .collect();
@@ -631,6 +639,15 @@ fn preprocess(distance_type: DistanceType, column: VectorColumn) -> VectorColumn
     }
 }
 
+/// Valid rows in graph insertion order, shuffled: inserting rows laid out by
+/// locality leaves later regions with few links to earlier ones. Point ids stay
+/// block rows.
+fn insertion_order(rows: usize, validity: Option<&Bitmap>, rng: &mut impl Rng) -> Vec<usize> {
+    let mut ids: Vec<usize> = TrueIdxIter::new(rows, validity).collect();
+    ids.shuffle(rng);
+    ids
+}
+
 fn is_length_zero_or_normalized(length: f32) -> bool {
     length < f32::EPSILON || (length - 1.0).abs() <= 1.0e-6
 }
@@ -649,16 +666,29 @@ fn cosine_preprocess(vector: Vec<f32>) -> Vec<f32> {
     }
 }
 
-/// `values` as plain `f32`s, without copying them.
-fn as_f32_slice(values: &[F32]) -> &[f32] {
-    // SAFETY: `F32` is `OrderedFloat<f32>`, which is `#[repr(transparent)]` over
-    // `f32` and permits every value, so both slices have the same layout.
-    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<f32>(), values.len()) }
-}
-
 #[cfg(test)]
 mod tests {
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
     use super::*;
+
+    #[test]
+    fn test_insertion_order_shuffles_valid_rows() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let validity = Bitmap::from_iter((0..1000).map(|row| row % 10 != 0));
+        let order = insertion_order(1000, Some(&validity), &mut rng);
+        // Every valid row once, no NULL row.
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            (0..1000).filter(|row| row % 10 != 0).collect::<Vec<_>>()
+        );
+        // Not the row order: the first points do not all come from the first rows.
+        assert_ne!(order, sorted);
+        assert!(order[..256].iter().any(|&row| row >= 500));
+    }
 
     #[test]
     fn test_truncate_with_ties() {

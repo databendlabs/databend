@@ -41,4 +41,6 @@ pub use join::SingleToInnerOptimizer;
 pub use runtime_filter::RuntimeFilterOptimizer;
 
 mod eliminate_eval_scalar;
+mod fold_scalar_subquery;
 pub use eliminate_eval_scalar::EliminateEvalScalarOptimizer;
+pub use fold_scalar_subquery::FoldScalarSubqueryOptimizer;

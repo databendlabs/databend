@@ -43,7 +43,6 @@ use databend_common_base::runtime::drop_guard;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::Catalog;
 use databend_common_catalog::catalog::CatalogManager;
-use databend_common_catalog::merge_into_join::MergeIntoJoin;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::query_kind::QueryKind;
 use databend_common_catalog::statistics::data_cache_statistics::DataCacheMetrics;
@@ -58,6 +57,8 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::QuerySpecificValues;
+use databend_common_management::RoleApi;
+use databend_common_meta_app::principal::OwnershipInfo;
 use databend_common_meta_app::principal::RoleInfo;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::tenant::Tenant;
@@ -66,18 +67,22 @@ use databend_common_settings::Settings;
 use databend_common_sql::QueryLineage;
 use databend_common_storage::DataOperator;
 use databend_common_storage::StorageMetrics;
+use databend_common_storages_fuse::operations::RowFetchSemaphores;
 use databend_common_storages_stream::stream_table::StreamTable;
 use databend_common_users::GrantObjectVisibilityChecker;
+use databend_common_users::UserApiProvider;
+use databend_storages_common_session::ResolvedTempTables;
+use databend_storages_common_session::SessionState;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::clusters::Cluster;
 use crate::clusters::ClusterDiscovery;
 use crate::interpreters::access_log::ObjectDomain;
 use crate::interpreters::common::LineageOrigin;
+use crate::meta_service_error;
 use crate::pipelines::executor::PlanNodeMemoryUsage;
 use crate::pipelines::executor::QueryPipelineExecutor;
 use crate::pipelines::processors::transforms::MaterializedCtePayload;
@@ -134,6 +139,8 @@ pub struct QueryContextShared {
     query_lineage: Arc<RwLock<Option<QueryLineage>>>,
     lineage_origin: Arc<RwLock<LineageOrigin>>,
     lineage_suppressed: AtomicBool,
+    /// Set for a replayed submission: planning must not run SQL of its own.
+    nested_execution_forbidden: AtomicBool,
     pending_lineage_logs: Arc<RwLock<Vec<String>>>,
     pub(super) audited_named_objects: Mutex<HashMap<ObjectDomain, HashSet<String>>>,
     /// The coordinator's role for audit attribution only, never for authorization.
@@ -144,11 +151,19 @@ pub struct QueryContextShared {
     /// The ids of the databases this query read its tables from, by catalog and database name:
     /// the privilege checks reuse them instead of reading the databases again.
     database_ids: Mutex<HashMap<(String, String), u64>>,
+    /// The names this query resolved to a temporary table. The catalogs of this query refuse a
+    /// permanent table under one of them, see [`ResolvedTempTables`].
+    resolved_temp_tables: ResolvedTempTables,
     pub(super) streams_refs: Arc<RwLock<HashMap<DatabaseAndTable, bool>>>,
     affect: Arc<Mutex<Option<QueryAffect>>>,
     pub(super) catalog_manager: Arc<CatalogManager>,
     pub(super) data_operator: DataOperator,
     executor: Arc<RwLock<Weak<QueryPipelineExecutor>>>,
+    /// Round-scoped retryable abort (e.g. `RECLUSTER_RANGE_BUCKET_OVERFLOW`)
+    /// delivered before `set_executor` attaches; never poisons `aborting`.
+    pending_round_error: Arc<Mutex<Option<ErrorCode>>>,
+    /// Monotonic generation for isolating distributed exchange rounds under one query.
+    exchange_generation: AtomicUsize,
     stage_attachment: Arc<RwLock<Option<StageAttachment>>>,
     /// Local context creation time.
     pub(super) created_time: SystemTime,
@@ -178,8 +193,6 @@ pub struct QueryContextShared {
     pub(super) query_profiles: Arc<RwLock<HashMap<Option<u32>, PlanProfile>>>,
 
     pub(super) runtime_filter_state: RuntimeFilterState,
-
-    pub(super) merge_into_join: Arc<RwLock<MergeIntoJoin>>,
 
     // Records query level data cache metrics
     pub(super) query_cache_metrics: DataCacheMetrics,
@@ -222,25 +235,29 @@ pub struct QueryContextShared {
     /// Materialized CTEs read inside a recursive CTE, whose consumers are built only when
     /// the recursive steps run.
     pub(super) deferred_materialized_cte_consumers: Arc<Mutex<HashSet<String>>>,
-    // Temp tables created for recursive CTE cleanup.
-    // This must be shared across QueryContext instances created from the same query,
-    // otherwise cleanup hooks running on the parent context cannot see registrations
-    // performed inside child contexts.
-    pub(super) recursive_cte_temp_tables: Arc<RwLock<Vec<(String, String, String)>>>,
+    // Recursive CTE working tables, keyed by their per-query internal name.
+    // They are private to this query: never registered in a catalog, so no other query
+    // can resolve, rename or swap them. This must be shared across QueryContext instances
+    // created from the same query, so every recursive source and scan sees the same tables.
+    pub(super) recursive_cte_tables: Arc<RwLock<HashMap<String, Arc<dyn Table>>>>,
     pub(super) logical_recursive_cte_runtime_ids: Arc<RwLock<HashMap<u32, String>>>,
 
     /// Cached full visibility checker (ignore_ownership=false, Object::All).
     /// Shared across all QueryContext instances within this query.
     pub(super) visibility_checker_cache: tokio::sync::OnceCell<Arc<GrantObjectVisibilityChecker>>,
 
+    /// All ownerships of the tenant, listed at most once in a query: the privilege check of a
+    /// statement and the visibility checker can both need them.
+    ownerships_cache: tokio::sync::OnceCell<Arc<Vec<OwnershipInfo>>>,
+
     /// Sequence visibility checker shared by the query: `nextval` asks for it per VALUES row
     /// and per block, and building it lists all sequence ownerships.
     pub(super) sequence_visibility_checker_cache:
         tokio::sync::OnceCell<Arc<GrantObjectVisibilityChecker>>,
 
-    /// Limits concurrent RowFetch reads and decodes across all pipelines and
+    /// Limits concurrent RowFetch reads, in-flight chunks, and decodes across all pipelines and
     /// QueryContext instances belonging to this query on the local node.
-    row_fetch_io_semaphore: OnceLock<Arc<Semaphore>>,
+    row_fetch_semaphores: OnceLock<RowFetchSemaphores>,
 
     #[cfg(feature = "python-udf")]
     pub(super) python_udf_workers:
@@ -281,6 +298,7 @@ impl QueryContextShared {
             query_lineage: Arc::new(RwLock::new(None)),
             lineage_origin: Arc::new(RwLock::new(LineageOrigin::default())),
             lineage_suppressed: AtomicBool::new(false),
+            nested_execution_forbidden: AtomicBool::new(false),
             audited_named_objects: Mutex::default(),
             remote_audit_role: OnceLock::new(),
             pending_lineage_logs: Arc::new(RwLock::new(Vec::new())),
@@ -288,9 +306,12 @@ impl QueryContextShared {
             abort_notify: Arc::new(WatchNotify::new()),
             tables_refs: Arc::new(Mutex::new(HashMap::new())),
             database_ids: Default::default(),
+            resolved_temp_tables: Default::default(),
             streams_refs: Default::default(),
             affect: Arc::new(Mutex::new(None)),
             executor: Arc::new(RwLock::new(Weak::new())),
+            pending_round_error: Arc::new(Mutex::new(None)),
+            exchange_generation: AtomicUsize::new(0),
             stage_attachment: Arc::new(RwLock::new(None)),
             created_time,
             query_created_time,
@@ -312,7 +333,6 @@ impl QueryContextShared {
             query_cache_metrics: DataCacheMetrics::new(),
             query_profiles: Arc::new(RwLock::new(HashMap::new())),
             runtime_filter_state: Default::default(),
-            merge_into_join: Default::default(),
             query_queued_duration: Arc::new(RwLock::new(Duration::from_secs(0))),
             table_meta_timestamps: Arc::new(Mutex::new(HashMap::new())),
             cluster_spill_progress: Default::default(),
@@ -335,19 +355,24 @@ impl QueryContextShared {
             nodes_perf_counters: Arc::new(Mutex::new(HashMap::new())),
             materialized_cte_receivers: Arc::new(Mutex::new(HashMap::new())),
             deferred_materialized_cte_consumers: Arc::new(Mutex::new(HashSet::new())),
-            recursive_cte_temp_tables: Arc::new(RwLock::new(Vec::new())),
+            recursive_cte_tables: Arc::new(RwLock::new(HashMap::new())),
             logical_recursive_cte_runtime_ids: Arc::new(RwLock::new(HashMap::new())),
             visibility_checker_cache: Default::default(),
+            ownerships_cache: Default::default(),
             sequence_visibility_checker_cache: Default::default(),
-            row_fetch_io_semaphore: Default::default(),
+            row_fetch_semaphores: Default::default(),
             #[cfg(feature = "python-udf")]
             python_udf_workers: Default::default(),
         }))
     }
 
-    pub(super) fn get_row_fetch_io_semaphore(&self, max_threads: usize) -> Arc<Semaphore> {
-        self.row_fetch_io_semaphore
-            .get_or_init(|| Arc::new(Semaphore::new(max_threads.max(1))))
+    pub(super) fn get_row_fetch_semaphores(
+        &self,
+        max_io_requests: usize,
+        max_threads: usize,
+    ) -> RowFetchSemaphores {
+        self.row_fetch_semaphores
+            .get_or_init(|| RowFetchSemaphores::new(max_io_requests, max_threads))
             .clone()
     }
 
@@ -359,7 +384,12 @@ impl QueryContextShared {
         let err = err.with_context("query context error");
 
         let mut guard = self.error.lock();
-        *guard = Some(err);
+        if guard
+            .as_ref()
+            .is_none_or(|previous| previous.is_abort_propagation() && !err.is_abort_propagation())
+        {
+            *guard = Some(err);
+        }
     }
 
     pub fn get_error(&self) -> Option<ErrorCode<ContextError>> {
@@ -521,8 +551,35 @@ impl QueryContextShared {
         self.session.get_current_tenant()
     }
 
+    /// All ownerships of the tenant, listed once in the query.
+    pub async fn list_ownerships(&self) -> Result<Arc<Vec<OwnershipInfo>>> {
+        self.ownerships_cache
+            .get_or_try_init(|| async {
+                let ownerships = UserApiProvider::instance()
+                    .role_api(&self.get_tenant())
+                    .list_ownerships()
+                    .await
+                    .map_err(meta_service_error)?;
+                Ok(Arc::new(ownerships.into_iter().map(|o| o.data).collect()))
+            })
+            .await
+            .cloned()
+    }
+
+    /// Whether the query has listed all ownerships of the tenant.
+    pub fn ownerships_listed(&self) -> bool {
+        self.ownerships_cache.initialized()
+    }
+
     pub fn get_settings(&self) -> Arc<Settings> {
         self.session.get_settings()
+    }
+
+    /// The session state for the catalogs of this query.
+    pub fn session_state(&self) -> Result<SessionState> {
+        let mut state = self.session.session_ctx.session_state()?;
+        state.resolved_temp_tables = self.resolved_temp_tables.clone();
+        Ok(state)
     }
 
     pub fn attach_table(&self, catalog: &str, database: &str, name: &str, table: Arc<dyn Table>) {
@@ -587,11 +644,7 @@ impl QueryContextShared {
         );
         let catalog = self
             .catalog_manager
-            .get_catalog(
-                tenant.tenant_name(),
-                catalog_name,
-                self.session.session_ctx.session_state()?,
-            )
+            .get_catalog(tenant.tenant_name(), catalog_name, self.session_state()?)
             .await?;
         let (cache_table, db_id) = catalog
             .get_table_with_db_id(&tenant, database, table)
@@ -686,7 +739,7 @@ impl QueryContextShared {
                             })?;
                         // Only the full source belongs in the ordinary table cache.
                         let database_id =
-                            db_id.map(|id| ((catalog.name(), source_database_name), id));
+                            db_id.map(|id| ((catalog.name(), source_database_name.clone()), id));
                         self.cache_resolved_table(meta_key, source, database_id)?
                     }
                 };
@@ -708,14 +761,7 @@ impl QueryContextShared {
             }
         };
 
-        let mut stream_info = stream.get_table_info().to_owned();
-        stream_info.meta.schema = source_table.schema();
-
-        Ok(StreamTable::create(
-            stream_info,
-            max_batch_size,
-            Some(source_table),
-        ))
+        Ok(stream.bind_source(source_table, source_database_name, max_batch_size))
     }
 
     pub fn evict_table_from_cache(&self, catalog: &str, database: &str, table: &str) -> Result<()> {
@@ -848,6 +894,15 @@ impl QueryContextShared {
         self.lineage_suppressed.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn forbid_nested_execution(&self) {
+        self.nested_execution_forbidden
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_nested_execution_forbidden(&self) -> bool {
+        self.nested_execution_forbidden.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn attach_pending_lineage_logs(&self, logs: Vec<String>) {
         *self.pending_lineage_logs.write() = logs;
     }
@@ -872,6 +927,10 @@ impl QueryContextShared {
 
     pub fn set_executor(&self, executor: Arc<QueryPipelineExecutor>) -> Result<()> {
         let mut guard = self.executor.write();
+        if let Some(err) = self.pending_round_error.lock().take() {
+            executor.finish(Some(err.clone()));
+            return Err(err);
+        }
         match self.check_aborting() {
             Ok(_) => {
                 *guard = Arc::downgrade(&executor);
@@ -882,6 +941,35 @@ impl QueryContextShared {
                 Err(err.with_context("failed to set executor"))
             }
         }
+    }
+
+    /// Cancel only the current pipeline executor for a round-scoped retryable
+    /// error without permanently poisoning `aborting` / `error` on the shared context.
+    pub fn finish_round_executor(&self, cause: ErrorCode) {
+        let guard = self.executor.write();
+        if let Some(executor) = guard.upgrade() {
+            executor.finish(Some(cause));
+        } else {
+            *self.pending_round_error.lock() = Some(cause);
+        }
+    }
+
+    pub fn clear_pending_round_error(&self) {
+        *self.pending_round_error.lock() = None;
+    }
+
+    pub fn get_exchange_query_id(&self) -> String {
+        let id = self.init_query_id.read().clone();
+        let round = self.exchange_generation.load(Ordering::Relaxed);
+        if round == 0 {
+            id
+        } else {
+            format!("{id}-r{round}")
+        }
+    }
+
+    pub fn next_exchange_generation(&self) {
+        self.exchange_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn get_stage_attachment(&self) -> Option<StageAttachment> {
@@ -925,7 +1013,15 @@ impl QueryContextShared {
             self.add_query_profiles(&executor.fetch_profiling(false));
         }
 
-        self.query_profiles.read().values().cloned().collect()
+        self.query_profiles
+            .read()
+            .values()
+            .cloned()
+            .map(|mut p| {
+                p.annotate_variant_optimization_hint();
+                p
+            })
+            .collect()
     }
 
     pub fn add_query_profiles(&self, profiles: &HashMap<u32, PlanProfile>) {
@@ -990,6 +1086,28 @@ impl QueryContextShared {
         }
 
         memory_usage
+    }
+
+    pub fn get_max_node_memory_usage(&self) -> usize {
+        let mut max_usage = match self.mem_stat.read().as_ref() {
+            None => 0,
+            Some(mem_stat) => mem_stat.get_memory_usage(),
+        };
+
+        for node_memory_updater in self.node_memory_usage.read().values() {
+            max_usage = max_usage.max(node_memory_updater.memory_usage.load(Ordering::Relaxed));
+        }
+
+        max_usage
+    }
+
+    /// Clear current remote node memory watermarks after a sub-round finishes
+    /// (preserving `peek_memory_usage` for query telemetry) so stale remote
+    /// heartbeats do not poison subsequent round planning.
+    pub fn reset_remote_nodes_memory_usage(&self) {
+        for node_memory_updater in self.node_memory_usage.read().values() {
+            node_memory_updater.memory_usage.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn get_nodes_peek_memory_usage(&self) -> HashMap<String, usize> {
@@ -1124,5 +1242,41 @@ impl Drop for QueryContextShared {
                 .session_ctx
                 .update_query_ids_results(self.init_query_id.read().clone(), None)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_catalog::session_type::SessionType;
+    use databend_common_version::BUILD_INFO;
+
+    use super::ErrorCode;
+    use crate::test_kits::TestFixture;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_kill_preserves_first_concrete_cause() -> anyhow::Result<()> {
+        let fixture = TestFixture::setup().await?;
+        let session = fixture.new_session_with_type(SessionType::MySQL).await?;
+        let _ctx = session.create_query_context(&BUILD_INFO).await?;
+        let shared = session.session_ctx.get_query_context_shared().unwrap();
+
+        shared.kill(ErrorCode::aborting());
+        assert_eq!(
+            shared.check_aborting().unwrap_err().code(),
+            ErrorCode::ABORTED_QUERY,
+        );
+
+        shared.kill(ErrorCode::QueryKilled("KILL QUERY"));
+        assert_eq!(
+            shared.check_aborting().unwrap_err().code(),
+            ErrorCode::QUERY_KILLED,
+        );
+
+        shared.kill(ErrorCode::Internal("later failure"));
+        assert_eq!(
+            shared.check_aborting().unwrap_err().code(),
+            ErrorCode::QUERY_KILLED,
+        );
+        Ok(())
     }
 }

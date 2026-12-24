@@ -32,34 +32,19 @@ pub async fn read(table: &paimon::Table) -> Result<DataBlock> {
         .collect::<Result<Vec<_>>>()?;
 
     Ok(DataBlock::new_from_columns(vec![
-        Int64Type::from_data(snapshots.iter().map(|v| v.id()).collect()),
-        Int64Type::from_data(snapshots.iter().map(|v| v.schema_id()).collect()),
-        StringType::from_data(snapshots.iter().map(|v| v.commit_user()).collect()),
-        Int64Type::from_data(snapshots.iter().map(|v| v.commit_identifier()).collect()),
-        StringType::from_data(
-            snapshots
-                .iter()
-                .map(|v| v.commit_kind().to_string())
-                .collect(),
-        ),
+        Int64Type::from_data(snapshots.iter().map(|v| v.id())),
+        Int64Type::from_data(snapshots.iter().map(|v| v.schema_id())),
+        StringType::from_data(snapshots.iter().map(|v| v.commit_user())),
+        Int64Type::from_data(snapshots.iter().map(|v| v.commit_identifier())),
+        StringType::from_data(snapshots.iter().map(|v| v.commit_kind().to_string())),
         TimestampType::from_data(commit_times),
-        StringType::from_data(snapshots.iter().map(|v| v.base_manifest_list()).collect()),
-        StringType::from_data(snapshots.iter().map(|v| v.delta_manifest_list()).collect()),
-        StringType::from_opt_data(
-            snapshots
-                .iter()
-                .map(|v| v.changelog_manifest_list())
-                .collect(),
-        ),
-        Int64Type::from_opt_data(snapshots.iter().map(|v| v.total_record_count()).collect()),
-        Int64Type::from_opt_data(snapshots.iter().map(|v| v.delta_record_count()).collect()),
-        Int64Type::from_opt_data(
-            snapshots
-                .iter()
-                .map(|v| v.changelog_record_count())
-                .collect(),
-        ),
-        Int64Type::from_opt_data(snapshots.iter().map(|v| v.watermark()).collect()),
-        Int64Type::from_opt_data(snapshots.iter().map(|v| v.next_row_id()).collect()),
+        StringType::from_data(snapshots.iter().map(|v| v.base_manifest_list())),
+        StringType::from_data(snapshots.iter().map(|v| v.delta_manifest_list())),
+        StringType::from_opt_data(snapshots.iter().map(|v| v.changelog_manifest_list())),
+        Int64Type::from_opt_data(snapshots.iter().map(|v| v.total_record_count())),
+        Int64Type::from_opt_data(snapshots.iter().map(|v| v.delta_record_count())),
+        Int64Type::from_opt_data(snapshots.iter().map(|v| v.changelog_record_count())),
+        Int64Type::from_opt_data(snapshots.iter().map(|v| v.watermark())),
+        Int64Type::from_opt_data(snapshots.iter().map(|v| v.next_row_id())),
     ]))
 }

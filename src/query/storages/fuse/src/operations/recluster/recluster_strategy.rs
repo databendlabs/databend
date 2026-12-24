@@ -25,6 +25,8 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::is_materialized_view_engine;
@@ -45,6 +47,7 @@ use crate::operations::recluster::LinearReclusterStrategy;
 use crate::operations::recluster::VectorReclusterStrategy;
 use crate::statistics::PreparedClusterKeyExpr;
 use crate::statistics::VectorClusterInfo;
+use crate::statistics::cluster_key_types_for_depth;
 use crate::statistics::cluster_stats_from_col_stats;
 use crate::statistics::prepare_cluster_key_exprs;
 
@@ -62,6 +65,8 @@ pub enum ReclusterMode {
 pub(crate) struct ReclusterProperties {
     pub(crate) mode: ReclusterMode,
     pub(crate) depth_threshold: f64,
+    /// Only the Linear fallback may grow a window across a deep overlap.
+    pub(super) max_window_segments: Option<usize>,
     pub(crate) block_thresholds: BlockThresholds,
     pub(crate) cluster_key_info: ClusterKeyInfo,
     pub(crate) partition_key_count: usize,
@@ -71,6 +76,9 @@ pub(crate) struct ReclusterProperties {
     /// Materialized views retain their re-aggregation selection semantics.
     pub(crate) split_sort_tasks: bool,
     pub(crate) prepared_cluster_key_exprs: Vec<PreparedClusterKeyExpr>,
+    /// The session's context, to rebuild cluster stats the way writes compute them.
+    pub(crate) func_ctx: FunctionContext,
+    /// Statistics may have a NULL upper bound even for a non-nullable String key.
     pub(crate) scalar_cluster_key_types: Vec<DataType>,
     /// Blocks of the final full pass of a vector RECLUSTER FINAL, which are
     /// rewritten once regardless of level; see `ReclusterFinalCarry`.
@@ -88,6 +96,7 @@ impl ReclusterProperties {
         block_thresholds: BlockThresholds,
         cluster_key_info: ClusterKeyInfo,
         memory_threshold: usize,
+        func_ctx: FunctionContext,
     ) -> Result<(Self, Arc<dyn ReclusterStrategy>)> {
         let (cluster_key_exprs, strategy): (Vec<Expr<usize>>, Arc<dyn ReclusterStrategy>) =
             match cluster_keys {
@@ -114,16 +123,14 @@ impl ReclusterProperties {
         let scalar_cluster_key_types = if cluster_key_info.cluster_type == ClusterType::Hilbert {
             Vec::new()
         } else {
-            cluster_key_exprs
-                .iter()
-                .map(|expr| expr.data_type().clone())
-                .collect()
+            cluster_key_types_for_depth(&cluster_key_exprs)
         };
         let prepared_cluster_key_exprs =
             prepare_cluster_key_exprs(&cluster_key_exprs, schema.as_ref());
         let properties = Self {
             mode,
             depth_threshold,
+            max_window_segments: None,
             block_thresholds,
             split_sort_tasks: strategy.supports_ordered_merge()
                 && !is_materialized_view_engine(table.engine()),
@@ -132,6 +139,7 @@ impl ReclusterProperties {
             partition_key_id: table.partition_key_id(),
             memory_threshold,
             prepared_cluster_key_exprs,
+            func_ctx,
             scalar_cluster_key_types,
             vector_full_pass: None,
         };
@@ -164,15 +172,13 @@ impl ReclusterProperties {
                 Arc::new(LinearReclusterStrategy)
             }
         };
-        let scalar_cluster_key_types = cluster_key_exprs
-            .iter()
-            .map(|expr| expr.data_type().clone())
-            .collect();
+        let scalar_cluster_key_types = cluster_key_types_for_depth(&cluster_key_exprs);
         let prepared_cluster_key_exprs =
             prepare_cluster_key_exprs(&cluster_key_exprs, schema.as_ref());
         let properties = Self {
             mode,
             depth_threshold,
+            max_window_segments: None,
             block_thresholds,
             split_sort_tasks: strategy.supports_ordered_merge(),
             cluster_key_info,
@@ -180,6 +186,7 @@ impl ReclusterProperties {
             partition_key_id: (partition_key_count != 0).then_some(0),
             memory_threshold,
             prepared_cluster_key_exprs,
+            func_ctx: FunctionContext::default(),
             scalar_cluster_key_types,
             vector_full_pass: None,
         };
@@ -247,6 +254,7 @@ pub(crate) trait ReclusterStrategy: Send + Sync {
         }
 
         cluster_stats_from_col_stats(
+            &properties.func_ctx,
             &properties.prepared_cluster_key_exprs,
             col_stats,
             row_count,
@@ -290,7 +298,7 @@ impl ReclusterGroup {
     }
 
     /// Return the base level consumed by the execution path, which writes blocks at `level + 1`.
-    fn base_level(self, task_indices: &[usize], blocks: &[&ReclusterBlock]) -> i32 {
+    pub(super) fn base_level(self, task_indices: &[usize], blocks: &[&ReclusterBlock]) -> i32 {
         match self {
             ReclusterGroup::Level(level) => level,
             ReclusterGroup::LowMaturity => {
@@ -431,6 +439,34 @@ impl ReclusterBlock {
         }
     }
 }
+
+/// Lexicographic NULLS LAST for both partition keys and cluster bounds. Scalar::cmp
+/// treats incomparable values (including NULL vs a value) as equal in a BTreeMap.
+#[derive(Clone, Copy)]
+pub(crate) struct ScalarSlice<'a>(pub(crate) &'a [Scalar]);
+
+impl Ord for ScalarSlice<'_> {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
+        self.0
+            .iter()
+            .map(Scalar::as_ref)
+            .cmp(other.0.iter().map(Scalar::as_ref))
+    }
+}
+
+impl PartialOrd for ScalarSlice<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ScalarSlice<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == cmp::Ordering::Equal
+    }
+}
+
+impl Eq for ScalarSlice<'_> {}
 
 /// Segment selected for probing by recluster.
 #[derive(Clone)]

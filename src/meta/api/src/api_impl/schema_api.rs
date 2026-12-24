@@ -90,6 +90,7 @@ use super::dictionary_api::DictionaryApi;
 use super::garbage_collection_api::GarbageCollectionApi;
 use super::index_api::IndexApi;
 use super::lock_api2::LockApi2;
+use super::materialized_view_api::MVSourceChanges;
 use super::materialized_view_api::MaterializedViewApi;
 use super::security_api::SecurityApi;
 use super::table_api::TableApi;
@@ -185,6 +186,7 @@ pub(crate) async fn construct_drop_table_txn_operations(
     if_exists: bool,
     if_delete: bool,
     txn: &mut TxnRequest,
+    mv_changes: &mut MVSourceChanges,
 ) -> Result<(u64, u64), KVAppError> {
     let VersionedTable { id: tbid, meta } = existing;
     let table_id = tbid.table_id;
@@ -244,56 +246,17 @@ pub(crate) async fn construct_drop_table_txn_operations(
 
     tb_meta.drop_on = Some(Utc::now());
 
-    // Delete table-policy references when dropping table
-    //
-    // Concurrency safety:
-    // - The `table_meta.seq` condition below protects against concurrent modifications
-    // - Using `txn_del` (instead of `txn_delete_exact`) is safe here because:
-    //   1. Any concurrent unset/modify of policies will change `table_meta.seq`, causing this txn to fail
-    //   2. Deleting a non-existent reference is idempotent and won't cause errors (returns success=false)
-    //   3. The transaction ensures atomicity - either all references are deleted or none
-    //
-    // This avoids the overhead of reading each reference's seq while maintaining correctness.
-    let policy_ids: HashSet<u64> = tb_meta
-        .column_mask_policy_columns_ids
-        .values()
-        .map(|policy_map| policy_map.policy_id)
-        .collect();
-
-    txn.if_then.extend(policy_ids.into_iter().map(|policy_id| {
-        txn_del(&MaskPolicyTableIdIdent::new_generic(
-            tenant.clone(),
-            MaskPolicyIdTableId {
-                policy_id,
-                table_id,
-            },
-        ))
-    }));
-
-    // Delete row access policy reference
-    if let Some(policy_map) = &tb_meta.row_access_policy_columns_ids {
-        txn.if_then
-            .push(txn_del(&RowAccessPolicyTableIdIdent::new_generic(
-                tenant.clone(),
-                RowAccessPolicyIdTableId {
-                    policy_id: policy_map.policy_id,
-                    table_id,
-                },
-            )));
-    }
-
-    if is_materialized_view_engine(&tb_meta.engine) {
-        // MVDefinition and the source relationship are immutable and owned by
-        // this table ID. The TableId seq condition below prevents a concurrent
-        // MV lifecycle change; txn_del is idempotent when either key is absent.
-        let source_table_id = tb_meta.materialized_view_source_table_id()?;
-        let def_ident = MVDefinitionIdent::new(tenant, table_id);
-        txn.if_then.push(txn_del(&def_ident));
-        txn.if_then.push(txn_del(&SourceTableMVIdent::new_generic(
-            tenant,
-            SourceTableMV::new(source_table_id, table_id),
-        )));
-    }
+    construct_table_reference_cleanup_operations(
+        kv_api,
+        tenant,
+        catalog_name,
+        db_id,
+        table_id,
+        &tb_meta,
+        txn,
+        mv_changes,
+    )
+    .await?;
 
     // There must NOT be concurrent txn(b) that list-then-delete tables:
     // Otherwise, (b) may not delete all of the tables, if this txn(a) is operating on some table.
@@ -343,6 +306,77 @@ pub(crate) async fn construct_drop_table_txn_operations(
         }
     }
 
+    Ok((tb_id_seq, table_id))
+}
+
+/// Appends the operations that remove what a table leaving its name keeps outside its meta:
+/// policy references, materialized view relationships, ownership and tags.
+///
+/// The table meta itself is not written: a dropped table also needs `drop_on` and its meta
+/// written by the caller, while a table superseded by a staged replace keeps its meta untouched.
+/// The caller must guard `tb_meta` with a seq condition on its `TableId`.
+pub(crate) async fn construct_table_reference_cleanup_operations(
+    kv_api: &(impl kvapi::KVApi<Error = MetaError> + ?Sized),
+    tenant: &Tenant,
+    catalog_name: Option<String>,
+    db_id: u64,
+    table_id: u64,
+    tb_meta: &TableMeta,
+    txn: &mut TxnRequest,
+    mv_changes: &mut MVSourceChanges,
+) -> Result<(), KVAppError> {
+    // Delete table-policy references when dropping table
+    //
+    // Concurrency safety:
+    // - The caller's `table_meta.seq` condition protects against concurrent modifications
+    // - Using `txn_del` (instead of `txn_delete_exact`) is safe here because:
+    //   1. Any concurrent unset/modify of policies will change `table_meta.seq`, causing this txn to fail
+    //   2. Deleting a non-existent reference is idempotent and won't cause errors (returns success=false)
+    //   3. The transaction ensures atomicity - either all references are deleted or none
+    //
+    // This avoids the overhead of reading each reference's seq while maintaining correctness.
+    let policy_ids: HashSet<u64> = tb_meta
+        .column_mask_policy_columns_ids
+        .values()
+        .map(|policy_map| policy_map.policy_id)
+        .collect();
+
+    txn.if_then.extend(policy_ids.into_iter().map(|policy_id| {
+        txn_del(&MaskPolicyTableIdIdent::new_generic(
+            tenant.clone(),
+            MaskPolicyIdTableId {
+                policy_id,
+                table_id,
+            },
+        ))
+    }));
+
+    // Delete row access policy reference
+    if let Some(policy_map) = &tb_meta.row_access_policy_columns_ids {
+        txn.if_then
+            .push(txn_del(&RowAccessPolicyTableIdIdent::new_generic(
+                tenant.clone(),
+                RowAccessPolicyIdTableId {
+                    policy_id: policy_map.policy_id,
+                    table_id,
+                },
+            )));
+    }
+
+    if is_materialized_view_engine(&tb_meta.engine) {
+        // MVDefinition and the source relationship are immutable and owned by
+        // this table ID. The caller's TableId seq condition prevents a concurrent
+        // MV lifecycle change; txn_del is idempotent when either key is absent.
+        let source_table_id = tb_meta.materialized_view_source_table_id()?;
+        let def_ident = MVDefinitionIdent::new(tenant, table_id);
+        txn.if_then.push(txn_del(&def_ident));
+        txn.if_then.push(txn_del(&SourceTableMVIdent::new_generic(
+            tenant,
+            SourceTableMV::new(source_table_id, table_id),
+        )));
+        mv_changes.remove(source_table_id, table_id);
+    }
+
     // Clean up ownership if catalog_name is provided (CREATE OR REPLACE case)
     if let Some(catalog_name) = catalog_name {
         let ownership_object = OwnershipObject::Table {
@@ -380,7 +414,7 @@ pub(crate) async fn construct_drop_table_txn_operations(
         txn.if_then.push(txn_del(&tag_ref_key));
     }
 
-    Ok((tb_id_seq, table_id))
+    Ok(())
 }
 
 /// Returns (db_meta_seq, db_meta)
@@ -578,14 +612,10 @@ pub async fn handle_undrop_table(
         }
 
         let tenant = tenant_dbname_tbname.tenant().clone();
-        let (policy_restore_ops, policy_restore_conditions) = restore_policy_references_on_undrop(
-            kv_api,
-            &tenant,
-            table_id,
-            &mut seq_table_meta.data,
-        )
-        .await
-        .map_err(KVAppError::from)?;
+        let (policy_restore_ops, policy_restore_conditions) =
+            restore_policy_references_on_undrop(kv_api, &tenant, table_id, &seq_table_meta.data)
+                .await
+                .map_err(KVAppError::from)?;
 
         {
             // reset drop on time
@@ -645,12 +675,14 @@ pub async fn handle_undrop_table(
 ///
 /// This function handles two cases:
 /// 1. Policy exists: Restore the table-policy reference (deleted during drop_table)
-/// 2. Policy missing: Clean up the policy reference from table_meta
+/// 2. Policy missing: Keep the binding in table_meta. Reads of the protected columns
+///    are then denied until a user with APPLY privilege unsets the binding, instead of
+///    the table coming back without the protection it was dropped with.
 async fn restore_policy_references_on_undrop(
     kv_api: &(impl kvapi::KVApi<Error = MetaError> + ?Sized),
     tenant: &Tenant,
     table_id: u64,
-    table_meta: &mut TableMeta,
+    table_meta: &TableMeta,
 ) -> Result<(Vec<TxnOp>, Vec<TxnCondition>), MetaError> {
     let mut ops = Vec::new();
     let mut conditions = Vec::new();
@@ -664,17 +696,18 @@ async fn restore_policy_references_on_undrop(
             .map(|policy_map| policy_map.policy_id)
             .collect();
 
-        let mut missing_policies = HashSet::new();
-
         for policy_id in policy_ids {
             let policy_ident = DataMaskIdIdent::new_generic(tenant, DataMaskId::new(policy_id));
             let seq_policy = kv_api.get_pb(&policy_ident).await?;
 
             match seq_policy {
                 None => {
-                    // Policy missing - mark for cleanup from table_meta
+                    // Policy missing - keep the binding so reads fail closed.
                     // Note: table-policy reference was already deleted during drop_table
-                    missing_policies.insert(policy_id);
+                    warn!(
+                        "Undrop table {}: masking policy {} no longer exists, binding kept; reads of the bound columns fail until the policy is unset",
+                        table_id, policy_id
+                    );
                 }
                 Some(seq_policy) => {
                     // Policy exists - restore the table-policy reference
@@ -692,16 +725,6 @@ async fn restore_policy_references_on_undrop(
                 }
             }
         }
-
-        for missing_policy_id in &missing_policies {
-            debug!(
-                "Undrop table {}: removing missing masking policy {}",
-                table_id, missing_policy_id
-            );
-        }
-        table_meta
-            .column_mask_policy_columns_ids
-            .retain(|_, policy_map| !missing_policies.contains(&policy_map.policy_id));
     }
 
     // Process row access policy
@@ -713,14 +736,12 @@ async fn restore_policy_references_on_undrop(
 
         match seq_policy {
             None => {
-                // Policy missing - clean up from table_meta
+                // Policy missing - keep the binding so reads fail closed.
                 // Note: table-policy reference was already deleted during drop_table
-                debug!(
-                    "Undrop table {}: removing missing row access policy {}",
+                warn!(
+                    "Undrop table {}: row access policy {} no longer exists, binding kept; reads fail until all row access policies are dropped from the table",
                     table_id, policy_id
                 );
-                table_meta.row_access_policy_columns_ids = None;
-                table_meta.row_access_policy = None;
             }
             Some(seq_policy) => {
                 // Policy exists - restore the table-policy reference

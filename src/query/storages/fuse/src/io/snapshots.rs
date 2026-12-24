@@ -30,7 +30,6 @@ use databend_common_exception::Result;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::FormatVersion;
 use databend_storages_common_table_meta::meta::Location;
-use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::TableSnapshotLite;
 use fastrace::func_path;
@@ -49,11 +48,7 @@ use crate::io::snapshot_history;
 
 #[derive(Clone, Debug)]
 pub struct SnapshotLiteExtended {
-    pub format_version: u64,
-    pub snapshot_id: SnapshotId,
-    pub timestamp: Option<DateTime<Utc>>,
     pub segments: HashSet<Location>,
-    pub table_statistics_location: Option<String>,
 }
 
 // Read snapshot related operations.
@@ -65,14 +60,6 @@ pub struct SnapshotsIO {
 impl SnapshotsIO {
     pub fn create(ctx: Arc<dyn TableContext>, operator: Operator) -> Self {
         Self { ctx, operator }
-    }
-
-    pub fn get_ctx(&self) -> Arc<dyn TableContext> {
-        self.ctx.clone()
-    }
-
-    pub fn get_operator(&self) -> Operator {
-        self.operator.clone()
     }
 
     /// `policy`, bounded by the policy of the statement.
@@ -250,24 +237,9 @@ impl SnapshotsIO {
         snapshot_location: String,
         data_accessor: Operator,
         root_snapshot: Arc<SnapshotLiteExtended>,
-        ignore_timestamp: bool,
         policy: CachePolicy,
     ) -> Result<SnapshotLiteExtended> {
-        let ver = TableMetaLocationGenerator::snapshot_version(snapshot_location.as_str());
         let snapshot = read_cached_snapshot(snapshot_location, data_accessor, policy).await?;
-
-        if !ignore_timestamp && snapshot.timestamp >= root_snapshot.timestamp {
-            // filter out snapshots which have larger (artificial)timestamp , they are
-            // not members of precedents of the current snapshot, whose timestamp is
-            // min_snapshot_timestamp.
-            //
-            // NOTE: it is NOT the case that all those have lesser timestamp, are
-            // members of precedents of the current snapshot, though.
-            // Error is directly returned, since we can be ignored through flatten.
-            return Err(ErrorCode::StorageOther(
-                "Invalid snapshot: timestamp must be less than root snapshot timestamp",
-            ));
-        }
         let mut segments = HashSet::new();
         // collects extended segments.
         for segment_location in &snapshot.segments {
@@ -276,31 +248,16 @@ impl SnapshotsIO {
             }
             segments.insert(segment_location.clone());
         }
-        let table_stats_loc = snapshot.table_statistics_location();
-        let table_statistics_location =
-            if table_stats_loc != root_snapshot.table_statistics_location {
-                table_stats_loc
-            } else {
-                None
-            };
 
-        Ok(SnapshotLiteExtended {
-            format_version: ver,
-            snapshot_id: snapshot.snapshot_id,
-            timestamp: snapshot.timestamp,
-            segments,
-            table_statistics_location,
-        })
+        Ok(SnapshotLiteExtended { segments })
     }
 
-    // If `ignore_timestamp` is true, ignore filter out snapshots which have larger (artificial)timestamp
     #[async_backtrace::framed]
     #[fastrace::trace]
     pub async fn read_snapshot_lite_extends(
         &self,
         snapshot_files: &[String],
         root_snapshot: Arc<SnapshotLiteExtended>,
-        ignore_timestamp: bool,
     ) -> Result<Vec<Result<SnapshotLiteExtended>>> {
         // combine all the tasks.
         let policy = self.policy(CachePolicy::READ_ONLY);
@@ -311,7 +268,6 @@ impl SnapshotsIO {
                     location.clone(),
                     self.operator.clone(),
                     root_snapshot.clone(),
-                    ignore_timestamp,
                     policy,
                 )
                 .in_span(Span::enter_with_local_parent(func_path!()))

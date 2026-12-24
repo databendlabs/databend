@@ -21,10 +21,13 @@ use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use async_channel::Receiver;
+use chrono::DateTime;
 use chrono::Duration;
 use chrono::TimeDelta;
+use chrono::Utc;
 use databend_common_ast::ast::Expr as AstExpr;
 use databend_common_ast::parser::parse_cluster_key_exprs;
 use databend_common_base::runtime::GlobalIORuntime;
@@ -38,7 +41,6 @@ use databend_common_catalog::plan::StreamColumn;
 use databend_common_catalog::table::Bound;
 use databend_common_catalog::table::ColumnRange;
 use databend_common_catalog::table::ColumnStatisticsProvider;
-use databend_common_catalog::table::CompactionLimits;
 use databend_common_catalog::table::DistributionLevel;
 use databend_common_catalog::table::NavigationDescriptor;
 use databend_common_catalog::table::ReusablePrunedMetas;
@@ -51,6 +53,7 @@ use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::CHANGE_ROW_ID_COLUMN_ID;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ColumnRef;
 use databend_common_expression::Expr;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
@@ -84,6 +87,7 @@ use databend_common_meta_app::storage::set_s3_storage_class;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_sql::ApproxDistinctColumns;
 use databend_common_sql::BloomIndexColumns;
+use databend_common_sql::ClusterKeys;
 use databend_common_sql::bind_normalized_key_exprs;
 use databend_common_sql::bind_partition_keys_for_pruning;
 use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
@@ -94,6 +98,8 @@ use databend_common_storage::StorageMetrics;
 use databend_common_storage::StorageMetricsLayer;
 use databend_common_storage::init_operator;
 use databend_common_storage::init_operator_with_policy_scope;
+use databend_common_storage::init_unsupported_fs_operator;
+use databend_common_storage::is_history_log_table;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_index::BloomIndexType;
@@ -105,8 +111,10 @@ use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::TableSnapshotStatistics;
+use databend_storages_common_table_meta::meta::VACUUM2_OBJECT_KEY_PREFIX;
 use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::meta::parse_storage_prefix;
+use databend_storages_common_table_meta::meta::try_extract_uuid_v7_timestamp_from_path;
 use databend_storages_common_table_meta::table::ChangeType;
 use databend_storages_common_table_meta::table::ClusterType;
 use databend_storages_common_table_meta::table::HILBERT_CLUSTER_TYPE;
@@ -131,6 +139,8 @@ use databend_storages_common_table_meta::table::analyze_top_n_size_from_options;
 use futures_util::TryStreamExt;
 use itertools::Itertools;
 use log::info;
+use log::warn;
+use opendal::ErrorKind;
 use opendal::Operator;
 use parking_lot::Mutex;
 use sha2::Digest;
@@ -202,6 +212,23 @@ pub struct FuseTable {
 type PartInfoReceiver = Option<Receiver<Result<PartInfoPtr>>>;
 
 impl FuseTable {
+    /// Whether the blocks that lack a STORED computed column compute it on read, see
+    /// `StoredColumnFallback`: only the Parquet reader of row-group segments does.
+    pub fn computes_stored_on_read(table_info: &TableInfo) -> Result<bool> {
+        let (storage, segment) = Self::table_formats(table_info)?;
+        Ok(matches!(storage, FuseStorageFormat::Parquet)
+            && !matches!(segment, FuseSegmentFormat::Column))
+    }
+
+    fn table_formats(table_info: &TableInfo) -> Result<(FuseStorageFormat, FuseSegmentFormat)> {
+        let options = table_info.options();
+        let option = |key: &str| options.get(key).map(String::as_str).unwrap_or_default();
+        Ok((
+            FuseStorageFormat::from_table_option(option(OPT_KEY_STORAGE_FORMAT)),
+            FuseSegmentFormat::from_str(option(OPT_KEY_SEGMENT_FORMAT))?,
+        ))
+    }
+
     fn check_data_sharing_license(&self, ctx: &dyn TableContext) -> Result<()> {
         if self.table_info.is_shared() {
             LicenseManagerSwitch::instance()
@@ -245,17 +272,7 @@ impl FuseTable {
         let data_metrics = Arc::new(StorageMetrics::default());
         operator = operator.layer(StorageMetricsLayer::new(data_metrics.clone()));
 
-        let storage_format = table_info
-            .options()
-            .get(OPT_KEY_STORAGE_FORMAT)
-            .cloned()
-            .unwrap_or_default();
-
-        let segment_format = table_info
-            .options()
-            .get(OPT_KEY_SEGMENT_FORMAT)
-            .cloned()
-            .unwrap_or_default();
+        let (storage_format, segment_format) = Self::table_formats(&table_info)?;
 
         let table_compression = table_info
             .options()
@@ -263,11 +280,7 @@ impl FuseTable {
             .cloned()
             .unwrap_or_default();
 
-        let bloom_index_cols = table_info
-            .options()
-            .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
-            .and_then(|s| s.parse::<BloomIndexColumns>().ok())
-            .unwrap_or(BloomIndexColumns::All);
+        let bloom_index_cols = Self::resolve_bloom_index_cols(&table_info);
         let bloom_index_type = table_info
             .options()
             .get(OPT_KEY_BLOOM_INDEX_TYPE)
@@ -290,8 +303,8 @@ impl FuseTable {
             approx_distinct_cols,
             operator,
             data_metrics,
-            storage_format: FuseStorageFormat::from_table_option(storage_format.as_str()),
-            segment_format: FuseSegmentFormat::from_str(segment_format.as_str())?,
+            storage_format,
+            segment_format,
             table_compression: table_compression.as_str().try_into()?,
             table_type,
             changes_desc: None,
@@ -320,19 +333,20 @@ impl FuseTable {
                 let storage_params = table_info.meta.storage_params.clone();
                 match storage_params {
                     // External or attached table.
+                    Some(StorageParams::Fs(_)) => Ok(init_unsupported_fs_operator()?),
                     Some(sp) => {
+                        // Special handling for history tables. Since history
+                        // table storage params are fully generated from server
+                        // config, we both allow the credential chain and treat
+                        // the operator as trusted (skipping the request-time
+                        // endpoint egress policy).
+                        let is_system_history = is_system_history_table(table_info, &sp);
                         let sp = apply_storage_class(
                             table_info,
                             sp,
                             storage_class_specs,
                             TableStorageKind::External,
                         )?;
-                        // Special handling for history tables. Since history
-                        // table storage params are fully generated from server
-                        // config, we both allow the credential chain and treat
-                        // the operator as trusted (skipping the request-time
-                        // endpoint egress policy).
-                        let is_system_history = is_system_history_table(table_info);
                         let sp = if is_system_history {
                             allow_credential_chain_for_s3(sp)
                         } else {
@@ -511,6 +525,184 @@ impl FuseTable {
         }
     }
 
+    pub async fn remove_inverted_index_files_by_op(
+        ctx: Arc<dyn TableContext>,
+        op: &Operator,
+        loc_gen: &TableMetaLocationGenerator,
+        index_name: &str,
+        index_version: &str,
+    ) -> Result<u64> {
+        let prefixes = [
+            loc_gen.gen_specific_inverted_index_prefix(index_name, index_version),
+            loc_gen.gen_specific_inverted_index_v2_prefix(index_version),
+        ];
+        Self::remove_index_files_under_prefixes(ctx, op, &prefixes, |_| true, |_| {}).await
+    }
+
+    pub async fn remove_vector_index_files_by_op(
+        ctx: Arc<dyn TableContext>,
+        op: &Operator,
+        loc_gen: &TableMetaLocationGenerator,
+        index_version: &str,
+    ) -> Result<u64> {
+        // Delete only version-isolated V2 vector index bundles (`_i_v_v2/<version>/`).
+        // Legacy combined `_i_v/` files are reclaimed per-block by `do_vacuum2` so live
+        // legacy blocks cannot hit 404 in `check_index_current` if a new index is created later.
+        let prefixes = [loc_gen.gen_specific_vector_index_v2_prefix(index_version)];
+        let vector_meta_cache = &FuseCaches::instance().index_metas.vector;
+        Self::remove_index_files_under_prefixes(
+            ctx,
+            op,
+            &prefixes,
+            |_| true,
+            |path| {
+                vector_meta_cache.evict(path);
+            },
+        )
+        .await
+    }
+
+    /// Returns `(removed_files, complete)` where `complete` is `false` when any
+    /// timestamp-filtered `_i_s/` objects remain at or after `before_timestamp`,
+    /// signalling callers to retain the dropped-index tombstone for retry.
+    pub async fn remove_spatial_index_files_by_op(
+        ctx: Arc<dyn TableContext>,
+        op: &Operator,
+        loc_gen: &TableMetaLocationGenerator,
+        before_timestamp: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        // `_i_s/` is shared across all spatial index definitions on a table. Only delete
+        // objects created strictly before `before_timestamp` (captured before verifying the
+        // table has no active spatial index) so a concurrent `CREATE SPATIAL INDEX` + write
+        // cannot lose its newly built `_i_s/` files.
+        const DELETE_CHUNK_SIZE: usize = 1000;
+        let prefix = loc_gen.block_spatial_index_prefix();
+        info!(
+            "remove_spatial_index_files: {}, before_timestamp={}",
+            prefix, before_timestamp
+        );
+        let mut lister = match op.lister_with(prefix).recursive(true).await {
+            Ok(lister) => lister,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok((0, true)),
+            Err(err) => return Err(err.into()),
+        };
+
+        // UUID v7 encodes millisecond precision; floor sub-millisecond cutoffs so an
+        // object created later within the same millisecond is never treated as expired.
+        let uuid_cutoff = DateTime::from_timestamp_millis(before_timestamp.timestamp_millis())
+            .unwrap_or(before_timestamp);
+        let mut files = Vec::new();
+        let mut skipped_unexpired = false;
+        while let Some(entry) = lister.try_next().await? {
+            if let Err(err) = ctx.check_aborting() {
+                return Err(err.with_context("remove spatial index files aborted while listing"));
+            }
+            if entry.metadata().is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let last_part = path.rsplit('/').next().unwrap_or_default();
+            if last_part.starts_with(VACUUM2_OBJECT_KEY_PREFIX) {
+                match try_extract_uuid_v7_timestamp_from_path(path) {
+                    Ok(Some(ts)) if ts < uuid_cutoff => files.push(path.to_string()),
+                    Ok(Some(_)) => {
+                        skipped_unexpired = true;
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Err(err) => {
+                        warn!(
+                            "skip spatial index object with unparsable UUID during dropped index vacuum: path={}, error={}",
+                            path, err
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                let last_modified = match entry.metadata().last_modified() {
+                    Some(ts) => Some(ts),
+                    None => match op.stat(path).await {
+                        Ok(meta) => meta.last_modified(),
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    },
+                };
+                if let Some(lm) = last_modified {
+                    let lm = DateTime::<Utc>::from(SystemTime::from(lm));
+                    if lm >= before_timestamp {
+                        skipped_unexpired = true;
+                        continue;
+                    }
+                }
+                files.push(path.to_string());
+            }
+        }
+
+        if files.is_empty() {
+            return Ok((0, !skipped_unexpired));
+        }
+        let len = files.len() as u64;
+        let table_files = TableFiles::create(ctx.clone(), op.clone());
+        let spatial_meta_cache = &FuseCaches::instance().index_metas.spatial;
+        for chunk in files.chunks(DELETE_CHUNK_SIZE) {
+            if let Err(err) = ctx.check_aborting() {
+                return Err(err.with_context("remove spatial index files aborted while deleting"));
+            }
+            for path in chunk {
+                spatial_meta_cache.evict(path);
+            }
+            table_files.remove_file_in_batch(chunk).await?;
+        }
+        Ok((len, !skipped_unexpired))
+    }
+
+    async fn remove_index_files_under_prefixes<P, F>(
+        ctx: Arc<dyn TableContext>,
+        op: &Operator,
+        prefixes: &[String],
+        should_remove: P,
+        evict: F,
+    ) -> Result<u64>
+    where
+        P: Fn(&str) -> bool,
+        F: Fn(&str),
+    {
+        const DELETE_CHUNK_SIZE: usize = 1000;
+        let mut files = HashSet::new();
+        for prefix in prefixes {
+            info!("remove_index_files: {}", prefix);
+            let mut lister = match op.lister_with(prefix).recursive(true).await {
+                Ok(lister) => lister,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            while let Some(entry) = lister.try_next().await? {
+                if let Err(err) = ctx.check_aborting() {
+                    return Err(err.with_context("remove index files aborted while listing"));
+                }
+                if !entry.metadata().is_dir() && should_remove(entry.path()) {
+                    files.insert(entry.path().to_string());
+                }
+            }
+        }
+        if files.is_empty() {
+            return Ok(0);
+        }
+        let files = files.into_iter().collect::<Vec<_>>();
+        let len = files.len() as u64;
+        let table_files = TableFiles::create(ctx.clone(), op.clone());
+        for chunk in files.chunks(DELETE_CHUNK_SIZE) {
+            if let Err(err) = ctx.check_aborting() {
+                return Err(err.with_context("remove index files aborted while deleting"));
+            }
+            for path in chunk {
+                evict(path);
+            }
+            table_files.remove_file_in_batch(chunk).await?;
+        }
+        Ok(len)
+    }
+
     pub fn parse_storage_prefix_from_table_info(table_info: &TableInfo) -> Result<String> {
         parse_storage_prefix(table_info.options(), table_info.ident.table_id)
     }
@@ -674,6 +866,20 @@ impl FuseTable {
         self.table_info.meta.options.contains_key("TRANSIENT")
     }
 
+    pub(crate) fn resolve_bloom_index_cols(table_info: &TableInfo) -> BloomIndexColumns {
+        table_info
+            .options()
+            .get(OPT_KEY_BLOOM_INDEX_COLUMNS)
+            .and_then(|s| s.parse::<BloomIndexColumns>().ok())
+            .unwrap_or_else(|| {
+                if is_temp_table_by_table_info(table_info) {
+                    BloomIndexColumns::None
+                } else {
+                    BloomIndexColumns::All
+                }
+            })
+    }
+
     /// This table, as named in the error of a missing file of it.
     pub fn file_owner(&self) -> Arc<TableFileOwner> {
         Arc::new(TableFileOwner::new(
@@ -821,6 +1027,22 @@ impl FuseTable {
         table_meta_options
             .get(OPT_KEY_TABLE_ATTACHED_DATA_URI)
             .is_some()
+    }
+
+    /// The vector column of `CLUSTER BY (v)`, if any, with the cluster key id: blocks
+    /// written under it hold one region of the vector layout each.
+    pub fn vector_cluster_column_id(&self, ctx: Arc<dyn TableContext>) -> Option<(ColumnId, u32)> {
+        let cluster_key_id = self.cluster_key_id()?;
+        let key_exprs = self.resolve_cluster_keys()?;
+        let ClusterKeys::Vector { keys, vector_index } =
+            parse_cluster_keys(ctx, Arc::new(self.clone()), key_exprs).ok()?
+        else {
+            return None;
+        };
+        let Expr::ColumnRef(ColumnRef { id, .. }) = keys.get(vector_index)? else {
+            return None;
+        };
+        Some((self.schema().field(*id).column_id(), cluster_key_id))
     }
 
     pub fn cluster_key_types(&self, ctx: Arc<dyn TableContext>) -> Vec<DataType> {
@@ -1213,7 +1435,9 @@ impl Table for FuseTable {
     }
 
     fn supported_lazy_materialize(&self) -> bool {
-        !self.table_info.is_shared()
+        // The `_row_id` of a CHANGES scan does not address blocks of the table snapshot, see
+        // `FusePruner::stream_pruning`, so its rows can not be fetched back by row id.
+        !self.table_info.is_shared() && self.changes_desc.is_none()
     }
 
     fn support_column_projection(&self) -> bool {
@@ -1519,8 +1743,11 @@ impl Table for FuseTable {
                 .read_segments::<Arc<CompactSegmentInfo>>(chunk, CachePolicy::READ_ONLY)
                 .await?;
             let mut partial_col_stats = Vec::with_capacity(chunk_size);
-            // 1. Carry the previously reduced ranges
-            partial_col_stats.push(reduced);
+            // 1. Carry the previously reduced ranges: a column takes ranges only from
+            // all inputs, so there are none to carry before the first chunk.
+            if idx > 0 {
+                partial_col_stats.push(reduced);
+            }
             // 2. Append ranges of this chunk
             for compacted_seg in segments.into_iter() {
                 let segment = compacted_seg?;
@@ -1688,16 +1915,6 @@ impl Table for FuseTable {
     }
 
     #[async_backtrace::framed]
-    async fn compact_blocks(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        limits: CompactionLimits,
-    ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
-        self.check_format_supported()?;
-        self.do_compact_blocks(ctx, limits).await
-    }
-
-    #[async_backtrace::framed]
     async fn revert_to(
         &self,
         ctx: Arc<dyn TableContext>,
@@ -1768,29 +1985,42 @@ impl Table for FuseTable {
         index_name: String,
         index_version: String,
     ) -> Result<u64> {
-        let prefixes = [
-            self.meta_location_generator
-                .gen_specific_inverted_index_prefix(&index_name, &index_version),
-            self.meta_location_generator
-                .gen_specific_inverted_index_v2_prefix(&index_version),
-        ];
-        let op = &self.operator;
-        let mut files = std::collections::HashSet::new();
-        for prefix in prefixes {
-            info!("remove_inverted_index_files: {}", prefix);
-            let mut lister = op.lister_with(&prefix).recursive(true).await?;
-            while let Some(entry) = lister.try_next().await? {
-                if !entry.metadata().is_dir() {
-                    files.insert(entry.path().to_string());
-                }
-            }
-        }
-        let files = files.into_iter().collect::<Vec<_>>();
-        let len = files.len() as u64;
-        TableFiles::create(ctx, self.operator.clone())
-            .remove_file_in_batch(&files)
-            .await?;
-        Ok(len)
+        Self::remove_inverted_index_files_by_op(
+            ctx,
+            &self.operator,
+            &self.meta_location_generator,
+            &index_name,
+            &index_version,
+        )
+        .await
+    }
+
+    async fn remove_vector_index_files(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        index_version: String,
+    ) -> Result<u64> {
+        Self::remove_vector_index_files_by_op(
+            ctx,
+            &self.operator,
+            &self.meta_location_generator,
+            &index_version,
+        )
+        .await
+    }
+
+    async fn remove_spatial_index_files(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        before_timestamp: DateTime<Utc>,
+    ) -> Result<(u64, bool)> {
+        Self::remove_spatial_index_files_by_op(
+            ctx,
+            &self.operator,
+            &self.meta_location_generator,
+            before_timestamp,
+        )
+        .await
     }
 }
 
@@ -1856,15 +2086,28 @@ pub enum RetentionPolicy {
     ByNumOfSnapshotsToKeep(usize),
 }
 
-/// Returns true if `table_info` belongs to the `system_history` database.
+/// Returns true if `table_info` is a history log table in `system_history`
+/// whose `storage` still matches the configured `log.history.storage`.
 ///
-/// `system_history` storage params are fully generated from server config, so
-/// callers can treat them as trusted (e.g. allow the AWS credential chain and
-/// skip the user-SQL endpoint egress policy).
-fn is_system_history_table(table_info: &TableInfo) -> bool {
+/// Such storage params are fully generated from server config, so callers can
+/// treat them as trusted (e.g. allow the AWS credential chain and skip the
+/// user-SQL endpoint egress policy).
+fn is_system_history_table(table_info: &TableInfo, storage: &StorageParams) -> bool {
+    database_name_of(table_info)
+        .is_some_and(|db_name| is_history_log_table(db_name, &table_info.name, storage))
+}
+
+/// The database name of a table loaded by name, whose `desc` is
+/// `'<db_name>'.'<table_name>'`.
+///
+/// The known table name is stripped from the end rather than splitting on
+/// `.`, as the database name may itself contain `'.'`.
+fn database_name_of(table_info: &TableInfo) -> Option<&str> {
     table_info
-        .database_name()
-        .is_ok_and(|db_name| db_name.eq_ignore_ascii_case("system_history"))
+        .desc
+        .strip_suffix(&format!(".'{}'", table_info.name))?
+        .strip_prefix('\'')?
+        .strip_suffix('\'')
 }
 
 /// Force-enable the AWS credential chain on S3 storage params when it has not
@@ -1898,17 +2141,23 @@ mod tests {
     use databend_common_meta_app::schema::TableInfo;
     use databend_common_meta_app::schema::TableMeta;
     use databend_common_meta_app::storage::S3StorageClass;
+    use databend_common_meta_app::storage::StorageFsConfig;
     use databend_common_meta_app::storage::StorageParams;
     use databend_common_meta_app::storage::StorageS3Config;
+    use databend_storages_common_table_meta::table::OPT_KEY_BLOOM_INDEX_COLUMNS;
+    use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
     use databend_storages_common_table_meta::table::OPT_KEY_S3_STORAGE_CLASS;
+    use databend_storages_common_table_meta::table::OPT_KEY_TABLE_ATTACHED_DATA_URI;
     use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
     use databend_storages_common_table_meta::table_id_ranges::TEMP_TBL_ID_BEGIN;
 
     use super::ApproxDistinctColumns;
+    use super::BloomIndexColumns;
     use super::FuseTable;
     use super::TableStorageKind;
     use super::allow_credential_chain_for_s3;
     use super::apply_storage_class;
+    use super::database_name_of;
     use super::is_system_history_table;
 
     fn table_info_with_db(db_name: &str) -> TableInfo {
@@ -1929,23 +2178,34 @@ mod tests {
     }
 
     #[test]
-    fn test_is_system_history_table_matches_case_insensitively() {
-        for db in &["system_history", "SYSTEM_HISTORY", "System_History"] {
+    fn test_database_name_of_keeps_quotes_and_dots() {
+        for db in [
+            "system_history",
+            "system_history'.'x",
+            "a.b",
+            "'system_history'",
+            "",
+        ] {
             let info = table_info_with_db(db);
-            assert!(
-                is_system_history_table(&info),
-                "'{db}' should be treated as system_history"
-            );
+            assert_eq!(database_name_of(&info), Some(db), "{}", info.desc);
+        }
+
+        // Not a `'<db_name>'.'<table_name>'` desc of this table.
+        for desc in ["", "'system_history'.'other'", "system_history.t", "'t'"] {
+            let mut info = table_info_with_db("system_history");
+            info.desc = desc.to_string();
+            assert_eq!(database_name_of(&info), None, "{desc}");
         }
     }
 
     #[test]
-    fn test_is_system_history_table_rejects_other_dbs() {
-        // These database names must NOT be treated as system_history.
-        for db in &["user_db", "system_history_backup", "SYSTEM", "default"] {
+    fn test_is_system_history_table_requires_configured_history_storage() {
+        // Without `log.history.storage` on this node, no table is trusted by
+        // its database name alone.
+        for db in &["system_history", "SYSTEM_HISTORY", "user_db"] {
             let info = table_info_with_db(db);
             assert!(
-                !is_system_history_table(&info),
+                !is_system_history_table(&info, &StorageParams::Memory),
                 "db '{db}' must not be treated as system_history"
             );
         }
@@ -2149,6 +2409,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_fs_table_in_old_meta_loads_without_io() {
+        let mut info = table_info_with_db("default");
+        info.meta.storage_params = Some(StorageParams::Fs(StorageFsConfig::default()));
+        info.meta
+            .options
+            .insert(OPT_KEY_DATABASE_ID.to_owned(), "1".to_owned());
+        let attached = {
+            let mut info = info.clone();
+            info.meta.options.insert(
+                OPT_KEY_TABLE_ATTACHED_DATA_URI.to_owned(),
+                "fs:///data/".to_owned(),
+            );
+            info
+        };
+
+        for info in [info, attached] {
+            let table = FuseTable::try_create(info, None, true).unwrap();
+            let err = table.get_operator().read("a").await.unwrap_err();
+            assert_eq!(err.kind(), opendal::ErrorKind::Unsupported);
+        }
+    }
+
     #[test]
     fn test_append_top_n_columns_tolerates_stale_options() {
         let schema = Arc::new(TableSchema::new(vec![
@@ -2167,5 +2450,52 @@ mod tests {
 
         assert_eq!(fields.len(), 1);
         assert_eq!(fields.values().next().unwrap().name(), "a");
+    }
+
+    #[test]
+    fn test_resolve_bloom_index_cols_defaults() {
+        let regular = table_info_with_db("default");
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&regular),
+            BloomIndexColumns::All
+        ));
+
+        // TRANSIENT tables without explicit `bloom_index_columns` keep BloomIndexColumns::All.
+        let mut transient = table_info_with_db("default");
+        transient
+            .meta
+            .options
+            .insert("TRANSIENT".to_owned(), "T".to_owned());
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&transient),
+            BloomIndexColumns::All
+        ));
+
+        let mut transient_explicit = transient.clone();
+        transient_explicit
+            .meta
+            .options
+            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), "a,b".to_owned());
+        match FuseTable::resolve_bloom_index_cols(&transient_explicit) {
+            BloomIndexColumns::Specify(cols) => assert_eq!(cols, vec!["a", "b"]),
+            _ => panic!("expected explicit BloomIndexColumns::Specify for TRANSIENT table"),
+        }
+
+        // TEMP tables (including materialized CTEs) default to BloomIndexColumns::None.
+        let temp = temp_table_info();
+        assert!(matches!(
+            FuseTable::resolve_bloom_index_cols(&temp),
+            BloomIndexColumns::None
+        ));
+
+        let mut temp_explicit = temp_table_info();
+        temp_explicit
+            .meta
+            .options
+            .insert(OPT_KEY_BLOOM_INDEX_COLUMNS.to_owned(), "id".to_owned());
+        match FuseTable::resolve_bloom_index_cols(&temp_explicit) {
+            BloomIndexColumns::Specify(cols) => assert_eq!(cols, vec!["id"]),
+            _ => panic!("expected explicit BloomIndexColumns::Specify for TEMP table"),
+        }
     }
 }

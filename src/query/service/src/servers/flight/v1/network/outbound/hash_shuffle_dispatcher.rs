@@ -23,11 +23,13 @@ use databend_common_expression::DataBlock;
 use databend_common_settings::FlightCompression;
 use futures::future::BoxFuture;
 
+use super::super::wire_format::BodyCompression;
 use super::super::wire_format::encode_block_for_thread;
 use super::super::wire_format::make_ipc_options;
 use super::block_sender::BlockSender;
 use super::block_sender::LocalBlockSender;
 use super::exchange_send_buffer::ExchangeSendBuffer;
+use crate::servers::flight::SendOutcome;
 
 /// Organizes delivery of already-partitioned blocks to one node's threads.
 #[derive(Clone)]
@@ -41,7 +43,7 @@ pub enum HashShuffleDispatcher {
         /// Release this writer's buffer reference when it stops sending to the node.
         buffer: Option<Arc<ExchangeSendBuffer>>,
         ipc_options: IpcWriteOptions,
-        compression: Option<FlightCompression>,
+        compression: Option<BodyCompression>,
         arrow_schema: Arc<ArrowSchema>,
     },
 }
@@ -57,6 +59,20 @@ impl HashShuffleDispatcher {
         dest_idx: usize,
         buffer: Arc<ExchangeSendBuffer>,
         compression: Option<FlightCompression>,
+        arrow_schema: Arc<ArrowSchema>,
+    ) -> Result<Self> {
+        Self::remote_with_body_compression(
+            dest_idx,
+            buffer,
+            compression.map(BodyCompression::from),
+            arrow_schema,
+        )
+    }
+
+    pub(crate) fn remote_with_body_compression(
+        dest_idx: usize,
+        buffer: Arc<ExchangeSendBuffer>,
+        compression: Option<BodyCompression>,
         arrow_schema: Arc<ArrowSchema>,
     ) -> Result<Self> {
         Ok(Self::Remote {
@@ -115,7 +131,7 @@ impl HashShuffleDispatcher {
                 let Some(buffer) = buffer else {
                     return Ok(());
                 };
-                if buffer.is_closed(*dest_idx) {
+                if buffer.check_receiver_closed(*dest_idx)? {
                     return Ok(());
                 }
 
@@ -170,16 +186,17 @@ impl HashShuffleDispatcher {
         }
     }
 
-    pub fn is_closed(&self) -> bool {
+    pub fn check_closed(&self) -> Result<bool> {
         match self {
-            Self::Local { senders } => senders
+            Self::Local { senders } => Ok(senders
                 .iter()
-                .all(|x| x.as_ref().is_none_or(|x| x.is_closed())),
+                .all(|x| x.as_ref().is_none_or(|x| x.is_closed()))),
             Self::Remote {
                 dest_idx, buffer, ..
-            } => buffer
-                .as_ref()
-                .is_none_or(|buffer| buffer.is_closed(*dest_idx)),
+            } => match buffer {
+                Some(buffer) => buffer.check_receiver_closed(*dest_idx),
+                None => Ok(true),
+            },
         }
     }
 
@@ -194,7 +211,7 @@ impl HashShuffleDispatcher {
             } => {
                 if buffer
                     .as_ref()
-                    .is_none_or(|buffer| buffer.is_closed(*dest_idx))
+                    .is_none_or(|buffer| buffer.receiver_closed(*dest_idx))
                 {
                     num_partitions
                 } else {
@@ -212,4 +229,4 @@ pub struct ShuffleSendAddress {
     pub thread: Option<usize>,
 }
 
-pub type ShuffleSendFuture = BoxFuture<'static, (ShuffleSendAddress, Result<()>)>;
+pub type ShuffleSendFuture = BoxFuture<'static, (ShuffleSendAddress, Result<SendOutcome>)>;

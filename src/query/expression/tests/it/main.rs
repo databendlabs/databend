@@ -24,6 +24,7 @@ use databend_common_expression::types::NumberDataType;
 extern crate core;
 
 mod aggregate;
+mod aggregate_group_keys;
 mod arrow;
 mod block;
 mod block_thresholds;
@@ -47,6 +48,7 @@ mod kernel;
 mod meta_scalar;
 mod nullable_input;
 
+mod reset_null_values;
 mod scalar_hash;
 mod schema;
 mod serde;

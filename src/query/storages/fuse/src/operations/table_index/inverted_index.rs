@@ -31,6 +31,7 @@ use databend_common_metrics::storage::metrics_inc_block_inverted_index_write_num
 use databend_common_pipeline::core::Pipeline;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use lindera::dictionary::UserDictionary;
 use opendal::Operator;
 
@@ -38,9 +39,11 @@ use crate::FuseTable;
 use crate::io::InvertedIndexWriter;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::block_index::WrittenInvertedIndex;
-use crate::io::resolve_inverted_index_user_dictionary;
+use crate::io::resolve_inverted_index_user_dictionary_blocking;
+use crate::io::write_data;
 use crate::operations::table_index::check_index_schema;
 use crate::operations::table_index::get_refresh_index;
+use crate::operations::table_index::meta::PendingInvertedIndex;
 
 impl FuseTable {
     pub async fn do_refresh_inverted_index(
@@ -76,23 +79,26 @@ pub struct RefreshInvertedIndex {
 }
 
 impl RefreshInvertedIndex {
-    pub async fn try_create(operator: &Operator, index: &TableIndex) -> Result<Self> {
+    pub fn try_create_blocking(operator: &Operator, index: &TableIndex) -> Result<Self> {
         Ok(Self {
             index: index.clone(),
-            dictionary: resolve_inverted_index_user_dictionary(operator, &index.options).await?,
+            dictionary: resolve_inverted_index_user_dictionary_blocking(operator, &index.options)?,
         })
     }
 
-    /// Tokenizing and the blocking upload belong on an executor thread, not on
-    /// the IO runtime whose workers drive the upload itself.
-    pub fn build(
+    /// Tokenizes and builds the inverted index bundle on a CPU worker thread.
+    /// Oversized postings/positions stream to sibling objects during Tantivy flush;
+    /// the inline bundle bytes are returned for async upload in the write stage.
+    pub fn build_pending(
         &self,
         operator: &Operator,
         locations: &TableMetaLocationGenerator,
+        table_meta_timestamps: TableMetaTimestamps,
         schema: &TableSchemaRef,
         block: &DataBlock,
-    ) -> Result<WrittenInvertedIndex> {
-        let location = locations.gen_inverted_index_v2_location(&self.index.version);
+    ) -> Result<PendingInvertedIndex> {
+        let location =
+            locations.gen_inverted_index_v2_location(&self.index.version, table_meta_timestamps);
         let start = Instant::now();
         let mut writer = InvertedIndexWriter::try_create(
             Arc::new(DataSchema::from(schema.as_ref())),
@@ -102,18 +108,35 @@ impl RefreshInvertedIndex {
             self.dictionary.clone(),
         )?;
         writer.add_block(schema, block)?;
-        let sizes = writer.finalize()?;
-        let elapsed = start.elapsed().as_millis() as u64;
-        metrics_inc_block_inverted_index_generate_milliseconds(elapsed);
-        metrics_inc_block_inverted_index_write_nums(1);
-        metrics_inc_block_inverted_index_write_bytes(sizes.bundle + sizes.siblings);
-        metrics_inc_block_inverted_index_write_milliseconds(elapsed);
-        Ok(WrittenInvertedIndex {
+        let (data, sizes) = writer.finalize_to_bytes()?;
+        metrics_inc_block_inverted_index_generate_milliseconds(start.elapsed().as_millis() as u64);
+        Ok(PendingInvertedIndex {
             index_name: self.index.name.clone(),
             index_version: self.index.version.clone(),
             location: (location, INVERTED_INDEX_FILE_FORMAT_VERSION),
+            data,
             bundle_size: sizes.bundle,
             total_size: sizes.bundle + sizes.siblings,
         })
     }
+}
+
+/// Uploads a built inverted index inline bundle asynchronously and records write metrics.
+pub async fn write_pending_inverted_index(
+    operator: &Operator,
+    pending: PendingInvertedIndex,
+) -> Result<WrittenInvertedIndex> {
+    let start = Instant::now();
+    write_data(pending.data, operator, &pending.location.0).await?;
+    let elapsed = start.elapsed().as_millis() as u64;
+    metrics_inc_block_inverted_index_write_nums(1);
+    metrics_inc_block_inverted_index_write_bytes(pending.total_size);
+    metrics_inc_block_inverted_index_write_milliseconds(elapsed);
+    Ok(WrittenInvertedIndex {
+        index_name: pending.index_name,
+        index_version: pending.index_version,
+        location: pending.location,
+        bundle_size: pending.bundle_size,
+        total_size: pending.total_size,
+    })
 }

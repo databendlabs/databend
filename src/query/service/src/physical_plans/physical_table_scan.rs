@@ -46,9 +46,9 @@ use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::columns::TransformAddInternalColumns;
@@ -69,7 +69,6 @@ use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
 use databend_common_sql::plans::FunctionCall;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::operations::need_reserve_block_info;
 use rand::distributions::Bernoulli;
 use rand::distributions::Distribution;
 use rand::thread_rng;
@@ -113,6 +112,8 @@ pub struct TableScan {
 
     pub table_index: Option<IndexType>,
     pub stat_info: Option<PlanStatsInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewritten_stored_columns: Vec<String>,
 }
 
 #[typetag::serde]
@@ -164,7 +165,7 @@ impl IPhysicalPlan for TableScan {
     }
 
     fn get_labels(&self) -> Result<HashMap<String, Vec<String>>> {
-        Ok(HashMap::from([
+        let mut labels = HashMap::from([
             (String::from("Full table name"), vec![format!(
                 "{}.{}",
                 self.source.source_info.catalog_name(),
@@ -184,7 +185,14 @@ impl IPhysicalPlan for TableScan {
             (String::from("Total partitions"), vec![
                 self.source.statistics.partitions_total.to_string(),
             ]),
-        ]))
+        ]);
+        if !self.rewritten_stored_columns.is_empty() {
+            labels.insert(
+                String::from("Stored columns"),
+                self.rewritten_stored_columns.clone(),
+            );
+        }
+        Ok(labels)
     }
 
     fn derive(&self, children: Vec<PhysicalPlan>) -> PhysicalPlan {
@@ -197,10 +205,14 @@ impl IPhysicalPlan for TableScan {
             internal_column: self.internal_column.clone(),
             table_index: self.table_index,
             stat_info: self.stat_info.clone(),
+            rewritten_stored_columns: self.rewritten_stored_columns.clone(),
         })
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
+        if !self.rewritten_stored_columns.is_empty() {
+            databend_common_sql::inc_stored_column_rewrite_scans();
+        }
         let table = builder.ctx.build_table_from_source_plan(&self.source)?;
         builder.ctx.set_partitions(self.source.parts.clone())?;
 
@@ -264,14 +276,14 @@ pub(crate) fn build_scan_output_pipeline(
 }
 
 impl TableScan {
-    pub fn create(
+    fn new(
         scan_id: usize,
         name_mapping: BTreeMap<String, String>,
         source: Box<DataSourcePlan>,
         table_index: Option<IndexType>,
         stat_info: Option<PlanStatsInfo>,
         internal_column: Option<BTreeMap<FieldIndex, InternalColumn>>,
-    ) -> PhysicalPlan {
+    ) -> Self {
         let name = match &source.source_info {
             DataSourceInfo::TableSource(_) => "TableScan".to_string(),
             DataSourceInfo::StageSource(_) => "StageScan".to_string(),
@@ -280,7 +292,7 @@ impl TableScan {
             DataSourceInfo::ORCSource(_) => "OrcScan".to_string(),
         };
 
-        PhysicalPlan::new(TableScan {
+        Self {
             meta: PhysicalPlanMeta::new(name),
             source,
             scan_id,
@@ -288,7 +300,26 @@ impl TableScan {
             table_index,
             stat_info,
             internal_column,
-        })
+            rewritten_stored_columns: Vec::new(),
+        }
+    }
+
+    pub fn create(
+        scan_id: usize,
+        name_mapping: BTreeMap<String, String>,
+        source: Box<DataSourcePlan>,
+        table_index: Option<IndexType>,
+        stat_info: Option<PlanStatsInfo>,
+        internal_column: Option<BTreeMap<FieldIndex, InternalColumn>>,
+    ) -> PhysicalPlan {
+        PhysicalPlan::new(Self::new(
+            scan_id,
+            name_mapping,
+            source,
+            table_index,
+            stat_info,
+            internal_column,
+        ))
     }
 
     pub fn output_fields(
@@ -536,15 +567,19 @@ impl PhysicalPlanBuilder {
         }
         source.table_index = scan.table_index;
         source.scan_id = scan.scan_id;
-        source.block_meta_options.reserve_block_index =
-            need_reserve_block_info(self.ctx.clone(), scan.table_index).0;
         let internal_column = if project_internal_columns.is_empty() {
             None
         } else {
             Some(project_internal_columns)
         };
 
-        if scan.is_lazy_table {
+        if scan.is_lazy_table
+            || self
+                .metadata
+                .read()
+                .row_id_index_by_table_index(scan.table_index)
+                .is_some()
+        {
             let mut metadata = self.metadata.write();
             metadata.set_table_source(scan.table_index, source.clone());
         }
@@ -561,7 +596,32 @@ impl PhysicalPlanBuilder {
             self.distributed_fuse_pruning_scans.insert(scan.scan_id);
         }
 
-        let mut plan = TableScan::create(
+        let rewritten_stored_columns: Vec<String> = metadata
+            .rewritten_stored_columns(scan.table_index)
+            .map(|rewritten| {
+                let mut used_cols = scan.columns.clone();
+                if let Some(pw) = &scan.prewhere {
+                    used_cols.extend(pw.prewhere_columns.iter().copied());
+                }
+                for pred in scan
+                    .push_down_predicates
+                    .iter()
+                    .chain(scan.secure_predicates.iter())
+                    .flatten()
+                {
+                    pred.collect_used_columns(&mut used_cols);
+                }
+                let mut names: Vec<String> = rewritten
+                    .intersection(&used_cols)
+                    .map(|sym| metadata.column(*sym).name())
+                    .collect();
+                names.sort();
+                names.dedup();
+                names
+            })
+            .unwrap_or_default();
+
+        let mut table_scan = TableScan::new(
             scan.scan_id,
             name_mapping,
             Box::new(source),
@@ -569,6 +629,8 @@ impl PhysicalPlanBuilder {
             Some(stat_info.clone()),
             internal_column,
         );
+        table_scan.rewritten_stored_columns = rewritten_stored_columns;
+        let mut plan = PhysicalPlan::new(table_scan);
 
         // Update stream columns if needed.
         if scan.update_stream_columns {
@@ -616,6 +678,12 @@ impl PhysicalPlanBuilder {
                     )
                 });
                 if !all_true {
+                    plan = super::scan_read_hints::apply_fuse_scan_read_hints(
+                        plan,
+                        &predicates,
+                        &projections,
+                        false,
+                    );
                     plan = PhysicalPlan::new(crate::physical_plans::Filter {
                         meta: PhysicalPlanMeta::new("Filter"),
                         projections,
@@ -664,33 +732,7 @@ impl PhysicalPlanBuilder {
         //   creates a new snapshot, so snapshot_location uniquely identifies table state
         // - snapshot_loc() is synchronous (reads from table metadata, no storage I/O)
         //   vs read_table_snapshot() which would need to fetch and deserialize the snapshot file
-        let settings = self.ctx.get_settings();
-        if settings.get_enable_query_result_cache()? && !dummy_scan.source_table_indexes.is_empty()
-        {
-            let metadata = self.metadata.read();
-            for &idx in &dummy_scan.source_table_indexes {
-                let source_table = metadata.table(idx).table();
-
-                // Check if the source table supports result caching at all.
-                if !source_table.result_can_be_cached() {
-                    self.ctx.result_cache_state().set_cacheable(false);
-                    break;
-                }
-
-                // Record a cache invalidation ID for DummyTableScan's source tables.
-                // Only FuseTable provides query_result_cache_id; for other table engines
-                // we conservatively disable caching to avoid returning stale results.
-                if let Ok(fuse_table) = FuseTable::try_from_table(source_table.as_ref()) {
-                    self.ctx
-                        .result_cache_state()
-                        .add_partitions_sha(fuse_table.query_result_cache_id());
-                } else {
-                    // Non-FuseTable (system table, memory table, etc.), disable caching.
-                    self.ctx.result_cache_state().set_cacheable(false);
-                    break;
-                }
-            }
-        }
+        self.register_folded_source_tables(&dummy_scan.source_table_indexes)?;
 
         let source = table
             .read_plan(self.ctx.clone(), None, None, false, self.dry_run)
@@ -706,6 +748,29 @@ impl PhysicalPlanBuilder {
             }),
             None,
         ))
+    }
+
+    pub(crate) fn register_folded_source_tables(&self, indexes: &[IndexType]) -> Result<()> {
+        if indexes.is_empty() || !self.ctx.get_settings().get_enable_query_result_cache()? {
+            return Ok(());
+        }
+        let metadata = self.metadata.read();
+        for &idx in indexes {
+            let source_table = metadata.table(idx).table();
+            if !source_table.result_can_be_cached() {
+                self.ctx.result_cache_state().set_cacheable(false);
+                break;
+            }
+            if let Ok(fuse_table) = FuseTable::try_from_table(source_table.as_ref()) {
+                self.ctx
+                    .result_cache_state()
+                    .add_partitions_sha(fuse_table.query_result_cache_id());
+            } else {
+                self.ctx.result_cache_state().set_cacheable(false);
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn push_downs(
@@ -915,9 +980,7 @@ impl PhysicalPlanBuilder {
 
         let expr = predicates
             .into_iter()
-            .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
-            })?
+            .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]))?
             .unwrap();
 
         let expr = cast_expr_to_non_null_boolean(expr)?;
@@ -925,8 +988,7 @@ impl PhysicalPlanBuilder {
         let expr = expr.into_owned();
 
         let is_deterministic = expr.is_deterministic(&BUILTIN_FUNCTIONS);
-        let inverted_filter =
-            check_function(None, "not", &[], vec![expr.clone()], &BUILTIN_FUNCTIONS)?;
+        let inverted_filter = local_fn!("not").call(vec![expr.clone()])?;
 
         Ok((
             Some(Filters {
@@ -975,6 +1037,7 @@ impl PhysicalPlanBuilder {
                 key_paths: virtual_column.key_paths.clone(),
                 data_type: Box::new(virtual_column.data_type.clone()),
                 is_try: virtual_column.is_try,
+                null_only: false,
             };
             virtual_column_fields.push(virtual_column_field);
         }

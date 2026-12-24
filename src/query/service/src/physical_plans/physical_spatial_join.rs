@@ -23,7 +23,7 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::RemoteExpr;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::ProcessorPtr;
-use databend_common_pipeline::sinks::AsyncSinker;
+use databend_common_pipeline::sinks::Sinker;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
@@ -158,7 +158,7 @@ impl PhysicalSpatialJoin {
 
         build_res.main_pipeline.resize(1, true)?;
         build_res.main_pipeline.add_sink(|input| {
-            Ok(ProcessorPtr::create(AsyncSinker::create(
+            Ok(ProcessorPtr::create(Sinker::create(
                 input,
                 TransformSpatialJoinBuild::create(state.clone()),
             )))

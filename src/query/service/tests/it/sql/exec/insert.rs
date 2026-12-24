@@ -55,6 +55,7 @@ use paimon::spec::VarCharType;
 use crate::storages::paimon::TestWarehouse;
 use crate::storages::paimon::databend_table;
 use crate::storages::paimon::filesystem_catalog;
+use crate::storages::paimon::mark_dir;
 
 async fn setup_tables(warehouse: &str) -> (Identifier, Identifier) {
     let catalog = filesystem_catalog(warehouse);
@@ -62,6 +63,7 @@ async fn setup_tables(warehouse: &str) -> (Identifier, Identifier) {
         .create_database("db", false, HashMap::new())
         .await
         .expect("create db");
+    mark_dir(warehouse, "db.db").await;
 
     let pk_schema = Schema::builder()
         .column("part", PaimonDataType::Int(IntType::new()))
@@ -77,6 +79,7 @@ async fn setup_tables(warehouse: &str) -> (Identifier, Identifier) {
         .create_table(&pk_id, pk_schema, false)
         .await
         .expect("create pk part table");
+    mark_dir(warehouse, &format!("db.db/{}", pk_id.object())).await;
 
     let append_schema = Schema::builder()
         .column("id", PaimonDataType::Int(IntType::new()))
@@ -88,6 +91,7 @@ async fn setup_tables(warehouse: &str) -> (Identifier, Identifier) {
         .create_table(&append_id, append_schema, false)
         .await
         .expect("create append table");
+    mark_dir(warehouse, &format!("db.db/{}", append_id.object())).await;
 
     (pk_id, append_id)
 }

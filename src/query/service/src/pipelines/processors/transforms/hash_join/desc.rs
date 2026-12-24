@@ -26,8 +26,8 @@ use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::arrow::and_validities;
-use databend_common_expression::type_check::check_function;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use parking_lot::RwLock;
 
@@ -61,6 +61,11 @@ pub struct HashJoinDesc {
     pub(crate) marker_join_desc: MarkJoinDesc,
     /// Whether the Join are derived from correlated subquery.
     pub(crate) from_correlated_subquery: bool,
+    /// Whether NULL keys make the marks of this mark join NULL: an uncorrelated `x IN (subquery)`.
+    pub(crate) mark_nulls_from_key: bool,
+    /// The condition of a mark join, three-valued: a pair whose condition is NULL makes the
+    /// mark NULL unless another pair makes it true.
+    pub(crate) mark_condition: Option<Expr>,
     pub(crate) runtime_filter: RuntimeFiltersDesc,
 
     pub(crate) build_projection: BTreeSet<usize>,
@@ -68,11 +73,16 @@ pub struct HashJoinDesc {
     pub(crate) probe_to_build: Vec<(usize, (bool, bool))>,
     pub(crate) build_schema: DataSchemaRef,
     pub(crate) probe_schema: DataSchemaRef,
+    pub(crate) broadcast_row_id_offset: Option<usize>,
+    pub(crate) broadcast_right_sync_id: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RuntimeFilterDesc {
     pub id: usize,
+    pub op: databend_common_sql::plans::RuntimeFilterOp,
+    pub build_key_index: Option<usize>,
+    pub single_row_build: bool,
     pub build_key: Expr,
     pub probe_targets: Vec<(Expr<String>, usize)>,
     pub build_table_rows: Option<u64>,
@@ -99,6 +109,9 @@ impl From<&PhysicalRuntimeFilter> for RuntimeFilterDesc {
     fn from(runtime_filter: &PhysicalRuntimeFilter) -> Self {
         Self {
             id: runtime_filter.id,
+            op: runtime_filter.op,
+            build_key_index: runtime_filter.build_key_index,
+            single_row_build: runtime_filter.single_row_build,
             build_key: runtime_filter.build_key.as_expr(&BUILTIN_FUNCTIONS),
             probe_targets: runtime_filter
                 .probe_targets
@@ -140,6 +153,10 @@ impl HashJoinDesc {
     }
 
     pub fn create(join: &HashJoin) -> Result<HashJoinDesc> {
+        debug_assert!(
+            !join.mark_nulls_from_key
+                || (join.build_keys.len() == 1 && join.non_equi_conditions.is_empty())
+        );
         let other_predicate = Self::join_predicate(&join.join_type, &join.non_equi_conditions)?;
 
         let build_keys: Vec<Expr> = join
@@ -164,6 +181,11 @@ impl HashJoinDesc {
                 // marker_index: join.marker_index,
             },
             from_correlated_subquery: join.from_correlated_subquery,
+            mark_nulls_from_key: join.mark_nulls_from_key,
+            mark_condition: match join.join_type.is_mark_join() {
+                true => Self::join_predicate(&JoinType::RightMark, &join.non_equi_conditions)?,
+                false => None,
+            },
             single_to_inner: join.single_to_inner,
             runtime_filter: (&join.runtime_filter).into(),
             probe_to_build: join.probe_to_build.clone(),
@@ -171,6 +193,8 @@ impl HashJoinDesc {
             probe_projection: join.probe_projections.clone(),
             build_schema: join.build.output_schema()?,
             probe_schema: join.probe.output_schema()?,
+            broadcast_row_id_offset: join.broadcast_row_id_offset,
+            broadcast_right_sync_id: join.broadcast_right_sync_id,
         })
     }
 
@@ -181,9 +205,7 @@ impl HashJoinDesc {
         let expr = non_equi_conditions
             .iter()
             .map(|expr| expr.as_expr(&BUILTIN_FUNCTIONS))
-            .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], vec![lhs, rhs], &BUILTIN_FUNCTIONS)
-            });
+            .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]));
         // For RIGHT MARK join, we can't use is_true to cast filter into non_null boolean
         match expr {
             Ok(Some(expr)) => match expr {
@@ -196,13 +218,7 @@ impl HashJoinDesc {
                     {
                         Ok(Some(expr))
                     } else {
-                        Ok(Some(check_function(
-                            None,
-                            "is_true",
-                            &[],
-                            vec![expr],
-                            &BUILTIN_FUNCTIONS,
-                        )?))
+                        Ok(Some(local_fn!("is_true").call(vec![expr])?))
                     }
                 }
             },
@@ -214,7 +230,7 @@ impl HashJoinDesc {
         let build_keys = &self.build_keys;
         let mut _nullable_chunk = None;
         let evaluator = match self.join_type {
-            JoinType::Left => {
+            JoinType::Left | JoinType::LeftSingle | JoinType::Full => {
                 let validity = Bitmap::new_constant(true, block.num_rows());
                 let nullable_columns = block
                     .columns()

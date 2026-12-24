@@ -35,21 +35,16 @@ use databend_common_storages_factory::Table;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 
-// this processor will receive 3 kinds of blocks:
-// 1. from update, in this case, the block has entire target_table schema, no need to do anything
-// 2. from insert, we should fill the default values
-// 3. from target_build_optimization, we also have entire target_table schema, no need to do anything
-// so for 1 and 3, the block's meta is none.
-// but for 2, we have source_schema_index
+/// Fills the default values of the columns that the NOT MATCHED clause of a block does not
+/// insert, and orders the columns as the target table does. A block of a NOT MATCHED clause
+/// carries the clause's `SourceSchemaIndex` as its meta. A block without meta holds the rows a
+/// MATCHED clause updated: it already has every non-computed column of the target, in order.
 pub struct TransformResortAddOnWithoutSourceSchema {
     expression_transforms: Vec<Option<CompoundBlockOperator>>,
     // data_schemas[i] means the i-th op's result block's schema.
     data_schemas: HashMap<usize, DataSchemaRef>,
     trigger_non_null_errors: Vec<Option<ErrorCode>>,
-    // for update block and target_build_optimization block,
-    // if target_table has computed expr, we need this.
-    computed_expression_transform: CompoundBlockOperator,
-    target_table_schema_with_computed: DataSchemaRef,
+    output_num_fields: usize,
 }
 
 pub fn build_expression_transform(
@@ -117,28 +112,18 @@ pub fn build_expression_transform(
 impl TransformResortAddOnWithoutSourceSchema
 where Self: Transform
 {
+    /// `output_schema` is the non-computed columns of the target table.
     pub fn try_new(
-        ctx: Arc<QueryContext>,
         output_schema: DataSchemaRef,
-        table: Arc<dyn Table>,
-        target_table_schema_with_computed: DataSchemaRef,
         data_schemas: HashMap<usize, DataSchemaRef>,
         expression_transforms: Vec<Option<CompoundBlockOperator>>,
         trigger_non_null_errors: Vec<Option<ErrorCode>>,
     ) -> Result<Self> {
-        // computed_expression_transform will hold entire schema, so this won't get non-null constraint
-        let computed_expression_transform = build_expression_transform(
-            target_table_schema_with_computed.clone(),
-            output_schema,
-            table.clone(),
-            ctx,
-        )?;
         Ok(Self {
             data_schemas,
             expression_transforms,
             trigger_non_null_errors,
-            computed_expression_transform,
-            target_table_schema_with_computed,
+            output_num_fields: output_schema.num_fields(),
         })
     }
 }
@@ -147,20 +132,21 @@ impl Transform for TransformResortAddOnWithoutSourceSchema {
     const NAME: &'static str = "AddOnWithoutSourceSchemaTransform";
 
     fn transform(&mut self, mut block: DataBlock) -> Result<DataBlock> {
-        // see the comment details of `TransformResortAddOnWithoutSourceSchema`.
-        if block.get_meta().is_none() {
-            block = self.computed_expression_transform.transform(block)?;
-            let columns =
-                block.columns()[self.target_table_schema_with_computed.num_fields()..].to_owned();
-            return Ok(DataBlock::new(columns, block.num_rows()));
-        }
-        let input_schema_idx =
-            SourceSchemaIndex::downcast_from(block.clone().get_owned_meta().unwrap()).unwrap();
-        if self.trigger_non_null_errors[input_schema_idx].is_some() {
-            let error_code = self.trigger_non_null_errors[input_schema_idx]
-                .clone()
-                .unwrap();
-            return Err(error_code);
+        let Some(meta) = block.get_meta() else {
+            if block.num_columns() != self.output_num_fields {
+                return Err(ErrorCode::Internal(format!(
+                    "merge into: an updated block holds {} columns, expected {}",
+                    block.num_columns(),
+                    self.output_num_fields
+                )));
+            }
+            return Ok(block);
+        };
+        let input_schema_idx = *SourceSchemaIndex::downcast_ref_from(meta).ok_or_else(|| {
+            ErrorCode::Internal("merge into: an inserted block has no source schema index")
+        })?;
+        if let Some(error_code) = &self.trigger_non_null_errors[input_schema_idx] {
+            return Err(error_code.clone());
         }
         assert!(self.expression_transforms[input_schema_idx].is_some());
         block = self.expression_transforms[input_schema_idx]

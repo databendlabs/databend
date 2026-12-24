@@ -22,6 +22,7 @@ use crate::optimizer::optimizers::rule::RuleCommuteJoin;
 use crate::optimizer::optimizers::rule::RuleCommuteJoinBaseTable;
 use crate::optimizer::optimizers::rule::RuleDeduplicateSort;
 use crate::optimizer::optimizers::rule::RuleEagerAggregation;
+use crate::optimizer::optimizers::rule::RuleEliminateConstantJoin;
 use crate::optimizer::optimizers::rule::RuleEliminateFilter;
 use crate::optimizer::optimizers::rule::RuleEliminateSelfJoin;
 use crate::optimizer::optimizers::rule::RuleEliminateSort;
@@ -135,13 +136,40 @@ impl RuleFactory {
                 ctx.get_stat_context().clone(),
                 ctx.get_function_context().query_specific_values.clone(),
             ))),
+            RuleID::EliminateConstantJoin => Ok(Box::new(RuleEliminateConstantJoin::new(
+                metadata,
+                ctx.get_function_context().clone(),
+            ))),
             RuleID::SplitGroupedCountDistinct => Ok(Box::new(RuleSplitGroupedCountDistinct::new(
                 ctx.get_stat_context().clone(),
+                metadata,
             ))),
-            RuleID::CommuteJoin => Ok(Box::new(RuleCommuteJoin::new(
-                ctx.get_stat_context().clone(),
-            ))),
-            RuleID::CommuteJoinBaseTable => Ok(Box::new(RuleCommuteJoinBaseTable::new())),
+            RuleID::CommuteJoin => {
+                let max_mem = ctx
+                    .get_table_ctx()
+                    .get_settings()
+                    .get_max_memory_usage()
+                    .unwrap_or(0);
+                Ok(Box::new(RuleCommuteJoin::new_with_context(
+                    ctx.get_stat_context().clone(),
+                    ctx.get_output_columns(),
+                    ctx.get_merge_target_table_index(),
+                    max_mem,
+                )))
+            }
+            RuleID::CommuteJoinBaseTable => {
+                let max_mem = ctx
+                    .get_table_ctx()
+                    .get_settings()
+                    .get_max_memory_usage()
+                    .unwrap_or(0);
+                Ok(Box::new(RuleCommuteJoinBaseTable::new_with_context(
+                    ctx.get_stat_context().clone(),
+                    ctx.get_output_columns(),
+                    ctx.get_merge_target_table_index(),
+                    max_mem,
+                )))
+            }
             RuleID::LeftExchangeJoin => Ok(Box::new(RuleLeftExchangeJoin::new())),
             RuleID::EagerAggregation => Ok(Box::new(RuleEagerAggregation::new(metadata))),
             RuleID::PushDownPrewhere => Ok(Box::new(RulePushDownPrewhere::new(metadata))),

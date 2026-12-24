@@ -98,10 +98,9 @@ auto_sync_interval = 60
 rpc_tls_meta_server_root_ca_cert = "{ca_cert}"
 rpc_tls_meta_service_domain_name = "{domain_name}"
 
+# The node only checks its meta connection: keep the data in memory.
 [storage]
-type = "fs"
-[storage.fs]
-data_path = "{data_dir}"
+type = "memory"
 """
 
 
@@ -227,7 +226,6 @@ def query_config(query_dir: Path, meta_address: str, client: MetaClientProfile) 
         password=password,
         ca_cert=client.grpc_tls_ca_cert,
         domain_name=client.grpc_tls_domain_name,
-        data_dir=query_dir / "data",
     )
 
 

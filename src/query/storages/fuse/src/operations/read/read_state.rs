@@ -23,8 +23,8 @@ use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::PrewhereInfo;
 use databend_common_catalog::plan::Projection;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
+use databend_common_catalog::runtime_filter_info::*;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_column::bitmap::utils::SlicesIterator;
 use databend_common_exception::Result;
@@ -38,11 +38,11 @@ use databend_common_expression::FieldIndex;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionCall;
 use databend_common_expression::FunctionContext;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use opendal::Buffer;
 use roaring::RoaringTreemap;
 
@@ -66,11 +66,49 @@ type BatchChunks = HashMap<ColumnId, Buffer>;
 const MIN_BATCH_ROWS: usize = 8192;
 
 #[derive(Clone)]
+pub enum RuntimeFilterPredicateRef {
+    Bloom {
+        probe_expr: Expr<FieldIndex>,
+        filter: RuntimeBloomFilter,
+    },
+    Exact {
+        probe_exprs: Vec<Expr<FieldIndex>>,
+        filter: Arc<dyn ExactKeyFilter>,
+    },
+}
+
+#[derive(Clone)]
 pub struct BloomRuntimeFilterRef {
-    pub probe_expr: Expr<FieldIndex>,
-    pub filter: RuntimeBloomFilter,
+    pub kind: RuntimeFilterPredicateRef,
     pub stats: Arc<RuntimeFilterStats>,
     pub sample_rows: u64,
+}
+
+pub(super) fn project_rf(
+    e: &RuntimeFilterEntry,
+    use_exact: bool,
+    sc: &DataSchema,
+) -> Option<BloomRuntimeFilterRef> {
+    let pj = |p: &Expr<String>| p.clone().project_column_ref(|n| sc.index_of(n)).ok();
+    let kind = if use_exact {
+        let x = e.exact.as_ref()?;
+        let probe_exprs = x.probe_exprs.iter().map(pj).collect::<Option<_>>()?;
+        RuntimeFilterPredicateRef::Exact {
+            probe_exprs,
+            filter: x.filter.clone(),
+        }
+    } else {
+        RuntimeFilterPredicateRef::Bloom {
+            probe_expr: pj(&e.probe_expr)?,
+            filter: e.bloom.as_ref()?.filter.clone(),
+        }
+    };
+    let sample_rows = RuntimeFilterStats::bloom_sample_rows(e.build_rows);
+    Some(BloomRuntimeFilterRef {
+        kind,
+        stats: e.stats.clone(),
+        sample_rows,
+    })
 }
 
 fn prewhere_executor(
@@ -108,12 +146,12 @@ fn conjunction(mut conjuncts: Vec<Expr<String>>) -> Result<Expr<String>> {
     if conjuncts.len() == 1 && conjuncts[0].data_type() == &DataType::Boolean {
         return Ok(conjuncts.pop().unwrap());
     }
-    let name = if conjuncts.len() == 1 {
-        "is_true"
+    let function = if conjuncts.len() == 1 {
+        local_fn!("is_true")
     } else {
-        "and_filters"
+        local_fn!("and_filters")
     };
-    check_function(None, name, &[], conjuncts, &BUILTIN_FUNCTIONS)
+    function.call(conjuncts)
 }
 
 /// The first stage of a prewhere: the leading conjuncts are evaluated on their columns first,
@@ -256,7 +294,11 @@ impl BlockScanStats {
         if decoded_bytes == 0 {
             return;
         }
-        self.bytes += estimate_block_bytes(decoded_bytes, decoded_rows, self.rows, decoded_bytes);
+        let chunk_bytes = ChunkBytes {
+            stats: None,
+            raw: decoded_bytes,
+        };
+        self.bytes += estimate_block_bytes(decoded_bytes, decoded_rows, self.rows, chunk_bytes);
     }
 }
 
@@ -331,9 +373,17 @@ impl ReadState {
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
         prewhere_info: Option<&PrewhereInfo>,
+        condition_cache: bool,
         block_reader: Arc<BlockReader>,
     ) -> Result<Self> {
-        Self::new(ctx, scan_id, prewhere_info, block_reader, false)
+        Self::new(
+            ctx,
+            scan_id,
+            prewhere_info,
+            condition_cache,
+            block_reader,
+            false,
+        )
     }
 
     /// The read state of the blocks where the statistics show the prewhere filter true for every
@@ -346,13 +396,14 @@ impl ReadState {
         scan_id: usize,
         block_reader: Arc<BlockReader>,
     ) -> Result<Self> {
-        Self::new(ctx, scan_id, None, block_reader, true)
+        Self::new(ctx, scan_id, None, false, block_reader, true)
     }
 
     fn new(
         ctx: Arc<dyn TableContext>,
         scan_id: usize,
         prewhere_info: Option<&PrewhereInfo>,
+        condition_cache: bool,
         block_reader: Arc<BlockReader>,
         runtime_filters_on_read_columns: bool,
     ) -> Result<Self> {
@@ -362,25 +413,47 @@ impl ReadState {
             prewhere_info.is_some() && prewhere_selectivity_threshold == 0;
         let original_schema = block_reader.original_schema.as_ref();
 
-        let runtime_filter_entries: Vec<_> = ctx
-            .get_runtime_filters(scan_id)
-            .into_iter()
-            .filter(|entry| {
-                entry.bloom.is_some()
-                    && entry.probe_expr.column_refs().keys().all(|name| {
-                        runtime_filter_column_is_projectable(original_schema, name)
-                            && (!runtime_filters_on_read_columns
-                                || runtime_filter_column_is_read(&block_reader, name))
-                    })
+        let ok = |n: &str| {
+            runtime_filter_column_is_projectable(original_schema, n)
+                && (!runtime_filters_on_read_columns
+                    || runtime_filter_column_is_read(&block_reader, n))
+        };
+        let all_rf = ctx.get_runtime_filters(scan_id);
+        let exact_usable = |e: &RuntimeFilterEntry| {
+            e.exact.as_ref().is_some_and(|x| {
+                !x.probe_exprs.is_empty()
+                    && x.probe_exprs
+                        .iter()
+                        .all(|p| p.column_refs().keys().all(|n| ok(n)))
             })
-            .collect();
-        let mut runtime_filter_column_names = Vec::new();
-        for entry in &runtime_filter_entries {
-            for name in entry.probe_expr.column_refs().into_keys() {
-                if !runtime_filter_column_names.contains(&name) {
-                    runtime_filter_column_names.push(name);
+        };
+        let mut active_exact_cov = std::collections::HashSet::new();
+        for e in &all_rf {
+            if exact_usable(e)
+                && let Some(x) = &e.exact
+            {
+                active_exact_cov.extend(x.covered_filter_ids.iter().copied());
+            }
+        }
+        let (mut runtime_filter_entries, mut runtime_filter_column_names) = (vec![], vec![]);
+        for e in all_rf {
+            let use_exact = exact_usable(&e);
+            let ps = if use_exact {
+                e.exact.as_ref().unwrap().probe_exprs.as_slice()
+            } else if !active_exact_cov.contains(&e.id)
+                && e.bloom.is_some()
+                && e.probe_expr.column_refs().keys().all(|n| ok(n))
+            {
+                std::slice::from_ref(&e.probe_expr)
+            } else {
+                continue;
+            };
+            for n in ps.iter().flat_map(|p| p.column_refs().into_keys()) {
+                if !runtime_filter_column_names.contains(&n) {
+                    runtime_filter_column_names.push(n);
                 }
             }
+            runtime_filter_entries.push((e, use_exact));
         }
         let runtime_filter_column_names: Vec<_> = runtime_filter_column_names.iter().collect();
         // The columns read only for their lengths: those the plan above the scan reads so, and the
@@ -445,8 +518,8 @@ impl ReadState {
             block_reader.change_projection(preread_projection)?
         };
         let remain_reader = block_reader.change_projection(remain_projection)?;
-        let pre_column_ids = prewhere_reader.schema().to_leaf_column_id_set();
-        let remain_column_ids = remain_reader.schema().to_leaf_column_id_set();
+        let pre_column_ids = prewhere_reader.projected_schema.to_leaf_column_id_set();
+        let remain_column_ids = remain_reader.projected_schema.to_leaf_column_id_set();
 
         let func_ctx = ctx.get_function_context()?;
         let max_block_size = (ctx.get_settings().get_max_block_size()? as usize).max(1);
@@ -478,7 +551,7 @@ impl ReadState {
             );
             let early = EarlyStage {
                 field_levels: reader.field_levels_cache(),
-                column_ids: reader.schema().to_leaf_column_id_set(),
+                column_ids: reader.projected_schema.to_leaf_column_id_set(),
                 retained_indices: plan.retained_indices,
                 filter: prewhere_executor(&filter, &func_ctx, max_block_size),
                 reader,
@@ -490,21 +563,9 @@ impl ReadState {
         // Order matches the block: newly decoded late columns, followed by retained early columns.
         let prewhere_schema = DataSchema::new(prewhere_fields);
 
-        let runtime_filters: Vec<BloomRuntimeFilterRef> = runtime_filter_entries
-            .into_iter()
-            .filter_map(|entry| {
-                let bloom = entry.bloom?;
-                let probe_expr = entry
-                    .probe_expr
-                    .project_column_ref(|name| prewhere_schema.index_of(name))
-                    .ok()?;
-                Some(BloomRuntimeFilterRef {
-                    probe_expr,
-                    filter: bloom.filter,
-                    stats: entry.stats,
-                    sample_rows: RuntimeFilterStats::bloom_sample_rows(entry.build_rows),
-                })
-            })
+        let runtime_filters: Vec<_> = runtime_filter_entries
+            .iter()
+            .filter_map(|(e, use_exact)| project_rf(e, *use_exact, &prewhere_schema))
             .collect();
 
         let prewhere_filter = match late_filter {
@@ -521,7 +582,7 @@ impl ReadState {
             .as_ref()
             .is_some_and(|filter| filter.is_deterministic(&BUILTIN_FUNCTIONS));
         let condition_keys = match prewhere_info {
-            Some(prewhere_info) if ctx.get_settings().get_enable_condition_cache()? => {
+            Some(prewhere_info) if condition_cache => {
                 condition_cache::condition_keys(prewhere_info, original_schema, &func_ctx)
             }
             _ => None,
@@ -661,10 +722,11 @@ impl ReadState {
                 },
             });
         }
+        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
         let mut pre_columns_chunks = take_chunks(
             &mut columns_chunks,
-            &self.pre_column_ids,
-            &self.shared_column_ids,
+            ov_pre.as_ref().unwrap_or(&self.pre_column_ids),
+            ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
         );
         if no_output_columns
             && self.early.is_none()
@@ -678,6 +740,7 @@ impl ReadState {
         {
             match into_raw_chunks(pre_columns_chunks) {
                 Ok(pre_chunks) => {
+                    let chunk_bytes = ChunkBytes::of_buffers(part, &pre_chunks);
                     let mut batches = self.pre_reader.parquet_batches(
                         part,
                         pre_chunks,
@@ -715,7 +778,7 @@ impl ReadState {
                         bitmap_selection: Some(bitmap),
                         scan_stats: BlockScanStats {
                             rows: part.nums_rows,
-                            bytes,
+                            bytes: chunk_bytes.decoded(bytes),
                         },
                     });
                 }
@@ -734,8 +797,8 @@ impl ReadState {
             Some(early) => {
                 let chunks = take_chunks(
                     &mut columns_chunks,
-                    &early.column_ids,
-                    &self.shared_column_ids,
+                    ov_early.as_ref().unwrap_or(&early.column_ids),
+                    ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
                 );
                 let EarlyStageOutput {
                     selection,
@@ -766,12 +829,17 @@ impl ReadState {
             }
             // Nothing else is decoded: account for the chunks that were read, as when a pushed
             // down selection decodes no row.
-            scan_stats.bytes += raw_bytes_of_chunks(&pre_columns_chunks)
-                + columns_chunks
-                    .iter()
-                    .filter(|(id, _)| self.remain_column_ids.contains(id))
-                    .map(|(_, item)| raw_bytes_of_item(item))
-                    .sum::<usize>();
+            let remain_ids = ov_remain.as_ref().unwrap_or(&self.remain_column_ids);
+            let remain_chunks = columns_chunks
+                .iter()
+                .filter(|(id, _)| remain_ids.contains(id));
+            let remain_bytes = ChunkBytes::new(
+                part,
+                remain_chunks.clone().map(|(id, _)| id),
+                remain_chunks.map(|(_, item)| raw_bytes_of_item(item)).sum(),
+            );
+            scan_stats.bytes += ChunkBytes::of_chunks(part, &pre_columns_chunks).undecoded()
+                + remain_bytes.undecoded();
             return Ok(ReadStateOutput {
                 block: DataBlock::empty_with_schema(&self.output_schema),
                 bitmap_selection: Some(selection.clone()),
@@ -863,8 +931,8 @@ impl ReadState {
 
         let remain_columns_chunks = take_chunks(
             &mut columns_chunks,
-            &self.remain_column_ids,
-            &self.shared_column_ids,
+            ov_remain.as_ref().unwrap_or(&self.remain_column_ids),
+            ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
         );
         let remain_block = deserialize_selected(
             &self.remain_reader,
@@ -917,6 +985,10 @@ impl ReadState {
         no_output_columns: bool,
         need_row_offsets: bool,
     ) -> Result<std::result::Result<BlockBatches, HashMap<ColumnId, DataItem<'a>>>> {
+        let [ov_early, ov_pre, ov_remain, ov_shared] = self.stage_overrides(part);
+        let pre_ids = ov_pre.as_ref().unwrap_or(&self.pre_column_ids);
+        let remain_ids = ov_remain.as_ref().unwrap_or(&self.remain_column_ids);
+        let shared_ids = ov_shared.as_ref().unwrap_or(&self.shared_column_ids);
         let can_batch = |reader: &BlockReader, column_ids: &HashSet<ColumnId>| {
             reader.can_parquet_batches()
                 && column_ids.iter().any(|id| columns_chunks.contains_key(id))
@@ -924,16 +996,16 @@ impl ReadState {
         let can_pre = || {
             self.early
                 .as_ref()
-                .is_none_or(|early| can_batch(&early.reader, &early.column_ids))
-                && can_batch(&self.pre_reader, &self.pre_column_ids)
+                .is_none_or(|e| can_batch(&e.reader, ov_early.as_ref().unwrap_or(&e.column_ids)))
+                && can_batch(&self.pre_reader, pre_ids)
         };
-        let can_remain = || can_batch(&self.remain_reader, &self.remain_column_ids);
+        let can_remain = || can_batch(&self.remain_reader, remain_ids);
         // The condition cache is read and filled by `deserialize_and_filter` only.
         let can_start = self.condition_key.is_none()
             && part.nums_rows > self.batch_rows
             && (self.prewhere_executor.is_none() || self.filters_deterministic)
             && !(no_output_columns && self.early.is_none() && self.runtime_filters.is_empty())
-            && !(self.pre_column_ids.is_empty()
+            && !(pre_ids.is_empty()
                 && (self.prewhere_executor.is_some() || !self.runtime_filters.is_empty()))
             && match self.plan {
                 ReadPlan::Empty => false,
@@ -950,14 +1022,23 @@ impl ReadState {
         };
         let index_selection = selected_rows(part);
 
+        let take_pre = |chunks: &mut BatchChunks| {
+            (
+                self.early.as_ref().map(|e| {
+                    take_chunks(
+                        chunks,
+                        ov_early.as_ref().unwrap_or(&e.column_ids),
+                        shared_ids,
+                    )
+                }),
+                take_chunks(chunks, pre_ids, shared_ids),
+            )
+        };
+
         let (stage, bytes) = match &self.plan {
             ReadPlan::Empty => unreachable!("a plan of no column is decoded whole"),
             ReadPlan::RemainOnly { output_indices } => {
-                let remain_chunks = take_chunks(
-                    &mut chunks,
-                    &self.remain_column_ids,
-                    &self.shared_column_ids,
-                );
+                let remain_chunks = take_chunks(&mut chunks, remain_ids, shared_ids);
                 let assembler = RemainAssembler::RemainOnly(output_indices.clone());
                 self.remain_stage(
                     part,
@@ -968,7 +1049,7 @@ impl ReadState {
                 )?
             }
             ReadPlan::PreOnly { .. } => {
-                let (early_chunks, pre_chunks) = self.take_pre_chunks(&mut chunks);
+                let (early_chunks, pre_chunks) = take_pre(&mut chunks);
                 match start_pre_stage(
                     self.early.as_mut(),
                     &self.pre_reader,
@@ -998,12 +1079,8 @@ impl ReadState {
                 pre_output_indices,
                 merge_sources,
             } => {
-                let (early_chunks, pre_chunks) = self.take_pre_chunks(&mut chunks);
-                let remain_chunks = take_chunks(
-                    &mut chunks,
-                    &self.remain_column_ids,
-                    &self.shared_column_ids,
-                );
+                let (early_chunks, pre_chunks) = take_pre(&mut chunks);
+                let remain_chunks = take_chunks(&mut chunks, remain_ids, shared_ids);
 
                 // Pass 1 runs over the whole block: reading the remaining columns with a pushed
                 // down `RowSelection` needs the selection of every row up front. Only the
@@ -1021,7 +1098,7 @@ impl ReadState {
                 )? {
                     PreStageStart::Empty { bytes } => (
                         BatchStage::Done,
-                        bytes + raw_bytes_of_buffers(&remain_chunks),
+                        bytes + ChunkBytes::of_buffers(part, &remain_chunks).undecoded(),
                     ),
                     PreStageStart::Ready {
                         stage: mut pre_stage,
@@ -1033,8 +1110,8 @@ impl ReadState {
                             .map_or(part.nums_rows, |s| s.len() - s.null_count());
                         let mut late_bits = MutableBitmap::with_capacity(expected_rows);
                         let mut any_late_filtered = false;
-                        let mut kept_pre =
-                            (!pre_output_indices.is_empty()).then(BlockQueue::default);
+                        let mut kept_pre = (!pre_output_indices.is_empty())
+                            .then(|| BlockCoalescer::new(Some(self.batch_rows)));
                         {
                             let mut filter_eval = FilterEvaluator {
                                 filter: self.prewhere_executor.as_mut(),
@@ -1052,14 +1129,14 @@ impl ReadState {
                                     }
                                     None => late_bits.extend_constant(piece_len, true),
                                 }
-                                if let Some(queue) = kept_pre.as_mut()
+                                if let Some(coalescer) = kept_pre.as_mut()
                                     && let Some(kept) = project_and_filter(
                                         piece,
                                         Some(pre_output_indices),
                                         piece_sel.as_ref(),
                                     )?
                                 {
-                                    queue.push(kept);
+                                    coalescer.push(kept)?;
                                 }
                                 Ok(())
                             })? {}
@@ -1073,6 +1150,7 @@ impl ReadState {
                             }),
                             None => any_late_filtered.then(|| late_bits.into()),
                         };
+                        let kept_pre = kept_pre.map(BlockCoalescer::finish).transpose()?;
                         let assembler = RemainAssembler::Merge {
                             kept_pre,
                             sources: merge_sources.clone(),
@@ -1107,12 +1185,12 @@ impl ReadState {
         assembler: RemainAssembler,
         need_row_offsets: bool,
     ) -> Result<(BatchStage, usize)> {
-        let raw_bytes = raw_bytes_of_buffers(&remain_chunks);
+        let chunk_bytes = ChunkBytes::of_buffers(part, &remain_chunks);
         if selection
             .as_ref()
             .is_some_and(|b| b.null_count() == b.len())
         {
-            return Ok((BatchStage::Done, raw_bytes));
+            return Ok((BatchStage::Done, chunk_bytes.undecoded()));
         }
 
         let row_selection = selection
@@ -1136,19 +1214,37 @@ impl ReadState {
             row_offset: 0,
             decoded_bytes: 0,
             decoded_rows: 0,
-            raw_bytes,
+            chunk_bytes,
         };
         Ok((BatchStage::Remain(stage), 0))
     }
 
-    /// Takes the chunks of the early and prewhere stages out of `chunks`.
-    fn take_pre_chunks(&self, chunks: &mut BatchChunks) -> (Option<BatchChunks>, BatchChunks) {
+    fn stage_overrides(&self, part: &FuseBlockPartInfo) -> [Option<HashSet<ColumnId>>; 4] {
+        let ext = |r: &BlockReader, base: &HashSet<ColumnId>| {
+            let ex = r.missing_stored_dep_column_ids(part);
+            (!ex.is_empty()).then(|| base.union(&ex).copied().collect())
+        };
         let early = self
             .early
             .as_ref()
-            .map(|early| take_chunks(chunks, &early.column_ids, &self.shared_column_ids));
-        let pre = take_chunks(chunks, &self.pre_column_ids, &self.shared_column_ids);
-        (early, pre)
+            .and_then(|e| ext(&e.reader, &e.column_ids));
+        let pre = ext(&self.pre_reader, &self.pre_column_ids);
+        let remain = ext(&self.remain_reader, &self.remain_column_ids);
+        let shared = (early.is_some() || pre.is_some() || remain.is_some()).then(|| {
+            shared_column_ids(
+                [
+                    pre.as_ref().unwrap_or(&self.pre_column_ids),
+                    remain.as_ref().unwrap_or(&self.remain_column_ids),
+                ]
+                .into_iter()
+                .chain(
+                    self.early
+                        .as_ref()
+                        .map(|e| early.as_ref().unwrap_or(&e.column_ids)),
+                ),
+            )
+        });
+        [early, pre, remain, shared]
     }
 }
 
@@ -1177,6 +1273,7 @@ fn run_early_stage_batches(
     decode_batch_rows: usize,
     coalesce_rows: Option<usize>,
 ) -> Result<EarlyBatchesOutput> {
+    let chunk_bytes = ChunkBytes::of_buffers(part, &chunks);
     let mut batches = early.reader.parquet_batches(
         part,
         chunks,
@@ -1207,7 +1304,7 @@ fn run_early_stage_batches(
     Ok(EarlyBatchesOutput {
         selection: bits.into(),
         retained: retained.map(BlockCoalescer::finish).transpose()?,
-        bytes,
+        bytes: chunk_bytes.decoded(bytes),
     })
 }
 
@@ -1225,18 +1322,19 @@ fn filter_early_stage(
     exact: bool,
 ) -> Result<EarlyStageOutput> {
     if let Some(candidates) = candidates {
-        let raw_bytes = raw_bytes_of_chunks(&chunks);
+        let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
         let block = early.reader.deserialize_part(
             part,
             chunks,
             Some(&RowSelection::from(candidates)),
             Some(&mut early.field_levels),
         )?;
+        let block = block.maybe_gc();
         let bytes = estimate_block_bytes(
-            block.memory_size(),
+            block_logical_bytes(&block),
             block.num_rows(),
             part.nums_rows,
-            raw_bytes,
+            chunk_bytes,
         );
         let bitmap: Bitmap = if exact {
             MutableBitmap::from_len_set(block.num_rows()).into()
@@ -1290,10 +1388,11 @@ fn filter_early_stage(
             Err(whole) => chunks = whole,
         }
     }
+    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
     let block = early
         .reader
         .deserialize_part(part, chunks, None, Some(&mut early.field_levels))?;
-    let bytes = block.memory_size();
+    let bytes = chunk_bytes.decoded(block.memory_size());
     let bitmap: Bitmap = early.filter.select_to_bitmap(&block)?.into();
     let bitmap = and_selection(Some(bitmap), pruned).unwrap();
     let retained = if early.retained_indices.is_empty() {
@@ -1367,23 +1466,25 @@ fn deserialize_selected(
     if let Some(selection) =
         selection.filter(|selection| should_push_down_row_selection(selection, threshold))
     {
-        let raw_bytes = raw_bytes_of_chunks(&chunks);
+        let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
         let block = reader.deserialize_part(
             part,
             chunks,
             Some(&RowSelection::from(selection)),
             Some(field_levels),
         )?;
+        let block = block.maybe_gc();
         *bytes += estimate_block_bytes(
-            block.memory_size(),
+            block_logical_bytes(&block),
             block.num_rows(),
             part.nums_rows,
-            raw_bytes,
+            chunk_bytes,
         );
         return Ok(block);
     }
+    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
     let block = reader.deserialize_part(part, chunks, None, Some(field_levels))?;
-    *bytes += block.memory_size();
+    *bytes += chunk_bytes.decoded(block.memory_size());
     match selection {
         Some(selection) => block.filter_with_bitmap(selection),
         None => Ok(block),
@@ -1458,6 +1559,48 @@ fn raw_bytes_of_item(item: &DataItem) -> usize {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChunkBytes {
+    stats: Option<usize>,
+    raw: usize,
+}
+
+impl ChunkBytes {
+    fn new<'a>(
+        part: &FuseBlockPartInfo,
+        column_ids: impl Iterator<Item = &'a ColumnId>,
+        raw: usize,
+    ) -> Self {
+        let stats = part.columns_stat.as_ref().and_then(|stats| {
+            column_ids
+                .map(|id| stats.get(id).map(|stat| stat.in_memory_size as usize))
+                .sum::<Option<usize>>()
+        });
+        ChunkBytes { stats, raw }
+    }
+
+    fn of_chunks(part: &FuseBlockPartInfo, chunks: &HashMap<ColumnId, DataItem>) -> Self {
+        Self::new(part, chunks.keys(), raw_bytes_of_chunks(chunks))
+    }
+
+    fn of_buffers(part: &FuseBlockPartInfo, chunks: &BatchChunks) -> Self {
+        Self::new(part, chunks.keys(), raw_bytes_of_buffers(chunks))
+    }
+
+    fn undecoded(&self) -> usize {
+        self.stats.unwrap_or(self.raw)
+    }
+
+    fn decoded(&self, decoded_bytes: usize) -> usize {
+        self.stats.unwrap_or(decoded_bytes)
+    }
+
+    fn pending(&self, decoded_bytes: usize) -> usize {
+        self.stats
+            .map_or(decoded_bytes, |stats| decoded_bytes.min(stats))
+    }
+}
+
 /// Estimate the uncompressed size of some columns for the whole block when
 /// only `decoded_rows` of them were materialized, by scaling `decoded_bytes`
 /// up to `total_rows`.
@@ -1469,13 +1612,16 @@ fn estimate_block_bytes(
     decoded_bytes: usize,
     decoded_rows: usize,
     total_rows: usize,
-    raw_bytes: usize,
+    chunk_bytes: ChunkBytes,
 ) -> usize {
-    if decoded_rows == 0 || total_rows == 0 {
-        return raw_bytes;
+    if let Some(stats) = chunk_bytes.stats {
+        return stats;
     }
-    if decoded_rows >= total_rows {
+    if decoded_rows >= total_rows && total_rows > 0 {
         return decoded_bytes;
+    }
+    if decoded_rows == 0 || total_rows == 0 {
+        return chunk_bytes.raw;
     }
     ((decoded_bytes as u128 * total_rows as u128) / decoded_rows as u128) as usize
 }
@@ -1535,7 +1681,7 @@ fn start_pre_stage(
     index_selection: Option<Bitmap>,
     field_levels: &mut FieldLevelsCache,
 ) -> Result<PreStageStart> {
-    let raw_bytes = raw_bytes_of_buffers(&pre_chunks);
+    let chunk_bytes = ChunkBytes::of_buffers(part, &pre_chunks);
     if let Some(early) = early {
         // Keep filter-only early passes at `MIN_BATCH_ROWS`; when early columns are retained
         // for later stages, decode and coalesce them to `batch_rows` so late batches are not
@@ -1559,7 +1705,7 @@ fn start_pre_stage(
         )?;
         if selection.null_count() == selection.len() {
             return Ok(PreStageStart::Empty {
-                bytes: early_bytes + raw_bytes,
+                bytes: early_bytes + chunk_bytes.undecoded(),
             });
         }
         let row_selection = should_push_down_row_selection(&selection, selectivity_threshold)
@@ -1581,7 +1727,7 @@ fn start_pre_stage(
                 row_offset: 0,
                 decoded_bytes: 0,
                 decoded_rows: 0,
-                raw_bytes,
+                chunk_bytes,
             },
             early_bytes,
         });
@@ -1597,7 +1743,7 @@ fn start_pre_stage(
             row_offset: 0,
             decoded_bytes: 0,
             decoded_rows: 0,
-            raw_bytes,
+            chunk_bytes,
         },
         early_bytes: 0,
     })
@@ -1618,7 +1764,7 @@ struct PreStage {
     row_offset: usize,
     decoded_bytes: usize,
     decoded_rows: usize,
-    raw_bytes: usize,
+    chunk_bytes: ChunkBytes,
 }
 
 impl PreStage {
@@ -1645,7 +1791,7 @@ impl PreStage {
 
         let (surviving, idx_slice) = if self.pushed_down {
             debug_assert!(self.index_selection.is_none());
-            ((batch_len > 0).then_some(batch), None)
+            ((batch_len > 0).then(|| batch.maybe_gc()), None)
         } else {
             let batch_start = self.row_offset;
             self.row_offset += batch_len;
@@ -1692,10 +1838,10 @@ impl PreStage {
                 self.decoded_bytes,
                 self.decoded_rows,
                 nums_rows,
-                self.raw_bytes,
+                self.chunk_bytes,
             )
         } else {
-            self.decoded_bytes
+            self.chunk_bytes.decoded(self.decoded_bytes)
         }
     }
 }
@@ -1713,7 +1859,7 @@ struct RemainStage {
     row_offset: usize,
     decoded_bytes: usize,
     decoded_rows: usize,
-    raw_bytes: usize,
+    chunk_bytes: ChunkBytes,
 }
 
 impl RemainStage {
@@ -1723,10 +1869,10 @@ impl RemainStage {
                 self.decoded_bytes,
                 self.decoded_rows,
                 nums_rows,
-                self.raw_bytes,
+                self.chunk_bytes,
             )
         } else {
-            self.decoded_bytes
+            self.chunk_bytes.decoded(self.decoded_bytes)
         }
     }
 }
@@ -1785,7 +1931,7 @@ impl BlockBatches {
                 stage.decoded_rows += batch_len;
 
                 let surviving = if stage.pushed_down {
-                    (batch_len > 0).then_some(batch)
+                    (batch_len > 0).then(|| batch.maybe_gc())
                 } else {
                     let slice = stage
                         .selection
@@ -1813,8 +1959,8 @@ impl BlockBatches {
     /// which scales the bytes decoded with a pushed-down selection up to the block.
     pub(crate) fn scan_stats(&self) -> BlockScanStats {
         let pending = match &self.stage {
-            BatchStage::Pre { stage, .. } => stage.decoded_bytes,
-            BatchStage::Remain(stage) => stage.decoded_bytes,
+            BatchStage::Pre { stage, .. } => stage.chunk_bytes.pending(stage.decoded_bytes),
+            BatchStage::Remain(stage) => stage.chunk_bytes.pending(stage.decoded_bytes),
             BatchStage::Done => 0,
         };
         BlockScanStats {
@@ -2053,20 +2199,35 @@ fn eval_runtime_filters(
 
     let mut bitmaps = vec![];
     let evaluator = Evaluator::new(block, func_ctx, &BUILTIN_FUNCTIONS);
+    let eval_c = |e: &Expr<FieldIndex>, enc| -> Result<_> {
+        let v = evaluator
+            .partial_run(e, None, &mut EvaluateOptions::default(), enc)
+            .map_err(|err| Evaluator::map_err(err, e))?;
+        Ok(v.convert_to_full_column(e.data_type(), num_rows))
+    };
     for runtime_filter in runtime_filters {
-        // The shared state is per target entry, not per RF id. Disabling
-        // only skips this Bloom optimization; other filters still apply.
         if runtime_filter.stats.bloom_disabled() {
             continue;
         }
         let filter_start = Instant::now();
-        // The bloom filter hashes encoded columns without decoding them.
-        let probe_expr = &runtime_filter.probe_expr;
-        let probe_column = evaluator
-            .partial_run(probe_expr, None, &mut EvaluateOptions::default(), true)
-            .map_err(|err| Evaluator::map_err(err, probe_expr))?
-            .convert_to_full_column(probe_expr.data_type(), num_rows);
-        let bitmap = ExprBloomFilter::new(&runtime_filter.filter).apply(probe_column)?;
+        let bitmap = match &runtime_filter.kind {
+            RuntimeFilterPredicateRef::Bloom { probe_expr, filter } => {
+                ExprBloomFilter::new(filter).apply(eval_c(probe_expr, true)?)?
+            }
+            RuntimeFilterPredicateRef::Exact {
+                probe_exprs,
+                filter,
+            } => {
+                let cols = probe_exprs
+                    .iter()
+                    .map(|e| eval_c(e, false))
+                    .collect::<Result<Vec<_>>>()?;
+                filter
+                    .filter_columns(&cols, num_rows)?
+                    .into_mut()
+                    .right_or_else(|b| b.iter().collect())
+            }
+        };
         runtime_filter.stats.record_bloom(
             filter_start.elapsed().as_nanos() as u64,
             bitmap.null_count() as u64,
@@ -2350,6 +2511,7 @@ fn should_push_down_row_selection(bitmap: &Bitmap, threshold: u64) -> bool {
     }
     let selected_rows = total_rows - bitmap.null_count();
     (selected_rows as u128) * 100 < (total_rows as u128) * (threshold as u128)
+        && !RowSelection::decodes_all_rows(bitmap)
 }
 
 #[cfg(test)]
@@ -2358,6 +2520,7 @@ mod tests {
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchema;
+    use databend_common_expression::type_check::check_function;
     use databend_common_expression::types::DataType;
     use databend_common_expression::types::MutableBitmap;
     use databend_common_expression::types::NumberDataType;
@@ -2366,27 +2529,47 @@ mod tests {
 
     #[test]
     fn test_should_push_down_row_selection() {
-        let mut sparse_bitmap = MutableBitmap::from_len_zeroed(5);
-        sparse_bitmap.set(2, true);
-        let sparse_bitmap: Bitmap = sparse_bitmap.into();
+        let sparse_bitmap: Bitmap = (0..1000).map(|i| (400..500).contains(&i)).collect();
 
         assert!(should_push_down_row_selection(&sparse_bitmap, 50));
-        assert!(!should_push_down_row_selection(&sparse_bitmap, 20));
+        assert!(!should_push_down_row_selection(&sparse_bitmap, 10));
         assert!(!should_push_down_row_selection(&sparse_bitmap, 0));
 
         let dense_bitmap: Bitmap = MutableBitmap::from_len_set(5).into();
         assert!(!should_push_down_row_selection(&dense_bitmap, 100));
+
+        let fragmented_bitmap: Bitmap = (0..1000).map(|i| i % 20 < 2).collect();
+        assert!(!should_push_down_row_selection(&fragmented_bitmap, 100));
+
+        let fragmented_part: Bitmap = (0..1000)
+            .map(|i| i % 20 < 2 && (300..633).contains(&i))
+            .collect();
+        assert!(should_push_down_row_selection(&fragmented_part, 100));
     }
 
     #[test]
     fn test_estimate_block_bytes() {
+        let raw = ChunkBytes {
+            stats: None,
+            raw: 7,
+        };
         // Scales decoded bytes up to the whole block.
-        assert_eq!(estimate_block_bytes(40, 2, 10, 7), 200);
+        assert_eq!(estimate_block_bytes(40, 2, 10, raw), 200);
         // Fully decoded block is reported as is.
-        assert_eq!(estimate_block_bytes(40, 10, 10, 7), 40);
-        assert_eq!(estimate_block_bytes(40, 12, 10, 7), 40);
+        assert_eq!(estimate_block_bytes(40, 10, 10, raw), 40);
+        assert_eq!(estimate_block_bytes(40, 12, 10, raw), 40);
         // Nothing decoded: fall back to the raw chunk sizes that were read.
-        assert_eq!(estimate_block_bytes(0, 0, 10, 7), 7);
+        assert_eq!(estimate_block_bytes(0, 0, 10, raw), 7);
+
+        // With statistics, their size is reported: a dictionary column decoded for a single
+        // row is as large as for the whole block.
+        let stats = ChunkBytes {
+            stats: Some(50),
+            raw: 7,
+        };
+        assert_eq!(estimate_block_bytes(40, 1, 10, stats), 50);
+        assert_eq!(estimate_block_bytes(0, 0, 10, stats), 50);
+        assert_eq!(estimate_block_bytes(40, 10, 10, stats), 50);
     }
 
     #[test]

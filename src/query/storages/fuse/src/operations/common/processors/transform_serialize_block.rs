@@ -16,6 +16,8 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::VirtualColumnLayout;
@@ -61,6 +63,7 @@ use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
 use crate::operations::common::RewrittenColumnGroup;
 use crate::operations::mutation::ClusterStatsGenType;
+use crate::operations::mutation::CompactIndexTarget;
 use crate::operations::mutation::SerializeDataMeta;
 use crate::statistics::ClusterStatsGenerator;
 
@@ -100,7 +103,7 @@ pub struct TransformSerializeBlock {
     output: Arc<OutputPort>,
     output_data: Option<DataBlock>,
 
-    block_builder: BlockBuilder,
+    pub(crate) block_builder: BlockBuilder,
     dal: Operator,
     table_id: Option<u64>, // Only used in multi table insert
     kind: MutationKind,
@@ -108,9 +111,14 @@ pub struct TransformSerializeBlock {
     partial_update: Option<PartialUpdateOutput>,
     pending_merge_hll: bool,
     pending_logical_change: (u64, u64),
-    recluster_index_rows: Option<Vec<ReclusterIndexRowRange>>,
+    recluster_index_rows: Option<Arc<Vec<ReclusterIndexRowRange>>>,
     recluster_output_row: u64,
     recluster_merged_names: Vec<String>,
+    /// Where the compaction output being written with merged inverted indexes goes.
+    compact_target: Option<CompactIndexTarget>,
+    /// Rows a step before the serializers removed, which no block's log counts. The
+    /// serializers that share it report it once their input finishes.
+    upstream_deleted_rows: Option<Arc<AtomicU64>>,
 }
 
 impl TransformSerializeBlock {
@@ -285,7 +293,10 @@ impl TransformSerializeBlock {
         } else {
             None
         };
-        let block_index_specs = create_block_index_specs(table, source_schema.clone())?;
+        let vector_build_threshold =
+            ctx.get_settings().get_vector_index_build_threshold()? as usize;
+        let block_index_specs =
+            create_block_index_specs(table, source_schema.clone(), vector_build_threshold)?;
 
         // Recluster/compact/refresh materialize virtual columns and reuse the
         // path frequencies collected by VirtualColumnBuilder. Other mutations
@@ -346,6 +357,7 @@ impl TransformSerializeBlock {
             table_meta_timestamps,
             serialize_hll,
             column_group_file: false,
+            demote_partial_level: !matches!(kind, MutationKind::Recluster),
         };
         Ok(TransformSerializeBlock {
             state: State::Consume,
@@ -360,9 +372,16 @@ impl TransformSerializeBlock {
             recluster_index_rows: None,
             recluster_output_row: 0,
             recluster_merged_names: Vec::new(),
+            compact_target: None,
             pending_merge_hll: false,
             pending_logical_change: (0, 0),
+            upstream_deleted_rows: None,
         })
+    }
+
+    pub fn with_upstream_deleted_rows(mut self, rows: Option<Arc<AtomicU64>>) -> Self {
+        self.upstream_deleted_rows = rows;
+        self
     }
 
     pub fn into_processor(self) -> Result<ProcessorPtr> {
@@ -427,6 +446,14 @@ impl Processor for TransformSerializeBlock {
         }
 
         if self.input.is_finished() {
+            if let Some(rows) = &self.upstream_deleted_rows {
+                let rows = rows.swap(0, Ordering::Relaxed);
+                if rows > 0 {
+                    let data_block = Self::mutation_logs(MutationLogEntry::DoNothing, 0, rows);
+                    self.output.push_data(Ok(data_block));
+                    return Ok(Event::NeedConsume);
+                }
+            }
             self.output.finish();
             return Ok(Event::Finished);
         }
@@ -441,19 +468,31 @@ impl Processor for TransformSerializeBlock {
         if let Some(meta) = meta {
             if ReclusterIndexInput::downcast_ref_from(&meta).is_some() {
                 let input = ReclusterIndexInput::downcast_from(meta).unwrap();
-                if !matches!(self.kind, MutationKind::Recluster) {
-                    return Err(ErrorCode::Internal(
-                        "index merge metadata outside recluster",
-                    ));
-                }
+                // Recluster appends its outputs; a compaction output replaces a block.
+                let (stats_type, index, virtual_column_layout) = match &input.compact {
+                    None if matches!(self.kind, MutationKind::Recluster) => {
+                        (ClusterStatsGenType::Generally, None, None)
+                    }
+                    Some(target) if matches!(self.kind, MutationKind::Compact) => (
+                        target.serialize.stats_type.clone(),
+                        Some(target.serialize.index.clone()),
+                        target.serialize.virtual_column_layout.clone(),
+                    ),
+                    _ => {
+                        return Err(ErrorCode::Internal(
+                            "index merge metadata outside recluster and compaction",
+                        ));
+                    }
+                };
                 self.recluster_output_row = input.output_row;
                 self.recluster_index_rows = Some(input.rows);
                 self.recluster_merged_names = input.merged_names;
+                self.compact_target = input.compact;
                 self.state = State::NeedSerialize {
                     block: input_data,
-                    stats_type: ClusterStatsGenType::Generally,
-                    index: None,
-                    virtual_column_layout: None,
+                    stats_type,
+                    index,
+                    virtual_column_layout,
                 };
                 return Ok(Event::Sync);
             }
@@ -473,11 +512,17 @@ impl Processor for TransformSerializeBlock {
                 }
                 SerializeDataMeta::SerializeBlock(serialize_block) => {
                     if input_data.is_empty() {
-                        // delete a whole block, block level
-                        let data_block = Self::mutation_logs(
-                            MutationLogEntry::DeletedBlock {
+                        let entry = match self.kind {
+                            // A compact task writes to a new segment: one whose rows all
+                            // expired replaces no block.
+                            MutationKind::Compact => MutationLogEntry::DoNothing,
+                            // delete a whole block, block level
+                            _ => MutationLogEntry::DeletedBlock {
                                 index: serialize_block.index,
                             },
+                        };
+                        let data_block = Self::mutation_logs(
+                            entry,
                             serialize_block.logical_updated_rows,
                             serialize_block.logical_deleted_rows,
                         );
@@ -510,12 +555,13 @@ impl Processor for TransformSerializeBlock {
                 }
                 SerializeDataMeta::CompactExtras(compact_extras) => {
                     // compact extras
+                    let deleted_rows = compact_extras.deleted_rows;
                     let data_block = Self::mutation_logs(
                         MutationLogEntry::CompactExtras {
                             extras: compact_extras,
                         },
                         0,
-                        0,
+                        deleted_rows,
                     );
                     self.output.push_data(Ok(data_block));
                     Ok(Event::NeedConsume)
@@ -598,7 +644,8 @@ impl Processor for TransformSerializeBlock {
                 group,
                 index,
             } => {
-                let merge_hll = std::mem::take(&mut self.pending_merge_hll);
+                let merge_hll = std::mem::take(&mut self.pending_merge_hll)
+                    || matches!(self.kind, MutationKind::MergeInto);
                 let (logical_updated_rows, logical_deleted_rows) =
                     std::mem::take(&mut self.pending_logical_change);
                 let extended_block_meta = match group {
@@ -637,12 +684,16 @@ impl Processor for TransformSerializeBlock {
                     .incr(&progress_values);
 
                 if let Some(rows) = self.recluster_index_rows.take() {
-                    metrics_inc_recluster_write_block_nums();
+                    let compact = self.compact_target.take();
+                    if compact.is_none() {
+                        metrics_inc_recluster_write_block_nums();
+                    }
                     self.output_data =
                         Some(DataBlock::empty_with_meta(Box::new(ReclusterIndexOutput {
                             meta: extended_block_meta,
                             output_row: self.recluster_output_row,
                             rows,
+                            compact,
                         })));
                     self.recluster_merged_names.clear();
                     return Ok(());
@@ -741,7 +792,7 @@ fn column_group_builder(
 }
 
 /// The column group file that `written` describes, as a block of only the written columns.
-fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
+pub(crate) fn rewritten_column_group(written: ExtendedBlockMeta) -> RewrittenColumnGroup {
     let block = written.block_meta;
     RewrittenColumnGroup {
         group: ColumnGroupFileMeta {

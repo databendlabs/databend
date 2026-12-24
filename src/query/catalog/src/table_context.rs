@@ -58,7 +58,6 @@ pub use materialization::TableContextCte;
 pub use materialization::TableContextStream;
 pub use partitions::TableContextPartitionStats;
 pub use query::TableContextLicense;
-pub use query::TableContextMergeInto;
 pub use query::TableContextQueryIdentity;
 pub use query::TableContextQueryInfo;
 pub use query::TableContextQueryProfile;
@@ -90,7 +89,6 @@ pub mod prelude {
     pub use super::TableContextCopy;
     pub use super::TableContextCte;
     pub use super::TableContextLicense;
-    pub use super::TableContextMergeInto;
     pub use super::TableContextPartitionStats;
     pub use super::TableContextPerf;
     pub use super::TableContextProgress;
@@ -179,7 +177,6 @@ pub trait TableContext:
     + TableContextCopy
     + TableContextCte
     + TableContextLicense
-    + TableContextMergeInto
     + TableContextPartitionStats
     + TableContextPerf
     + TableContextProgress

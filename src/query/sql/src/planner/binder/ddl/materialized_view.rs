@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -205,6 +206,14 @@ impl Binder {
             // source before binding any candidate, so a protected source query never reads MV
             // storage and an unusable candidate cannot fail the user's query.
             if source_table.get_table_info().meta.has_security_policy() {
+                continue;
+            }
+            // Most tables have no MV: skip listing the bindings of a source that records none.
+            if !source_table
+                .get_table_info()
+                .meta
+                .may_have_materialized_views()
+            {
                 continue;
             }
 
@@ -877,7 +886,8 @@ impl Binder {
             self.name_resolution_ctx.clone(),
             crate::Metadata::default_ref(),
         )
-        .with_subquery_executor(self.subquery_executor.clone());
+        .with_subquery_executor(self.subquery_executor.clone())
+        .with_ast_pool(self.ast_pool.share());
         physical_binder.pre_resolved_tables.insert(
             (
                 source_catalog_name,

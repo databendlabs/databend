@@ -15,6 +15,7 @@
 #![allow(clippy::uninlined_format_args)]
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use databend_common_ast::ast::UriLocation;
 use databend_common_base::base::GlobalInstance;
@@ -23,10 +24,10 @@ use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
+use databend_common_exception::ErrorCode;
 use databend_common_meta_app::storage::STORAGE_GCS_DEFAULT_ENDPOINT;
 use databend_common_meta_app::storage::STORAGE_IPFS_DEFAULT_ENDPOINT;
 use databend_common_meta_app::storage::STORAGE_S3_DEFAULT_ENDPOINT;
-use databend_common_meta_app::storage::StorageFsConfig;
 // use databend_common_storage::StorageFtpConfig;
 use databend_common_meta_app::storage::StorageGcsConfig;
 use databend_common_meta_app::storage::StorageHttpConfig;
@@ -35,7 +36,9 @@ use databend_common_meta_app::storage::StorageOssConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_app::storage::StorageWebhdfsConfig;
+use databend_common_sql::planner::binder::parse_history_log_uri_location;
 use databend_common_sql::planner::binder::parse_uri_location;
+use databend_common_storage::HistoryLogStorage;
 use databend_common_version::BUILD_INFO;
 
 #[tokio::test]
@@ -184,7 +187,6 @@ async fn test_parse_uri_location_without_connection() -> anyhow::Result<()> {
                     security_token: "session_token".to_string(),
                     master_key: "".to_string(),
                     root: "/tmp/".to_string(),
-                    disable_credential_loader: false,
                     allow_credential_chain: None,
                     enable_virtual_host_style: false,
                     role_arn: "".to_string(),
@@ -221,7 +223,6 @@ async fn test_parse_uri_location_without_connection() -> anyhow::Result<()> {
                     security_token: "security_token".to_string(),
                     master_key: "".to_string(),
                     root: "/tmp/".to_string(),
-                    disable_credential_loader: false,
                     allow_credential_chain: None,
                     enable_virtual_host_style: false,
                     role_arn: "".to_string(),
@@ -258,7 +259,6 @@ async fn test_parse_uri_location_without_connection() -> anyhow::Result<()> {
                     security_token: "security_token".to_string(),
                     master_key: "".to_string(),
                     root: "/tmp/".to_string(),
-                    disable_credential_loader: false,
                     allow_credential_chain: None,
                     enable_virtual_host_style: false,
                     role_arn: "".to_string(),
@@ -290,28 +290,12 @@ async fn test_parse_uri_location_without_connection() -> anyhow::Result<()> {
                     security_token: "".to_string(),
                     master_key: "".to_string(),
                     root: "/tmp/".to_string(),
-                    disable_credential_loader: false,
                     allow_credential_chain: None,
                     enable_virtual_host_style: false,
                     role_arn: "aws::iam::xxxx".to_string(),
                     external_id: "".to_string(),
                     network_config: None,
                     storage_class: Default::default(),
-                }),
-                "/".to_string(),
-            ),
-        ),
-        (
-            "fs",
-            UriLocation::new(
-                "fs".to_string(),
-                "".to_string(),
-                "/tmp/".to_string(),
-                BTreeMap::default(),
-            ),
-            (
-                StorageParams::Fs(StorageFsConfig {
-                    root: "/tmp/".to_string(),
                 }),
                 "/".to_string(),
             ),
@@ -450,27 +434,33 @@ async fn test_parse_uri_location_in_history_scope() -> anyhow::Result<()> {
     GlobalInstance::init_testing(&thread_name);
     GlobalConfig::init(&InnerConfig::default(), &BUILD_INFO)?;
 
-    let locations = || {
+    let location = |protocol: &str, name: &str, path: &str, connection: Vec<(&str, &str)>| {
+        UriLocation::new(
+            protocol.to_string(),
+            name.to_string(),
+            path.to_string(),
+            connection
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    };
+    let locations = |bucket: &str| {
         [
-            ("s3", vec![("region", "us-east-1")]),
-            ("gcs", vec![]),
-            ("azblob", vec![(
+            location("s3", bucket, "/history/", vec![("region", "us-east-1")]),
+            location("gcs", bucket, "/history/", vec![]),
+            location("azblob", bucket, "/history/", vec![(
                 "endpoint_url",
                 "https://account.blob.core.windows.net",
             )]),
         ]
-        .into_iter()
-        .map(|(protocol, connection)| {
-            UriLocation::new(
-                protocol.to_string(),
-                "bucket".to_string(),
-                "/history/".to_string(),
-                connection
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect::<BTreeMap<_, _>>(),
-            )
-        })
+    };
+    // Plain HTTP makes the location insecure.
+    let http_location = |root: &str| {
+        location("s3", "history", root, vec![
+            ("endpoint_url", "http://127.0.0.1:9000"),
+            ("region", "us-east-1"),
+        ])
     };
 
     fn credential_chain(sp: &StorageParams) -> Option<bool> {
@@ -482,21 +472,55 @@ async fn test_parse_uri_location_in_history_scope() -> anyhow::Result<()> {
         }
     }
 
-    // History table queries run with log capture off; their locations come
-    // from the server config and may use the ambient credential chain.
-    for mut location in locations() {
+    async fn in_history_scope(
+        mut location: UriLocation,
+    ) -> databend_common_exception::Result<StorageParams> {
         let mut payload = ThreadTracker::new_tracking_payload();
         payload.capture_log_settings = Some(CaptureLogSettings::capture_off());
         let (sp, _) = payload
-            .tracking(parse_uri_location(&mut location, true))
+            .tracking(parse_uri_location(&mut location, false))
             .await?;
-        assert_eq!(credential_chain(&sp), Some(true), "{sp:?}");
+        Ok(sp)
     }
 
-    for mut location in locations() {
+    // Locations built from `log.history.storage` may use the ambient
+    // credential chain and insecure storage.
+    let mut expected = HashMap::new();
+    for (i, mut location) in locations("history").into_iter().enumerate() {
+        let (sp, _) = parse_history_log_uri_location(&mut location).await?;
+        assert_eq!(credential_chain(&sp), Some(true), "{sp:?}");
+        expected.insert(format!("table_{i}"), sp);
+    }
+    let (sp, _) = parse_history_log_uri_location(&mut http_location("/history/")).await?;
+    expected.insert("http_table".to_string(), sp);
+    HistoryLogStorage::init().set_tables(expected);
+
+    // History log queries trust the configured locations.
+    for location in locations("history") {
+        let sp = in_history_scope(location).await?;
+        assert_eq!(credential_chain(&sp), Some(true), "{sp:?}");
+    }
+    in_history_scope(http_location("/history/")).await?;
+
+    // Locations with other params get the normal handling.
+    for location in locations("other") {
+        let sp = in_history_scope(location).await?;
+        assert_eq!(credential_chain(&sp), None, "{sp:?}");
+    }
+    let err = in_history_scope(http_location("/other/"))
+        .await
+        .expect_err("insecure location");
+    assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
+
+    // Other queries never trust a location.
+    for mut location in locations("history") {
         let (sp, _) = parse_uri_location(&mut location, true).await?;
         assert_eq!(credential_chain(&sp), None, "{sp:?}");
     }
+    let err = parse_uri_location(&mut http_location("/history/"), false)
+        .await
+        .expect_err("insecure location");
+    assert_eq!(err.code(), ErrorCode::STORAGE_INSECURE, "{err}");
 
     Ok(())
 }

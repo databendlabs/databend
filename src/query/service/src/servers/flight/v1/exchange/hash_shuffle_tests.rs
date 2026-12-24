@@ -41,6 +41,7 @@ use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayload;
 use databend_common_column::bitmap::Bitmap;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
@@ -486,6 +487,93 @@ fn test_hash_senders_flush_tail_and_release_channels_before_processor_drop() -> 
                 receiver.try_recv(),
                 Err(async_channel::TryRecvError::Closed)
             ));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_hash_senders_report_failed_remote_without_rows_for_it() -> Result<()> {
+    let runtime = Runtime::with_worker_threads(2, None)?;
+    let (send_tx, _send_rx) = async_channel::bounded(1);
+    let (pong_tx, pong_rx) = async_channel::unbounded();
+    let exchange = PingPongTransport::from_stream(1, send_tx, pong_rx, "local", "remote");
+    let buffer = Arc::new(ExchangeSendBuffer::create(
+        vec![exchange],
+        ExchangeSendBufferConfig::default(),
+        &runtime,
+    )?);
+
+    let block = DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![0, 2])]);
+    let schema = Arc::new(ArrowSchema::from(&block.infer_schema()));
+    let code = ErrorCode::STORAGE_UNAVAILABLE;
+    let message = "remote shuffle test failure";
+    pong_tx
+        .send(Err(ErrorCode::StorageUnavailable(message).into()))
+        .await
+        .unwrap();
+    // Wait for the response callback to record the error before driving either processor.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Err(error) = buffer.enqueue_items(0, vec![]).await {
+                assert_eq!(error.code(), code);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("response callback did not record the remote failure");
+
+    for has_output in [false, true] {
+        for (local_closed, has_input) in [(true, true), (true, false), (false, true)] {
+            let channels = ExchangeReceiveChannels::new(1);
+            if local_closed {
+                channels.receivers[0].close();
+            }
+            let nodes = vec![
+                ShuffleNode {
+                    partitions: 0..1,
+                    dispatcher: HashShuffleDispatcher::local(create_local_block_senders(&channels)),
+                },
+                ShuffleNode {
+                    partitions: 1..2,
+                    dispatcher: HashShuffleDispatcher::remote(
+                        0,
+                        buffer.clone(),
+                        None,
+                        schema.clone(),
+                    )?,
+                },
+            ];
+            let scatter: Arc<Box<dyn FlightScatter>> =
+                Arc::new(Box::new(KeyScatter { num_partitions: 2 }));
+            let waker = ExecutorWaker::create();
+            let item = if has_output {
+                HashSendTransform::create_item(0, 0, scatter, nodes, waker, usize::MAX)
+            } else {
+                HashSendSink::create_item(0, scatter, nodes, waker, usize::MAX)
+            };
+            let upstream = OutputPort::create();
+            let downstream = InputPort::create();
+            // The test owns both ports and drives the processor sequentially.
+            unsafe {
+                connect(&item.inputs_port[0], &upstream);
+                if has_output {
+                    connect(&downstream, &item.outputs_port[0]);
+                }
+            }
+            if has_input {
+                // Every row goes to the local destination, not the failed remote.
+                upstream.push_data(Ok(block.clone()));
+            }
+            upstream.finish();
+
+            let result = unsafe { item.processor.event(EventCause::Input(0)) };
+            let error = result.expect_err("sender must surface the remote failure");
+            assert_eq!(error.code(), code);
+            assert!(error.message().contains(message));
+            assert_eq!(item.inputs_port[0].has_data(), has_input);
         }
     }
     Ok(())

@@ -17,6 +17,7 @@ use databend_common_expression::Expr;
 use databend_common_expression::RemoteExpr;
 use databend_common_sql::ColumnEntry;
 use databend_common_sql::MetadataRef;
+use databend_common_sql::plans::RuntimeFilterOp;
 use databend_common_sql::plans::ScalarExpr;
 
 /// Type a probe key that reached a scan and name its column as the scan reads it.
@@ -75,6 +76,19 @@ pub struct PhysicalRuntimeFilters {
 pub struct PhysicalRuntimeFilter {
     /// Unique identifier for this runtime filter
     pub id: usize,
+
+    /// Comparison operator evaluated as `probe_key <op> build_key`.
+    #[serde(default)]
+    pub op: RuntimeFilterOp,
+
+    /// Position of this equi-join key in the join `build_keys` list (for exact composite lookup).
+    #[serde(default)]
+    pub build_key_index: Option<usize>,
+
+    /// True for a range filter whose build side is a scalar subquery (`LeftSingle`): a build
+    /// side with more than one row must suppress pruning rather than mask the cardinality error.
+    #[serde(default)]
+    pub single_row_build: bool,
 
     /// The build key expression used to construct the filter
     pub build_key: RemoteExpr,

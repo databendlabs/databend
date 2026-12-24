@@ -25,15 +25,11 @@ mod container;
 
 mod hashtable;
 mod keys_ref;
-mod lookup_hashtable;
-mod partitioned_hashtable;
+mod prehashed_table;
 mod row_ptr;
 mod short_string_hashtable;
 mod stack_hashtable;
-mod string_hashtable;
 mod table0;
-#[allow(dead_code)]
-mod table1;
 mod table_empty;
 pub mod traits;
 mod utils;
@@ -47,10 +43,6 @@ pub use traits::HashtableLike;
 pub use traits::Keyable as HashtableKeyable;
 pub use traits::UnsizedKeyable as HashtableUnsizedKeyable;
 pub use traits::hash_join_fast_string_hash;
-
-use crate::lookup_hashtable::LookupHashtable;
-use crate::lookup_hashtable::LookupTableIter;
-use crate::lookup_hashtable::LookupTableIterMut;
 
 pub type Hashed<K> = utils::Hashed<K>;
 
@@ -68,13 +60,6 @@ pub type StackHashSet<K, const N: usize = 16> = stack_hashtable::StackHashtable<
 pub type StackHashSetIter<'a, K> = stack_hashtable::StackHashtableIter<'a, K, ()>;
 pub type StackHashSetIterMut<'a, K> = stack_hashtable::StackHashtableIter<'a, K, ()>;
 
-pub type PartitionedHashMap<Inner, const BUCKETS_LG2: u32, const HIGH_BIT: bool = true> =
-    partitioned_hashtable::PartitionedHashtable<Inner, BUCKETS_LG2, HIGH_BIT>;
-pub type PartitionedHashSet<K, const BUCKETS_LG2: u32, const HIGH_BIT: bool = true> =
-    partitioned_hashtable::PartitionedHashtable<HashSet<K>, BUCKETS_LG2, HIGH_BIT>;
-
-pub type PartitionedHashMapIter<Inner> = partitioned_hashtable::PartitionedHashtableIter<Inner>;
-
 pub type ShortStringHashMap<K, V> = short_string_hashtable::ShortStringHashtable<K, V>;
 pub type ShortStringHashMapIter<'a, K, V> =
     short_string_hashtable::ShortStringHashtableIter<'a, K, V>;
@@ -86,22 +71,8 @@ pub type ShortStringHashtableEntryRef<'a, K, V> =
 pub type ShortStringHashtableEntryMutRef<'a, K, V> =
     short_string_hashtable::ShortStringHashtableEntryMutRef<'a, K, V>;
 
-pub type StringHashMap<K, V> = string_hashtable::StringHashtable<K, V>;
-pub type StringHashMapIter<'a, K, V> = string_hashtable::StringHashtableIter<'a, K, V>;
-pub type StringHashMapIterMut<'a, K, V> = string_hashtable::StringHashtableIterMut<'a, K, V>;
-pub type StringHashSet<K> = string_hashtable::StringHashtable<K, ()>;
-pub type StringHashtableEntryRef<'a, K, V> = string_hashtable::StringHashtableEntryRef<'a, K, V>;
-pub type StringHashtableEntryMutRef<'a, K, V> =
-    string_hashtable::StringHashtableEntryMutRef<'a, K, V>;
-
-pub type LookupHashMap<K, const CAPACITY: usize, V> = LookupHashtable<K, CAPACITY, V>;
-pub type LookupHashMapIter<'a, K, const CAPACITY: usize, V> = LookupTableIter<'a, CAPACITY, K, V>;
-pub type LookupHashMapIterMut<'a, K, const CAPACITY: usize, V> =
-    LookupTableIterMut<'a, CAPACITY, K, V>;
-
 pub use keys_ref::KeysRef;
-pub use partitioned_hashtable::hash2bucket;
+pub use prehashed_table::PrehashedKey;
+pub use prehashed_table::PrehashedTable;
 pub use row_ptr::RowPtr;
-pub use utils::Interval;
-pub use utils::MergeIntoBlockInfoIndex;
 pub use utils::fast_memcmp;

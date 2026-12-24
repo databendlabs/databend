@@ -59,8 +59,10 @@ use databend_common_users::UserApiProvider;
 use databend_common_users::security_policy_cache::PolicyType;
 use databend_common_users::security_policy_cache::RawPolicyDef;
 use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
-use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
+use databend_enterprise_features::row_access_policy::get_row_access_policy_handler;
 use databend_storages_common_table_meta::table::ChangeType;
+use derive_visitor::DriveMut;
+use derive_visitor::VisitorMut;
 use log::debug;
 
 use crate::BaseTableColumn;
@@ -76,6 +78,7 @@ use crate::binder::CteInfo;
 use crate::binder::ExprContext;
 use crate::binder::Visibility;
 use crate::binder::conjunctions;
+use crate::binder::missing_row_access_policy_hint;
 use crate::binder::table_args::execute_subquery_for_scalar;
 use crate::optimizer::ir::SExpr;
 use crate::planner::semantic::TypeChecker;
@@ -182,9 +185,14 @@ impl Binder {
             // A CTE definition is bound at the point of its `WITH` clause, not at the point
             // where it is referenced. Chaining the referencing context as a parent would let
             // the body bind its columns — a CTE referenced from a lateral subquery would
-            // silently correlate with whatever the subquery's left side produces. Earlier
-            // CTEs still resolve through the cloned `cte_context`.
-            parent: None,
+            // silently correlate with whatever the subquery's left side produces. The scope
+            // enclosing the `WITH` clause stays visible, so a CTE defined inside a correlated
+            // subquery can still reference the outer query. Earlier CTEs still resolve
+            // through the cloned `cte_context`.
+            parent: cte_info
+                .definition_parent
+                .as_ref()
+                .map(|parent| Box::new(parent.as_ref().clone())),
             binding_depth: bind_context.next_depth()?,
             bound_internal_columns: BTreeMap::new(),
             bound_virtual_columns: BTreeMap::new(),
@@ -204,6 +212,7 @@ impl Binder {
             inverted_index_map: Box::default(),
             vector_index_map: Box::default(),
             allow_virtual_column: false,
+            null_padded_tables: std::collections::HashSet::new(),
             expr_context: ExprContext::default(),
             planning_materialized_view_rewrite: false,
             window_definitions: DashMap::new(),
@@ -483,6 +492,7 @@ impl Binder {
             .write()
             .add_base_column_scan_id(base_column_scan_id);
 
+        let is_change_scan = change_type.is_some();
         let scan_s_expr = SExpr::create_leaf(Arc::new(
             Scan {
                 table_index,
@@ -518,6 +528,8 @@ impl Binder {
             .filter(|_| apply_row_access_policy)
         {
             self.bind_row_access_policy(
+                database_name,
+                table_name,
                 table_index,
                 &mut bind_context,
                 scan_s_expr,
@@ -528,11 +540,22 @@ impl Binder {
             scan_s_expr
         };
 
+        if !is_change_scan {
+            crate::planner::semantic::StoredTableIndex::register_for_table(
+                &self.ctx,
+                &self.metadata,
+                table_index,
+                &table.table(),
+            )?;
+        }
+
         Ok((final_s_expr, bind_context))
     }
 
     fn bind_row_access_policy(
         &mut self,
+        database_name: &str,
+        table_name: &str,
         table_index: IndexType,
         bind_context: &mut BindContext,
         scan_s_expr: SExpr,
@@ -562,22 +585,37 @@ impl Binder {
         let cache = SecurityPolicyCacheManager::instance();
         let meta_api = UserApiProvider::instance().get_meta_store_client();
         let tenant_clone = tenant.clone();
-        let res = cache.get_cached_or_load_sync(
-            PolicyType::RowAccessPolicy,
-            &tenant,
-            policy,
-            || async move {
-                let handler = get_row_access_policy_handler();
-                let seq_v = handler
-                    .get_row_access_policy_by_id(meta_api, &tenant_clone, policy)
-                    .await?;
-                let meta = seq_v.data;
-                Ok(RawPolicyDef {
-                    body: meta.body,
-                    args: meta.args,
-                })
-            },
-        )?;
+        let res = cache
+            .get_cached_or_load_sync(
+                PolicyType::RowAccessPolicy,
+                &tenant,
+                policy,
+                || async move {
+                    let handler = get_row_access_policy_handler();
+                    let seq_v = handler
+                        .get_row_access_policy_by_id(meta_api, &tenant_clone, policy)
+                        .await?;
+                    let meta = seq_v.data;
+                    Ok(RawPolicyDef {
+                        body: meta.body,
+                        args: meta.args,
+                        // Only a data mask has a compatible syntax.
+                        strict: true,
+                    })
+                },
+            )
+            .map_err(|err| {
+                if err.code() == ErrorCode::UNKNOWN_ROW_ACCESS_POLICY {
+                    err.add_message_back(missing_row_access_policy_hint(
+                        self.dialect,
+                        database_name,
+                        table_name,
+                        policy,
+                    ))
+                } else {
+                    err
+                }
+            })?;
 
         let args_map: HashMap<&str, &Expr> = res
             .args
@@ -586,7 +624,7 @@ impl Binder {
             .zip(arguments.iter())
             .collect();
 
-        let expr = TypeChecker::<()>::clone_expr_with_replacement(&res.expr, |nest_expr| {
+        let expr = clone_expr_with_replacement(&res.expr, |nest_expr| {
             if let Expr::ColumnRef { column, .. } = nest_expr {
                 // Parameter names are normalized to lowercase in row_access_policy.rs
                 // So we need to normalize the lookup key to match
@@ -758,7 +796,11 @@ impl Binder {
                     }) => Ok(NavigationPoint::SnapshotID(s)),
                     _ => {
                         if let Some(executor) = &self.subquery_executor {
-                            let result = execute_subquery_for_scalar(executor, expr)?;
+                            let result = execute_subquery_for_scalar(
+                                executor,
+                                expr,
+                                &self.definition_scope,
+                            )?;
                             match result {
                                 databend_common_expression::Scalar::String(s) => {
                                     Ok(NavigationPoint::SnapshotID(s))
@@ -854,4 +896,26 @@ impl Binder {
             Ok(NavigationPoint::StreamInfo(info))
         })
     }
+}
+
+/// A copy of `original_expr` in which each expression that `replacement_fn`
+/// gives a replacement for is replaced, outermost first.
+fn clone_expr_with_replacement<F>(original_expr: &Expr, replacement_fn: F) -> Result<Expr>
+where F: Fn(&Expr) -> Result<Option<Expr>> {
+    #[derive(VisitorMut)]
+    #[visitor(Expr(enter))]
+    struct ReplacerVisitor<F: Fn(&Expr) -> Result<Option<Expr>>>(F);
+
+    impl<F: Fn(&Expr) -> Result<Option<Expr>>> ReplacerVisitor<F> {
+        fn enter_expr(&mut self, expr: &mut Expr) {
+            let replacement_opt = (self.0)(expr);
+            if let Ok(Some(replacement)) = replacement_opt {
+                *expr = replacement;
+            }
+        }
+    }
+    let mut visitor = ReplacerVisitor(replacement_fn);
+    let mut expr = original_expr.clone();
+    expr.drive_mut(&mut visitor);
+    Ok(expr)
 }

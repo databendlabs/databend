@@ -23,6 +23,7 @@ use databend_storages_common_cache::DiskKey;
 use databend_storages_common_cache::kinds::column;
 use databend_storages_common_io::ReadSettings;
 use opendal::Operator;
+use opendal::services::Fs;
 use opendal::services::Memory;
 use tempfile::TempDir;
 
@@ -70,8 +71,8 @@ async fn test_read_fills_on_miss_and_hits_after() {
         .await
         .unwrap();
     assert_eq!(whole, object());
-    wait_for(|| disk.contains(data(), &DiskKey::range(PATH, 10..20)));
-    wait_for(|| disk.contains(data(), &DiskKey::whole(PATH)));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, Some(10..20))));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, None)));
 
     // Served from disk once the object is gone.
     op.delete(PATH).await.unwrap();
@@ -104,21 +105,87 @@ async fn test_read_only_and_bypass_do_not_fill() {
             bytes,
             object().slice(range.start as usize..range.end as usize)
         );
-        assert_not_filled(&disk, &DiskKey::range(PATH, range));
+        assert_not_filled(&disk, &storage.key(PATH, Some(range)));
     }
 }
 
+/// Two storages sharing a disk cache hold different objects under one path: each reads its own.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_key_prefix_separates_objects() {
+async fn test_storages_do_not_share_entries() {
     let dir = TempDir::new().unwrap();
-    let (_op, disk, storage) = setup(&dir).await;
-    let prefixed = storage.clone().with_key_prefix("s3://bucket/");
-    prefixed
-        .read(data(), PATH, None, CacheFill::ReadWrite)
-        .await
-        .unwrap();
-    wait_for(|| disk.contains(data(), &DiskKey::whole(format!("s3://bucket/{PATH}"))));
-    assert!(!disk.contains(data(), &DiskKey::whole(PATH)));
+    let disk =
+        Arc::new(DiskCache::new(dir.path(), 100_000, [10_000, 20_000, 70_000], false).unwrap());
+    let mut reads = Vec::new();
+    for (root, content) in [("/a", "of a"), ("/b", "of b")] {
+        let op = Operator::new(Memory::default().root(root))
+            .unwrap()
+            .finish();
+        op.write(PATH, Bytes::from_static(content.as_bytes()))
+            .await
+            .unwrap();
+        let storage = DiskCachedStorage::with_disk(op, Some(disk.clone()));
+        let read = storage
+            .read(data(), PATH, None, CacheFill::ReadWrite)
+            .await
+            .unwrap();
+        wait_for(|| disk.contains(data(), &storage.key(PATH, None)));
+        reads.push((read, storage));
+    }
+    for ((read, storage), content) in reads.iter().zip(["of a", "of b"]) {
+        assert_eq!(read, content.as_bytes());
+        let cached = storage
+            .read(data(), PATH, None, CacheFill::ReadOnly)
+            .await
+            .unwrap();
+        assert_eq!(cached, content.as_bytes());
+    }
+}
+
+/// The root is part of the key. Fs operators have no name, so only the root tells apart two
+/// of them, and two built separately on the same root name an object alike, as evictions
+/// through another `DiskCachedStorage` of the same table rely on.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_key_carries_the_root() {
+    let dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let disk = Arc::new(
+        DiskCache::new(cache_dir.path(), 100_000, [10_000, 20_000, 70_000], false).unwrap(),
+    );
+    let storage_of = |sub: &str| {
+        let root = dir.path().join(sub);
+        let op = Operator::new(Fs::default().root(root.to_str().unwrap()))
+            .unwrap()
+            .finish();
+        DiskCachedStorage::with_disk(op, Some(disk.clone()))
+    };
+    let (a, same_a, b) = (storage_of("a"), storage_of("a"), storage_of("b"));
+    assert_eq!(a.key(PATH, None), same_a.key(PATH, None));
+    assert_eq!(a.key(PATH, Some(0..10)), same_a.key(PATH, Some(0..10)));
+    assert_ne!(a.key(PATH, None), b.key(PATH, None));
+
+    for (storage, content) in [(&a, "of a"), (&b, "of b")] {
+        let op = storage.operator();
+        op.write(PATH, Bytes::from_static(content.as_bytes()))
+            .await
+            .unwrap();
+        storage
+            .read(data(), PATH, None, CacheFill::ReadWrite)
+            .await
+            .unwrap();
+        wait_for(|| disk.contains(data(), &storage.key(PATH, None)));
+    }
+    for (storage, content) in [(&a, "of a"), (&same_a, "of a"), (&b, "of b")] {
+        let cached = storage
+            .read(data(), PATH, None, CacheFill::ReadOnly)
+            .await
+            .unwrap();
+        assert_eq!(cached, content.as_bytes());
+    }
+
+    // Evicted through one storage, gone for the other on the same root, kept for the rest.
+    same_a.evict_objects(&[PATH.to_string()]).await.unwrap();
+    assert!(!disk.contains(data(), &a.key(PATH, None)));
+    assert!(disk.contains(data(), &b.key(PATH, None)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -137,7 +204,7 @@ async fn test_read_units_mixes_disk_and_storage() {
         .read(data(), PATH, Some(100..300), CacheFill::ReadWrite)
         .await
         .unwrap();
-    wait_for(|| disk.contains(data(), &DiskKey::range(PATH, 100..300)));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, Some(100..300))));
 
     let read = storage
         .read_units(data(), PATH, &units, CacheFill::ReadWrite, &settings)
@@ -151,7 +218,7 @@ async fn test_read_units_mixes_disk_and_storage() {
     }
     // Each unit is its own entry, whatever the merged reads were.
     for (_, range) in &units {
-        wait_for(|| disk.contains(data(), &DiskKey::range(PATH, range.clone())));
+        wait_for(|| disk.contains(data(), &storage.key(PATH, Some(range.clone()))));
     }
 
     // All on disk now.
@@ -184,7 +251,8 @@ async fn test_read_units_without_disk() {
         assert!(read.cached.is_empty());
         assert_eq!(read.unit(1), Some(object().slice(2_000..2_100)));
     }
-    assert_not_filled(&disk, &DiskKey::range(PATH, 0..100));
+    let storage = DiskCachedStorage::with_disk(op, Some(disk.clone()));
+    assert_not_filled(&disk, &storage.key(PATH, Some(0..100)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -198,7 +266,7 @@ async fn test_disabled_kind_reads_storage() {
         .await
         .unwrap();
     assert_eq!(bytes, object().slice(0..8));
-    assert_not_filled(&disk, &DiskKey::range(PATH, 0..8));
+    assert_not_filled(&disk, &storage.key(PATH, Some(0..8)));
 }
 
 /// Concurrent misses of one unit read storage once and share the bytes.
@@ -225,7 +293,7 @@ async fn test_concurrent_misses_read_storage_once() {
     .await;
     assert!(results.iter().all(|b| *b == object().slice(0..100)));
     assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
-    wait_for(|| disk.contains(data(), &DiskKey::range(PATH, 0..100)));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, Some(0..100))));
 }
 
 /// Concurrent misses of the same units of an object, as scans of the same columns at once make
@@ -266,7 +334,7 @@ async fn test_concurrent_unit_misses_read_storage_once() {
     );
     // One merged read of both units.
     assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
-    wait_for(|| disk.contains(data(), &DiskKey::range(PATH, 200..300)));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, Some(200..300))));
 }
 
 /// A failed storage read is returned to every caller sharing it and fills nothing.
@@ -292,7 +360,7 @@ async fn test_storage_error_is_shared_and_not_cached() {
     .await;
     assert!(results.iter().all(|r| r.is_err()));
     assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_not_filled(&disk, &DiskKey::range("missing", 0..10));
+    assert_not_filled(&disk, &storage.key("missing", Some(0..10)));
     // The next miss reads storage again.
     assert!(
         storage
@@ -308,7 +376,7 @@ async fn test_storage_error_is_shared_and_not_cached() {
 async fn test_damaged_entry_falls_back_to_storage_and_refills() {
     let dir = TempDir::new().unwrap();
     let (_op, disk, storage) = setup(&dir).await;
-    let key = DiskKey::range(PATH, 0..50);
+    let key = storage.key(PATH, Some(0..50));
     storage
         .read(data(), PATH, Some(0..50), CacheFill::ReadWrite)
         .await
@@ -340,7 +408,7 @@ async fn test_read_ranges_are_units() {
     for range in ranges {
         let expected = object().slice(range.start as usize..range.end as usize);
         assert_eq!(read[&range], expected);
-        wait_for(|| disk.contains(data(), &DiskKey::range(PATH, range.clone())));
+        wait_for(|| disk.contains(data(), &storage.key(PATH, Some(range.clone()))));
     }
 }
 
@@ -417,8 +485,13 @@ impl<A: opendal::raw::Access> opendal::raw::LayeredAccess for Counting<A> {
 async fn test_eviction_after_rewrite_reads_the_new_bytes() {
     let dir = TempDir::new().unwrap();
     let (op, disk, storage) = setup(&dir).await;
-    let prefixed = storage.clone().with_key_prefix("root/");
-    for storage in [&storage, &prefixed] {
+    // Another storage holding an object at the same path, behind the same disk cache.
+    let other_op = Operator::new(Memory::default().root("/other"))
+        .unwrap()
+        .finish();
+    other_op.write(PATH, object()).await.unwrap();
+    let other = DiskCachedStorage::with_disk(other_op, Some(disk.clone()));
+    for storage in [&storage, &other] {
         storage
             .read(data(), PATH, None, CacheFill::ReadWrite)
             .await
@@ -428,8 +501,8 @@ async fn test_eviction_after_rewrite_reads_the_new_bytes() {
             .await
             .unwrap();
     }
-    wait_for(|| disk.contains(data(), &DiskKey::range(format!("root/{PATH}"), 0..10)));
-    wait_for(|| disk.contains(data(), &DiskKey::range(PATH, 0..10)));
+    wait_for(|| disk.contains(data(), &other.key(PATH, Some(0..10))));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, Some(0..10))));
 
     let rewritten = Bytes::from(vec![9u8; 3_000]);
     op.write(PATH, rewritten.clone()).await.unwrap();
@@ -450,10 +523,10 @@ async fn test_eviction_after_rewrite_reads_the_new_bytes() {
             .unwrap();
         assert_eq!(bytes, expected);
     }
-    // The prefixed object is another object; it is dropped through its own storage.
-    assert!(disk.contains(data(), &DiskKey::range(format!("root/{PATH}"), 0..10)));
-    prefixed.evict_objects(&[PATH.to_string()]).await.unwrap();
-    assert!(!disk.contains(data(), &DiskKey::range(format!("root/{PATH}"), 0..10)));
+    // The object of the other storage is another object; it is dropped through its own storage.
+    assert!(disk.contains(data(), &other.key(PATH, Some(0..10))));
+    other.evict_objects(&[PATH.to_string()]).await.unwrap();
+    assert!(!disk.contains(data(), &other.key(PATH, Some(0..10))));
 }
 
 /// A reader cancelled while its storage read is in flight does not take the others down: a
@@ -491,7 +564,7 @@ async fn test_cancelled_reader_hands_the_load_over() {
     first.abort();
     assert_eq!(second.await.unwrap().unwrap(), object().slice(0..10));
     assert!(reads.load(std::sync::atomic::Ordering::Relaxed) <= 2);
-    wait_for(|| disk.contains(data(), &DiskKey::range(PATH, 0..10)));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, Some(0..10))));
 }
 
 /// Bypassing reads, as those of maintenance statements (`CachePolicy::MAINTENANCE`), whole
@@ -501,7 +574,8 @@ async fn test_cancelled_reader_hands_the_load_over() {
 async fn test_bypass_reads_neither_look_up_nor_fill_the_disk_cache() {
     let dir = TempDir::new().unwrap();
     let (_op, disk, storage) = setup(&dir).await;
-    let key = DiskKey::range(PATH, 0..10);
+    let key = storage.key(PATH, Some(0..10));
+    let unit_key = storage.key(PATH, Some(20..30));
     let bypass = |storage: DiskCachedStorage| async move {
         let range = storage
             .read(data(), PATH, Some(0..10), CacheFill::Bypass)
@@ -530,7 +604,7 @@ async fn test_bypass_reads_neither_look_up_nor_fill_the_disk_cache() {
     );
     wait_for(|| disk.stats().queued_bytes == 0);
     assert!(!disk.contains(data(), &key));
-    assert!(!disk.contains(data(), &DiskKey::range(PATH, 20..30)));
+    assert!(!disk.contains(data(), &unit_key));
 
     storage
         .read(data(), PATH, Some(0..10), CacheFill::ReadWrite)
@@ -547,7 +621,7 @@ async fn test_bypass_reads_neither_look_up_nor_fill_the_disk_cache() {
     let before = accesses();
     bypass(storage).await;
     assert_eq!(accesses(), before);
-    assert!(!disk.contains(data(), &DiskKey::range(PATH, 20..30)));
+    assert!(!disk.contains(data(), &unit_key));
 }
 
 /// A memory operator holding `object()` at `PATH`, counting and delaying its reads, behind a
@@ -638,7 +712,7 @@ async fn test_unit_read_error_is_shared_and_not_cached() {
         futures::future::join_all((0..8).map(|_| read_units(&storage, "missing", &UNITS))).await;
     assert!(results.iter().all(|r| r.is_err()));
     assert_eq!(reads_of(&reads), 1);
-    assert_not_filled(&disk, &DiskKey::range("missing", 0..100));
+    assert_not_filled(&disk, &storage.key("missing", Some(0..100)));
     assert!(read_units(&storage, "missing", &UNITS).await.is_err());
     assert_eq!(reads_of(&reads), 2);
 }
@@ -659,7 +733,7 @@ async fn test_cancelled_unit_reader_hands_the_read_over() {
         object().slice(200..300)
     ]);
     assert!(reads_of(&reads) <= 2);
-    wait_for(|| disk.contains(data(), &DiskKey::range(PATH, 200..300)));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, Some(200..300))));
 }
 
 /// Many readers of the units of a few objects at once, as the scans of one query and of
@@ -695,7 +769,7 @@ async fn test_concurrent_readers_of_many_objects_read_each_once() {
     wait_for(|| {
         paths
             .iter()
-            .all(|p| disk.contains(data(), &DiskKey::range(p.as_str(), 200..300)))
+            .all(|p| disk.contains(data(), &storage.key(p.as_str(), Some(200..300))))
     });
     for path in &paths {
         assert_eq!(read_units(&storage, path, &UNITS).await.unwrap(), expected);
@@ -807,11 +881,10 @@ async fn test_bypass_and_filling_reads_at_once_keep_their_own_fill() {
     );
 }
 
-/// Two storages sharing the disk cache under different key prefixes read different objects at
-/// one relative path: their concurrent unit reads do not share bytes, and a rewrite of one is
-/// seen by the reads after it, prefix included.
+/// Two storages sharing the disk cache read different objects at one relative path: their
+/// concurrent unit reads do not share bytes, and a rewrite of one is seen by the reads after it.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_unit_reads_of_prefixed_storages_are_their_own() {
+async fn test_unit_reads_of_storages_are_their_own() {
     let dir = TempDir::new().unwrap();
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let disk =
@@ -820,15 +893,14 @@ async fn test_unit_reads_of_prefixed_storages_are_their_own() {
         let reads = reads.clone();
         let disk = disk.clone();
         async move {
-            let op = Operator::new(Memory::default())
+            let op = Operator::new(Memory::default().root(&format!("/tenant_{value}")))
                 .unwrap()
                 .finish()
                 .layer(CountingLayer(reads));
             op.write(PATH, Bytes::from(vec![value; 3_000]))
                 .await
                 .unwrap();
-            let storage = DiskCachedStorage::with_disk(op.clone(), Some(disk))
-                .with_key_prefix(format!("tenant_{value}/"));
+            let storage = DiskCachedStorage::with_disk(op.clone(), Some(disk));
             (op, storage)
         }
     };
@@ -902,7 +974,7 @@ async fn test_leading_slashes_name_the_same_object() {
         .read(data(), &slashed, Some(0..100), CacheFill::ReadWrite)
         .await
         .unwrap();
-    wait_for(|| disk.contains(data(), &DiskKey::range(PATH, 0..100)));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, Some(0..100))));
     let bytes = storage
         .read(data(), PATH, Some(0..100), CacheFill::ReadWrite)
         .await
@@ -910,7 +982,7 @@ async fn test_leading_slashes_name_the_same_object() {
     assert_eq!(bytes, object().slice(0..100));
     assert_eq!(reads_of(&reads), 1);
     storage.evict_objects(&[format!("//{PATH}")]).await.unwrap();
-    assert!(!disk.contains(data(), &DiskKey::range(PATH, 0..100)));
+    assert!(!disk.contains(data(), &storage.key(PATH, Some(0..100))));
 }
 
 /// `evict_objects` drops the units of every object it is given, and does nothing without a
@@ -923,12 +995,12 @@ async fn test_evict_objects_drops_the_units() {
         .read(data(), PATH, Some(0..100), CacheFill::ReadWrite)
         .await
         .unwrap();
-    wait_for(|| disk.contains(data(), &DiskKey::range(PATH, 0..100)));
+    wait_for(|| disk.contains(data(), &storage.key(PATH, Some(0..100))));
     storage
         .evict_objects(&[PATH.to_string(), "1/2/_b/none.parquet".to_string()])
         .await
         .unwrap();
-    assert!(!disk.contains(data(), &DiskKey::range(PATH, 0..100)));
+    assert!(!disk.contains(data(), &storage.key(PATH, Some(0..100))));
     assert_eq!(disk.kind_usage(data()), (0, 0));
     let without = DiskCachedStorage::with_disk(storage.operator().clone(), None);
     without.evict_objects(&[PATH.to_string()]).await.unwrap();

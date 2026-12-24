@@ -28,7 +28,6 @@ use databend_common_exception::Result;
 use databend_common_expression::AggrState;
 use databend_common_expression::AggrStateType;
 use databend_common_expression::ColumnView;
-use databend_common_expression::ScalarRef;
 use databend_common_expression::StateSerdeItem;
 use databend_common_expression::types::AnyNumberType;
 use databend_common_expression::types::AnyType;
@@ -58,14 +57,13 @@ use super::AggregateRegistration;
 use super::adaptors::*;
 use super::min_max_any::TYPE_MAX;
 use super::min_max_any::TYPE_MIN;
-use super::serialized_scalar_at;
 
 struct ArgMinMaxBuilder;
 
 impl ArgMinMaxBuilder {
     fn register(registry: &mut AggregateRegistry) {
         NameRoute::new(
-            &["arg_min"],
+            &["arg_min", "min_by"],
             ArgMinMaxBuilder::arg_min_max_arguments(),
             ArgMinMaxBuilder::ARG_MIN_METADATA,
             NullInput::Filter,
@@ -78,7 +76,7 @@ impl ArgMinMaxBuilder {
         .then(DistinctAliasRoute::multi_arg(Self::create::<TYPE_MIN>))
         .register(registry);
         NameRoute::new(
-            &["arg_max"],
+            &["arg_max", "max_by"],
             ArgMinMaxBuilder::arg_min_max_arguments(),
             ArgMinMaxBuilder::ARG_MAX_METADATA,
             NullInput::Filter,
@@ -604,20 +602,18 @@ where
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
-        input.try_for_each_state::<ArgMinMaxState<A, V, CMP_TYPE>>(|state, row| {
-            let ScalarRef::Boolean(flag) = serialized_scalar_at(input.state, row, 0) else {
-                unreachable!()
-            };
-            if !flag {
-                return Ok(());
-            }
-            let value = serialized_scalar_at(input.state, row, 1);
-            let arg = serialized_scalar_at(input.state, row, 2);
-            let value = V::try_downcast_scalar(&value)?;
-            let arg = A::try_downcast_scalar(&arg)?;
-            state.add(value, arg);
-            Ok(())
-        })
+        let flag_filter = combined_serialized_flag_filter(input.state, input.filter, 0);
+        try_merge_serialized_pair::<ArgMinMaxState<A, V, CMP_TYPE>, V, A>(
+            input.states,
+            input.state,
+            flag_filter.as_ref(),
+            1,
+            2,
+            |state, value, arg| {
+                state.add(value, arg);
+                Ok(())
+            },
+        )
     }
 
     fn merge_states(&self, input: MergeStatesInput<'_>) -> Result<()> {

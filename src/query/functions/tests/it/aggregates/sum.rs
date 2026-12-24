@@ -1,6 +1,7 @@
 use std::io::Write;
 
 use databend_common_column::types::months_days_micros;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
@@ -1202,40 +1203,83 @@ fn test_v2_merge_rejects_unrecoverable_legacy_state() -> Result<()> {
     Ok(())
 }
 
-/// Intervals keep months, days and microseconds as separate components, so
-/// accumulating must add them component-wise rather than folding through
-/// `total_micros` (which would normalise a month to 30 days). Merging peer
-/// states does collapse to a microsecond total, and the two paths are
-/// deliberately asymmetric; this pins both.
+/// Intervals keep months, days and microseconds as separate components, so both
+/// accumulating rows and merging peer states add them component-wise rather than
+/// folding through `total_micros` (which would normalise a month to 30 days).
+/// A negative total must survive a merge without gaining `-1 month -1 day`.
 #[test]
 fn test_v2_sum_interval_accumulates_component_wise() -> Result<()> {
-    let entries = [IntervalType::from_data(vec![
-        months_days_micros::new(1, 2, 3),
-        months_days_micros::new(0, 3, 4),
-        months_days_micros::new(2, 0, 5),
-        months_days_micros::new(0, 1, 6),
-    ])
-    .into()];
+    const HOUR: i64 = 3_600_000_000;
+    for (values, expected) in [
+        (
+            vec![
+                months_days_micros::new(1, 2, 3),
+                months_days_micros::new(0, 3, 4),
+                months_days_micros::new(2, 0, 5),
+                months_days_micros::new(0, 1, 6),
+            ],
+            (3, 6, 18),
+        ),
+        (vec![months_days_micros::new(0, 0, -HOUR)], (0, 0, -HOUR)),
+        (
+            vec![
+                months_days_micros::new(0, 0, -HOUR),
+                months_days_micros::new(-1, 2, HOUR / 2),
+                months_days_micros::new(0, -3, -HOUR),
+            ],
+            (-1, -1, -3 * HOUR / 2),
+        ),
+    ] {
+        let num_rows = values.len();
+        let entries = [IntervalType::from_data(values).into()];
+        // Without and with a round trip through serialization, which merges peer
+        // states.
+        for with_merge in [false, true] {
+            let (column, _) = eval_v2_aggr("sum", &entries, num_rows, with_merge)?;
+            let ScalarRef::Interval(total) = (unsafe { column.index_unchecked(0) }) else {
+                panic!("sum(interval) should return an interval");
+            };
+            assert_eq!(
+                (total.months(), total.days(), total.microseconds()),
+                expected,
+                "with_merge = {with_merge}"
+            );
+        }
+    }
+    Ok(())
+}
 
-    // Direct accumulation keeps the components separate: 3 months, 6 days, 18us.
-    let (column, _) = eval_v2_aggr("sum", &entries, 4, false)?;
-    let ScalarRef::Interval(total) = (unsafe { column.index_unchecked(0) }) else {
-        panic!("sum(interval) should return an interval");
-    };
-    assert_eq!(
-        (total.months(), total.days(), total.microseconds()),
-        (3, 6, 18),
-        "interval sum must not be collapsed into microseconds"
-    );
+/// A component that leaves its range is an error, whether rows or peer states are
+/// added.
+#[test]
+fn test_v2_sum_interval_overflow() -> Result<()> {
+    for values in [
+        vec![
+            months_days_micros::new(0, 0, i64::MAX),
+            months_days_micros::new(0, 0, 1),
+        ],
+        vec![
+            months_days_micros::new(0, i32::MIN, 0),
+            months_days_micros::new(0, -1, 0),
+        ],
+        vec![
+            months_days_micros::new(i32::MAX, 0, 0),
+            months_days_micros::new(1, 0, 0),
+        ],
+    ] {
+        let num_rows = values.len();
+        let entries = [IntervalType::from_data(values).into()];
+        let error = eval_v2_aggr("sum", &entries, num_rows, false).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::OVERFLOW);
+    }
 
-    // Round-tripping through serialization merges peer states, which folds the
-    // components into a single microsecond total.
-    let (column, _) = eval_v2_aggr("sum", &entries, 4, true)?;
-    let ScalarRef::Interval(merged) = (unsafe { column.index_unchecked(0) }) else {
-        panic!("sum(interval) should return an interval");
-    };
-    let expected_micros = (3 * 30 + 6) * months_days_micros::MICROS_PER_DAY + 18;
-    assert_eq!(merged.total_micros(), expected_micros);
+    // Each state fits on its own, and only the merge of the two overflows.
+    let half = [IntervalType::from_data(vec![months_days_micros::new(0, 0, i64::MAX)]).into()];
+    let state = eval_v2_aggr("sum_state", &half, 1, false)?;
+    let state_scalar = unsafe { state.0.index_unchecked(0) }.to_owned();
+    let const_state = BlockEntry::new_const_column(state.1.clone(), state_scalar, 2);
+    let error = eval_v2_state_merge_entry("sum_merge", &[], &state.1, const_state).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::OVERFLOW);
     Ok(())
 }
 

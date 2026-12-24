@@ -26,9 +26,14 @@ use super::algorithm::HyperDp;
 use super::algorithm::JoinEdgeRef;
 use super::algorithm::JoinNode;
 use super::algorithm::JoinOrderModel;
+use crate::ColumnSet;
 use crate::IndexType;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
+use crate::optimizer::cost::row_width::BASE_ROW_BYTES;
+use crate::optimizer::cost::row_width::combine_join_rows;
+use crate::optimizer::cost::row_width::estimate_row_width;
+use crate::optimizer::cost::row_width::summarize_s_expr;
 use crate::optimizer::ir::RelExpr;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::SExprVisitor;
@@ -55,23 +60,62 @@ pub struct DPhpyOptimizer {
     table_index_map: HashMap<IndexType, RelationId>,
     // non-equi conditions
     filters: HashSet<Filter>,
+    // Top-down projected columns required above the current join cluster.
+    required_columns: Option<ColumnSet>,
+}
+
+#[derive(Clone)]
+struct DPhypNodeState {
+    s_expr: SExpr,
+    /// Per-relation excess projected row bytes beyond `BASE_ROW_BYTES` (`(row_bytes - 512).max(0)`).
+    /// Summing narrow (`<= 512 B`) base relations stays `0.0`, keeping standard multi-way star/snowflake
+    /// join plans (e.g. TPC-H / TPC-DS) identical while scaling wide VARIANT / wide-schema relations.
+    wide_excess_bytes: f64,
+    base_rows: Option<f64>,
+    stat_info: Arc<StatInfo>,
+}
+
+struct BaseRelationCostMeta {
+    wide_excess_bytes: f64,
+    base_rows: Option<f64>,
+    stat_info: Arc<StatInfo>,
 }
 
 struct DPhypJoinOrderModel<'a> {
     join_relations: &'a [JoinRelation],
+    relation_meta: Vec<BaseRelationCostMeta>,
     join_conditions: &'a [JoinEquiCondition],
+    join_key_columns: ColumnSet,
     stat_context: &'a StatContext,
 }
 
 impl DPhypJoinOrderModel<'_> {
-    fn join_s_expr(
-        &self,
-        left: &JoinNode<SExpr>,
-        right: &JoinNode<SExpr>,
-        edge_refs: &[JoinEdgeRef],
-    ) -> SExpr {
-        let left_expr = left.state().clone();
-        let right_expr = right.state().clone();
+    fn effective_node_rows(node: &JoinNode<DPhypNodeState>) -> f64 {
+        let est = node.cardinality().max(0.0);
+        let state = node.state();
+        if est == 0.0
+            && state.stat_info.statistics.precise_cardinality.is_none()
+            && let Some(b) = state.base_rows.filter(|&v| v > 0.0)
+        {
+            return (b * 0.01).max(1.0);
+        }
+        est
+    }
+
+    #[inline]
+    fn node_width_factor(wide_excess_bytes: f64) -> f64 {
+        if !wide_excess_bytes.is_finite() || wide_excess_bytes <= 0.0 {
+            1.0
+        } else {
+            1.0 + wide_excess_bytes / BASE_ROW_BYTES
+        }
+    }
+
+    fn node_build_weight(node: &JoinNode<DPhypNodeState>) -> f64 {
+        Self::effective_node_rows(node) * Self::node_width_factor(node.state().wide_excess_bytes)
+    }
+
+    fn join_operator(&self, edge_refs: &[JoinEdgeRef]) -> Join {
         let mut conditions = Vec::with_capacity(edge_refs.len());
 
         for edge_ref in edge_refs {
@@ -87,37 +131,33 @@ impl DPhypJoinOrderModel<'_> {
         } else {
             JoinType::Inner
         };
-        let rel_op = RelOperator::Join(Join {
+        Join {
             equi_conditions: conditions,
             non_equi_conditions: vec![],
             join_type,
             marker_index: None,
             from_correlated_subquery: false,
+            mark_nulls_from_key: false,
             is_lateral: false,
             single_to_inner: None,
             build_side_cache_info: None,
             spatial_join: None,
             runtime_filters: vec![],
-        });
-
-        SExpr::create(
-            Arc::new(rel_op),
-            vec![Arc::new(left_expr), Arc::new(right_expr)],
-            None,
-            None,
-            None,
-        )
+        }
     }
 }
 
 impl JoinOrderModel for DPhypJoinOrderModel<'_> {
-    type NodeState = SExpr;
+    type NodeState = DPhypNodeState;
 
     fn base_node(&self, relation: RelationId) -> Result<(f64, Self::NodeState)> {
-        Ok((
-            self.join_relations[relation].cardinality(self.stat_context)?,
-            self.join_relations[relation].s_expr(),
-        ))
+        let meta = &self.relation_meta[relation];
+        Ok((meta.stat_info.cardinality, DPhypNodeState {
+            s_expr: self.join_relations[relation].s_expr(),
+            wide_excess_bytes: meta.wide_excess_bytes,
+            base_rows: meta.base_rows,
+            stat_info: meta.stat_info.clone(),
+        }))
     }
 
     fn join_node(
@@ -126,11 +166,29 @@ impl JoinOrderModel for DPhypJoinOrderModel<'_> {
         right: &JoinNode<Self::NodeState>,
         edge_refs: &[JoinEdgeRef],
     ) -> Result<(f64, Self::NodeState)> {
-        let s_expr = self.join_s_expr(left, right, edge_refs);
-        let cardinality = RelExpr::with_s_expr(&s_expr)
-            .derive_cardinality(self.stat_context)
-            .map(|stat| stat.cardinality)?;
-        Ok((cardinality, s_expr))
+        let join = self.join_operator(edge_refs);
+        let stat_info = join.derive_join_stats(
+            left.state().stat_info.clone(),
+            right.state().stat_info.clone(),
+            self.stat_context,
+            Some(&self.join_key_columns),
+        )?;
+        let base_rows = combine_join_rows(
+            join.join_type,
+            left.state().base_rows,
+            right.state().base_rows,
+        );
+        let s_expr = SExpr::create_binary(
+            RelOperator::Join(join),
+            Arc::new(left.state().s_expr.clone()),
+            Arc::new(right.state().s_expr.clone()),
+        );
+        Ok((stat_info.cardinality, DPhypNodeState {
+            s_expr,
+            wide_excess_bytes: left.state().wide_excess_bytes + right.state().wide_excess_bytes,
+            base_rows,
+            stat_info,
+        }))
     }
 
     fn join_cost(
@@ -143,28 +201,60 @@ impl JoinOrderModel for DPhypJoinOrderModel<'_> {
         if edge_refs.is_empty() {
             Ok(left.cardinality() * right.cardinality())
         } else {
-            Ok(cardinality + left.cost() + right.cost())
+            let out_wide_excess = left.state().wide_excess_bytes + right.state().wide_excess_bytes;
+            Ok(cardinality * Self::node_width_factor(out_wide_excess) + left.cost() + right.cost())
         }
+    }
+
+    fn should_flip_join_inputs(
+        &self,
+        left: &JoinNode<Self::NodeState>,
+        right: &JoinNode<Self::NodeState>,
+    ) -> bool {
+        Self::node_build_weight(left) < Self::node_build_weight(right)
     }
 }
 
 impl DPhpyOptimizer {
     pub fn new(opt_ctx: Arc<OptimizerContext>) -> Self {
+        let required_columns = opt_ctx.get_output_columns();
+        Self::new_with_required_columns(opt_ctx, required_columns)
+    }
+
+    fn new_with_required_columns(
+        opt_ctx: Arc<OptimizerContext>,
+        required_columns: Option<ColumnSet>,
+    ) -> Self {
         Self {
             opt_ctx,
             join_relations: vec![],
             table_index_map: Default::default(),
             filters: HashSet::new(),
+            required_columns,
         }
     }
 
     /// Process children of a node in parallel
     async fn new_children(&mut self, s_expr: &SExpr) -> Result<SExpr> {
+        let (left_req, right_req) = if matches!(s_expr.plan(), RelOperator::Sequence(_)) {
+            (None, self.required_columns.clone())
+        } else {
+            let child_req = self.required_columns.as_ref().map(|req| {
+                s_expr
+                    .plan()
+                    .derive_children_required_columns(s_expr.children.len(), req)
+            });
+            (
+                child_req.as_ref().and_then(|v| v.first()).cloned(),
+                child_req.as_ref().and_then(|v| v.get(1)).cloned(),
+            )
+        };
+
         // Parallel process children: start a new dphyp for each child.
         let left_expr = s_expr.children[0].clone();
         let opt_ctx = self.opt_ctx.clone();
         let left_res = spawn(async move {
-            let mut dphyp = DPhpyOptimizer::new(opt_ctx.clone());
+            let mut dphyp = DPhpyOptimizer::new_with_required_columns(opt_ctx.clone(), left_req);
             (
                 dphyp.optimize_async(&left_expr).await,
                 dphyp.table_index_map,
@@ -174,7 +264,7 @@ impl DPhpyOptimizer {
         let right_expr = s_expr.children[1].clone();
         let opt_ctx = self.opt_ctx.clone();
         let right_res = spawn(async move {
-            let mut dphyp = DPhpyOptimizer::new(opt_ctx.clone());
+            let mut dphyp = DPhpyOptimizer::new_with_required_columns(opt_ctx.clone(), right_req);
             (
                 dphyp.optimize_async(&right_expr).await,
                 dphyp.table_index_map,
@@ -205,7 +295,7 @@ impl DPhpyOptimizer {
 
     /// Process a subquery expression
     async fn process_subquery(&mut self, s_expr: &SExpr) -> Result<(Arc<SExpr>, bool)> {
-        let mut dphyp = DPhpyOptimizer::new(self.opt_ctx.clone());
+        let mut dphyp = DPhpyOptimizer::new_with_required_columns(self.opt_ctx.clone(), None);
         let new_s_expr = Arc::new(dphyp.optimize_async(s_expr).await?);
 
         // Merge `table_index_map` of subquery into current `table_index_map`.
@@ -342,7 +432,7 @@ impl DPhpyOptimizer {
     }
 
     async fn process_sequence_node(&mut self, s_expr: &SExpr) -> Result<(Arc<SExpr>, bool)> {
-        let mut left_dphyp = DPhpyOptimizer::new(self.opt_ctx.clone());
+        let mut left_dphyp = DPhpyOptimizer::new_with_required_columns(self.opt_ctx.clone(), None);
         let left_expr = left_dphyp.optimize_async(s_expr.left_child()).await?;
 
         let mut cte_stats = HashMap::new();
@@ -354,7 +444,10 @@ impl DPhpyOptimizer {
         let (right_child, _) =
             Self::sync_materialized_cte_ref_stats(s_expr.right_child(), &cte_stats)?;
 
-        let mut right_dphyp = DPhpyOptimizer::new(self.opt_ctx.clone());
+        let mut right_dphyp = DPhpyOptimizer::new_with_required_columns(
+            self.opt_ctx.clone(),
+            self.required_columns.clone(),
+        );
         let right_expr = right_dphyp.optimize_async(&right_child).await?;
 
         // Merge table_index_map from right child into current table_index_map
@@ -612,6 +705,15 @@ impl DPhpyOptimizer {
             )
             .await?
         } else {
+            if matches!(s_expr.plan(), RelOperator::MaterializedCTE(_)) {
+                self.required_columns = None;
+            } else if let Some(req) = self.required_columns.take() {
+                self.required_columns = s_expr
+                    .plan()
+                    .derive_children_required_columns(1, &req)
+                    .into_iter()
+                    .next();
+            }
             self.get_base_relations(s_expr.unary_child(), join_conditions, false, None, false)
                 .await?
         };
@@ -707,10 +809,52 @@ impl DPhpyOptimizer {
             return Ok(Arc::unwrap_or_clone(s_expr));
         }
 
+        let stat_context = self.opt_ctx.get_stat_context();
+        let cluster_required = self.required_columns.clone().map(|mut req| {
+            for condition in &join_conditions {
+                condition.left.collect_used_columns(&mut req);
+                condition.right.collect_used_columns(&mut req);
+            }
+            for filter in &self.filters {
+                for pred in &filter.predicates {
+                    pred.collect_used_columns(&mut req);
+                }
+            }
+            req
+        });
+        let mut relation_meta = Vec::with_capacity(self.join_relations.len());
+        for rel in &self.join_relations {
+            let rel_expr_node = rel.s_expr();
+            let rel_view = RelExpr::with_s_expr(&rel_expr_node);
+            let stat = rel_view.derive_cardinality(stat_context)?;
+            let prop = rel_view.derive_relational_prop()?;
+            let live_cols = if let Some(req) = &cluster_required {
+                let mut cols = prop.output_columns.clone();
+                cols.retain(|c| req.contains(c));
+                cols
+            } else {
+                prop.output_columns.clone()
+            };
+            let sum = summarize_s_expr(&rel_expr_node);
+            let width = estimate_row_width(&live_cols, Some(&stat), &sum);
+            relation_meta.push(BaseRelationCostMeta {
+                wide_excess_bytes: (width.row_bytes - BASE_ROW_BYTES).max(0.0),
+                base_rows: sum.base_rows,
+                stat_info: stat,
+            });
+        }
+
+        let mut join_key_columns = ColumnSet::new();
+        for condition in &join_conditions {
+            condition.left.collect_used_columns(&mut join_key_columns);
+            condition.right.collect_used_columns(&mut join_key_columns);
+        }
         let model = DPhypJoinOrderModel {
             join_relations: &self.join_relations,
+            relation_meta,
             join_conditions: &join_conditions,
-            stat_context: self.opt_ctx.get_stat_context(),
+            join_key_columns,
+            stat_context,
         };
         let mut hyper_dp = HyperDp::new(self.join_relations.len(), &model);
 
@@ -719,8 +863,8 @@ impl DPhpyOptimizer {
             return Ok(Arc::unwrap_or_clone(s_expr));
         }
 
-        if let Some(join_expr) = hyper_dp.find_best_order()? {
-            let join_expr = self.apply_filters(&join_expr)?;
+        if let Some(join_state) = hyper_dp.find_best_order()? {
+            let join_expr = self.apply_filters(&join_state.s_expr)?;
             let new_s_expr = Self::replace_join_expr(&join_expr, &s_expr)?;
             self.opt_ctx.set_flag("dphyp_optimized", true);
             Ok(new_s_expr)

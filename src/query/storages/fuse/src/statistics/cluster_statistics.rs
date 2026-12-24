@@ -236,6 +236,18 @@ impl ClusterStatsGenerator {
         matches!(self.layout, ClusterStatsLayout::Hilbert)
     }
 
+    pub fn stats_keys(&self) -> &[ClusterStatsKey] {
+        &self.stats_keys
+    }
+
+    pub fn matches_origin_cluster_key(&self, origin_stats: Option<&ClusterStatistics>) -> bool {
+        origin_stats.is_some_and(|s| s.cluster_key_id == self.cluster_key_id)
+    }
+
+    pub fn block_thresholds(&self) -> BlockThresholds {
+        self.block_thresholds
+    }
+
     /// Physical offsets of the two evaluated Hilbert dimensions.
     pub fn hilbert_dimension_offsets(&self) -> Result<[usize; HILBERT_CLUSTER_DIMENSIONS]> {
         if !self.is_hilbert() {
@@ -486,6 +498,18 @@ fn cache_column_min_max(
     }
 }
 
+/// The recluster level of a block under the current cluster key: statistics of another
+/// cluster key, or none, count as level 0, as recluster normalizes them.
+pub fn effective_cluster_level(
+    stats: Option<&ClusterStatistics>,
+    cluster_key_id: Option<u32>,
+) -> i32 {
+    match (stats, cluster_key_id) {
+        (Some(stats), Some(id)) if stats.cluster_key_id == id => stats.level,
+        _ => 0,
+    }
+}
+
 pub fn sort_by_cluster_stats(
     v1: Option<&ClusterStatistics>,
     v2: Option<&ClusterStatistics>,
@@ -682,9 +706,9 @@ pub(crate) fn calculate_block_depths(
 
 #[derive(Clone)]
 pub(crate) struct PreparedClusterKeyExpr {
-    expr: Expr<usize>,
-    data_type: DataType,
-    column_refs: Vec<(usize, DataType, Vec<ColumnId>)>,
+    pub(crate) expr: Expr<usize>,
+    pub(crate) data_type: DataType,
+    pub(crate) column_refs: Vec<(usize, DataType, Vec<ColumnId>)>,
 }
 
 pub(crate) fn prepare_cluster_key_exprs(
@@ -713,7 +737,11 @@ pub(crate) fn prepare_cluster_key_exprs(
 
 /// Reconstruct cluster min/max stats from the column stats of `row_count`
 /// rows and prepared key domains.
+///
+/// `func_ctx` must be the session's context: writes evaluate the cluster keys with it, so
+/// a key such as `to_date(ts)` would get other bounds in another time zone.
 pub(crate) fn get_min_max_stats(
+    func_ctx: &FunctionContext,
     prepared_exprs: &[PreparedClusterKeyExpr],
     col_stats: &StatisticsOfColumns,
     row_count: u64,
@@ -725,7 +753,6 @@ pub(crate) fn get_min_max_stats(
         return (v.min().clone(), v.max().clone());
     }
 
-    let func_ctx = FunctionContext::default();
     let mut mins = Vec::with_capacity(prepared_exprs.len());
     let mut maxs = Vec::with_capacity(prepared_exprs.len());
     for prepared_expr in prepared_exprs {
@@ -745,7 +772,7 @@ pub(crate) fn get_min_max_stats(
         let (_, domain_opt) = ConstantFolder::fold_with_domain(
             Cow::Borrowed(&prepared_expr.expr),
             &input_domains,
-            &func_ctx,
+            func_ctx,
             &BUILTIN_FUNCTIONS,
         );
         let domain = domain_opt.unwrap_or_else(|| Domain::full(&prepared_expr.data_type));
@@ -763,18 +790,20 @@ pub(crate) fn get_min_max_stats(
 
 /// Rebuild ClusterStatistics from column stats.
 pub(crate) fn cluster_stats_from_col_stats(
+    func_ctx: &FunctionContext,
     prepared_exprs: &[PreparedClusterKeyExpr],
     col_stats: &StatisticsOfColumns,
     row_count: u64,
     cluster_key_id: u32,
     level: i32,
 ) -> ClusterStatistics {
-    let (min, max) = get_min_max_stats(prepared_exprs, col_stats, row_count, None, None);
+    let (min, max) = get_min_max_stats(func_ctx, prepared_exprs, col_stats, row_count, None, None);
     ClusterStatistics::new(cluster_key_id, min, max, level)
 }
 
 /// Reuse a valid persisted Hilbert MBR or rebuild diagnostics bounds from column stats.
 pub(crate) fn hilbert_bounds_for_diagnostics(
+    func_ctx: &FunctionContext,
     prepared_exprs: &[PreparedClusterKeyExpr],
     col_stats: &StatisticsOfColumns,
     row_count: u64,
@@ -798,7 +827,7 @@ pub(crate) fn hilbert_bounds_for_diagnostics(
         ];
     }
 
-    let (min, max) = get_min_max_stats(prepared_exprs, col_stats, row_count, None, None);
+    let (min, max) = get_min_max_stats(func_ctx, prepared_exprs, col_stats, row_count, None, None);
     debug_assert_eq!(min.len(), HILBERT_CLUSTER_DIMENSIONS);
     debug_assert_eq!(max.len(), HILBERT_CLUSTER_DIMENSIONS);
     [
@@ -1010,7 +1039,14 @@ mod tests {
         let prepared_exprs = prepare_cluster_key_exprs(&exprs, &schema);
         let col_stats = int32_col_stats(&[(0, 1, 3), (1, 2, 5)]);
 
-        let (min, max) = get_min_max_stats(&prepared_exprs, &col_stats, 1, None, Some(0));
+        let (min, max) = get_min_max_stats(
+            &FunctionContext::default(),
+            &prepared_exprs,
+            &col_stats,
+            1,
+            None,
+            Some(0),
+        );
 
         assert_eq!(min, vec![int32_scalar(1), int32_scalar(2)]);
         assert_eq!(max, vec![int32_scalar(3), int32_scalar(5)]);
@@ -1023,7 +1059,14 @@ mod tests {
         let prepared_exprs = prepare_cluster_key_exprs(&exprs, &schema);
         let col_stats = int32_col_stats(&[(0, 10, 1)]);
 
-        let (min, max) = get_min_max_stats(&prepared_exprs, &col_stats, 1, None, Some(0));
+        let (min, max) = get_min_max_stats(
+            &FunctionContext::default(),
+            &prepared_exprs,
+            &col_stats,
+            1,
+            None,
+            Some(0),
+        );
 
         assert_eq!(min, vec![int32_scalar(i32::MIN)]);
         assert_eq!(max, vec![int32_scalar(i32::MAX)]);

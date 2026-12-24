@@ -113,7 +113,9 @@ pub fn register(registry: &mut FunctionRegistry) {
         "char_length",
         "character_length",
         "length_utf8",
+        "len",
     ]);
+    registry.register_aliases("locate", &["charindex"]);
     registry.register_aliases("substr", &[
         "substring",
         "mid",
@@ -130,6 +132,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
+        .calc_domain(|_, _| FunctionDomain::Full)
         .vectorized(vectorize_with_builder_1_arg::<StringType, StringType>(
             |val, output, _| {
                 for ch in val.chars() {
@@ -151,6 +154,7 @@ pub fn register(registry: &mut FunctionRegistry) {
         .function()
         .typed_1_arg::<StringType, StringType>()
         .passthrough_nullable()
+        .calc_domain(|_, _| FunctionDomain::Full)
         .vectorized(vectorize_with_builder_1_arg::<StringType, StringType>(
             |val, output, _| {
                 for ch in val.chars() {
@@ -1014,7 +1018,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry
         .register_passthrough_nullable_2_arg::<StringType, StringType, ArrayType<StringType>, _, _>(
             "regexp_split_to_array",
-            |_, _, _| FunctionDomain::Full,
+            |_, _, _| FunctionDomain::MayThrow,
             try_vectorize_with_row_builder_2_arg::<StringType, StringType, ArrayType<StringType>, _>(PartialEvalPolicy::EvaluateAll, |s, sep, output, _| {
                 let res = srfs::string::regexp_split_to_vec(s, sep, None);
                 for v in res.iter().flatten() {
@@ -1027,7 +1031,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry
         .register_passthrough_nullable_3_arg::<StringType, StringType, StringType, ArrayType<StringType>, _, _>(
             "regexp_split_to_array",
-            |_, _, _, _| FunctionDomain::Full,
+            |_, _, _, _| FunctionDomain::MayThrow,
             try_vectorize_with_row_builder_3_arg::<StringType, StringType, StringType, ArrayType<StringType>, _>(PartialEvalPolicy::EvaluateAll,
                 |s, sep, flag, output, _| {
                     let res = srfs::string::regexp_split_to_vec(s, sep, Some(flag));

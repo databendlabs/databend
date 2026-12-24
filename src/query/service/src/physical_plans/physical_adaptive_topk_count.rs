@@ -25,9 +25,8 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
-use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_functions::topk_count::IS_TOPK_COUNT_CANDIDATE;
 use databend_common_functions::topk_count::exact::ExactTopKCountState;
 use databend_common_functions::topk_count::exact::create_exact_topk_count_state;
@@ -369,11 +368,8 @@ impl IPhysicalPlan for CandidateInput {
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         let schema = self.input.output_schema()?;
         let field = schema.field(self.key);
-        let predicate = check_function(
-            None,
-            IS_TOPK_COUNT_CANDIDATE,
-            &[],
-            vec![
+        let predicate = local_fn!(IS_TOPK_COUNT_CANDIDATE)
+            .call(vec![
                 Expr::constant(Scalar::Binary(self.candidates.clone()), None),
                 Expr::ColumnRef(ColumnRef {
                     span: None,
@@ -381,10 +377,8 @@ impl IPhysicalPlan for CandidateInput {
                     data_type: field.data_type().clone(),
                     display_name: field.name().clone(),
                 }),
-            ],
-            &BUILTIN_FUNCTIONS,
-        )?
-        .as_remote_expr();
+            ])?
+            .as_remote_expr();
         self.input.build_pipeline(builder)?;
         builder.main_pipeline.add_transform(
             builder.filter_transform_builder::<false>(

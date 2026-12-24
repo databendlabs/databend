@@ -120,4 +120,6 @@ runs:
       env:
         BENDSQL_DSN: "databend://${{ inputs.cloud_user }}:${{ inputs.cloud_password }}@${{ inputs.cloud_gateway }}:443"
       run: |
-        echo "DROP WAREHOUSE IF EXISTS '${{ steps.prepare.outputs.warehouse }}';" | bendsql
+        for suffix in "" "-q0" "-q1" "-q2"; do
+          echo "DROP WAREHOUSE IF EXISTS '${{ steps.prepare.outputs.warehouse }}${suffix}';" | bendsql
+        done
