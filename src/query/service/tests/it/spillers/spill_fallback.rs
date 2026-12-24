@@ -19,9 +19,9 @@ use databend_common_storage::DataOperator;
 use databend_query::sessions::TableContextQueryIdentity;
 use databend_query::sessions::TableContextSettings;
 use databend_query::spillers::Location;
-use databend_query::spillers::Spiller;
 use databend_query::spillers::SpillerConfig;
 use databend_query::spillers::SpillerDiskConfig;
+use databend_query::spillers::SpillerInner;
 use databend_query::spillers::SpillerType;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::config_with_spill;
@@ -35,7 +35,7 @@ use databend_storages_common_cache::TempDirManager;
 ///   DataBlock (rows_per_block = 32 * 1024)
 ///       |
 ///       v
-///   Spiller::spill(vec![block.clone()])  -- repeated writes
+///   SpillerInner::spill(vec![block.clone()])  -- repeated writes
 ///       |
 ///       v
 ///   Local spill files on disk (quota: 32 * 1024 bytes)
@@ -72,7 +72,7 @@ async fn test_spill_fallback_to_remote_when_local_full() -> anyhow::Result<()> {
     };
 
     let operator = DataOperator::instance().spill_operator();
-    let spiller = Spiller::create(ctx.clone(), operator, spiller_config)?;
+    let spiller = SpillerInner::new(ctx.clone(), operator, spiller_config)?;
 
     // Use a stable block size that fits into the tiny quota but will exhaust it after a few rounds.
     let rows_per_block = 32 * 1024;
@@ -97,18 +97,26 @@ async fn test_spill_fallback_to_remote_when_local_full() -> anyhow::Result<()> {
             Location::Local(path) => {
                 used_local_bytes += path.size();
             }
-            Location::Remote(_) => {
-                saw_remote = true;
-                break;
-            }
+            Location::Remote(_) => saw_remote = true,
         }
         locations.push(loc);
+        if saw_remote {
+            break;
+        }
     }
     assert!(
         saw_remote,
         "should fallback to remote when local quota is exhausted (used_local_bytes={}, limit={}, first_block_bytes={}, attempts={})",
         used_local_bytes, limit, first_block_bytes, max_attempts
     );
+
+    for location in &locations {
+        let restored = spiller.read_spilled_file(location).await?;
+        assert_eq!(
+            restored.get_by_offset(0).to_column(),
+            block.get_by_offset(0).to_column()
+        );
+    }
 
     // Cleanup the temp directory for this query.
     let _ = temp_manager.drop_disk_spill_dir(&ctx.get_id());

@@ -509,9 +509,6 @@ statement ok
 INSERT INTO t_serial_probe_r VALUES (6), (7), (8)
 
 statement ok
-SET enable_experimental_new_join = 1
-
-statement ok
 SET enforce_broadcast_join = 1
 
 statement ok

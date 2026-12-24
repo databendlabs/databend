@@ -29,23 +29,11 @@ use databend_common_expression::arrow::and_validities;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
 use databend_common_sql::executor::cast_expr_to_non_null_boolean;
-use parking_lot::RwLock;
 
 use crate::physical_plans::HashJoin;
 use crate::physical_plans::PhysicalRuntimeFilter;
-use crate::physical_plans::PhysicalRuntimeFilters;
 use crate::pipelines::processors::transforms::wrap_true_validity;
 use crate::sql::plans::JoinType;
-
-pub const MARKER_KIND_TRUE: u8 = 0;
-pub const MARKER_KIND_FALSE: u8 = 1;
-pub const MARKER_KIND_NULL: u8 = 2;
-
-#[derive(Debug)]
-pub struct MarkJoinDesc {
-    // pub(crate) marker_index: Option<IndexType>,
-    pub(crate) has_null: RwLock<bool>,
-}
 
 #[derive(Debug)]
 pub struct HashJoinDesc {
@@ -58,15 +46,11 @@ pub struct HashJoinDesc {
     /// for example `a = b and c = d and e > f`, we will use `and_filters`
     /// to wrap `e > f` as a other_predicate to do next step's check.
     pub(crate) other_predicate: Option<Expr>,
-    pub(crate) marker_join_desc: MarkJoinDesc,
-    /// Whether the Join are derived from correlated subquery.
-    pub(crate) from_correlated_subquery: bool,
     /// Whether NULL keys make the marks of this mark join NULL: an uncorrelated `x IN (subquery)`.
     pub(crate) mark_nulls_from_key: bool,
     /// The condition of a mark join, three-valued: a pair whose condition is NULL makes the
     /// mark NULL unless another pair makes it true.
     pub(crate) mark_condition: Option<Expr>,
-    pub(crate) runtime_filter: RuntimeFiltersDesc,
 
     pub(crate) build_projection: BTreeSet<usize>,
     pub(crate) probe_projection: BTreeSet<usize>,
@@ -92,19 +76,6 @@ pub struct RuntimeFilterDesc {
     pub enable_bloom_runtime_filter: bool,
     pub enable_inlist_runtime_filter: bool,
     pub enable_min_max_runtime_filter: bool,
-}
-
-#[derive(Debug)]
-pub(crate) struct RuntimeFiltersDesc {
-    pub filters: Vec<RuntimeFilterDesc>,
-}
-
-impl From<&PhysicalRuntimeFilters> for RuntimeFiltersDesc {
-    fn from(runtime_filter: &PhysicalRuntimeFilters) -> Self {
-        Self {
-            filters: runtime_filter.filters.iter().map(|rf| rf.into()).collect(),
-        }
-    }
 }
 
 impl From<&PhysicalRuntimeFilter> for RuntimeFilterDesc {
@@ -178,18 +149,12 @@ impl HashJoinDesc {
             probe_keys,
             is_null_equal: join.is_null_equal.clone(),
             other_predicate,
-            marker_join_desc: MarkJoinDesc {
-                has_null: RwLock::new(false),
-                // marker_index: join.marker_index,
-            },
-            from_correlated_subquery: join.from_correlated_subquery,
             mark_nulls_from_key: join.mark_nulls_from_key,
             mark_condition: match join.join_type.is_mark_join() {
                 true => Self::join_predicate(&JoinType::RightMark, &join.non_equi_conditions)?,
                 false => None,
             },
             single_to_inner: join.single_to_inner,
-            runtime_filter: (&join.runtime_filter).into(),
             probe_to_build: join.probe_to_build.clone(),
             build_projection: join.build_projections.clone(),
             probe_projection: join.probe_projections.clone(),

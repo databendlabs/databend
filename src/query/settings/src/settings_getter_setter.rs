@@ -1313,10 +1313,6 @@ impl Settings {
         self.try_get_u64("queries_queue_retry_timeout")
     }
 
-    pub fn get_enable_experimental_new_join(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_experimental_new_join")? == 1)
-    }
-
     pub fn get_s3_storage_class(&self) -> Result<S3StorageClass> {
         let s3_storage_class_setting = self.try_get_string("experimental_s3_storage_class")?;
         S3StorageClass::from_str(&s3_storage_class_setting).map_err(|e| {

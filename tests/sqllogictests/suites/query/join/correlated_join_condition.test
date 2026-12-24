@@ -1,4 +1,3 @@
-# run-with-settings: enable_experimental_new_join=0
 # run-with-settings: max_threads=1, max_block_size=1
 # run-with-settings: max_threads=2, max_block_size=2
 

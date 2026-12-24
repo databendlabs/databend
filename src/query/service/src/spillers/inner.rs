@@ -36,11 +36,8 @@ use super::Location;
 use super::async_buffer::SpillTarget;
 use super::serialize::*;
 
-/// Spiller type, currently only supports HashJoin
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SpillerType {
-    HashJoinBuild,
-    HashJoinProbe,
     Window,
     OrderBy,
     Aggregation,
@@ -52,8 +49,6 @@ pub enum SpillerType {
 impl Display for SpillerType {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         match self {
-            SpillerType::HashJoinBuild => write!(f, "HashJoinBuild"),
-            SpillerType::HashJoinProbe => write!(f, "HashJoinProbe"),
             SpillerType::Window => write!(f, "Window"),
             SpillerType::OrderBy => write!(f, "OrderBy"),
             SpillerType::Aggregation => write!(f, "Aggregation"),

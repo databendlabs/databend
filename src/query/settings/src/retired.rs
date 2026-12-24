@@ -27,6 +27,7 @@ pub const RETIRED_SETTINGS: &[&str] = &[
     "enable_distributed_merge_into",
     "enable_distributed_recluster",
     "enable_dst_hour_fix",
+    "enable_experimental_new_join",
     "enable_geo_create_table",
     "enable_hive_parquet_predict_pushdown",
     "enable_materialized_cte",
