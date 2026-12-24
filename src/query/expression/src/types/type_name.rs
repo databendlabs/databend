@@ -127,7 +127,6 @@ pub fn resolve_type_name(type_name: &TypeName, not_null: bool) -> Result<TableDa
             let data_type = resolve_type_name(inner_type, not_null)?;
             data_type.remove_nullable()
         }
-        TypeName::StageLocation => TableDataType::StageLocation,
         TypeName::TimestampTz => TableDataType::TimestampTz,
         TypeName::TimestampNtz => TableDataType::TimestampNtz,
     };

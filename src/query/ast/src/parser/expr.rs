@@ -2403,7 +2403,6 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
         rule! { VECTOR ~ ^"(" ~ ( FLOAT ~ "," )? ~ ^#literal_u64 ~ ^")" },
         |(_, _, _, dimension, _)| TypeName::Vector(dimension),
     );
-    let ty_stage_location = value(TypeName::StageLocation, rule! { STAGE_LOCATION });
     let ty_timestamp_tz = value(
         TypeName::TimestampTz,
         rule! { TIMESTAMP ~ WITH ~ TIME ~ ZONE },
@@ -2459,7 +2458,6 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
             | #ty_geography
             | #ty_nullable
             | #ty_vector
-            | #ty_stage_location
             ) ~ #nullable? : "type name" },
         )),
         |(ty, opt_nullable)| match opt_nullable {
