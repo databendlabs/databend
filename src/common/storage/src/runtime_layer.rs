@@ -53,6 +53,7 @@ use opendal::raw::oio;
 #[derive(Clone)]
 pub struct RuntimeLayer {
     runtime: Arc<Runtime>,
+    presign_runtime: Option<Arc<Runtime>>,
 }
 
 impl Debug for RuntimeLayer {
@@ -63,7 +64,17 @@ impl Debug for RuntimeLayer {
 
 impl RuntimeLayer {
     pub fn new(runtime: Arc<Runtime>) -> Self {
-        RuntimeLayer { runtime }
+        RuntimeLayer {
+            runtime,
+            presign_runtime: None,
+        }
+    }
+
+    /// Route `presign` operations onto a dedicated non-IO runtime (such as
+    /// `GlobalQueryRuntime`) so cryptographic URL signing stays off `GlobalIORuntime`.
+    pub fn with_presign_runtime(mut self, presign_runtime: Option<Arc<Runtime>>) -> Self {
+        self.presign_runtime = presign_runtime;
+        self
     }
 }
 
@@ -74,6 +85,7 @@ impl<A: Access> Layer<A> for RuntimeLayer {
         RuntimeAccessor {
             inner: Arc::new(inner),
             runtime: self.runtime.clone(),
+            presign_runtime: self.presign_runtime.clone(),
         }
     }
 }
@@ -82,6 +94,7 @@ impl<A: Access> Layer<A> for RuntimeLayer {
 pub struct RuntimeAccessor<A> {
     inner: Arc<A>,
     runtime: Arc<Runtime>,
+    presign_runtime: Option<Arc<Runtime>>,
 }
 
 impl<A> Debug for RuntimeAccessor<A> {
@@ -199,13 +212,14 @@ impl<A: Access> LayeredAccess for RuntimeAccessor<A> {
     }
 
     async fn presign(&self, path: &str, args: OpPresign) -> Result<RpPresign> {
-        if self.runtime.is_current() {
+        let target = self.presign_runtime.as_ref().unwrap_or(&self.runtime);
+        if target.is_current() {
             return self.inner.presign(path, args).await;
         }
 
         let op = self.inner.clone();
         let path = path.to_string();
-        self.runtime
+        target
             .spawn(async move { op.presign(&path, args).await })
             .await
             .expect("join must success")
@@ -467,7 +481,7 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
+    #[derive(Clone, Debug)]
     struct ProbeAccess {
         contexts: Arc<Mutex<Vec<ExecutionContext>>>,
     }
@@ -491,6 +505,19 @@ mod tests {
             Ok((RpRead::new(), ProbeReader {
                 contexts: self.contexts.clone(),
             }))
+        }
+
+        async fn presign(&self, _path: &str, _args: OpPresign) -> Result<RpPresign> {
+            self.contexts
+                .lock()
+                .expect("contexts lock must be valid")
+                .push(ExecutionContext::current());
+
+            Ok(RpPresign::new(opendal::raw::PresignedRequest::new(
+                http::Method::GET,
+                http::Uri::from_static("https://example.com/file"),
+                http::HeaderMap::new(),
+            )))
         }
     }
 
@@ -571,6 +598,96 @@ mod tests {
                 .iter()
                 .all(|context| context.task_id != caller_context.task_id)
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_presign_routes_to_presign_runtime() -> anyhow::Result<()> {
+        let io_rt = Arc::new(Runtime::with_worker_threads(
+            1,
+            Some("runtime-layer-io".to_string()),
+        )?);
+        let query_rt = Arc::new(Runtime::with_worker_threads(
+            1,
+            Some("runtime-layer-query".to_string()),
+        )?);
+        let io_rt_id = io_rt.inner().id();
+        let query_rt_id = query_rt.inner().id();
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let accessor = RuntimeLayer::new(io_rt.clone())
+            .with_presign_runtime(Some(query_rt.clone()))
+            .layer(ProbeAccess {
+                contexts: contexts.clone(),
+            });
+
+        // 1. Calling presign from query_rt runs inline on query_rt (no bounce to io_rt).
+        let accessor_q = accessor.clone();
+        let query_caller = query_rt
+            .spawn(async move {
+                let caller = ExecutionContext::current();
+                Access::presign(
+                    &accessor_q,
+                    "file",
+                    OpPresign::new(OpRead::new(), std::time::Duration::from_secs(60)),
+                )
+                .await?;
+                Ok::<_, opendal::Error>(caller)
+            })
+            .await??;
+
+        // 2. Calling presign from io_rt offloads to query_rt.
+        let accessor_io = accessor.clone();
+        let io_caller = io_rt
+            .spawn(async move {
+                let caller = ExecutionContext::current();
+                Access::presign(
+                    &accessor_io,
+                    "file",
+                    OpPresign::new(OpRead::new(), std::time::Duration::from_secs(60)),
+                )
+                .await?;
+                Ok::<_, opendal::Error>(caller)
+            })
+            .await??;
+
+        // 3. Regular read on the same accessor still routes to io_rt.
+        let accessor_read = accessor.clone();
+        query_rt
+            .spawn(async move {
+                let (_, mut reader) = Access::read(&accessor_read, "file", OpRead::new()).await?;
+                oio::Read::read(&mut reader).await?;
+                Ok::<_, opendal::Error>(())
+            })
+            .await??;
+
+        {
+            let recorded = contexts.lock().expect("contexts lock must be valid");
+            assert_eq!(recorded.len(), 4);
+            assert_eq!(recorded[0], query_caller);
+            assert_eq!(recorded[1].runtime_id, query_rt_id);
+            assert_ne!(recorded[1].task_id, io_caller.task_id);
+            assert_eq!(recorded[2].runtime_id, io_rt_id);
+            assert_eq!(recorded[3].runtime_id, io_rt_id);
+        }
+
+        // 4. Without a presign_runtime, presign falls back to io_rt.
+        let fallback_contexts = Arc::new(Mutex::new(Vec::new()));
+        let fallback_accessor = probe_accessor(io_rt.clone(), fallback_contexts.clone());
+        query_rt
+            .spawn(async move {
+                Access::presign(
+                    &fallback_accessor,
+                    "file",
+                    OpPresign::new(OpRead::new(), std::time::Duration::from_secs(60)),
+                )
+                .await
+            })
+            .await??;
+        let fallback_recorded = fallback_contexts
+            .lock()
+            .expect("contexts lock must be valid");
+        assert_eq!(fallback_recorded.len(), 1);
+        assert_eq!(fallback_recorded[0].runtime_id, io_rt_id);
         Ok(())
     }
 
