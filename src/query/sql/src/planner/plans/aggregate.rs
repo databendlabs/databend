@@ -432,6 +432,22 @@ impl PhysicalAggregate {
         Self { mode, aggregate }
     }
 
+    /// Whether the aggregate has no group key to shuffle on, so it produces one
+    /// group per grouping set at most and is merged on one node. Under
+    /// `GROUPING SETS ((), ...)` the only group item is `_grouping_id`, which the
+    /// expansion before the partial aggregate computes, so its input cannot be
+    /// hashed by it.
+    fn is_global(&self) -> bool {
+        match &self.aggregate.grouping_sets {
+            Some(sets) => self
+                .aggregate
+                .group_items
+                .iter()
+                .all(|item| is_grouping_id_item(item, sets.grouping_id_index)),
+            None => self.aggregate.group_items.is_empty(),
+        }
+    }
+
     fn get_distribution_keys(&self, before_partial: bool) -> Result<Vec<ScalarExpr>> {
         if before_partial {
             self.aggregate
@@ -521,7 +537,7 @@ impl PhysicalOperator for PhysicalAggregate {
                 })
             }
             AggregateMode::Final => {
-                if self.aggregate.group_items.is_empty() {
+                if self.is_global() {
                     // Scalar aggregation
                     Ok(PhysicalProperty {
                         distribution: Distribution::Serial,
@@ -552,7 +568,7 @@ impl PhysicalOperator for PhysicalAggregate {
 
         match self.mode {
             AggregateMode::Partial => {
-                if self.aggregate.group_items.is_empty() {
+                if self.is_global() {
                     // Scalar aggregation
                     required.distribution = Distribution::Any;
                 } else {
@@ -560,7 +576,7 @@ impl PhysicalOperator for PhysicalAggregate {
                 }
             }
             AggregateMode::Final => {
-                if self.aggregate.group_items.is_empty() {
+                if self.is_global() {
                     // Scalar aggregation
                     required.distribution = Distribution::Serial;
                 } else {
@@ -582,7 +598,7 @@ impl PhysicalOperator for PhysicalAggregate {
 
         match self.mode {
             AggregateMode::Partial => {
-                if self.aggregate.group_items.is_empty() {
+                if self.is_global() {
                     // Scalar aggregation
                     children_required.push(vec![RequiredProperty {
                         distribution: Distribution::Any,
@@ -597,7 +613,7 @@ impl PhysicalOperator for PhysicalAggregate {
                 }
             }
             AggregateMode::Final => {
-                if self.aggregate.group_items.is_empty() {
+                if self.is_global() {
                     // Scalar aggregation
                     children_required.push(vec![RequiredProperty {
                         distribution: Distribution::Serial,
