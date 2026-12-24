@@ -43,7 +43,6 @@ fn test_python_venv_wait_does_not_starve_query_workers() {
         arg_indices: vec![],
         arg_exprs: vec![],
         data_type: Box::new(DataType::Number(NumberDataType::Int64)),
-        headers: BTreeMap::new(),
         udf_type: UDFType::Script(Box::new(UDFScriptCode {
             external_access_integrations: vec![],
             language: UDFLanguage::Python,

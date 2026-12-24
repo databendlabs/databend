@@ -45,6 +45,7 @@ use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::principal::AutoIncrementKey;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::principal::masked_headers_for_debug;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
 use databend_common_meta_app::schema::SequenceIdent;
@@ -1432,7 +1433,7 @@ fn hash_column_set<H: Hasher>(columns: &ColumnSet, state: &mut H) {
 }
 
 /// UDFCall includes script & lambda call
-#[derive(Clone, Debug, Educe)]
+#[derive(Clone, Educe)]
 #[educe(PartialEq, Eq, Hash)]
 pub struct UDFCall {
     pub external_access_integrations: Vec<String>,
@@ -1448,6 +1449,26 @@ pub struct UDFCall {
     pub return_type: Box<DataType>,
     pub arguments: Vec<ScalarExpr>,
     pub udf_type: UDFType,
+}
+
+impl std::fmt::Debug for UDFCall {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UDFCall")
+            .field(
+                "external_access_integrations",
+                &self.external_access_integrations,
+            )
+            .field("span", &self.span)
+            .field("name", &self.name)
+            .field("handler", &self.handler)
+            .field("headers", &masked_headers_for_debug(&self.headers))
+            .field("display_name", &self.display_name)
+            .field("arg_types", &self.arg_types)
+            .field("return_type", &self.return_type)
+            .field("arguments", &self.arguments)
+            .field("udf_type", &self.udf_type)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -1599,7 +1620,9 @@ pub enum AsyncFunctionArgument {
         expr: AutoIncrementExpr,
     },
     // Used by `read_file` function to read stage files.
-    ReadFile(ReadFileFunctionArgument),
+    ReadFile(StageFileFunctionArgument),
+    // Used by `get_presigned_url` function to generate presigned download URLs.
+    GetPresignedUrl(StageFileFunctionArgument),
     Sleep,
 }
 
@@ -1612,14 +1635,16 @@ impl AsyncFunctionArgument {
             AsyncFunctionArgument::SequenceFunction(_)
             | AsyncFunctionArgument::AutoIncrement { .. } => true,
             // The value only depends on the arguments of the row.
-            AsyncFunctionArgument::ReadFile(_) | AsyncFunctionArgument::Sleep => false,
+            AsyncFunctionArgument::ReadFile(_)
+            | AsyncFunctionArgument::GetPresignedUrl(_)
+            | AsyncFunctionArgument::Sleep => false,
         }
     }
 }
 
 #[derive(Clone, Debug, Educe, serde::Serialize, serde::Deserialize)]
 #[educe(PartialEq, Eq, Hash)]
-pub struct ReadFileFunctionArgument {
+pub struct StageFileFunctionArgument {
     pub stage_name: Option<String>,
     #[educe(Hash(ignore), PartialEq(ignore))]
     pub stage_info: Option<Box<StageInfo>>,
@@ -1682,6 +1707,9 @@ impl AsyncFunctionCall {
             AsyncFunctionArgument::ReadFile(_) => {
                 Err(ErrorCode::Internal("Cannot generate read_file function"))
             }
+            AsyncFunctionArgument::GetPresignedUrl(_) => Err(ErrorCode::Internal(
+                "Cannot generate get_presigned_url function",
+            )),
         }
     }
 }
@@ -2208,5 +2236,25 @@ mod tests {
             [Symbol::new(11), Symbol::new(12)].into_iter().collect()
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_udf_call_debug_masks_headers() {
+        let call = UDFCall {
+            external_access_integrations: vec![],
+            span: None,
+            name: "f".to_string(),
+            handler: "h".to_string(),
+            headers: BTreeMap::from([("X-Api-Key".to_string(), "secret-token-123".to_string())]),
+            display_name: "f()".to_string(),
+            arg_types: vec![],
+            return_type: Box::new(DataType::String),
+            arguments: vec![],
+            udf_type: UDFType::Server("https://udf.example.com".to_string()),
+        };
+        let dbg = format!("{call:?}");
+        assert!(dbg.contains("X-Api-Key"), "{dbg}");
+        assert!(dbg.contains("***"), "{dbg}");
+        assert!(!dbg.contains("secret-token-123"), "{dbg}");
     }
 }
