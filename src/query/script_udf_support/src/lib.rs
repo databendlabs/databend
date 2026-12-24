@@ -16,6 +16,8 @@
 #![feature(deref_patterns)]
 #![cfg_attr(feature = "python-udf", feature(ip))]
 
+#[cfg(feature = "script-udf")]
+mod pip_diagnostics;
 #[cfg(feature = "python-udf")]
 mod python_egress;
 #[cfg(feature = "python-udf")]

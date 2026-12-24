@@ -160,7 +160,15 @@ async fn hardening_tests() {
         query.clone(),
         "hardening",
         r#"
-import os, resource
+import mimetypes, os, resource
+
+mimetypes.guess_type('a.xlsx')
+try:
+    open('/etc/mime.types')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('MIME initialization granted direct file access')
 
 def handler(x):
     assert 'DATABEND_TEST_SECRET' not in os.environ, 'query node environment leaked'
