@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The layout model of a vector recluster, trained once on a sample of all its
-//! input blocks and given to every task (`SharedVectorLayout::with_model`). The
+//! input blocks and given to every task (`SharedVectorLayout::create_with_model`). The
 //! first rows a task reads come from one or two of its blocks: once the table is
 //! clustered, they cover a small region of the vector space, and a model trained on
 //! them would lay out the other regions with few leaves.
@@ -93,7 +93,7 @@ fn block_quotas(rows: &[u64], target: usize) -> Vec<usize> {
 }
 
 fn encode_layout(model: Option<Arc<VectorLayoutModel>>) -> Option<Arc<Vec<u8>>> {
-    model.map(|model| EncodedVectorLayoutModel::encode(&model).0)
+    model.map(|model| EncodedVectorLayoutModel::encode(&model).bytes().clone())
 }
 
 /// The cluster key a layout model is trained for.
@@ -273,7 +273,6 @@ impl FuseTable {
                 let identities = identities.clone();
                 let column_reader = column_reader.clone();
                 let operator = operator.clone();
-                let storage_format = storage_format.clone();
                 let merged = merged.clone();
                 let append = move |mut samples: Vec<f32>| {
                     samples.truncate(quota.saturating_mul(dimension));

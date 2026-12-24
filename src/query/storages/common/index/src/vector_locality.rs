@@ -16,6 +16,7 @@
 //! same model: independently trained leaf ordinals are not comparable.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -88,16 +89,48 @@ impl ModelReader<'_> {
 /// A [`VectorLayoutModel`] as the bytes of `to_bytes`, carried by a recluster plan
 /// to every node that runs its tasks. Serialized as base64, which keeps the JSON of
 /// a distributed plan near the size of the model.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedVectorLayoutModel(pub Arc<Vec<u8>>);
+///
+/// The model is decoded once, by the first task of a node that needs it, and shared
+/// by the clones of the plan the other tasks build from.
+#[derive(Clone)]
+pub struct EncodedVectorLayoutModel {
+    bytes: Arc<Vec<u8>>,
+    decoded: Arc<OnceLock<Arc<VectorLayoutModel>>>,
+}
 
 impl EncodedVectorLayoutModel {
-    pub fn encode(model: &VectorLayoutModel) -> Self {
-        Self(Arc::new(model.to_bytes()))
+    pub fn new(bytes: Arc<Vec<u8>>) -> Self {
+        Self {
+            bytes,
+            decoded: Arc::default(),
+        }
     }
 
-    pub fn decode(&self) -> Result<VectorLayoutModel> {
-        VectorLayoutModel::from_bytes(&self.0)
+    pub fn encode(model: &VectorLayoutModel) -> Self {
+        Self::new(Arc::new(model.to_bytes()))
+    }
+
+    pub fn bytes(&self) -> &Arc<Vec<u8>> {
+        &self.bytes
+    }
+
+    /// The model, decoded on the first call. Concurrent first calls may each decode
+    /// it; one of them is kept.
+    pub fn decode(&self) -> Result<Arc<VectorLayoutModel>> {
+        if let Some(model) = self.decoded.get() {
+            return Ok(model.clone());
+        }
+        let model = Arc::new(VectorLayoutModel::from_bytes(&self.bytes)?);
+        Ok(self.decoded.get_or_init(|| model).clone())
+    }
+}
+
+impl std::fmt::Debug for EncodedVectorLayoutModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedVectorLayoutModel")
+            .field("bytes", &self.bytes.len())
+            .field("decoded", &self.decoded.get().is_some())
+            .finish()
     }
 }
 
@@ -106,7 +139,7 @@ impl serde::Serialize for EncodedVectorLayoutModel {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&BASE64_STANDARD.encode(self.0.as_slice()))
+        serializer.serialize_str(&BASE64_STANDARD.encode(self.bytes.as_slice()))
     }
 }
 
@@ -117,7 +150,7 @@ impl<'de> serde::Deserialize<'de> for EncodedVectorLayoutModel {
         let text = String::deserialize(deserializer)?;
         BASE64_STANDARD
             .decode(text)
-            .map(|bytes| Self(Arc::new(bytes)))
+            .map(|bytes| Self::new(Arc::new(bytes)))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -604,6 +637,8 @@ mod tests {
             let json = serde_json::to_string(&encoded).unwrap();
             let decoded: EncodedVectorLayoutModel = serde_json::from_str(&json).unwrap();
             let restored = decoded.decode()?;
+            // Decoded once: clones share the model.
+            assert!(Arc::ptr_eq(&restored, &decoded.clone().decode()?));
             assert_eq!(restored.dimension(), 3);
             assert_eq!(restored.distance_type(), distance);
             assert_eq!(restored.leaf_count(), model.leaf_count());

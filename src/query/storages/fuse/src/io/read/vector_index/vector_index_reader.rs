@@ -435,7 +435,7 @@ mod tests {
         // All 100 rows are one page: rows 5, 15, ..., 95, none of them NULL.
         let rows = sample(10).await?.unwrap();
         assert_eq!(rows.len(), 10 * DIM);
-        for (i, row) in rows.chunks_exact(DIM).enumerate() {
+        for (i, row) in rows.as_chunks::<DIM>().0.iter().enumerate() {
             let expected = (10 * i + 5) as f32 * 0.01;
             assert!(row.iter().all(|value| (value - expected).abs() < 1e-3));
         }

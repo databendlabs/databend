@@ -901,7 +901,7 @@ impl ReclusterTableInterpreter {
                     ttl: ttl.map(|ttl| ttl.predicate.clone()),
                     disable_lineage,
                     meta: PhysicalPlanMeta::new("Recluster"),
-                    vector_layout: parts.vector_layout_model.map(EncodedVectorLayoutModel),
+                    vector_layout: parts.vector_layout_model.map(EncodedVectorLayoutModel::new),
                 });
                 (
                     plan,

@@ -879,7 +879,7 @@ impl Recluster {
                             "Vector recluster layout model does not match the cluster key",
                         ));
                     }
-                    SharedVectorLayout::with_model(Arc::new(model))
+                    SharedVectorLayout::create_with_model(model)
                 }
                 None => SharedVectorLayout::create(dimension, distance_type, rows_per_block),
             };

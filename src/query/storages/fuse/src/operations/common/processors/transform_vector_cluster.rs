@@ -42,9 +42,9 @@ const LAYOUT_BLOCK_BUDGET: usize = 64;
 /// nearby vectors share a leaf and nearby leaves have close keys.
 ///
 /// A recluster gives every task the model it trained on a sample of all its input
-/// blocks, see `with_model`. Otherwise, the model is trained once on a sample of the
-/// first rows of any lane; a full sample, buffering pressure or the end of input
-/// freezes it, so no lane waits for another.
+/// blocks, see `create_with_model`. Otherwise, the model is trained once on a
+/// sample of the first rows of any lane; a full sample, buffering pressure or the
+/// end of input freezes it, so no lane waits for another.
 pub struct SharedVectorLayout {
     dimension: usize,
     distance: VectorDistanceType,
@@ -77,7 +77,7 @@ impl SharedVectorLayout {
     }
 
     /// A layout that assigns keys with `model` from the first row, without sampling.
-    pub fn with_model(model: Arc<VectorLayoutModel>) -> Arc<Self> {
+    pub fn create_with_model(model: Arc<VectorLayoutModel>) -> Arc<Self> {
         Arc::new(Self {
             dimension: model.dimension(),
             distance: model.distance_type(),
@@ -430,7 +430,7 @@ mod tests {
             VectorDistanceType::Dot,
             16,
         )?);
-        let layout = SharedVectorLayout::with_model(model.clone());
+        let layout = SharedVectorLayout::create_with_model(model.clone());
         let mut lane = TransformVectorCluster::new(1, layout.clone());
         let output = lane.transform(rows(0, 4))?;
         assert_eq!(output.iter().map(DataBlock::num_rows).sum::<usize>(), 4);
