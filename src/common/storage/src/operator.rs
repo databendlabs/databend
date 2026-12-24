@@ -45,6 +45,7 @@ use databend_common_meta_app::storage::StorageWebhdfsConfig;
 use databend_common_meta_app::storage::set_s3_storage_class;
 use log::warn;
 use opendal::Builder;
+use opendal::Configurator;
 use opendal::Operator;
 use opendal::layers::AsyncBacktraceLayer;
 use opendal::layers::FastraceLayer;
@@ -955,12 +956,17 @@ impl OperatorRegistry for DataOperator {
 pub struct IcebergFileIO {
     scheme: String,
     props: std::collections::HashMap<String, String>,
+    gcs_token_loader: Option<Arc<iceberg::io::CustomGcsTokenLoader>>,
 }
 
 impl IcebergFileIO {
     pub fn new(file_io: iceberg::io::FileIO) -> Self {
-        let (scheme, props, _extensions) = file_io.into_builder().into_parts();
-        Self { scheme, props }
+        let (scheme, props, extensions) = file_io.into_builder().into_parts();
+        Self {
+            scheme,
+            props,
+            gcs_token_loader: extensions.get::<iceberg::io::CustomGcsTokenLoader>(),
+        }
     }
 
     fn validate_s3_credentials(&self) -> Result<()> {
@@ -1087,8 +1093,13 @@ impl IcebergFileIO {
                     }
                     None
                 }
-                "gcs.credentials" => Some("credential"),
+                "gcs.credentials" if self.props.contains_key("gcs.credentials-json") => None,
+                "gcs.credentials" | "gcs.credentials-json" => Some("credential"),
                 "gcs.project-id" => Some("project_id"),
+                "gcs.service.path" => Some("endpoint"),
+                "gcs.disable-config-load" => Some("disable_config_load"),
+                "gcs.disable-vm-metadata" => Some("disable_vm_metadata"),
+                iceberg::io::GCS_TOKEN => None,
                 "adls.account-name" | "azure.account-name" => Some("account_name"),
                 "adls.account-key" | "azure.account-key" => Some("account_key"),
                 "adls.sas-token" | "azure.sas-token" => Some("sas_token"),
@@ -1141,8 +1152,27 @@ impl IcebergFileIO {
             }
         };
 
-        let op = Operator::via_iter(opendal_scheme, opendal_config)
-            .map_err(|e| Error::other(e.to_string()))?;
+        let op = if opendal_scheme == opendal::Scheme::Gcs {
+            // Prefer the Iceberg-vended token rather than a raw catalog property or
+            // ambient credentials. OpenDAL's static token takes precedence over a loader.
+            if let Some(token) = self.props.get(iceberg::io::GCS_TOKEN) {
+                opendal_config.insert("token".to_string(), token.clone());
+            }
+            if self.gcs_token_loader.is_some() {
+                opendal_config.remove("token");
+            }
+            let config = services::GcsConfig::from_iter(opendal_config)
+                .map_err(|e| Error::other(e.to_string()))?;
+            let mut builder = config.into_builder();
+            if let Some(loader) = &self.gcs_token_loader {
+                builder =
+                    builder.customized_token_loader(loader.as_ref().clone().into_opendal_loader());
+            }
+            Operator::new(builder).map(|builder| builder.finish())
+        } else {
+            Operator::via_iter(opendal_scheme, opendal_config)
+        }
+        .map_err(|e| Error::other(e.to_string()))?;
 
         Ok((op, relative_path_pos))
     }
@@ -1172,6 +1202,7 @@ mod tests {
     use super::DataOperator;
     use super::DatabendRetryInterceptor;
     use super::IcebergFileIO;
+    use super::OperatorRegistry;
     use super::init_operator;
     use super::init_operator_observed;
     use crate::EndpointPolicyScope;
@@ -1206,6 +1237,7 @@ mod tests {
     fn iceberg_file_io_does_not_mix_catalog_token_with_explicit_s3_credentials() {
         let file_io = IcebergFileIO {
             scheme: "s3".to_string(),
+            gcs_token_loader: None,
             props: HashMap::from([
                 ("aws_access_key_id".to_string(), "glue_access".to_string()),
                 (
@@ -1234,6 +1266,7 @@ mod tests {
     fn iceberg_file_io_azdls_path_skips_filesystem_in_authority() {
         let file_io = IcebergFileIO {
             scheme: "abfss".to_string(),
+            gcs_token_loader: None,
             props: HashMap::from([("adls.sas-token".to_string(), "sv=token".to_string())]),
         };
 
@@ -1255,6 +1288,7 @@ mod tests {
     fn iceberg_file_io_rejects_partial_explicit_s3_credentials() {
         let file_io = IcebergFileIO {
             scheme: "s3".to_string(),
+            gcs_token_loader: None,
             props: HashMap::from([
                 ("aws_access_key_id".to_string(), "glue_access".to_string()),
                 (
@@ -1279,6 +1313,7 @@ mod tests {
     fn iceberg_file_io_rejects_session_token_without_explicit_s3_key_pair() {
         let file_io = IcebergFileIO {
             scheme: "s3".to_string(),
+            gcs_token_loader: None,
             props: HashMap::from([("s3.session-token".to_string(), "s3_token".to_string())]),
         };
 
@@ -1289,6 +1324,66 @@ mod tests {
             err.to_string()
                 .contains("s3.session-token requires s3.access-key-id and s3.secret-access-key"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn iceberg_file_io_uses_vended_gcs_token() {
+        use iceberg::io::CustomGcsTokenLoader;
+        use iceberg::io::FileIOBuilder;
+        use iceberg::io::GCS_TOKEN;
+        use iceberg::io::GoogleToken;
+        use iceberg::io::GoogleTokenLoad;
+        use wiremock::Mock;
+        use wiremock::MockServer;
+        use wiremock::ResponseTemplate;
+        use wiremock::matchers::header;
+        use wiremock::matchers::method;
+
+        #[derive(Debug)]
+        struct RefreshedToken;
+
+        #[async_trait::async_trait]
+        impl GoogleTokenLoad for RefreshedToken {
+            async fn load(&self, _: reqwest::Client) -> anyhow::Result<Option<GoogleToken>> {
+                Ok(Some(GoogleToken::new("refreshed-test-token", 600, "")))
+            }
+        }
+
+        let gcs = MockServer::start().await;
+        for token in ["vended-test-token", "refreshed-test-token"] {
+            Mock::given(method("GET"))
+                .and(header("authorization", format!("Bearer {token}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string("data"))
+                .expect(if token == "vended-test-token" { 1 } else { 2 })
+                .mount(&gcs)
+                .await;
+        }
+        let builder = FileIOBuilder::new("gs")
+            .with_prop("gcs.service.path", gcs.uri())
+            .with_prop(GCS_TOKEN, "vended-test-token")
+            .with_prop("gcs.disable-vm-metadata", "true")
+            .with_prop("gcs.disable-config-load", "true");
+        let refreshed = builder
+            .clone()
+            .with_extension(CustomGcsTokenLoader::new(Arc::new(RefreshedToken)));
+        let location = "gs://test-bucket/file.parquet";
+        for builder in [builder, refreshed.clone()] {
+            let file_io = IcebergFileIO::new(builder.build().unwrap());
+            let (operator, path) = file_io.get_operator_path(location).unwrap();
+            assert_eq!(operator.read(path).await.unwrap().to_vec(), b"data");
+        }
+        // Manifest reads use iceberg-rust directly; verify the same extension there.
+        let file_io = refreshed.build().unwrap();
+        assert_eq!(
+            file_io
+                .new_input(location)
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"data"
         );
     }
 
