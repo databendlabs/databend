@@ -31,6 +31,7 @@ use crate::interpreters::common::purge_stage;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextQueryIdentity;
+use crate::sessions::TableContextTableAccess;
 
 #[derive(Debug)]
 pub struct DropUserStageInterpreter {
