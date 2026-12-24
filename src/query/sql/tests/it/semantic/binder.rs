@@ -1030,6 +1030,18 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT (SELECT 1) + unnest([a]) AS k FROM t GROUP BY ROLLUP(k)",
         },
         SqlTestCase {
+            name: "srf_left_of_in_subquery_key_cannot_expand_again",
+            description: "The left operand of `x IN (SELECT ..)` is written in the SELECT of the key: the SRF in it is a part of the key, and cannot be expanded again after the aggregate.",
+            setup_sqls: T,
+            sql: "SELECT unnest([1, 2]) FROM t GROUP BY unnest([1, 2]) IN (SELECT 1)",
+        },
+        SqlTestCase {
+            name: "grouping_sets_item_rejects_srf_left_of_in_subquery",
+            description: "The SRF in the left operand of `x IN (SELECT ..)` is out of the domain of the keys of grouping sets, as anywhere in a SELECT item that GROUP BY names.",
+            setup_sqls: T,
+            sql: "SELECT unnest([a]) IN (SELECT 1) AS k FROM t GROUP BY ROLLUP(k)",
+        },
+        SqlTestCase {
             name: "composite_srf_key_by_alias_reads_key_output",
             description: "A SELECT item used as a key by alias still reads the whole key output.",
             setup_sqls: T,
