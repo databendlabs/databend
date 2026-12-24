@@ -65,6 +65,13 @@ impl SegmentPruner {
 
         for segment_location in segment_locs {
             self.pruning_ctx.check_aborting()?;
+            if let Some(pruner) = &self.pruning_ctx.secondary_index_pruner
+                && !pruner
+                    .keep_segment(&self.pruning_ctx, &segment_location.location.0)
+                    .await?
+            {
+                continue;
+            }
             let info = pruning_cost
                 .measure_async(
                     PruningCostKind::SegmentsRead,

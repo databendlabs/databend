@@ -1,0 +1,239 @@
+statement ok
+DROP DATABASE IF EXISTS test_secondary_index_pruning
+
+statement ok
+CREATE DATABASE test_secondary_index_pruning
+
+statement ok
+USE test_secondary_index_pruning
+
+# A partial UPDATE writes only the columns it sets, to a column group file.
+statement ok
+SET enable_partial_update_dual_write = 0
+
+statement ok
+CREATE TABLE t (a INT, b INT, s STRING) ENABLE_PARTIAL_UPDATE = true
+
+# Each INSERT writes one block in its own segment: A = [42, 42], B = [73], C = [42].
+statement ok
+INSERT INTO t VALUES (1, 42, 'x'), (2, 42, 'y')
+
+statement ok
+INSERT INTO t VALUES (3, 73, 'z')
+
+statement ok
+INSERT INTO t VALUES (4, 42, 'w')
+
+statement ok
+CREATE INDEX idx_b ON t (b)
+
+statement ok
+CREATE INDEX idx_s ON t (s)
+
+# An index never refreshed is not used.
+query I
+SELECT a FROM t WHERE b = 42 ORDER BY a
+----
+1
+2
+4
+
+query I
+REFRESH INDEX idx_b ON t
+----
+3
+
+query I
+REFRESH INDEX idx_s ON t
+----
+3
+
+query I
+SELECT a FROM t WHERE b = 42 ORDER BY a
+----
+1
+2
+4
+
+query I
+SELECT a FROM t WHERE b = 73
+----
+3
+
+query I
+SELECT a FROM t WHERE b = 99
+----
+
+query I
+SELECT a FROM t WHERE b IN (42, 73) ORDER BY a
+----
+1
+2
+3
+4
+
+query I
+SELECT a FROM t WHERE b = 42 AND a > 1 ORDER BY a
+----
+2
+4
+
+# A disjunction with another column cannot use the index.
+query I
+SELECT a FROM t WHERE b = 73 OR a = 1 ORDER BY a
+----
+1
+3
+
+query I
+SELECT a FROM t WHERE b > 50
+----
+3
+
+query I
+SELECT count(*) FROM t WHERE b = 42
+----
+3
+
+# Two indexes prune together.
+query I
+SELECT a FROM t WHERE s = 'y' AND b = 42
+----
+2
+
+query I
+SELECT a FROM t WHERE s = 'y' AND b = 73
+----
+
+# D = [NULL, 42, 11] is written after the refresh and must be kept.
+statement ok
+INSERT INTO t VALUES (5, NULL, 'v'), (6, 42, 'v'), (7, 11, 'v')
+
+# Exercise both paths before compaction reduces the table to one segment.
+statement ok
+SET enable_distributed_pruning = 0
+
+query I
+SELECT a FROM t WHERE b = 42 ORDER BY a
+----
+1
+2
+4
+6
+
+statement ok
+UNSET enable_distributed_pruning
+
+statement ok
+SET enable_prune_pipeline = 0
+
+query I
+SELECT a FROM t WHERE b IS NULL
+----
+5
+
+statement ok
+UNSET enable_prune_pipeline
+
+query I
+SELECT a FROM t WHERE b = 99
+----
+
+# Merging segments moves the covered blocks to a segment the index does not cover.
+statement ok
+OPTIMIZE TABLE t COMPACT SEGMENT
+
+query I
+SELECT a FROM t WHERE b = 73
+----
+3
+
+query I
+SELECT a FROM t WHERE b IS NULL
+----
+5
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+# D matches both `b = 42` and its negation. Complementing the hit set would lose row 7.
+query I
+SELECT a FROM t WHERE NOT (b = 42) ORDER BY a
+----
+3
+7
+
+query I
+SELECT a FROM t WHERE b IS NULL
+----
+5
+
+query I
+SELECT a FROM t WHERE b = 42 ORDER BY a
+----
+1
+2
+4
+6
+
+# A partial update of another column keeps the file of the indexed column.
+statement ok
+UPDATE t SET s = 'u' WHERE a = 3
+
+query IT
+SELECT a, s FROM t WHERE b = 73
+----
+3 u
+
+query I
+SELECT a FROM t WHERE s = 'u'
+----
+3
+
+query I
+SELECT a FROM t WHERE s = 'z'
+----
+
+# Updating the indexed column writes a new file, not covered until refreshed.
+statement ok
+UPDATE t SET b = 74 WHERE a = 3
+
+query I
+SELECT a FROM t WHERE b = 74
+----
+3
+
+query I
+SELECT a FROM t WHERE b = 73
+----
+
+statement ok
+DELETE FROM t WHERE a = 1
+
+query I
+SELECT a FROM t WHERE b = 42 ORDER BY a
+----
+2
+4
+6
+
+statement ok
+DROP INDEX idx_b ON t
+
+query I
+SELECT a FROM t WHERE b = 42 ORDER BY a
+----
+2
+4
+6
+
+statement ok
+UNSET enable_partial_update_dual_write
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_secondary_index_pruning

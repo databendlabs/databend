@@ -1,0 +1,160 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The hidden table of a SECONDARY index: its definition for CREATE INDEX, and REFRESH INDEX.
+
+use std::sync::Arc;
+
+use databend_common_catalog::table::Table;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::TableDataType;
+use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
+use databend_common_meta_app::schema::TableMeta;
+use databend_common_storages_fuse::FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS;
+use databend_common_storages_fuse::operations::set_backoff;
+use databend_common_storages_fuse::secondary_index::RefreshPlan;
+use databend_common_storages_fuse::secondary_index::SecondaryIndexRefresh;
+use databend_storages_common_session::TxnTableHook;
+use databend_storages_common_table_meta::table::FUSE_ENGINE;
+use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
+use log::info;
+
+use crate::interpreters::common::table_maintenance::execute_pipeline;
+use crate::interpreters::hook::compact_hook::compact_after_write_enabled;
+use crate::interpreters::hook::execute_deferred_table_hooks;
+use crate::pipelines::PipelineBuildResult;
+use crate::sessions::QueryContext;
+use crate::sessions::TableContextPartitionStats;
+use crate::sessions::TableContextSession;
+
+/// Snapshots of the hidden table are kept for an hour, whatever the base table keeps.
+const INDEX_TABLE_RETENTION_HOURS: &str = "1";
+
+/// The hidden table of a SECONDARY index on column `column_id` of a table with `base` meta:
+/// a Fuse table in the same database and storage, of the index key, of the type of the
+/// column made nullable, and the block ID, clustered by the index key.
+pub fn secondary_index_table_meta(base: &TableMeta, column_id: ColumnId) -> Result<TableMeta> {
+    let field = base.schema.field_of_column_id(column_id)?;
+    let schema = TableSchema::new(vec![
+        TableField::new("index_key", field.data_type().wrap_nullable()),
+        TableField::new("block_id", TableDataType::Binary),
+    ]);
+    let database_id = base.options.get(OPT_KEY_DATABASE_ID).ok_or_else(|| {
+        ErrorCode::Internal(format!("table option {OPT_KEY_DATABASE_ID} is missing"))
+    })?;
+    let options = [
+        (OPT_KEY_DATABASE_ID, database_id.as_str()),
+        (
+            FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS,
+            INDEX_TABLE_RETENTION_HOURS,
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    Ok(TableMeta {
+        schema: Arc::new(schema),
+        engine: FUSE_ENGINE.to_string(),
+        storage_params: base.storage_params.clone(),
+        options,
+        cluster_key_seq: 1,
+        cluster_key_v2: Some((1, "(index_key)".to_string())),
+        ..Default::default()
+    })
+}
+
+/// Keep the original index binding across retries. Each attempt reads fresh snapshots
+/// of both tables, but must never follow a dropped index's name to its replacement.
+///
+/// Once an attempt commits, the hidden table is maintained as after any write: compacted and
+/// reclustered if its blocks ask for it, without failing the refresh.
+pub async fn refresh_secondary_index(
+    ctx: &Arc<QueryContext>,
+    table: Arc<dyn Table>,
+    index_name: &str,
+) -> Result<u64> {
+    let mut backoff = set_backoff(None, None, None);
+    loop {
+        let refresh =
+            SecondaryIndexRefresh::try_create(ctx.clone(), table.clone(), index_name).await?;
+        let (directory, blocks) = match refresh.plan(ctx.clone()).await? {
+            RefreshPlan::Unchanged => return Ok(0),
+            RefreshPlan::Changed { directory, blocks } => (directory, blocks),
+        };
+        let refreshed = blocks.len() as u64;
+        let written = if blocks.is_empty() {
+            None
+        } else {
+            let mut build_res = PipelineBuildResult::create();
+            let slot =
+                refresh.build_index_rows(ctx.clone(), blocks, &mut build_res.main_pipeline)?;
+            execute_pipeline(ctx, build_res).await?;
+            Some(slot.take()?)
+        };
+        let base = refresh.base().get_table_info();
+        let database = base.database_name()?;
+        let hidden = refresh.index_table().get_table_info();
+        let before = ctx
+            .txn_mgr()
+            .lock()
+            .buffered_snapshot_location(hidden.ident.table_id);
+        match refresh.commit(ctx.clone(), directory, written).await {
+            Ok(()) => {}
+            Err(e) if e.code() == ErrorCode::TABLE_VERSION_MISMATCHED => {
+                let Some(delay) = backoff.next_backoff() else {
+                    return Err(e);
+                };
+                info!(
+                    "refresh of SECONDARY index {index_name} conflicts, retry in {} ms: {e}",
+                    delay.as_millis()
+                );
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+
+        let hint = ctx.get_compaction_num_block_hint(&hidden.name);
+        if hint > 0 && compact_after_write_enabled(ctx) {
+            let hook = TxnTableHook {
+                catalog: base.catalog().to_string(),
+                database: database.to_string(),
+                table: hidden.name.clone(),
+                table_id: hidden.ident.table_id,
+                compaction_num_block_hint: hint,
+                written_segments: Default::default(),
+                enable_auto_analyze: false,
+                secondary_index: Some(refresh.binding()),
+            };
+            if ctx.txn_mgr().lock().is_active() {
+                ctx.txn_mgr()
+                    .lock()
+                    .defer_table_hook(hook, before.as_deref());
+            } else {
+                // Use an independent session even in autocommit. Async maintenance
+                // must not join a later transaction on the caller's session.
+                Box::pin(execute_deferred_table_hooks(
+                    ctx.clone(),
+                    vec![hook],
+                    "autocommit",
+                ))
+                .await;
+            }
+        }
+        return Ok(refreshed);
+    }
+}

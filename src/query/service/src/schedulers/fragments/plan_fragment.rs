@@ -812,6 +812,7 @@ impl DeriveHandle for ReclusterDeriveHandle {
             meta: recluster.meta.clone(),
             table_info: recluster.table_info.clone(),
             table_meta_timestamps: recluster.table_meta_timestamps,
+            block_directory: recluster.block_directory.clone(),
         }))
     }
 }

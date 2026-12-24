@@ -75,7 +75,9 @@ use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::operations::index_merge_writer_budget;
+use databend_common_storages_fuse::secondary_index::IndexRowFilter;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
+use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::physical_plans::physical_plan::IPhysicalPlan;
@@ -102,6 +104,9 @@ pub struct Recluster {
     pub task_batches: Option<Vec<Vec<usize>>>,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// The directory of the reclustered snapshot, if the table is the hidden table of a
+    /// SECONDARY index: the rows rewritten keep only the blocks it covers.
+    pub block_directory: Option<BlockDirectoryMeta>,
 }
 
 #[typetag::serde]
@@ -125,6 +130,7 @@ impl IPhysicalPlan for Recluster {
             task_batches: self.task_batches.clone(),
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
+            block_directory: self.block_directory.clone(),
         })
     }
 
@@ -506,6 +512,12 @@ impl Recluster {
                 });
             }
         }
+        // Before the rows are sorted, but for the multiway merge, which sorts as it reads.
+        let row_filter = IndexRowFilter::try_add(
+            &mut builder.main_pipeline,
+            table,
+            self.block_directory.as_ref(),
+        )?;
         if index_merge.is_some() {
             builder
                 .main_pipeline
@@ -638,6 +650,9 @@ impl Recluster {
             builder.main_pipeline.add_accumulating_transformer(move || {
                 TransformReclusterIndexMerge::new(index_merge.clone())
             });
+        }
+        if let Some(row_filter) = row_filter {
+            row_filter.add_report(&mut builder.main_pipeline)?;
         }
         Ok(())
     }
@@ -1032,6 +1047,7 @@ mod tests {
                 task_batches: Some(vec![(0..task_count).rev().collect()]),
                 table_info: table.get_table_info().clone(),
                 table_meta_timestamps,
+                block_directory: None,
             };
 
             // Placement already checked the coordinator's input bound. A smaller

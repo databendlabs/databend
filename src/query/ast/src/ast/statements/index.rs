@@ -162,7 +162,11 @@ pub struct RefreshTableIndexStmt {
 
 impl Display for RefreshTableIndexStmt {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "REFRESH {} INDEX", self.index_type)?;
+        write!(f, "REFRESH ")?;
+        if self.index_type != TableIndexType::Secondary {
+            write!(f, "{} ", self.index_type)?;
+        }
+        write!(f, "INDEX")?;
         write!(f, " {}", self.index_name)?;
         write!(f, " ON ")?;
         write_dot_separated_list(

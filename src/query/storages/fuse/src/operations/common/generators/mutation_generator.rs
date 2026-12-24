@@ -97,6 +97,14 @@ impl SnapshotGenerator for MutationGenerator {
     }
 
     fn validate_commit(&self, table_info: &TableInfo) -> Result<()> {
+        // DROP INDEX drops the hidden table of a SECONDARY index; creating the index again
+        // binds a new one. Either way the rewrite belongs to an index that is gone.
+        if table_info.meta.is_secondary_index_table() && table_info.meta.drop_on.is_some() {
+            return Err(ErrorCode::UnresolvableConflict(format!(
+                "index table {} was dropped with its SECONDARY index",
+                table_info.desc
+            )));
+        }
         let indexes = &table_info.meta.indexes;
         for expected in &self.expected_indexes {
             let unchanged = indexes.get(&expected.name).is_some_and(|cur| {
@@ -251,9 +259,10 @@ impl SnapshotGenerator for MutationGenerator {
                 ) && !is_materialized_view_engine(&table_info.meta.engine)
                 {
                     // for compaction, a basic but very important verification:
-                    // the number of rows should be the same
+                    // the number of rows should be the same, but for the index rows a
+                    // rewrite of the hidden table of a SECONDARY index dropped.
                     assert_eq!(
-                        ctx.merged_statistics.row_count,
+                        ctx.merged_statistics.row_count + ctx.filtered_rows,
                         ctx.removed_statistics.row_count
                     );
                 }

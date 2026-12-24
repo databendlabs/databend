@@ -765,6 +765,7 @@ impl FuseTable {
             HashSet::new(),
             max_concurrency,
             None,
+            None,
         )?;
         let segment_pruner =
             SegmentPruner::create(pruning_ctx.clone(), schema, Default::default())?;

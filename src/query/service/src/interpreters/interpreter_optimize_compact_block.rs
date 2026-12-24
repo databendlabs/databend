@@ -71,15 +71,25 @@ impl Interpreter for OptimizeCompactBlockInterpreter {
                 catalog,
                 database,
                 table,
+                secondary_index,
                 ..
             } = self.s_expr.plan().clone().try_into()?;
 
-            // try add lock table.
-            let lock_guard = self
-                .ctx
-                .clone()
-                .acquire_table_lock(&catalog, &database, &table, &self.lock_opt)
-                .await?;
+            // try add lock table. The hidden table of a SECONDARY index has no name to look up.
+            let lock_guard = match &secondary_index {
+                Some(binding) => {
+                    self.ctx
+                        .clone()
+                        .acquire_table_lock_by_id(&catalog, binding.index_table_id, &self.lock_opt)
+                        .await?
+                }
+                None => {
+                    self.ctx
+                        .clone()
+                        .acquire_table_lock(&catalog, &database, &table, &self.lock_opt)
+                        .await?
+                }
+            };
 
             let mut build_res = PipelineBuildResult::create();
             let mut builder =

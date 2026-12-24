@@ -238,6 +238,7 @@ pub struct TableMutationAggregator {
     appended_statistics: Statistics,
     removed_segment_indexes: Vec<SegmentIndex>,
     removed_statistics: Statistics,
+    filtered_rows: u64,
     hll: BlockHLL,
     top_n: BlockTopN,
     logical_updated_rows: u64,
@@ -335,6 +336,7 @@ impl AsyncAccumulatingTransform for TableMutationAggregator {
                     replaced_segments,
                     removed_statistics: self.removed_statistics.clone(),
                     merged_statistics: std::mem::take(&mut self.appended_statistics),
+                    filtered_rows: self.filtered_rows,
                 })
             }
             _ => self.apply_mutation(&mut new_segment_locs).await?,
@@ -405,6 +407,7 @@ impl TableMutationAggregator {
             appended_statistics: Statistics::default(),
             removed_segment_indexes,
             removed_statistics,
+            filtered_rows: 0,
             hll: HashMap::new(),
             top_n: HashMap::new(),
             logical_updated_rows: 0,
@@ -590,6 +593,7 @@ impl TableMutationAggregator {
                     self.write_segment_ctx.cluster_key_info.as_ref(),
                 );
             }
+            MutationLogEntry::FilteredRows { rows } => self.filtered_rows += rows,
             MutationLogEntry::DoNothing => (),
         }
         Ok(())
@@ -781,6 +785,7 @@ impl TableMutationAggregator {
                 removed_segment_indexes: std::mem::take(&mut self.removed_segment_indexes),
                 merged_statistics,
                 removed_statistics: std::mem::take(&mut self.removed_statistics),
+                filtered_rows: self.filtered_rows,
             },
         ))
     }

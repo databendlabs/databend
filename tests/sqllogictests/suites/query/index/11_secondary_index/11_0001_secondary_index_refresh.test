@@ -1,0 +1,250 @@
+statement ok
+DROP DATABASE IF EXISTS test_secondary_index_refresh
+
+statement ok
+CREATE DATABASE test_secondary_index_refresh
+
+statement ok
+USE test_secondary_index_refresh
+
+# A partial UPDATE writes only the columns it sets, to a column group file.
+statement ok
+SET enable_partial_update_dual_write = 0
+
+statement ok
+CREATE TABLE t (a INT, b INT, payload STRING) ENABLE_PARTIAL_UPDATE = true
+
+statement ok
+CREATE INDEX idx_b ON t (b)
+
+# The hidden index table is not listed, and the index shows no internal option.
+query T
+SHOW TABLES
+----
+t
+
+query TT
+SELECT name, definition FROM system.indexes WHERE database = 'test_secondary_index_refresh'
+----
+idx_b t(b)
+
+# The first refresh of an empty table publishes an empty directory, the next has nothing to do.
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+# Each INSERT writes one block in its own segment.
+statement ok
+INSERT INTO t VALUES (1, 10, 'x'), (2, 10, 'y'), (3, NULL, 'z'), (4, NULL, 'w')
+
+statement ok
+INSERT INTO t VALUES (5, 20, 'x')
+
+query I
+REFRESH INDEX idx_b ON default.test_secondary_index_refresh.t
+----
+2
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+statement ok
+INSERT INTO t VALUES (6, 30, 'v')
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+# Merging segments moves the blocks without rewriting them.
+statement ok
+OPTIMIZE TABLE t COMPACT SEGMENT
+
+query I
+SELECT segment_count FROM fuse_snapshot('test_secondary_index_refresh', 't') LIMIT 1
+----
+1
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+# A partial update of another column keeps the file of the indexed column.
+statement ok
+UPDATE t SET payload = 'u' WHERE a = 1
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+# Updating the indexed column writes it to a new file, which is indexed again.
+statement ok
+UPDATE t SET b = 11 WHERE a = 1
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+# A block deleted as a whole leaves nothing to index; a rewritten block is indexed again.
+statement ok
+DELETE FROM t WHERE a = 6
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+statement ok
+DELETE FROM t WHERE a = 2
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+query IIT
+SELECT a, b, payload FROM t ORDER BY a
+----
+1 11 u
+3 NULL z
+4 NULL w
+5 20 x
+
+# A column added later is read from its default in the blocks written before.
+statement ok
+ALTER TABLE t ADD COLUMN c INT DEFAULT 5
+
+statement ok
+CREATE INDEX idx_c ON t (c)
+
+query I
+REFRESH INDEX idx_c ON t
+----
+2
+
+# A table emptied by TRUNCATE has an empty directory.
+statement ok
+TRUNCATE TABLE t
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+statement ok
+INSERT INTO t VALUES (7, 70, 'n', 1)
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+# Only an existing SECONDARY index can be refreshed, and as a whole.
+statement error 1602
+REFRESH INDEX idx_missing ON t
+
+statement ok
+CREATE NGRAM INDEX idx_p ON t (payload)
+
+statement error 1602
+REFRESH INDEX idx_p ON t
+
+statement error 1005
+REFRESH INDEX idx_b ON t LIMIT 1
+
+# An index created again starts from scratch, with a new hidden table.
+statement ok
+DROP INDEX idx_b ON t
+
+statement error 1602
+REFRESH INDEX idx_b ON t
+
+statement ok
+CREATE INDEX idx_b ON t (b)
+
+# A buffered refresh is visible within the transaction and discarded on rollback.
+statement ok
+BEGIN
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+query I
+REFRESH INDEX idx_b ON t
+----
+1
+
+statement ok
+COMMIT
+
+query I
+REFRESH INDEX idx_b ON t
+----
+0
+
+# A concurrent refresh wins. COMMIT cannot apply a segment delta without its directory.
+statement ok
+BEGIN
+
+query I
+REFRESH INDEX idx_c ON t
+----
+1
+
+connection other
+query I
+REFRESH INDEX idx_c ON test_secondary_index_refresh.t
+----
+1
+
+statement error 4027
+COMMIT
+
+query I
+REFRESH INDEX idx_c ON t
+----
+0
+
+# Dropped hidden tables are not listed either.
+query T
+SELECT name FROM system.tables_with_history WHERE database = 'test_secondary_index_refresh' ORDER BY name
+----
+t
+
+query T
+SHOW TABLES
+----
+t
+
+statement ok
+UNSET enable_partial_update_dual_write
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_secondary_index_refresh

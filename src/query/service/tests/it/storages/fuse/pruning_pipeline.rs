@@ -392,6 +392,7 @@ async fn test_snapshot_pruner() -> anyhow::Result<()> {
             snapshot.summary.block_count as usize,
             ReadPartitionsPruningMode::Normal,
             None,
+            vec![],
         )
         .await?
         .0;
@@ -409,6 +410,7 @@ async fn test_snapshot_pruner() -> anyhow::Result<()> {
             snapshot.summary.block_count as usize,
             ReadPartitionsPruningMode::Normal,
             None,
+            vec![],
         )
         .await?
         .0;

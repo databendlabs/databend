@@ -52,6 +52,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_io::prelude::bincode_serialize_into_buf;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_storage::ColumnNode;
@@ -68,6 +69,7 @@ use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentZoneMapMeta;
 use databend_storages_common_table_meta::meta::SnapshotId;
+use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::column_oriented_segment::BLOCK_SIZE;
 use databend_storages_common_table_meta::meta::column_oriented_segment::BLOOM_FILTER_INDEX_LOCATION;
 use databend_storages_common_table_meta::meta::column_oriented_segment::BLOOM_FILTER_INDEX_SIZE;
@@ -125,6 +127,9 @@ use crate::pruning_pipeline::SendPartState;
 use crate::pruning_pipeline::SyncBlockPruneTransform;
 use crate::pruning_pipeline::TopNPruneTransform;
 use crate::pruning_pipeline::VectorIndexPruneTransform;
+use crate::secondary_index::SecondaryIndexPruner;
+use crate::secondary_index::pin_secondary_indexes;
+use crate::secondary_index::prune_cache_key as secondary_index_prune_cache_key;
 use crate::segment_format_from_location;
 use crate::segment_zone_map::SegmentZoneMapReader;
 use crate::segment_zone_map::prune_segments_by_zone_map;
@@ -149,6 +154,7 @@ impl SegmentZoneMapPruning {
 }
 
 struct SnapshotReadInfo {
+    snapshot: Arc<TableSnapshot>,
     snapshot_id: SnapshotId,
     snapshot_location: String,
     /// Segments to prune, each with its position in the snapshot.
@@ -239,7 +245,8 @@ fn vector_prune_settings(
 ///   example, `to_date(ts)` depends on the session time zone). `now` is left
 ///   out: it differs per query, and functions that read it are
 ///   non-deterministic, so their push-downs are not cached;
-/// - the settings that change vector index pruning (`vector_prune_settings`).
+/// - the settings that change vector index pruning (`vector_prune_settings`);
+/// - the snapshots of the SECONDARY indexes pruning with, which a refresh changes.
 ///
 /// Returns `None` (do not cache) for a non-deterministic push-down, or if the
 /// push-down cannot be serialized.
@@ -248,6 +255,7 @@ fn deterministic_prune_cache_key(
     segments_location: &[SegmentLocation],
     push_downs: &PushDownInfo,
     vector_settings: Option<VectorPruneSettings>,
+    secondary_index_tables: &[TableInfo],
 ) -> Option<String> {
     if !push_downs.is_deterministic {
         return None;
@@ -273,6 +281,8 @@ fn deterministic_prune_cache_key(
         None => String::new(),
     };
 
+    let secondary_indexes = secondary_index_prune_cache_key(secondary_index_tables);
+
     // Prefix each part with its length, so that parts cannot run into each other.
     let mut hasher = Sha256::new();
     for part in [
@@ -280,6 +290,7 @@ fn deterministic_prune_cache_key(
         &push_downs_bytes,
         func_ctx.as_bytes(),
         vector_settings.as_bytes(),
+        secondary_indexes.as_bytes(),
     ] {
         hasher.update((part.len() as u64).to_le_bytes());
         hasher.update(part);
@@ -307,6 +318,7 @@ impl FuseTable {
             row_count: snapshot.summary.row_count as usize,
             compressed_byte_size: snapshot.summary.compressed_byte_size as usize,
             block_count: snapshot.summary.block_count as usize,
+            snapshot,
         }))
     }
 
@@ -417,6 +429,12 @@ impl FuseTable {
                     .apply_segment_zone_map(&ctx, &push_downs, &mut read_info)
                     .await;
                 let segment_len = read_info.segment_count();
+                let secondary_index_tables =
+                    if segment_len > 0 && pruning_mode == ReadPartitionsPruningMode::Normal {
+                        pin_secondary_indexes(&ctx, self, &push_downs, &read_info.snapshot).await?
+                    } else {
+                        vec![]
+                    };
 
                 let mut nodes_num = 1;
                 let cluster = ctx.get_cluster();
@@ -447,6 +465,7 @@ impl FuseTable {
                     if let Some(pruning) = zone_map_pruning {
                         pruning.record(&mut statistics.pruning_stats);
                     }
+                    statistics.secondary_index_tables = secondary_index_tables;
                     return Ok((
                         statistics,
                         Partitions::create(PartitionsShuffleKind::Mod, segments),
@@ -467,6 +486,7 @@ impl FuseTable {
                         summary,
                         pruning_mode,
                         reusable_pruned_metas,
+                        secondary_index_tables,
                     )
                     .await?;
                 if let Some(pruning) = zone_map_pruning {
@@ -529,6 +549,7 @@ impl FuseTable {
                 &lazy_init_segments,
                 push_downs,
                 vector_prune_settings(&ctx, push_downs)?,
+                &plan.statistics.secondary_index_tables,
             ),
             _ => None,
         };
@@ -557,8 +578,13 @@ impl FuseTable {
         }
 
         let mut prune_pipeline = Pipeline::create();
-        let pruner =
-            Arc::new(self.build_fuse_pruner(ctx.clone(), push_downs, table_schema.clone(), dal)?);
+        let pruner = Arc::new(self.build_fuse_pruner(
+            ctx.clone(),
+            push_downs,
+            table_schema.clone(),
+            dal,
+            &plan.statistics.secondary_index_tables,
+        )?);
         // Segment zone map pruning ran in `do_read_partitions`, before the lazy
         // parts were created; its numbers travel in the plan statistics. The
         // reported total stays the segment count before that step.
@@ -619,6 +645,7 @@ impl FuseTable {
         summary: usize,
         pruning_mode: ReadPartitionsPruningMode,
         reusable_pruned_metas: Option<ReusablePrunedMetas>,
+        secondary_index_tables: Vec<TableInfo>,
     ) -> Result<(PartStatistics, Partitions, Option<ReusablePrunedMetas>)> {
         let num_segments_to_prune = segments_location.len();
         let start = Instant::now();
@@ -640,6 +667,7 @@ impl FuseTable {
                     &segments_location,
                     &push_downs,
                     vector_prune_settings(&ctx, &push_downs)?,
+                    &secondary_index_tables,
                 )
             }
             _ => None,
@@ -656,6 +684,7 @@ impl FuseTable {
             push_downs.clone(),
             table_schema.clone(),
             dal.clone(),
+            &secondary_index_tables,
         )?;
 
         let current_segment_locations = segments_location.clone();
@@ -844,6 +873,7 @@ impl FuseTable {
             || pruner.pruning_ctx.inverted_index_pruner.is_some()
             || pruner.pruning_ctx.spatial_index_pruner.is_some()
             || pruner.pruning_ctx.virtual_column_pruner.is_some()
+            || pruner.pruning_ctx.secondary_index_pruner.is_some()
             || runtime_filter_prune_context_for_block.is_some()
         {
             // async pruning with bloom index or inverted index.
@@ -1153,12 +1183,15 @@ impl FuseTable {
         Ok(())
     }
 
+    /// `secondary_index_tables` are the hidden tables of the SECONDARY indexes to prune with,
+    /// pinned by `pin_secondary_indexes`.
     pub fn build_fuse_pruner(
         &self,
         ctx: Arc<dyn TableContext>,
         push_downs: Option<PushDownInfo>,
         table_schema: TableSchemaRef,
         dal: Operator,
+        secondary_index_tables: &[TableInfo],
     ) -> Result<FusePruner> {
         let file_owner = self.file_owner();
         let ngram_args =
@@ -1189,8 +1222,10 @@ impl FuseTable {
 
         let spatial_index_columns =
             Self::create_spatial_index_columns(&self.table_info.meta.indexes);
+        let secondary_index_pruner =
+            SecondaryIndexPruner::try_create(self, &push_downs, secondary_index_tables);
 
-        let mut pruner = FusePruner::create(
+        let mut pruner = FusePruner::create_with_options(
             &ctx,
             file_owner,
             dal,
@@ -1201,6 +1236,7 @@ impl FuseTable {
             ngram_args,
             spatial_index_columns,
             bloom_index_builder,
+            secondary_index_pruner,
         )?;
         if push_downs
             .as_ref()
@@ -1882,7 +1918,7 @@ mod tests {
 
     fn cache_key(func_ctx: &FunctionContext, push_downs: &PushDownInfo) -> String {
         let segments = vec![segment_location(0, "segment-a", "snapshot-a")];
-        deterministic_prune_cache_key(func_ctx, &segments, push_downs, None).unwrap()
+        deterministic_prune_cache_key(func_ctx, &segments, push_downs, None, &[]).unwrap()
     }
 
     // Regression test for https://github.com/databendlabs/databend/issues/20774:
@@ -1937,7 +1973,8 @@ mod tests {
                 &FunctionContext::default(),
                 &segments,
                 &push_downs,
-                None
+                None,
+                &[]
             )
             .is_none()
         );

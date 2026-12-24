@@ -27,6 +27,7 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
@@ -713,6 +714,13 @@ impl Binder {
                 let field = table_schema.field_with_name(&column.name).map_err(|_| {
                     ErrorCode::UnsupportedIndex(format!("Table does not have column {}", column))
                 })?;
+                // A VIRTUAL column is computed on read: there are no stored values to index.
+                if matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))) {
+                    return Err(ErrorCode::UnsupportedIndex(format!(
+                        "Secondary index does not support VIRTUAL computed column {}",
+                        column
+                    )));
+                }
                 let (is_valid_type, is_vector_type) =
                     Binder::valid_cluster_key_type(&DataType::from(field.data_type()));
                 if !is_valid_type || is_vector_type {

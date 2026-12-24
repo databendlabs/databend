@@ -83,9 +83,6 @@ statement error 1005
 CREATE INDEX idx_inc ON t (a) INCLUDE (payload)
 
 statement error 1005
-REFRESH INDEX idx_b ON t
-
-statement error 1005
 CREATE TABLE t2 (a INT, INDEX idx (a))
 
 statement ok
@@ -164,6 +161,24 @@ SELECT a, b, payload FROM t ORDER BY a
 
 statement ok
 ALTER TABLE t DROP COLUMN b
+
+# A clone keeps the NGRAM index but owns no secondary index until one is created.
+statement ok
+SET enable_experimental_clone_table = 1
+
+statement ok
+CREATE TABLE t_clone CLONE t
+
+statement ok
+UNSET enable_experimental_clone_table
+
+query TT
+SELECT name, type FROM system.indexes WHERE database = 'test_secondary_index' AND table = 't_clone'
+----
+idx_p NGRAM
+
+statement ok
+CREATE INDEX idx_a ON t_clone (a)
 
 # Key columns take the types of an ordinary cluster key, nullable or not.
 statement ok

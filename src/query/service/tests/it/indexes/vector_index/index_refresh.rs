@@ -95,6 +95,7 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     options1.insert("distance".to_string(), "l1,l2".to_string());
 
     let req1 = CreateTableIndexReq {
+        index_table: None,
         create_option: CreateOption::Create,
         table_id,
         tenant: tenant.clone(),
@@ -114,6 +115,7 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     options2.insert("distance".to_string(), "cosine".to_string());
 
     let req2 = CreateTableIndexReq {
+        index_table: None,
         create_option: CreateOption::Create,
         table_id,
         tenant: tenant.clone(),
@@ -175,6 +177,7 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     new_options1.insert("distance".to_string(), "l1,l2,cosine".to_string());
 
     let req3 = CreateTableIndexReq {
+        index_table: None,
         create_option: CreateOption::CreateOrReplace,
         table_id,
         tenant: tenant.clone(),

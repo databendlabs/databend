@@ -63,6 +63,7 @@ impl BlockPruner {
             || self.pruning_ctx.inverted_index_pruner.is_some()
             || self.pruning_ctx.spatial_index_pruner.is_some()
             || self.pruning_ctx.virtual_column_pruner.is_some()
+            || self.pruning_ctx.secondary_index_pruner.is_some()
         {
             // async pruning with bloom index, inverted index or virtual columns.
             self.block_pruning(
@@ -184,6 +185,18 @@ impl BlockPruner {
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
+        let block_meta_indexes = match &self.pruning_ctx.secondary_index_pruner {
+            Some(pruner) => {
+                pruner
+                    .prune_blocks(
+                        &self.pruning_ctx,
+                        &segment_location.location.0,
+                        block_meta_indexes,
+                    )
+                    .await?
+            }
+            None => block_meta_indexes,
+        };
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let pruning_semaphore = &self.pruning_ctx.pruning_semaphore;
@@ -470,6 +483,8 @@ impl BlockPruner {
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
+        // The SECONDARY index prunes in `block_pruning` only.
+        debug_assert!(self.pruning_ctx.secondary_index_pruner.is_none());
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let limit_pruner = self.pruning_ctx.limit_pruner.clone();

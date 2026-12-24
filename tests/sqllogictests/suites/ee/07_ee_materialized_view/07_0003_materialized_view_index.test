@@ -98,6 +98,13 @@ from fuse_block('test_materialized_view_index', 'mv_idx')
 ----
 1 1
 
+# A secondary index on a user column is refreshed independently of the view.
+statement ok
+create index mv_id on mv_idx(id)
+
+statement ok
+refresh index mv_id on mv_idx
+
 statement ok
 drop inverted index mv_inv on mv_idx
 

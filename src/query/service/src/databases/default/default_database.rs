@@ -98,6 +98,12 @@ impl DefaultDatabase {
         .into()
     }
 
+    /// The table a name lookup finds. The hidden table of a SECONDARY index is reached only
+    /// through its index, by ID: name lookups and listings of a database leave it out.
+    pub fn visible_by_name(table_niv: Option<TableNIV>) -> Option<TableNIV> {
+        table_niv.filter(|niv| !niv.value().is_secondary_index_table())
+    }
+
     pub fn try_create(ctx: DatabaseContext, db_info: DatabaseInfo) -> Result<Box<dyn Database>> {
         Ok(Box::new(Self { ctx, db_info }))
     }
@@ -133,6 +139,7 @@ impl DefaultDatabase {
 
         let table_infos = name_id_metas
             .iter()
+            .filter(|(_, _, meta)| !meta.data.is_secondary_index_table())
             .map(|(name, id, meta)| {
                 Arc::new(TableInfo {
                     ident: TableIdent {
@@ -177,7 +184,7 @@ impl Database for DefaultDatabase {
             .await
             .map_err(meta_service_error)?;
 
-        let Some(table_niv) = table_niv else {
+        let Some(table_niv) = Self::visible_by_name(table_niv) else {
             return Err(Self::unknown_table_error(self.get_db_name(), table_name));
         };
 
@@ -199,6 +206,7 @@ impl Database for DefaultDatabase {
 
         let table_infos: Vec<Arc<TableInfo>> = metas
             .into_iter()
+            .filter(|(_, seqv)| !seqv.data.is_secondary_index_table())
             .map(|(table_id, seqv)| {
                 Arc::new(TableInfo {
                     ident: TableIdent {
@@ -246,6 +254,7 @@ impl Database for DefaultDatabase {
         // Explicit lookups must still report a table that cannot be loaded.
         table_infos
             .iter()
+            .filter(|info| !info.meta.is_secondary_index_table())
             .map(|info| self.get_table_by_info(info))
             .collect()
     }
@@ -269,7 +278,7 @@ impl Database for DefaultDatabase {
             )
             .await?
             .into_iter()
-            .filter(|i| i.value().drop_on.is_some())
+            .filter(|i| i.value().drop_on.is_some() && !i.value().is_secondary_index_table())
             .map(|niv| {
                 Arc::new(TableInfo::new_full(
                     self.get_db_name(),

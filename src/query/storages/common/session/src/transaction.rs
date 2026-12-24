@@ -22,6 +22,7 @@ use chrono::Utc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::schema::SecondaryIndexBinding;
 use databend_common_meta_app::schema::TableCopiedFileInfo;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
@@ -90,6 +91,8 @@ pub struct TxnTableHook {
     pub compaction_num_block_hint: u64,
     pub written_segments: HashSet<Location>,
     pub enable_auto_analyze: bool,
+    /// Set when the table is the hidden table of a SECONDARY index, reached through it.
+    pub secondary_index: Option<SecondaryIndexBinding>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -166,8 +169,11 @@ impl TxnBuffer {
 
         for (req, table_info) in req.update_table_metas {
             let table_id = req.table_id;
-            self.table_desc_to_id
-                .insert(table_info.desc.clone(), table_id);
+            // A later REFRESH in this transaction can read its hidden table only by ID.
+            if !req.new_table_meta.is_secondary_index_table() {
+                self.table_desc_to_id
+                    .insert(table_info.desc.clone(), table_id);
+            }
 
             self.mutated_tables.insert(table_id, TableInfo {
                 meta: req.new_table_meta.clone(),

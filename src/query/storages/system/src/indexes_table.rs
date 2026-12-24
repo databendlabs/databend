@@ -26,6 +26,7 @@ use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_meta_app::schema::OPT_KEY_INDEX_TABLE_ID;
 use databend_common_meta_app::schema::TableIdent;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableMeta;
@@ -119,6 +120,8 @@ impl AsyncSystemTable for IndexesTable {
                 let options = index
                     .options
                     .iter()
+                    // The hidden table of a SECONDARY index is internal.
+                    .filter(|(key, _)| key.as_str() != OPT_KEY_INDEX_TABLE_ID)
                     .map(|(key, val)| format!("{}='{}'", key, val))
                     .collect::<Vec<_>>()
                     .join(" ");

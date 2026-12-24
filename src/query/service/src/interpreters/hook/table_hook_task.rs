@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_exception::Result;
+use databend_common_meta_app::schema::SecondaryIndexBinding;
 use databend_common_pipeline::core::SharedLockGuard;
 use log::info;
 use log::warn;
@@ -42,11 +43,15 @@ pub(super) trait SchedulerTask: Send + 'static {
     fn merge(&mut self, other: Self);
 }
 
+#[derive(Clone)]
 pub struct TableHookTarget {
     pub catalog: String,
     pub database: String,
     pub table: String,
     pub table_id: u64,
+    /// Set when the table is the hidden table of a SECONDARY index, which has no name to
+    /// look up: maintenance reaches it through this binding, and only compacts it.
+    pub secondary_index: Option<SecondaryIndexBinding>,
 }
 
 impl TableHookTarget {
@@ -57,6 +62,11 @@ impl TableHookTarget {
         ctx: &Arc<QueryContext>,
         hook_name: &str,
     ) -> Result<Option<Self>> {
+        // Hidden tables have no user-visible name to resolve. Each maintenance
+        // plan checks the version and both IDs when it opens the table.
+        if self.secondary_index.is_some() {
+            return Ok(Some(self.clone()));
+        }
         let Some((database, table)) = resolve_current_table_name_by_id(
             ctx,
             hook_name,
@@ -74,6 +84,7 @@ impl TableHookTarget {
             database,
             table,
             table_id: self.table_id,
+            secondary_index: None,
         }))
     }
 }
@@ -116,11 +127,15 @@ impl TableHookTask {
                 )
             });
         }
-        self.execute_refresh().await;
-        if let Some(guard) = self.lock_guard.take() {
-            drop(guard.try_take());
+        // The hidden table of a SECONDARY index has no indexes of its own, and its
+        // statistics serve no query.
+        if self.target.secondary_index.is_none() {
+            self.execute_refresh().await;
+            if let Some(guard) = self.lock_guard.take() {
+                drop(guard.try_take());
+            }
+            self.execute_analyze().await;
         }
-        self.execute_analyze().await;
         if is_async {
             info!(
                 "Async table hook job completed for operation {}, table_id={}, table={}",
@@ -205,6 +220,7 @@ mod tests {
                 database: "default".to_string(),
                 table: table.to_string(),
                 table_id: 1,
+                secondary_index: None,
             },
             hook_settings,
             lock_opt: LockTableOption::NoLock,

@@ -2064,6 +2064,55 @@ DropTableIndex(
 
 
 ---------- Input ----------
+REFRESH INDEX idx_b ON ctl.db.t1;
+---------- Output ---------
+REFRESH INDEX idx_b ON ctl.db.t1
+---------- AST ------------
+RefreshTableIndex(
+    RefreshTableIndexStmt {
+        index_name: Identifier {
+            span: Some(
+                14..19,
+            ),
+            name: "idx_b",
+            quote: None,
+            ident_type: None,
+        },
+        index_type: Secondary,
+        catalog: Some(
+            Identifier {
+                span: Some(
+                    23..26,
+                ),
+                name: "ctl",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        database: Some(
+            Identifier {
+                span: Some(
+                    27..29,
+                ),
+                name: "db",
+                quote: None,
+                ident_type: None,
+            },
+        ),
+        table: Identifier {
+            span: Some(
+                30..32,
+            ),
+            name: "t1",
+            quote: None,
+            ident_type: None,
+        },
+        limit: None,
+    },
+)
+
+
+---------- Input ----------
 create table a (c decimal(38, 0))
 ---------- Output ---------
 CREATE TABLE a (c Decimal(38, 0))

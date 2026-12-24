@@ -178,6 +178,7 @@ async fn test_vacuum2_protects_dictionaries_from_refreshed_owner() -> anyhow::Re
             .await?;
         catalog
             .create_table_index(CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::Create,
                 table_id: stale.get_id(),
                 tenant: ctx.get_tenant(),

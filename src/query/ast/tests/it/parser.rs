@@ -522,6 +522,7 @@ fn test_statement() {
         r#"CREATE OR REPLACE NGRAM INDEX idx2 ON t1 (a, b);"#,
         r#"CREATE INDEX IF NOT EXISTS idx_b ON ctl.db.t1 (b);"#,
         r#"DROP INDEX IF EXISTS idx_b ON db.t1;"#,
+        r#"REFRESH INDEX idx_b ON ctl.db.t1;"#,
         r#"create table a (c decimal(38, 0))"#,
         r#"create table a (c decimal(38))"#,
         r#"create table a (c1 decimal(38), c2 int) partition by (c1, c2) PROPERTIES ("read.split.target-size"='134217728', "read.split.metadata-target-size"='33554432');"#,
@@ -1610,6 +1611,7 @@ SELECT * from s;"#,
                 | Statement::RefreshDynamicTable(_)
                 | Statement::CreateTableIndex(_)
                 | Statement::DropTableIndex(_)
+                | Statement::RefreshTableIndex(_)
         ) {
             let formatted = stmt.to_string();
             let tokens = tokenize_sql(&formatted).unwrap();

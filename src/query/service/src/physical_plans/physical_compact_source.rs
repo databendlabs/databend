@@ -42,7 +42,10 @@ use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformCompactIndexJoin;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
+use databend_common_storages_fuse::secondary_index::IndexRowFilter;
+use databend_common_storages_fuse::secondary_index::bind_index_table_by_id;
 use databend_common_storages_fuse::statistics::ColumnDefaults;
+use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::interpreters::common::check_expected_table_id;
@@ -64,6 +67,9 @@ pub struct CompactSource {
     pub parts: Partitions,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// The directory of the compacted snapshot, if the table is the hidden table of a
+    /// SECONDARY index: the rows rewritten keep only the blocks it covers.
+    pub block_directory: Option<BlockDirectoryMeta>,
 }
 
 #[typetag::serde]
@@ -86,6 +92,7 @@ impl IPhysicalPlan for CompactSource {
             parts: self.parts.clone(),
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
+            block_directory: self.block_directory.clone(),
         })
     }
 
@@ -189,6 +196,11 @@ impl IPhysicalPlan for CompactSource {
                 stream_ctx.clone(),
             )
         });
+        let row_filter = IndexRowFilter::try_add(
+            &mut builder.main_pipeline,
+            table,
+            self.block_directory.as_ref(),
+        )?;
         let reaggregates = add_aggregate_state_reaggregate_transform(
             &mut builder.main_pipeline,
             table.engine(),
@@ -233,6 +245,9 @@ impl IPhysicalPlan for CompactSource {
                 .add_accumulating_transformer(TransformCompactIndexJoin::default);
         }
 
+        if let Some(row_filter) = row_filter {
+            row_filter.add_report(&mut builder.main_pipeline)?;
+        }
         if is_lazy {
             builder.main_pipeline.try_resize(1)?;
             builder
@@ -264,12 +279,20 @@ impl PhysicalPlanBuilder {
             database,
             table,
             expected_table_id,
+            secondary_index,
             limit,
         } = compact_block;
 
-        let tenant = self.ctx.get_tenant();
-        let catalog = self.ctx.get_catalog(catalog).await?;
-        let tbl = catalog.get_table(&tenant, database, table).await?;
+        let tbl = match secondary_index {
+            Some(binding) => {
+                bind_index_table_by_id(self.ctx.as_ref(), catalog, database, binding).await?
+            }
+            None => {
+                let tenant = self.ctx.get_tenant();
+                let catalog = self.ctx.get_catalog(catalog).await?;
+                catalog.get_table(&tenant, database, table).await?
+            }
+        };
         check_expected_table_id(tbl.get_id(), *expected_table_id)?;
         tbl.check_mutable_for_maintenance()?;
 
@@ -285,12 +308,14 @@ impl PhysicalPlanBuilder {
         let table_meta_timestamps = self
             .ctx
             .get_table_meta_timestamps(tbl.as_ref(), Some(snapshot.clone()))?;
+        let block_directory = IndexRowFilter::directory_of(&table_info, &snapshot)?;
 
         let merge_meta = parts.partitions_type() == PartInfoType::LazyLevel;
         let mut root: PhysicalPlan = PhysicalPlan::new(CompactSource {
             parts,
             table_info: table_info.clone(),
             table_meta_timestamps,
+            block_directory,
             meta: PhysicalPlanMeta::new("ConstantTableScan"),
         });
 

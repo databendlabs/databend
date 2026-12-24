@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
@@ -25,6 +26,7 @@ use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_USER_DICTIONA
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::common::check_materialized_view_license;
+use crate::interpreters::common::secondary_index_table_meta;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextTableAccess;
@@ -59,10 +61,22 @@ impl Interpreter for CreateTableIndexInterpreter {
             let table_id = self.plan.table_id;
             let catalog = self.ctx.get_catalog(&self.plan.catalog).await?;
             let tenant = self.ctx.get_tenant();
-            if let Some(table_meta) = catalog.get_table_meta_by_id(table_id).await? {
+            let table_meta = catalog.get_table_meta_by_id(table_id).await?;
+            if let Some(table_meta) = &table_meta {
                 check_materialized_view_license(&self.ctx, &table_meta.data.engine)?;
             }
             let index_type = TableIndexType::from(self.plan.index_type);
+            let index_table = match (&index_type, &table_meta, &column_ids[..]) {
+                (TableIndexType::Secondary, Some(table_meta), [column_id]) => {
+                    Some(secondary_index_table_meta(&table_meta.data, *column_id)?)
+                }
+                (TableIndexType::Secondary, _, _) => {
+                    return Err(ErrorCode::UnsupportedIndex(format!(
+                        "cannot create SECONDARY index {index_name} on table {table_id}"
+                    )));
+                }
+                _ => None,
+            };
 
             // The dictionary is written to the table storage before the index is registered.
             let mut options = self.plan.index_options.clone();
@@ -84,6 +98,7 @@ impl Interpreter for CreateTableIndexInterpreter {
             }
 
             let create_index_req = CreateTableIndexReq {
+                index_table,
                 create_option: self.plan.create_option,
                 index_type,
                 tenant,

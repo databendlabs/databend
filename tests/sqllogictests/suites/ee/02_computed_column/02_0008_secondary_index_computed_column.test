@@ -1,0 +1,82 @@
+## Copyright 2026 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     http://www.apache.org/licenses/LICENSE-2.0
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+statement ok
+CREATE OR REPLACE DATABASE test_secondary_index_computed
+
+statement ok
+USE test_secondary_index_computed
+
+## A VIRTUAL column has no stored values to index.
+statement ok
+CREATE TABLE v (id INT, w INT AS (id + 1) VIRTUAL)
+
+statement error 1601
+CREATE INDEX idx_w ON v (w)
+
+## A STORED column added without a rewrite is indexed once every block stores it.
+statement ok
+SET enable_stored_column_rewrite = 0
+
+statement ok
+CREATE TABLE s (id INT, note STRING)
+
+statement ok
+INSERT INTO s VALUES (1, 'a'), (2, 'b')
+
+statement ok
+INSERT INTO s VALUES (3, 'c')
+
+statement ok
+ALTER TABLE s ADD COLUMN h INT AS (id % 2) STORED
+
+statement ok
+CREATE INDEX idx_h ON s (h)
+
+statement error 1602
+REFRESH INDEX idx_h ON s
+
+statement ok
+REFRESH STORED COLUMN h ON s
+
+query I
+REFRESH INDEX idx_h ON s
+----
+2
+
+## VACUUM of the table also vacuums its index tables, which keep what the index needs.
+statement ok
+VACUUM TABLE s
+
+statement ok
+INSERT INTO s (id, note) VALUES (4, 'd')
+
+query I
+REFRESH INDEX idx_h ON s
+----
+1
+
+query I
+REFRESH INDEX idx_h ON s
+----
+0
+
+statement ok
+UNSET enable_stored_column_rewrite
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_secondary_index_computed

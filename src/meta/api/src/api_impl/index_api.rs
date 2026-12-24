@@ -21,6 +21,7 @@ use databend_common_meta_app::app_error::AppError;
 use databend_common_meta_app::app_error::DuplicatedIndexColumnId;
 use databend_common_meta_app::app_error::IndexColumnIdNotFound;
 use databend_common_meta_app::app_error::UnknownTableId;
+use databend_common_meta_app::id_generator::IdGenerator;
 use databend_common_meta_app::schema::CreateIndexReply;
 use databend_common_meta_app::schema::CreateIndexReq;
 use databend_common_meta_app::schema::CreateOption;
@@ -36,6 +37,7 @@ use databend_common_meta_app::schema::ListIndexesReq;
 use databend_common_meta_app::schema::TableId;
 use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::TableIndex;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::index_id_ident::IndexId;
 use databend_common_meta_app::schema::index_id_ident::IndexIdIdent;
 use databend_common_meta_app::schema::index_id_to_name_ident::IndexIdToNameIdent;
@@ -62,8 +64,10 @@ use log::debug;
 use log::warn;
 use uuid::Uuid;
 
+use super::schema_api::append_drop_table_index;
 use super::schema_api::mark_index_as_deleted;
-use super::schema_api::mark_table_index_as_deleted;
+use super::secondary_index_util::append_create_index_table;
+use crate::fetch_id;
 use crate::kv_app_error::KVAppError;
 use crate::kv_pb_api::KVPbApi;
 use crate::meta_txn_error::MetaTxnError;
@@ -270,6 +274,16 @@ where
         let tbid = TableId {
             table_id: req.table_id,
         };
+        if (req.index_type == TableIndexType::Secondary) != req.index_table.is_some() {
+            return Err(KVAppError::AppError(AppError::UnknownIndex(
+                UnknownError::<IndexName>::new(
+                    req.name.clone(),
+                    "create_table_index: a SECONDARY index, and only it, has an index table",
+                ),
+            )));
+        }
+        // Like a table id, the id of the index table does not change across retries.
+        let mut index_table_id = None;
 
         let mut trials = txn_backoff(None, func_name!());
         loop {
@@ -326,7 +340,7 @@ where
             // If the index type, column ids and options do not change,
             // use the old index version, otherwise create a new index version.
             let mut old_version = None;
-            let mut mark_delete_op = None;
+            let mut txn_req = TxnRequest::new(vec![txn_cond_eq_seq(&tbid, tb_meta_seq)], vec![]);
             if let Some(old_index) = indexes.get(&req.name) {
                 if old_index.index_type == req.index_type
                     && old_index.column_ids == req.column_ids
@@ -334,19 +348,19 @@ where
                 {
                     old_version = Some(old_index.version.clone());
                 } else {
-                    mark_delete_op = mark_table_index_as_deleted(
+                    append_drop_table_index(
+                        self,
                         &req.tenant,
                         req.table_id,
-                        &req.name,
-                        &old_index.index_type,
-                        &old_index.version,
-                    )?
-                    .map(|(m_key, m_value)| TxnOp::put(m_key, m_value));
+                        old_index,
+                        &mut txn_req,
+                    )
+                    .await?;
                 }
             }
-            let version = old_version.unwrap_or(Uuid::new_v4().simple().to_string());
+            let version = old_version.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
 
-            let index = TableIndex {
+            let mut index = TableIndex {
                 index_type: req.index_type.clone(),
                 name: req.name.clone(),
                 column_ids: req.column_ids.clone(),
@@ -354,19 +368,26 @@ where
                 version,
                 options: req.options.clone(),
             };
-            indexes.insert(req.name.clone(), index);
-
-            let mut txn_req = TxnRequest::new(
-                //
-                vec![txn_cond_eq_seq(&tbid, tb_meta_seq)],
-                vec![
-                    txn_put_pb_with_ttl(&tbid, &table_meta, None), // tb_id -> tb_meta
-                ],
-            );
-
-            if let Some(mark_delete_op) = mark_delete_op {
-                txn_req.if_then.push(mark_delete_op);
+            if let Some(template) = &req.index_table {
+                let id = match index_table_id {
+                    Some(id) => id,
+                    None => *index_table_id.insert(fetch_id(self, IdGenerator::table_id()).await?),
+                };
+                append_create_index_table(
+                    self,
+                    req.table_id,
+                    &mut index,
+                    template,
+                    id,
+                    &mut txn_req,
+                )
+                .await?;
             }
+            table_meta.indexes.insert(req.name.clone(), index);
+            // tb_id -> tb_meta
+            txn_req
+                .if_then
+                .push(txn_put_pb_with_ttl(&tbid, &table_meta, None));
 
             let (succ, _responses) = send_txn(self, txn_req).await?;
 
@@ -431,24 +452,14 @@ where
                 )));
             }
 
-            let mut if_then = vec![txn_put_pb(&tbid, &table_meta)]; // tb_id -> tb_meta
-            if let Some((m_key, m_value)) = mark_table_index_as_deleted(
-                &req.tenant,
-                req.table_id,
-                &req.name,
-                &req.index_type,
-                &index.version,
-            )? {
-                if_then.push(TxnOp::put(m_key, m_value));
-            }
-
-            let txn_req = TxnRequest::new(
+            let mut txn_req = TxnRequest::new(
                 vec![
                     // table is not changed
                     txn_cond_seq(&tbid, Eq, seq_meta.seq),
                 ],
-                if_then,
+                vec![txn_put_pb(&tbid, &table_meta)], // tb_id -> tb_meta
             );
+            append_drop_table_index(self, &req.tenant, req.table_id, &index, &mut txn_req).await?;
 
             let (succ, _responses) = send_txn(self, txn_req).await?;
             debug!(id :? =(&tbid),succ = succ;"drop_table_index");

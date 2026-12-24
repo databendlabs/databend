@@ -295,8 +295,9 @@ pub enum TableIndexType {
     /// This release only decodes the variant so table metadata that carries it
     /// remains readable; creating or refreshing such an index is rejected.
     Bloom = 4,
-    /// Table-level index on one column. Only the definition is stored: no
-    /// index data is built or read, and dropping it leaves nothing to vacuum.
+    /// Table-level index on one column. Its data lives in a hidden Fuse table bound to the
+    /// index, see [`crate::schema::secondary_index`]; dropping the index drops that table, so
+    /// no index data is marked for vacuum.
     Secondary = 5,
 }
 
@@ -1006,6 +1007,10 @@ pub struct CreateTableIndexReq {
     pub column_ids: Vec<u32>,
     pub sync_creation: bool,
     pub options: BTreeMap<String, String>,
+    /// The hidden table a SECONDARY index stores its data in, created in the same
+    /// transaction; `None` for every other index type. Meta assigns its ID and name,
+    /// and the options that bind it to the index.
+    pub index_table: Option<TableMeta>,
 }
 
 impl Display for CreateTableIndexReq {

@@ -176,6 +176,7 @@ async fn compact_table(
             database: compact_target.database.clone(),
             table: compact_target.table.clone(),
             expected_table_id: Some(compact_target.table_id),
+            secondary_index: compact_target.secondary_index.clone(),
             limit: compaction_limits.clone(),
         });
         let s_expr = SExpr::create_leaf(Arc::new(compact_block));
@@ -226,25 +227,39 @@ async fn compact_table(
     compact_result?;
 
     {
-        let table = ctx
-            .get_table(
+        // Hidden index tables are always clustered by index_key. The recluster
+        // interpreter will open the table by ID and check the binding.
+        let target = if compact_target.secondary_index.is_some() {
+            Some(MaintenanceTarget::Table)
+        } else {
+            let table = ctx
+                .get_table(
+                    &compact_target.catalog,
+                    &compact_target.database,
+                    &compact_target.table,
+                )
+                .await?;
+            if !table_id_matches_target(
+                "compact",
+                Some(compact_target.table_id),
+                table.get_id(),
                 &compact_target.catalog,
                 &compact_target.database,
                 &compact_target.table,
-            )
-            .await?;
-        if !table_id_matches_target(
-            "compact",
-            Some(compact_target.table_id),
-            table.get_id(),
-            &compact_target.catalog,
-            &compact_target.database,
-            &compact_target.table,
-        ) {
-            return Ok(());
-        }
-        // do recluster.
-        if table.cluster_key_meta().is_some() {
+            ) {
+                return Ok(());
+            }
+            table.cluster_key_meta().map(|_| {
+                if is_materialized_view_engine(table.engine()) {
+                    MaintenanceTarget::MaterializedView {
+                        table_id: table.get_id(),
+                    }
+                } else {
+                    MaintenanceTarget::Table
+                }
+            })
+        };
+        if let Some(target) = target {
             let recluster_start = Instant::now();
             let recluster_result: Result<()> = async {
                 // evict the table from cache
@@ -257,19 +272,13 @@ async fn compact_table(
                 // disk IO). Admission must then keep tasks inside the memory budget.
                 // TODO: remove once the async hook is enabled.
                 ctx.set_enable_sort_spill(false);
-                let target = if is_materialized_view_engine(table.engine()) {
-                    MaintenanceTarget::MaterializedView {
-                        table_id: table.get_id(),
-                    }
-                } else {
-                    MaintenanceTarget::Table
-                };
                 let recluster = ReclusterPlan {
                     catalog: compact_target.catalog.clone(),
                     database: compact_target.database.clone(),
                     table: compact_target.table.clone(),
                     target,
                     expected_table_id: Some(compact_target.table_id),
+                    secondary_index: compact_target.secondary_index.clone(),
                     limit: Some(settings.get_auto_compaction_segments_limit()? as usize),
                     selection: None,
                     is_final: false,

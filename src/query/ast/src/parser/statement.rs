@@ -1932,6 +1932,23 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
+    // Secondary indexes have no type keyword and no LIMIT: a refresh covers the whole table.
+    let refresh_secondary_index = map(
+        rule! {
+            REFRESH ~ INDEX ~ #ident ~ ^ON ~ ^#dot_separated_idents_1_to_3
+        },
+        |(_, _, index_name, _, (catalog, database, table))| {
+            Statement::RefreshTableIndex(RefreshTableIndexStmt {
+                index_name,
+                index_type: TableIndexType::Secondary,
+                catalog,
+                database,
+                table,
+                limit: None,
+            })
+        },
+    );
+
     let refresh_virtual_column = map(
         rule! {
             REFRESH ~ VIRTUAL ~ ^COLUMN ~ ^( FOR | ON ) ~ ^#dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? ~ OVERWRITE?
@@ -3295,6 +3312,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             | #refresh_materialized_view: "`REFRESH MATERIALIZED VIEW [<database>.]<view> [LIMIT <rows>]`"
             | #refresh_dynamic_table: "`REFRESH DYNAMIC TABLE [<database>.]<table>`"
             | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [LIMIT <limit>]`"
+            | #refresh_secondary_index: "`REFRESH INDEX <index> ON [<database>.]<table>`"
             | #refresh_virtual_column: "`REFRESH VIRTUAL COLUMN FOR [<database>.]<table>`"
             | #refresh_stored_column: "`REFRESH STORED COLUMN [<col>, ...] ON [<database>.]<table> [WHERE <expr>] [LIMIT <n>]`"
         ).parse(i),

@@ -199,6 +199,7 @@ impl HookOperator {
                     table_id,
                     written_segments: ctx.written_segment_locations().list().into_iter().collect(),
                     enable_auto_analyze: ctx.get_enable_auto_analyze(),
+                    secondary_index: None,
                 };
                 ctx.txn_mgr()
                     .lock()
@@ -236,6 +237,7 @@ impl HookOperator {
                 database: self.database.clone(),
                 table: self.table.clone(),
                 table_id,
+                secondary_index: None,
             },
             hook_settings: TableHookTaskSettings::create(&self.ctx),
             lock_opt,
@@ -308,6 +310,7 @@ async fn create_deferred_table_hook_task(
             database: hook.database,
             table: hook.table,
             table_id: hook.table_id,
+            secondary_index: hook.secondary_index,
         },
         hook_settings: TableHookTaskSettings {
             compact_after_write: hook.compaction_num_block_hint > 0,

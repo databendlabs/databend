@@ -48,6 +48,7 @@ pub use v2::fp16_centroid;
 pub use v2::pack_vector_statistics;
 pub use v2::validate_segment_partition_statistics;
 pub use v2::widen_decimal_scalar;
+pub use v4::BlockDirectoryMeta;
 pub use v4::CompactSegmentInfo;
 pub use v4::LogicalChangeCounters;
 pub use v4::RawBlockMeta;
