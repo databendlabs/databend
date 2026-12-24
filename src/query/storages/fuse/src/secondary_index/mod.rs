@@ -43,6 +43,7 @@ mod prune;
 mod refresh;
 mod rewrite;
 mod sorted_runs;
+mod write_tracker;
 
 pub use build::IndexRowsSlot;
 pub use build::WrittenIndexRows;

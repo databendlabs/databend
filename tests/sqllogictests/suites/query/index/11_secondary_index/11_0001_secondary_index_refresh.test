@@ -298,11 +298,12 @@ SELECT a FROM t_add WHERE b = 10 AND c = 20 AND d = 'hi'
 statement ok
 DROP TABLE t_add
 
-# Dropped hidden tables are not listed either.
+# Dropped hidden tables are not listed either (dropped user table `t_add` still is).
 query T
 SELECT name FROM system.tables_with_history WHERE database = 'test_secondary_index_refresh' ORDER BY name
 ----
 t
+t_add
 
 query T
 SHOW TABLES

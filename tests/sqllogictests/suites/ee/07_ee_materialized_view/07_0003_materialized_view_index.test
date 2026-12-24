@@ -145,6 +145,9 @@ statement ok
 create materialized view `test_mv_dot.db`.mv_dot as select id, v from `test_mv_dot.db`.src
 
 statement ok
+refresh materialized view `test_mv_dot.db`.mv_dot
+
+statement ok
 create index mv_dot_id on `test_mv_dot.db`.mv_dot(id)
 
 query I

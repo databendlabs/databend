@@ -16,9 +16,7 @@
 //! table snapshot, and commit the index rows and the new directory in one snapshot.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::catalog::Catalog;
@@ -54,28 +52,14 @@ use futures::future::try_join_all;
 use log::info;
 use log::warn;
 use opendal::Operator;
-use opendal::raw::Access;
-use opendal::raw::Layer;
-use opendal::raw::LayeredAccess;
-use opendal::raw::OpList;
-use opendal::raw::OpRead;
-use opendal::raw::OpWrite;
-use opendal::raw::RpDelete;
-use opendal::raw::RpList;
-use opendal::raw::RpRead;
-use opendal::raw::RpWrite;
-use parking_lot::Mutex;
 use uuid::Uuid;
 
-use crate::FUSE_TBL_SEGMENT_STATISTICS_PREFIX;
 use crate::FuseSegmentFormat;
 use crate::FuseTable;
-use crate::constants::FUSE_TBL_SEGMENT_PREFIX;
 use crate::io::FuseCaches;
 use crate::io::MetaWriter;
 use crate::io::SegmentInfoReader;
 use crate::io::TableFiles;
-use crate::io::TableMetaLocationGenerator;
 use crate::operations::ConflictResolveContext;
 use crate::operations::is_auto_vacuum_enabled;
 use crate::operations::set_maintenance_hint;
@@ -89,6 +73,8 @@ use crate::secondary_index::file_uuid;
 use crate::secondary_index::index_block_id;
 use crate::secondary_index::merge::DirectoryMerger;
 use crate::secondary_index::merge::align_segments;
+use crate::secondary_index::write_tracker::CLEANUP_DRAIN_TIMEOUT;
+use crate::secondary_index::write_tracker::WriteTracker;
 use crate::segment_format_from_location;
 use crate::statistics::reducers::merge_statistics_mut;
 
@@ -303,137 +289,6 @@ pub enum RefreshPlan {
     },
 }
 
-/// OpenDAL layer that records every object path an attempt opens for writing, so an aborted
-/// or definitely rejected refresh cleans up only this attempt's objects (including partial
-/// blocks, bloom files, segments, `_hs/` stats, `_bd/` directories, and unpublished snapshots).
-#[derive(Clone, Debug, Default)]
-struct WriteTrackerLayer {
-    written_paths: Arc<Mutex<BTreeSet<String>>>,
-}
-
-impl WriteTrackerLayer {
-    fn new(written_paths: Arc<Mutex<BTreeSet<String>>>) -> Self {
-        Self { written_paths }
-    }
-}
-
-impl<A: Access> Layer<A> for WriteTrackerLayer {
-    type LayeredAccess = WriteTrackerAccessor<A>;
-
-    fn layer(&self, inner: A) -> Self::LayeredAccess {
-        WriteTrackerAccessor {
-            inner,
-            written_paths: self.written_paths.clone(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct WriteTrackerAccessor<A: Access> {
-    inner: A,
-    written_paths: Arc<Mutex<BTreeSet<String>>>,
-}
-
-impl<A: Access> LayeredAccess for WriteTrackerAccessor<A> {
-    type Inner = A;
-    type Reader = A::Reader;
-    type Writer = A::Writer;
-    type Lister = A::Lister;
-    type Deleter = A::Deleter;
-
-    fn inner(&self) -> &Self::Inner {
-        &self.inner
-    }
-
-    async fn read(&self, path: &str, args: OpRead) -> opendal::Result<(RpRead, Self::Reader)> {
-        self.inner.read(path, args).await
-    }
-
-    async fn write(&self, path: &str, args: OpWrite) -> opendal::Result<(RpWrite, Self::Writer)> {
-        let normalized = path.trim_start_matches('/');
-        if !normalized.is_empty() {
-            self.written_paths.lock().insert(normalized.to_string());
-        }
-        self.inner.write(path, args).await
-    }
-
-    async fn list(&self, path: &str, args: OpList) -> opendal::Result<(RpList, Self::Lister)> {
-        self.inner.list(path, args).await
-    }
-
-    async fn delete(&self) -> opendal::Result<(RpDelete, Self::Deleter)> {
-        self.inner.delete().await
-    }
-}
-
-/// Removes unpublished paths written by an aborted attempt in VACUUM-safe order:
-/// `_hs/` segment statistics are deleted strictly before their companion `_sg/`
-/// segments. If deleting `_hs/` fails, companion `_sg/` files are retained so
-/// VACUUM can still derive and collect both.
-async fn cleanup_written_paths_with<F, Fut>(paths: BTreeSet<String>, mut delete_batch: F)
-where
-    F: FnMut(Vec<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
-{
-    if paths.is_empty() {
-        return;
-    }
-    let mut stats_paths = Vec::new();
-    let mut stats_set = HashSet::new();
-    let mut segment_paths = Vec::new();
-    let mut other_paths = Vec::new();
-
-    for path in paths {
-        let normalized = path.trim_start_matches('/').to_string();
-        if normalized.is_empty() {
-            continue;
-        }
-        match normalized.rsplit('/').nth(1) {
-            Some(FUSE_TBL_SEGMENT_STATISTICS_PREFIX) => {
-                stats_set.insert(normalized.clone());
-                stats_paths.push(normalized);
-            }
-            Some(FUSE_TBL_SEGMENT_PREFIX) => {
-                segment_paths.push(normalized);
-            }
-            _ => {
-                other_paths.push(normalized);
-            }
-        }
-    }
-
-    let mut segments_with_stats = Vec::new();
-    for seg in segment_paths {
-        let derived =
-            TableMetaLocationGenerator::gen_segment_stats_location_from_segment_location(&seg);
-        if stats_set.contains(derived.trim_start_matches('/')) {
-            segments_with_stats.push(seg);
-        } else {
-            other_paths.push(seg);
-        }
-    }
-
-    if !stats_paths.is_empty() {
-        match delete_batch(stats_paths).await {
-            Ok(()) => other_paths.extend(segments_with_stats),
-            Err(err) => {
-                warn!(
-                    "failed to clean up unpublished secondary index segment stats; keeping {} companion segment(s) for VACUUM: {err}",
-                    segments_with_stats.len()
-                );
-            }
-        }
-    } else {
-        other_paths.extend(segments_with_stats);
-    }
-
-    if !other_paths.is_empty()
-        && let Err(err) = delete_batch(other_paths).await
-    {
-        warn!("failed to clean up unpublished secondary index objects: {err}");
-    }
-}
-
 fn is_definite_meta_rejection(err: &ErrorCode) -> bool {
     matches!(
         err.code(),
@@ -457,8 +312,8 @@ pub struct SecondaryIndexRefresh {
     /// The indexed column, as the base table defines it now.
     field: TableField,
     timestamps: TableMetaTimestamps,
-    /// Object paths opened for writing by this attempt, for cleanup on confirmed non-commit.
-    written_paths: Arc<Mutex<BTreeSet<String>>>,
+    /// Per-attempt write tracker for sealing in-flight writes and cleaning up on non-commit.
+    write_tracker: Arc<WriteTracker>,
 }
 
 impl SecondaryIndexRefresh {
@@ -549,7 +404,7 @@ impl SecondaryIndexRefresh {
             target,
             field,
             timestamps,
-            written_paths: Arc::new(Mutex::new(BTreeSet::new())),
+            write_tracker: WriteTracker::new(),
         })
     }
 
@@ -564,7 +419,7 @@ impl SecondaryIndexRefresh {
     fn tracked_operator(&self) -> Operator {
         self.index_table()
             .get_operator()
-            .layer(WriteTrackerLayer::new(self.written_paths.clone()))
+            .layer(self.write_tracker.layer())
     }
 
     pub(crate) fn tracked_index_table(&self) -> FuseTable {
@@ -800,25 +655,23 @@ impl SecondaryIndexRefresh {
     }
 
     /// Best-effort removes all unpublished objects written by this attempt (`_bd/`, `_b/`,
-    /// `_i/`, `_hs/`, `_sg/`, `_ss/`) after a confirmed non-commit (pre-Meta failure, aborted
-    /// build pipeline, or definite Meta rejection). Never call when the Meta commit outcome is
+    /// `_i_b_v2/`, `_hs/`, `_sg/`, `_ss/`) after a confirmed non-commit (pre-Meta failure,
+    /// aborted build pipeline, or definite Meta rejection). Seals against late writes and
+    /// drains in-flight writes before deleting. Never call when the Meta commit outcome is
     /// ambiguous.
     pub async fn cleanup_unpublished(&self, ctx: Arc<dyn TableContext>) {
-        let paths = std::mem::take(&mut *self.written_paths.lock());
-        if paths.is_empty() {
-            return;
-        }
         let operator = self.index_table().get_operator();
-        cleanup_written_paths_with(paths, |batch| {
-            let ctx = ctx.clone();
-            let operator = operator.clone();
-            async move {
-                TableFiles::create(ctx, operator)
-                    .remove_file_in_batch(&batch)
-                    .await
-            }
-        })
-        .await;
+        self.write_tracker
+            .cleanup_with(CLEANUP_DRAIN_TIMEOUT, |batch| {
+                let ctx = ctx.clone();
+                let operator = operator.clone();
+                async move {
+                    TableFiles::create(ctx, operator)
+                        .remove_file_in_batch(&batch)
+                        .await
+                }
+            })
+            .await;
     }
 
     /// Commits a snapshot of the hidden table with the index rows `written` adds, if any, and
@@ -1102,126 +955,6 @@ mod tests {
         assert!(files[0].col_metas.is_empty());
         assert_eq!(files[1].col_metas.len(), 1);
         assert!(slim.column_chunk(&3).is_none());
-    }
-
-    #[tokio::test]
-    async fn test_write_tracker_and_cleanup_deletes_stats_before_segments() {
-        let base_op = Operator::new(opendal::services::Memory::default())
-            .unwrap()
-            .finish();
-        let written_paths = Arc::new(Mutex::new(BTreeSet::new()));
-        let tracked = base_op
-            .clone()
-            .layer(WriteTrackerLayer::new(written_paths.clone()));
-
-        let seg_with_stats = "1/2/_sg/00000000000000000000000000000001_v4.json";
-        let stats_path =
-            TableMetaLocationGenerator::gen_segment_stats_location_from_segment_location(
-                seg_with_stats,
-            );
-        let seg_without_stats = "1/2/_sg/00000000000000000000000000000002_v4.json";
-        let block_path = "1/2/_b/00000000000000000000000000000003_v4.parquet";
-        let bloom_path = "1/2/_i_b_v2/00000000000000000000000000000003_v4.parquet";
-        let dir_path = "1/2/_bd/00000000000000000000000000000004_v1.parquet";
-        let snap_path = "1/2/_ss/00000000000000000000000000000005_v5.json";
-        let other_attempt = "1/2/_b/concurrent_attempt_v4.parquet";
-
-        // Another concurrent attempt's object must never be touched.
-        base_op.write(other_attempt, "keep").await.unwrap();
-        for path in [
-            seg_with_stats,
-            &stats_path,
-            seg_without_stats,
-            block_path,
-            bloom_path,
-            dir_path,
-            snap_path,
-        ] {
-            tracked.write(path, "data").await.unwrap();
-        }
-
-        let mut deleted_batches = Vec::new();
-        let paths = std::mem::take(&mut *written_paths.lock());
-        cleanup_written_paths_with(paths, |batch| {
-            let op = base_op.clone();
-            deleted_batches.push(batch.clone());
-            async move {
-                op.delete_iter(batch).await?;
-                Ok(())
-            }
-        })
-        .await;
-
-        // First batch deletes `_hs/` stats strictly before the second batch deletes `_sg/`.
-        assert_eq!(deleted_batches.len(), 2);
-        assert_eq!(deleted_batches[0], vec![stats_path.clone()]);
-        assert!(deleted_batches[1].contains(&seg_with_stats.to_string()));
-        assert!(deleted_batches[1].contains(&seg_without_stats.to_string()));
-        assert!(deleted_batches[1].contains(&block_path.to_string()));
-        assert!(deleted_batches[1].contains(&bloom_path.to_string()));
-        assert!(deleted_batches[1].contains(&dir_path.to_string()));
-        assert!(deleted_batches[1].contains(&snap_path.to_string()));
-
-        for path in [
-            seg_with_stats,
-            &stats_path,
-            seg_without_stats,
-            block_path,
-            bloom_path,
-            dir_path,
-            snap_path,
-        ] {
-            assert!(
-                !base_op.exists(path).await.unwrap(),
-                "{path} should be gone"
-            );
-        }
-        assert!(base_op.exists(other_attempt).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_cleanup_keeps_companion_segment_when_stats_delete_fails() {
-        let base_op = Operator::new(opendal::services::Memory::default())
-            .unwrap()
-            .finish();
-        let written_paths = Arc::new(Mutex::new(BTreeSet::new()));
-        let tracked = base_op
-            .clone()
-            .layer(WriteTrackerLayer::new(written_paths.clone()));
-
-        let seg_with_stats = "1/2/_sg/00000000000000000000000000000010_v4.json";
-        let stats_path =
-            TableMetaLocationGenerator::gen_segment_stats_location_from_segment_location(
-                seg_with_stats,
-            );
-        let seg_without_stats = "1/2/_sg/00000000000000000000000000000011_v4.json";
-        let block_path = "1/2/_b/00000000000000000000000000000012_v4.parquet";
-
-        for path in [seg_with_stats, &stats_path, seg_without_stats, block_path] {
-            tracked.write(path, "data").await.unwrap();
-        }
-
-        let paths = std::mem::take(&mut *written_paths.lock());
-        let mut call = 0;
-        cleanup_written_paths_with(paths, |batch| {
-            call += 1;
-            let op = base_op.clone();
-            async move {
-                if call == 1 {
-                    return Err(ErrorCode::StorageOther("injected stats delete error"));
-                }
-                op.delete_iter(batch).await?;
-                Ok(())
-            }
-        })
-        .await;
-
-        // Stats and its companion segment stay so VACUUM can still derive `_hs/` from `_sg/`.
-        assert!(base_op.exists(&stats_path).await.unwrap());
-        assert!(base_op.exists(seg_with_stats).await.unwrap());
-        // Unrelated objects and segments without stats are still cleaned up.
-        assert!(!base_op.exists(seg_without_stats).await.unwrap());
-        assert!(!base_op.exists(block_path).await.unwrap());
     }
 
     #[test]
