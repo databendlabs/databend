@@ -317,3 +317,34 @@ USE default
 
 statement ok
 DROP DATABASE test_secondary_index_refresh
+
+# Secondary indexes work in databases whose names contain dots.
+statement ok
+CREATE DATABASE `test_si_dot.db`
+
+statement ok
+CREATE TABLE `test_si_dot.db`.t_dot (x INT, v STRING)
+
+statement ok
+INSERT INTO `test_si_dot.db`.t_dot VALUES (1, 'a'), (2, 'b')
+
+statement ok
+CREATE INDEX idx_dot ON `test_si_dot.db`.t_dot (x)
+
+query I
+REFRESH INDEX idx_dot ON `test_si_dot.db`.t_dot
+----
+1
+
+query I
+REFRESH INDEX idx_dot ON `test_si_dot.db`.t_dot
+----
+0
+
+query T
+SELECT v FROM `test_si_dot.db`.t_dot WHERE x = 2
+----
+b
+
+statement ok
+DROP DATABASE `test_si_dot.db`

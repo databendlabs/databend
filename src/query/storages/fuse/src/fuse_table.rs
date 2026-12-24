@@ -2093,21 +2093,9 @@ pub enum RetentionPolicy {
 /// treat them as trusted (e.g. allow the AWS credential chain and skip the
 /// user-SQL endpoint egress policy).
 fn is_system_history_table(table_info: &TableInfo, storage: &StorageParams) -> bool {
-    database_name_of(table_info)
-        .is_some_and(|db_name| is_history_log_table(db_name, &table_info.name, storage))
-}
-
-/// The database name of a table loaded by name, whose `desc` is
-/// `'<db_name>'.'<table_name>'`.
-///
-/// The known table name is stripped from the end rather than splitting on
-/// `.`, as the database name may itself contain `'.'`.
-fn database_name_of(table_info: &TableInfo) -> Option<&str> {
     table_info
-        .desc
-        .strip_suffix(&format!(".'{}'", table_info.name))?
-        .strip_prefix('\'')?
-        .strip_suffix('\'')
+        .database_name_from_desc()
+        .is_some_and(|db_name| is_history_log_table(db_name, &table_info.name, storage))
 }
 
 /// Force-enable the AWS credential chain on S3 storage params when it has not
@@ -2157,7 +2145,6 @@ mod tests {
     use super::TableStorageKind;
     use super::allow_credential_chain_for_s3;
     use super::apply_storage_class;
-    use super::database_name_of;
     use super::is_system_history_table;
 
     fn table_info_with_db(db_name: &str) -> TableInfo {
@@ -2187,14 +2174,20 @@ mod tests {
             "",
         ] {
             let info = table_info_with_db(db);
-            assert_eq!(database_name_of(&info), Some(db), "{}", info.desc);
+            assert_eq!(info.database_name_from_desc(), Some(db), "{}", info.desc);
+            assert_eq!(info.database_name().unwrap(), db, "{}", info.desc);
+
+            let mut mv = info.clone();
+            mv.meta.engine = "MATERIALIZED_VIEW".to_string();
+            assert_eq!(mv.database_name().unwrap(), db, "{}", mv.desc);
         }
 
         // Not a `'<db_name>'.'<table_name>'` desc of this table.
         for desc in ["", "'system_history'.'other'", "system_history.t", "'t'"] {
             let mut info = table_info_with_db("system_history");
             info.desc = desc.to_string();
-            assert_eq!(database_name_of(&info), None, "{desc}");
+            assert_eq!(info.database_name_from_desc(), None, "{desc}");
+            assert!(info.database_name().is_err(), "{desc}");
         }
     }
 

@@ -169,7 +169,7 @@ impl SecondaryIndexRefresh {
             Projection::Columns(vec![position]),
             CachePolicy::READ_ONLY,
         )?;
-        let hidden = self.index_table();
+        let hidden = self.tracked_index_table();
         let key_type = hidden
             .schema()
             .fields()
@@ -277,7 +277,7 @@ impl SecondaryIndexRefresh {
                 ctx.clone(),
                 input,
                 output,
-                hidden,
+                &hidden,
                 cluster_stats_gen.clone(),
                 MutationKind::Insert,
                 timestamps,

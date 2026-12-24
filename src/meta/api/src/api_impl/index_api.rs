@@ -381,6 +381,7 @@ where
                     .and_then(|cid| table_meta.schema.field_of_column_id(*cid).ok())
                     .is_some_and(|field| {
                         !matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                            && TableIndex::is_supported_secondary_key_type(field.data_type())
                             && template.schema.fields().first().map(|f| f.data_type())
                                 == Some(&field.data_type().wrap_nullable())
                     })

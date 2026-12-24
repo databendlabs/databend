@@ -39,7 +39,7 @@ const MAX_VALUES: usize = 65_536;
 #[derive(Clone)]
 pub(super) struct InList {
     arg: Expr<String>,
-    /// The non-NULL elements of the array, sorted and distinct.
+    /// The elements of a NULL-free constant array, sorted and distinct.
     values: Vec<Scalar>,
 }
 

@@ -30,6 +30,7 @@ use chrono::Utc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::VirtualDataSchema;
 use databend_meta_client::kvapi;
@@ -110,6 +111,17 @@ impl TableInfo {
         matches!(self.db_type, DatabaseType::SharedDB)
     }
 
+    /// The database name extracted from `desc` (`'<db_name>'.'<table_name>'`).
+    ///
+    /// Strips the known table name from the end rather than splitting on `.`,
+    /// because the database name itself may contain `.`.
+    pub fn database_name_from_desc(&self) -> Option<&str> {
+        self.desc
+            .strip_suffix(&format!(".'{}'", self.name))?
+            .strip_prefix('\'')?
+            .strip_suffix('\'')
+    }
+
     pub fn database_name(&self) -> Result<&str> {
         if self.engine() != "FUSE" && !crate::schema::is_materialized_view_engine(self.engine()) {
             return Err(ErrorCode::Internal(format!(
@@ -117,20 +129,12 @@ impl TableInfo {
                 self.engine()
             )));
         }
-        // desc format is "'db_name'.'table_name'"
-        let raw = self
-            .desc
-            .split('.')
-            .next()
-            .ok_or_else(|| ErrorCode::Internal(format!("empty desc in table {}", self.name)))?;
-        raw.strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .ok_or_else(|| {
-                ErrorCode::Internal(format!(
-                    "unexpected desc format: {} in table {}",
-                    raw, self.name
-                ))
-            })
+        self.database_name_from_desc().ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "unexpected desc format: {} in table {}",
+                self.desc, self.name
+            ))
+        })
     }
 }
 
@@ -315,6 +319,22 @@ pub struct TableIndex {
     pub version: String,
     // index options specify the index configs, like tokenizer.
     pub options: BTreeMap<String, String>,
+}
+
+impl TableIndex {
+    /// Whether `data_type` is a supported key type for a `SECONDARY` index
+    /// (scalar cluster-key types, excluding vectors and complex types).
+    pub fn is_supported_secondary_key_type(data_type: &TableDataType) -> bool {
+        matches!(
+            data_type.remove_nullable(),
+            TableDataType::Number(_)
+                | TableDataType::String
+                | TableDataType::Timestamp
+                | TableDataType::Date
+                | TableDataType::Boolean
+                | TableDataType::Decimal(_)
+        )
+    }
 }
 
 impl TableInfo {

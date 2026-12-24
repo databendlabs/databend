@@ -130,3 +130,37 @@ create inverted index aggregate_idx on mv_agg(content)
 
 statement ok
 drop database test_materialized_view_index
+
+# Secondary indexes on materialized views work in dotted database names.
+statement ok
+create database `test_mv_dot.db`
+
+statement ok
+create table `test_mv_dot.db`.src (id int, v string)
+
+statement ok
+insert into `test_mv_dot.db`.src values (1, 'a'), (2, 'b')
+
+statement ok
+create materialized view `test_mv_dot.db`.mv_dot as select id, v from `test_mv_dot.db`.src
+
+statement ok
+create index mv_dot_id on `test_mv_dot.db`.mv_dot(id)
+
+query I
+refresh index mv_dot_id on `test_mv_dot.db`.mv_dot
+----
+1
+
+query I
+refresh index mv_dot_id on `test_mv_dot.db`.mv_dot
+----
+0
+
+query T
+select v from `test_mv_dot.db`.mv_dot where id = 2
+----
+b
+
+statement ok
+drop database `test_mv_dot.db`

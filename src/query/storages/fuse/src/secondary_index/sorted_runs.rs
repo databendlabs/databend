@@ -85,10 +85,10 @@ const BLOCK_ID_OFFSET: usize = 1;
 const BINARY_UUID_ROW_BYTES: usize = 16 + size_of::<u64>();
 
 /// Bytes of index rows a run buffers, given `max_memory_usage` and `max_query_memory_usage`:
-/// half the memory a query may use on a node, capped at [`UNLIMITED_RUN_BYTES`]. The merge of
-/// a run holds the run, the encoded keys of one slice of each buffered block, and the blocks
-/// on their way to the serializers, about two per thread; the other half is left to them and
-/// to the reads before.
+/// half the smaller non-zero limit (or [`UNLIMITED_RUN_BYTES`] when both limits are 0). The
+/// merge of a run holds the run, the encoded keys of one slice of each buffered block, and
+/// the blocks on their way to the serializers, about two per thread; the other half is left
+/// to them and to the reads before.
 pub fn run_memory_budget(max_memory_usage: u64, max_query_memory_usage: u64) -> usize {
     let limit = match (max_memory_usage as usize, max_query_memory_usage as usize) {
         (0, 0) => return UNLIMITED_RUN_BYTES,

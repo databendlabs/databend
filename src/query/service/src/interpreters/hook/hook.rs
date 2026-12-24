@@ -260,12 +260,14 @@ fn enqueue_table_hook(task: TableHookTask) {
 
 /// Called only after the committed transaction has been cleared. Each task owns a separate
 /// session, so a later BEGIN on the caller's session cannot capture background maintenance.
+/// Returns `true` when all hooks executed synchronously to completion in this call.
 pub(crate) async fn execute_deferred_table_hooks(
     ctx: Arc<QueryContext>,
     hooks: Vec<TxnTableHook>,
     txn_id: &str,
-) {
+) -> bool {
     let is_async = TableHookScheduler::is_async_enabled();
+    let mut all_ran_sync = !is_async && !hooks.is_empty();
     for hook in hooks {
         let table_id = hook.table_id;
         log::info!("Dispatch post-commit table hook, txn_id={txn_id}, table_id={table_id}");
@@ -275,6 +277,7 @@ pub(crate) async fn execute_deferred_table_hooks(
                 warn!(
                     "Failed to initialize post-commit table hook, txn_id={txn_id}, table_id={table_id}: {e}"
                 );
+                all_ran_sync = false;
                 continue;
             }
         };
@@ -284,6 +287,7 @@ pub(crate) async fn execute_deferred_table_hooks(
             task.execute(is_async).await;
         }
     }
+    all_ran_sync
 }
 
 async fn create_deferred_table_hook_task(

@@ -25,7 +25,6 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchemaRef;
-use databend_common_expression::types::DataType;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_FILTERS;
@@ -44,8 +43,6 @@ use databend_storages_common_table_meta::table::VECTOR_INDEX_OPT_REFINE;
 use databend_storages_common_table_meta::table::is_internal_table_index_option;
 use databend_storages_common_table_meta::table::parse_vector_index_refine;
 use itertools::Itertools;
-
-use crate::binder::Binder;
 
 const MAXIMUM_BLOOM_SIZE: u64 = 10 * 1024 * 1024;
 const MINIMUM_BLOOM_SIZE: u64 = 512;
@@ -105,11 +102,7 @@ pub(super) fn validate_index_definition(
                 meta_type: TableIndexType::Secondary,
                 label: "Secondary",
                 supported_desc: "supports only cluster-key scalar",
-                is_supported: |ty| {
-                    let (is_valid_type, is_vector_type) =
-                        Binder::valid_cluster_key_type(&DataType::from(ty));
-                    is_valid_type && !is_vector_type
-                },
+                is_supported: TableIndex::is_supported_secondary_key_type,
             },
             BTreeMap::new(),
         ),
