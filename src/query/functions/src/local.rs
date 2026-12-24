@@ -296,7 +296,7 @@ impl Overloads {
             &BUILTIN_FUNCTIONS,
         )?;
         Ok(ResolvedFunction {
-            candidate: Cow::Borrowed(candidates[index].borrow()),
+            selected: Cow::Borrowed(candidates[index].borrow()),
             signature,
         }
         .into_expr(span, args))

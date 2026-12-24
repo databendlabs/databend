@@ -375,19 +375,19 @@ pub fn resolve_function<'a, Index: ColumnIndex>(
         fn_registry,
     )?;
     Ok(ResolvedFunction {
-        candidate: candidates.swap_remove(index),
+        selected: candidates.swap_remove(index),
         signature,
     })
 }
 
 pub struct ResolvedFunction<'a> {
-    pub candidate: Cow<'a, (FunctionID, Arc<Function>)>,
+    pub selected: Cow<'a, (FunctionID, Arc<Function>)>,
     pub signature: CheckedSignature,
 }
 
 impl ResolvedFunction<'_> {
     pub fn into_expr<Index: ColumnIndex>(self, span: Span, args: Vec<Expr<Index>>) -> Expr<Index> {
-        let (id, function) = self.candidate.into_owned();
+        let (id, function) = self.selected.into_owned();
         let CheckedSignature {
             arg_casts,
             return_type,

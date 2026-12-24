@@ -1334,7 +1334,7 @@ pub struct FunctionCall {
 
 pub struct ResolvedOverload {
     key: Vec<OverloadArgument>,
-    candidate: (FunctionID, Arc<Function>),
+    selected: (FunctionID, Arc<Function>),
 }
 
 struct OverloadArgument {
@@ -1473,20 +1473,20 @@ pub(crate) fn resolve_call<'a, Index: ColumnIndex>(
     type_check::cast_integer_literal_to_operand(func_name, args, &BUILTIN_FUNCTIONS);
     match resolved.get().map(|overload| overload.matches(args)) {
         Some(true) => {
-            let candidate = &resolved.get().unwrap().candidate;
-            let name = candidate.0.name();
+            let selected = &resolved.get().unwrap().selected;
+            let name = selected.0.name();
             let (_, signature) = type_check::resolve_function_with_candidates(
                 span,
                 &name,
                 params,
                 args,
-                std::slice::from_ref(candidate),
+                std::slice::from_ref(selected),
                 BUILTIN_FUNCTIONS.get_auto_cast_rules(&name),
                 BUILTIN_FUNCTIONS.get_dynamic_cast_rules(&name),
                 &BUILTIN_FUNCTIONS,
             )?;
             return Ok(type_check::ResolvedFunction {
-                candidate: Cow::Borrowed(candidate),
+                selected: Cow::Borrowed(selected),
                 signature,
             });
         }
@@ -1496,7 +1496,7 @@ pub(crate) fn resolve_call<'a, Index: ColumnIndex>(
     let function = type_check::resolve_function(span, func_name, params, args, &BUILTIN_FUNCTIONS)?;
     let _ = resolved.set(ResolvedOverload {
         key: overload_key(args).collect(),
-        candidate: function.candidate.as_ref().clone(),
+        selected: function.selected.as_ref().clone(),
     });
     Ok(function)
 }
