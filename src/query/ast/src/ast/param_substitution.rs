@@ -17,11 +17,13 @@ use crate::ast::FunctionCall;
 use crate::ast::Identifier;
 use crate::ast::Literal;
 use crate::ast::Statement;
-use crate::ast::UnaryOperator;
+use crate::parser::expr::parse_float;
+use crate::parser::expr::parse_uint;
+use crate::parser::expr::try_negate_literal;
 use crate::visitor::StatementReplacer;
 
-fn json_to_expr(value: &serde_json::Value) -> Expr {
-    match value {
+fn json_to_expr(value: &serde_json::Value) -> Result<Expr, String> {
+    Ok(match value {
         serde_json::Value::Null => Expr::Literal {
             span: None,
             value: Literal::Null,
@@ -31,31 +33,19 @@ fn json_to_expr(value: &serde_json::Value) -> Expr {
             value: Literal::Boolean(*b),
         },
         serde_json::Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                Expr::Literal {
-                    span: None,
-                    value: Literal::UInt64(u),
-                }
-            } else if let Some(i) = n.as_i64() {
-                Expr::UnaryOp {
-                    span: None,
-                    op: UnaryOperator::Minus,
-                    expr: Box::new(Expr::Literal {
-                        span: None,
-                        value: Literal::UInt64(i.unsigned_abs()),
-                    }),
-                }
-            } else if let Some(f) = n.as_f64() {
-                Expr::Literal {
-                    span: None,
-                    value: Literal::Float64(f),
-                }
+            // Parse the original digits before any conversion to f64 can round them.
+            let text = n.as_str();
+            let unsigned = text.strip_prefix('-').unwrap_or(text);
+            let mut value = if unsigned.contains(['.', 'e', 'E']) {
+                parse_float(unsigned)
             } else {
-                Expr::Literal {
-                    span: None,
-                    value: Literal::String(n.to_string()),
-                }
+                parse_uint(unsigned, 10)
             }
+            .map_err(|err| format!("invalid numeric parameter: {err:?}"))?;
+            if text.starts_with('-') {
+                value = try_negate_literal(&value).ok_or("invalid negative numeric parameter")?;
+            }
+            Expr::Literal { span: None, value }
         }
         serde_json::Value::String(s) => Expr::Literal {
             span: None,
@@ -72,7 +62,7 @@ fn json_to_expr(value: &serde_json::Value) -> Expr {
                 ..Default::default()
             },
         },
-    }
+    })
 }
 
 pub fn substitute_params(stmt: &mut Statement, params: &serde_json::Value) -> Result<(), String> {
@@ -98,7 +88,7 @@ pub fn substitute_params(stmt: &mut Statement, params: &serde_json::Value) -> Re
         if error.is_some() {
             return;
         }
-        match expr {
+        let value = match expr {
             Expr::Placeholder { span } => {
                 let arr = match params.as_array() {
                     Some(arr) => arr,
@@ -122,24 +112,25 @@ pub fn substitute_params(stmt: &mut Statement, params: &serde_json::Value) -> Re
                     ));
                     return;
                 };
-                *expr = json_to_expr(value);
+                value
             }
             Expr::Hole { name, .. } => {
-                if let Some(obj) = params.as_object() {
-                    match obj.get(name.as_str()) {
-                        Some(val) => {
-                            *expr = json_to_expr(val);
-                        }
-                        None => {
-                            error = Some(format!("missing named parameter: :{name}"));
-                        }
-                    }
-                } else {
+                let Some(obj) = params.as_object() else {
                     error =
                         Some("params must be a JSON object for named placeholders (:name)".into());
-                }
+                    return;
+                };
+                let Some(value) = obj.get(name.as_str()) else {
+                    error = Some(format!("missing named parameter: :{name}"));
+                    return;
+                };
+                value
             }
-            _ => {}
+            _ => return,
+        };
+        match json_to_expr(value) {
+            Ok(replacement) => *expr = replacement,
+            Err(err) => error = Some(err),
         }
     };
 
@@ -282,12 +273,42 @@ mod tests {
     }
 
     #[test]
-    fn test_float_param() {
-        let mut stmt = parse_stmt("SELECT ?");
-        let params = serde_json::json!([1.5]);
-        substitute_params(&mut stmt, &params).unwrap();
-        let result = stmt.to_string();
-        assert!(result.contains("1.5"), "expected 1.5 in: {result}");
+    fn test_numeric_params_match_sql_literals() {
+        fn literal(stmt: &Statement) -> &Literal {
+            match extract_select_exprs(stmt)[0] {
+                Expr::Literal { value, .. } => value,
+                other => panic!("expected numeric literal, got: {other:?}"),
+            }
+        }
+
+        // Deserialize the actual JSON digits, not a rounded Rust float.
+        for number in [
+            "1.50",
+            "12345678901234567.89",
+            "-12345678901234567.89",
+            "-42",
+            "18446744073709551615",
+            "18446744073709551617",
+            "-9223372036854775809",
+            "1E+3",
+            "-1e-76",
+            "1e-77",
+            "1e2147483647",
+            "0e-2147483648",
+            &"9".repeat(76),
+            &"9".repeat(77),
+        ] {
+            let sql = parse_stmt(&format!("SELECT {number}"));
+            for (placeholder, json) in [
+                ("?", format!("[{number}]")),
+                (":n", format!(r#"{{"n":{number}}}"#)),
+            ] {
+                let mut stmt = parse_stmt(&format!("SELECT {placeholder}"));
+                let params = serde_json::from_str(&json).unwrap();
+                substitute_params(&mut stmt, &params).unwrap();
+                assert_eq!(literal(&stmt), literal(&sql), "{json}");
+            }
+        }
     }
 
     #[test]
