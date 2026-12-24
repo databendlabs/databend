@@ -55,18 +55,6 @@ attaching base table
 >>>> select * from attach_tbl
 c2	c4
 <<<<
-time travel reads the attached columns only
->>>> select * from attach_tbl at (timestamp => now())
-c2	c4
-<<<<
-dumping snapshots of an attached table with a column list should fail
->>>> select count(*) from fuse_dump_snapshots('default', 'attach_tbl')
-Error: APIError: QueryFailed: [3905]fuse_dump_snapshots is not supported on ATTACH table 'default'.'attach_tbl' with a column list
-<<<<
-an attached table with a column list shows no table statistics
->>>> select count(*) from table_statistics('default', 'attach_tbl')
-0
-<<<<
 >>>> show create table attach_tbl
 attach_tbl	ATTACH TABLE (c2,c4) `default`.`attach_tbl` 
 <<<<

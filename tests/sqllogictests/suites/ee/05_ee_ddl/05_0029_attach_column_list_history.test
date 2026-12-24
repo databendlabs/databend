@@ -1,5 +1,6 @@
-## The virtual column metadata and the column statistics of an ATTACH table with a column list
-## describe only the listed columns: those of the source's other columns stay hidden.
+## An ATTACH table with a column list reads only the listed columns, of the current snapshot
+## and of its history, and its snapshot diagnostics, column statistics and virtual column
+## metadata show nothing of the source's other columns.
 statement ok
 DROP TABLE IF EXISTS attach_vc_target;
 
@@ -31,6 +32,11 @@ SELECT count(*) FROM fuse_statistic('default', 'attach_vc_source') WHERE column_
 ----
 1
 
+query I
+SELECT count(*) FROM table_statistics('default', 'attach_vc_source');
+----
+1
+
 statement ok
 SET VARIABLE attach_vc_sql = (
     SELECT 'ATTACH TABLE attach_vc_target (id, v) ''s3://testbucket/attach_virtual_column_metadata/'
@@ -41,6 +47,27 @@ SET VARIABLE attach_vc_sql = (
 
 statement ok
 EXECUTE IMMEDIATE $attach_vc_sql;
+
+## Time travel reads the snapshot through the column list: the snapshot schema has every
+## column of the source.
+query IT
+SELECT * FROM attach_vc_target AT (TIMESTAMP => NOW()) ORDER BY id;
+----
+1 {"a":1}
+2 {"a":2}
+3 {"a":3}
+
+statement error (?s).*column hidden doesn't exist.*
+SELECT hidden FROM attach_vc_target AT (TIMESTAMP => NOW());
+
+## A snapshot dump would hold the schema and statistics of every source column.
+statement error (?s).*fuse_dump_snapshots is not supported on ATTACH table .* with a column list.*
+SELECT * FROM fuse_dump_snapshots('default', 'attach_vc_target');
+
+query I
+SELECT count(*) FROM table_statistics('default', 'attach_vc_target');
+----
+0
 
 query BB
 SELECT virtual_schema::STRING LIKE '%pin%', virtual_schema::STRING LIKE '%v.a%'

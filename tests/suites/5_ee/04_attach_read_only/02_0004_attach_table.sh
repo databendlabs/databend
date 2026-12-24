@@ -72,16 +72,6 @@ echo "attach table attach_tbl (c2, c4) 's3://testbucket/data/$base_storage_prefi
 
 query "select * from attach_tbl"
 
-# The column list also holds for time travel and snapshot dumps.
-echo "time travel reads the attached columns only"
-query "select * from attach_tbl at (timestamp => now())"
-
-echo "dumping snapshots of an attached table with a column list should fail"
-query "select count(*) from fuse_dump_snapshots('default', 'attach_tbl')"
-
-echo "an attached table with a column list shows no table statistics"
-query "select count(*) from table_statistics('default', 'attach_tbl')"
-
 
 # the components after columns, i.e. "'ss://... ' connection = ...." will be cut off
 query "show create table attach_tbl" | cut -d "'" -f 1
