@@ -375,10 +375,21 @@ impl<A: SortAlgorithm, S: SortSpiller> StepSort<A, S> {
         for s in &mut self.current {
             s.set_prefetch(0);
         }
-        let streams = self
-            .current
-            .drain(self.current.len() - num_merge..)
-            .collect();
+        let split = self.current.len() - num_merge;
+
+        // prepare_merge budgets by the number of resident heads, whichever streams
+        // they belong to. Release one for each head this merge has to restore.
+        let (rest, merging) = self.current.split_at_mut(split);
+        let restores = merging.iter().filter(|s| !s.first_has_data()).count();
+        for s in rest
+            .iter_mut()
+            .filter(|s| s.first_has_data())
+            .take(restores)
+        {
+            s.spill_skip(0)?;
+        }
+
+        let streams = self.current.drain(split..).collect();
 
         let mut merger = Merger::<A, _>::new(streams, self.params.batch_rows, None);
 
@@ -582,7 +593,8 @@ impl<A: SortAlgorithm, S: SortSpiller> StepSort<A, S> {
             }
         } else {
             while ready.len() > 2 && remain < -(self.params.batch_rows as isize) {
-                let s = ready.pop().unwrap();
+                // The longest stream is merged last.
+                let s = ready.remove(0);
                 s.spill_skip(0)?;
                 unready.push(s);
                 remain = mem.remain_rows().unwrap();
@@ -1190,6 +1202,7 @@ mod tests {
     use databend_common_expression::types::StringType;
 
     use super::*;
+    use crate::sorts::MergeSorter;
     use crate::sorts::core::SimpleRowsAsc;
     use crate::sorts::core::SimpleRowsDesc;
     use crate::sorts::core::algorithm::HeapSort;
@@ -2003,6 +2016,92 @@ mod tests {
             let (_, restored) = run_multi_pass_restore(false, drop_order_col)?;
             assert_eq!(restored, want);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_current_keeps_resident_heads() -> Result<()> {
+        let spiller = MockSpiller {
+            map: Arc::new(Mutex::new(HashMap::new())),
+            memory_settings: MemorySettings::builder().with_max_memory_usage(0).build(),
+        };
+        let stream = |blocks, spill| create_int_stream_asc(spiller.clone(), blocks, None, spill);
+        let mut sort = StepSort::<HeapSort<SimpleRowsAsc<Int32Type>>, _> {
+            params: SortSpillParams {
+                batch_rows: 2,
+                num_merge: 2,
+                prefetch: false,
+                stream_regroup: false,
+            },
+            bounds: Bounds::default(),
+            cur_bound: None,
+            bound_index: 0,
+            current: vec![
+                stream(vec![vec![1, 5], vec![9, 13]], false)?,
+                stream(vec![vec![2, 6], vec![10, 14]], false)?,
+                stream(vec![vec![3, 7]], true)?,
+                stream(vec![vec![4, 8]], true)?,
+            ],
+            subsequent: vec![],
+            output_merger: None,
+        };
+        let base = Base {
+            spiller: spiller.clone(),
+            sort_row_offset: 1,
+            limit: None,
+            order_col_rebuilder: None,
+        };
+
+        // The merge restores the heads of the two short streams.
+        sort.merge_current(&base, 2)?;
+        assert_eq!(sort.current.len(), 3);
+        assert_eq!(sort.current.total_rows(), 12);
+        assert_eq!(sort.current.in_memory_rows(), 0);
+        Ok(())
+    }
+
+    /// One run holds enough of the smallest key to satisfy the limit, so none of
+    /// the other runs may be merged.
+    #[test]
+    fn test_limited_sort_stops_early() -> Result<()> {
+        const LIMIT: usize = 8;
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let base = Base {
+            spiller: MockSpiller {
+                map: map.clone(),
+                memory_settings: MemorySettings::builder().with_max_memory_usage(0).build(),
+            },
+            sort_row_offset: 1,
+            limit: Some(LIMIT),
+            order_col_rebuilder: None,
+        };
+        let mut sorter = MergeSorter::<HeapSort<SimpleRowsAsc<Int32Type>>, _>::new(base, 2);
+        for run in 0..8 {
+            for _ in 0..2 {
+                let col = Int32Type::from_data(vec![run; 4]);
+                sorter.add_block(DataBlock::new_from_columns(vec![col.clone(), col]));
+            }
+            sorter.start_spill(SortSpillParams {
+                batch_rows: 2,
+                num_merge: 2,
+                prefetch: false,
+                stream_regroup: false,
+            });
+            sorter.process()?;
+        }
+        let collected = map.lock().unwrap().len();
+
+        sorter.finish_input(RunSpill::Always);
+        let mut rows = 0;
+        while rows < LIMIT {
+            sorter.process()?;
+            if let Some(block) = sorter.take_output() {
+                let col = block.get_by_offset(0).to_column();
+                assert_eq!(col, Int32Type::from_data(vec![0; block.num_rows()]));
+                rows += block.num_rows();
+            }
+        }
+        assert_eq!(map.lock().unwrap().len(), collected);
         Ok(())
     }
 

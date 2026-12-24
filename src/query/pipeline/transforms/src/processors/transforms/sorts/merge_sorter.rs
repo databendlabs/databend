@@ -99,8 +99,11 @@ impl<A: SortAlgorithm, S: SortSpiller> MergeSorter<A, S> {
     pub fn start_spill(&mut self, params: SortSpillParams) {
         assert_eq!(self.status(), MergeSortStatus::Collecting);
         assert!(!self.blocks.is_empty());
-        self.spill
-            .get_or_insert_with(|| SortSpill::new_unbounded(self.base.clone(), params));
+        self.spill.get_or_insert_with(|| match self.base.limit {
+            // Bounds let the restore stop at the limit without merging the rest.
+            Some(_) => SortSpill::new(self.base.clone(), params),
+            None => SortSpill::new_unbounded(self.base.clone(), params),
+        });
         self.state = State::Spill {
             finish_input: false,
             spill: RunSpill::Always,
