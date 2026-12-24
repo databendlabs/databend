@@ -1,54 +1,44 @@
 name: "Setup BendSQL"
-description: "Setup BendSQL for CI"
+description: "Install a pinned BendSQL release for CI"
 runs:
   using: "composite"
   steps:
-    - name: Install for Linux
-      if: runner.os == 'Linux'
+    - name: Install BendSQL from GitHub Releases
+      if: runner.os == 'Linux' || runner.os == 'macOS'
       shell: bash
+      env:
+        # Update the version and the four release asset checksums together.
+        BENDSQL_VERSION: "0.35.0"
       run: |
-        # Temporary rollout check: bypass preinstalled binaries and shared mirrors on this PR.
-        if [[ "$GITHUB_HEAD_REF" == "ci/bendsql-035-results" ]]; then
-          arch=$(dpkg --print-architecture)
-          case "$arch" in
-            arm64) sha=1d8178dd6bfbcc460af8b738fda80f407e6f66504f7f40f0b00f5415bb22a640 ;;
-            amd64) sha=ccf3d6aa40e5201ee179dd089bc7102655eca63b3102301d74b2914dc558d1b2 ;;
-            *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
-          esac
-          deb="$RUNNER_TEMP/bendsql_0.35.0_${arch}.deb"
-          curl -fsSL --retry 3 "https://github.com/databendlabs/bendsql/releases/download/v0.35.0/${deb##*/}" -o "$deb"
-          echo "$sha  $deb" | sha256sum --check -
-          sudo dpkg -i "$deb"
-          hash -r
-          bendsql --version | grep -E '^bendsql 0\.35\.0(-| |$)'
-          exit 0
-        fi
-        if command -v bendsql >/dev/null 2>&1; then
-          bendsql --version
-          exit 0
-        fi
-        case $RUNNER_PROVIDER in
-          aws)
-            aws s3 cp s3://databend-ci/packages/bendsql_$(dpkg --print-architecture).deb /tmp/bendsql.deb --no-progress
-            sudo dpkg -i /tmp/bendsql.deb
-            ;;
-          gcp)
-            gsutil cp gs://databend-ci/packages/bendsql_$(dpkg --print-architecture).deb /tmp/bendsql.deb --no-progress
-            sudo dpkg -i /tmp/bendsql.deb
-            ;;
-          *)
-            curl -fsSL https://repo.databend.com/install/bendsql.sh | bash -s -- -y --prefix /usr/local
-            ;;
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-ARM64)
+            asset="bendsql_${BENDSQL_VERSION}_arm64.deb"
+            sha=1d8178dd6bfbcc460af8b738fda80f407e6f66504f7f40f0b00f5415bb22a640 ;;
+          Linux-X64)
+            asset="bendsql_${BENDSQL_VERSION}_amd64.deb"
+            sha=ccf3d6aa40e5201ee179dd089bc7102655eca63b3102301d74b2914dc558d1b2 ;;
+          macOS-ARM64)
+            asset=bendsql-aarch64-apple-darwin.tar.gz
+            sha=4dd56d995afc3501c7df9ac5be9963b580e57c015c498adfc6ffc085d5614853 ;;
+          macOS-X64)
+            asset=bendsql-x86_64-apple-darwin.tar.gz
+            sha=cb80f4da593c1673834f3d8b531dac4465c67c9734584abc183a21e4590d6fb5 ;;
+          *) echo "Unsupported runner: $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
         esac
-        bendsql --version
 
-    - name: Install for macOS
-      if: runner.os == 'macOS'
-      shell: bash
-      run: |
-        if command -v bendsql >/dev/null 2>&1; then
-          bendsql --version
-          exit 0
+        dir=$(mktemp -d "$RUNNER_TEMP/bendsql.XXXXXXXX")
+        cd "$dir"
+        url="https://github.com/databendlabs/bendsql/releases/download/v${BENDSQL_VERSION}/${asset}"
+        echo "Downloading $url"
+        curl -fsSL --retry 3 "$url" -o "$asset"
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          echo "$sha  $asset" | sha256sum --check -
+          dpkg-deb -x "$asset" .
+          bin="$dir/usr/bin"
+        else
+          echo "$sha  $asset" | shasum -a 256 --check -
+          tar -xzf "$asset" bendsql
+          bin="$dir"
         fi
-        brew install databendcloud/homebrew-tap/bendsql
-        bendsql --version
+        "$bin/bendsql" --version
+        echo "$bin" >> "$GITHUB_PATH"
