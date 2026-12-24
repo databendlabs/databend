@@ -145,10 +145,9 @@ impl StorageSecurityRegistry {
         GlobalInstance::set(StorageAllowInsecure(allow_insecure));
     }
 
-    /// Whether insecure storage is allowed on this node. Defaults to `true`
-    /// when the registry is not initialized, e.g. in unit tests.
+    /// Insecure storage requires an explicit opt-in, even before initialization.
     pub fn allow_insecure() -> bool {
-        GlobalInstance::try_get::<StorageAllowInsecure>().is_none_or(|v| v.0)
+        GlobalInstance::try_get::<StorageAllowInsecure>().is_some_and(|v| v.0)
     }
 }
 
