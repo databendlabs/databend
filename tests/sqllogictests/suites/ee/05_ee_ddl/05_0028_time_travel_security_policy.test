@@ -134,7 +134,7 @@ SELECT id FROM t_masked AT (TIMESTAMP => $masked_time::TIMESTAMP)
 ----
 1
 
-statement error (?s).*the masking policy of column 'secret' reads column 'viewer', which does not exist in the snapshot being read.*
+statement error (?s).*the masking policy of column 'secret' reads a column that does not exist in the snapshot being read.*
 SELECT secret FROM t_masked AT (TIMESTAMP => $masked_time::TIMESTAMP)
 
 statement ok

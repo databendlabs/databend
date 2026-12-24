@@ -33,7 +33,6 @@ use databend_common_expression::ContextDep;
 use databend_common_expression::ContextDeps;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
-use databend_common_expression::TableSchemaRef;
 use databend_common_expression::aggregate_function::AggregateRegistry;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::StageInfo;
@@ -576,19 +575,6 @@ pub trait TypeCheckAdapter: Clone + Sized {
         _policy_id: u64,
     ) -> Result<Option<Arc<CachedSecurityPolicy>>> {
         Ok(None)
-    }
-
-    /// The schema of the table `catalog`.`database`.`table` now. A snapshot read by Time
-    /// Travel may lack a column of it that a policy reads, which only this names.
-    fn current_table_schema(
-        &self,
-        _catalog: &str,
-        _database: &str,
-        _table: &str,
-    ) -> Result<TableSchemaRef> {
-        Err(ErrorCode::Internal(
-            "the current table schema is not available to this type checker",
-        ))
     }
 }
 
