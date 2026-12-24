@@ -64,7 +64,7 @@ use crate::io::read::meta::read_thrift_file_metadata;
 use crate::sessions::TableContext;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
-use crate::table_functions::check_shared_table_select;
+use crate::table_functions::check_table_metadata_access;
 use crate::table_functions::string_literal;
 
 pub struct FuseEncodingArgs {
@@ -151,7 +151,7 @@ impl SimpleArgFunc for FuseEncoding {
             {
                 continue;
             }
-            if let Err(err) = check_shared_table_select(
+            if let Err(err) = check_table_metadata_access(
                 ctx.as_ref(),
                 CATALOG_DEFAULT,
                 &args.database_name,

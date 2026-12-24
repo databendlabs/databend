@@ -56,6 +56,7 @@ use crate::io::VirtualColumnLayoutPolicy;
 use crate::operations::column_parquet_metas;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
+use crate::table_functions::check_table_metadata_access;
 use crate::table_functions::fuse_virtual_column_parquet_meta::build_source_column_name_map;
 use crate::table_functions::fuse_virtual_column_parquet_meta::virtual_column_file_variants;
 use crate::table_functions::string_literal;
@@ -151,6 +152,13 @@ impl SimpleArgFunc for FuseVirtualColumnBuild {
                 "fuse_virtual_column_build is not supported on shared tables",
             ));
         }
+        check_table_metadata_access(
+            ctx.as_ref(),
+            CATALOG_DEFAULT,
+            &args.database_name,
+            table.as_ref(),
+        )
+        .await?;
         let table = FuseTable::try_from_table(table.as_ref())?;
         let (source_schema, projection) = variant_projection(table)?;
         let policy = args.max_direct_columns.map_or_else(

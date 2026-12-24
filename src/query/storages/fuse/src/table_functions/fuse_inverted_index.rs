@@ -45,6 +45,7 @@ use opendal::Operator;
 use crate::FuseTable;
 use crate::io::SegmentsIO;
 use crate::table_functions::SimpleTableFunc;
+use crate::table_functions::check_table_metadata_access;
 use crate::table_functions::string_literal;
 
 const FUSE_INVERTED_INDEX: &str = "fuse_inverted_index";
@@ -119,6 +120,13 @@ impl SimpleTableFunc for FuseInvertedIndexTable {
                 &self.args.table_name,
             )
             .await?;
+        check_table_metadata_access(
+            ctx.as_ref(),
+            &catalog_name,
+            &self.args.database_name,
+            table.as_ref(),
+        )
+        .await?;
         let table = FuseTable::try_from_table(table.as_ref()).map_err(|_| {
             ErrorCode::StorageOther(
                 "Invalid table engine, only FUSE table supports fuse_inverted_index",

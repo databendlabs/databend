@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::catalog_kind::CATALOG_DEFAULT;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_args::TableArgs;
@@ -41,6 +42,7 @@ use crate::FuseTable;
 use crate::io::SnapshotsIO;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
+use crate::table_functions::check_table_metadata_access;
 use crate::table_functions::string_literal;
 
 pub struct FuseTimeTravelSizeArgs {
@@ -163,6 +165,20 @@ impl SimpleArgFunc for FuseTimeTravelSize {
                 };
                 if FuseTable::is_table_attached(&tbl.get_table_info().meta.options) {
                     continue;
+                }
+                if let Err(err) = check_table_metadata_access(
+                    ctx.as_ref(),
+                    CATALOG_DEFAULT,
+                    db.name(),
+                    tbl.as_ref(),
+                )
+                .await
+                {
+                    // Listing skips tables the caller may not inspect; a named table reports it.
+                    if args.table_name.is_none() && err.code() == ErrorCode::PERMISSION_DENIED {
+                        continue;
+                    }
+                    return Err(err);
                 }
                 let table_clone = tbl.clone();
                 let semaphore = semaphore.clone();
