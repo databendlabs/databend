@@ -151,7 +151,7 @@ fn map_access_paths(paths: &VecDeque<(Span, Literal)>) -> Vec<String> {
     paths.iter().map(|(_, path)| path.to_string()).collect()
 }
 
-pub(super) type PartId = u32;
+type PartId = u32;
 
 type PartChildren = SmallVec<[PartId; 4]>;
 
@@ -159,9 +159,9 @@ type PartChildren = SmallVec<[PartId; 4]>;
 /// merges written paths; no paths for any other node. The access need not be
 /// a part.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct AccessPath {
-    pub(super) base: PartId,
-    pub(super) paths: Vec<String>,
+struct AccessPath {
+    base: PartId,
+    paths: Vec<String>,
 }
 
 impl AccessPath {
@@ -184,6 +184,19 @@ struct ItemMemo {
     subqueries: HashMap<usize, Option<bool>>,
     /// See `select_item_key`.
     keys: HashMap<usize, Option<usize>>,
+}
+
+/// How a node reads the keys of a SELECT, see `IdentityContext::key_match`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyMatch {
+    /// The node is the key.
+    Exact(usize),
+    /// The node is an access whose first `consumed` paths of its own reach
+    /// the key: it reads the key output and takes the rest of its paths from
+    /// it.
+    Prefix { key: usize, consumed: usize },
+    /// The node is a part of a key, but neither a key nor an access over one.
+    Part,
 }
 
 /// Several parts may be one key, e.g. `1 + 1` and `2`.
@@ -245,7 +258,7 @@ impl GroupingKeyIdentities {
         node
     }
 
-    pub(super) fn access_part(&self, base: PartId, paths: &[String]) -> Option<PartId> {
+    fn access_part(&self, base: PartId, paths: &[String]) -> Option<PartId> {
         self.get(&(NodeTag::MapAccess(paths.to_vec()), smallvec![base]))
     }
 
@@ -260,7 +273,7 @@ impl GroupingKeyIdentities {
         self.keys.entry(part).or_insert(key);
     }
 
-    pub(super) fn key(&self, part: PartId) -> Option<usize> {
+    fn key(&self, part: PartId) -> Option<usize> {
         self.keys.get(&part).copied()
     }
 
@@ -273,8 +286,14 @@ impl GroupingKeyIdentities {
     }
 
     /// Whether the part has no columns, see the module documentation.
-    pub(super) fn is_column_free(&self, part: PartId) -> bool {
+    fn is_column_free(&self, part: PartId) -> bool {
         self.column_free[part as usize]
+    }
+
+    /// Whether the part may be a key of the SELECT `scope` levels out: a
+    /// part without columns is no key of an enclosing SELECT.
+    fn is_key_in_scope(&self, part: PartId, scope: usize) -> bool {
+        scope == 0 || !self.is_column_free(part)
     }
 
     pub(crate) fn column_key(&self, column: Symbol) -> Option<usize> {
@@ -798,10 +817,61 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         found
     }
 
+    /// How the node `id` reads the keys `identities` of the SELECT `scope`
+    /// levels out, `None` if it reads none. A key wins over an access over
+    /// one, which wins over a part.
+    pub(super) fn key_match(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        identities: &GroupingKeyIdentities,
+        scope: usize,
+    ) -> Option<KeyMatch> {
+        let part = self
+            .grouping_key_part(arena, id, identities, scope, true)
+            .filter(|part| identities.is_key_in_scope(*part, scope));
+        if let Some(key) = part.and_then(|part| identities.key(part)) {
+            return Some(KeyMatch::Exact(key));
+        }
+        if let Some(prefix) = self.access_prefix_key(arena, id, identities, scope) {
+            return Some(prefix);
+        }
+        part.map(|_| KeyMatch::Part)
+    }
+
+    /// `j['x']['y']` over the key `j['x']`, see the module documentation. The
+    /// longest key wins, as the outermost node does. Over the key `j`, the
+    /// base itself matches, so this is not reached. Only the keys that end in
+    /// the paths of this node are tried: binding its base, which may be an
+    /// alias of an access, reads the others.
+    fn access_prefix_key(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        identities: &GroupingKeyIdentities,
+        scope: usize,
+    ) -> Option<KeyMatch> {
+        let CoreExpr::MapAccess { paths, .. } = arena.get(id) else {
+            return None;
+        };
+        let path = self.access_path(arena, id, identities, scope, true)?;
+        let inner = path.paths.len() - paths.len();
+        (inner + 1..path.paths.len()).rev().find_map(|len| {
+            let part = identities.access_part(path.base, &path.paths[..len])?;
+            let key = identities
+                .key(part)
+                .filter(|_| identities.is_key_in_scope(part, scope))?;
+            Some(KeyMatch::Prefix {
+                key,
+                consumed: len - inner,
+            })
+        })
+    }
+
     /// Only aliases at scope 0 expand. Only a node of the arena being bound may
     /// be memoized, as the memo is keyed by node index.
     #[recursive::recursive]
-    pub(super) fn grouping_key_part(
+    fn grouping_key_part(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
@@ -847,7 +917,7 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
     /// The base of an access need be a part, but not the access, as lowering
     /// holds no node for a prefix of written paths.
     #[recursive::recursive]
-    pub(super) fn access_path(
+    fn access_path(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
