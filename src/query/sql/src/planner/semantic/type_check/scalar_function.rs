@@ -335,7 +335,7 @@ where A: TypeCheckAdapter
         let raw_expr = RawExpr::Cast {
             span,
             is_try,
-            expr: Box::new(Self::placeholder(0, &child.scalar, &child.facts)),
+            expr: Box::new(child.scalar.placeholder(0, child.facts.column_free)),
             dest_type: DataType::from(&resolve_type_name(target_type, true)?),
         };
         let checked_expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
@@ -389,7 +389,7 @@ where A: TypeCheckAdapter
         let raw_expr = RawExpr::Cast {
             span,
             is_try,
-            expr: Box::new(Self::placeholder(0, child, facts)),
+            expr: Box::new(child.placeholder(0, facts.column_free)),
             dest_type: target_type.clone(),
         };
         let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS).ok()?;
@@ -649,7 +649,7 @@ where A: TypeCheckAdapter
         let mut placeholders = args
             .iter()
             .enumerate()
-            .map(|(index, arg)| Self::placeholder(index, &arg.scalar, &arg.facts));
+            .map(|(index, arg)| arg.scalar.placeholder(index, arg.facts.column_free));
         let mut resolved = Arc::<OnceLock<ResolvedOverload>>::default();
         let expr = match own_type {
             Some(dest_type) => type_check::check(

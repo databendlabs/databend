@@ -166,6 +166,52 @@ impl ScalarExpr {
     }
 
     #[recursive::recursive]
+    pub(crate) fn is_column_free(&self) -> bool {
+        match self {
+            ScalarExpr::ConstantExpr(_) | ScalarExpr::TypedConstantExpr(..) => true,
+            ScalarExpr::BoundColumnRef(_)
+            | ScalarExpr::WindowFunction(_)
+            | ScalarExpr::AggregateFunction(_)
+            | ScalarExpr::SubqueryExpr(_)
+            | ScalarExpr::UDFCall(_)
+            | ScalarExpr::UDAFCall(_)
+            | ScalarExpr::AsyncFunctionCall(_) => false,
+            ScalarExpr::LambdaFunction(func) => func.args.iter().all(Self::is_column_free),
+            ScalarExpr::FunctionCall(func) => func.arguments.iter().all(Self::is_column_free),
+            ScalarExpr::CastExpr(cast) => cast.argument.is_column_free(),
+            ScalarExpr::UDFLambdaCall(udf) => udf.scalar.is_column_free(),
+        }
+    }
+
+    pub(crate) fn placeholder(&self, index: usize, column_free: bool) -> RawExpr<usize> {
+        let lowered = || {
+            self.as_raw_expr_with(&|_: &ColumnBinding| -> usize {
+                unreachable!("a column-free expression has no column reference")
+            })
+        };
+        let column = |span, data_type| RawExpr::ColumnRef {
+            span,
+            id: index,
+            data_type,
+            display_name: format!("#{index}"),
+        };
+        match self {
+            ScalarExpr::ConstantExpr(_) | ScalarExpr::TypedConstantExpr(..) => lowered(),
+            _ if column_free => lowered(),
+            ScalarExpr::CastExpr(cast) => RawExpr::Cast {
+                span: cast.span,
+                is_try: cast.is_try,
+                expr: Box::new(column(
+                    cast.argument.span(),
+                    cast.argument.data_type().into_owned(),
+                )),
+                dest_type: (*cast.target_type).clone(),
+            },
+            _ => column(self.span(), self.data_type().into_owned()),
+        }
+    }
+
+    #[recursive::recursive]
     fn check<Index: ColumnIndex>(
         &self,
         column: &impl Fn(&ColumnBinding) -> Result<(Index, DataType)>,

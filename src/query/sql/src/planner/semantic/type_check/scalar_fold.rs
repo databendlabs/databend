@@ -63,7 +63,6 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use super::TypeCheckAdapter;
 use super::TypeChecker;
-use crate::ColumnBinding;
 use crate::Symbol;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
@@ -306,7 +305,7 @@ where A: TypeCheckAdapter
         let raw = RawExpr::Cast {
             span,
             is_try,
-            expr: Box::new(Self::placeholder(0, child, &facts)),
+            expr: Box::new(child.placeholder(0, facts.column_free)),
             dest_type: target_type.clone(),
         };
         let Ok(checked) = type_check::check(raw, &BUILTIN_FUNCTIONS) else {
@@ -352,7 +351,7 @@ where A: TypeCheckAdapter
             args: args
                 .iter()
                 .enumerate()
-                .map(|(index, (scalar, facts))| Self::placeholder(index, scalar, facts))
+                .map(|(index, (scalar, facts))| scalar.placeholder(index, facts.column_free))
                 .collect(),
         };
         let Ok(checked) = type_check::check(raw, &BUILTIN_FUNCTIONS) else {
@@ -546,49 +545,6 @@ where A: TypeCheckAdapter
                 removable: false,
                 deterministic: facts.deterministic,
             },
-        }
-    }
-
-    /// Represents a child for a one-level type check. Constants and
-    /// column-free children keep their lowered form, so that constant
-    /// coercion and overload ranking see the same arguments as a full
-    /// lowering; any other child becomes a column of its type, keeping an
-    /// explicit cast on top because overload ranking looks at it.
-    pub(super) fn placeholder(
-        index: usize,
-        child: &ScalarExpr,
-        facts: &ScalarFacts,
-    ) -> RawExpr<usize> {
-        let column = |span: Span, data_type: DataType| RawExpr::ColumnRef {
-            span,
-            id: index,
-            data_type,
-            display_name: format!("#{index}"),
-        };
-        match child {
-            ScalarExpr::ConstantExpr(constant) => RawExpr::Constant {
-                span: constant.span,
-                scalar: constant.value.clone(),
-                data_type: None,
-            },
-            ScalarExpr::TypedConstantExpr(constant, data_type) => RawExpr::Constant {
-                span: constant.span,
-                scalar: constant.value.clone(),
-                data_type: Some(data_type.clone()),
-            },
-            _ if facts.column_free => child.as_raw_expr_with(&|_: &ColumnBinding| -> usize {
-                unreachable!("a column-free expression has no column reference")
-            }),
-            ScalarExpr::CastExpr(cast) => RawExpr::Cast {
-                span: cast.span,
-                is_try: cast.is_try,
-                expr: Box::new(column(
-                    cast.argument.span(),
-                    cast.argument.data_type().into_owned(),
-                )),
-                dest_type: (*cast.target_type).clone(),
-            },
-            _ => column(child.span(), child.data_type().into_owned()),
         }
     }
 
@@ -815,7 +771,9 @@ where A: TypeCheckAdapter
                                 .iter()
                                 .enumerate()
                                 .map(|(index, &arg)| {
-                                    Self::placeholder(index, &args[arg].scalar, &args[arg].facts)
+                                    args[arg]
+                                        .scalar
+                                        .placeholder(index, args[arg].facts.column_free)
                                 })
                                 .collect(),
                         };

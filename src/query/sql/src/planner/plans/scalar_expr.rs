@@ -33,8 +33,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AutoIncrementExpr;
 use databend_common_expression::ColumnIndex;
-use databend_common_expression::ColumnRef;
-use databend_common_expression::Constant;
 use databend_common_expression::Expr;
 use databend_common_expression::Function;
 use databend_common_expression::FunctionID;
@@ -1409,17 +1407,17 @@ fn resolve_return_type(
     arguments: &[ScalarExpr],
     resolved: &mut Arc<OnceLock<ResolvedOverload>>,
 ) -> Result<DataType> {
-    let mut args = placeholders(arguments).collect::<Result<smallvec::SmallVec<[_; 4]>>>()?;
+    let mut args = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            let placeholder = argument.placeholder(index, argument.is_column_free());
+            type_check::check(placeholder, &BUILTIN_FUNCTIONS)
+        })
+        .collect::<Result<smallvec::SmallVec<[_; 4]>>>()?;
     Ok(resolve_call(span, func_name, params, &mut args, resolved)?
         .signature
         .return_type)
-}
-
-fn placeholders(arguments: &[ScalarExpr]) -> impl Iterator<Item = Result<Expr<usize>>> + '_ {
-    arguments
-        .iter()
-        .enumerate()
-        .map(|(id, argument)| placeholder(id, argument))
 }
 
 fn overload_key<Index: ColumnIndex>(
@@ -1429,37 +1427,6 @@ fn overload_key<Index: ColumnIndex>(
         data_type: arg.data_type().clone(),
         contains_column: arg.contains_column_ref(),
         is_cast: arg.is_cast(),
-    })
-}
-
-fn placeholder(id: usize, argument: &ScalarExpr) -> Result<Expr<usize>> {
-    let column = |data_type| {
-        Expr::ColumnRef(ColumnRef {
-            span: argument.span(),
-            id,
-            data_type,
-            display_name: id.to_string(),
-        })
-    };
-    Ok(match argument {
-        ScalarExpr::ConstantExpr(constant) => Expr::Constant(Constant {
-            span: constant.span,
-            scalar: constant.value.clone(),
-            data_type: constant.value.as_ref().infer_data_type(),
-        }),
-        ScalarExpr::TypedConstantExpr(constant, data_type) => Expr::Constant(Constant {
-            span: constant.span,
-            scalar: constant.value.clone(),
-            data_type: data_type.clone(),
-        }),
-        ScalarExpr::CastExpr(cast) => type_check::check_cast(
-            cast.span,
-            cast.is_try,
-            column(cast.argument.data_type().into_owned()),
-            &cast.target_type,
-            &BUILTIN_FUNCTIONS,
-        )?,
-        _ => column(argument.data_type().into_owned()),
     })
 }
 
@@ -2219,6 +2186,56 @@ mod tests {
         );
     }
 
+    fn call(name: &str, arguments: Vec<ScalarExpr>) -> FunctionCall {
+        FunctionCall::new(None, name, vec![], arguments).unwrap()
+    }
+
+    fn constant(value: Scalar) -> ScalarExpr {
+        ScalarExpr::ConstantExpr(ConstantExpr { span: None, value })
+    }
+
+    fn variant_constant() -> ScalarExpr {
+        constant(Scalar::Variant(
+            jsonb::parse_value(b"[1,2,3]").unwrap().to_vec().unwrap(),
+        ))
+    }
+
+    fn nullable_uint8() -> DataType {
+        DataType::Number(NumberDataType::UInt8).wrap_nullable()
+    }
+
+    fn nullable_column(data_type: DataType) -> ScalarExpr {
+        ScalarExpr::BoundColumnRef(BoundColumnRef {
+            span: None,
+            column: ColumnBindingBuilder::new(
+                "c".to_string(),
+                Symbol::new(0),
+                Box::new(data_type.wrap_nullable()),
+                Visibility::Visible,
+            )
+            .build(),
+        })
+    }
+
+    /// `if(rand() > 0.5, 1::UInt8, NULL)`: no column, not a constant.
+    fn column_free_nullable_uint8() -> ScalarExpr {
+        let condition = call("gt", vec![
+            call("rand", vec![]).into(),
+            constant(Scalar::Number(NumberScalar::Float64(0.5.into()))),
+        ]);
+        let one = ScalarExpr::TypedConstantExpr(
+            ConstantExpr {
+                span: None,
+                value: Scalar::Number(NumberScalar::UInt8(1)),
+            },
+            DataType::Number(NumberDataType::UInt8),
+        );
+        let expr: ScalarExpr =
+            call("if", vec![condition.into(), one, constant(Scalar::Null)]).into();
+        assert_eq!(expr.data_type().as_ref(), &nullable_uint8());
+        expr
+    }
+
     #[test]
     fn test_typed_constant_expr_hash_map_lookup() {
         let expr = ScalarExpr::TypedConstantExpr(
@@ -2308,6 +2325,45 @@ mod tests {
         assert!(!Arc::ptr_eq(&function.resolved, &original.resolved));
         assert_stored_type_matches_inferred(&function.into());
         assert_stored_type_matches_inferred(&original.into());
+    }
+
+    #[test]
+    fn test_function_call_return_type_with_column_free_argument() {
+        let function = call("minus", vec![
+            variant_constant(),
+            column_free_nullable_uint8(),
+        ]);
+        assert_eq!(*function.return_type, DataType::Variant.wrap_nullable());
+        assert_stored_type_matches_inferred(&function.into());
+    }
+
+    #[test]
+    fn test_function_call_refresh_after_argument_shape_change() {
+        let column_free = column_free_nullable_uint8();
+        let column = nullable_column(DataType::Number(NumberDataType::UInt8));
+        let cast_column: ScalarExpr = CastExpr {
+            span: None,
+            is_try: false,
+            argument: Box::new(nullable_column(DataType::Number(NumberDataType::UInt16))),
+            target_type: Box::new(nullable_uint8()),
+        }
+        .into();
+
+        let mut function = call("minus", vec![variant_constant(), column_free.clone()]);
+        let mut return_types = vec![];
+        for argument in [column, cast_column, column_free] {
+            let previous = function.resolved.clone();
+            function.arguments[1] = argument;
+            function.refresh_return_type().unwrap();
+            assert!(!Arc::ptr_eq(&function.resolved, &previous));
+            assert_stored_type_matches_inferred(&function.clone().into());
+            return_types.push((*function.return_type).clone());
+        }
+        assert_eq!(return_types, vec![
+            DataType::Number(NumberDataType::Int16).wrap_nullable(),
+            DataType::Variant.wrap_nullable(),
+            DataType::Variant.wrap_nullable(),
+        ]);
     }
 
     #[test]
