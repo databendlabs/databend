@@ -4131,6 +4131,7 @@ dependencies = [
  "arrow-schema",
  "async-backtrace",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "databend-common-ast",
  "databend-common-base",
@@ -4164,6 +4165,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "typetag",
+ "url",
  "uuid",
 ]
 
@@ -4228,6 +4230,7 @@ dependencies = [
  "databend-common-meta-app",
  "databend-common-pipeline",
  "databend-common-pipeline-transforms",
+ "databend-common-storage",
  "databend-common-users",
  "databend-meta-client 260205.13.7",
  "databend-storages-common-table-meta",
@@ -4240,6 +4243,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "typetag",
+ "url",
 ]
 
 [[package]]
