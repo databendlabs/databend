@@ -573,14 +573,26 @@ pub fn error_kind(message: &str) -> &'static str {
         "DnsError"
     } else if message.contains("stream closed because of a broken pipe") {
         "ServerClosed"
-    } else if message.contains("reset(") || message.contains("connection reset") {
-        // h2 `Reset(StreamId, Reason, Remote)` or a TCP reset.
+    } else if message.contains("connection reset")
+        // h2 can rebuild an IO error from its kind alone, losing the OS message.
+        || message.contains("kind(connectionreset)")
+        || is_remote_stream_reset(&message)
+    {
         "ConnectionReset"
     } else if mentions_timeout {
         "RequestTimeout"
     } else {
         "Other"
     }
+}
+
+// h2 formats resets as `Reset(StreamId(1), INTERNAL_ERROR, Remote)`.
+// Only the last field identifies the initiator; Library and User are local.
+fn is_remote_stream_reset(message: &str) -> bool {
+    message
+        .split_once("reset(streamid(")
+        .and_then(|(_, rest)| rest.split(", ").nth(2))
+        .is_some_and(|initiator| initiator.starts_with("remote)"))
 }
 
 #[cfg(test)]
@@ -657,6 +669,40 @@ mod tests {
     }
 
     #[test]
+    fn connection_reset_labels() {
+        use std::io::Error;
+        use std::io::ErrorKind;
+
+        let check = |source, expected: &str| {
+            let status = local_status("h2 protocol error: error reading a body", source);
+            let message =
+                handle_flight_decode_error("f", FlightError::Tonic(Box::new(status))).message();
+            assert!(message.contains("stopped responding"), "{message}");
+            assert!(is_transport_error_message(&message), "{message}");
+            assert_eq!(error_kind(&message), expected, "{message}");
+        };
+        check(Error::from(ErrorKind::ConnectionReset), "ConnectionReset");
+        check(
+            Error::new(
+                ErrorKind::ConnectionReset,
+                "Connection reset by peer (os error 104)",
+            ),
+            "ConnectionReset",
+        );
+        for (reason, initiator, expected) in [
+            ("INTERNAL_ERROR", "Remote", "ConnectionReset"),
+            ("Reason(ff)", "Remote", "ConnectionReset"),
+            ("PROTOCOL_ERROR", "Library", "Other"),
+            ("CANCEL", "User", "Other"),
+        ] {
+            let source = Error::other(format!(
+                "Error {{ kind: Reset(StreamId(1), {reason}, {initiator}) }}"
+            ));
+            check(source, expected);
+        }
+    }
+
+    #[test]
     fn error_kind_labels() {
         let decode = |status: Status| {
             handle_flight_decode_error("f", FlightError::Tonic(Box::new(status))).message()
@@ -681,19 +727,6 @@ mod tests {
                 is_transport_error_message(message),
                 "{message}"
             );
-        }
-        // The far end resets the stream or the connection; `Status` displays the source.
-        for source in [
-            std::io::Error::other("Error { kind: Reset(StreamId(1), INTERNAL_ERROR, Remote) }"),
-            std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "Connection reset by peer (os error 104)",
-            ),
-        ] {
-            let status = local_status("h2 protocol error: error reading a body", source);
-            let message = decode(status);
-            assert!(message.contains("stopped responding"), "{message}");
-            assert_eq!(error_kind(&message), "ConnectionReset", "{message}");
         }
         // A local failure whose text is not a transport error: hyper displays only
         // `connection error`, and the reset is in the source. The message keeps the text
