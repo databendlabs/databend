@@ -140,31 +140,63 @@ pub fn check<Index: ColumnIndex>(
 /// type of the expression where it fits, so that `c = 12456` of an Int16 `c` compares
 /// Int16 values instead of casting `c` to Int32, which bloom filters on `c` cannot use.
 /// See https://github.com/datafuselabs/databend/issues/11541.
-pub fn cast_integer_literal_to_operand<Index: ColumnIndex>(
+pub fn cast_integer_literal_to_operand(
     name: &str,
-    args: &mut [Expr<Index>],
+    args: &mut [impl CallArg],
     fn_registry: &FunctionRegistry,
 ) {
-    if name == "eq"
-        && let [operand, Expr::Constant(literal)] | [Expr::Constant(literal), operand] = args
+    let (operand, literal) = match args {
+        [operand, literal] | [literal, operand] if name == "eq" && literal.constant().is_some() => {
+            (operand, literal)
+        }
+        _ => return,
+    };
+    let operand_type = operand.data_type().remove_nullable();
+    let nullable = literal.data_type().is_nullable();
+    if operand_type.is_integer()
+        && literal.data_type().remove_nullable().is_integer()
+        && let Some(scalar) = literal.constant()
+        && let Ok(scalar) = cast_scalar(None, scalar.clone(), &operand_type, fn_registry)
     {
-        let operand_type = operand.data_type().remove_nullable();
-        if operand_type.is_integer()
-            && literal.data_type.remove_nullable().is_integer()
-            && let Ok(scalar) = cast_scalar(
-                literal.span,
-                literal.scalar.clone(),
-                &operand_type,
-                fn_registry,
-            )
-        {
-            let data_type = scalar.as_ref().infer_data_type();
-            literal.data_type = if literal.data_type.is_nullable() {
-                data_type.wrap_nullable()
-            } else {
-                data_type
-            };
-            literal.scalar = scalar;
+        let data_type = scalar.as_ref().infer_data_type();
+        let data_type = if nullable {
+            data_type.wrap_nullable()
+        } else {
+            data_type
+        };
+        literal.replace_constant(scalar, data_type);
+    }
+}
+
+pub trait CallArg {
+    fn data_type(&self) -> &DataType;
+    fn constant(&self) -> Option<&Scalar>;
+    fn contains_column(&self) -> bool;
+    fn is_cast(&self) -> bool;
+    fn replace_constant(&mut self, scalar: Scalar, data_type: DataType);
+}
+
+impl<Index: ColumnIndex> CallArg for Expr<Index> {
+    fn data_type(&self) -> &DataType {
+        Expr::data_type(self)
+    }
+
+    fn constant(&self) -> Option<&Scalar> {
+        self.as_constant().map(|constant| &constant.scalar)
+    }
+
+    fn contains_column(&self) -> bool {
+        self.contains_column_ref()
+    }
+
+    fn is_cast(&self) -> bool {
+        Expr::is_cast(self)
+    }
+
+    fn replace_constant(&mut self, scalar: Scalar, data_type: DataType) {
+        if let Expr::Constant(constant) = self {
+            constant.scalar = scalar;
+            constant.data_type = data_type;
         }
     }
 }
@@ -182,7 +214,7 @@ pub fn check_cast<Index: ColumnIndex>(
 
 /// The type that `check_cast` casts a value of `src_type` to, or `None` if it keeps the
 /// value. It depends on the types alone.
-fn cast_type(
+pub fn cast_type(
     span: Span,
     is_try: bool,
     src_type: &DataType,
@@ -345,11 +377,11 @@ pub fn check_function<Index: ColumnIndex>(
 }
 
 #[recursive::recursive]
-pub fn resolve_function<'a, Index: ColumnIndex>(
+pub fn resolve_function<'a>(
     span: Span,
     name: &str,
     params: &[Scalar],
-    args: &[Expr<Index>],
+    args: &[impl CallArg],
     fn_registry: &'a FunctionRegistry,
 ) -> Result<ResolvedFunction<'a>> {
     if let Some(original_fn_name) = fn_registry.aliases.get(name) {
@@ -409,11 +441,11 @@ impl ResolvedFunction<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_function_with_candidates<Index: ColumnIndex>(
+pub fn resolve_function_with_candidates(
     span: Span,
     name: &str,
     params: &[Scalar],
-    args: &[Expr<Index>],
+    args: &[impl CallArg],
     candidates: &[impl Borrow<(FunctionID, Arc<Function>)>],
     auto_cast_rules: AutoCastRules,
     dynamic_cast_rules: &[DynamicCastRule],
@@ -434,7 +466,7 @@ pub fn resolve_function_with_candidates<Index: ColumnIndex>(
     let args_with_column = (candidates.len() > 1)
         .then(|| {
             args.iter()
-                .map(Expr::contains_column_ref)
+                .map(CallArg::contains_column)
                 .collect::<SmallVec<[_; 4]>>()
         })
         .filter(|args_with_column| args_with_column.contains(&false));
@@ -474,7 +506,7 @@ pub fn resolve_function_with_candidates<Index: ColumnIndex>(
     }
 
     let mut msg =
-        format_no_matching_function_signature(name, params, args.iter().map(Expr::data_type));
+        format_no_matching_function_signature(name, params, args.iter().map(CallArg::data_type));
 
     if !candidates.is_empty() {
         let candidates_sig = candidates
@@ -747,15 +779,15 @@ pub struct CheckedSignature {
     pub generics: Vec<DataType>,
 }
 
-pub fn try_check_function<Index: ColumnIndex>(
-    args: &[Expr<Index>],
+pub fn try_check_function(
+    args: &[impl CallArg],
     sig: &FunctionSignature,
     auto_cast_rules: AutoCastRules,
     dynamic_cast_rules: &[DynamicCastRule],
     fn_registry: &FunctionRegistry,
 ) -> Option<CheckedSignature> {
     let subst = try_unify_signature(
-        args.iter().map(Expr::data_type),
+        args.iter().map(CallArg::data_type),
         sig.args_type.iter(),
         auto_cast_rules,
         dynamic_cast_rules,
@@ -768,7 +800,7 @@ pub fn try_check_function<Index: ColumnIndex>(
             let sig_type = subst.apply(sig_type)?;
             let is_try = is_auto_try_cast(arg.data_type(), &sig_type);
             let dest_type =
-                cast_type(arg.span(), is_try, arg.data_type(), &sig_type, fn_registry).ok()?;
+                cast_type(None, is_try, arg.data_type(), &sig_type, fn_registry).ok()?;
             Some(ArgCast { is_try, dest_type })
         })
         .collect::<Option<Vec<_>>>()?;

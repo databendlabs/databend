@@ -183,34 +183,6 @@ impl ScalarExpr {
         }
     }
 
-    pub(crate) fn placeholder(&self, index: usize, column_free: bool) -> RawExpr<usize> {
-        let lowered = || {
-            self.as_raw_expr_with(&|_: &ColumnBinding| -> usize {
-                unreachable!("a column-free expression has no column reference")
-            })
-        };
-        let column = |span, data_type| RawExpr::ColumnRef {
-            span,
-            id: index,
-            data_type,
-            display_name: format!("#{index}"),
-        };
-        match self {
-            ScalarExpr::ConstantExpr(_) | ScalarExpr::TypedConstantExpr(..) => lowered(),
-            _ if column_free => lowered(),
-            ScalarExpr::CastExpr(cast) => RawExpr::Cast {
-                span: cast.span,
-                is_try: cast.is_try,
-                expr: Box::new(column(
-                    cast.argument.span(),
-                    cast.argument.data_type().into_owned(),
-                )),
-                dest_type: (*cast.target_type).clone(),
-            },
-            _ => column(self.span(), self.data_type().into_owned()),
-        }
-    }
-
     #[recursive::recursive]
     fn check<Index: ColumnIndex>(
         &self,

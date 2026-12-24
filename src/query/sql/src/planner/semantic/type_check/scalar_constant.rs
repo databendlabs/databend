@@ -50,7 +50,7 @@ where A: TypeCheckAdapter
             return None;
         }
         let expr =
-            type_check::check(scalar.placeholder(0, facts.column_free), &BUILTIN_FUNCTIONS).ok()?;
+            type_check::check(Self::placeholder(0, scalar, facts), &BUILTIN_FUNCTIONS).ok()?;
         let value = FoldRules::eval_constant(&self.func_ctx, &BUILTIN_FUNCTIONS, &expr)?;
         Some((value, expr.into_data_type()))
     }

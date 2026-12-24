@@ -40,9 +40,7 @@ use serde::Serialize;
 use smallvec::SmallVec;
 
 use self::function_factory::FunctionFactoryHelper;
-use crate::ColumnIndex;
 use crate::ContextDeps;
-use crate::Expr;
 use crate::FunctionDomain;
 use crate::Scalar;
 use crate::cast_plan::RegisteredCast;
@@ -51,6 +49,7 @@ use crate::function_stat::DeriveStat;
 use crate::function_stat::ScalarFunctionStat;
 use crate::property::Domain;
 use crate::property::FunctionProperty;
+use crate::type_check::CallArg;
 use crate::type_check::try_unify_signature;
 use crate::types::*;
 use crate::utils::display::MAX_ERROR_ARG_CHARS;
@@ -586,11 +585,11 @@ impl FunctionRegistry {
         })
     }
 
-    pub fn search_candidates<Index: ColumnIndex>(
+    pub fn search_candidates(
         &self,
         name: &str,
         params: &[Scalar],
-        args: &[Expr<Index>],
+        args: &[impl CallArg],
     ) -> SmallVec<[Cow<'_, (FunctionID, Arc<Function>)>; 1]> {
         let name = name.to_lowercase();
 
@@ -610,7 +609,7 @@ impl FunctionRegistry {
         if let Some(factories) = self.factories.get(&name) {
             let args_type = args
                 .iter()
-                .map(Expr::data_type)
+                .map(CallArg::data_type)
                 .cloned()
                 .collect::<Vec<_>>();
             candidates.extend(factories.iter().filter_map(|(factory, id)| {

@@ -32,8 +32,6 @@ use databend_common_catalog::catalog::Catalog;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AutoIncrementExpr;
-use databend_common_expression::ColumnIndex;
-use databend_common_expression::Expr;
 use databend_common_expression::Function;
 use databend_common_expression::FunctionID;
 use databend_common_expression::FunctionKind;
@@ -45,6 +43,7 @@ use databend_common_expression::VECTOR_SCORE_COL_NAME;
 use databend_common_expression::aggregate_function::AggregateBoundOrderByItem;
 use databend_common_expression::aggregate_function::AggregateBoundOrderBySource;
 use databend_common_expression::type_check;
+use databend_common_expression::type_check::CallArg;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
@@ -1342,13 +1341,82 @@ struct OverloadArgument {
 }
 
 impl ResolvedOverload {
-    fn matches<Index: ColumnIndex>(&self, args: &[Expr<Index>]) -> bool {
+    fn matches(&self, args: &[impl CallArg]) -> bool {
         self.key.len() == args.len()
             && self.key.iter().zip(args).all(|(key, arg)| {
                 &key.data_type == arg.data_type()
-                    && key.contains_column == arg.contains_column_ref()
+                    && key.contains_column == arg.contains_column()
                     && key.is_cast == arg.is_cast()
             })
+    }
+}
+
+struct ScalarArg<'a> {
+    scalar: &'a ScalarExpr,
+    data_type: Cow<'a, DataType>,
+    constant: Option<Cow<'a, Scalar>>,
+    is_cast: bool,
+}
+
+impl<'a> ScalarArg<'a> {
+    fn new(scalar: &'a ScalarExpr) -> Result<Self> {
+        let arg = |data_type, constant| ScalarArg {
+            scalar,
+            data_type,
+            constant,
+            is_cast: false,
+        };
+        Ok(match scalar {
+            ScalarExpr::ConstantExpr(constant) => arg(
+                Cow::Owned(constant.value.as_ref().infer_data_type()),
+                Some(Cow::Borrowed(&constant.value)),
+            ),
+            ScalarExpr::TypedConstantExpr(constant, data_type) => arg(
+                Cow::Borrowed(data_type),
+                Some(Cow::Borrowed(&constant.value)),
+            ),
+            ScalarExpr::CastExpr(cast) => {
+                let argument = Self::new(&cast.argument)?;
+                match type_check::cast_type(
+                    cast.span,
+                    cast.is_try,
+                    &argument.data_type,
+                    &cast.target_type,
+                    &BUILTIN_FUNCTIONS,
+                )? {
+                    Some(data_type) => ScalarArg {
+                        is_cast: true,
+                        ..arg(Cow::Owned(data_type), None)
+                    },
+                    None => argument,
+                }
+            }
+            ScalarExpr::UDFLambdaCall(udf) => Self::new(&udf.scalar)?,
+            _ => arg(scalar.data_type(), None),
+        })
+    }
+}
+
+impl CallArg for ScalarArg<'_> {
+    fn data_type(&self) -> &DataType {
+        &self.data_type
+    }
+
+    fn constant(&self) -> Option<&Scalar> {
+        self.constant.as_deref()
+    }
+
+    fn contains_column(&self) -> bool {
+        !self.scalar.is_column_free()
+    }
+
+    fn is_cast(&self) -> bool {
+        self.is_cast
+    }
+
+    fn replace_constant(&mut self, scalar: Scalar, data_type: DataType) {
+        self.constant = Some(Cow::Owned(scalar));
+        self.data_type = Cow::Owned(data_type);
     }
 }
 
@@ -1409,32 +1477,26 @@ fn resolve_return_type(
 ) -> Result<DataType> {
     let mut args = arguments
         .iter()
-        .enumerate()
-        .map(|(index, argument)| {
-            let placeholder = argument.placeholder(index, argument.is_column_free());
-            type_check::check(placeholder, &BUILTIN_FUNCTIONS)
-        })
+        .map(ScalarArg::new)
         .collect::<Result<smallvec::SmallVec<[_; 4]>>>()?;
     Ok(resolve_call(span, func_name, params, &mut args, resolved)?
         .signature
         .return_type)
 }
 
-fn overload_key<Index: ColumnIndex>(
-    args: &[Expr<Index>],
-) -> impl Iterator<Item = OverloadArgument> + '_ {
+fn overload_key(args: &[impl CallArg]) -> impl Iterator<Item = OverloadArgument> + '_ {
     args.iter().map(|arg| OverloadArgument {
         data_type: arg.data_type().clone(),
-        contains_column: arg.contains_column_ref(),
+        contains_column: arg.contains_column(),
         is_cast: arg.is_cast(),
     })
 }
 
-pub(crate) fn resolve_call<'a, Index: ColumnIndex>(
+pub(crate) fn resolve_call<'a>(
     span: Span,
     func_name: &str,
     params: &[Scalar],
-    args: &mut [Expr<Index>],
+    args: &mut [impl CallArg],
     resolved: &'a mut Arc<OnceLock<ResolvedOverload>>,
 ) -> Result<type_check::ResolvedFunction<'a>> {
     type_check::cast_integer_literal_to_operand(func_name, args, &BUILTIN_FUNCTIONS);
