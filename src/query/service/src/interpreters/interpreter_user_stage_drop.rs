@@ -20,22 +20,17 @@ use databend_common_meta_app::principal::OwnershipObject;
 use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::schema::TaggableObject;
 use databend_common_sql::plans::DropStagePlan;
-use databend_common_storage::StageFilesInfo;
-use databend_common_storage::init_stage_operator;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
 use log::debug;
 use log::info;
-use opendal::Operator;
 
 use crate::interpreters::Interpreter;
-use crate::interpreters::RemoveUserStageInterpreter;
 use crate::interpreters::cleanup_object_tags;
+use crate::interpreters::common::purge_stage;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
-use crate::sessions::TableContext;
 use crate::sessions::TableContextQueryIdentity;
-use crate::sessions::TableContextTableAccess;
 
 #[derive(Debug)]
 pub struct DropUserStageInterpreter {
@@ -46,19 +41,6 @@ pub struct DropUserStageInterpreter {
 impl DropUserStageInterpreter {
     pub fn try_create(ctx: Arc<QueryContext>, plan: DropStagePlan) -> Result<Self> {
         Ok(DropUserStageInterpreter { ctx, plan })
-    }
-
-    pub async fn remove_all(table_ctx: Arc<dyn TableContext>, op: Operator) -> Result<()> {
-        RemoveUserStageInterpreter::remove_all(
-            table_ctx,
-            op,
-            StageFilesInfo {
-                path: "/".to_string(),
-                ..Default::default()
-            },
-            true,
-        )
-        .await
     }
 }
 
@@ -88,8 +70,7 @@ impl Interpreter for DropUserStageInterpreter {
             // 1. Remove stage files for internal stages
             if let Ok(stage) = &stage {
                 if !matches!(&stage.stage_type, StageType::External) {
-                    let op = init_stage_operator(stage)?;
-                    Self::remove_all(self.ctx.clone(), op).await?;
+                    purge_stage(self.ctx.clone(), stage).await?;
                     info!(
                         "drop stage {:?} with all objects removed in stage",
                         stage.stage_name

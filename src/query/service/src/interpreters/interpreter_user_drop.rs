@@ -18,7 +18,6 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::ErrorCodeResultExt;
 use databend_common_exception::Result;
-use databend_common_exception::ResultExt;
 use databend_common_management::meta_service_error;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::StageType;
@@ -27,18 +26,14 @@ use databend_common_meta_app::tenant::Tenant;
 use databend_common_sql::plans::DropUserPlan;
 use databend_common_users::UserApiProvider;
 use databend_meta_client::types::MatchSeq;
-use databend_storages_common_io::Files;
-use futures_util::StreamExt;
 use log::debug;
-use opendal::ErrorKind;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::purge_stage;
 use crate::interpreters::interpreter_object_tag::cleanup_object_tags;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextQueryIdentity;
-use crate::sessions::TableContextQueryState;
-use crate::sessions::TableContextTableAccess;
 
 #[derive(Debug)]
 pub struct DropUserInterpreter {
@@ -49,46 +44,6 @@ pub struct DropUserInterpreter {
 impl DropUserInterpreter {
     pub fn try_create(ctx: Arc<QueryContext>, plan: DropUserPlan) -> Result<Self> {
         Ok(DropUserInterpreter { ctx, plan })
-    }
-
-    async fn purge_stage(&self, stage: &StageInfo) -> Result<()> {
-        let prefix = stage.stage_prefix();
-        let op = self.ctx.get_application_level_data_operator()?.operator();
-        let check_aborting = || {
-            self.ctx
-                .check_aborting()
-                .with_context(|| "while purging the user stage")
-        };
-        check_aborting()?;
-        let lister = match op
-            .lister_with(prefix.trim_start_matches('/'))
-            .recursive(true)
-            .await
-        {
-            Ok(lister) => lister,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err.into()),
-        };
-        let files = Files::create(self.ctx.clone(), op);
-        // Deletion needs only the listed paths. Unlike the query listing helper, do not
-        // stat the entries: a concurrent purge may already have removed them.
-        let paths = lister.filter_map(|entry| async move {
-            match entry {
-                Ok(entry) if entry.metadata().is_file() => Some(Ok(entry.path().to_owned())),
-                Ok(_) => None,
-                // A stream error terminates the underlying lister; do not mistake
-                // a partial listing for a complete purge.
-                Err(err) => Some(Err(ErrorCode::from(err))),
-            }
-        });
-        let mut batches = Box::pin(paths.chunks(1000));
-        while let Some(batch) = batches.next().await {
-            check_aborting()?;
-            files
-                .remove_file_in_batch(&batch.into_iter().collect::<Result<Vec<_>>>()?)
-                .await?;
-        }
-        check_aborting()
     }
 
     async fn purge_stage_and_drop_user(&self, tenant: &Tenant) -> Result<()> {
@@ -116,7 +71,7 @@ impl DropUserInterpreter {
 
             // Once all Query nodes allocate IDs, new accounts cannot reuse a legacy root.
             // Until then, do not purge name-based roots at all.
-            let purge_stage = if stage_id.is_some() {
+            let should_purge = if stage_id.is_some() {
                 true
             } else if StageInfo::is_valid_prefix_name(&existing.data.name)
                 && user_mgr.user_stage_instance_id_enabled(tenant).await?
@@ -136,9 +91,9 @@ impl DropUserInterpreter {
                 false
             };
             // On storage failure leave the old account retryable.
-            if purge_stage {
-                self.purge_stage(&StageInfo::new_user_stage(&existing.data.name, stage_id))
-                    .await?;
+            if should_purge {
+                let stage = StageInfo::new_user_stage(&existing.data.name, stage_id);
+                purge_stage(self.ctx.clone(), &stage).await?;
             }
 
             if user_api
