@@ -253,5 +253,5 @@ for setting in "$sequence_check" "$connection_check" "$rbac_check"; do
 done
 expect_denied super_public_creator 'SELECT super_private_udf(1)' Usage
 expect_denied super_public_creator 'LIST @super_private_stage' Read
-expect_allowed super_direct_user "$create_stage"
+expect_denied super_direct_user "$create_stage" AccessConnection
 expect_allowed super_public_creator 'INSERT INTO super_seq_defaults (payload) VALUES (4)'
