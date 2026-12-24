@@ -23,6 +23,7 @@ use std::hash::Hasher;
 use std::ops::Bound;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_ast::Range;
 use databend_common_ast::Span;
@@ -31,6 +32,12 @@ use databend_common_catalog::catalog::Catalog;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AutoIncrementExpr;
+use databend_common_expression::ColumnIndex;
+use databend_common_expression::ColumnRef;
+use databend_common_expression::Constant;
+use databend_common_expression::Expr;
+use databend_common_expression::Function;
+use databend_common_expression::FunctionID;
 use databend_common_expression::FunctionKind;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::SEARCH_MATCHED_COL_NAME;
@@ -1321,6 +1328,30 @@ pub struct FunctionCall {
     pub arguments: Vec<ScalarExpr>,
     #[educe(Debug(ignore))]
     pub return_type: Box<DataType>,
+    #[educe(Debug(ignore), Hash(ignore), PartialEq(ignore))]
+    pub resolved: Arc<OnceLock<ResolvedOverload>>,
+}
+
+pub struct ResolvedOverload {
+    key: Vec<OverloadArgument>,
+    candidate: (FunctionID, Arc<Function>),
+}
+
+struct OverloadArgument {
+    data_type: DataType,
+    contains_column: bool,
+    is_cast: bool,
+}
+
+impl ResolvedOverload {
+    fn matches<Index: ColumnIndex>(&self, args: &[Expr<Index>]) -> bool {
+        self.key.len() == args.len()
+            && self.key.iter().zip(args).all(|(key, arg)| {
+                &key.data_type == arg.data_type()
+                    && key.contains_column == arg.contains_column_ref()
+                    && key.is_cast == arg.is_cast()
+            })
+    }
 }
 
 impl FunctionCall {
@@ -1332,25 +1363,40 @@ impl FunctionCall {
         arguments: Vec<ScalarExpr>,
     ) -> Result<Self> {
         let func_name = func_name.into();
-        let return_type = resolve_return_type(span, &func_name, &params, &arguments)?;
+        let mut resolved = Arc::default();
+        let return_type =
+            resolve_return_type(span, &func_name, &params, &arguments, &mut resolved)?;
         Ok(FunctionCall {
             span,
             func_name,
             params,
             arguments,
             return_type: Box::new(return_type),
+            resolved,
         })
     }
 
     /// The return type of the call for the current arguments, resolved again, to
     /// validate the stored `return_type`. Read `return_type` for the type of the call.
     pub(crate) fn checked_return_type(&self) -> Result<DataType> {
-        resolve_return_type(self.span, &self.func_name, &self.params, &self.arguments)
+        resolve_return_type(
+            self.span,
+            &self.func_name,
+            &self.params,
+            &self.arguments,
+            &mut self.resolved.clone(),
+        )
     }
 
     /// Resolve the call again after its arguments changed.
     pub fn refresh_return_type(&mut self) -> Result<()> {
-        self.return_type = Box::new(self.checked_return_type()?);
+        self.return_type = Box::new(resolve_return_type(
+            self.span,
+            &self.func_name,
+            &self.params,
+            &self.arguments,
+            &mut self.resolved,
+        )?);
         Ok(())
     }
 }
@@ -1361,14 +1407,98 @@ fn resolve_return_type(
     func_name: &str,
     params: &[Scalar],
     arguments: &[ScalarExpr],
+    resolved: &mut Arc<OnceLock<ResolvedOverload>>,
 ) -> Result<DataType> {
-    type_check::infer_function_return_type(
-        span,
-        func_name,
-        params,
-        arguments.iter().map(ScalarExpr::data_type),
-        &BUILTIN_FUNCTIONS,
-    )
+    let mut args = placeholders(arguments).collect::<Result<smallvec::SmallVec<[_; 4]>>>()?;
+    Ok(resolve_call(span, func_name, params, &mut args, resolved)?
+        .signature
+        .return_type)
+}
+
+fn placeholders(arguments: &[ScalarExpr]) -> impl Iterator<Item = Result<Expr<usize>>> + '_ {
+    arguments
+        .iter()
+        .enumerate()
+        .map(|(id, argument)| placeholder(id, argument))
+}
+
+fn overload_key<Index: ColumnIndex>(
+    args: &[Expr<Index>],
+) -> impl Iterator<Item = OverloadArgument> + '_ {
+    args.iter().map(|arg| OverloadArgument {
+        data_type: arg.data_type().clone(),
+        contains_column: arg.contains_column_ref(),
+        is_cast: arg.is_cast(),
+    })
+}
+
+fn placeholder(id: usize, argument: &ScalarExpr) -> Result<Expr<usize>> {
+    let column = |data_type| {
+        Expr::ColumnRef(ColumnRef {
+            span: argument.span(),
+            id,
+            data_type,
+            display_name: id.to_string(),
+        })
+    };
+    Ok(match argument {
+        ScalarExpr::ConstantExpr(constant) => Expr::Constant(Constant {
+            span: constant.span,
+            scalar: constant.value.clone(),
+            data_type: constant.value.as_ref().infer_data_type(),
+        }),
+        ScalarExpr::TypedConstantExpr(constant, data_type) => Expr::Constant(Constant {
+            span: constant.span,
+            scalar: constant.value.clone(),
+            data_type: data_type.clone(),
+        }),
+        ScalarExpr::CastExpr(cast) => type_check::check_cast(
+            cast.span,
+            cast.is_try,
+            column(cast.argument.data_type().into_owned()),
+            &cast.target_type,
+            &BUILTIN_FUNCTIONS,
+        )?,
+        _ => column(argument.data_type().into_owned()),
+    })
+}
+
+pub(crate) fn resolve_call<'a, Index: ColumnIndex>(
+    span: Span,
+    func_name: &str,
+    params: &[Scalar],
+    args: &mut [Expr<Index>],
+    resolved: &'a mut Arc<OnceLock<ResolvedOverload>>,
+) -> Result<type_check::ResolvedFunction<'a>> {
+    type_check::cast_integer_literal_to_operand(func_name, args, &BUILTIN_FUNCTIONS);
+    match resolved.get().map(|overload| overload.matches(args)) {
+        Some(true) => {
+            let candidate = &resolved.get().unwrap().candidate;
+            let name = candidate.0.name();
+            let (_, signature) = type_check::resolve_function_with_candidates(
+                span,
+                &name,
+                params,
+                args,
+                std::slice::from_ref(candidate),
+                BUILTIN_FUNCTIONS.get_auto_cast_rules(&name),
+                BUILTIN_FUNCTIONS.get_dynamic_cast_rules(&name),
+                &BUILTIN_FUNCTIONS,
+            )?;
+            return Ok(type_check::ResolvedFunction {
+                candidate: Cow::Borrowed(candidate),
+                signature,
+            });
+        }
+        Some(false) => *resolved = Arc::default(),
+        None => (),
+    }
+    let function = type_check::resolve_function(span, func_name, params, args, &BUILTIN_FUNCTIONS)?;
+    let _ = resolved.set(ResolvedOverload {
+        key: overload_key(args).collect(),
+        candidate: function.candidate.as_ref().clone(),
+    });
+    Ok(function)
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -2150,6 +2280,34 @@ mod tests {
         function.arguments[0] = tuple_expr(NumberScalar::UInt64(1));
 
         assert_stored_type_matches_inferred(&expr);
+    }
+
+    #[test]
+    fn test_function_call_refresh_after_argument_rewrite() {
+        let mut function = FunctionCall::new(
+            None,
+            "get",
+            vec![Scalar::Number(NumberScalar::Int64(1))],
+            vec![tuple_expr(NumberScalar::Int64(1))],
+        )
+        .unwrap();
+        let original = function.clone();
+        function.refresh_return_type().unwrap();
+        assert!(Arc::ptr_eq(&function.resolved, &original.resolved));
+
+        function.arguments[0] = tuple_expr(NumberScalar::UInt64(1));
+        function.refresh_return_type().unwrap();
+        assert_eq!(
+            *function.return_type,
+            DataType::Number(NumberDataType::UInt64)
+        );
+        assert_eq!(
+            *original.return_type,
+            DataType::Number(NumberDataType::Int64)
+        );
+        assert!(!Arc::ptr_eq(&function.resolved, &original.resolved));
+        assert_stored_type_matches_inferred(&function.into());
+        assert_stored_type_matches_inferred(&original.into());
     }
 
     #[test]

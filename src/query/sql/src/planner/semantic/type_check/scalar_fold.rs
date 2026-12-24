@@ -39,6 +39,9 @@
 //! - Physical plans: `ConstantFolder::fold` on the expressions they evaluate,
 //!   e.g. of filters and project sets.
 
+use std::sync::Arc;
+use std::sync::OnceLock;
+
 use databend_common_ast::Span;
 use databend_common_exception::Result;
 use databend_common_expression::Constant;
@@ -65,6 +68,7 @@ use crate::Symbol;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
+use crate::plans::ResolvedOverload;
 use crate::plans::ScalarExpr;
 
 /// What bind-time folding knows about a bound expression.
@@ -779,6 +783,7 @@ where A: TypeCheckAdapter
         params: Vec<Scalar>,
         call: expr::FunctionCall<usize>,
         args: Vec<BoundScalar>,
+        resolved: Arc<OnceLock<ResolvedOverload>>,
     ) -> Result<BoundScalar> {
         let arg_facts =
             self.call_arg_facts(&call, args.iter().map(|arg| (&arg.scalar, &arg.facts)));
@@ -995,6 +1000,7 @@ where A: TypeCheckAdapter
                 arguments: folded_args.into_iter().map(|arg| arg.scalar).collect(),
                 func_name: func_name.to_string(),
                 return_type: Box::new(return_type.clone()),
+                resolved,
             }
             .into(),
             data_type: return_type,

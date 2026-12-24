@@ -115,6 +115,7 @@ impl SubqueryDecorrelatorOptimizer {
                     params: func.params.clone(),
                     arguments,
                     return_type: func.return_type.clone(),
+                    resolved: func.resolved.clone(),
                 }))
             }
             ScalarExpr::LambdaFunction(lambda) => {

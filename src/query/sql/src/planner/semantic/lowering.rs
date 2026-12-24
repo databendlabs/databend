@@ -31,6 +31,7 @@ use crate::ColumnBinding;
 use crate::Metadata;
 use crate::binder::DummyColumnType;
 use crate::plans::ScalarExpr;
+use crate::plans::resolve_call;
 
 impl ScalarExpr {
     /// Lowering `Scalar` into `RawExpr` to utilize with `common_expression::types::type_check`.
@@ -164,6 +165,38 @@ impl ScalarExpr {
         })
     }
 
+    #[recursive::recursive]
+    fn check<Index: ColumnIndex>(
+        &self,
+        column: &impl Fn(&ColumnBinding) -> Result<(Index, DataType)>,
+    ) -> Result<Expr<Index>> {
+        match self {
+            ScalarExpr::FunctionCall(func) => {
+                let mut args = func
+                    .arguments
+                    .iter()
+                    .map(|arg| arg.check(column))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(resolve_call(
+                    func.span,
+                    &func.func_name,
+                    &func.params,
+                    &mut args,
+                    &mut func.resolved.clone(),
+                )?
+                .into_expr(func.span, args))
+            }
+            ScalarExpr::CastExpr(cast) => type_check::check_cast(
+                cast.span,
+                cast.is_try,
+                cast.argument.check(column)?,
+                &cast.target_type,
+                &BUILTIN_FUNCTIONS,
+            ),
+            _ => type_check::check(self.lower(column)?, &BUILTIN_FUNCTIONS),
+        }
+    }
+
     pub fn as_expr(&self) -> Result<Expr<ColumnBinding>> {
         self.as_expr_with(&ColumnBinding::clone)
     }
@@ -198,7 +231,7 @@ impl ScalarExpr {
         &self,
         column_id: &impl Fn(&ColumnBinding) -> Index,
     ) -> Result<Expr<Index>> {
-        type_check::check(self.as_raw_expr_with(column_id), &BUILTIN_FUNCTIONS)
+        self.check(&|column| Ok((column_id(column), *column.data_type.clone())))
     }
 
     /// `as_expr_with` for a `column_id` that may fail.
@@ -206,10 +239,7 @@ impl ScalarExpr {
         &self,
         column_id: &impl Fn(&ColumnBinding) -> Result<Index>,
     ) -> Result<Expr<Index>> {
-        let raw_expr = self.lower(&|column| -> Result<_> {
-            Ok((column_id(column)?, *column.data_type.clone()))
-        })?;
-        type_check::check(raw_expr, &BUILTIN_FUNCTIONS)
+        self.check(&|column| Ok((column_id(column)?, *column.data_type.clone())))
     }
 
     /// The type checked expression, with the column references identified by `column_id`
@@ -219,23 +249,21 @@ impl ScalarExpr {
         metadata: &Metadata,
         column_id: &impl Fn(&ColumnBinding) -> Result<Index>,
     ) -> Result<Expr<Index>> {
-        let raw_expr = self.lower(&|column| -> Result<_> {
+        self.check(&|column| {
             Ok((
                 column_id(column)?,
                 metadata.column(column.index).data_type(),
             ))
-        })?;
-        type_check::check(raw_expr, &BUILTIN_FUNCTIONS)
+        })
     }
 
     /// The type checked expression over the output of an operator: a column reference is
     /// the offset of its field in `schema`, and has the type of that field.
     pub fn type_check_in(&self, schema: &DataSchema) -> Result<Expr<FieldIndex>> {
-        let raw_expr = self.lower(&|column| -> Result<_> {
+        self.check(&|column| {
             let offset = schema.index_of(&column.index.to_string())?;
             Ok((offset, schema.field(offset).data_type().clone()))
-        })?;
-        type_check::check(raw_expr, &BUILTIN_FUNCTIONS)
+        })
     }
 
     pub fn is_column_ref(&self) -> bool {

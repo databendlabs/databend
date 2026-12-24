@@ -34,7 +34,8 @@ use databend_common_expression::FunctionRegistry;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::eval_function_call;
-use databend_common_expression::type_check::check_function_with_candidates;
+use databend_common_expression::type_check::ResolvedFunction;
+use databend_common_expression::type_check::resolve_function_with_candidates;
 use databend_common_expression::type_check::try_check_function;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
@@ -284,16 +285,21 @@ impl Overloads {
         params: &[Scalar],
         args: Vec<Expr<I>>,
     ) -> Result<Expr<I>> {
-        check_function_with_candidates(
+        let (index, signature) = resolve_function_with_candidates(
             span,
             self.canonical_name,
             params,
-            args,
+            &args,
             candidates,
             self.auto_cast_rules,
             self.dynamic_cast_rules,
             &BUILTIN_FUNCTIONS,
-        )
+        )?;
+        Ok(ResolvedFunction {
+            candidate: Cow::Borrowed(candidates[index].borrow()),
+            signature,
+        }
+        .into_expr(span, args))
     }
 
     /// The builtins of `arity` arguments.

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::borrow::Borrow;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fmt::Write;
@@ -102,14 +103,12 @@ pub fn check<Index: ColumnIndex>(
             args,
             params,
         } => {
-            let mut args_expr: Vec<_> = args
+            let mut args = args
                 .into_iter()
                 .map(|arg| check(arg, fn_registry))
-                .try_collect()?;
-            if name == "eq" {
-                cast_integer_literal_to_operand(&mut args_expr, fn_registry);
-            }
-            check_function(span, &name, &params, args_expr, fn_registry)
+                .collect::<Result<Vec<_>>>()?;
+            cast_integer_literal_to_operand(&name, &mut args, fn_registry);
+            check_function(span, &name, &params, args, fn_registry)
         }
         RawExpr::LambdaFunctionCall {
             span,
@@ -141,34 +140,32 @@ pub fn check<Index: ColumnIndex>(
 /// type of the expression where it fits, so that `c = 12456` of an Int16 `c` compares
 /// Int16 values instead of casting `c` to Int32, which bloom filters on `c` cannot use.
 /// See https://github.com/datafuselabs/databend/issues/11541.
-fn cast_integer_literal_to_operand<Index: ColumnIndex>(
+pub fn cast_integer_literal_to_operand<Index: ColumnIndex>(
+    name: &str,
     args: &mut [Expr<Index>],
     fn_registry: &FunctionRegistry,
 ) {
-    let (operand, literal) = match args {
-        [operand, Expr::Constant(literal)] | [Expr::Constant(literal), operand] => {
-            (operand, literal)
+    if name == "eq"
+        && let [operand, Expr::Constant(literal)] | [Expr::Constant(literal), operand] = args
+    {
+        let operand_type = operand.data_type().remove_nullable();
+        if operand_type.is_integer()
+            && literal.data_type.remove_nullable().is_integer()
+            && let Ok(scalar) = cast_scalar(
+                literal.span,
+                literal.scalar.clone(),
+                &operand_type,
+                fn_registry,
+            )
+        {
+            let data_type = scalar.as_ref().infer_data_type();
+            literal.data_type = if literal.data_type.is_nullable() {
+                data_type.wrap_nullable()
+            } else {
+                data_type
+            };
+            literal.scalar = scalar;
         }
-        _ => return,
-    };
-    let operand_type = operand.data_type().remove_nullable();
-    if !operand_type.is_integer() || !literal.data_type.remove_nullable().is_integer() {
-        return;
-    }
-    let is_nullable = literal.data_type.is_nullable();
-    if let Ok(scalar) = cast_scalar(
-        literal.span,
-        literal.scalar.clone(),
-        &operand_type,
-        fn_registry,
-    ) {
-        let data_type = scalar.as_ref().infer_data_type();
-        literal.data_type = if is_nullable {
-            data_type.wrap_nullable()
-        } else {
-            data_type
-        };
-        literal.scalar = scalar;
     }
 }
 
@@ -337,7 +334,6 @@ pub fn check_number<T: Number, Index: ColumnIndex>(
     }
 }
 
-#[recursive::recursive]
 pub fn check_function<Index: ColumnIndex>(
     span: Span,
     name: &str,
@@ -345,11 +341,22 @@ pub fn check_function<Index: ColumnIndex>(
     args: Vec<Expr<Index>>,
     fn_registry: &FunctionRegistry,
 ) -> Result<Expr<Index>> {
+    Ok(resolve_function(span, name, params, &args, fn_registry)?.into_expr(span, args))
+}
+
+#[recursive::recursive]
+pub fn resolve_function<'a, Index: ColumnIndex>(
+    span: Span,
+    name: &str,
+    params: &[Scalar],
+    args: &[Expr<Index>],
+    fn_registry: &'a FunctionRegistry,
+) -> Result<ResolvedFunction<'a>> {
     if let Some(original_fn_name) = fn_registry.aliases.get(name) {
-        return check_function(span, original_fn_name, params, args, fn_registry);
+        return resolve_function(span, original_fn_name, params, args, fn_registry);
     }
 
-    let candidates = fn_registry.search_candidates(name, params, &args);
+    let mut candidates = fn_registry.search_candidates(name, params, args);
 
     if candidates.is_empty() && !fn_registry.contains(name) {
         return Err(
@@ -357,45 +364,67 @@ pub fn check_function<Index: ColumnIndex>(
         );
     }
 
-    let auto_cast_rules = fn_registry.get_auto_cast_rules(name);
-    let dynamic_cast_rules = fn_registry.get_dynamic_cast_rules(name);
-    check_function_with_candidates(
+    let (index, signature) = resolve_function_with_candidates(
         span,
         name,
         params,
         args,
         &candidates,
-        auto_cast_rules,
-        dynamic_cast_rules,
+        fn_registry.get_auto_cast_rules(name),
+        fn_registry.get_dynamic_cast_rules(name),
         fn_registry,
-    )
+    )?;
+    Ok(ResolvedFunction {
+        candidate: candidates.swap_remove(index),
+        signature,
+    })
 }
 
-/// `check_function` of the function `name` among its overloads `candidates`, in the order of
-/// their IDs, with the cast rules of the function. A candidate may be borrowed or owned.
+pub struct ResolvedFunction<'a> {
+    pub candidate: Cow<'a, (FunctionID, Arc<Function>)>,
+    pub signature: CheckedSignature,
+}
+
+impl ResolvedFunction<'_> {
+    pub fn into_expr<Index: ColumnIndex>(self, span: Span, args: Vec<Expr<Index>>) -> Expr<Index> {
+        let (id, function) = self.candidate.into_owned();
+        let CheckedSignature {
+            arg_casts,
+            return_type,
+            generics,
+        } = self.signature;
+        Expr::FunctionCall(FunctionCall {
+            span,
+            id: Box::new(id),
+            function,
+            args: if arg_casts.iter().all(|cast| cast.dest_type.is_none()) {
+                args
+            } else {
+                cast_args(args, arg_casts).collect()
+            },
+            return_type,
+            generics,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn check_function_with_candidates<Index: ColumnIndex>(
+pub fn resolve_function_with_candidates<Index: ColumnIndex>(
     span: Span,
     name: &str,
     params: &[Scalar],
-    args: Vec<Expr<Index>>,
+    args: &[Expr<Index>],
     candidates: &[impl Borrow<(FunctionID, Arc<Function>)>],
     auto_cast_rules: AutoCastRules,
     dynamic_cast_rules: &[DynamicCastRule],
     fn_registry: &FunctionRegistry,
-) -> Result<Expr<Index>> {
-    // Do not check grouping
+) -> Result<(usize, CheckedSignature)> {
+    // Do not check grouping.
     if name == "grouping" {
-        debug_assert!(!candidates.is_empty());
-        let (id, function) = candidates[0].borrow().clone();
-        let return_type = function.signature.return_type.clone();
-        return Ok(Expr::FunctionCall(FunctionCall {
-            span,
-            id: Box::new(id),
-            function,
+        return Ok((0, CheckedSignature {
+            arg_casts: vec![],
+            return_type: candidates[0].borrow().1.signature.return_type.clone(),
             generics: vec![],
-            args,
-            return_type,
         }));
     }
 
@@ -412,7 +441,7 @@ pub fn check_function_with_candidates<Index: ColumnIndex>(
     let mut chosen: Option<(usize, usize, CheckedSignature)> = None;
     for (seq, (_, func)) in candidates.iter().map(Borrow::borrow).enumerate() {
         let Some(checked) = try_check_function(
-            &args,
+            args,
             &func.signature,
             auto_cast_rules,
             dynamic_cast_rules,
@@ -441,15 +470,7 @@ pub fn check_function_with_candidates<Index: ColumnIndex>(
     }
 
     if let Some((_, seq, checked)) = chosen {
-        let (id, func) = candidates[seq].borrow();
-        return Ok(Expr::FunctionCall(FunctionCall {
-            span,
-            id: Box::new(id.clone()),
-            function: func.clone(),
-            generics: checked.generics,
-            args: cast_args(args, checked.arg_casts).collect(),
-            return_type: checked.return_type,
-        }));
+        return Ok((seq, checked));
     }
 
     let mut msg =
@@ -566,30 +587,6 @@ pub fn check_nullable_arguments<Index: ColumnIndex>(
         format_function_signature(&name, params, args.iter().map(Expr::data_type)),
     ))
     .set_span(call.span))
-}
-
-pub fn infer_function_return_type<T>(
-    span: Span,
-    name: &str,
-    params: &[Scalar],
-    argument_types: impl Iterator<Item = T>,
-    fn_registry: &FunctionRegistry,
-) -> Result<DataType>
-where
-    T: Borrow<DataType>,
-{
-    let arguments = argument_types
-        .enumerate()
-        .map(|(id, data_type)| {
-            Expr::ColumnRef(ColumnRef {
-                span,
-                id,
-                data_type: data_type.borrow().clone(),
-                display_name: id.to_string(),
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(check_function(span, name, params, arguments, fn_registry)?.into_data_type())
 }
 
 fn format_function_signature(
@@ -1168,19 +1165,6 @@ mod tests {
             ],
         };
         let checked = check(nullable_const, &registry).unwrap();
-        let expected_ret = infer_function_return_type(
-            None,
-            "eq",
-            &[],
-            [
-                DataType::Number(NumberDataType::Int16),
-                DataType::Number(NumberDataType::Int16).wrap_nullable(),
-            ]
-            .iter(),
-            &registry,
-        )
-        .unwrap();
-        assert_eq!(checked.data_type(), &expected_ret);
         assert_eq!(checked.data_type(), &DataType::Boolean.wrap_nullable());
 
         let typed_null_const = RawExpr::FunctionCall {
