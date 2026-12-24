@@ -18,7 +18,7 @@ DROP USER IF EXISTS $user;
 DROP USER IF EXISTS $neighbor;
 DROP USER IF EXISTS $legacy;
 DROP USER IF EXISTS $legacy_replaced;
-UNSET GLOBAL enable_user_stage_instance_id;
+UNSET GLOBAL enable_stage_instance_id;
 "
 }
 
@@ -56,7 +56,7 @@ legacy_replaced_prefix="$legacy_base/$legacy_replaced/"
 printf 'Legacy S3 objects before activation: '
 count_s3_objects "$legacy_prefix"
 
-bendsql_connect_root_null --query="SET GLOBAL enable_user_stage_instance_id = 1;"
+bendsql_connect_root_null --query="SET GLOBAL enable_stage_instance_id = 1;"
 printf 'Legacy stage after activation: '
 count_stage_files "$legacy" "$password"
 bendsql_connect_root_null --query="DROP USER $legacy;"
