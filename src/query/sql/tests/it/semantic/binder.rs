@@ -1012,6 +1012,24 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT count(*) FROM t GROUP BY unnest([1, 2]) + 10 ORDER BY unnest([1, 2])",
         },
         SqlTestCase {
+            name: "srf_inside_key_with_subquery_cannot_expand_again",
+            description: "A key with a subquery has no identity, but the SRF inside it is still a part of it: written again, it cannot be expanded again after the aggregate, wherever the subquery is in the key.",
+            setup_sqls: T,
+            sql: "SELECT unnest([1, 2]) FROM t GROUP BY (SELECT 1) + unnest([1, 2])",
+        },
+        SqlTestCase {
+            name: "srf_inside_aliased_key_with_subquery_cannot_expand_again",
+            description: "The same for a key that GROUP BY names by the alias of its SELECT item.",
+            setup_sqls: T,
+            sql: "SELECT unnest([1, 2]) + (SELECT 1) AS k, unnest([1, 2]) FROM t GROUP BY k",
+        },
+        SqlTestCase {
+            name: "grouping_sets_item_with_subquery_rejects_srf",
+            description: "A subquery in a SELECT item that GROUP BY names is allowed in a key of grouping sets, but lets in no other node out of the domain, such as an SRF.",
+            setup_sqls: T,
+            sql: "SELECT (SELECT 1) + unnest([a]) AS k FROM t GROUP BY ROLLUP(k)",
+        },
+        SqlTestCase {
             name: "composite_srf_key_by_alias_reads_key_output",
             description: "A SELECT item used as a key by alias still reads the whole key output.",
             setup_sqls: T,

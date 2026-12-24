@@ -674,6 +674,13 @@ SELECT unnest([a, a + 10]) AS u, count(*) FROM t GROUP BY ROLLUP(1)
 statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
 SELECT a, count(*) FROM t GROUP BY GROUPING SETS ((a), (unnest([a, a + 10]) + 1))
 
+# A subquery in an item that GROUP BY names lets in no other node.
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a, a + 10]) + (SELECT max(n) FROM u) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT (SELECT max(n) FROM u) + unnest([a, a + 10]) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
 query II rowsort
 SELECT u, count(*) FROM (SELECT unnest([a, a + 10]) AS u FROM t) s GROUP BY ROLLUP(u)
 ----
@@ -689,6 +696,9 @@ SELECT array_transform([a], x -> x + 1) AS k, count(*) FROM t GROUP BY ROLLUP(ar
 
 statement error (?s)1065.*lambda function array_transform cannot be part of a key of grouping sets
 SELECT array_transform([a], x -> x + 1) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+statement error (?s)1065.*lambda function array_transform cannot be part of a key of grouping sets
+SELECT array_length(array_transform([a], x -> x + 1)) + (SELECT max(n) FROM u) AS k, count(*) FROM t GROUP BY ROLLUP(k)
 
 query TI rowsort
 SELECT k, count(*) FROM (SELECT array_transform([a], x -> x + 1) AS k FROM t) s GROUP BY ROLLUP(k)
