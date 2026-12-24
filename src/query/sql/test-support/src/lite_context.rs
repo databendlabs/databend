@@ -77,6 +77,8 @@ use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::ROW_ID_COLUMN_ID;
+use databend_common_expression::SEGMENT_NAME_COLUMN_ID;
+use databend_common_expression::SNAPSHOT_NAME_COLUMN_ID;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -390,13 +392,18 @@ impl Table for FakeTable {
         }
     }
 
-    // for test MERGE INTO, DELETE with `_block_name`, and Fuse search/vector internal columns
+    // for test MERGE INTO, DELETE with `_block_name`, `_segment_name` or `_snapshot_name`,
+    // and Fuse search/vector internal columns
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
-        column_id == ROW_ID_COLUMN_ID
-            || column_id == BLOCK_NAME_COLUMN_ID
-            || (self.support_index()
-                && column_id >= VECTOR_SCORE_COLUMN_ID
-                && column_id != CHANGE_ROW_ID_COLUMN_ID)
+        matches!(
+            column_id,
+            ROW_ID_COLUMN_ID
+                | BLOCK_NAME_COLUMN_ID
+                | SEGMENT_NAME_COLUMN_ID
+                | SNAPSHOT_NAME_COLUMN_ID
+        ) || (self.support_index()
+            && column_id >= VECTOR_SCORE_COLUMN_ID
+            && column_id != CHANGE_ROW_ID_COLUMN_ID)
     }
 
     fn support_index(&self) -> bool {

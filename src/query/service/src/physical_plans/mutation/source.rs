@@ -331,6 +331,9 @@ impl PhysicalPlanBuilder {
                 ColumnEntry::BaseTableColumn(BaseTableColumn { column_name, .. }) => {
                     table_schema.index_of(column_name)?
                 }
+                // A DELETE filter may read `_block_name` and `_segment_name`, which the source
+                // takes from the part it reads.
+                ColumnEntry::InternalColumn(_) => continue,
                 _ => symbol.as_field_index(),
             };
             read_partition_fields.insert(field_index);
