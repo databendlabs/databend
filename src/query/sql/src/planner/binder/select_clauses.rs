@@ -417,11 +417,13 @@ impl Binder {
                         aliased_positions.push(position);
                     }
                     let root = clauses.arena.lower_ast_expr(expr)?;
+                    let named = clauses
+                        .arena
+                        .with_script_values(expr, &input_context.definition_scope)?;
                     clauses.items.push(SelectItemExpr {
                         alias: select_item_name(
-                            expr,
+                            named.as_ref().unwrap_or(expr),
                             alias,
-                            &input_context.definition_scope,
                             &self.name_resolution_ctx,
                         ),
                         source: SelectItemSource::Expr { expr, root },

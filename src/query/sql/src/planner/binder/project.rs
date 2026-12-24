@@ -45,7 +45,6 @@ use super::select_clauses::SelectClauses;
 use super::select_clauses::SelectItemSource;
 use crate::AstPool;
 use crate::ColumnEntry;
-use crate::DefinitionScope;
 use crate::NameResolutionContext;
 use crate::Symbol;
 use crate::TypeChecker;
@@ -74,30 +73,11 @@ use crate::plans::SubqueryExpr;
 use crate::plans::SubqueryType;
 use crate::plans::VisitorMut as _;
 
-struct RemoveIdentifierQuote<'a> {
-    definition_scope: &'a DefinitionScope,
-}
+struct RemoveIdentifierQuote;
 
-impl VisitorMut for RemoveIdentifierQuote<'_> {
+impl VisitorMut for RemoveIdentifierQuote {
     type Error = !;
     type Break = ();
-
-    fn visit_expr(&mut self, expr: &mut Expr) -> std::result::Result<VisitControl, !> {
-        if let Expr::ColumnRef {
-            column:
-                ColumnRef {
-                    table,
-                    column: ColumnID::Name(column),
-                    ..
-                },
-            ..
-        } = expr
-            && let Some(value) = self.definition_scope.script_var_ref(table.as_ref(), column)
-        {
-            *expr = value.clone();
-        }
-        Ok(VisitControl::Continue)
-    }
 
     fn visit_identifier(&mut self, ident: &mut Identifier) -> std::result::Result<VisitControl, !> {
         if !ident.is_hole() && !ident.is_variable() {
@@ -743,12 +723,10 @@ impl Binder {
     }
 }
 
-/// The name of a SELECT item: its alias, or a name derived from the expression,
-/// with script variable references read as their values.
+/// The name of a SELECT item: its alias, or a name derived from the expression.
 pub(super) fn select_item_name(
     expr: &Expr,
     alias: &Option<Identifier>,
-    definition_scope: &DefinitionScope,
     name_resolution_ctx: &NameResolutionContext,
 ) -> String {
     match (expr, alias) {
@@ -756,35 +734,24 @@ pub(super) fn select_item_name(
             Expr::ColumnRef {
                 column:
                     ColumnRef {
-                        table,
                         column: ColumnID::Name(column),
                         ..
                     },
                 ..
             },
             None,
-        ) if definition_scope
-            .script_var_ref(table.as_ref(), column)
-            .is_none() =>
-        {
-            normalize_identifier(column, name_resolution_ctx).name
-        }
+        ) => normalize_identifier(column, name_resolution_ctx).name,
         (
             Expr::Cast {
                 expr: internal_expr,
                 ..
             },
             None,
-        ) => select_item_name(
-            internal_expr.as_ref(),
-            &None,
-            definition_scope,
-            name_resolution_ctx,
-        ),
+        ) => select_item_name(internal_expr.as_ref(), &None, name_resolution_ctx),
         (_, Some(alias)) => normalize_identifier(alias, name_resolution_ctx).name,
         _ => {
             let mut expr = expr.clone();
-            let mut remove_quote_visitor = RemoveIdentifierQuote { definition_scope };
+            let mut remove_quote_visitor = RemoveIdentifierQuote;
             expr.walk_mut(&mut remove_quote_visitor).unwrap();
             format!("{:#}", expr)
         }

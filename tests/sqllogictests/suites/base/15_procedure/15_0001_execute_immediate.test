@@ -804,6 +804,17 @@ $$;
 ----
 6
 
+query B
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET s_script_names := 10;
+    LET y := (SELECT a."nextval(s_script_names)" > 0 FROM (SELECT nextval(s_script_names)) a);
+    RETURN y;
+END;
+$$;
+----
+1
+
 statement ok
 DROP SEQUENCE s_script_names;
 

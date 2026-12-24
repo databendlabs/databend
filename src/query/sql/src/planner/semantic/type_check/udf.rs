@@ -88,6 +88,7 @@ use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
 use crate::BindContext;
 use crate::ColumnBindingBuilder;
+use crate::DefinitionScope;
 use crate::Metadata;
 use crate::NameResolutionContext;
 use crate::Symbol;
@@ -1663,40 +1664,83 @@ impl SqlUdfParameterSubstitution<'_> {
 
 impl CoreExprArena<'_> {
     fn substitute_script_var_refs(&self, arg: &Expr) -> Result<Expr> {
-        let mut result = arg.clone();
-        if !self.script_var_values.is_empty() {
-            let mut substitutions = ScriptVarSubstitutions {
-                values: &self.script_var_values,
-                replacements: VecDeque::new(),
-            };
-            arg.walk(&mut substitutions)?;
-            result.walk_mut(&mut substitutions)?;
-            debug_assert!(substitutions.replacements.is_empty());
+        if self.script_var_values.is_empty() {
+            return Ok(arg.clone());
         }
-        Ok(result)
+        substitute_column_refs(arg, &|column| {
+            let value = self
+                .script_var_values
+                .get(&std::ptr::from_ref(column).addr());
+            value.cloned().transpose()
+        })
+    }
+
+    /// `expr` with the script variable references it lowers to column references
+    /// read as their values, as `:var` is written, if it has any. An object name,
+    /// e.g. of a sequence, is no reference.
+    pub(crate) fn with_script_values(
+        &self,
+        expr: &Expr,
+        scope: &DefinitionScope,
+    ) -> Result<Option<Expr>> {
+        if !scope.has_script_var_refs() {
+            return Ok(None);
+        }
+        let value = |column: &ColumnRef| match column {
+            ColumnRef {
+                database: None,
+                table,
+                column: ColumnID::Name(ident),
+            } => Ok(scope
+                .script_var_ref(table.as_ref(), ident)
+                .filter(|_| self.lowers_column_ref(column))),
+            _ => Ok(None),
+        };
+        substitute_column_refs(expr, &value).map(Some)
+    }
+
+    fn lowers_column_ref(&self, column: &ColumnRef) -> bool {
+        self.nodes.iter().any(|node| {
+            matches!(node, CoreExpr::ColumnRef { column: lowered, .. } if std::ptr::eq(*lowered, column))
+        })
     }
 }
 
+/// `expr` with each column reference replaced by its value from `value`, if any.
+fn substitute_column_refs<'a>(
+    expr: &Expr,
+    value: &dyn Fn(&ColumnRef) -> Result<Option<&'a Expr>>,
+) -> Result<Expr> {
+    let mut result = expr.clone();
+    let mut substitutions = ScriptVarSubstitutions {
+        value,
+        replacements: VecDeque::new(),
+    };
+    expr.walk(&mut substitutions)?;
+    result.walk_mut(&mut substitutions)?;
+    debug_assert!(substitutions.replacements.is_empty());
+    Ok(result)
+}
+
 // Collect by AST identity before cloning; apply in the same traversal order.
-struct ScriptVarSubstitutions<'a> {
-    values: &'a HashMap<usize, Result<&'a Expr>>,
+struct ScriptVarSubstitutions<'a, 'v> {
+    value: &'v dyn Fn(&ColumnRef) -> Result<Option<&'a Expr>>,
     replacements: VecDeque<Option<&'a Expr>>,
 }
 
-impl AstVisitor for ScriptVarSubstitutions<'_> {
+impl AstVisitor for ScriptVarSubstitutions<'_, '_> {
     type Error = ErrorCode;
     type Break = ();
 
     fn visit_expr(&mut self, expr: &Expr) -> Result<VisitControl> {
         if let Expr::ColumnRef { column, .. } = expr {
-            let value = self.values.get(&std::ptr::from_ref(column).addr());
-            self.replacements.push_back(value.cloned().transpose()?);
+            self.replacements.push_back((self.value)(column)?);
         }
         Ok(VisitControl::Continue)
     }
 }
 
-impl AstVisitorMut for ScriptVarSubstitutions<'_> {
+impl AstVisitorMut for ScriptVarSubstitutions<'_, '_> {
     type Error = ErrorCode;
     type Break = ();
 
