@@ -36,6 +36,7 @@ SET VARIABLE attach_vc_sql = (
     SELECT 'ATTACH TABLE attach_vc_target (id, v) ''s3://testbucket/attach_virtual_column_metadata/'
            || split_part(snapshot_location, '/_ss/', 1) || ''' connection = (endpoint_url = ''http://127.0.0.1:9900'' access_key_id = ''minioadmin'' secret_access_key = ''minioadmin'')'
     FROM fuse_snapshot('default', 'attach_vc_source')
+    ORDER BY timestamp DESC LIMIT 1
 );
 
 statement ok
