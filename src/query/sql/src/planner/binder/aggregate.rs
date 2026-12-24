@@ -58,10 +58,9 @@ use crate::optimizer::ir::SExpr;
 use crate::planner::semantic::CoreExprArena;
 use crate::planner::semantic::CoreExprId;
 use crate::planner::semantic::FullTypeCheckAdapter;
-use crate::planner::semantic::GroupingKeyIdentities;
-use crate::planner::semantic::IdentityContext;
-use crate::planner::semantic::IdentityMemo;
+use crate::planner::semantic::KeyRegistry;
 use crate::planner::semantic::TypeChecker;
+use crate::planner::semantic::WrittenKey;
 use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
 use crate::plans::AggregateFunctionScalarSortDesc;
@@ -1379,7 +1378,11 @@ impl Binder {
         sets: &[Vec<GroupItem>],
         group_by_aliases: AliasLookup<'_>,
     ) -> Result<()> {
-        let mut build = GroupingSetsBuild::default();
+        let mut build = GroupingSetsBuild {
+            keys: KeyRegistry::grouping_sets(),
+            sets: vec![],
+            bound: HashMap::new(),
+        };
         for set in sets {
             self.resolve_group_items(
                 bind_context,
@@ -1444,7 +1447,7 @@ impl Binder {
         // The keys are matched after the aggregate only, so the identities
         // are published once every key is bound.
         if let Some(scope) = &mut bind_context.grouping_key_scope {
-            scope.key_identities = Some(Arc::new(build.identities));
+            scope.key_identities = Some(Arc::new(build.keys.finish()));
         }
 
         Ok(())
@@ -1541,10 +1544,13 @@ impl Binder {
                 ordinary_keys.push((written, agg_info.group_items[key].scalar.clone()));
                 continue;
             };
-            if let Err(err) =
-                self.add_key_identities(select_items.exprs(), &written, key, &mut build.identities)
-            {
-                out_of_domain.get_or_insert(err);
+            if let Err(no_identity) = build.keys.register(
+                select_items.exprs(),
+                self.name_resolution_ctx,
+                &written,
+                key,
+            ) {
+                out_of_domain.get_or_insert(no_identity.into_error());
             }
             build.bound.insert(item.site(), key);
             build.add_to_set(key);
@@ -1605,16 +1611,16 @@ impl Binder {
 
         bind_context.aggregate_info.replace_group_items(results);
 
-        let mut identities = GroupingKeyIdentities::ordinary();
+        let mut keys = KeyRegistry::ordinary();
         for (written, scalar) in &ordinary_keys {
             let Some(&key) = bind_context.aggregate_info.group_items_map.get(scalar) else {
                 // Pruned: the nodes written as it match the keys it is
                 // computed from.
                 continue;
             };
-            let added =
-                self.add_key_identities(select_items.exprs(), written, key, &mut identities);
-            if let Err(_out_of_domain) = added {
+            let registered =
+                keys.register(select_items.exprs(), self.name_resolution_ctx, written, key);
+            if let Err(_no_identity) = registered {
                 // Out of the domain of `identity.rs`, e.g. a subquery: unlike
                 // a key of grouping sets it is not rejected, but no node is
                 // matched to it. Only a SELECT item that GROUP BY names by
@@ -1622,41 +1628,10 @@ impl Binder {
             }
         }
         if let Some(scope) = &mut bind_context.grouping_key_scope {
-            scope.key_identities = Some(Arc::new(identities));
+            scope.key_identities = Some(Arc::new(keys.finish()));
         }
 
         Ok(())
-    }
-
-    /// The inner error rejects a key out of the domain, see
-    /// `type_check/grouping_key/identity.rs`.
-    fn add_key_identities(
-        &self,
-        select_items: &SelectClauseExprs<'_>,
-        written: &[WrittenKey],
-        key: usize,
-        identities: &mut GroupingKeyIdentities,
-    ) -> Result<()> {
-        // The names of the keys are resolved, as GROUP BY binds them; their
-        // identities read nothing that binding adds.
-        let mut memo = IdentityMemo::default();
-        let mut identity =
-            IdentityContext::new(Some(select_items), self.name_resolution_ctx, &mut memo);
-        let mut result = Ok(());
-        for written in written {
-            let added = match written {
-                WrittenKey::Expr(root) => {
-                    identity.add_key_identity(select_items.arena(), *root, key, identities)
-                }
-                WrittenKey::Item(position) => {
-                    identity.add_item_key_identity(*position, key, identities)
-                }
-            };
-            if result.is_ok() {
-                result = added;
-            }
-        }
-        result
     }
 
     /// The SELECT items that a GROUP BY item names, and the span of the
@@ -1774,10 +1749,9 @@ pub(crate) fn check_post_aggregate_expr(
     )
 }
 
-#[derive(Default)]
 struct GroupingSetsBuild {
     /// The identities of the keys, published once every key is bound.
-    identities: GroupingKeyIdentities,
+    keys: KeyRegistry,
     sets: Vec<Vec<usize>>,
     /// The key that each GROUP BY item is bound to, by where it is written:
     /// ROLLUP and CUBE repeat an item in many sets.
@@ -1797,12 +1771,6 @@ impl GroupingSetsBuild {
 enum GroupItemSite {
     Position(usize),
     Expr(CoreExprId),
-}
-
-enum WrittenKey {
-    Expr(CoreExprId),
-    /// A SELECT item named by position or alias.
-    Item(usize),
 }
 
 /// Grouping-sets keys output a dedicated nullable symbol. It only identifies

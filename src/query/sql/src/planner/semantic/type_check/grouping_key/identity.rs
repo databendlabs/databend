@@ -173,15 +173,11 @@ impl AccessPath {
     }
 }
 
-/// By position of the SELECT item.
+/// Lookups by position of the SELECT item.
 #[derive(Default)]
 struct ItemMemo {
-    /// Looked up, see `item_access_path`.
+    /// See `item_access_path`.
     paths: HashMap<usize, Option<AccessPath>>,
-    /// Inserted, see `insert_item_parts`.
-    parts: HashMap<usize, PartId>,
-    /// See `item_subqueries_out_of_domain`.
-    subqueries: HashMap<usize, Option<bool>>,
     /// See `select_item_key`.
     keys: HashMap<usize, Option<usize>>,
 }
@@ -217,13 +213,6 @@ pub struct GroupingKeyIdentities {
 }
 
 impl GroupingKeyIdentities {
-    pub(crate) fn ordinary() -> Self {
-        Self {
-            ordinary: true,
-            ..Default::default()
-        }
-    }
-
     fn get(&self, node: &(NodeTag, PartChildren)) -> Option<PartId> {
         self.parts.get(node).copied()
     }
@@ -420,7 +409,7 @@ pub(super) fn node_span(expr: &CoreExpr<'_>) -> Span {
 /// documentation: the SELECT items whose aliases expand, how the names of
 /// user-defined functions are normalized, and the lambdas entered so far.
 /// Nothing is bound.
-pub(crate) struct IdentityContext<'s, 'e> {
+pub(super) struct IdentityContext<'s, 'e> {
     items: Option<&'s SelectClauseExprs<'e>>,
     object_names: NameResolutionContext,
     memo: &'s mut IdentityMemo,
@@ -429,9 +418,9 @@ pub(crate) struct IdentityContext<'s, 'e> {
     lambda_depth: usize,
 }
 
-/// Identity work memoized for one arena, see `IdentityContext`.
+/// The lookups of `IdentityContext` memoized for one arena.
 #[derive(Default)]
-pub(crate) struct IdentityMemo {
+pub(super) struct IdentityMemo {
     /// By node and scope, see `grouping_key_part`.
     parts: HashMap<(usize, usize), Option<PartId>>,
     /// The SELECT items that aliases expand to, by position. An item is
@@ -443,7 +432,7 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
     /// `items` are the SELECT items whose aliases expand, the SELECT of the
     /// keys; `object_names` normalizes the names of user-defined functions,
     /// as the session does.
-    pub(crate) fn new(
+    pub(super) fn new(
         items: Option<&'s SelectClauseExprs<'e>>,
         object_names: NameResolutionContext,
         memo: &'s mut IdentityMemo,
@@ -651,170 +640,6 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         Some(AliasReference {
             positions: items.iter().map(|item| item.position()).collect(),
         })
-    }
-
-    /// Rejects the first node out of the domain, also in the item of an alias.
-    #[recursive::recursive]
-    fn insert_grouping_key_parts(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        id: CoreExprId,
-        identities: &mut GroupingKeyIdentities,
-    ) -> Result<PartId> {
-        if let Some(alias) = self.alias_reference(arena, id) {
-            return self.insert_alias_item_parts(arena, id, &alias, identities);
-        }
-        let Some((tag, children)) = self
-            .identity_node(arena, id)
-            .filter(|(tag, _)| identities.ordinary || !tag.is_ordinary_only())
-        else {
-            let expr = arena.get(id);
-            return Err(ErrorCode::SemanticError(format!(
-                "{} cannot be part of a key of grouping sets; compute the key in a subquery and group by its output",
-                describe_out_of_domain(expr)
-            ))
-            .set_span(node_span(expr)));
-        };
-        let children = children
-            .into_iter()
-            .map(|child| {
-                self.with_identity_child(arena, id, child, |this| {
-                    this.insert_grouping_key_parts(arena, child, identities)
-                })
-            })
-            .collect::<Result<PartChildren>>()?;
-        Ok(identities.insert((tag, children)))
-    }
-
-    /// The items of an alias must be one part, as their forms must be equal
-    /// to bind it, see `resolve_pre_aggregate_alias`.
-    fn insert_alias_item_parts(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        id: CoreExprId,
-        alias: &AliasReference,
-        identities: &mut GroupingKeyIdentities,
-    ) -> Result<PartId> {
-        let mut result = None;
-        for &position in &alias.positions {
-            let part = self.insert_item_parts(position, identities)?;
-            match result {
-                Some(first) if first != part => {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "column {} reference or alias is ambiguous, please use another alias name",
-                        written_name(arena, id)
-                    ))
-                    .set_span(node_span(arena.get(id))));
-                }
-                _ => result = Some(part),
-            }
-        }
-        result.ok_or_else(|| {
-            ErrorCode::Internal(format!(
-                "alias {} names no SELECT item",
-                written_name(arena, id)
-            ))
-        })
-    }
-
-    /// Memoized, as an item may be named many times, e.g. in `k + k`.
-    fn insert_item_parts(
-        &mut self,
-        position: usize,
-        identities: &mut GroupingKeyIdentities,
-    ) -> Result<PartId> {
-        if let Some(part) = self.memo.items.parts.get(&position) {
-            return Ok(*part);
-        }
-        let Some(items) = self.items else {
-            return Err(ErrorCode::Internal("SELECT items are not available"));
-        };
-        let part = match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => {
-                self.insert_grouping_key_parts(items.arena(), *root, identities)?
-            }
-            SelectItemSource::Star { column, .. } => {
-                identities.insert((NodeTag::Column(*column), smallvec![]))
-            }
-        };
-        self.memo.items.parts.insert(position, part);
-        Ok(part)
-    }
-
-    pub(crate) fn add_key_identity(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        root: CoreExprId,
-        key: usize,
-        identities: &mut GroupingKeyIdentities,
-    ) -> Result<()> {
-        let part = self.insert_grouping_key_parts(arena, root, identities)?;
-        identities.insert_key(part, key);
-        Ok(())
-    }
-
-    /// The item reads the key output without being matched, see
-    /// `Binder::bind_select_list`. So an item with subqueries is a key too,
-    /// with no parts: the subquery is evaluated once, and written again
-    /// elsewhere it is no key.
-    pub(crate) fn add_item_key_identity(
-        &mut self,
-        position: usize,
-        key: usize,
-        identities: &mut GroupingKeyIdentities,
-    ) -> Result<()> {
-        identities.insert_item_key(position, key);
-        if self.item_subqueries_out_of_domain(position) == Some(true) {
-            return Ok(());
-        }
-        let part = self.insert_item_parts(position, identities)?;
-        identities.insert_key(part, key);
-        Ok(())
-    }
-
-    /// `Some(true)` if the nodes out of the domain, also in the items of
-    /// aliases, are subqueries and there is one, `None` if one is no subquery.
-    #[recursive::recursive]
-    fn subqueries_out_of_domain(
-        &mut self,
-        arena: &CoreExprArena<'_>,
-        id: CoreExprId,
-    ) -> Option<bool> {
-        if let Some(alias) = self.alias_reference(arena, id) {
-            let mut found = false;
-            for &position in &alias.positions {
-                found |= self.item_subqueries_out_of_domain(position)?;
-            }
-            return Some(found);
-        }
-        match self.identity_node(arena, id) {
-            Some((_, children)) => {
-                let mut found = false;
-                for child in children {
-                    found |= self.with_identity_child(arena, id, child, |this| {
-                        this.subqueries_out_of_domain(arena, child)
-                    })?;
-                }
-                Some(found)
-            }
-            None => matches!(arena.get(id), CoreExpr::Subquery { .. }).then_some(true),
-        }
-    }
-
-    /// Memoized, as `insert_item_parts`.
-    fn item_subqueries_out_of_domain(&mut self, position: usize) -> Option<bool> {
-        if let Some(found) = self.memo.items.subqueries.get(&position) {
-            return *found;
-        }
-        let items = self.items?;
-        let found = match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => {
-                self.subqueries_out_of_domain(items.arena(), *root)
-            }
-            SelectItemSource::Star { .. } => Some(false),
-        };
-        self.memo.items.subqueries.insert(position, found);
-        found
     }
 
     /// How the node `id` reads the keys `identities` of the SELECT `scope`
@@ -1060,5 +885,262 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         };
         self.memo.items.keys.insert(position, key);
         key
+    }
+}
+
+/// A key as GROUP BY writes it.
+pub(crate) enum WrittenKey {
+    Expr(CoreExprId),
+    /// A SELECT item named by position or alias.
+    Item(usize),
+}
+
+/// Why a key has no identity: a node out of the domain, or an alias whose
+/// items are different parts. A key of grouping sets is rejected for it;
+/// nothing is matched to an ordinary key, see `Binder::resolve_group_items`.
+pub(crate) struct NoIdentity(ErrorCode);
+
+impl NoIdentity {
+    pub(crate) fn into_error(self) -> ErrorCode {
+        self.0
+    }
+}
+
+/// The identities of the keys of a SELECT while GROUP BY registers them,
+/// published by `finish`.
+pub(crate) struct KeyRegistry {
+    identities: GroupingKeyIdentities,
+    /// The part of each SELECT item once inserted, by position: an item may
+    /// be named many times, e.g. in `k + k`, and by many keys.
+    item_parts: HashMap<usize, PartId>,
+    /// See `item_subqueries_out_of_domain`.
+    item_subqueries: HashMap<usize, Option<bool>>,
+}
+
+impl KeyRegistry {
+    /// For the keys of an ordinary GROUP BY, which may have the nodes of
+    /// `NodeTag::is_ordinary_only`.
+    pub(crate) fn ordinary() -> Self {
+        Self::new(GroupingKeyIdentities {
+            ordinary: true,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn grouping_sets() -> Self {
+        Self::new(GroupingKeyIdentities::default())
+    }
+
+    fn new(identities: GroupingKeyIdentities) -> Self {
+        Self {
+            identities,
+            item_parts: HashMap::new(),
+            item_subqueries: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn finish(self) -> GroupingKeyIdentities {
+        self.identities
+    }
+
+    /// Register `key` as each way in `written` that GROUP BY writes it, in a
+    /// SELECT whose items are `items`; `object_names` normalizes the names of
+    /// user-defined functions, as the session does. The names of the keys
+    /// are resolved, as GROUP BY binds them; their identities read nothing
+    /// that binding adds. Every way is registered, and the first without an
+    /// identity is returned.
+    pub(crate) fn register(
+        &mut self,
+        items: &SelectClauseExprs<'_>,
+        object_names: NameResolutionContext,
+        written: &[WrittenKey],
+        key: usize,
+    ) -> std::result::Result<(), NoIdentity> {
+        // Registering only reads how nodes are identified, never the lookups
+        // that the memo holds.
+        let mut memo = IdentityMemo::default();
+        let mut cx = IdentityContext::new(Some(items), object_names, &mut memo);
+        let mut result = Ok(());
+        for written in written {
+            let added = match written {
+                WrittenKey::Expr(root) => self.add_expr(&mut cx, items.arena(), *root, key),
+                WrittenKey::Item(position) => self.add_item(&mut cx, *position, key),
+            };
+            if result.is_ok() {
+                result = added;
+            }
+        }
+        result
+    }
+
+    fn add_expr(
+        &mut self,
+        cx: &mut IdentityContext<'_, '_>,
+        arena: &CoreExprArena<'_>,
+        root: CoreExprId,
+        key: usize,
+    ) -> std::result::Result<(), NoIdentity> {
+        let part = self.insert_parts(cx, arena, root)?;
+        self.identities.insert_key(part, key);
+        Ok(())
+    }
+
+    /// The item reads the key output without being matched, see
+    /// `Binder::bind_select_list`. So an item with subqueries is a key too,
+    /// with no parts: the subquery is evaluated once, and written again
+    /// elsewhere it is no key.
+    fn add_item(
+        &mut self,
+        cx: &mut IdentityContext<'_, '_>,
+        position: usize,
+        key: usize,
+    ) -> std::result::Result<(), NoIdentity> {
+        self.identities.insert_item_key(position, key);
+        if self.item_subqueries_out_of_domain(cx, position) == Some(true) {
+            return Ok(());
+        }
+        let part = self.insert_item_parts(cx, position)?;
+        self.identities.insert_key(part, key);
+        Ok(())
+    }
+
+    /// Rejects the first node out of the domain, also in the item of an alias.
+    #[recursive::recursive]
+    fn insert_parts(
+        &mut self,
+        cx: &mut IdentityContext<'_, '_>,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+    ) -> std::result::Result<PartId, NoIdentity> {
+        if let Some(alias) = cx.alias_reference(arena, id) {
+            return self.insert_alias_item_parts(cx, arena, id, &alias);
+        }
+        let ordinary = self.identities.ordinary;
+        let Some((tag, children)) = cx
+            .identity_node(arena, id)
+            .filter(|(tag, _)| ordinary || !tag.is_ordinary_only())
+        else {
+            let expr = arena.get(id);
+            return Err(NoIdentity(
+                ErrorCode::SemanticError(format!(
+                    "{} cannot be part of a key of grouping sets; compute the key in a subquery and group by its output",
+                    describe_out_of_domain(expr)
+                ))
+                .set_span(node_span(expr)),
+            ));
+        };
+        let children = children
+            .into_iter()
+            .map(|child| {
+                cx.with_identity_child(arena, id, child, |cx| self.insert_parts(cx, arena, child))
+            })
+            .collect::<std::result::Result<PartChildren, _>>()?;
+        Ok(self.identities.insert((tag, children)))
+    }
+
+    /// The items of an alias must be one part, as their forms must be equal
+    /// to bind it, see `resolve_pre_aggregate_alias`.
+    fn insert_alias_item_parts(
+        &mut self,
+        cx: &mut IdentityContext<'_, '_>,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        alias: &AliasReference,
+    ) -> std::result::Result<PartId, NoIdentity> {
+        let mut result = None;
+        for &position in &alias.positions {
+            let part = self.insert_item_parts(cx, position)?;
+            match result {
+                Some(first) if first != part => {
+                    return Err(NoIdentity(
+                        ErrorCode::SemanticError(format!(
+                            "column {} reference or alias is ambiguous, please use another alias name",
+                            written_name(arena, id)
+                        ))
+                        .set_span(node_span(arena.get(id))),
+                    ));
+                }
+                _ => result = Some(part),
+            }
+        }
+        result.ok_or_else(|| {
+            NoIdentity(ErrorCode::Internal(format!(
+                "alias {} names no SELECT item",
+                written_name(arena, id)
+            )))
+        })
+    }
+
+    fn insert_item_parts(
+        &mut self,
+        cx: &mut IdentityContext<'_, '_>,
+        position: usize,
+    ) -> std::result::Result<PartId, NoIdentity> {
+        if let Some(part) = self.item_parts.get(&position) {
+            return Ok(*part);
+        }
+        let Some(items) = cx.items else {
+            return Err(NoIdentity(ErrorCode::Internal(
+                "SELECT items are not available",
+            )));
+        };
+        let part = match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => self.insert_parts(cx, items.arena(), *root)?,
+            SelectItemSource::Star { column, .. } => self
+                .identities
+                .insert((NodeTag::Column(*column), smallvec![])),
+        };
+        self.item_parts.insert(position, part);
+        Ok(part)
+    }
+
+    /// `Some(true)` if the nodes out of the domain, also in the items of
+    /// aliases, are subqueries and there is one, `None` if one is no subquery.
+    #[recursive::recursive]
+    fn subqueries_out_of_domain(
+        &mut self,
+        cx: &mut IdentityContext<'_, '_>,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+    ) -> Option<bool> {
+        if let Some(alias) = cx.alias_reference(arena, id) {
+            let mut found = false;
+            for &position in &alias.positions {
+                found |= self.item_subqueries_out_of_domain(cx, position)?;
+            }
+            return Some(found);
+        }
+        match cx.identity_node(arena, id) {
+            Some((_, children)) => {
+                let mut found = false;
+                for child in children {
+                    found |= cx.with_identity_child(arena, id, child, |cx| {
+                        self.subqueries_out_of_domain(cx, arena, child)
+                    })?;
+                }
+                Some(found)
+            }
+            None => matches!(arena.get(id), CoreExpr::Subquery { .. }).then_some(true),
+        }
+    }
+
+    /// Memoized, as `insert_item_parts`.
+    fn item_subqueries_out_of_domain(
+        &mut self,
+        cx: &mut IdentityContext<'_, '_>,
+        position: usize,
+    ) -> Option<bool> {
+        if let Some(found) = self.item_subqueries.get(&position) {
+            return *found;
+        }
+        let items = cx.items?;
+        let found = match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => {
+                self.subqueries_out_of_domain(cx, items.arena(), *root)
+            }
+            SelectItemSource::Star { .. } => Some(false),
+        };
+        self.item_subqueries.insert(position, found);
+        found
     }
 }
