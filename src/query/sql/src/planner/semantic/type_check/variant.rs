@@ -885,9 +885,15 @@ where A: super::TypeCheckAdapter
                 let inner_field_name = fields_name.get(idx).unwrap();
                 let inner_name = display_tuple_field_name(inner_field_name);
                 names.push(inner_name);
-                let inner_type = fields_type.get(idx).unwrap();
+                // A field of a NULL tuple is NULL, both as an inner column
+                // (`Metadata::add_table`) and through `get`.
+                let inner_type = if table_data_type.is_nullable() {
+                    fields_type[idx].wrap_nullable()
+                } else {
+                    fields_type[idx].clone()
+                };
                 index_with_types.push_back((idx + 1, inner_type.clone()));
-                *table_data_type = inner_type.clone();
+                *table_data_type = inner_type;
             } else {
                 // other data types use `get` function.
                 break;

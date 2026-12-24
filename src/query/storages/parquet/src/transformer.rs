@@ -33,6 +33,7 @@ use arrow_schema::SchemaRef;
 use databend_common_ast::ast::quote::QuotedIdent;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::arrow::nested_struct_field;
 
 use crate::parquet_reader::utils::parquet_field_name_matches_path_name;
 use crate::read_schema::parquet_field_id;
@@ -107,9 +108,12 @@ impl RecordBatchTransformer {
             .operations
             .iter()
             .map(|operation| {
-                let array = Self::extract_nested_array(
+                let array = nested_struct_field(
                     batch.column(operation.source_index),
                     &operation.nested_indices,
+                    |parent, index| {
+                        (*index < parent.num_columns()).then(|| parent.column(*index).clone())
+                    },
                 )?;
                 match &operation.target_type {
                     Some(target) => align_array(array, target, self.matching),
@@ -187,25 +191,6 @@ impl RecordBatchTransformer {
             }
         }
         Ok(())
-    }
-
-    fn extract_nested_array(column: &ArrayRef, indices: &[usize]) -> Result<ArrayRef> {
-        let mut array = column.clone();
-        for &index in indices {
-            let parent = array
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| {
-                    ErrorCode::TableSchemaMismatch(format!(
-                        "Expected struct while traversing nested column, found {}",
-                        array.data_type()
-                    ))
-                })?;
-            let child = parent.column(index);
-            let nulls = arrow_buffer::NullBuffer::union(parent.nulls(), child.nulls());
-            array = arrow_array::make_array(child.to_data().into_builder().nulls(nulls).build()?);
-        }
-        Ok(array)
     }
 }
 
