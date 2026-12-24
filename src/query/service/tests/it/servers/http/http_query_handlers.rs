@@ -1481,14 +1481,13 @@ async fn test_create_user_api_checks_session() -> anyhow::Result<()> {
 
     let ep = create_endpoint()?;
 
-    // Both users are granted account_admin.
+    // jwt_admin is granted account_admin. The cases that need no JWT are in
+    // tests/suites/0_stateless/18_rbac/18_0036_http_users_api.sh.
     for sql in [
         "create role reporting",
         "create user jwt_admin identified with jwt",
         "grant role account_admin to user jwt_admin",
         "grant role reporting to user jwt_admin",
-        "create user temp_admin identified by 'temp_password' with must_change_password = true",
-        "grant role account_admin to user temp_admin",
     ] {
         let (status, result) = post_sql_to_endpoint(&ep, sql, 1).await?;
         assert_eq!(status, StatusCode::OK, "{sql}: {result:?}");
@@ -1531,11 +1530,6 @@ async fn test_create_user_api_checks_session() -> anyhow::Result<()> {
     let status = post_create_user(&ep, &new_admin("by_restricted_jwt"), bearer).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // A user that must change the password can not do anything else before that.
-    let basic = headers::Authorization::basic("temp_admin", "temp_password");
-    let status = post_create_user(&ep, &new_admin("by_temp_password"), basic).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
     // Without the `role` claim the granted account_admin is in effect.
     let bearer = headers::Authorization::bearer(&sign(None)?).unwrap();
     let status = post_create_user(&ep, &new_admin("by_admin_jwt"), bearer).await?;
@@ -1551,7 +1545,7 @@ async fn test_create_user_api_checks_session() -> anyhow::Result<()> {
         .map(|user| user.name.as_str())
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names, vec!["by_admin_jwt", "jwt_admin", "temp_admin"]);
+    assert_eq!(names, vec!["by_admin_jwt", "jwt_admin"]);
 
     // Databend Cloud console tokens carry no `role` claim. `ensure_user` grants
     // the member's role and makes it the default role on every login.
@@ -1575,7 +1569,7 @@ async fn test_create_user_api_checks_session() -> anyhow::Result<()> {
                 }),
             },
         };
-        Ok(key_pair.sign(claims)?)
+        key_pair.sign(claims)
     };
     let list_users = async |token: String| -> anyhow::Result<Vec<String>> {
         let response = ep
@@ -1623,7 +1617,6 @@ async fn test_create_user_api_checks_session() -> anyhow::Result<()> {
         "console_admin",
         "console_member",
         "jwt_admin",
-        "temp_admin",
     ]);
     Ok(())
 }

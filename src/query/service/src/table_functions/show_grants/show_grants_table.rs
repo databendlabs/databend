@@ -58,6 +58,7 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
 use databend_common_sql::validate_function_arg;
+use databend_common_storages_system::has_global_grant;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
 use databend_common_users::Object;
 use databend_common_users::RoleCacheManager;
@@ -304,10 +305,7 @@ async fn show_role_grantees(ctx: Arc<dyn TableContext>, name: &str) -> Result<Op
     // Same visibility as `system.users` and `system.roles`: without a global
     // GRANT privilege only the current user and its available roles are
     // listed as grantees.
-    let has_grant_priv = ctx
-        .validate_privilege(&GrantObject::Global, UserPrivilegeType::Grant, false)
-        .await
-        .is_ok();
+    let has_grant_priv = has_global_grant(ctx.as_ref()).await?;
 
     let mut users = user_api.get_users(&tenant).await?;
     if !has_grant_priv {
