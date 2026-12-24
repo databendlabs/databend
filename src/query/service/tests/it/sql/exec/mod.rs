@@ -253,6 +253,7 @@ pub async fn test_snapshot_consistency() -> anyhow::Result<()> {
 
 mod alter_modify_column;
 mod correlated_subquery_regression;
+mod external_storage_policy;
 mod get_table_bind_test;
 mod grouping_sets;
 mod insert;

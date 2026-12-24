@@ -48,6 +48,14 @@ use serde::Serialize;
 pub struct StorageConfig {
     pub num_cpus: u64,
     pub allow_insecure: bool,
+    /// Whether external storage (stages, URI locations and external tables)
+    /// without explicit credentials uses the ambient credential chain, e.g.
+    /// the EC2 instance profile.
+    pub external_credential_chain: bool,
+    /// URI schemes of external storage that may be used, `None` allows all.
+    pub allowed_external_schemes: Option<Vec<String>>,
+    /// Roles that may use URI locations written in SQL, `None` allows all.
+    pub inline_location_roles: Option<Vec<String>>,
     /// Runtime policy used to validate user-controlled external storage
     /// endpoints before query nodes connect to them.
     pub endpoint_url_policy: EndpointUrlPolicyConfig,
@@ -131,24 +139,6 @@ pub enum EndpointUrlPolicy {
     /// (`allowed_hosts` or `allowed_cidrs`). This is the most restrictive
     /// mode: even public addresses are denied by default.
     Allowlist,
-}
-
-/// Process-wide `storage.allow_insecure`, for code paths that cannot reach the
-/// query config, such as opening an operator for a stored stage.
-#[derive(Clone, Copy, Debug)]
-struct StorageAllowInsecure(bool);
-
-pub struct StorageSecurityRegistry;
-
-impl StorageSecurityRegistry {
-    pub fn init(allow_insecure: bool) {
-        GlobalInstance::set(StorageAllowInsecure(allow_insecure));
-    }
-
-    /// Insecure storage requires an explicit opt-in, even before initialization.
-    pub fn allow_insecure() -> bool {
-        GlobalInstance::try_get::<StorageAllowInsecure>().is_some_and(|v| v.0)
-    }
 }
 
 /// Whether the current thread runs the node's own history log queries.
@@ -284,20 +274,6 @@ pub fn history_log_storage_matches(actual: &StorageParams, expected: &StoragePar
     normalize(actual) == normalize(expected)
 }
 
-/// Rejects insecure storage (e.g. plain `http://`) unless allowed.
-pub fn ensure_secure_storage_params(
-    params: &StorageParams,
-    allow_insecure: bool,
-) -> databend_common_exception::Result<()> {
-    if params.is_secure() || allow_insecure {
-        return Ok(());
-    }
-    Err(ErrorCode::StorageInsecure(format!(
-        "insecure storage {} is not allowed, set storage.allow_insecure to enable it",
-        params.storage_type()
-    )))
-}
-
 /// Runtime egress policy for external storage endpoint URLs.
 ///
 /// This config is process-local and is applied by query nodes before creating
@@ -357,6 +333,8 @@ pub enum EndpointPolicyScope {
 pub struct CredentialChainConfig {
     pub disable_config_load: bool,
     pub disable_instance_profile: bool,
+    /// `storage.external_credential_chain`.
+    pub external_credential_chain: bool,
 }
 
 impl CredentialChainConfig {

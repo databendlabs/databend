@@ -113,13 +113,15 @@ impl Interpreter for ModifyTableConnectionInterpreter {
                 self.plan.new_connection.clone(),
             );
             // NOTE: never use this storage params directly.
-            let updated_sp = StageResolver::from_table_context(
+            let stage_resolver = StageResolver::from_table_context(
                 self.ctx.clone(),
                 UserApiProvider::instance(),
                 GlobalConfig::instance().storage.allow_insecure,
-            )?
-            .resolve_storage_params_from_uri(&mut location, "when ALTER TABLE CONNECTION")
-            .await?;
+            )?;
+            stage_resolver.ensure_inline_location_allowed().await?;
+            let updated_sp = stage_resolver
+                .resolve_storage_params_from_uri(&mut location, "when ALTER TABLE CONNECTION")
+                .await?;
 
             debug!("storage params used for update: {updated_sp:?}");
             let new_sp = old_sp.apply_update(updated_sp)?;
