@@ -242,6 +242,7 @@ impl TransformUdfServer {
         func: UdfFunctionDesc,
         mut data_block: DataBlock,
     ) -> Result<DataBlock> {
+        Profile::record_usize_profile(ProfileStatisticsName::ExternalServerRequestCount, 1);
         // Must obtain the permit to execute, prevent too many connections being executed concurrently
         let permit = semaphore.acquire_owned().await.map_err(|e| {
             ErrorCode::Internal(format!("Udf transformer acquire permit failure. {}", e))

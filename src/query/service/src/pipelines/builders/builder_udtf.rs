@@ -101,6 +101,7 @@ impl UdtfServerSource {
         connect_timeout: u64,
         func: UdtfFunctionDesc,
     ) -> Result<DataBlock> {
+        Profile::record_usize_profile(ProfileStatisticsName::ExternalServerRequestCount, 1);
         // Must obtain the permit to execute, prevent too many connections being executed concurrently
         let permit = semaphore.acquire_owned().await.map_err(|e| {
             ErrorCode::Internal(format!("Udtf transformer acquire permit failure. {}", e))

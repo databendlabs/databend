@@ -371,7 +371,7 @@ pub fn get_statistics_desc() -> Arc<BTreeMap<ProfileStatisticsName, ProfileDesc>
             }),
             (ProfileStatisticsName::ExternalServerRequestCount, ProfileDesc {
                 display_name: "external server request count",
-                desc: "The count of external server request times",
+                desc: "The count of external server request attempts, including failures before exchange",
                 index: ProfileStatisticsName::ExternalServerRequestCount as usize,
                 unit: StatisticsUnit::Count,
                 plain_statistics: true,

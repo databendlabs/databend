@@ -38,6 +38,8 @@ use databend_common_ast::visit::VisitorMut as AstVisitorMut;
 use databend_common_ast::visit::Walk;
 use databend_common_ast::visit::WalkMut;
 use databend_common_base::runtime::GLOBAL_MEM_STAT;
+use databend_common_base::runtime::profile::Profile;
+use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_cloud_control::client_config::build_client_config;
 use databend_common_cloud_control::client_config::make_request;
@@ -594,6 +596,7 @@ impl UdfAdapter for FullTypeCheckAdapter {
         let headers = udf_definition.headers;
         self.block_on(async move {
             let num_rows = 1;
+            Profile::record_usize_profile(ProfileStatisticsName::ExternalServerRequestCount, 1);
             let mut client = databend_common_expression::udf_client::UDFFlightClient::connect(
                 &handler,
                 endpoint,

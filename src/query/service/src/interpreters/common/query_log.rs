@@ -118,8 +118,9 @@ fn resource_usage_query_log(stats: IoStatsSnapshot, profiles: &[PlanProfile]) ->
         "write_duration_ms": stats.write_duration_ms,
         "cpu_time_ms": profile_stat_ms(profiles, ProfileStatisticsName::CpuTime),
         "wait_time_ms": profile_stat_ms(profiles, ProfileStatisticsName::WaitTime),
-        // Requests to UDF servers, and how many were retried; retries that
-        // ended in success are otherwise only visible in logs and profiles.
+        // External server request attempts (including failures before exchange)
+        // and retries; retries that ended in success are otherwise only visible
+        // in logs and profiles.
         "external_server_request_count":
             profile_stat_sum(profiles, ProfileStatisticsName::ExternalServerRequestCount),
         "external_server_retry_count":

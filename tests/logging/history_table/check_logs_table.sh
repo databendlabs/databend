@@ -89,6 +89,8 @@ check_query_log "udf-2" "$UDF_RETRY_QUERY_ID" "SELECT concat(resource_usage['ext
 
 check_query_log "udf-3" "$SELECT_QUERY_ID" "SELECT count(*) FROM system_history.query_history WHERE resource_usage['external_server_request_count']::UInt64 = 0 AND resource_usage['external_server_retry_count']::UInt64 = 0 AND" "1"
 
+check_query_log "udf-4" "$UDF_CONNECT_FAILURE_QUERY_ID" "SELECT concat(resource_usage['external_server_request_count']::String, '/', resource_usage['external_server_retry_count']::String) FROM system_history.query_history WHERE" "2/1"
+
 check_log_history_integrity
 
 # Timezone tests - regression test for https://github.com/databendlabs/databend/pull/18059

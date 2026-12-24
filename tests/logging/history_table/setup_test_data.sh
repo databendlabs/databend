@@ -68,6 +68,15 @@ udf_retry_query_id=$(echo $response | jq -r '.id')
 echo "UDF Retry Query ID: $udf_retry_query_id"
 execute_query_silent "drop function history_udf_reject"
 
+response=$(execute_query "settings (external_server_request_retry_times = 1) select history_udf_unavailable()")
+if ! jq -e '.state == "Failed" and .error.code == 2604' >/dev/null <<< "$response"; then
+  echo "UDF query should fail to connect"
+  echo "$response"
+  exit 1
+fi
+udf_connect_failure_query_id=$(echo "$response" | jq -r '.id')
+echo "UDF Connect Failure Query ID: $udf_connect_failure_query_id"
+
 execute_query_silent "drop user if exists wrong_pass_user"
 
 execute_query_silent "create user wrong_pass_user identified by 'secure_password'"
@@ -86,7 +95,7 @@ done
 # above to cover every runner.
 history_ready=false
 for _ in {1..30}; do
-  history_response=$(execute_query "SELECT (SELECT count(*) FROM system_history.query_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.profile_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.access_history WHERE query_id = '$select_query_id'), (SELECT count(*) FROM system_history.login_history WHERE session_id = '$select_session_id'), (SELECT count(*) FROM system_history.query_history WHERE query_id IN ('$udf_query_id', '$udf_retry_query_id'))")
+  history_response=$(execute_query "SELECT (SELECT count(*) FROM system_history.query_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.profile_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.access_history WHERE query_id = '$select_query_id'), (SELECT count(*) FROM system_history.login_history WHERE session_id = '$select_session_id'), (SELECT count(*) FROM system_history.query_history WHERE log_type IN (2, 3) AND query_id IN ('$udf_query_id', '$udf_retry_query_id', '$udf_connect_failure_query_id'))")
   if [ "$(echo "$history_response" | jq -r '.state')" = "Succeeded" ]; then
     query_count=$(echo "$history_response" | jq -r '.data[0][0] // 0')
     profile_count=$(echo "$history_response" | jq -r '.data[0][1] // 0')
@@ -97,7 +106,7 @@ for _ in {1..30}; do
         && [ "$profile_count" -eq 1 ] 2>/dev/null \
         && [ "$access_count" -eq 1 ] 2>/dev/null \
         && [ "$login_count" -ge 1 ] 2>/dev/null \
-        && [ "$udf_count" -eq 2 ] 2>/dev/null; then
+        && [ "$udf_count" -eq 3 ] 2>/dev/null; then
       history_ready=true
       break
     fi
@@ -120,6 +129,7 @@ export SELECT_QUERY_ID="$select_query_id"
 export SELECT_SESSION_ID="$select_session_id"
 export UDF_QUERY_ID="$udf_query_id"
 export UDF_RETRY_QUERY_ID="$udf_retry_query_id"
+export UDF_CONNECT_FAILURE_QUERY_ID="$udf_connect_failure_query_id"
 
 echo "Exported environment variables:"
 echo "QUERY_ID='$QUERY_ID'"
