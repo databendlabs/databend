@@ -538,15 +538,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_spill_writer_memory_pool_setting_default() -> Result<()> {
-        assert_eq!(
-            DefaultSettings::try_get_u64("spill_writer_memory_pool_size_mb")?,
-            20
-        );
-        Ok(())
-    }
-
     fn settings_with_configs(configs: HashMap<String, UserSettingValue>) -> Settings {
         Settings {
             tenant: Tenant::new_literal("test_tenant"),

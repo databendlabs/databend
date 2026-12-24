@@ -25,7 +25,6 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_pipeline::core::check_interrupt;
-use databend_common_pipeline_transforms::traits::Location;
 use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
 
@@ -42,13 +41,10 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextSpillProgress;
 use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataReader;
 use crate::spillers::SpillsDataWriter;
-
-const BYTES_PER_MIB: usize = 1024 * 1024;
 
 pub struct GraceHashJoin<T: GraceMemoryJoin> {
     pub(crate) desc: Arc<HashJoinDesc>,
@@ -56,7 +52,6 @@ pub struct GraceHashJoin<T: GraceMemoryJoin> {
     pub(crate) function_context: FunctionContext,
 
     pub(crate) location_prefix: String,
-    pub(crate) writer_pool_bytes: usize,
     pub(crate) shift_bits: usize,
 
     pub(crate) stage: RestoreStage,
@@ -95,8 +90,7 @@ impl<T: GraceMemoryJoin> Join for GraceHashJoin<T> {
         let mut ready_partitions = Vec::with_capacity(self.partitions.len());
         for id in 0..self.partitions.len() {
             check_interrupt()?;
-            let mut partition =
-                GraceJoinPartition::create(&self.location_prefix, self.writer_pool_bytes)?;
+            let mut partition = GraceJoinPartition::create(&self.location_prefix)?;
 
             std::mem::swap(&mut self.partitions[id], &mut partition);
             ready_partitions.push(partition);
@@ -109,7 +103,7 @@ impl<T: GraceMemoryJoin> Join for GraceHashJoin<T> {
 
             self.state
                 .ctx
-                .add_spill_file(Location::Remote(path.clone()), Layout::Parquet, written);
+                .add_split_spill_file(&path, Layout::Parquet, written);
             record_join_spill_progress(&self.state.ctx, written, &row_groups);
 
             if !row_groups.is_empty() {
@@ -210,17 +204,11 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
         let rows = settings.get_max_block_size()? as usize;
         let bytes = settings.get_max_block_bytes()? as usize;
         let location_prefix = ctx.query_id_spill_prefix();
-        let writer_pool_bytes = settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(BYTES_PER_MIB);
 
         let mut partitions = Vec::with_capacity(16);
 
         for _ in 0..16 {
-            partitions.push(GraceJoinPartition::create(
-                &location_prefix,
-                writer_pool_bytes,
-            )?);
+            partitions.push(GraceJoinPartition::create(&location_prefix)?);
         }
 
         Ok(GraceHashJoin {
@@ -228,7 +216,6 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
             state,
             shift_bits,
             location_prefix,
-            writer_pool_bytes,
             hash_method_kind,
             memory_hash_join,
             function_context: function_ctx,
@@ -366,7 +353,7 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
 
             self.state
                 .ctx
-                .add_spill_file(Location::Remote(path.clone()), Layout::Parquet, written);
+                .add_split_spill_file(&path, Layout::Parquet, written);
             record_join_spill_progress(&self.state.ctx, written, &row_groups);
 
             if !row_groups.is_empty() {
@@ -429,15 +416,14 @@ pub struct GraceJoinPartition {
 }
 
 impl GraceJoinPartition {
-    pub fn create(prefix: &str, writer_pool_bytes: usize) -> Result<GraceJoinPartition> {
+    pub fn create(prefix: &str) -> Result<GraceJoinPartition> {
         let data_operator = DataOperator::instance();
 
         let target = SpillTarget::from_storage_params(data_operator.spill_params());
         let operator = data_operator.spill_operator();
         let buffer_pool = SpillsBufferPool::instance();
         let file_path = format!("{}/{}", prefix, GlobalUniq::unique());
-        let spills_data_writer =
-            buffer_pool.writer(operator, file_path.clone(), writer_pool_bytes, target)?;
+        let spills_data_writer = buffer_pool.writer(operator, file_path.clone(), target)?;
 
         Ok(GraceJoinPartition {
             path: file_path,

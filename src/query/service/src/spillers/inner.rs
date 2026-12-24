@@ -71,7 +71,6 @@ pub struct SpillerConfig {
     pub location_prefix: String,
     pub disk_spill: Option<SpillerDiskConfig>,
     pub use_parquet: bool,
-    pub writer_pool_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -115,7 +114,6 @@ pub struct SpillerInner<A> {
     // for dio disabled
     pub(super) local_operator: Option<Operator>,
     pub(super) use_parquet: bool,
-    _writer_pool_bytes: usize,
     _spiller_type: SpillerType,
 }
 
@@ -126,7 +124,6 @@ impl<A> SpillerInner<A> {
             disk_spill,
             spiller_type,
             use_parquet,
-            writer_pool_bytes,
         } = config;
 
         let (temp_dir, local_operator) = match disk_spill {
@@ -144,7 +141,6 @@ impl<A> SpillerInner<A> {
             temp_dir,
             local_operator,
             use_parquet,
-            _writer_pool_bytes: writer_pool_bytes,
             _spiller_type: spiller_type,
         })
     }

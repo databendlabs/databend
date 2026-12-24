@@ -57,7 +57,6 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::AccumulatingTransformer;
 use databend_common_pipeline_transforms::MemorySettings;
-use databend_common_pipeline_transforms::traits::Location;
 use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
 use log::info;
@@ -72,7 +71,6 @@ use crate::sessions::TableContext;
 use crate::sessions::TableContextSettings;
 use crate::sessions::TableContextSpillProgress;
 use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
 use crate::spillers::SpillTarget;
 use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataWriter;
@@ -637,7 +635,6 @@ struct SpillContext {
     min_bytes: usize,
     schema: DataSchemaRef,
     read_settings: ReadSettings,
-    writer_pool_bytes: usize,
     prefix: String,
 }
 
@@ -667,9 +664,6 @@ impl SpillContext {
         }
         let table_ctx: Arc<dyn TableContext> = ctx.clone();
         let read_settings = ReadSettings::from_settings(&table_ctx.get_settings())?;
-        let writer_pool_bytes = settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(1 << 20);
         let prefix = ctx.query_id_spill_prefix();
         Ok(Some(SpillContext {
             ctx,
@@ -677,7 +671,6 @@ impl SpillContext {
             min_bytes,
             schema: Arc::new(DataSchema::new(fields)),
             read_settings,
-            writer_pool_bytes,
             prefix,
         }))
     }
@@ -697,12 +690,8 @@ impl SpillWriter {
         let operator = DataOperator::instance();
         let target = SpillTarget::from_storage_params(operator.spill_params());
         let path = format!("{}/{}", spill.prefix, GlobalUniq::unique());
-        let writer = SpillsBufferPool::instance().writer(
-            operator.spill_operator(),
-            path.clone(),
-            spill.writer_pool_bytes,
-            target,
-        )?;
+        let writer =
+            SpillsBufferPool::instance().writer(operator.spill_operator(), path.clone(), target)?;
         Ok(SpillWriter {
             path,
             writer,
@@ -979,12 +968,9 @@ impl<K: RouteKey> Route<K> {
         };
         let (bytes, row_groups) = writer.writer.close()?;
         // Counts the file and its bytes in the spill statistics, and deletes it at the end.
-        SpillAdapter::add_spill_file(
-            &spill.ctx,
-            Location::Remote(writer.path.clone()),
-            Layout::Aggregate,
-            bytes,
-        );
+        spill
+            .ctx
+            .add_split_spill_file(&writer.path, Layout::Aggregate, bytes);
         spill
             .ctx
             .get_aggregate_spill_progress()

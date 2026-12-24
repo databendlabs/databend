@@ -29,6 +29,7 @@ pub use async_buffer::SpillTarget;
 pub use async_buffer::SpillsBufferPool;
 pub use async_buffer::SpillsDataReader;
 pub use async_buffer::SpillsDataWriter;
+pub use async_buffer::spill_object_paths;
 pub use block_writer::*;
 pub use databend_common_pipeline_transforms::traits::Location;
 pub use inner::*;

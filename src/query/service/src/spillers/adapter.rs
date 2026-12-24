@@ -228,9 +228,6 @@ impl ReclusterSpiller {
             location_prefix: ctx.query_id_spill_prefix(),
             disk_spill,
             use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-            writer_pool_bytes: settings
-                .get_spill_writer_memory_pool_size_mb()?
-                .saturating_mul(1024 * 1024),
         };
         let memory_settings = MemorySettings::from_sort_settings(&ctx)?;
         let inner = Arc::new(SpillerInner::new(

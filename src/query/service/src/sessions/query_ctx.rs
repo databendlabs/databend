@@ -787,6 +787,20 @@ impl QueryContext {
         w.insert(location, layout);
     }
 
+    /// Record a spill file written by `SpillsBufferPool`, with all the objects that store it,
+    /// so that each of them is deleted after the query.
+    pub fn add_split_spill_file(&self, path: &str, layout: spillers::Layout, size: usize) {
+        if size == 0 {
+            return;
+        }
+
+        self.incr_spill_progress(1, size);
+        let mut w = self.shared.spilled_files.write();
+        for object in spillers::spill_object_paths(path, size) {
+            w.insert(spillers::Location::Remote(object), layout.clone());
+        }
+    }
+
     pub fn set_cluster_spill_progress(&self, source_target: &str, stats: SpillProgress) {
         if stats.file_nums != 0 {
             let _ = self
