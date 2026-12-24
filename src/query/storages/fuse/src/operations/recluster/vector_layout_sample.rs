@@ -22,12 +22,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::execute_futures_in_parallel;
-use databend_common_base::runtime::spawn_blocking;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_index::EncodedVectorLayoutModel;
@@ -38,8 +39,10 @@ use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use databend_storages_common_table_meta::meta::VectorDistanceType;
 use databend_storages_common_table_meta::table::VECTOR_REFINE_PAGE_ROWS;
 use log::info;
+use parking_lot::Mutex;
 
 use crate::FuseTable;
 use crate::io::SegmentsIO;
@@ -50,7 +53,7 @@ use crate::operations::SharedVectorLayout;
 use crate::statistics::VectorClusterInfo;
 
 /// Sampled rows per leaf of the model, at least `MIN_SAMPLE_ROWS` and at most
-/// `MAX_SAMPLE_BYTES` of f32 vectors: a split needs a few rows on each side.
+/// `MAX_SAMPLE_BYTES` of f32 vectors in all: a split needs a few rows on each side.
 const SAMPLE_ROWS_PER_LEAF: usize = 8;
 const MIN_SAMPLE_ROWS: usize = 16_384;
 const MAX_SAMPLE_BYTES: usize = 256 * 1024 * 1024;
@@ -68,23 +71,47 @@ fn sample_rows(dimension: usize, leaf_budget: usize) -> usize {
         .min(max_rows)
 }
 
-/// The rows to sample of each block: `target` rows in proportion to the rows of the
-/// blocks, at least one of a nonempty block, at most all of its rows.
+/// The rows to sample of each block: `target` rows in all, or all rows if fewer,
+/// in proportion to the rows of the blocks. A block takes the sample rows that fall
+/// in its range of the cumulative rows, so the quotas sum to the target, however
+/// many blocks there are, and none exceeds the rows of its block; a block of fewer
+/// than `total / target` rows may take none.
 fn block_quotas(rows: &[u64], target: usize) -> Vec<usize> {
-    let total: u64 = rows.iter().sum();
+    let total: u128 = rows.iter().map(|&rows| rows as u128).sum();
+    if total == 0 {
+        return vec![0; rows.len()];
+    }
+    let target = (target as u128).min(total);
+    let mut before = 0;
     rows.iter()
         .map(|&rows| {
-            if total == 0 || rows == 0 {
-                return 0;
-            }
-            let quota = (target as u128 * rows as u128).div_ceil(total as u128) as u64;
-            quota.min(rows) as usize
+            let start = target * before / total;
+            before += rows as u128;
+            (target * before / total - start) as usize
         })
         .collect()
 }
 
 fn encode_layout(model: Option<Arc<VectorLayoutModel>>) -> Option<Arc<Vec<u8>>> {
     model.map(|model| EncodedVectorLayoutModel::encode(&model).0)
+}
+
+/// The cluster key a layout model is trained for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VectorLayoutKey {
+    cluster_key_id: u32,
+    column_id: ColumnId,
+    dimension: usize,
+    distance: VectorDistanceType,
+}
+
+/// The encoded layout model of a vector full pass, and the cluster key it lays rows
+/// out by: after an `ALTER TABLE ... CLUSTER BY` between rounds, the next round
+/// trains another.
+#[derive(Clone, Debug)]
+pub(crate) struct VectorFullPassLayout {
+    key: VectorLayoutKey,
+    model: Option<Arc<Vec<u8>>>,
 }
 
 /// `count` evenly spaced positions among `len`, centered in their intervals.
@@ -113,16 +140,29 @@ impl FuseTable {
                 .await?;
             return Ok(encode_layout(model));
         };
-        if carry.vector_full_pass_layout.is_none() {
-            let blocks = self
-                .snapshot_blocks_in(ctx.clone(), snapshot, &full_pass)
-                .await?;
-            let model = self
-                .train_vector_recluster_layout(ctx, info, &blocks)
-                .await?;
-            carry.vector_full_pass_layout = encode_layout(model);
+        let key = VectorLayoutKey {
+            cluster_key_id: carry.cluster_key_id,
+            column_id: info.column_id,
+            dimension: info.dimension,
+            distance: info.distance_type,
+        };
+        if let Some(layout) = &carry.vector_full_pass_layout
+            && layout.key == key
+        {
+            return Ok(layout.model.clone());
         }
-        Ok(carry.vector_full_pass_layout.clone())
+        let blocks = self
+            .snapshot_blocks_in(ctx.clone(), snapshot, &full_pass)
+            .await?;
+        let model = encode_layout(
+            self.train_vector_recluster_layout(ctx, info, &blocks)
+                .await?,
+        );
+        carry.vector_full_pass_layout = Some(VectorFullPassLayout {
+            key,
+            model: model.clone(),
+        });
+        Ok(model)
     }
 
     /// The blocks of `snapshot` at `locations`.
@@ -214,6 +254,13 @@ impl FuseTable {
         let policy = ctx.cache_policy();
         let storage_format = self.get_storage_format();
         let (dimension, distance) = (info.dimension, info.distance_type);
+        // The sample of all blocks, which each block's task appends to as it ends: no
+        // more than its quota, so the sample is bounded by `target`, and the samples
+        // of only the blocks being read are held besides it.
+        let quota_rows: usize = quotas.iter().sum();
+        let merged = Arc::new(Mutex::new(Vec::with_capacity(
+            quota_rows.saturating_mul(dimension),
+        )));
 
         // Collected before `await`: an iterator of closures over references, kept in
         // the future, fails its `Send` check (rust-lang/rust#100013).
@@ -227,6 +274,16 @@ impl FuseTable {
                 let column_reader = column_reader.clone();
                 let operator = operator.clone();
                 let storage_format = storage_format.clone();
+                let merged = merged.clone();
+                let append = move |mut samples: Vec<f32>| {
+                    samples.truncate(quota.saturating_mul(dimension));
+                    let mut merged = merged.lock();
+                    for point in samples.chunks_exact(dimension) {
+                        if is_layout_point(point, distance) {
+                            merged.extend_from_slice(point);
+                        }
+                    }
+                };
                 async move {
                     let row_count = block.row_count as usize;
                     for identity in identities.iter() {
@@ -251,12 +308,13 @@ impl FuseTable {
                         )
                         .await?
                         {
-                            return Ok((samples, true));
+                            append(samples);
+                            return Ok(true);
                         }
                     }
                     // No FP16 data: evenly spaced rows of the vector column.
                     let Some(reader) = column_reader else {
-                        return Ok((Vec::new(), false));
+                        return Ok(false);
                     };
                     let data = reader
                         .read_by_meta(&settings, &block, &storage_format)
@@ -275,7 +333,8 @@ impl FuseTable {
                         row += 1;
                         wanted.peek().is_some()
                     })?;
-                    Ok::<_, databend_common_exception::ErrorCode>((samples, false))
+                    append(samples);
+                    Ok::<_, databend_common_exception::ErrorCode>(false)
                 }
             })
             .collect();
@@ -290,24 +349,23 @@ impl FuseTable {
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
 
-        let fp16_blocks = sampled.iter().filter(|(_, fp16)| *fp16).count();
+        let fp16_blocks = sampled.iter().filter(|fp16| **fp16).count();
         let column_blocks = sampled.len() - fp16_blocks;
-        let mut samples = Vec::with_capacity(target * dimension);
-        for (block_samples, _) in sampled {
-            for point in block_samples.chunks_exact(dimension) {
-                if is_layout_point(point, distance) {
-                    samples.extend_from_slice(point);
-                }
-            }
-        }
+        let samples = std::mem::take(&mut *merged.lock());
         let sample_rows = samples.len() / dimension.max(1);
         if sample_rows == 0 {
             return Ok(None);
         }
-        let model = spawn_blocking(move || {
+        // Training is CPU work, and a recluster may run on `GlobalIORuntime` (the table
+        // hook of a write): it gets a runtime of its own.
+        let runtime = Runtime::with_worker_threads(1, Some("recluster-vector-layout".to_owned()))?;
+        let task = runtime.spawn(async move {
             VectorLayoutModel::train(samples, dimension, distance, leaf_budget)
-        })
-        .await??;
+        });
+        let model = Runtime::try_join_all([task])
+            .await?
+            .pop()
+            .expect("one training task")?;
         info!(
             "Vector recluster layout model trained: blocks={}, rows={total_rows}, fp16_blocks={fp16_blocks}, column_blocks={column_blocks}, sample_rows={sample_rows}, leaf_budget={leaf_budget}, leaves={}, elapsed_ms={}",
             blocks.len(),
@@ -334,10 +392,36 @@ mod tests {
     #[test]
     fn quotas_follow_the_rows_of_the_blocks() {
         assert_eq!(block_quotas(&[100, 300, 0], 40), vec![10, 30, 0]);
-        // Rounded up, at most the rows of the block.
-        assert_eq!(block_quotas(&[1, 1000], 10), vec![1, 10]);
+        // A block below its share of one sample row may take none.
+        assert_eq!(block_quotas(&[1, 1000], 10), vec![0, 10]);
+        // At most all rows.
         assert_eq!(block_quotas(&[5, 5], 100), vec![5, 5]);
         assert_eq!(block_quotas(&[0, 0], 10), vec![0, 0]);
+        assert_eq!(block_quotas(&[], 10), Vec::<usize>::new());
+    }
+
+    /// More blocks than sample rows: the quotas still sum to the target.
+    #[test]
+    fn quotas_keep_the_target_over_many_blocks() {
+        let rows = vec![100; 32_768];
+        let quotas = block_quotas(&rows, 16_384);
+        assert_eq!(quotas.iter().sum::<usize>(), 16_384);
+        assert!(quotas.iter().all(|&quota| quota <= 1));
+        let rows = [7, 1, 1_000_000, 3, 0, 250];
+        for target in [1, 10, 999, 1_000_261, 2_000_000] {
+            let quotas = block_quotas(&rows, target);
+            let total: u64 = rows.iter().sum();
+            assert_eq!(
+                quotas.iter().sum::<usize>() as u64,
+                (target as u64).min(total)
+            );
+            assert!(
+                quotas
+                    .iter()
+                    .zip(rows)
+                    .all(|(&quota, rows)| quota as u64 <= rows)
+            );
+        }
     }
 
     #[test]

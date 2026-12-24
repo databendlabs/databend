@@ -53,6 +53,7 @@ use opendal::Operator;
 use tokio::sync::Semaphore;
 
 use super::linear_recluster::ReclusterDepthStats;
+use super::vector_layout_sample::VectorFullPassLayout;
 use crate::DEFAULT_RECLUSTER_DEPTH;
 use crate::FUSE_OPT_KEY_RECLUSTER_DEPTH;
 use crate::FuseTable;
@@ -295,9 +296,9 @@ pub struct ReclusterFinalCarry {
     // data is mixed with older clustered blocks. Blocks written by this pass are not
     // in the set, which ends it.
     pub(crate) vector_full_pass: Option<Arc<HashSet<String>>>,
-    // The layout model of the vector full pass, encoded: trained in its first round on
-    // all its blocks, so every round lays rows out alike.
-    pub(crate) vector_full_pass_layout: Option<Arc<Vec<u8>>>,
+    // The layout model of the vector full pass: trained in its first round on all its
+    // blocks, so every round lays rows out alike, for the cluster key it records.
+    pub(crate) vector_full_pass_layout: Option<VectorFullPassLayout>,
 }
 
 impl ReclusterFinalCarry {
