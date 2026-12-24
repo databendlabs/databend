@@ -989,6 +989,27 @@ $$;
 ----
 6 6
 
+statement ok
+CREATE OR REPLACE FUNCTION f_script_js_inc (INT) RETURNS INT LANGUAGE javascript HANDLER = 'f' AS $$
+export function f(v) { return v + 1; }
+$$
+
+query BB
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET c := 'x';
+    LET r1 := (SELECT a = b FROM (SELECT f_script_js_inc(x) AS a, 2 AS x, f_script_js_inc(IDENTIFIER(:c)) AS b));
+    LET r2 := (SELECT a = b FROM (SELECT f_script_js_inc(:x) AS a, 2 AS x, f_script_js_inc(IDENTIFIER(:c)) AS b));
+    RETURN TABLE(SELECT :r1, :r2);
+END;
+$$;
+----
+0 0
+
+statement ok
+DROP FUNCTION f_script_js_inc;
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$
