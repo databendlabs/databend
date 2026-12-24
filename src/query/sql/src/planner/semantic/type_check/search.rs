@@ -441,6 +441,15 @@ where A: super::TypeCheckAdapter
                 ))
                 .set_span(span)
             })?;
+        // Counted wherever they are: an upper bound of the depth the parser recurses to.
+        let groups = text.matches('(').count();
+        let nots = text.matches("NOT").count();
+        if groups > MAX_SEARCH_QUERY_RECURSIONS || nots > MAX_SEARCH_QUERY_RECURSIONS {
+            return Err(ErrorCode::SemanticError(format!(
+                "invalid query: more than {MAX_SEARCH_QUERY_RECURSIONS} `(` or `NOT`"
+            ))
+            .set_span(span));
+        }
         Ok((text, span))
     }
 
@@ -599,3 +608,8 @@ fn is_column_nullability_cast(scalar: &ScalarExpr) -> bool {
                     == cast.argument.data_type().remove_nullable()
     )
 }
+
+/// Max number of `(` and of `NOT` in a search query text. The tantivy parser recurses on
+/// each without a limit. They are counted, not their nesting: 257 groups side by side are
+/// rejected too.
+const MAX_SEARCH_QUERY_RECURSIONS: usize = 256;
