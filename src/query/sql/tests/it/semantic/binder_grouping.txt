@@ -584,6 +584,24 @@ EvalScalar
             └── limit: NONE
 
 
+=== folded_dependent_key_keeps_its_group_item ===
+description: `(a + (1 + 1)) * 3` reads the key `a + 2` once folded, but not as written, so it is not pruned: the SELECT item written as it reads its own key output.
+sql: SELECT (a + (1 + 1)) * 3 FROM t GROUP BY a + 2, (a + (1 + 1)) * 3
+status: ok
+EvalScalar
+├── scalars: [(a + (1 + 1)) * 3 (#3) AS (#3)]
+└── Aggregate(Initial)
+    ├── group items: [plus(t.a (#0), 2) AS (#2), multiply(plus(t.a (#0), 2), 3) AS (#3)]
+    ├── aggregate functions: []
+    └── EvalScalar
+        ├── scalars: [plus(t.a (#0), 2) AS (#2), multiply(plus(t.a (#0), 2), 3) AS (#3)]
+        └── Scan
+            ├── table: default.t (#0)
+            ├── filters: []
+            ├── order by: []
+            └── limit: NONE
+
+
 === cast_over_tuple_access_key_allocates_no_extra_symbol ===
 description: Matching `s.2::INT` to the key `s.2` binds the tuple access once: the plan has one symbol for it and no other.
 sql: SELECT s.2::INT, count(*) FROM (SELECT (a, b) AS s FROM t) d GROUP BY s.2
