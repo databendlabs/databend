@@ -42,11 +42,10 @@ impl RemoveUserStageInterpreter {
         Ok(RemoveUserStageInterpreter { ctx, plan })
     }
 
-    pub async fn remove_all(
+    async fn remove_files(
         table_ctx: Arc<dyn TableContext>,
         op: Operator,
         files_info: StageFilesInfo,
-        error_on_failure: bool,
     ) -> Result<()> {
         let thread_num = table_ctx.get_settings().get_max_threads()? as usize;
         let files = files_info.list_stream(&op, thread_num, None).await?;
@@ -60,11 +59,7 @@ impl RemoveUserStageInterpreter {
             let chunk: Result<Vec<StageFileInfo>> = chunk.into_iter().collect();
             let chunk = chunk?.into_iter().map(|x| x.path).collect::<Vec<_>>();
             if let Err(e) = file_op.remove_file_in_batch(&chunk).await {
-                if error_on_failure {
-                    return Err(e);
-                } else {
-                    error!("Failed to delete file: {:?}, error: {}", chunk, e);
-                }
+                error!("Failed to delete file: {:?}, error: {}", chunk, e);
             }
             if table_ctx.check_aborting().is_err() {
                 break;
@@ -104,7 +99,7 @@ impl Interpreter for RemoveUserStageInterpreter {
             };
 
             let table_ctx: Arc<dyn TableContext> = self.ctx.clone();
-            Self::remove_all(table_ctx, op, files_info, false).await?;
+            Self::remove_files(table_ctx, op, files_info).await?;
             Ok(PipelineBuildResult::create())
         })
     }

@@ -21,15 +21,14 @@ use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_sql::plans::CreateStagePlan;
 use databend_common_storage::ensure_valid_stage_prefix_name;
-use databend_common_storage::init_stage_operator;
 use databend_common_users::RoleCacheManager;
 use databend_common_users::UserApiProvider;
 use databend_meta_client::types::MatchSeq;
 use log::debug;
 use log::info;
 
-use crate::interpreters::DropUserStageInterpreter;
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::purge_stage;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextAuthorization;
@@ -104,8 +103,7 @@ impl Interpreter for CreateUserStageInterpreter {
             // visible to the new owner. If the replace then fails, retrying completes it.
             if let Some(stage) = old_stage {
                 if stage.stage_type != StageType::External {
-                    let op = init_stage_operator(&stage)?;
-                    DropUserStageInterpreter::remove_all(self.ctx.clone(), op).await?;
+                    purge_stage(self.ctx.clone(), &stage).await?;
                     info!(
                         "create or replace stage {:?} with all objects removed in stage",
                         user_stage.stage_name
