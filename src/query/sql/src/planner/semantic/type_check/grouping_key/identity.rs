@@ -898,6 +898,7 @@ pub(crate) enum WrittenKey {
 /// Why a key has no identity: a node out of the domain, or an alias whose
 /// items are different parts. A key of grouping sets is rejected for it;
 /// nothing is matched to an ordinary key, see `Binder::resolve_group_items`.
+#[derive(Clone)]
 pub(crate) struct NoIdentity(ErrorCode);
 
 impl NoIdentity {
@@ -906,15 +907,77 @@ impl NoIdentity {
     }
 }
 
+/// What registering a node of a key finds: the part it is, or why it is
+/// none. The subtrees in the domain are parts either way, so that a
+/// set-returning function in a key with a subquery is found as a part of it
+/// however the key is written, see `KeyMatch::Part`.
+#[derive(Clone)]
+enum Registered {
+    Part(PartId),
+    NoPart(Box<Unidentified>),
+}
+
+impl Registered {
+    fn no_part(unidentified: Unidentified) -> Self {
+        Self::NoPart(Box::new(unidentified))
+    }
+}
+
+/// The nodes that a subtree has no identity for, in the order they are
+/// written.
+#[derive(Clone)]
+struct Unidentified {
+    /// The first of them.
+    first: NoIdentity,
+    /// The first that is not a subquery, which a SELECT item that is a key
+    /// may hold, see `KeyRegistry::add_item`.
+    other: Option<NoIdentity>,
+}
+
+impl Unidentified {
+    fn node(arena: &CoreExprArena<'_>, id: CoreExprId) -> Self {
+        let expr = arena.get(id);
+        let reason = NoIdentity(
+            ErrorCode::SemanticError(format!(
+                "{} cannot be part of a key of grouping sets; compute the key in a subquery and group by its output",
+                describe_out_of_domain(expr)
+            ))
+            .set_span(node_span(expr)),
+        );
+        let other = (!matches!(expr, CoreExpr::Subquery { .. })).then(|| reason.clone());
+        Self {
+            first: reason,
+            other,
+        }
+    }
+
+    /// A reason that no subquery is, such as an ambiguous alias.
+    fn other(reason: NoIdentity) -> Self {
+        Self {
+            first: reason.clone(),
+            other: Some(reason),
+        }
+    }
+
+    /// `next` is written after the nodes of `found`.
+    fn merge(found: Option<Self>, next: Self) -> Self {
+        match found {
+            Some(found) => Self {
+                other: found.other.or(next.other),
+                first: found.first,
+            },
+            None => next,
+        }
+    }
+}
+
 /// The identities of the keys of a SELECT while GROUP BY registers them,
 /// published by `finish`.
 pub(crate) struct KeyRegistry {
     identities: GroupingKeyIdentities,
-    /// The part of each SELECT item once inserted, by position: an item may
-    /// be named many times, e.g. in `k + k`, and by many keys.
-    item_parts: HashMap<usize, PartId>,
-    /// See `item_subqueries_out_of_domain`.
-    item_subqueries: HashMap<usize, Option<bool>>,
+    /// What each SELECT item registers, by position: an item may be named
+    /// many times, e.g. in `k + k`, and by many keys.
+    items: HashMap<usize, Registered>,
 }
 
 impl KeyRegistry {
@@ -934,8 +997,7 @@ impl KeyRegistry {
     fn new(identities: GroupingKeyIdentities) -> Self {
         Self {
             identities,
-            item_parts: HashMap::new(),
-            item_subqueries: HashMap::new(),
+            items: HashMap::new(),
         }
     }
 
@@ -973,6 +1035,9 @@ impl KeyRegistry {
         result
     }
 
+    /// A key written in GROUP BY with a node out of the domain has no
+    /// identity, a subquery too: written again in the SELECT list, it would
+    /// be evaluated again.
     fn add_expr(
         &mut self,
         cx: &mut IdentityContext<'_, '_>,
@@ -980,15 +1045,20 @@ impl KeyRegistry {
         root: CoreExprId,
         key: usize,
     ) -> std::result::Result<(), NoIdentity> {
-        let part = self.insert_parts(cx, arena, root)?;
-        self.identities.insert_key(part, key);
-        Ok(())
+        match self.register_node(cx, arena, root) {
+            Registered::Part(part) => {
+                self.identities.insert_key(part, key);
+                Ok(())
+            }
+            Registered::NoPart(unidentified) => Err(unidentified.first),
+        }
     }
 
     /// The item reads the key output without being matched, see
     /// `Binder::bind_select_list`. So an item with subqueries is a key too,
-    /// with no parts: the subquery is evaluated once, and written again
-    /// elsewhere it is no key.
+    /// with no part of its own: the subquery is evaluated once, and written
+    /// again elsewhere it is no key. Any other node out of the domain leaves
+    /// it without an identity.
     fn add_item(
         &mut self,
         cx: &mut IdentityContext<'_, '_>,
@@ -996,151 +1066,116 @@ impl KeyRegistry {
         key: usize,
     ) -> std::result::Result<(), NoIdentity> {
         self.identities.insert_item_key(position, key);
-        if self.item_subqueries_out_of_domain(cx, position) == Some(true) {
-            return Ok(());
+        match self.register_item(cx, position) {
+            Registered::Part(part) => {
+                self.identities.insert_key(part, key);
+                Ok(())
+            }
+            Registered::NoPart(unidentified) => match unidentified.other {
+                Some(reason) => Err(reason),
+                None => Ok(()),
+            },
         }
-        let part = self.insert_item_parts(cx, position)?;
-        self.identities.insert_key(part, key);
-        Ok(())
     }
 
-    /// Rejects the first node out of the domain, also in the item of an alias.
+    /// Inserts the parts of the subtree in the domain, also in the item of
+    /// an alias, and finds the nodes out of it. A node of
+    /// `NodeTag::is_ordinary_only` is out of the domain of the keys of
+    /// grouping sets, its arguments in it.
     #[recursive::recursive]
-    fn insert_parts(
+    fn register_node(
         &mut self,
         cx: &mut IdentityContext<'_, '_>,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
-    ) -> std::result::Result<PartId, NoIdentity> {
+    ) -> Registered {
         if let Some(alias) = cx.alias_reference(arena, id) {
-            return self.insert_alias_item_parts(cx, arena, id, &alias);
+            return self.register_alias(cx, arena, id, &alias);
         }
-        let ordinary = self.identities.ordinary;
-        let Some((tag, children)) = cx
-            .identity_node(arena, id)
-            .filter(|(tag, _)| ordinary || !tag.is_ordinary_only())
-        else {
-            let expr = arena.get(id);
-            return Err(NoIdentity(
-                ErrorCode::SemanticError(format!(
-                    "{} cannot be part of a key of grouping sets; compute the key in a subquery and group by its output",
-                    describe_out_of_domain(expr)
-                ))
-                .set_span(node_span(expr)),
-            ));
+        let Some((tag, children)) = cx.identity_node(arena, id) else {
+            return Registered::no_part(Unidentified::node(arena, id));
         };
-        let children = children
-            .into_iter()
-            .map(|child| {
-                cx.with_identity_child(arena, id, child, |cx| self.insert_parts(cx, arena, child))
-            })
-            .collect::<std::result::Result<PartChildren, _>>()?;
-        Ok(self.identities.insert((tag, children)))
+        let mut unidentified = (!self.identities.ordinary && tag.is_ordinary_only())
+            .then(|| Unidentified::node(arena, id));
+        let mut parts = PartChildren::new();
+        for child in children {
+            let registered =
+                cx.with_identity_child(arena, id, child, |cx| self.register_node(cx, arena, child));
+            match registered {
+                Registered::Part(part) => parts.push(part),
+                Registered::NoPart(found) => {
+                    unidentified = Some(Unidentified::merge(unidentified, *found));
+                }
+            }
+        }
+        match unidentified {
+            Some(unidentified) => Registered::no_part(unidentified),
+            None => Registered::Part(self.identities.insert((tag, parts))),
+        }
     }
 
     /// The items of an alias must be one part, as their forms must be equal
     /// to bind it, see `resolve_pre_aggregate_alias`.
-    fn insert_alias_item_parts(
+    fn register_alias(
         &mut self,
         cx: &mut IdentityContext<'_, '_>,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
         alias: &AliasReference,
-    ) -> std::result::Result<PartId, NoIdentity> {
-        let mut result = None;
+    ) -> Registered {
+        let mut part = None;
+        let mut unidentified = None;
         for &position in &alias.positions {
-            let part = self.insert_item_parts(cx, position)?;
-            match result {
-                Some(first) if first != part => {
-                    return Err(NoIdentity(
-                        ErrorCode::SemanticError(format!(
-                            "column {} reference or alias is ambiguous, please use another alias name",
-                            written_name(arena, id)
-                        ))
-                        .set_span(node_span(arena.get(id))),
-                    ));
+            match self.register_item(cx, position) {
+                Registered::Part(item) => match part {
+                    Some(first) if first != item => {
+                        let reason = NoIdentity(
+                            ErrorCode::SemanticError(format!(
+                                "column {} reference or alias is ambiguous, please use another alias name",
+                                written_name(arena, id)
+                            ))
+                            .set_span(node_span(arena.get(id))),
+                        );
+                        unidentified = Some(Unidentified::merge(
+                            unidentified,
+                            Unidentified::other(reason),
+                        ));
+                    }
+                    _ => part = Some(item),
+                },
+                Registered::NoPart(found) => {
+                    unidentified = Some(Unidentified::merge(unidentified, *found));
                 }
-                _ => result = Some(part),
             }
         }
-        result.ok_or_else(|| {
-            NoIdentity(ErrorCode::Internal(format!(
-                "alias {} names no SELECT item",
-                written_name(arena, id)
-            )))
-        })
+        match (unidentified, part) {
+            (Some(unidentified), _) => Registered::no_part(unidentified),
+            (None, Some(part)) => Registered::Part(part),
+            (None, None) => {
+                Registered::no_part(Unidentified::other(NoIdentity(ErrorCode::Internal(
+                    format!("alias {} names no SELECT item", written_name(arena, id)),
+                ))))
+            }
+        }
     }
 
-    fn insert_item_parts(
-        &mut self,
-        cx: &mut IdentityContext<'_, '_>,
-        position: usize,
-    ) -> std::result::Result<PartId, NoIdentity> {
-        if let Some(part) = self.item_parts.get(&position) {
-            return Ok(*part);
+    fn register_item(&mut self, cx: &mut IdentityContext<'_, '_>, position: usize) -> Registered {
+        if let Some(registered) = self.items.get(&position) {
+            return registered.clone();
         }
         let Some(items) = cx.items else {
-            return Err(NoIdentity(ErrorCode::Internal(
+            return Registered::no_part(Unidentified::other(NoIdentity(ErrorCode::Internal(
                 "SELECT items are not available",
-            )));
+            ))));
         };
-        let part = match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => self.insert_parts(cx, items.arena(), *root)?,
-            SelectItemSource::Star { column, .. } => self
-                .identities
-                .insert((NodeTag::Column(*column), smallvec![])),
+        let registered = match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => self.register_node(cx, items.arena(), *root),
+            SelectItemSource::Star { column, .. } => Registered::Part(
+                self.identities
+                    .insert((NodeTag::Column(*column), smallvec![])),
+            ),
         };
-        self.item_parts.insert(position, part);
-        Ok(part)
-    }
-
-    /// `Some(true)` if the nodes out of the domain, also in the items of
-    /// aliases, are subqueries and there is one, `None` if one is no subquery.
-    #[recursive::recursive]
-    fn subqueries_out_of_domain(
-        &mut self,
-        cx: &mut IdentityContext<'_, '_>,
-        arena: &CoreExprArena<'_>,
-        id: CoreExprId,
-    ) -> Option<bool> {
-        if let Some(alias) = cx.alias_reference(arena, id) {
-            let mut found = false;
-            for &position in &alias.positions {
-                found |= self.item_subqueries_out_of_domain(cx, position)?;
-            }
-            return Some(found);
-        }
-        match cx.identity_node(arena, id) {
-            Some((_, children)) => {
-                let mut found = false;
-                for child in children {
-                    found |= cx.with_identity_child(arena, id, child, |cx| {
-                        self.subqueries_out_of_domain(cx, arena, child)
-                    })?;
-                }
-                Some(found)
-            }
-            None => matches!(arena.get(id), CoreExpr::Subquery { .. }).then_some(true),
-        }
-    }
-
-    /// Memoized, as `insert_item_parts`.
-    fn item_subqueries_out_of_domain(
-        &mut self,
-        cx: &mut IdentityContext<'_, '_>,
-        position: usize,
-    ) -> Option<bool> {
-        if let Some(found) = self.item_subqueries.get(&position) {
-            return *found;
-        }
-        let items = cx.items?;
-        let found = match &items.item(position).source {
-            SelectItemSource::Expr { root, .. } => {
-                self.subqueries_out_of_domain(cx, items.arena(), *root)
-            }
-            SelectItemSource::Star { .. } => Some(false),
-        };
-        self.item_subqueries.insert(position, found);
-        found
+        self.items.insert(position, registered.clone());
+        registered
     }
 }

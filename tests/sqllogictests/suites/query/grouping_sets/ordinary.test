@@ -316,6 +316,28 @@ SELECT unnest([a, a + 10]) AS u, count(*) FROM (VALUES (1), (2)) t(a) WHERE u > 
 statement error (?s)1065.*set-returning functions evaluated before the aggregate can't contain aggregate functions
 SELECT unnest([sum(a)]) AS s FROM t GROUP BY s
 
+# A set-returning function inside a key, but not the key, is evaluated
+# before the aggregate and cannot be expanded again after it, also in a key
+# with a subquery, which has no identity of its own, however it is written.
+statement error (?s)1065.*set-returning function is used inside a GROUP BY expression and cannot be evaluated again after aggregation
+SELECT unnest([1, 2]) FROM t GROUP BY unnest([1, 2]) + 10
+
+statement error (?s)1065.*set-returning function is used inside a GROUP BY expression and cannot be evaluated again after aggregation
+SELECT unnest([1, 2]) FROM t GROUP BY unnest([1, 2]) + (SELECT 1)
+
+statement error (?s)1065.*set-returning function is used inside a GROUP BY expression and cannot be evaluated again after aggregation
+SELECT unnest([1, 2]) FROM t GROUP BY (SELECT 1) + unnest([1, 2])
+
+statement error (?s)1065.*set-returning function is used inside a GROUP BY expression and cannot be evaluated again after aggregation
+SELECT unnest([1, 2]) + (SELECT 1) AS k, unnest([1, 2]) FROM t GROUP BY k
+
+# The key itself is read by its alias.
+query I rowsort
+SELECT unnest([1, 2]) + (SELECT 1) AS k FROM t GROUP BY k
+----
+2
+3
+
 ## Async functions
 
 # Unlike under grouping sets, a key may call an async function. Calls of the
