@@ -941,6 +941,13 @@ SELECT id, score() > 0 FROM t_unmatched WHERE match(title, 'apple') OR id = 5 OR
 2 1
 5 0
 
+# a search query with groups nested deeper than 24 or more than 256 NOTs is an error
+statement error (?s)1065.*groups are nested deeper than 24
+SELECT 1 FROM numbers(1) WHERE query(repeat('(', 1000))
+
+statement error (?s)1065.*more than 256 NOTs
+SELECT id FROM t_unmatched WHERE match(title, concat(repeat('NOT ', 1000), 'a'))
+
 statement ok
 use default
 

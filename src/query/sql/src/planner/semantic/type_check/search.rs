@@ -441,7 +441,15 @@ where A: super::TypeCheckAdapter
                 ))
                 .set_span(span)
             })?;
-        Ok((text, span))
+        let (depth, nots) = search_query_nesting(&text);
+        let message = if depth > MAX_SEARCH_QUERY_DEPTH {
+            format!("groups are nested deeper than {MAX_SEARCH_QUERY_DEPTH}")
+        } else if nots > MAX_SEARCH_QUERY_NOTS {
+            format!("more than {MAX_SEARCH_QUERY_NOTS} NOTs")
+        } else {
+            return Ok((text, span));
+        };
+        Err(ErrorCode::SemanticError(format!("invalid query: {message}")).set_span(span))
     }
 
     fn resolve_search_column_by_name(
@@ -598,4 +606,105 @@ fn is_column_nullability_cast(scalar: &ScalarExpr) -> bool {
                 && cast.target_type.remove_nullable()
                     == cast.argument.data_type().remove_nullable()
     )
+}
+
+/// Max nesting of groups in a search query text. The tantivy parser recurses on each
+/// without a limit, and its strict mode doubles its time with every level.
+const MAX_SEARCH_QUERY_DEPTH: usize = 24;
+
+/// Max number of `NOT`s in a search query text. The parser recurses on each `NOT` in front
+/// of a term.
+const MAX_SEARCH_QUERY_NOTS: usize = 256;
+
+/// The nesting depth of groups and the number of `NOT`s in a search query text. Neither is
+/// less than what the parser recurses to.
+fn search_query_nesting(text: &str) -> (usize, usize) {
+    let (mut depth, mut max_depth, mut nots) = (0usize, 0, 0);
+    // Where the current word starts.
+    let mut word = None;
+    let mut prev = ' ';
+
+    let mut chars = text.char_indices();
+    while let Some((pos, c)) = chars.next() {
+        if (c.is_whitespace() || c == '(' || c == ')')
+            && let Some(start) = word.take()
+        {
+            nots += usize::from(&text[start..pos] == "NOT");
+        }
+        match c {
+            '(' => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            }
+            ')' => depth = depth.saturating_sub(1),
+            c if c.is_whitespace() => {}
+            // The parentheses of a phrase are text. A quote inside a word is no phrase.
+            '"' | '\'' if word.is_none() || prev == ':' => {
+                word = None;
+                while let Some((_, next)) = chars.next() {
+                    match next {
+                        '\\' => {
+                            chars.next();
+                        }
+                        next if next == c => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                word.get_or_insert(pos);
+                if c == '\\' {
+                    chars.next();
+                }
+            }
+        }
+        prev = c;
+    }
+    (max_depth, nots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_search_query_nesting() {
+        let cases = [
+            ("", (0, 0)),
+            ("fox", (0, 0)),
+            ("title:fox AND (body:dog OR body:cat)", (1, 0)),
+            ("(a) (b) (c)", (1, 0)),
+            ("((a) (b))", (2, 0)),
+            ("title:(a (b c))^2 body:(d)", (2, 0)),
+            ("NOT NOT NOT a", (0, 3)),
+            ("NOT a AND NOT b", (0, 2)),
+            ("(NOT (a)) NOT(b)", (2, 2)),
+            ("NOTE a NOT:b", (0, 0)),
+            // Phrases and escapes.
+            ("\"((((\"", (0, 0)),
+            ("'((((' (a)", (1, 0)),
+            ("title:\"a (((b\" (c)", (1, 0)),
+            ("\"a \\\" ((( NOT b\"", (0, 0)),
+            ("\\(\\(\\(a", (0, 0)),
+            // A quote inside a word is no phrase.
+            ("a\"((", (2, 0)),
+            // Unbalanced groups.
+            ("(((", (3, 0)),
+            (")))(", (1, 0)),
+        ];
+        for (text, nesting) in cases {
+            assert_eq!(search_query_nesting(text), nesting, "{text}");
+        }
+    }
+
+    #[test]
+    fn test_search_query_nesting_of_long_text() {
+        assert_eq!(search_query_nesting(&"(".repeat(1000)), (1000, 0));
+        assert_eq!(
+            search_query_nesting(&format!("{}a", "NOT ".repeat(1000))),
+            (0, 1000)
+        );
+        // Groups side by side are not nested.
+        assert_eq!(search_query_nesting(&"(fox)".repeat(1000)), (1, 0));
+    }
 }
