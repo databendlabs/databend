@@ -295,13 +295,6 @@ struct CoreOrderByExpr {
     pub(super) nulls_first: Option<bool>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct StageLocationParam {
-    pub param_name: String,
-    pub relative_path: String,
-    pub stage_info: StageInfo,
-}
-
 #[derive(Clone, Copy)]
 pub enum NamespaceFunction {
     CurrentCatalog,
@@ -540,7 +533,7 @@ pub trait TypeCheckAdapter: Clone + Sized {
         Err(missing_type_check_adapter_dependency("sequence resolver"))
     }
 
-    fn resolve_read_file_stage_info(&self, _span: Span, _stage_name: &str) -> Result<StageInfo> {
+    fn resolve_stage_file_info(&self, _span: Span, _stage_name: &str) -> Result<StageInfo> {
         Err(missing_type_check_adapter_dependency("stage resolver"))
     }
 
