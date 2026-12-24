@@ -53,6 +53,7 @@ use databend_common_sql::Metadata;
 use databend_common_sql::Planner;
 use databend_common_sql::binder::MutationType;
 use databend_common_sql::plans::AlterSharePlanAction;
+use databend_common_sql::plans::AlterStageActionPlan;
 use databend_common_sql::plans::CreateStreamPlan;
 use databend_common_sql::plans::InsertInputSource;
 use databend_common_sql::plans::MaintenanceTarget;
@@ -2525,6 +2526,16 @@ impl AccessChecker for PrivilegeAccess {
                         if enable_experimental_rbac_check {
                             for privilege in [UserPrivilegeType::Read, UserPrivilegeType::Write] {
                                 self.validate_stage_access(&stage, privilege).await?;
+                            }
+                            // Moving a stage to another location is like creating one, which
+                            // requires SUPER: READ and WRITE only grant the current location.
+                            let changes_location = matches!(
+                                &plan.action,
+                                AlterStageActionPlan::Set(set) if set.storage_params.is_some()
+                            );
+                            if changes_location {
+                                self.validate_access(&GrantObject::Stage(stage.stage_name.clone()), UserPrivilegeType::Super, false, false)
+                                    .await?;
                             }
                         } else {
                             self.access_system_history(None, None, Some(&stage.stage_name), UserPrivilegeType::Write)?;

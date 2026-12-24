@@ -994,6 +994,10 @@ impl Binder {
             GlobalConfig::instance().storage.allow_insecure,
         )?;
 
+        if uri_location.is_some() {
+            stage_resolver.ensure_inline_location_allowed().await?;
+        }
+
         let fuse_database = if engine == Engine::Fuse {
             Some(
                 catalog
@@ -1479,13 +1483,15 @@ impl Binder {
 
         let mut uri = stmt.uri_location.clone();
         uri.path = root;
-        let sp = StageResolver::from_table_context(
+        let stage_resolver = StageResolver::from_table_context(
             self.ctx.clone(),
             UserApiProvider::instance(),
             GlobalConfig::instance().storage.allow_insecure,
-        )?
-        .resolve_storage_params_from_uri(&mut uri, "when ATTACH TABLE")
-        .await?;
+        )?;
+        stage_resolver.ensure_inline_location_allowed().await?;
+        let sp = stage_resolver
+            .resolve_storage_params_from_uri(&mut uri, "when ATTACH TABLE")
+            .await?;
 
         // create a temporary op to check if params is correct
         let op = init_operator_with_policy_scope(&sp, EndpointPolicyScope::External)?;

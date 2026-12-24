@@ -108,11 +108,17 @@ pub fn init_stage_operator(stage_info: &StageInfo) -> Result<Operator> {
                 _ => {}
             }
         }
-        // Stored stages may predate the check at CREATE/ALTER STAGE. The
-        // history log stage is built from server config and is exempt.
-        let allow_insecure =
-            StorageSecurityRegistry::allow_insecure() || is_history_log_stage(stage_info);
-        ensure_secure_storage_params(&storage, allow_insecure)?;
+        // Stored stages may predate the checks at CREATE/ALTER STAGE or the
+        // current policy. The history log stage is built from server config
+        // and is exempt.
+        let is_history_log = is_history_log_stage(stage_info);
+        ensure_secure_storage_params(
+            &storage,
+            StorageSecurityRegistry::allow_insecure() || is_history_log,
+        )?;
+        if !is_history_log {
+            StorageSecurityRegistry::ensure_scheme_allowed(&storage)?;
+        }
 
         Ok(init_operator_with_policy_scope(
             &storage,

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod disk_cache;
+mod external_storage_policy;
 mod meta_service_caches;
 mod python_udf;
 mod query_settings;

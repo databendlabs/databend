@@ -146,6 +146,8 @@ impl Interpreter for AlterDatabaseInterpreter {
                     connection.storage_params,
                 )?;
 
+                databend_common_sql::binder::ensure_inline_location_allowed(self.ctx.as_ref())
+                    .await?;
                 let storage_params = databend_common_sql::binder::parse_storage_params_from_uri(
                     &mut uri_location,
                     "when setting database DEFAULT_STORAGE_PATH",
@@ -155,7 +157,11 @@ impl Interpreter for AlterDatabaseInterpreter {
                 )
                 .await
                 .map_err(|e| {
-                    if e.code() == databend_common_exception::ErrorCode::STORAGE_INSECURE {
+                    if matches!(
+                        e.code(),
+                        databend_common_exception::ErrorCode::STORAGE_INSECURE
+                            | databend_common_exception::ErrorCode::STORAGE_UNSUPPORTED
+                    ) {
                         return e;
                     }
                     databend_common_exception::ErrorCode::BadArguments(format!(
