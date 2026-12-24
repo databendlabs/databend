@@ -30,9 +30,12 @@ do
 done
 
 echo "---- check files are purged;"
-## list stage has metacache, so we just we aws client to ensure the data are purged
-aws --endpoint-url ${STORAGE_S3_ENDPOINT_URL} s3 ls s3://testbucket/admin/stage/internal/s1/ | grep -o sample.csv  | wc -l | sed 's/ //g'
-aws --endpoint-url ${STORAGE_S3_ENDPOINT_URL} s3 ls s3://testbucket/admin/stage/user/root/ | grep -o sample.csv  | wc -l | sed 's/ //g'
+# LIST may be cached, so check the uploaded file in S3. CREATE STAGE
+# also creates a directory marker, which COPY INTO ... PURGE should retain.
+for STAGE in "s1" "~"; do
+	prefix=$(stage_s3_prefix "@$STAGE" -uroot) || exit 1
+	count_s3_objects "${prefix}sample.csv" || exit 1
+done
 
 echo "drop table if exists iti" | bendsql_connect_root
 echo "drop stage if exists s1" | bendsql_connect_root

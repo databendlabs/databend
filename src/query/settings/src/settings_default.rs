@@ -1626,6 +1626,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_stage_instance_id", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Stage instance ID rollout level: 0 uses legacy paths; 1 enables isolated roots for new user stages. Enable only after all warehouses sharing user metadata have upgraded. Do not reset or unset: it would reuse legacy roots for new users and cannot restore compatibility with older readers.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Global,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("network_policy", DefaultSettingValue {
                     value: UserSettingValue::String("".to_owned()),
                     desc: "Network policy for all users in the tenant",

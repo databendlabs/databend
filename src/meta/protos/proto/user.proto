@@ -185,6 +185,7 @@ message UserInfo {
   optional string created_on = 11;
   // The time user update.
   optional string update_on = 12;
+  optional uint64 stage_id = 13;
 }
 
 message UserIdentity {

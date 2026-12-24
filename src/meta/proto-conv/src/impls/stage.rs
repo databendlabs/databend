@@ -31,6 +31,7 @@ use crate::ToProtoOptionExt;
 use crate::VER;
 use crate::convert_field;
 use crate::reader_check_msg;
+use crate::util::USER_STAGE_ID_VER;
 
 impl FromToProto for mt::principal::StageParams {
     type PB = pb::stage_info::StageParams;
@@ -168,6 +169,7 @@ impl FromToProto for mt::principal::StageInfo {
         };
         Ok(mt::principal::StageInfo {
             stage_name: p.stage_name.clone(),
+            stage_id: p.stage_id,
             stage_type: mt::principal::StageType::from_pb_enum(
                 FromPrimitive::from_i32(p.stage_type).ok_or_else(|| {
                     Incompatible::new(format!("invalid StageType: {}", p.stage_type))
@@ -196,7 +198,12 @@ impl FromToProto for mt::principal::StageInfo {
     fn to_pb(&self) -> pb::StageInfo {
         pb::StageInfo {
             ver: VER,
-            min_reader_ver: MIN_READER_VER,
+            min_reader_ver: if self.stage_id.is_some() {
+                USER_STAGE_ID_VER
+            } else {
+                MIN_READER_VER
+            },
+            stage_id: self.stage_id,
             stage_name: self.stage_name.clone(),
             stage_type: mt::principal::StageType::to_pb_enum(&self.stage_type) as i32,
             stage_params: Some(mt::principal::StageParams::to_pb(&self.stage_params)),

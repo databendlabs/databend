@@ -19,6 +19,7 @@ use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_store::MetaStore;
+use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::MetaError;
 use databend_meta_runtime::DatabendRuntime;
 
@@ -64,13 +65,29 @@ mod add {
         let meta_store = MetaStore::new_local_testing::<DatabendRuntime>().await;
         let user_mgr = UserMgr::create(Arc::new(meta_store), &Tenant::new_literal("tenant1"));
 
-        // First creation should succeed
-        let res = user_mgr.create_user(user_info.clone(), false).await?;
-        assert!(res.is_ok());
+        assert_eq!(
+            None,
+            user_mgr
+                .create_user(user_info.clone(), true)
+                .await?
+                .unwrap()
+        );
 
-        // create_user with overriding=true should succeed even if user exists
-        let res = user_mgr.create_user(user_info.clone(), true).await?;
-        assert!(res.is_ok());
+        let mut replacement = user_info.clone();
+        replacement.stage_id = Some(42);
+        let previous = user_mgr
+            .create_user(replacement.clone(), true)
+            .await?
+            .unwrap();
+        assert_eq!(Some(user_info), previous);
+        assert_eq!(
+            replacement,
+            user_mgr
+                .get_user(&replacement.identity())
+                .await?
+                .unwrap()
+                .data
+        );
 
         Ok(())
     }
@@ -201,6 +218,26 @@ mod drop {
         let res = user_mgr.get_user(&user_info.identity()).await?;
         assert!(res.is_none());
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_drop_user_with_stale_seq_keeps_replacement() -> Result<(), MetaError> {
+        let user_info = UserInfo::new("test_drop_user_stale", "%", default_test_auth_info());
+        let user = user_info.identity();
+        let meta_store = MetaStore::new_local_testing::<DatabendRuntime>().await;
+        let user_mgr = UserMgr::create(Arc::new(meta_store), &Tenant::new_literal("tenant1"));
+
+        user_mgr
+            .create_user(user_info.clone(), false)
+            .await?
+            .unwrap();
+        let old_seq = MatchSeq::Exact(user_mgr.get_user(&user).await?.unwrap().seq);
+        assert!(user_mgr.drop_user_with_seq(&user, old_seq).await?);
+        user_mgr.create_user(user_info, false).await?.unwrap();
+
+        assert!(!user_mgr.drop_user_with_seq(&user, old_seq).await?);
+        assert!(user_mgr.get_user(&user).await?.is_some());
         Ok(())
     }
 

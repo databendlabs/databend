@@ -90,6 +90,18 @@ impl UserMgr {
         Ok(Some(user))
     }
 
+    /// Delete only the user record matching `seq`. A caller that performed cleanup before
+    /// deleting metadata must not delete a replacement user if the record changed meanwhile.
+    pub async fn drop_user_with_seq(
+        &self,
+        user: &UserIdentity,
+        seq: MatchSeq,
+    ) -> Result<bool, MetaError> {
+        let req = UpsertPB::delete(self.user_ident(user)).with(seq);
+        let res = self.kv_api.upsert_pb(&req).await?;
+        Ok(res.is_changed())
+    }
+
     fn user_ident(&self, user: &UserIdentity) -> TenantUserIdent {
         TenantUserIdent::new_user_host(self.tenant.clone(), &user.username, &user.hostname)
     }
@@ -116,7 +128,8 @@ impl UserApi for UserMgr {
         &self,
         user_info: UserInfo,
         overriding: bool,
-    ) -> Result<Result<(), ExistError<UserIdentResource, UserIdentity>>, MetaError> {
+    ) -> Result<Result<Option<UserInfo>, ExistError<UserIdentResource, UserIdentity>>, MetaError>
+    {
         let ident = TenantUserIdent::new_user_host(
             self.tenant.clone(),
             &user_info.name,
@@ -136,7 +149,7 @@ impl UserApi for UserMgr {
             return Ok(Err(ident.exist_error(func_name!())));
         }
 
-        Ok(Ok(()))
+        Ok(Ok(res.prev.map(|prev| prev.data)))
     }
 
     #[async_backtrace::framed]
@@ -217,13 +230,10 @@ impl UserApi for UserMgr {
         &self,
         user: &UserIdentity,
     ) -> Result<Result<(), UnknownError<UserIdentResource, UserIdentity>>, MetaError> {
-        let ident = self.user_ident(user);
-        let req = UpsertPB::delete(ident.clone());
-        let res = self.kv_api.upsert_pb(&req).await?;
-
-        match res.prev {
-            Some(_) => Ok(Ok(())),
-            None => Ok(Err(ident.unknown_error(func_name!()))),
+        if self.drop_user_with_seq(user, MatchSeq::GE(1)).await? {
+            Ok(Ok(()))
+        } else {
+            Ok(Err(self.user_ident(user).unknown_error(func_name!())))
         }
     }
 }

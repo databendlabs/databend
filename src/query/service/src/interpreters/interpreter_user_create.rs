@@ -29,6 +29,7 @@ use databend_meta_client::types::MatchSeq;
 use log::debug;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::purge_replaced_user_stage;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextQueryIdentity;
@@ -97,6 +98,7 @@ impl Interpreter for CreateUserInterpreter {
 
                 created_on: now,
                 update_on: now,
+                stage_id: None,
             };
             if let Some(role) = user_info.option.default_role() {
                 user_mgr.get_role(&tenant, role.clone()).await?;
@@ -104,9 +106,10 @@ impl Interpreter for CreateUserInterpreter {
                     user_info.grants.grant_role(role.clone());
                 }
             }
-            user_mgr
+            let previous = user_mgr
                 .create_user(&tenant, user_info, &plan.create_option)
                 .await?;
+            purge_replaced_user_stage(async { Ok(self.ctx.clone()) }, &tenant, previous).await;
 
             Ok(PipelineBuildResult::create())
         })
