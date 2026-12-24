@@ -133,6 +133,8 @@ pub struct ScriptClient {
     pub(crate) ctx: Arc<QueryContext>,
     // A task has no outer query in the query history, so each statement is logged as one.
     pub(crate) log_statements: bool,
+    /// The dialect the script was parsed in.
+    pub(crate) dialect: Dialect,
 }
 
 impl ScriptClient {
@@ -190,18 +192,33 @@ impl Client for ScriptClient {
             ctx.attach_lineage_origin(Self::nested_lineage_origin(&self.ctx));
         }
 
-        let names = names
-            .into_iter()
-            .map(|name| ScriptVarRef {
-                table: name.table,
-                column: name.column,
-                value: name.value,
-            })
-            .collect();
-        let mut planner =
-            Planner::new(ctx.clone()).with_definition_scope(DefinitionScope::script(names));
+        let mut planner = Planner::new(ctx.clone());
         let query = stmt.to_string();
-        let extras = planner.prepare_stmt(stmt.clone())?;
+        // Only bare-name references need the AST; other statements are reparsed in the current
+        // dialect, which a statement before them may have changed.
+        let extras = if names.is_empty() {
+            planner.parse_sql(&query)?
+        } else if ctx.get_settings().get_sql_dialect()? == self.dialect {
+            let names = names
+                .into_iter()
+                .map(|name| ScriptVarRef {
+                    table: name.table,
+                    column: name.column,
+                    value: name.value,
+                })
+                .collect();
+            planner = planner.with_definition_scope(DefinitionScope::script(names));
+            planner.prepare_stmt(stmt.clone())?
+        } else {
+            let name = &names[0];
+            let name = match &name.table {
+                Some(table) => format!("{table}.{}", name.column),
+                None => name.column.clone(),
+            };
+            return Err(ErrorCode::ScriptSemanticError(format!(
+                "`{name}` cannot be read by its bare name after `sql_dialect` changes; use a `:var` reference"
+            )));
+        };
         auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
         let plan = planner.plan_stmt(&extras.statement, false).await?;
         if lineage_enabled() {

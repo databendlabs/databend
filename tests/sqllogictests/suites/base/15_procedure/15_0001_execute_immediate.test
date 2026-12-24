@@ -1010,6 +1010,34 @@ $$;
 statement ok
 DROP FUNCTION f_script_js_inc;
 
+# A statement reads the dialect set before it.
+query T
+EXECUTE IMMEDIATE $$
+BEGIN
+    SET sql_dialect = 'Hive';
+    LET y := (SELECT "x" FROM (SELECT 1 AS x));
+    RETURN y;
+END;
+$$;
+----
+x
+
+statement ok
+UNSET sql_dialect
+
+statement error `v` cannot be read by its bare name after `sql_dialect` changes
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET v := 1;
+    SET sql_dialect = 'Hive';
+    LET y := (SELECT v FROM (SELECT 1 AS a));
+    RETURN y;
+END;
+$$;
+
+statement ok
+UNSET sql_dialect
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$
