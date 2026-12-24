@@ -26,6 +26,7 @@ use smallvec::smallvec;
 
 use super::CoreExprArena;
 use super::CoreExprId;
+use super::core_expr::is_script_var_ref;
 use super::scalar_rewrite::binary_op_core_function;
 use super::scalar_rewrite::like_op_core_function;
 
@@ -68,7 +69,12 @@ impl<'a> CoreExprArena<'a> {
                 {
                     self.lower_like_expr(op, span, left, right, like_str, escape.as_ref())
                 } else {
-                    self.lower_like_escape_expr(span, "like", left, right, escape.as_ref())
+                    let like =
+                        self.lower_like_escape_expr(span, "like", left, right, escape.as_ref())?;
+                    if is_script_var_ref(right) {
+                        self.script_var_ref_calls.push(like);
+                    }
+                    Ok(like)
                 }
             }
             BinaryOperator::LikeAny(escape) => {
@@ -141,48 +147,42 @@ impl<'a> CoreExprArena<'a> {
         like_str: &str,
         escape: Option<&String>,
     ) -> Result<CoreExprId> {
-        let new_like_str = match escape.as_ref() {
-            Some(escape_literal) => {
-                let mut chars = escape_literal.chars();
-                let Some(escape_char) = chars.next() else {
-                    return self.lower_like_escape_expr(span, "like", left, right, escape);
-                };
-
-                if chars.next().is_some() {
-                    return self.lower_like_escape_expr(span, "like", left, right, escape);
-                }
-
-                Cow::Owned(convert_escape_pattern(like_str, escape_char))
-            }
-            None => Cow::Borrowed(like_str),
+        let kind = like_pattern_kind(like_str, escape.map(String::as_str));
+        if matches!(kind, LikePatternKind::Other) {
+            let name =
+                like_op_core_function(op).expect("LIKE operator should have a core function");
+            return self.lower_like_escape_expr(span, name, left, right, escape);
+        }
+        let left_first = self.lower_ast_expr(left)?;
+        let left_second = match kind {
+            LikePatternKind::PrefixRange(..) => self.lower_ast_expr(left)?,
+            _ => left_first,
         };
+        Ok(self.like_pattern(span, kind, left_first, left_second))
+    }
 
-        match classify_like_pattern(&new_like_str) {
-            LikePatternKind::Percent => {
-                let left = self.lower_ast_expr(left)?;
-                Ok(self.call(span, "is_not_null", smallvec![left]))
-            }
+    /// `left LIKE pattern` for a pattern of a special kind.
+    pub(super) fn like_pattern(
+        &mut self,
+        span: Span,
+        kind: LikePatternKind,
+        left_first: CoreExprId,
+        left_second: CoreExprId,
+    ) -> CoreExprId {
+        match kind {
+            LikePatternKind::Percent => self.call(span, "is_not_null", smallvec![left_first]),
             LikePatternKind::Const(literal) => {
-                let left = self.lower_ast_expr(left)?;
                 let right = self.literal(None, Literal::String(literal));
-                Ok(self.call(span, "eq", smallvec![left, right]))
+                self.call(span, "eq", smallvec![left_first, right])
             }
             LikePatternKind::PrefixRange(prefix, prefix_plus) => {
-                let left_gte = self.lower_ast_expr(left)?;
                 let prefix = self.literal(None, Literal::String(prefix));
-                let gte = self.call(span, "gte", smallvec![left_gte, prefix]);
-
-                let left_lt = self.lower_ast_expr(left)?;
+                let gte = self.call(span, "gte", smallvec![left_first, prefix]);
                 let prefix_plus = self.literal(None, Literal::String(prefix_plus));
-                let lt = self.call(span, "lt", smallvec![left_lt, prefix_plus]);
-
-                Ok(self.call(span, "and", smallvec![gte, lt]))
+                let lt = self.call(span, "lt", smallvec![left_second, prefix_plus]);
+                self.call(span, "and", smallvec![gte, lt])
             }
-            LikePatternKind::Other => {
-                let name =
-                    like_op_core_function(op).expect("LIKE operator should have a core function");
-                self.lower_like_escape_expr(span, name, left, right, escape)
-            }
+            LikePatternKind::Other => unreachable!("a LIKE pattern of no other kind"),
         }
     }
 
@@ -202,7 +202,22 @@ impl<'a> CoreExprArena<'a> {
     }
 }
 
-enum LikePatternKind {
+/// What the LIKE pattern `like_str` with `escape` lowers to.
+pub(super) fn like_pattern_kind(like_str: &str, escape: Option<&str>) -> LikePatternKind {
+    let like_str = match escape {
+        Some(escape) => {
+            let mut chars = escape.chars();
+            let (Some(escape_char), None) = (chars.next(), chars.next()) else {
+                return LikePatternKind::Other;
+            };
+            Cow::Owned(convert_escape_pattern(like_str, escape_char))
+        }
+        None => Cow::Borrowed(like_str),
+    };
+    classify_like_pattern(&like_str)
+}
+
+pub(super) enum LikePatternKind {
     Percent,
     Const(String),
     PrefixRange(String, String),

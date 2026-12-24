@@ -35,13 +35,13 @@ set segment_zone_map_full_segment_threshold = 0;
 
 # The stage lists the table's storage root; clear what an earlier run left there.
 statement ok
-create or replace stage stage_zm url = 'fs:///tmp/vacuum2_zm/';
+create or replace stage stage_zm url = 's3://testbucket/vacuum2_zm/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
 remove @stage_zm;
 
 statement ok
-create or replace table t (c int) 'fs:///tmp/vacuum2_zm/' cluster by (c) block_per_segment = 1;
+create or replace table t (c int) 's3://testbucket/vacuum2_zm/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') cluster by (c) block_per_segment = 1;
 
 # Every recluster round refreshes the zone map: three files, each snapshot
 # after a refresh points at a newer one. Two overlapping inserts give each

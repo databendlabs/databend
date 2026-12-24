@@ -48,6 +48,7 @@ use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::StreamColumn;
 use databend_common_catalog::query_kind::QueryKind;
 use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
@@ -67,16 +68,22 @@ use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BLOCK_NAME_COLUMN_ID;
+use databend_common_expression::CHANGE_ROW_ID_COLUMN_ID;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
+use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
+use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
+use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::ROW_ID_COLUMN_ID;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::VECTOR_SCORE_COLUMN_ID;
 use databend_common_expression::resolve_type_name;
 use databend_common_expression::types::NumberDataType;
 use databend_common_io::prelude::InputFormatSettings;
@@ -95,6 +102,7 @@ use databend_common_settings::Settings;
 use databend_common_sql::Metadata;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Planner;
+use databend_common_sql::binder::STREAM_COLUMN_FACTORY;
 use databend_common_sql::normalize_identifier;
 use databend_common_sql::optimize;
 use databend_common_sql::optimizer::OptimizerContext;
@@ -124,6 +132,7 @@ use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::ChangeType;
+use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING;
 
 use crate::ReplayInput;
 use crate::ReplayRowAccessPolicy;
@@ -271,6 +280,34 @@ impl DummyCatalog {
         }
     }
 
+    fn add_table_index(&self, req: CreateTableIndexReq) -> Result<()> {
+        let mut tables = self.tables.write().unwrap();
+        for table in tables.values_mut() {
+            if table.get_id() == req.table_id
+                && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+            {
+                let mut fake = fake.clone();
+                fake.table_info.meta.indexes.insert(
+                    req.name.clone(),
+                    databend_common_meta_app::schema::TableIndex {
+                        name: req.name,
+                        version: "v1".to_string(),
+                        index_type: req.index_type,
+                        column_ids: req.column_ids,
+                        sync_creation: req.sync_creation,
+                        options: req.options,
+                    },
+                );
+                *table = Arc::new(fake);
+                return Ok(());
+            }
+        }
+        Err(ErrorCode::UnknownTableId(format!(
+            "Unknown table id {}",
+            req.table_id
+        )))
+    }
+
     fn clear_tables(&self) {
         self.tables.write().unwrap().clear();
     }
@@ -355,9 +392,39 @@ impl Table for FakeTable {
         }
     }
 
-    // for test MERGE INTO
+    // for test MERGE INTO, DELETE with `_block_name`, and Fuse search/vector internal columns
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
         column_id == ROW_ID_COLUMN_ID
+            || column_id == BLOCK_NAME_COLUMN_ID
+            || (self.support_index()
+                && column_id >= VECTOR_SCORE_COLUMN_ID
+                && column_id != CHANGE_ROW_ID_COLUMN_ID)
+    }
+
+    fn support_index(&self) -> bool {
+        self.table_info.engine().eq_ignore_ascii_case("FUSE")
+    }
+
+    fn change_tracking_enabled(&self) -> bool {
+        self.table_info
+            .meta
+            .options
+            .get(OPT_KEY_CHANGE_TRACKING)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    }
+
+    fn stream_columns(&self) -> Vec<StreamColumn> {
+        if !self.change_tracking_enabled() {
+            return vec![];
+        }
+        [
+            ORIGIN_VERSION_COL_NAME,
+            ORIGIN_BLOCK_ID_COL_NAME,
+            ORIGIN_BLOCK_ROW_NUM_COL_NAME,
+        ]
+        .into_iter()
+        .map(|name| STREAM_COLUMN_FACTORY.get_stream_column(name).unwrap())
+        .collect()
     }
 
     fn support_column_projection(&self) -> bool {
@@ -596,8 +663,8 @@ impl Catalog for DummyCatalog {
         unsupported("catalog::set_table_row_access_policy")
     }
 
-    async fn create_table_index(&self, _req: CreateTableIndexReq) -> Result<()> {
-        unsupported("catalog::create_table_index")
+    async fn create_table_index(&self, req: CreateTableIndexReq) -> Result<()> {
+        self.add_table_index(req)
     }
 
     async fn drop_table_index(&self, _req: DropTableIndexReq) -> Result<()> {
@@ -926,7 +993,6 @@ impl LiteTableContext {
                     .await
                     .map_err(|err| ErrorCode::Internal(err.to_string()))?,
                 default_catalog: default_catalog_dyn,
-                external_catalogs: HashMap::<String, Arc<dyn Catalog>>::new(),
                 catalog_creators: HashMap::<CatalogType, Arc<dyn CatalogCreator>>::new(),
                 catalog_caches: Default::default(),
             });
@@ -1307,7 +1373,9 @@ impl LiteTableContext {
         let extras = planner.parse_sql(sql)?;
 
         match &extras.statement {
-            Statement::CreateTable(_) => self.register_table_sql(sql).await,
+            Statement::CreateTable(_) | Statement::CreateTableIndex(_) => {
+                self.register_table_sql(sql).await
+            }
             Statement::CreateUDF(_) => {
                 let metadata = Metadata::default_ref();
                 let name_resolution_ctx =
@@ -1485,6 +1553,36 @@ impl LiteTableContext {
                 }
                 Ok(())
             }
+            Statement::CreateTableIndex(_) => {
+                let plan = self.bind_sql(sql).await?;
+                let Plan::CreateTableIndex(p) = plan else {
+                    unreachable!("create index statement must bind to CreateTableIndexPlan");
+                };
+                let index_type = match p.index_type {
+                    databend_common_ast::ast::TableIndexType::Inverted => {
+                        databend_common_meta_app::schema::TableIndexType::Inverted
+                    }
+                    databend_common_ast::ast::TableIndexType::Ngram => {
+                        databend_common_meta_app::schema::TableIndexType::Ngram
+                    }
+                    databend_common_ast::ast::TableIndexType::Vector => {
+                        databend_common_meta_app::schema::TableIndexType::Vector
+                    }
+                    databend_common_ast::ast::TableIndexType::Spatial => {
+                        databend_common_meta_app::schema::TableIndexType::Spatial
+                    }
+                };
+                self.default_catalog.add_table_index(CreateTableIndexReq {
+                    create_option: p.create_option,
+                    index_type,
+                    tenant: self.tenant.clone(),
+                    table_id: p.table_id,
+                    name: p.index_name,
+                    column_ids: p.column_ids,
+                    sync_creation: p.sync_creation,
+                    options: p.index_options,
+                })
+            }
             _ => unsupported("lite sql harness table registration from non-DDL SQL"),
         }
     }
@@ -1573,7 +1671,10 @@ impl TableContextSession for LiteTableContext {
 
 impl TableContextSettings for LiteTableContext {
     fn get_function_context(&self) -> Result<FunctionContext> {
+        let settings = self.get_settings();
         Ok(FunctionContext {
+            parse_datetime_ignore_remainder: settings.get_parse_datetime_ignore_remainder()?,
+            date_format_style: settings.get_date_format_style()?,
             query_specific_values: self.query_specific_values.clone(),
             ..Default::default()
         })

@@ -21,9 +21,11 @@ use databend_common_sql::plans::DropStreamPlan;
 
 use crate::ee_features::get_stream_handler;
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::revoke_table_ownership;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextLicense;
+use crate::sessions::TableContextTableAccess;
 
 pub struct DropStreamInterpreter {
     ctx: Arc<QueryContext>,
@@ -52,8 +54,19 @@ impl Interpreter for DropStreamInterpreter {
             LicenseManagerSwitch::instance()
                 .check_enterprise_enabled(self.ctx.get_license_key(), Feature::Stream)?;
 
-            let handler = get_stream_handler();
-            let _ = handler.do_drop_stream(self.ctx.clone(), &self.plan).await?;
+            let plan = &self.plan;
+            if let Some(stream) = get_stream_handler()
+                .do_drop_stream(self.ctx.clone(), plan)
+                .await?
+            {
+                revoke_table_ownership(
+                    &self.ctx.get_tenant(),
+                    &plan.catalog,
+                    stream.db_id,
+                    stream.table_id,
+                )
+                .await?;
+            }
 
             Ok(PipelineBuildResult::create())
         })

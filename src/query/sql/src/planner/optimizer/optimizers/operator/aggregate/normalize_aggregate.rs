@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_exception::Result;
@@ -45,9 +44,6 @@ impl RuleNormalizeAggregateOptimizer {
 
     /// Returns `None` if the aggregate is already normalized.
     fn normalize_aggregate(&self, aggregate: &Aggregate, s_expr: &SExpr) -> Result<Option<SExpr>> {
-        if let Some(rewritten) = self.rewrite_distinct_count(aggregate, s_expr)? {
-            return Ok(Some(rewritten));
-        }
         let mut work_expr = None;
         let mut alias_functions_index = vec![];
         let mut new_aggregate_functions = Vec::with_capacity(aggregate.aggregate_functions.len());
@@ -231,95 +227,6 @@ impl RuleNormalizeAggregateOptimizer {
         }
 
         Ok(Some(new_aggregate))
-    }
-
-    // Rewrite `count(distinct a, b, ..)` to `count(*)` over an inner `GROUP BY`
-    // that deduplicates the distinct arguments.
-    fn rewrite_distinct_count(
-        &self,
-        aggregate: &Aggregate,
-        s_expr: &SExpr,
-    ) -> Result<Option<SExpr>> {
-        if aggregate.grouping_sets.is_some()
-            || aggregate.aggregate_functions.len() != 1
-            || s_expr.arity() != 1
-            || !aggregate.group_items.is_empty()
-        {
-            return Ok(None);
-        }
-
-        let agg_item = &aggregate.aggregate_functions[0];
-        let ScalarExpr::AggregateFunction(function) = &agg_item.scalar else {
-            return Ok(None);
-        };
-
-        let is_distinct_count = (function.func_name == "count" && function.distinct)
-            || function.func_name == "count_distinct";
-        if !is_distinct_count || function.args.len() <= 1 {
-            return Ok(None);
-        }
-
-        // Skip rewrite when any argument is nullable or Null, to preserve NULL-skipping semantics.
-        if function
-            .args
-            .iter()
-            .any(|expr| expr.data_type().is_nullable_or_null())
-        {
-            return Ok(None);
-        }
-
-        let mut new_group_items = aggregate.group_items.clone();
-        let mut seen = HashSet::with_capacity(new_group_items.len() + function.args.len());
-        for item in &new_group_items {
-            seen.insert(item.index);
-        }
-
-        for arg in &function.args {
-            let ScalarExpr::BoundColumnRef(column) = arg else {
-                return Ok(None);
-            };
-            if seen.insert(column.column.index) {
-                new_group_items.push(ScalarItem {
-                    index: column.column.index,
-                    scalar: arg.clone(),
-                });
-            }
-        }
-
-        let inner_aggregate = Aggregate {
-            adaptive_topk_count: None,
-            group_items: new_group_items,
-            aggregate_functions: vec![],
-            from_distinct: aggregate.from_distinct,
-            rank_limit: None,
-            grouping_sets: None,
-        };
-
-        let mut new_function = function.clone();
-        new_function.func_name = "count".to_string();
-        new_function.distinct = false;
-        new_function.args = vec![];
-        new_function.sort_descs = vec![];
-
-        let outer_aggregate = Aggregate {
-            adaptive_topk_count: None,
-            group_items: aggregate.group_items.clone(),
-            aggregate_functions: vec![ScalarItem {
-                index: agg_item.index,
-                scalar: ScalarExpr::AggregateFunction(new_function),
-            }],
-            from_distinct: aggregate.from_distinct,
-            rank_limit: aggregate.rank_limit.clone(),
-            grouping_sets: aggregate.grouping_sets.clone(),
-        };
-
-        Ok(Some(SExpr::create_unary(
-            Arc::new(outer_aggregate.into()),
-            Arc::new(SExpr::create_unary(
-                Arc::new(inner_aggregate.into()),
-                s_expr.unary_child_arc(),
-            )),
-        )))
     }
 }
 

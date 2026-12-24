@@ -989,6 +989,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_maintenance_ttl", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Apply the table TTL during manual and automatic COMPACT and RECLUSTER. Does not affect MATERIALIZE TTL.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",
@@ -1099,7 +1106,7 @@ impl DefaultSettings {
                 }),
                 ("compact_max_block_selection", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1000),
-                    desc: "Limits the maximum number of imperfect blocks that can be selected during a compact operation.",
+                    desc: "Sets the imperfect block budget for compaction. Each segment dropped by TTL costs at least one block.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(2..=u64::MAX)),
@@ -1869,11 +1876,8 @@ impl DefaultSettings {
     fn storage_io_requests(num_cpus: u64) -> u64 {
         match GlobalConfig::try_get_instance() {
             None => std::cmp::min(num_cpus, 64),
-            Some(conf) => match conf.storage.params.is_fs() {
-                true => 48,
-                // This value is chosen based on the performance test of pruning phase on cloud platform.
-                false => 64,
-            },
+            // This value is chosen based on the performance test of pruning phase on cloud platform.
+            Some(_) => 64,
         }
     }
 
@@ -1892,21 +1896,6 @@ impl DefaultSettings {
             None => num_cpus::get() as u64,
             Some(conf) => {
                 let mut num_cpus = num_cpus::get() as u64;
-
-                if conf.storage.params.is_fs()
-                    && let Ok(n) = std::thread::available_parallelism()
-                {
-                    num_cpus = n.get() as u64;
-
-                    // Most of x86_64 CPUs have 2-way Hyper-Threading
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        if num_cpus >= 32 {
-                            num_cpus /= 2;
-                        }
-                    }
-                    // Detect CGROUPS ?
-                }
 
                 if conf.query.common.num_cpus != 0 {
                     num_cpus = conf.query.common.num_cpus;

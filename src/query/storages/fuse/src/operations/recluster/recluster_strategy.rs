@@ -25,6 +25,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::DataType;
@@ -75,6 +76,8 @@ pub(crate) struct ReclusterProperties {
     /// Materialized views retain their re-aggregation selection semantics.
     pub(crate) split_sort_tasks: bool,
     pub(crate) prepared_cluster_key_exprs: Vec<PreparedClusterKeyExpr>,
+    /// The session's context, to rebuild cluster stats the way writes compute them.
+    pub(crate) func_ctx: FunctionContext,
     /// Statistics may have a NULL upper bound even for a non-nullable String key.
     pub(crate) scalar_cluster_key_types: Vec<DataType>,
     /// Blocks of the final full pass of a vector RECLUSTER FINAL, which are
@@ -93,6 +96,7 @@ impl ReclusterProperties {
         block_thresholds: BlockThresholds,
         cluster_key_info: ClusterKeyInfo,
         memory_threshold: usize,
+        func_ctx: FunctionContext,
     ) -> Result<(Self, Arc<dyn ReclusterStrategy>)> {
         let (cluster_key_exprs, strategy): (Vec<Expr<usize>>, Arc<dyn ReclusterStrategy>) =
             match cluster_keys {
@@ -135,6 +139,7 @@ impl ReclusterProperties {
             partition_key_id: table.partition_key_id(),
             memory_threshold,
             prepared_cluster_key_exprs,
+            func_ctx,
             scalar_cluster_key_types,
             vector_full_pass: None,
         };
@@ -181,6 +186,7 @@ impl ReclusterProperties {
             partition_key_id: (partition_key_count != 0).then_some(0),
             memory_threshold,
             prepared_cluster_key_exprs,
+            func_ctx: FunctionContext::default(),
             scalar_cluster_key_types,
             vector_full_pass: None,
         };
@@ -254,6 +260,7 @@ pub(crate) trait ReclusterStrategy: Send + Sync {
         }
 
         cluster_stats_from_col_stats(
+            &properties.func_ctx,
             &properties.prepared_cluster_key_exprs,
             col_stats,
             row_count,

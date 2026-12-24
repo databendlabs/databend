@@ -26,6 +26,7 @@ use crate::pipelines::processors::transforms::hash_join::HashJoinProbeState;
 use crate::pipelines::processors::transforms::hash_join::PendingProbe;
 use crate::pipelines::processors::transforms::hash_join::ProbeState;
 use crate::pipelines::processors::transforms::merge_with_constant_row;
+use crate::sessions::TableContextSettings;
 
 /// A cursor over one probe block and the current build round. Build chunks remain
 /// owned by the build state; only a bounded window, never an unbounded
@@ -39,10 +40,11 @@ pub(crate) struct CrossJoinProbe {
     // Shared by every probe row before advancing to the next build window.
     // Only small chunks need gathering; a single-chunk window is a slice.
     window: Option<DataBlock>,
+    max_window_bytes: usize,
 }
 
 impl CrossJoinProbe {
-    fn new(probe: DataBlock, build_rows: usize) -> Self {
+    pub(crate) fn new(probe: DataBlock, build_rows: usize, max_window_bytes: usize) -> Self {
         Self {
             probe,
             build_block_index: 0,
@@ -50,10 +52,11 @@ impl CrossJoinProbe {
             probe_offset: 0,
             remaining_build_rows: build_rows,
             window: None,
+            max_window_bytes,
         }
     }
 
-    fn is_finished(&self, build_blocks: &[DataBlock]) -> bool {
+    pub(crate) fn is_finished(&self, build_blocks: &[DataBlock]) -> bool {
         self.probe.is_empty()
             || (self.window.is_none() && self.build_block_index >= build_blocks.len())
     }
@@ -65,6 +68,22 @@ impl CrossJoinProbe {
             self.build_block_index += 1;
             self.build_row_index = 0;
         }
+    }
+
+    /// Bytes per row without those of other rows: a filtered chunk may share large buffers.
+    fn row_bytes(chunk: &DataBlock) -> usize {
+        let columns = chunk.columns().iter();
+        let bytes: usize = columns
+            .map(|column| column.memory_size_with_options(true))
+            .sum();
+        bytes.div_ceil(chunk.num_rows()).max(1)
+    }
+
+    /// The rows of a chunk that fill a window, by count or by bytes.
+    fn full_window_rows(&self, chunk: &DataBlock, max_block_size: usize) -> usize {
+        max_block_size
+            .min(self.max_window_bytes / Self::row_bytes(chunk))
+            .max(1)
     }
 
     fn skip_empty_chunks(&mut self, build_blocks: &[DataBlock]) -> Result<()> {
@@ -85,11 +104,12 @@ impl CrossJoinProbe {
     ) -> Result<DataBlock> {
         let build = &build_blocks[self.build_block_index];
         let available = build.num_rows() - self.build_row_index;
-        if available >= max_block_size
+        if available >= self.full_window_rows(build, max_block_size).div_ceil(2)
             || available == self.remaining_build_rows
             || u32::try_from(max_block_size).is_err()
         {
-            // A window fits in this chunk. Keep its shared representation,
+            // At least half a window is left in this chunk: a copy costs more than a
+            // short block, above all for wide rows. Keep its shared representation,
             // including a short final window; never gather a single range.
             let count = available.min(max_block_size);
             let block = build
@@ -104,11 +124,15 @@ impl CrossJoinProbe {
         let count = max_block_size.min(self.remaining_build_rows);
         let mut blocks = DataBlockVec::default();
         let mut indices = ChunkIndex::default();
-        while indices.num_rows() < count {
+        let mut bytes = 0;
+        while indices.num_rows() < count && bytes < self.max_window_bytes {
             check_interrupt()?;
             self.skip_empty_chunks(build_blocks)?;
             let build = &build_blocks[self.build_block_index];
-            let rows = (count - indices.num_rows()).min(build.num_rows() - self.build_row_index);
+            let rows = (count - indices.num_rows())
+                .min(build.num_rows() - self.build_row_index)
+                .min(self.full_window_rows(build, max_block_size));
+            bytes += rows * Self::row_bytes(build);
             // Both conversions fit: the window has <= u32::MAX rows and
             // every registered block is a nonempty slice within that window.
             let index = u32::try_from(blocks.block_rows().len()).unwrap();
@@ -192,7 +216,7 @@ impl CrossJoinProbe {
     /// Each call evaluates at most one candidate batch of `max_block_size`
     /// pairs, so even a predicate rejecting every pair returns control to the
     /// processor between batches.
-    fn next(
+    pub(crate) fn next(
         &mut self,
         build_blocks: &[DataBlock],
         build_projection: &BTreeSet<usize>,
@@ -228,7 +252,12 @@ impl HashJoinProbeState {
                 .generation_state
                 .build_num_rows
         };
-        let cursor = CrossJoinProbe::new(input.project(&self.probe_projections), build_rows);
+        let max_window_bytes = self.ctx.get_settings().get_max_block_bytes()? as usize;
+        let cursor = CrossJoinProbe::new(
+            input.project(&self.probe_projections),
+            build_rows,
+            max_window_bytes,
+        );
         self.next_cross_join(cursor, probe_state)
     }
 
@@ -287,7 +316,7 @@ mod tests {
             .map(|values| DataBlock::new_from_columns(vec![Int32Type::from_data(values)]));
         for max_block_size in [1, 3, 7] {
             let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![0, 1, 2])]);
-            let mut cursor = CrossJoinProbe::new(probe, 8);
+            let mut cursor = CrossJoinProbe::new(probe, 8, usize::MAX);
             let mut actual = Vec::new();
             while !cursor.is_finished(&build) {
                 if let Some(block) =
@@ -333,7 +362,7 @@ mod tests {
         )])];
         let source = int_buffer(&build[0], 0);
         let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(0..32)]);
-        let mut cursor = CrossJoinProbe::new(probe, 4096);
+        let mut cursor = CrossJoinProbe::new(probe, 4096, usize::MAX);
         for _ in 0..32 {
             let block = cursor
                 .next(&build, &BTreeSet::from([0]), &mut None, 65536)?
@@ -355,7 +384,7 @@ mod tests {
             .map(|value| DataBlock::new_from_columns(vec![Int32Type::from_data(vec![value])]))
             .collect::<Vec<_>>();
         let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(0..32)]);
-        let mut cursor = CrossJoinProbe::new(probe, 4096);
+        let mut cursor = CrossJoinProbe::new(probe, 4096, usize::MAX);
         let first = cursor
             .next(&build, &BTreeSet::from([0]), &mut None, 65536)?
             .unwrap();
@@ -374,6 +403,51 @@ mod tests {
             );
         }
         assert!(cursor.is_finished(&build));
+        Ok(())
+    }
+
+    #[test]
+    fn wide_chunks_are_sliced_and_small_ones_gathered_within_the_byte_limit() -> Result<()> {
+        let chunk = |rows: usize| {
+            DataBlock::new_from_columns(vec![StringType::from_data(vec!["x".repeat(1000); rows])])
+        };
+        let string_buffers = |block: &DataBlock| {
+            let column = block.get_by_offset(1).as_column().unwrap();
+            let column = StringType::try_downcast_column(column).unwrap();
+            let buffers = column.data_buffers().iter();
+            buffers.map(|b| b.as_slice().as_ptr()).collect::<Vec<_>>()
+        };
+        let windows = |build: &[DataBlock]| -> Result<Vec<DataBlock>> {
+            let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![0])]);
+            let rows = build.iter().map(|block| block.num_rows()).sum();
+            let mut cursor = CrossJoinProbe::new(probe, rows, 100_000);
+            let mut windows = vec![];
+            while !cursor.is_finished(build) {
+                windows.extend(cursor.next(build, &BTreeSet::from([0]), &mut None, 65536)?);
+            }
+            Ok(windows)
+        };
+
+        let build = [chunk(90), chunk(90), chunk(90)];
+        for (window, chunk) in windows(&build)?.iter().zip(&build) {
+            assert_eq!(window.num_rows(), 90);
+            let column = chunk.get_by_offset(0).as_column().unwrap();
+            let column = StringType::try_downcast_column(column).unwrap();
+            let source = column.data_buffers()[0].as_slice().as_ptr();
+            assert!(string_buffers(window).contains(&source));
+        }
+
+        // These chunks share the buffers of all 1000 rows, as after a filter.
+        let source = chunk(1000);
+        let build = (0..100)
+            .map(|index| source.slice(index * 10..(index + 1) * 10))
+            .collect::<Vec<_>>();
+        let windows = windows(&build)?;
+        assert_eq!(windows.iter().map(|w| w.num_rows()).sum::<usize>(), 1000);
+        assert!(windows.len() < 20);
+        for window in &windows {
+            assert!(window.num_rows() <= 110);
+        }
         Ok(())
     }
 
@@ -430,7 +504,7 @@ mod tests {
                         let probe =
                             DataBlock::new_from_columns(vec![Int32Type::from_data(0..probe_rows)]);
                         let mut filter = filtered.then(probe_less_than_build).transpose()?;
-                        let mut cursor = CrossJoinProbe::new(probe, offset as usize);
+                        let mut cursor = CrossJoinProbe::new(probe, offset as usize, usize::MAX);
                         let mut actual = Vec::new();
                         let mut calls = 0;
                         while !cursor.is_finished(&build) {
@@ -499,7 +573,7 @@ mod tests {
             (0..9).map(|i| source.slice(i..i + 1)).collect(),
         ] {
             let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![0, 1])]);
-            let mut cursor = CrossJoinProbe::new(probe, 9);
+            let mut cursor = CrossJoinProbe::new(probe, 9, usize::MAX);
             let mut total = 0;
             while !cursor.is_finished(&chunks) {
                 let Some(block) =
@@ -542,15 +616,15 @@ mod tests {
             .map(|i| DataBlock::new_from_columns(vec![Int32Type::from_data(vec![i])]))
             .collect::<Vec<_>>();
         let probe = DataBlock::new_from_columns(vec![Int32Type::from_data(vec![0, 1])]);
-        let mut cursor = CrossJoinProbe::new(probe, 9);
+        let mut cursor = CrossJoinProbe::new(probe, 9, usize::MAX);
         let block = cursor
             .next(&build, &BTreeSet::from([0]), &mut None, 16)?
             .unwrap();
-        let mut window = int_buffer(&block, 1);
+        let window = int_buffer(&block, 1);
         drop(block);
-        assert!(window.get_mut_slice().is_none());
+        assert_eq!(window.shared_count_strong(), 2);
         drop(cursor);
-        assert!(window.get_mut_slice().is_some());
+        assert_eq!(window.shared_count_strong(), 1);
         Ok(())
     }
 
@@ -576,7 +650,7 @@ mod tests {
                 &BUILTIN_FUNCTIONS,
                 false,
             ));
-            let mut cursor = CrossJoinProbe::new(probe.clone(), 11);
+            let mut cursor = CrossJoinProbe::new(probe.clone(), 11, usize::MAX);
             let mut batches = 0;
             while !cursor.is_finished(&build) {
                 assert!(

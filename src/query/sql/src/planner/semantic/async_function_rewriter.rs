@@ -41,15 +41,15 @@ pub(crate) struct AsyncFunctionRewriter {
     async_func_arguments: Vec<ScalarItem>,
     /// Async functions
     async_functions: Vec<ScalarItem>,
-    /// Mapping: (async function display name) -> (derived column ref)
+    /// Mapping: (async function call, before and after its arguments are rewritten) -> (derived column ref)
     /// This is used to replace async function with a derived column.
-    async_functions_map: HashMap<String, BoundColumnRef>,
-    /// Mapping: (async function display name) -> (derived index)
+    async_functions_map: HashMap<AsyncFunctionCall, BoundColumnRef>,
+    /// Mapping: (async function call) -> (derived index)
     /// This is used to reuse already generated derived columns
-    async_functions_index_map: HashMap<String, Symbol>,
-    /// Display names of async functions evaluated below an aggregate that
+    async_functions_index_map: HashMap<AsyncFunctionCall, Symbol>,
+    /// Async function calls evaluated below an aggregate that
     /// does not output their columns, so they cannot be reused above it.
-    evaluated_before_aggregate: HashSet<String>,
+    evaluated_before_aggregate: HashSet<AsyncFunctionCall>,
 }
 
 impl AsyncFunctionRewriter {
@@ -82,7 +82,7 @@ impl AsyncFunctionRewriter {
                     // The index of async function item can be reused.
                     if let ScalarExpr::AsyncFunctionCall(async_func) = &item.scalar {
                         self.async_functions_index_map
-                            .insert(async_func.display_name.clone(), item.index);
+                            .insert(async_func.clone(), item.index);
                     }
                 }
                 for item in &mut plan.items {
@@ -130,12 +130,12 @@ impl AsyncFunctionRewriter {
                     .async_functions_map
                     .iter()
                     .filter(|(_, column)| !outputs.contains(&column.column.index))
-                    .map(|(name, _)| name.clone())
+                    .map(|(call, _)| call.clone())
                     .collect::<Vec<_>>();
-                for name in hidden {
-                    self.async_functions_map.remove(&name);
-                    self.async_functions_index_map.remove(&name);
-                    self.evaluated_before_aggregate.insert(name);
+                for call in hidden {
+                    self.async_functions_map.remove(&call);
+                    self.async_functions_index_map.remove(&call);
+                    self.evaluated_before_aggregate.insert(call);
                 }
                 Ok(s_expr)
             }
@@ -178,7 +178,7 @@ impl<'a> VisitorMut<'a> for AsyncFunctionRewriter {
         walk_expr_mut(self, expr)?;
         // replace udf with derived column
         if let ScalarExpr::AsyncFunctionCall(async_func) = expr {
-            if let Some(column_ref) = self.async_functions_map.get(&async_func.display_name) {
+            if let Some(column_ref) = self.async_functions_map.get(async_func) {
                 *expr = ScalarExpr::BoundColumnRef(column_ref.clone());
             } else {
                 return Err(ErrorCode::Internal("Rewrite async function failed"));
@@ -189,23 +189,18 @@ impl<'a> VisitorMut<'a> for AsyncFunctionRewriter {
 
     fn visit_async_function_call(&mut self, async_func: &'a mut AsyncFunctionCall) -> Result<()> {
         // Evaluating it again after the aggregate would give another value
-        // than below it, while calls of the same name share one value.
-        if self
-            .evaluated_before_aggregate
-            .contains(&async_func.display_name)
-        {
+        // than below it, while equal calls share one value.
+        if self.evaluated_before_aggregate.contains(async_func) {
             return Err(ErrorCode::SemanticError(format!(
                 "async function {} is used both before and after aggregation, which is not supported; to read a GROUP BY key on it, refer to the key by alias or position",
                 async_func.display_name
             ))
             .set_span(async_func.span));
         }
-        if self
-            .async_functions_map
-            .contains_key(&async_func.display_name)
-        {
+        if self.async_functions_map.contains_key(async_func) {
             return Ok(());
         }
+        let call = async_func.clone();
         for (i, arg) in async_func.arguments.iter_mut().enumerate() {
             self.visit(arg)?;
 
@@ -241,7 +236,7 @@ impl<'a> VisitorMut<'a> for AsyncFunctionRewriter {
             *arg = new_column_ref.into();
         }
 
-        let index = match self.async_functions_index_map.get(&async_func.display_name) {
+        let index = match self.async_functions_index_map.get(&call) {
             Some(index) => *index,
             None => self.metadata.write().add_derived_column(
                 async_func.display_name.clone(),
@@ -264,7 +259,9 @@ impl<'a> VisitorMut<'a> for AsyncFunctionRewriter {
         };
 
         self.async_functions_map
-            .insert(async_func.display_name.clone(), replaced_column);
+            .insert(call, replaced_column.clone());
+        self.async_functions_map
+            .insert(async_func.clone(), replaced_column);
         self.async_functions.push(ScalarItem {
             index,
             scalar: async_func.clone().into(),

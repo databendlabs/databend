@@ -23,6 +23,7 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableInfo;
+use databend_common_sql::is_computed_column_type_compatible;
 use databend_common_sql::parse_computed_expr;
 use databend_common_sql::parse_computed_field_index_expr;
 
@@ -65,7 +66,7 @@ pub fn check_referenced_computed_columns(
             };
             match parse_computed_expr(ctx.clone(), schema.clone(), expr) {
                 Ok(expr) => {
-                    if expr.data_type() != f.data_type() {
+                    if !is_computed_column_type_compatible(expr.data_type(), f.data_type()) {
                         return Err(ErrorCode::ColumnReferencedByComputedColumn(format!(
                             "expected computed column expression have type {}, but got type {}, may caused by modify column `{}`.",
                             f.data_type(),

@@ -20,6 +20,8 @@ use databend_common_expression::HashMethodKind;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_sql::plans::JoinType;
 
+use super::cross::CrossJoin;
+use super::cross::CrossReplayState;
 use super::grace::GraceMemoryJoin;
 use super::hybrid::HybridHashJoin;
 use super::hybrid::HybridHashJoinState;
@@ -49,6 +51,7 @@ pub struct HashJoinFactory {
     function_ctx: FunctionContext,
     /// Shared by all spill levels and partitions of a mark join.
     subquery_facts: Arc<SubqueryFacts>,
+    cross_replay_state: Arc<CrossReplayState>,
 }
 
 impl HashJoinFactory {
@@ -64,6 +67,7 @@ impl HashJoinFactory {
             function_ctx,
             hash_method: method,
             subquery_facts: Arc::new(SubqueryFacts::default()),
+            cross_replay_state: Arc::new(CrossReplayState::default()),
         })
     }
 
@@ -84,6 +88,15 @@ impl HashJoinFactory {
         typ: JoinType,
         states: HybridLevelStates,
     ) -> Result<Box<dyn Join>> {
+        if self.desc.probes_all_pairs() {
+            return Ok(Box::new(CrossJoin::create(
+                self.ctx.clone(),
+                self.function_ctx.clone(),
+                self.desc.clone(),
+                states.basic,
+                self.cross_replay_state.clone(),
+            )?));
+        }
         Ok(Box::new(self.create_hybrid_join(typ, states)?))
     }
 

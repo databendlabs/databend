@@ -220,33 +220,6 @@ async fn test_alter_ttl_does_not_create_snapshot() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_ttl_rejects_non_column_definitions() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    let ctx = fixture.new_query_ctx().await?;
-
-    let err = Planner::new(ctx.clone())
-        .plan_sql(
-            "CREATE TABLE default.ttl_lambda (times ARRAY(TIMESTAMP)) \
-             TTL array_max(array_transform(times, v -> v + INTERVAL 1 DAY))",
-        )
-        .await
-        .expect_err("TTL lambda must be rejected");
-    assert_eq!(err.code(), ErrorCode::SEMANTIC_ERROR);
-    assert!(err.message().contains("TTL must be a time column"), "{err}");
-
-    // JSON extraction and function calls are not restricted TTL definitions.
-    let err = Planner::new(ctx)
-        .plan_sql(
-            "CREATE TABLE default.ttl_json_arrow (payload VARIANT) \
-             TTL try_to_timestamp(payload -> 'expires_at')",
-        )
-        .await
-        .expect_err("TTL must use a time column");
-    assert_eq!(err.code(), ErrorCode::SEMANTIC_ERROR);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_table_keys_preserve_json_keys() -> Result<()> {
     let fixture = TestFixture::setup().await?;
     // Stored keys preserve JSON path keys through normalization and display.

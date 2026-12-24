@@ -21,6 +21,8 @@ use databend_common_pipeline::core::check_interrupt;
 use super::performance::BatchRowLimit;
 
 pub trait JoinStream: Send + Sync {
+    /// Returns the next output block, or `None` at the end. An empty block carries no output, it
+    /// only returns control to the processor.
     fn next(&mut self) -> Result<Option<DataBlock>>;
 }
 

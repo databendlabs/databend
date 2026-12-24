@@ -273,27 +273,7 @@ impl IPhysicalPlan for HashJoin {
         }
 
         let desc = Arc::new(HashJoinDesc::create(self)?);
-        let experimental_new_join = builder.settings.get_enable_experimental_new_join()?;
-
-        // Joins without anything to hash stream all pairs on this executor.
-        if !desc.probes_all_pairs()
-            && matches!(
-                self.join_type,
-                JoinType::Inner
-                    | JoinType::Left
-                    | JoinType::LeftSingle
-                    | JoinType::LeftSemi
-                    | JoinType::LeftAnti
-                    | JoinType::Right
-                    | JoinType::RightSingle
-                    | JoinType::RightSemi
-                    | JoinType::RightAnti
-                    | JoinType::Full
-                    | JoinType::LeftMark
-                    | JoinType::RightMark
-            )
-            && experimental_new_join
-        {
+        if builder.settings.get_enable_experimental_new_join()? {
             return self.build_new_join_pipeline(builder, desc);
         }
 
@@ -438,13 +418,18 @@ impl HashJoin {
 
         // We must build the runtime filter before constructing the child nodes,
         // as we will inject some runtime filter information into the context for the child nodes to use.
-        let rf_desc = RuntimeFiltersDesc::create(&builder.ctx, self, desc, level_states.clone())?;
+        let rf_desc =
+            RuntimeFiltersDesc::create(&builder.ctx, self, desc.clone(), level_states.clone())?;
 
         // After common subexpression elimination is completed, we can delete this type of code.
         if let Some((build_cache_index, column_map)) = &self.build_side_cache_info {
             builder.hash_join_states.insert(
                 *build_cache_index,
-                HashJoinStateRef::NewHashJoinState(level_states.basic.clone(), column_map.clone()),
+                HashJoinStateRef::NewHashJoinState(
+                    level_states.clone(),
+                    desc.clone(),
+                    column_map.clone(),
+                ),
             );
         }
 

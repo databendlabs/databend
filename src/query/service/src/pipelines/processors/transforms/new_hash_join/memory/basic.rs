@@ -241,6 +241,9 @@ impl BasicHashJoin {
         // A join converted from RIGHT SINGLE marks its build rows to find a second match.
         let scan_map = SCAN_MAP || SingleRowProbeStream::marks_build_rows(&self.desc);
 
+        // These rows match nothing, but an outer join or a cache scan still outputs them.
+        let keep_null_keys = scan_map || self.desc.build_side_cached;
+
         let mut chunk_block = DataBlock::empty();
 
         // take storage block
@@ -264,7 +267,7 @@ impl BasicHashJoin {
             if bitmap.true_count() != bitmap.len() {
                 keys_block = keys_block.filter_with_bitmap(&bitmap)?;
 
-                chunk_block = match scan_map {
+                chunk_block = match keep_null_keys {
                     true => {
                         let null_keys = chunk_block.clone().filter_with_bitmap(&(!(&bitmap)))?;
                         DataBlock::concat(&[chunk_block.filter_with_bitmap(&bitmap)?, null_keys])?
@@ -273,7 +276,7 @@ impl BasicHashJoin {
                 };
 
                 if let Some(id_blk) = row_id_block.take() {
-                    row_id_block = Some(match scan_map {
+                    row_id_block = Some(match keep_null_keys {
                         true => {
                             let null_ids = id_blk.clone().filter_with_bitmap(&(!(&bitmap)))?;
                             DataBlock::concat(&[id_blk.filter_with_bitmap(&bitmap)?, null_ids])?

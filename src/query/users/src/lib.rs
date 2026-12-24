@@ -48,7 +48,6 @@ pub use password_policy::*;
 pub use role_cache_mgr::RoleCacheManager;
 pub use user::CertifiedInfo;
 pub use user_api::UserApiProvider;
-pub use visibility_checker::DbTableVisibilityResult;
 pub use visibility_checker::GrantObjectVisibilityChecker;
 pub use visibility_checker::MGET_OWNERSHIP_BATCH_SIZE;
 pub use visibility_checker::Object;

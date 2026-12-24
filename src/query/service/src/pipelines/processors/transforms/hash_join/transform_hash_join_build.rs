@@ -535,6 +535,7 @@ mod tests {
             probe_schema: Arc::new(DataSchema::empty()),
             broadcast_row_id_offset: None,
             broadcast_right_sync_id: None,
+            build_side_cached: false,
         };
         let state =
             HashJoinState::try_create(ctx.clone(), schema, &build_projection, desc, &[], None)?;

@@ -148,6 +148,8 @@ pub(crate) enum GroupItem {
         root: CoreExprId,
         /// The name of the key output: the expression as written.
         name: String,
+        /// Whether the item is a column reference, which may resolve to a position.
+        column_ref: bool,
     },
 }
 
@@ -166,26 +168,29 @@ impl GroupItem {
             Expr::Literal {
                 span,
                 value: Literal::UInt64(position),
-            } => {
-                if *position < 1 {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "GROUP BY position {position} is illegal"
-                    ))
-                    .set_span(*span));
-                }
-                if *position > select_len as u64 {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "GROUP BY position {position} is not in select list"
-                    ))
-                    .set_span(*span));
-                }
-                Self::Position(*position as usize - 1)
-            }
+            } => Self::position(*span, *position, select_len)?,
             expr => Self::Expr {
                 root: arena.lower_ast_expr(expr)?,
                 name: format!("{:#}", expr),
+                column_ref: matches!(expr, Expr::ColumnRef { .. }),
             },
         })
+    }
+
+    fn position(span: Span, position: u64, select_len: usize) -> Result<Self> {
+        if position < 1 {
+            return Err(ErrorCode::SemanticError(format!(
+                "GROUP BY position {position} is illegal"
+            ))
+            .set_span(span));
+        }
+        if position > select_len as u64 {
+            return Err(ErrorCode::SemanticError(format!(
+                "GROUP BY position {position} is not in select list"
+            ))
+            .set_span(span));
+        }
+        Ok(Self::Position(position as usize - 1))
     }
 }
 
@@ -208,6 +213,31 @@ impl ExpandedGroup {
             .into_iter()
             .flatten()
             .chain(sets.into_iter().flatten().flatten())
+    }
+
+    /// Turn items that are script variable references resolved to an integer into
+    /// positions, as `:var` is. Run once names of `arena` are resolved.
+    pub(crate) fn resolve_positions(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        select_len: usize,
+    ) -> Result<()> {
+        let sets = match self {
+            ExpandedGroup::Normal(items) => std::slice::from_mut(items),
+            ExpandedGroup::GroupingSets(sets) => sets.as_mut_slice(),
+        };
+        for item in sets.iter_mut().flatten() {
+            if let GroupItem::Expr {
+                root,
+                column_ref: true,
+                ..
+            } = item
+                && let Some((span, position)) = arena.position_literal(*root)
+            {
+                *item = GroupItem::position(span, position, select_len)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1453,7 +1483,7 @@ impl Binder {
             // is that item, which is a key itself.
             let positions = match item {
                 GroupItem::Position(position) => Ok((None, vec![*position])),
-                GroupItem::Expr { root, name } => {
+                GroupItem::Expr { root, name, .. } => {
                     Self::group_item_alias_positions(arena, *root).ok_or((*root, name))
                 }
             };

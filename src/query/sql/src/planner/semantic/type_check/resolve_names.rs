@@ -38,7 +38,12 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
+use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
+use databend_common_ast::ast::Query;
+use databend_common_ast::ast::SelectTarget;
+use databend_common_ast::ast::SetExpr;
+use databend_common_ast::span::merge_span;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use smallvec::SmallVec;
@@ -187,6 +192,7 @@ struct Resolver<'s> {
     order: NameOrder,
     aliases: AliasLookup<'s>,
     lambda_params: Vec<Vec<String>>,
+    in_udf_arguments: bool,
     /// The implicit parameters of a compatible definition, see
     /// `ImplicitParams`.
     implicit: Option<ImplicitParams<'s>>,
@@ -221,15 +227,9 @@ impl<'a> CoreExprArena<'a> {
     /// Resolve the names under `root`, an expression of a clause of a query
     /// block, in `scope`, see the module documentation.
     pub(crate) fn resolve_names(&mut self, root: CoreExprId, scope: &ClauseScope<'_>) {
-        let mut resolver = Resolver {
-            namespace: Namespace::Query(scope),
-            name_resolution_ctx: scope.name_resolution_ctx,
-            order: scope.order,
-            aliases: scope.aliases,
-            lambda_params: scope.lambda_params.clone(),
-            implicit: None,
-        };
+        let mut resolver = Resolver::in_clause(scope);
         self.resolve_node(&mut resolver, root);
+        self.lower_script_values();
     }
 
     /// Resolve the names under `root`, the body of a definition whose
@@ -260,6 +260,7 @@ impl<'a> CoreExprArena<'a> {
             order: NameOrder::ColumnsOnly,
             aliases: AliasLookup::all(&[]),
             lambda_params,
+            in_udf_arguments: false,
             implicit,
         };
         self.resolve_node(&mut resolver, root);
@@ -280,6 +281,14 @@ impl<'a> CoreExprArena<'a> {
                 column, resolved, ..
             } => {
                 let column = *column;
+                if let Some(name) = resolver.script_var_ref(column) {
+                    // A node may be a child of several nodes of one expression;
+                    // it resolves once.
+                    if resolved.is_none() {
+                        self.resolve_script_var_ref(resolver, id, column, name);
+                    }
+                    return;
+                }
                 let result = resolver.resolve_reference(column);
                 // A node may be a child of several nodes of one expression; it
                 // is in one scope, so it resolves once.
@@ -374,8 +383,16 @@ impl<'a> CoreExprArena<'a> {
                 Children::Same,
                 &mut std::iter::once(*expr).chain(list.iter().copied()),
             ),
-            CoreExpr::Subquery { child_expr, .. } => {
-                add(Children::Same, &mut child_expr.iter().copied())
+            CoreExpr::Subquery {
+                child_expr,
+                subquery,
+                ..
+            } => {
+                add(Children::Same, &mut child_expr.iter().copied());
+                let subquery = *subquery;
+                if resolver.in_udf_arguments {
+                    self.resolve_plain_subquery(resolver, subquery);
+                }
             }
             CoreExpr::AggregateFunction {
                 params,
@@ -408,6 +425,8 @@ impl<'a> CoreExprArena<'a> {
             ),
             CoreExpr::CountAllWindowFunction { .. } => {}
         }
+        let in_udf_arguments = resolver.in_udf_arguments;
+        resolver.in_udf_arguments |= matches!(self.get(id), CoreExpr::UdfCall { .. });
         for (how, child) in children {
             match how {
                 Children::Same => self.resolve_node(resolver, child),
@@ -433,7 +452,80 @@ impl<'a> CoreExprArena<'a> {
                 }
             }
         }
+        resolver.in_udf_arguments = in_udf_arguments;
         self.resolve_window(resolver, id);
+    }
+
+    fn resolve_plain_subquery(&mut self, resolver: &Resolver<'_>, query: &'a Query) {
+        let Namespace::Query(scope) = resolver.namespace else {
+            return;
+        };
+        if !scope.input.definition_scope.has_script_var_refs() {
+            return;
+        }
+        let Some(expr) = plain_select_expr(query) else {
+            return;
+        };
+        let Ok(input) = BindContext::with_parent(scope.input.clone()) else {
+            return;
+        };
+        let scope = ClauseScope {
+            input: &input,
+            name_resolution_ctx: scope.name_resolution_ctx,
+            order: ExprContext::SelectClause.name_order(),
+            aliases: AliasLookup::all(&[]),
+            grouping_aliases: AliasLookup::all(&[]),
+            udaf_scripts: scope.udaf_scripts,
+            lambda_params: Vec::new(),
+        };
+        let mut arena = Self::with_aggregate_function_registry(
+            self.ast_pool,
+            self.week_start,
+            self.aggregate_function_registry,
+            scope.name_resolution_ctx,
+        );
+        if let Ok(root) = arena.lower_ast_expr(expr) {
+            let mut resolver = Resolver::in_clause(&scope);
+            resolver.in_udf_arguments = true;
+            arena.resolve_node(&mut resolver, root);
+            self.script_var_values.extend(arena.script_var_values);
+        }
+    }
+
+    /// Resolve the script variable reference at `id` to its value if SQL resolves
+    /// nothing by it, or fail as ambiguous.
+    fn resolve_script_var_ref<'s>(
+        &mut self,
+        resolver: &mut Resolver<'s>,
+        id: CoreExprId,
+        column: &ColumnRef,
+        name: ScopedScriptVarRef<'s, '_>,
+    ) {
+        let value = match resolver.try_resolve_script_var_ref(&name) {
+            Ok(None) => Ok(self.ast_pool().alloc(name.value)),
+            Ok(Some(_)) => Err(ambiguous_script_var_ref(&name)),
+            Err(err) => Err(err),
+        };
+        let lowered = value
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|value| self.lower_ast_expr(value));
+        if resolver.in_udf_arguments {
+            self.script_var_values
+                .insert(std::ptr::from_ref(column).addr(), value);
+        }
+        match lowered {
+            Ok(value) => {
+                self.nodes.swap(id.index, value.index);
+                self.resolve_node(resolver, id);
+            }
+            Err(err) => {
+                self.record_name_env(resolver, id);
+                if let CoreExpr::ColumnRef { resolved, .. } = self.get_mut(id) {
+                    *resolved = Some(Box::new(Err(err)));
+                }
+            }
+        }
     }
 
     /// Record where the node at `id` is written, see `NameEnv`.
@@ -477,6 +569,53 @@ fn undefined_name(column: &ColumnRef, span: databend_common_ast::Span) -> ErrorC
     ErrorCode::SemanticError(format!("column {column} doesn't exist")).set_span(span)
 }
 
+fn ambiguous_script_var_ref(name: &ScopedScriptVarRef<'_, '_>) -> ErrorCode {
+    let column = name.column;
+    match name.table {
+        None => ErrorCode::SemanticError(format!(
+            "`{column}` is ambiguous in a subquery: use `:{column}` for the script variable, \
+             or qualify the column with its table name"
+        ))
+        .set_span(column.span),
+        Some(table) => ErrorCode::SemanticError(format!(
+            "`{table}.{column}` is ambiguous in a subquery: assign `{table}.{column}` to a \
+             variable and use it as `:var`, or use a table alias other than `{table}`"
+        ))
+        .set_span(merge_span(table.span, column.span)),
+    }
+}
+
+/// A script variable reference in the clause `scope` where it is resolved.
+struct ScopedScriptVarRef<'s, 'c> {
+    scope: &'s ClauseScope<'s>,
+    /// The row variable of `r.col`, or `None` for a bare name.
+    table: Option<&'c Identifier>,
+    column: &'c Identifier,
+    /// The value it stands for if SQL names nothing by it.
+    value: Expr,
+}
+
+// Only a single projection without other clauses has no local names.
+fn plain_select_expr(query: &Query) -> Option<&Expr> {
+    let SetExpr::Select(select) = &query.body else {
+        return None;
+    };
+    let plain = query.with.is_none()
+        && query.order_by.is_empty()
+        && query.limit.is_empty()
+        && query.offset.is_none()
+        && select.from.is_empty()
+        && select.selection.is_none()
+        && select.group_by.is_none()
+        && select.having.is_none()
+        && select.window_list.is_none()
+        && select.qualify.is_none();
+    match select.select_list.as_slice() {
+        [SelectTarget::AliasedExpr { expr, alias: None }] if plain => Some(expr),
+        _ => None,
+    }
+}
+
 /// The expressions of a window specification written in place.
 fn window_exprs(window: &CoreWindow<'_>) -> SmallVec<[CoreExprId; 4]> {
     match window {
@@ -492,6 +631,73 @@ fn window_exprs(window: &CoreWindow<'_>) -> SmallVec<[CoreExprId; 4]> {
 }
 
 impl<'s> Resolver<'s> {
+    fn in_clause(scope: &'s ClauseScope<'s>) -> Self {
+        Resolver {
+            namespace: Namespace::Query(scope),
+            name_resolution_ctx: scope.name_resolution_ctx,
+            order: scope.order,
+            aliases: scope.aliases,
+            lambda_params: scope.lambda_params.clone(),
+            in_udf_arguments: false,
+            implicit: None,
+        }
+    }
+
+    /// `column` as a script variable reference. Definition bodies have none.
+    fn script_var_ref<'c>(&self, column: &'c ColumnRef) -> Option<ScopedScriptVarRef<'s, 'c>> {
+        let Namespace::Query(scope) = self.namespace else {
+            return None;
+        };
+        let ColumnRef {
+            database: None,
+            table,
+            column: ColumnID::Name(ident),
+        } = column
+        else {
+            return None;
+        };
+        let value = scope
+            .input
+            .definition_scope
+            .script_var_ref(table.as_ref(), ident)?
+            .clone();
+        Some(ScopedScriptVarRef {
+            scope,
+            table: table.as_ref(),
+            column: ident,
+            value,
+        })
+    }
+
+    /// Like `resolve_reference`, but `None` if `name` refers to nothing.
+    fn try_resolve_script_var_ref(
+        &self,
+        name: &ScopedScriptVarRef<'s, '_>,
+    ) -> Result<Option<ResolvedRef>> {
+        let names = self.name_resolution_ctx;
+        let table = name
+            .table
+            .map(|table| normalize_identifier(table, names).name);
+        let column = normalize_identifier(name.column, names);
+        if table.is_none()
+            && self
+                .lambda_params
+                .iter()
+                .flatten()
+                .any(|p| *p == column.name)
+        {
+            return Ok(Some(ResolvedRef::LambdaParam(column.name)));
+        }
+        name.scope.input.try_resolve_name_in(
+            self.order,
+            None,
+            table.as_deref(),
+            &column,
+            self.aliases,
+            names,
+        )
+    }
+
     /// What `column` refers to where the resolver is. An unqualified name
     /// is a lambda parameter before it is anything else; other names come
     /// from the namespace of the resolver.

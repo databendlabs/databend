@@ -75,7 +75,7 @@ impl AsyncSource for ParquetInferSchemaSource {
         });
         // todo: unify_schemas(arrow-rs unsupported now)
         let arrow_schema = Schema::try_merge(try_join_all(infer_schema_futures).await?)?;
-        let table_schema = TableSchema::try_from(&arrow_schema)?;
+        let table_schema = TableSchema::from_foreign_arrow(&arrow_schema)?;
 
         let mut names: Vec<String> = vec![];
         let mut types: Vec<String> = vec![];

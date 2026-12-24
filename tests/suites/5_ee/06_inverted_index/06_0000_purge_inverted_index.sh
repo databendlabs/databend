@@ -12,13 +12,13 @@ echo "CREATE DATABASE db_purge_inverted_index" | bendsql_connect_root
 
 TEST_DB="db_purge_inverted_index"
 
-echo "create or replace stage test_purge_ii url='fs:///tmp/purge_inverted_index/'" | bendsql_connect_root
+echo "create or replace stage test_purge_ii url='s3://testbucket/purge_inverted_index/' ${S3_CONNECTION}" | bendsql_connect_root
 
 # uncomment this line to clean up the stage (for local diagnostic only)
-# rm -rf /tmp/purge_inverted_index/*
+# aws_s3 rm --recursive s3://testbucket/purge_inverted_index/
 
 # create transient table with 2 inverted index, at the location of @test_purge_ii
-echo "CREATE or replace transient TABLE  ${TEST_DB}.customer_feedback ( comment_title VARCHAR NULL, comment_body VARCHAR NULL ) 'fs:///tmp/purge_inverted_index/'" | bendsql_connect_root
+echo "CREATE or replace transient TABLE  ${TEST_DB}.customer_feedback ( comment_title VARCHAR NULL, comment_body VARCHAR NULL ) 's3://testbucket/purge_inverted_index/' ${S3_CONNECTION}" | bendsql_connect_root
 echo "CREATE INVERTED INDEX idx1 ON ${TEST_DB}.customer_feedback(comment_title)" | bendsql_connect_root
 echo "CREATE INVERTED INDEX idx2 ON ${TEST_DB}.customer_feedback(comment_body)" | bendsql_connect_root
 

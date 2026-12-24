@@ -38,6 +38,7 @@ pub use hash_join_build_state::HashJoinBuildState;
 pub use hash_join_probe_state::HashJoinProbeState;
 pub use hash_join_spiller::HashJoinSpiller;
 pub use hash_join_state::*;
+pub(crate) use probe_join::CrossJoinProbe;
 pub(crate) use probe_state::PendingProbe;
 pub use probe_state::ProbeState;
 pub use probe_state::ProcessState;

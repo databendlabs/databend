@@ -15,6 +15,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use arrow_array::ArrayRef;
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::DataType as ArrowDataType;
@@ -266,6 +267,13 @@ fn variant_to_json_string(value: &[u8]) -> Vec<u8> {
     RawJsonb::new(value).to_string().into_bytes()
 }
 
+/// Reads a column of the HTTP Arrow output, which writes some types as text, by casting it
+/// into the layout Databend writes for the type first.
+fn output_column(array: &ArrayRef, data_type: &DataType) -> Result<Column> {
+    let array = arrow_cast::cast(array.as_ref(), &ArrowDataType::from(data_type))?;
+    Column::from_arrow_rs(array, data_type)
+}
+
 fn read_first_arrow_batch(
     buf: Vec<u8>,
 ) -> anyhow::Result<(Arc<arrow_schema::Schema>, RecordBatch)> {
@@ -324,14 +332,14 @@ fn test_arrow_ipc_geo_text_payloads() -> anyhow::Result<()> {
         Some(ARROW_EXT_TYPE_GEOGRAPHY)
     );
 
-    match Column::from_arrow_rs(batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(batch.column(0), schema.field(0).data_type())? {
         Column::Geometry(column) => {
             assert_eq!(column.index(0).unwrap(), geometry_to_ewkt(&geom)?)
         }
         other => panic!("expected geometry column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(1).clone(), schema.field(1).data_type())? {
+    match output_column(batch.column(1), schema.field(1).data_type())? {
         Column::Geography(column) => {
             assert_eq!(column.index(0).unwrap().0, geography_to_ewkt(&geog)?)
         }
@@ -368,7 +376,7 @@ fn test_arrow_ipc_variant_json_string_payloads() -> anyhow::Result<()> {
     );
     assert_eq!(arrow_schema.field(0).data_type(), &ArrowDataType::LargeUtf8);
 
-    match Column::from_arrow_rs(batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(batch.column(0), schema.field(0).data_type())? {
         Column::Variant(column) => {
             assert_eq!(column.index(0).unwrap(), variant_to_json_string(&value1));
             assert_eq!(column.index(1).unwrap(), variant_to_json_string(&value2));
@@ -460,7 +468,7 @@ fn test_arrow_ipc_nested_variant_json_string_payloads() -> anyhow::Result<()> {
     }
     assert_eq!(arrow_schema.field(3).data_type(), &ArrowDataType::LargeUtf8);
 
-    match Column::from_arrow_rs(batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(batch.column(0), schema.field(0).data_type())? {
         Column::Array(column) => match column.values() {
             Column::Variant(values) => {
                 assert_eq!(values.index(0).unwrap(), variant_to_json_string(&value1));
@@ -471,7 +479,7 @@ fn test_arrow_ipc_nested_variant_json_string_payloads() -> anyhow::Result<()> {
         other => panic!("expected array column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(1).clone(), schema.field(1).data_type())? {
+    match output_column(batch.column(1), schema.field(1).data_type())? {
         Column::Tuple(fields) => match &fields[0] {
             Column::Variant(column) => {
                 assert_eq!(column.index(0).unwrap(), variant_to_json_string(&value3))
@@ -481,7 +489,7 @@ fn test_arrow_ipc_nested_variant_json_string_payloads() -> anyhow::Result<()> {
         other => panic!("expected tuple column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(2).clone(), schema.field(2).data_type())? {
+    match output_column(batch.column(2), schema.field(2).data_type())? {
         Column::Map(column) => match column.values() {
             Column::Tuple(fields) => match &fields[1] {
                 Column::Variant(column) => {
@@ -494,7 +502,7 @@ fn test_arrow_ipc_nested_variant_json_string_payloads() -> anyhow::Result<()> {
         other => panic!("expected map column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(3).clone(), schema.field(3).data_type())? {
+    match output_column(batch.column(3), schema.field(3).data_type())? {
         Column::Nullable(column) => match column.column() {
             Column::Variant(column) => {
                 assert_eq!(column.index(0).unwrap(), variant_to_json_string(&value5))
@@ -529,7 +537,7 @@ fn test_arrow_ipc_nullable_variant_distinguishes_sql_null_and_json_null() -> any
         .to_arrow_ipc(&schema, vec![])?;
     let (_, batch) = read_first_arrow_batch(buf)?;
 
-    match Column::from_arrow_rs(batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(batch.column(0), schema.field(0).data_type())? {
         Column::Nullable(column) => match column.column() {
             Column::Variant(values) => {
                 assert!(!column.validity().get_bit(0));
@@ -572,7 +580,7 @@ fn test_arrow_ipc_nested_nullable_variant_distinguishes_sql_null_and_json_null()
         .to_arrow_ipc(&schema, vec![])?;
     let (_, batch) = read_first_arrow_batch(buf)?;
 
-    match Column::from_arrow_rs(batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(batch.column(0), schema.field(0).data_type())? {
         Column::Tuple(fields) => match &fields[0] {
             Column::Nullable(column) => match column.column() {
                 Column::Variant(values) => {
@@ -611,7 +619,7 @@ fn test_arrow_ipc_variant_jsonb_payloads_for_legacy_bendsql_python() -> anyhow::
         .to_arrow_ipc(&schema, vec![])?;
     let (_, batch) = read_first_arrow_batch(buf)?;
 
-    match Column::from_arrow_rs(batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(batch.column(0), schema.field(0).data_type())? {
         Column::Variant(column) => {
             assert_eq!(column.index(0).unwrap(), value1);
             assert_eq!(column.index(1).unwrap(), value2);
@@ -683,7 +691,7 @@ fn test_arrow_ipc_nested_variant_jsonb_payloads_for_legacy_bendsql_python() -> a
         .to_arrow_ipc(&schema, vec![])?;
     let (_, batch) = read_first_arrow_batch(buf)?;
 
-    match Column::from_arrow_rs(batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(batch.column(0), schema.field(0).data_type())? {
         Column::Array(column) => match column.values() {
             Column::Variant(values) => {
                 assert_eq!(values.index(0).unwrap(), value1);
@@ -694,7 +702,7 @@ fn test_arrow_ipc_nested_variant_jsonb_payloads_for_legacy_bendsql_python() -> a
         other => panic!("expected array column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(1).clone(), schema.field(1).data_type())? {
+    match output_column(batch.column(1), schema.field(1).data_type())? {
         Column::Tuple(fields) => match &fields[0] {
             Column::Variant(column) => assert_eq!(column.index(0).unwrap(), value3),
             other => panic!("expected tuple variant field, got {other:?}"),
@@ -702,7 +710,7 @@ fn test_arrow_ipc_nested_variant_jsonb_payloads_for_legacy_bendsql_python() -> a
         other => panic!("expected tuple column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(2).clone(), schema.field(2).data_type())? {
+    match output_column(batch.column(2), schema.field(2).data_type())? {
         Column::Map(column) => match column.values() {
             Column::Tuple(fields) => match &fields[1] {
                 Column::Variant(column) => assert_eq!(column.index(0).unwrap(), value4),
@@ -713,7 +721,7 @@ fn test_arrow_ipc_nested_variant_jsonb_payloads_for_legacy_bendsql_python() -> a
         other => panic!("expected map column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(3).clone(), schema.field(3).data_type())? {
+    match output_column(batch.column(3), schema.field(3).data_type())? {
         Column::Nullable(column) => match column.column() {
             Column::Variant(column) => assert_eq!(column.index(0).unwrap(), value5),
             other => panic!("expected nullable variant inner column, got {other:?}"),
@@ -826,7 +834,7 @@ fn test_arrow_ipc_nested_geo_binary_payloads() -> anyhow::Result<()> {
         .to_arrow_ipc(&schema, vec![])?;
     let (_, batch) = read_first_arrow_batch(buf)?;
 
-    match Column::from_arrow_rs(batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(batch.column(0), schema.field(0).data_type())? {
         Column::Array(column) => match column.values() {
             Column::Geometry(values) => {
                 assert_eq!(values.index(0).unwrap(), geometry_to_wkb(&geom1)?);
@@ -837,7 +845,7 @@ fn test_arrow_ipc_nested_geo_binary_payloads() -> anyhow::Result<()> {
         other => panic!("expected array column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(1).clone(), schema.field(1).data_type())? {
+    match output_column(batch.column(1), schema.field(1).data_type())? {
         Column::Tuple(fields) => {
             match &fields[0] {
                 Column::Geometry(column) => {
@@ -855,7 +863,7 @@ fn test_arrow_ipc_nested_geo_binary_payloads() -> anyhow::Result<()> {
         other => panic!("expected tuple column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(2).clone(), schema.field(2).data_type())? {
+    match output_column(batch.column(2), schema.field(2).data_type())? {
         Column::Map(column) => match column.values() {
             Column::Tuple(fields) => match &fields[1] {
                 Column::Geography(column) => {
@@ -868,7 +876,7 @@ fn test_arrow_ipc_nested_geo_binary_payloads() -> anyhow::Result<()> {
         other => panic!("expected map column, got {other:?}"),
     }
 
-    match Column::from_arrow_rs(batch.column(3).clone(), schema.field(3).data_type())? {
+    match output_column(batch.column(3), schema.field(3).data_type())? {
         Column::Nullable(column) => match column.column() {
             Column::Geometry(column) => {
                 assert_eq!(column.index(0).unwrap(), geometry_to_wkb(&geom4)?)
@@ -898,7 +906,7 @@ fn test_arrow_ipc_geometry_preserves_implicit_srid_zero_for_ewk() -> anyhow::Res
         .to_arrow_ipc(&schema, vec![])?;
     let (_, ewkt_batch) = read_first_arrow_batch(ewkt_buf)?;
 
-    match Column::from_arrow_rs(ewkt_batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(ewkt_batch.column(0), schema.field(0).data_type())? {
         Column::Geometry(column) => {
             assert_eq!(column.index(0).unwrap(), geometry_to_ewkt(&geom)?);
         }
@@ -913,7 +921,7 @@ fn test_arrow_ipc_geometry_preserves_implicit_srid_zero_for_ewk() -> anyhow::Res
         .to_arrow_ipc(&schema, vec![])?;
     let (_, ewkb_batch) = read_first_arrow_batch(ewkb_buf)?;
 
-    match Column::from_arrow_rs(ewkb_batch.column(0).clone(), schema.field(0).data_type())? {
+    match output_column(ewkb_batch.column(0), schema.field(0).data_type())? {
         Column::Geometry(column) => {
             assert_eq!(column.index(0).unwrap(), geometry_to_ewkb(&geom)?);
         }

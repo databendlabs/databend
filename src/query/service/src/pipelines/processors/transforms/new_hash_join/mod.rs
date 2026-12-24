@@ -14,6 +14,7 @@
 
 mod broadcast_right_sync;
 mod common;
+mod cross;
 mod exact_filter;
 mod grace;
 mod hash_join_factory;
@@ -31,6 +32,7 @@ pub use grace::GraceMemoryJoin;
 pub use hash_join_factory::HashJoinFactory;
 pub use hybrid::HybridHashJoin;
 pub use hybrid::HybridHashJoinState;
+pub use hybrid::HybridLevelStates;
 pub use join::Join;
 pub use join::JoinStream;
 pub use memory::BasicHashJoinState;

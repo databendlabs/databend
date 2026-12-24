@@ -13,7 +13,10 @@
 // limitations under the License.
 
 mod cstyle_cell;
+mod spill_file;
 mod squash_blocks;
 
 pub use cstyle_cell::CStyleCell;
+pub use spill_file::JoinSpillWriter;
+pub use spill_file::SpillMetadata;
 pub use squash_blocks::SquashBlocks;
