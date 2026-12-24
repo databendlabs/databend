@@ -74,6 +74,15 @@ impl PipelineBuilder {
         }
     }
 
+    /// A builder for a pipeline that runs beside this one, on its own `QueryContext`.
+    pub fn create_sub_pipeline_builder(&self) -> PipelineBuilder {
+        let sub_context = QueryContext::create_from(self.ctx.as_ref());
+        let mut sub_builder =
+            PipelineBuilder::create(self.func_ctx.clone(), self.settings.clone(), sub_context);
+        sub_builder.hash_join_states = self.hash_join_states.clone();
+        sub_builder
+    }
+
     pub fn finalize(mut self, plan: &PhysicalPlan) -> Result<PipelineBuildResult> {
         self.build_pipeline(plan)?;
 

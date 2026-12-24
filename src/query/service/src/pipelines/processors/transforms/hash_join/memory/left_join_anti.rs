@@ -26,14 +26,14 @@ use databend_common_settings::Settings;
 use super::basic::BasicHashJoin;
 use super::left_join_semi::LeftSemiAntiFilterStream;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join::join::SelectedProbeEmitter;
 use crate::pipelines::processors::transforms::hash_join::join::SlicedBlockJoinStream;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::performance::BatchRowLimit;
 
 pub struct AntiLeftHashJoin {
@@ -75,7 +75,7 @@ impl Join for AntiLeftHashJoin {
         }
 
         if self.basic_hash_join.desc.other_predicate.is_some() {
-            let prepared = self.basic_hash_join.prepare_probe::<true, false>(data)?;
+            let prepared = self.basic_hash_join.prepare_probe::<true>(data)?;
             let filter_executor = prepared
                 .filter_executor
                 .expect("filter_executor exists when other_predicate is set");
@@ -90,7 +90,7 @@ impl Join for AntiLeftHashJoin {
                 prepared.probe_batch_limit,
             ))
         } else {
-            let prepared = self.basic_hash_join.prepare_probe::<false, false>(data)?;
+            let prepared = self.basic_hash_join.prepare_probe::<false>(data)?;
             Ok(LeftAntiHashJoinStream::create(
                 prepared.probe_block,
                 prepared.probe_stream,
@@ -109,9 +109,6 @@ struct LeftAntiHashJoinStream<'a> {
     scan_batch_limit: BatchRowLimit,
     emitter: SelectedProbeEmitter,
 }
-
-unsafe impl<'a> Send for LeftAntiHashJoinStream<'a> {}
-unsafe impl<'a> Sync for LeftAntiHashJoinStream<'a> {}
 
 impl<'a> LeftAntiHashJoinStream<'a> {
     pub fn create(

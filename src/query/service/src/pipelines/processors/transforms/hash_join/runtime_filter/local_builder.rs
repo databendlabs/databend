@@ -244,10 +244,10 @@ impl RuntimeFilterLocalBuilder {
         Ok(())
     }
 
-    pub fn finish(self, spill_happened: bool) -> Result<JoinRuntimeFilterPacket> {
+    pub fn finish(self) -> Result<JoinRuntimeFilterPacket> {
         let total_rows = self.total_rows;
 
-        if spill_happened || self.disabled {
+        if self.disabled {
             return Ok(JoinRuntimeFilterPacket::disable_all(total_rows));
         }
 

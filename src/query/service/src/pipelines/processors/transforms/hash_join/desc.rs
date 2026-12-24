@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::Result;
-use databend_common_expression::BlockEntry;
 use databend_common_expression::Constant;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
@@ -32,7 +32,7 @@ use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 
 use crate::physical_plans::HashJoin;
 use crate::physical_plans::PhysicalRuntimeFilter;
-use crate::pipelines::processors::transforms::wrap_true_validity;
+use crate::pipelines::processors::transforms::hash_join::common::wrap_nullable_block;
 use crate::sql::plans::JoinType;
 
 #[derive(Debug)]
@@ -194,40 +194,42 @@ impl HashJoinDesc {
         }
     }
 
-    pub fn build_key(&self, block: &DataBlock, ctx: &FunctionContext) -> Result<Vec<BlockEntry>> {
-        let build_keys = &self.build_keys;
-        let mut _nullable_chunk = None;
-        let evaluator = match self.join_type {
-            JoinType::Left | JoinType::LeftSingle | JoinType::Full => {
-                let validity = Bitmap::new_constant(true, block.num_rows());
-                let nullable_columns = block
-                    .columns()
-                    .iter()
-                    .map(|c| wrap_true_validity(c, block.num_rows(), &validity))
-                    .collect::<Vec<_>>();
-                _nullable_chunk = Some(DataBlock::new(nullable_columns, block.num_rows()));
-                Evaluator::new(_nullable_chunk.as_ref().unwrap(), ctx, &BUILTIN_FUNCTIONS)
-            }
-            _ => Evaluator::new(block, ctx, &BUILTIN_FUNCTIONS),
-        };
-        build_keys
-            .iter()
-            .map(|expr| {
-                Ok(evaluator
-                    .run(expr)?
-                    .convert_to_full_column(expr.data_type(), block.num_rows())
-                    .into())
-            })
-            .collect::<Result<_>>()
+    /// The join keys of a block of build rows.
+    pub fn build_keys(&self, block: &DataBlock, ctx: &FunctionContext) -> Result<DataBlock> {
+        let wrap_nullable = matches!(
+            self.join_type,
+            JoinType::Left | JoinType::LeftSingle | JoinType::Full
+        );
+        Self::evaluate_keys(&self.build_keys, block, wrap_nullable, false, ctx)
     }
 
-    pub fn probe_key(&self, block: &DataBlock, ctx: &FunctionContext) -> Result<Vec<BlockEntry>> {
-        let build_keys = &self.probe_keys;
-        let evaluator = Evaluator::new(block, ctx, &BUILTIN_FUNCTIONS);
+    /// The join keys of a block of probe rows.
+    pub fn probe_keys(&self, block: &DataBlock, ctx: &FunctionContext) -> Result<DataBlock> {
+        let wrap_nullable = matches!(
+            self.join_type,
+            JoinType::Right | JoinType::RightSingle | JoinType::Full
+        );
         // A single string key is serialized by `HashMethodSerializer`, which probes a dictionary
         // encoded key once per dictionary value (see `SerializerHashJoinHashTable::probe`).
-        let keep_encoded = matches!(build_keys.as_slice(), [expr] if expr.data_type().remove_nullable().is_string());
-        build_keys
+        let keep_encoded = matches!(self.probe_keys.as_slice(), [expr] if expr.data_type().remove_nullable().is_string());
+        Self::evaluate_keys(&self.probe_keys, block, wrap_nullable, keep_encoded, ctx)
+    }
+
+    /// `wrap_nullable` is set for the side an outer join fills with NULLs: its keys are typed
+    /// against the nullable columns of the join output.
+    fn evaluate_keys(
+        keys: &[Expr],
+        block: &DataBlock,
+        wrap_nullable: bool,
+        keep_encoded: bool,
+        ctx: &FunctionContext,
+    ) -> Result<DataBlock> {
+        let block = match wrap_nullable {
+            true => Cow::Owned(wrap_nullable_block(block)),
+            false => Cow::Borrowed(block),
+        };
+        let evaluator = Evaluator::new(&block, ctx, &BUILTIN_FUNCTIONS);
+        let entries = keys
             .iter()
             .map(|expr| {
                 Ok(evaluator
@@ -236,7 +238,8 @@ impl HashJoinDesc {
                     .convert_to_full_column(expr.data_type(), block.num_rows())
                     .into())
             })
-            .collect::<Result<_>>()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(DataBlock::new(entries, block.num_rows()))
     }
 
     pub fn build_valids_by_keys(&self, keys: &DataBlock) -> Result<Option<Bitmap>> {

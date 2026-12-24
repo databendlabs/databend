@@ -27,17 +27,17 @@ use databend_common_expression::FunctionContext;
 
 use crate::physical_plans::HashJoin;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::HybridHashJoinState;
-use crate::pipelines::processors::transforms::HybridLevelStates;
-use crate::pipelines::processors::transforms::JoinRuntimeFilterPacket;
-use crate::pipelines::processors::transforms::RuntimeFilterDesc;
-use crate::pipelines::processors::transforms::RuntimeFilterLocalBuilder;
-use crate::pipelines::processors::transforms::build_runtime_filter_infos_with_exact;
-use crate::pipelines::processors::transforms::get_global_runtime_filter_packet;
+use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
 use crate::pipelines::processors::transforms::hash_join::exact_filter::can_have_exact_filter_targets;
 use crate::pipelines::processors::transforms::hash_join::exact_filter::collect_exact_filter_targets;
-use crate::pipelines::processors::transforms::merge_join_runtime_filter_packets;
+use crate::pipelines::processors::transforms::hash_join::hybrid::HybridHashJoinState;
+use crate::pipelines::processors::transforms::hash_join::hybrid::HybridLevelStates;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::JoinRuntimeFilterPacket;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::RuntimeFilterLocalBuilder;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::build_runtime_filter_infos_with_exact;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::get_global_runtime_filter_packet;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::merge_join_runtime_filter_packets;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextRuntimeFilter;
 use crate::sessions::TableContextSettings;
@@ -203,10 +203,10 @@ impl RuntimeFiltersDesc {
     pub async fn globalization(&self, hash_table_ready: bool) -> Result<()> {
         let mut packet = self.merge_local_packets()?;
         log::info!(
-            "RUNTIME-FILTER: globalize runtime filter: build rows {}, total {}, disable_all_due_to_spill: {}",
+            "RUNTIME-FILTER: globalize runtime filter: build rows {}, total {}, disabled: {}",
             packet.build_rows,
             packet.packets.as_ref().map_or(0, |p| p.len()),
-            packet.disable_all_due_to_spill
+            packet.disabled
         );
 
         if let Some(broadcast_id) = self.broadcast_id {

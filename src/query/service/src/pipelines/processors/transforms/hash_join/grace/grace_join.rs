@@ -23,17 +23,17 @@ use databend_common_expression::BlockPartitionStream;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
+use databend_common_expression::hash_util::hash_by_method;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_storages_parquet::ReadSettings;
 
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::hash_join::common::JoinSpillWriter;
 use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
-use crate::pipelines::processors::transforms::hash_join::common::get_hashes;
-use crate::pipelines::processors::transforms::hash_join::grace::grace_memory::GraceMemoryJoin;
 use crate::pipelines::processors::transforms::hash_join::grace::grace_state::GraceHashJoinState;
+use crate::pipelines::processors::transforms::hash_join::hybrid::HybridHashJoin;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join_table::hash_bits;
 use crate::sessions::QueryContext;
@@ -42,7 +42,7 @@ use crate::spillers::SpillsDataReader;
 
 const BYTES_PER_MIB: usize = 1024 * 1024;
 
-pub struct GraceHashJoin<T: GraceMemoryJoin> {
+pub struct GraceHashJoin {
     pub(crate) desc: Arc<HashJoinDesc>,
     pub(crate) hash_method_kind: HashMethodKind,
     pub(crate) function_context: FunctionContext,
@@ -58,14 +58,11 @@ pub struct GraceHashJoin<T: GraceMemoryJoin> {
     pub(crate) build_partition_stream: BlockPartitionStream,
     pub(crate) probe_partition_stream: BlockPartitionStream,
 
-    pub(crate) memory_hash_join: T,
+    pub(crate) memory_hash_join: HybridHashJoin,
     pub(crate) read_settings: ReadSettings,
 }
 
-unsafe impl<T: GraceMemoryJoin> Send for GraceHashJoin<T> {}
-unsafe impl<T: GraceMemoryJoin> Sync for GraceHashJoin<T> {}
-
-impl<T: GraceMemoryJoin> Join for GraceHashJoin<T> {
+impl Join for GraceHashJoin {
     fn add_block(&mut self, data: Option<DataBlock>) -> Result<()> {
         let ready_partitions = match data {
             None => self.finalize_build_data(),
@@ -161,7 +158,7 @@ impl<T: GraceMemoryJoin> Join for GraceHashJoin<T> {
                 // Note that this is safe: we are not violating the uniqueness of mutable references,
                 // as the reuse of join always waits for the stream to be fully consumed.
                 // However, it seems impossible to express this without using unsafe code.
-                let join: &mut T = &mut *(&mut self.memory_hash_join as *mut _);
+                let join: &mut HybridHashJoin = &mut *(&mut self.memory_hash_join as *mut _);
                 if let Some(stream) = join.final_probe()? {
                     return Ok(Some(stream));
                 }
@@ -171,23 +168,23 @@ impl<T: GraceMemoryJoin> Join for GraceHashJoin<T> {
 
                 self.stage = RestoreStage::RestoreBuild;
                 *self.state.restore_partition.as_mut() = None;
-                self.memory_hash_join.reset_memory();
+                self.memory_hash_join.reset();
                 Ok(Some(Box::new(EmptyJoinStream)))
             },
         }
     }
 }
 
-impl<T: GraceMemoryJoin> GraceHashJoin<T> {
+impl GraceHashJoin {
     pub fn create(
         ctx: Arc<QueryContext>,
         function_ctx: FunctionContext,
         hash_method_kind: HashMethodKind,
         desc: Arc<HashJoinDesc>,
         state: Arc<GraceHashJoinState>,
-        memory_hash_join: T,
+        memory_hash_join: HybridHashJoin,
         shift_bits: usize,
-    ) -> Result<GraceHashJoin<T>> {
+    ) -> Result<GraceHashJoin> {
         let settings = ctx.get_settings();
         let rows = settings.get_max_block_size()? as usize;
         let bytes = settings.get_max_block_bytes()? as usize;
@@ -275,45 +272,34 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
     }
 
     fn partition_build_data(&mut self, data: DataBlock) -> Result<Vec<(usize, DataBlock)>> {
-        let mut hashes = Vec::with_capacity(data.num_rows());
-
-        get_hashes(
-            &self.function_context,
-            &data,
-            &self.desc.build_keys,
-            &self.hash_method_kind,
-            self.desc.join_type,
-            true,
-            &self.desc.is_null_equal,
-            &mut hashes,
-        )?;
-
-        for hash in hashes.iter_mut() {
-            *hash = get_partition_id(*hash, self.shift_bits);
-        }
-
-        self.build_partition_stream.partition(hashes, data, true)
+        let keys = self.desc.build_keys(&data, &self.function_context)?;
+        let partition_ids = self.partition_ids(keys)?;
+        self.build_partition_stream
+            .partition(partition_ids, data, true)
     }
 
     fn partition_probe_data(&mut self, data: DataBlock) -> Result<Vec<(usize, DataBlock)>> {
-        let mut hashes = Vec::with_capacity(data.num_rows());
+        let keys = self.desc.probe_keys(&data, &self.function_context)?;
+        let partition_ids = self.partition_ids(keys)?;
+        self.probe_partition_stream
+            .partition(partition_ids, data, true)
+    }
 
-        get_hashes(
-            &self.function_context,
-            &data,
-            &self.desc.probe_keys,
+    fn partition_ids(&self, mut keys: DataBlock) -> Result<Vec<u64>> {
+        self.desc.remove_keys_nullable(&mut keys);
+
+        let num_rows = keys.num_rows();
+        let mut hashes = Vec::with_capacity(num_rows);
+        hash_by_method(
             &self.hash_method_kind,
-            self.desc.join_type,
-            false,
-            &self.desc.is_null_equal,
+            keys.columns().into(),
+            num_rows,
             &mut hashes,
         )?;
-
         for hash in hashes.iter_mut() {
             *hash = get_partition_id(*hash, self.shift_bits);
         }
-
-        self.probe_partition_stream.partition(hashes, data, true)
+        Ok(hashes)
     }
 
     fn finalize_build_data(&mut self) -> Vec<(usize, DataBlock)> {
@@ -396,15 +382,15 @@ pub enum RestoreStage {
     RestoreProbeFinal,
 }
 
-pub struct RestoreProbeStream<'a, T: GraceMemoryJoin> {
-    join: &'a mut GraceHashJoin<T>,
+pub struct RestoreProbeStream<'a> {
+    join: &'a mut GraceHashJoin,
     spills_reader: Option<SpillsDataReader>,
     joined_stream: Option<Box<dyn JoinStream + 'a>>,
 }
 
-impl<'a, T: GraceMemoryJoin> RestoreProbeStream<'a, T> {
-    pub fn create(join: &'a mut GraceHashJoin<T>) -> Box<dyn JoinStream + 'a> {
-        Box::new(RestoreProbeStream::<'a, T> {
+impl<'a> RestoreProbeStream<'a> {
+    pub fn create(join: &'a mut GraceHashJoin) -> Box<dyn JoinStream + 'a> {
+        Box::new(RestoreProbeStream {
             join,
             spills_reader: None,
             joined_stream: None,
@@ -418,7 +404,7 @@ impl<'a, T: GraceMemoryJoin> RestoreProbeStream<'a, T> {
     }
 }
 
-impl<'a, T: GraceMemoryJoin> JoinStream for RestoreProbeStream<'a, T> {
+impl JoinStream for RestoreProbeStream<'_> {
     #[allow(clippy::missing_transmute_annotations)]
     fn next(&mut self) -> Result<Option<DataBlock>> {
         loop {
@@ -437,7 +423,7 @@ impl<'a, T: GraceMemoryJoin> JoinStream for RestoreProbeStream<'a, T> {
             // as the reuse of join always waits for the stream to be fully consumed.
             // However, it seems impossible to express this without using unsafe code.
             unsafe {
-                let join: &mut GraceHashJoin<T> = &mut *(self.join as *mut _);
+                let join: &mut GraceHashJoin = &mut *(self.join as *mut _);
                 self.joined_stream = Some(std::mem::transmute(
                     join.memory_hash_join.probe_block(block)?,
                 ));
@@ -446,7 +432,7 @@ impl<'a, T: GraceMemoryJoin> JoinStream for RestoreProbeStream<'a, T> {
     }
 }
 
-impl<'a, T: GraceMemoryJoin> RestoreProbeStream<'a, T> {
+impl RestoreProbeStream<'_> {
     fn next_probe_block(&mut self) -> Result<Option<DataBlock>> {
         loop {
             check_interrupt()?;

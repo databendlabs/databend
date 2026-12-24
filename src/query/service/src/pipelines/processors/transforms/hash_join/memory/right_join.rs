@@ -28,14 +28,14 @@ use super::basic::BasicHashJoin;
 use super::basic::final_result_block;
 use super::basic::null_block;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::Join;
+use crate::pipelines::processors::transforms::hash_join::common::wrap_nullable_block;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::performance::BatchRowLimit;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
-use crate::pipelines::processors::transforms::wrap_nullable_block;
 
 pub struct OuterRightHashJoin {
     pub(crate) basic_hash_join: BasicHashJoin,
@@ -67,7 +67,7 @@ impl Join for OuterRightHashJoin {
     }
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
-        let prepared = self.basic_hash_join.prepare_probe::<true, true>(data)?;
+        let prepared = self.basic_hash_join.prepare_probe::<true>(data)?;
         match prepared.filter_executor {
             None => Ok(OuterRightHashJoinStream::<false>::create(
                 prepared.probe_block,
@@ -122,9 +122,6 @@ struct OuterRightHashJoinStream<'a, const CONJUNCT: bool> {
     batch_limit: BatchRowLimit,
     scan_map_marked: bool,
 }
-
-unsafe impl<'a, const CONJUNCT: bool> Send for OuterRightHashJoinStream<'a, CONJUNCT> {}
-unsafe impl<'a, const CONJUNCT: bool> Sync for OuterRightHashJoinStream<'a, CONJUNCT> {}
 
 impl<'a, const CONJUNCT: bool> JoinStream for OuterRightHashJoinStream<'a, CONJUNCT> {
     fn next(&mut self) -> Result<Option<DataBlock>> {

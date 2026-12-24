@@ -22,7 +22,7 @@ use databend_common_expression::KeyAccessor;
 use databend_common_expression::ProjectedBlock;
 use databend_common_hashtable::HashtableKeyable;
 
-use crate::pipelines::processors::transforms::FixedKeyHashJoinHashTable;
+use crate::pipelines::processors::transforms::hash_join::hashtable::FixedKeyHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join::hashtable::ProbeData;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::AllUnmatchedProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::EmptyProbeStream;

@@ -22,10 +22,10 @@ use concurrent_queue::ConcurrentQueue;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::HashJoinFactory;
 use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
 use crate::pipelines::processors::transforms::hash_join::grace::GraceHashJoinState;
+use crate::pipelines::processors::transforms::hash_join::hash_join_factory::HashJoinFactory;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 

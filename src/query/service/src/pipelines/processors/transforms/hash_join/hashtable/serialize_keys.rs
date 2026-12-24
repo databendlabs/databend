@@ -26,8 +26,8 @@ use databend_common_expression::types::BinaryColumn;
 use databend_common_expression::types::NarrowBuffer;
 use databend_common_hashtable::hash_join_fast_string_hash;
 
-use crate::pipelines::processors::transforms::SerializerHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join::hashtable::ProbeData;
+use crate::pipelines::processors::transforms::hash_join::hashtable::SerializerHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::AllUnmatchedProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::EmptyProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;

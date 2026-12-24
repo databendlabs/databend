@@ -24,10 +24,6 @@ pub struct ProbedRows {
 }
 
 impl ProbedRows {
-    pub fn empty() -> ProbedRows {
-        ProbedRows::new(vec![], vec![], vec![])
-    }
-
     pub fn new(
         unmatched: Vec<u64>,
         matched_probe: Vec<u64>,
@@ -50,10 +46,6 @@ impl ProbedRows {
         self.matched_build.is_empty() && !self.unmatched.is_empty()
     }
 
-    pub fn all_unmatched(unmatched: Vec<u64>) -> ProbedRows {
-        ProbedRows::new(unmatched, vec![], vec![])
-    }
-
     pub fn clear(&mut self) {
         self.unmatched.clear();
         self.matched_probe.clear();
@@ -61,7 +53,7 @@ impl ProbedRows {
     }
 }
 
-pub trait ProbeStream {
+pub trait ProbeStream: Send + Sync {
     fn advance(&mut self, res: &mut ProbedRows, max_rows: usize) -> Result<()>;
 }
 

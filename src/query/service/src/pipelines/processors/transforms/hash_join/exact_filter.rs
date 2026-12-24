@@ -23,8 +23,11 @@ use databend_common_exception::*;
 use databend_common_expression::arrow::and_validities;
 use databend_common_expression::*;
 
+use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
+use crate::pipelines::processors::transforms::hash_join::hashtable::HashJoinHashTable;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::should_enable_runtime_filter;
 use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashtableLike;
-use crate::pipelines::processors::transforms::*;
 
 pub struct HashJoinExactKeyFilter {
     state: Weak<BasicHashJoinState>,
@@ -214,6 +217,9 @@ mod tests {
     use databend_common_expression::types::*;
 
     use super::*;
+    use crate::pipelines::processors::transforms::hash_join::hashtable::FixedKeyHashJoinHashTable;
+    use crate::pipelines::processors::transforms::hash_join::hashtable::SerializerHashJoinHashTable;
+    use crate::pipelines::processors::transforms::hash_join::hashtable::SingleBinaryHashJoinHashTable;
     use crate::pipelines::processors::transforms::hash_join_table::BinaryHashJoinHashMap;
     use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashMap;
 

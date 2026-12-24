@@ -74,7 +74,7 @@ pub async fn build_runtime_filter_infos_with_exact(
                 && &t.exact.probe_exprs[0] == pk
         })
     };
-    if !packet.disable_all_due_to_spill && total_build_rows == 0 && packet.packets.is_none() {
+    if !packet.disabled && total_build_rows == 0 && packet.packets.is_none() {
         let mut range_descs: Vec<_> = descs
             .values()
             .copied()

@@ -21,9 +21,9 @@ use databend_common_exception::Result;
 use databend_common_sql::plans::JoinType;
 
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 
 pub(super) struct SingleRowProbeStream<'a> {
     inner: Box<dyn ProbeStream + 'a>,

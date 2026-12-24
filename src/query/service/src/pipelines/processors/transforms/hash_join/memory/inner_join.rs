@@ -66,7 +66,7 @@ impl Join for InnerHashJoin {
             return Ok(Box::new(EmptyJoinStream));
         }
 
-        let prepared = self.basic_hash_join.prepare_probe::<true, false>(data)?;
+        let prepared = self.basic_hash_join.prepare_probe::<true>(data)?;
         let joined_stream = InnerHashJoinStream::create(
             prepared.probe_block,
             prepared.state,
@@ -94,9 +94,6 @@ struct InnerHashJoinStream<'a> {
     probed_rows: &'a mut ProbedRows,
     batch_limit: BatchRowLimit,
 }
-
-unsafe impl<'a> Send for InnerHashJoinStream<'a> {}
-unsafe impl<'a> Sync for InnerHashJoinStream<'a> {}
 
 impl<'a> InnerHashJoinStream<'a> {
     pub fn create(

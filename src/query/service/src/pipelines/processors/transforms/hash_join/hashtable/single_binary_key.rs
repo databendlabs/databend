@@ -21,8 +21,8 @@ use databend_common_expression::KeysState;
 use databend_common_expression::ProjectedBlock;
 use databend_common_hashtable::hash_join_fast_string_hash;
 
-use crate::pipelines::processors::transforms::SingleBinaryHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join::hashtable::ProbeData;
+use crate::pipelines::processors::transforms::hash_join::hashtable::SingleBinaryHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::AllUnmatchedProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::EmptyProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;

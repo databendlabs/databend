@@ -26,12 +26,12 @@ use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_sql::plans::JoinType;
 
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::GraceHashJoin;
+use crate::pipelines::processors::transforms::hash_join::grace::GraceHashJoin;
 use crate::pipelines::processors::transforms::hash_join::grace::GraceMemoryJoin;
 use crate::pipelines::processors::transforms::hash_join::hybrid::hybrid_state::HybridHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::sessions::QueryContext;
 
 /// Hybrid hash join mode:
@@ -39,7 +39,7 @@ use crate::sessions::QueryContext;
 /// - Grace: Grace hash join with spilling to disk
 enum HybridJoinMode {
     Memory(Box<dyn GraceMemoryJoin>),
-    Grace(Box<GraceHashJoin<HybridHashJoin>>),
+    Grace(Box<GraceHashJoin>),
 }
 
 /// HybridHashJoin combines memory hash join and grace hash join.
@@ -65,9 +65,6 @@ pub struct HybridHashJoin {
     desc: Arc<HashJoinDesc>,
     join_type: JoinType,
 }
-
-unsafe impl Send for HybridHashJoin {}
-unsafe impl Sync for HybridHashJoin {}
 
 impl HybridHashJoin {
     pub fn create(
@@ -112,34 +109,6 @@ impl HybridHashJoin {
             .record(key, data, &self.function_ctx)
     }
 
-    fn add_transition_work(&self) -> Result<()> {
-        // Use basic_state.mutex to protect both basic_state and hybrid state fields
-        let locked = self.basic_state.mutex.lock();
-        let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-
-        // Clear other BasicHashJoinState fields
-        self.basic_state
-            .columns_finalized
-            .store(false, Ordering::Release);
-        *self.basic_state.build_rows.as_mut() = 0;
-        *self.basic_state.projected_row_bytes.as_mut() = 0;
-        self.basic_state.build_queue.as_mut().clear();
-        self.basic_state.scan_map.as_mut().clear();
-        self.basic_state.mark_nulls.as_mut().clear();
-        self.basic_state.scan_queue.as_mut().clear();
-        self.basic_state.broadcast_row_ids.as_mut().clear();
-
-        // Move chunks to transition_queue
-        for memory_block in std::mem::take(self.basic_state.chunks.as_mut()) {
-            self.state
-                .transition_queue
-                .push(memory_block)
-                .expect("push unbound concurrent queue is error.");
-        }
-
-        Ok(())
-    }
-
     /// Switch from Memory mode to Grace mode
     fn switch_to_grace_mode(&mut self, finished: bool) -> Result<()> {
         if let HybridJoinMode::Memory(memory_join) = &mut self.mode {
@@ -148,7 +117,12 @@ impl HybridHashJoin {
             }
 
             self.state.set_spilled();
-            self.add_transition_work()?;
+            for memory_block in self.basic_state.take_chunks() {
+                self.state
+                    .transition_queue
+                    .push(memory_block)
+                    .expect("push unbound concurrent queue is error.");
+            }
 
             self.mode = HybridJoinMode::Grace(Box::new(self.create_grace_join()?));
         }
@@ -173,7 +147,7 @@ impl HybridHashJoin {
         Ok(())
     }
 
-    fn create_grace_join(&mut self) -> Result<GraceHashJoin<HybridHashJoin>> {
+    fn create_grace_join(&mut self) -> Result<GraceHashJoin> {
         // 1. Get shared next-level states (all processors share the same states)
         let next_level = self.state.next_level_states()?;
 
@@ -280,8 +254,9 @@ impl Join for HybridHashJoin {
     }
 }
 
-impl GraceMemoryJoin for HybridHashJoin {
-    fn reset_memory(&mut self) {
+impl HybridHashJoin {
+    /// Makes the join ready to restore the next partition.
+    pub(crate) fn reset(&mut self) {
         // 1. Reset spilled and transition state
         {
             let locked = self.basic_state.mutex.lock();

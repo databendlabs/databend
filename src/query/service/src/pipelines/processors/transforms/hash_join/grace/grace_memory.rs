@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::pipelines::processors::transforms::InnerHashJoin;
-use crate::pipelines::processors::transforms::Join;
-use crate::pipelines::processors::transforms::memory::AntiLeftHashJoin;
-use crate::pipelines::processors::transforms::memory::LeftMarkHashJoin;
-use crate::pipelines::processors::transforms::memory::OuterFullHashJoin;
-use crate::pipelines::processors::transforms::memory::OuterLeftHashJoin;
-use crate::pipelines::processors::transforms::memory::OuterRightHashJoin;
-use crate::pipelines::processors::transforms::memory::RightMarkHashJoin;
-use crate::pipelines::processors::transforms::memory::RightSemiAntiHashJoin;
-use crate::pipelines::processors::transforms::memory::SemiLeftHashJoin;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
+use crate::pipelines::processors::transforms::hash_join::memory::AntiLeftHashJoin;
+use crate::pipelines::processors::transforms::hash_join::memory::InnerHashJoin;
+use crate::pipelines::processors::transforms::hash_join::memory::LeftMarkHashJoin;
+use crate::pipelines::processors::transforms::hash_join::memory::OuterFullHashJoin;
+use crate::pipelines::processors::transforms::hash_join::memory::OuterLeftHashJoin;
+use crate::pipelines::processors::transforms::hash_join::memory::OuterRightHashJoin;
+use crate::pipelines::processors::transforms::hash_join::memory::RightMarkHashJoin;
+use crate::pipelines::processors::transforms::hash_join::memory::RightSemiAntiHashJoin;
+use crate::pipelines::processors::transforms::hash_join::memory::SemiLeftHashJoin;
 
 pub trait GraceMemoryJoin: Join {
     fn reset_memory(&mut self);

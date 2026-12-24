@@ -13,13 +13,11 @@
 // limitations under the License.
 
 mod cstyle_cell;
-mod key_hashes;
 mod nullable;
 mod spill_file;
 mod squash_blocks;
 
 pub use cstyle_cell::CStyleCell;
-pub use key_hashes::get_hashes;
 pub use nullable::wrap_nullable_block;
 pub use nullable::wrap_true_validity;
 pub use spill_file::JoinSpillWriter;

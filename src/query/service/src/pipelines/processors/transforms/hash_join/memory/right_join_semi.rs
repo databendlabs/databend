@@ -26,11 +26,11 @@ use databend_common_settings::Settings;
 use super::basic::BasicHashJoin;
 use super::basic::final_result_block;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::performance::BatchRowLimit;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
 
@@ -67,7 +67,7 @@ impl<const MATCH_FLAG: u8> Join for RightSemiAntiHashJoin<MATCH_FLAG> {
     }
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
-        let prepared = self.basic_hash_join.prepare_probe::<true, false>(data)?;
+        let prepared = self.basic_hash_join.prepare_probe::<true>(data)?;
         match prepared.filter_executor {
             None => Ok(SemiRightHashJoinStream::<false>::create(
                 prepared.probe_block,
@@ -116,9 +116,6 @@ struct SemiRightHashJoinStream<'a, const CONJUNCT: bool> {
     filter_executor: Option<&'a mut FilterExecutor>,
     batch_limit: BatchRowLimit,
 }
-
-unsafe impl<'a, const CONJUNCT: bool> Send for SemiRightHashJoinStream<'a, CONJUNCT> {}
-unsafe impl<'a, const CONJUNCT: bool> Sync for SemiRightHashJoinStream<'a, CONJUNCT> {}
 
 impl<'a, const CONJUNCT: bool> JoinStream for SemiRightHashJoinStream<'a, CONJUNCT> {
     fn next(&mut self) -> Result<Option<DataBlock>> {

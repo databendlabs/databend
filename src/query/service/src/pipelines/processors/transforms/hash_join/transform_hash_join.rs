@@ -30,12 +30,12 @@ use databend_common_pipeline::core::Processor;
 use databend_common_pipeline::core::ProcessorPtr;
 use log::info;
 
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::RuntimeFilterLocalBuilder;
 use crate::pipelines::processors::transforms::hash_join::BroadcastRightSyncDesc;
 use crate::pipelines::processors::transforms::hash_join::join::FinishedJoin;
 use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
+use crate::pipelines::processors::transforms::hash_join::runtime_filter::RuntimeFilterLocalBuilder;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::RuntimeFiltersDesc;
 
 pub struct TransformHashJoin {
@@ -234,7 +234,7 @@ impl Processor for TransformHashJoin {
         self.stage = match &mut self.stage {
             Stage::Build(_) => {
                 if let Some(builder) = self.runtime_filter_builder.take() {
-                    let packet = builder.finish(false)?;
+                    let packet = builder.finish()?;
                     self.rf_desc.add_packet(packet);
                 }
 

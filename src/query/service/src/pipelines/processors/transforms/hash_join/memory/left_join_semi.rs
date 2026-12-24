@@ -27,13 +27,13 @@ use databend_common_settings::Settings;
 use super::basic::BasicHashJoin;
 use super::basic::final_result_block;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join::join::SelectedProbeEmitter;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::performance::BatchRowLimit;
 
 pub struct SemiLeftHashJoin {
@@ -68,7 +68,7 @@ impl Join for SemiLeftHashJoin {
             return Ok(Box::new(EmptyJoinStream));
         }
 
-        let prepared = self.basic_hash_join.prepare_probe::<true, false>(data)?;
+        let prepared = self.basic_hash_join.prepare_probe::<true>(data)?;
         match prepared.filter_executor {
             None => Ok(LeftSemiHashJoinStream::create(
                 prepared.probe_block,
@@ -96,9 +96,6 @@ struct LeftSemiHashJoinStream<'a> {
     probed_rows: &'a mut ProbedRows,
     batch_limit: BatchRowLimit,
 }
-
-unsafe impl<'a> Send for LeftSemiHashJoinStream<'a> {}
-unsafe impl<'a> Sync for LeftSemiHashJoinStream<'a> {}
 
 impl<'a> LeftSemiHashJoinStream<'a> {
     pub fn create(
@@ -153,9 +150,6 @@ pub(super) struct LeftSemiAntiFilterStream<'a, const IS_SEMI: bool> {
     eval_batch_limit: BatchRowLimit,
     emitter: SelectedProbeEmitter,
 }
-
-unsafe impl<'a, const IS_SEMI: bool> Send for LeftSemiAntiFilterStream<'a, IS_SEMI> {}
-unsafe impl<'a, const IS_SEMI: bool> Sync for LeftSemiAntiFilterStream<'a, IS_SEMI> {}
 
 impl<'a, const IS_SEMI: bool> LeftSemiAntiFilterStream<'a, IS_SEMI> {
     #[allow(clippy::too_many_arguments)]

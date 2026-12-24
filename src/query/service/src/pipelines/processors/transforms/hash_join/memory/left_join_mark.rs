@@ -32,11 +32,11 @@ use super::mark::eval_condition;
 use super::mark::marker_entry;
 use super::mark::non_null_keys;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::performance::BatchRowLimit;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
 
@@ -105,7 +105,7 @@ impl Join for LeftMarkHashJoin {
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
         let function_ctx = self.basic_hash_join.function_ctx.clone();
-        let prepared = self.basic_hash_join.prepare_probe::<true, false>(data)?;
+        let prepared = self.basic_hash_join.prepare_probe::<true>(data)?;
         let batch_limit = match prepared.desc.mark_condition.is_some() {
             true => prepared.both_batch_limit,
             false => prepared.full_batch_limit,
@@ -150,9 +150,6 @@ struct LeftMarkProbeStream<'a> {
     batch_limit: BatchRowLimit,
     function_ctx: FunctionContext,
 }
-
-unsafe impl Send for LeftMarkProbeStream<'_> {}
-unsafe impl Sync for LeftMarkProbeStream<'_> {}
 
 impl LeftMarkProbeStream<'_> {
     fn mark_true(&self, row_ptr: RowPtr) {

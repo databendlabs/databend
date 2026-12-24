@@ -27,7 +27,7 @@ use databend_common_expression::*;
 use databend_common_sql::plans::JoinType;
 
 use crate::clusters::ClusterHelper;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::sessions::QueryContext;
 
 const SEQ_MASK: u64 = (1u64 << 48) - 1;

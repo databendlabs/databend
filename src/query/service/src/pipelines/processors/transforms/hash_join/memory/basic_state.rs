@@ -26,8 +26,8 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::check_interrupt;
 
-use crate::pipelines::processors::transforms::HashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join::common::CStyleCell;
+use crate::pipelines::processors::transforms::hash_join::hashtable::HashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join_table::RowPtr;
 
 pub struct BasicHashJoinState {
@@ -70,7 +70,8 @@ impl BasicHashJoinState {
         }
     }
 
-    pub fn reset(&self) {
+    /// Clears the state for the next build and returns the rows it held.
+    pub fn take_chunks(&self) -> Vec<DataBlock> {
         let locked = self.mutex.lock();
         let _locked = locked.unwrap_or_else(PoisonError::into_inner);
 
@@ -78,7 +79,6 @@ impl BasicHashJoinState {
         *self.build_rows.as_mut() = 0;
         *self.projected_row_bytes.as_mut() = 0;
         self.columns.as_mut().clear();
-        self.chunks.as_mut().clear();
         self.column_types.as_mut().clear();
         self.arenas.as_mut().clear();
         self.build_queue.as_mut().clear();
@@ -87,6 +87,11 @@ impl BasicHashJoinState {
         self.scan_queue.as_mut().clear();
         self.broadcast_row_ids.as_mut().clear();
         *self.hash_table.as_mut() = HashJoinHashTable::Null;
+        std::mem::take(self.chunks.as_mut())
+    }
+
+    pub fn reset(&self) {
+        drop(self.take_chunks());
     }
 
     #[inline]

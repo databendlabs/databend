@@ -33,11 +33,11 @@ use super::mark::eval_condition;
 use super::mark::mark_pairs;
 use super::mark::marker_entry;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::performance::BatchRowLimit;
 
 /// Marks each probe row against the subquery on the build side. All marks of a probe row are
@@ -75,7 +75,7 @@ impl Join for RightMarkHashJoin {
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
         let function_ctx = self.basic_hash_join.function_ctx.clone();
         let facts = self.facts.clone();
-        let prepared = self.basic_hash_join.prepare_probe::<true, false>(data)?;
+        let prepared = self.basic_hash_join.prepare_probe::<true>(data)?;
         let batch_limit = match prepared.desc.mark_condition.is_some() {
             true => prepared.both_batch_limit,
             false => prepared.full_batch_limit,
@@ -112,9 +112,6 @@ struct RightMarkStream<'a> {
     facts: Arc<SubqueryFacts>,
     markers: Vec<u8>,
 }
-
-unsafe impl Send for RightMarkStream<'_> {}
-unsafe impl Sync for RightMarkStream<'_> {}
 
 impl RightMarkStream<'_> {
     fn mark_matched(&mut self, probe_block: &DataBlock) -> Result<()> {

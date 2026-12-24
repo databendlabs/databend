@@ -28,16 +28,16 @@ use super::basic::BasicHashJoin;
 use super::basic::final_result_block;
 use super::basic::null_block;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::Join;
+use crate::pipelines::processors::transforms::hash_join::common::wrap_nullable_block;
+use crate::pipelines::processors::transforms::hash_join::common::wrap_true_validity;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join::join::SlicedBlockJoinStream;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::performance::BatchRowLimit;
-use crate::pipelines::processors::transforms::wrap_nullable_block;
-use crate::pipelines::processors::transforms::wrap_true_validity;
 
 pub struct OuterLeftHashJoin {
     pub(crate) basic_hash_join: BasicHashJoin,
@@ -89,7 +89,7 @@ impl Join for OuterLeftHashJoin {
             return Ok(SlicedBlockJoinStream::create(result_block, batch_limit));
         }
 
-        let prepared = self.basic_hash_join.prepare_probe::<false, false>(data)?;
+        let prepared = self.basic_hash_join.prepare_probe::<false>(data)?;
         match prepared.filter_executor {
             None => Ok(OuterLeftHashJoinStream::<false, false>::create(
                 prepared.probe_block,
@@ -131,15 +131,6 @@ pub(super) struct OuterLeftHashJoinStream<'a, const CONJUNCT: bool, const FULL: 
     filter_executor: Option<&'a mut FilterExecutor>,
     both_batch_limit: BatchRowLimit,
     probe_batch_limit: BatchRowLimit,
-}
-
-unsafe impl<'a, const CONJUNCT: bool, const FULL: bool> Send
-    for OuterLeftHashJoinStream<'a, CONJUNCT, FULL>
-{
-}
-unsafe impl<'a, const CONJUNCT: bool, const FULL: bool> Sync
-    for OuterLeftHashJoinStream<'a, CONJUNCT, FULL>
-{
 }
 
 impl<'a, const CONJUNCT: bool, const FULL: bool> JoinStream

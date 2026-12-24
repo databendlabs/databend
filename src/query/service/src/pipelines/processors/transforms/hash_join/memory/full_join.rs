@@ -27,12 +27,12 @@ use super::basic::null_block;
 use super::left_join::OuterLeftHashJoinStream;
 use super::right_join::OuterRightHashJoinFinalStream;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::Join;
+use crate::pipelines::processors::transforms::hash_join::common::wrap_nullable_block;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
+use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join::join::SlicedBlockJoinStream;
-use crate::pipelines::processors::transforms::wrap_nullable_block;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 
 pub struct OuterFullHashJoin {
     pub(crate) basic_hash_join: BasicHashJoin,
@@ -86,7 +86,7 @@ impl Join for OuterFullHashJoin {
             return Ok(SlicedBlockJoinStream::create(result_block, batch_limit));
         }
 
-        let prepared = self.basic_hash_join.prepare_probe::<false, true>(data)?;
+        let prepared = self.basic_hash_join.prepare_probe::<false>(data)?;
         match prepared.filter_executor {
             None => Ok(OuterLeftHashJoinStream::<false, true>::create(
                 prepared.probe_block,

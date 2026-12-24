@@ -40,25 +40,24 @@ use super::left_join_mark::build_mark_nulls;
 use super::mark::non_null_keys;
 use super::single_row::SingleRowProbeStream;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::BasicHashJoinState;
-use crate::pipelines::processors::transforms::FixedKeyHashJoinHashTable;
-use crate::pipelines::processors::transforms::HashJoinHashTable;
-use crate::pipelines::processors::transforms::SerializerHashJoinHashTable;
-use crate::pipelines::processors::transforms::SingleBinaryHashJoinHashTable;
-use crate::pipelines::processors::transforms::UniqueFixedKeyHashJoinHashTable;
-use crate::pipelines::processors::transforms::UniqueSerializerHashJoinHashTable;
-use crate::pipelines::processors::transforms::UniqueSingleBinaryHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join::common::SquashBlocks;
+use crate::pipelines::processors::transforms::hash_join::hashtable::FixedKeyHashJoinHashTable;
+use crate::pipelines::processors::transforms::hash_join::hashtable::HashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join::hashtable::ProbeData;
+use crate::pipelines::processors::transforms::hash_join::hashtable::SerializerHashJoinHashTable;
+use crate::pipelines::processors::transforms::hash_join::hashtable::SingleBinaryHashJoinHashTable;
+use crate::pipelines::processors::transforms::hash_join::hashtable::UniqueFixedKeyHashJoinHashTable;
+use crate::pipelines::processors::transforms::hash_join::hashtable::UniqueSerializerHashJoinHashTable;
+use crate::pipelines::processors::transforms::hash_join::hashtable::UniqueSingleBinaryHashJoinHashTable;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbeStream;
 use crate::pipelines::processors::transforms::hash_join::hashtable::basic::ProbedRows;
+use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::pipelines::processors::transforms::hash_join::performance::BatchRowLimit;
 use crate::pipelines::processors::transforms::hash_join::performance::PerformanceContext;
 use crate::pipelines::processors::transforms::hash_join::performance::avg_block_row_bytes;
 use crate::pipelines::processors::transforms::hash_join::performance::column_vec_unshared_bytes;
 use crate::pipelines::processors::transforms::hash_join_table::BinaryHashJoinHashMap;
 use crate::pipelines::processors::transforms::hash_join_table::HashJoinHashMap;
-use crate::pipelines::processors::transforms::wrap_nullable_block;
 
 pub(crate) struct PreparedProbe<'a> {
     pub desc: Arc<HashJoinDesc>,
@@ -132,20 +131,13 @@ impl BasicHashJoin {
             .batch_limit(self.state.projected_row_bytes())
     }
 
-    pub(crate) fn prepare_probe<'a, const MATCHED_ONLY: bool, const WRAP_NULLABLE_KEYS: bool>(
+    pub(crate) fn prepare_probe<'a, const MATCHED_ONLY: bool>(
         &'a mut self,
         data: DataBlock,
     ) -> Result<PreparedProbe<'a>> {
         self.finalize_chunks();
 
-        let probe_keys = if WRAP_NULLABLE_KEYS {
-            let nullable_block = wrap_nullable_block(&data);
-            self.desc.probe_key(&nullable_block, &self.function_ctx)?
-        } else {
-            self.desc.probe_key(&data, &self.function_ctx)?
-        };
-
-        let mut keys = DataBlock::new(probe_keys, data.num_rows());
+        let mut keys = self.desc.probe_keys(&data, &self.function_ctx)?;
         let non_null_keys = match self.desc.mark_nulls_from_key {
             true => non_null_keys(keys.get_by_offset(0)),
             false => None,
@@ -252,8 +244,7 @@ impl BasicHashJoin {
             std::mem::swap(&mut chunks[chunk_index], &mut chunk_block);
         }
 
-        let keys_entries = self.desc.build_key(&chunk_block, &self.function_ctx)?;
-        let mut keys_block = DataBlock::new(keys_entries, chunk_block.num_rows());
+        let mut keys_block = self.desc.build_keys(&chunk_block, &self.function_ctx)?;
 
         let mut row_id_block = self.desc.broadcast_row_id_offset.map(|offset| {
             DataBlock::new(
@@ -385,11 +376,10 @@ impl BasicHashJoin {
             return;
         }
 
-        let unique_entry = matches!(self.desc.join_type, JoinType::InnerAny | JoinType::LeftAny)
-            || (matches!(
-                self.desc.join_type,
-                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightMark
-            ) && self.desc.other_predicate.is_none());
+        let unique_entry = matches!(
+            self.desc.join_type,
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::RightMark
+        ) && self.desc.other_predicate.is_none();
 
         let build_num_rows = *self.state.build_rows.deref();
         *self.state.hash_table.as_mut() = match (self.method.clone(), unique_entry) {
