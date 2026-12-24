@@ -70,7 +70,7 @@ impl Debug for RuntimeFilterPacket {
 ///
 /// * `packets` - A map of runtime filter packets, keyed by their unique identifier `RuntimeFilterPacket::id`.
 /// * `build_rows` - Total number of rows used when building the runtime filters.
-/// * `disable_all_due_to_spill` - Indicates if this packet comes from a spilled build and should disable all runtime filters globally.
+/// * `disabled` - No runtime filter can be built for this join; one such packet disables them all globally.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct JoinRuntimeFilterPacket {
     #[serde(default)]
@@ -78,7 +78,7 @@ pub struct JoinRuntimeFilterPacket {
     #[serde(default)]
     pub build_rows: usize,
     #[serde(default)]
-    pub disable_all_due_to_spill: bool,
+    pub disabled: bool,
 }
 
 impl JoinRuntimeFilterPacket {
@@ -86,7 +86,7 @@ impl JoinRuntimeFilterPacket {
         Self {
             packets: None,
             build_rows,
-            disable_all_due_to_spill: false,
+            disabled: false,
         }
     }
 
@@ -94,7 +94,7 @@ impl JoinRuntimeFilterPacket {
         Self {
             packets: Some(packets),
             build_rows,
-            disable_all_due_to_spill: false,
+            disabled: false,
         }
     }
 
@@ -102,7 +102,7 @@ impl JoinRuntimeFilterPacket {
         Self {
             packets: None,
             build_rows,
-            disable_all_due_to_spill: true,
+            disabled: true,
         }
     }
 }
@@ -124,7 +124,7 @@ struct FlightJoinRuntimeFilterPacket {
     #[serde(default)]
     pub packets: Option<HashMap<usize, FlightRuntimeFilterPacket>>,
     #[serde(default)]
-    pub disable_all_due_to_spill: bool,
+    pub disabled: bool,
 
     pub schema: DataSchemaRef,
 }
@@ -184,7 +184,7 @@ impl TryInto<DataBlock> for JoinRuntimeFilterPacket {
         data_block.add_meta(Some(Box::new(FlightJoinRuntimeFilterPacket {
             build_rows: self.build_rows,
             packets: join_flight_packets,
-            disable_all_due_to_spill: self.disable_all_due_to_spill,
+            disabled: self.disabled,
             schema,
         })))
     }
@@ -202,7 +202,7 @@ impl TryFrom<DataBlock> for JoinRuntimeFilterPacket {
                 return Ok(JoinRuntimeFilterPacket {
                     packets: None,
                     build_rows: flight_join_rf.build_rows,
-                    disable_all_due_to_spill: flight_join_rf.disable_all_due_to_spill,
+                    disabled: flight_join_rf.disabled,
                 });
             };
 
@@ -240,7 +240,7 @@ impl TryFrom<DataBlock> for JoinRuntimeFilterPacket {
             return Ok(JoinRuntimeFilterPacket {
                 packets: Some(flight_packets),
                 build_rows: flight_join_rf.build_rows,
-                disable_all_due_to_spill: flight_join_rf.disable_all_due_to_spill,
+                disabled: flight_join_rf.disabled,
             });
         }
 

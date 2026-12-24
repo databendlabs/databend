@@ -1,5 +1,3 @@
-# run-with-settings: enable_experimental_new_join=0
-
 # Cross joins, and Inner joins without equi keys, stream all pairs through a
 # bounded cursor. Exercise bounded batches and replay with duplicate/NULL rows,
 # predicate-only columns, and completely pruned inputs.
@@ -86,9 +84,6 @@ group by t order by t;
 ----
 2025-01-01 00:00:00.000000 +0000zero 22
 2025-01-01 08:00:00.000000 +0800zero 22
-
-statement ok
-set join_spilling_buffer_threshold_per_proc_mb = 0;
 
 statement ok
 set force_join_data_spill = 1;
@@ -250,7 +245,7 @@ order by 1, 2;
 1 2
 
 statement ok
-unset (force_join_data_spill, join_spilling_buffer_threshold_per_proc_mb, max_block_size, max_threads, disable_join_reorder);
+unset (force_join_data_spill, max_block_size, max_threads, disable_join_reorder);
 
 statement ok
 drop table cross_streaming_l;

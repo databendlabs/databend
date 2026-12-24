@@ -15,9 +15,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use databend_common_expression::Expr;
-
-use crate::runtime_filter_info::RuntimeBloomFilter;
 use crate::runtime_filter_info::RuntimeFilterEntry;
 use crate::runtime_filter_info::RuntimeFilterInfo;
 use crate::runtime_filter_info::RuntimeFilterReady;
@@ -50,15 +47,6 @@ pub trait TableContextRuntimeFilter: Send + Sync {
     }
 
     fn get_runtime_filters(&self, id: usize) -> Vec<RuntimeFilterEntry>;
-
-    fn get_bloom_runtime_filter_with_id(
-        &self,
-        id: usize,
-    ) -> Vec<(Expr<String>, RuntimeBloomFilter)>;
-
-    fn get_inlist_runtime_filter_with_id(&self, id: usize) -> Vec<Expr<String>>;
-
-    fn get_min_max_runtime_filter_with_id(&self, id: usize) -> Vec<Expr<String>>;
 
     fn runtime_filter_reports(&self) -> HashMap<usize, Vec<RuntimeFilterReport>>;
 

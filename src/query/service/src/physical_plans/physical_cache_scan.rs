@@ -28,11 +28,8 @@ use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::physical_plans::physical_plan_builder::PhysicalPlanBuilder;
-use crate::pipelines::HashJoinStateRef;
 use crate::pipelines::PipelineBuilder;
-use crate::pipelines::processors::transforms::CacheSourceState;
 use crate::pipelines::processors::transforms::HashJoinCacheState;
-use crate::pipelines::processors::transforms::NewHashJoinCacheState;
 use crate::pipelines::processors::transforms::TransformCacheScan;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -75,45 +72,31 @@ impl IPhysicalPlan for CacheScan {
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         let max_threads = builder.settings.get_max_threads()?;
-        let max_block_size = builder.settings.get_max_block_size()? as usize;
         let cache_source = &self.cache_source;
-        let cache_source_state = match builder.hash_join_states.get(&cache_source.cache_index) {
-            Some(HashJoinStateRef::OldHashJoinState(hash_join_state)) => {
-                CacheSourceState::OldHashJoinCacheState(HashJoinCacheState::new(
-                    cache_source.column_indices.clone(),
-                    hash_join_state.clone(),
-                    max_block_size,
-                ))
-            }
-            Some(HashJoinStateRef::NewHashJoinState(states, desc, column_map)) => {
-                let mut column_indexes = Vec::with_capacity(cache_source.column_indices.len());
-                for index in &cache_source.column_indices {
-                    let Some(index_in_build) = column_map.get(index) else {
-                        return Err(ErrorCode::Internal(format!(
-                            "Hash join cache column {} not found in build projection",
-                            index
-                        )));
-                    };
-                    column_indexes.push(*index_in_build);
-                }
-                CacheSourceState::NewHashJoinCacheState(NewHashJoinCacheState::new(
-                    column_indexes,
-                    states.clone(),
-                    desc.clone(),
-                    ReadSettings::from_settings(&builder.settings)?,
-                ))
-            }
-            None => {
-                return Err(ErrorCode::Internal(
-                    "Hash join state not found during building cache scan".to_string(),
-                ));
-            }
+        let Some(join) = builder.hash_join_states.get(&cache_source.cache_index) else {
+            return Err(ErrorCode::Internal(
+                "Hash join state not found during building cache scan".to_string(),
+            ));
         };
+        let mut column_indexes = Vec::with_capacity(cache_source.column_indices.len());
+        for index in &cache_source.column_indices {
+            let Some(index_in_build) = join.column_map.get(index) else {
+                return Err(ErrorCode::Internal(format!(
+                    "Hash join cache column {} not found in build projection",
+                    index
+                )));
+            };
+            column_indexes.push(*index_in_build);
+        }
+        let cache_state = HashJoinCacheState::new(
+            column_indexes,
+            join.states.clone(),
+            join.desc.clone(),
+            ReadSettings::from_settings(&builder.settings)?,
+        );
 
         builder.main_pipeline.add_source(
-            |output| {
-                TransformCacheScan::create(builder.ctx.clone(), output, cache_source_state.clone())
-            },
+            |output| TransformCacheScan::create(builder.ctx.clone(), output, cache_state.clone()),
             max_threads as usize,
         )
     }

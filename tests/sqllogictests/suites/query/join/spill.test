@@ -2,9 +2,6 @@ statement ok
 set force_join_data_spill = 1;
 
 statement ok
-set join_spilling_buffer_threshold_per_proc_mb = 1;
-
-statement ok
 create or replace table t1 as select number as a from numbers(10);
 
 statement ok

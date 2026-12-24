@@ -122,15 +122,6 @@ pub fn and_validities(lhs: Option<Bitmap>, rhs: Option<Bitmap>) -> Option<Bitmap
     }
 }
 
-pub fn or_validities(lhs: Option<Bitmap>, rhs: Option<Bitmap>) -> Option<Bitmap> {
-    match (lhs, rhs) {
-        (Some(lhs), None) => Some(lhs),
-        (None, Some(rhs)) => Some(rhs),
-        (None, None) => None,
-        (Some(lhs), Some(rhs)) => Some((&lhs) | (&rhs)),
-    }
-}
-
 /// The field nested in `array` at `path`, each step picking a field of a struct by `select`.
 /// It is NULL where any enclosing struct is, whatever it stores there: the NULLs of the
 /// structs are applied once to the field.

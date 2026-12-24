@@ -13,12 +13,15 @@ SELECT count() FROM system.settings WHERE name IN (
     'enable_distributed_merge_into',
     'enable_distributed_recluster',
     'enable_dst_hour_fix',
+    'enable_experimental_new_join',
     'enable_geo_create_table',
     'enable_hive_parquet_predict_pushdown',
     'enable_materialized_cte',
     'enable_new_copy_for_text_formats',
     'enable_refresh_aggregating_index_after_write',
     'hive_parquet_chunk_size',
+    'join_spilling_buffer_threshold_per_proc_mb',
+    'join_spilling_partition_bits',
     'nested_loop_join_threshold',
     'storage_read_buffer_size',
     'use_parquet2'
@@ -36,6 +39,13 @@ statement ok
 SET enable_bloom_runtime_filter = 0
 
 statement ok
+SET enable_experimental_new_join = 0
+
+# Retired settings no longer check the value: the range was 0 to 16.
+statement ok
+SET join_spilling_partition_bits = 32
+
+statement ok
 SET GLOBAL enable_distributed_compact = 1
 
 statement ok
@@ -45,14 +55,17 @@ statement ok
 UNSET collation
 
 statement ok
+UNSET (enable_experimental_new_join, join_spilling_partition_bits)
+
+statement ok
 UNSET GLOBAL enable_distributed_compact
 
 query I
-SETTINGS (enable_distributed_merge_into = 1, use_parquet2 = 1) SELECT 1
+SETTINGS (enable_distributed_merge_into = 1, use_parquet2 = 1, enable_experimental_new_join = 0) SELECT 1
 ----
 1
 
 query I
-SELECT /*+ SET_VAR(enable_backpressure_spiller=1) SET_VAR(storage_read_buffer_size=200) */ 1
+SELECT /*+ SET_VAR(enable_backpressure_spiller=1) SET_VAR(storage_read_buffer_size=200) SET_VAR(join_spilling_buffer_threshold_per_proc_mb=0) */ 1
 ----
 1
