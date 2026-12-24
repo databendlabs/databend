@@ -188,23 +188,25 @@ fn already_initialized() -> ErrorCode {
 /// The provider of this process.
 ///
 /// If [`install_crypto_provider`] has not been called (tests, embedded use), the default
-/// policy is used and installed as rustls' process-wide default as well.
+/// policy is installed as rustls' process-wide default. If another provider is already the
+/// process default, it is used as is, so that every TLS connection of the process runs on
+/// one provider.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     PROVIDER
         .get_or_init(|| {
-            let provider = TlsPolicy::default().crypto_provider();
-            match provider.clone().install_default() {
-                Ok(()) => CryptoProvider::get_default()
-                    .expect("the process default provider was just installed")
-                    .clone(),
-                Err(_) => {
-                    log::warn!(
-                        "another rustls crypto provider is already the process default; \
-                         TLS configs built by dependencies will use it instead of the databend policy"
-                    );
-                    Arc::new(provider)
-                }
+            if TlsPolicy::default()
+                .crypto_provider()
+                .install_default()
+                .is_err()
+            {
+                log::warn!(
+                    "another rustls crypto provider is already the process default; \
+                     every TLS connection uses it instead of the databend TLS policy"
+                );
             }
+            CryptoProvider::get_default()
+                .expect("rustls has a process default provider")
+                .clone()
         })
         .clone()
 }
