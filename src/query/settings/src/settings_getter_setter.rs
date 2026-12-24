@@ -464,14 +464,6 @@ impl Settings {
         Ok(self.try_get_u64("materialized_cte_spilling_memory_ratio")? as usize)
     }
 
-    pub fn get_join_spilling_partition_bits(&self) -> Result<usize> {
-        Ok(self.try_get_u64("join_spilling_partition_bits")? as usize)
-    }
-
-    pub fn get_join_spilling_buffer_threshold_per_proc(&self) -> Result<usize> {
-        Ok(self.try_get_u64("join_spilling_buffer_threshold_per_proc_mb")? as usize)
-    }
-
     pub fn get_spill_writer_memory_pool_size_mb(&self) -> Result<usize> {
         Ok(self.try_get_u64("spill_writer_memory_pool_size_mb")? as usize)
     }

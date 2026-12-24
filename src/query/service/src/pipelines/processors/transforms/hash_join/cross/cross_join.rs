@@ -42,6 +42,10 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 use crate::spillers::SpillsDataReader;
 
+/// The build bytes a processor holds even under memory pressure. Every round reads the whole probe
+/// side again, so small rounds would cost more than they save.
+const MIN_BUILD_BYTES: usize = 32 * 1024 * 1024;
+
 enum ReplayStage {
     FlushProbe,
     RestoreBuild,
@@ -69,8 +73,7 @@ pub struct CrossJoin {
     memory_settings: MemorySettings,
     /// Build bytes this processor added to memory, in this round once the join spills.
     build_bytes: usize,
-    /// The build bytes this processor holds even under memory pressure. Every round reads the
-    /// whole probe side again, so small rounds would cost more than they save.
+    /// [`MIN_BUILD_BYTES`], or 0 if the spill is forced.
     min_build_bytes: usize,
     writer: Option<JoinSpillWriter>,
     writer_pool_bytes: usize,
@@ -118,11 +121,10 @@ impl CrossJoin {
             max_block_bytes,
             memory_settings: MemorySettings::from_join_settings(&ctx)?,
             build_bytes: 0,
-            // The setting covers all partitions of a hash join spill, this is the share of one.
-            min_build_bytes: settings
-                .get_join_spilling_buffer_threshold_per_proc()?
-                .saturating_mul(1024 * 1024)
-                >> settings.get_join_spilling_partition_bits()?,
+            min_build_bytes: match settings.get_force_join_data_spill()? {
+                true => 0,
+                false => MIN_BUILD_BYTES,
+            },
             writer: None,
             writer_pool_bytes: settings
                 .get_spill_writer_memory_pool_size_mb()?

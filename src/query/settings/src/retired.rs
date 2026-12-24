@@ -34,6 +34,8 @@ pub const RETIRED_SETTINGS: &[&str] = &[
     "enable_new_copy_for_text_formats",
     "enable_refresh_aggregating_index_after_write",
     "hive_parquet_chunk_size",
+    "join_spilling_buffer_threshold_per_proc_mb",
+    "join_spilling_partition_bits",
     "nested_loop_join_threshold",
     "storage_read_buffer_size",
     "use_parquet2",

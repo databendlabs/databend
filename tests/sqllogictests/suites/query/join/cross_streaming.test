@@ -86,9 +86,6 @@ group by t order by t;
 2025-01-01 08:00:00.000000 +0800zero 22
 
 statement ok
-set join_spilling_buffer_threshold_per_proc_mb = 0;
-
-statement ok
 set force_join_data_spill = 1;
 
 # Check the complete bag, not just count: replay must neither lose nor repeat pairs.
@@ -248,7 +245,7 @@ order by 1, 2;
 1 2
 
 statement ok
-unset (force_join_data_spill, join_spilling_buffer_threshold_per_proc_mb, max_block_size, max_threads, disable_join_reorder);
+unset (force_join_data_spill, max_block_size, max_threads, disable_join_reorder);
 
 statement ok
 drop table cross_streaming_l;

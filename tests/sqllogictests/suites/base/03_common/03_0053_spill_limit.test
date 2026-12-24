@@ -46,9 +46,6 @@ set force_join_data_spill = 1;
 statement ok
 set disable_join_reorder = 1;
 
-statement ok
-set join_spilling_buffer_threshold_per_proc_mb = 1;
-
 query I
 select count(*) from (
     select p.number from numbers_mt(8192) p
@@ -79,4 +76,4 @@ right join numbers_mt(16384) b on p.number = b.number;
 
 statement ok
 unset (force_join_data_spill, disable_join_reorder, max_threads,
-       max_block_size, join_spilling_buffer_threshold_per_proc_mb);
+       max_block_size);
