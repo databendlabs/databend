@@ -11,6 +11,7 @@ import traceback
 import copy
 
 from argparse import ArgumentParser
+from io import BytesIO
 import shlex
 import subprocess
 from subprocess import Popen
@@ -80,20 +81,16 @@ def run_single_test(
         sleep(0.01)
 
     total_time = (datetime.now() - start_time).total_seconds()
-    # Keep SQLSTATE and the full error message; only the BendSQL query ID varies.
-    subprocess.run(
-        [
-            "sed",
-            "-i",
-            "-E",
-            "-e",
-            f"s/{args.database}/default/g",
-            "-e",
-            r"s/^Error: \[([A-Z0-9]{5}) query_id=[[:xdigit:]]{32}\]:/Error: [\1]:/",
-            stdout_file,
-        ],
-        env={**os.environ, "LC_ALL": "C"},
-        check=True,
+    original = b""
+    if os.path.exists(stdout_file):
+        with open(stdout_file, "rb") as f:
+            original = f.read()
+    stdout = original.replace(args.database.encode(), b"default")
+    # Keep SQLSTATE and the message, not the query ID or transient retry count.
+    stdout = re.sub(
+        rb"(?m)^Error: \[([0-9A-Z]{5}) query_id=[0-9a-fA-F]{32}(?: attempts=\d+)?\]:",
+        rb"Error: [\1]:",
+        stdout,
     )
 
     if proc.returncode == 0:
@@ -102,11 +99,8 @@ def run_single_test(
             with open(filter_fn, "rb") as f:
                 filters = f.readlines()
 
-            with open(stdout_file, "rb") as f:
-                stdout_lines = f.readlines()
-
             res = []
-            for line in stdout_lines:
+            for line in BytesIO(stdout):
                 line = line.strip()
                 for i in range(0, len(filters), 2):
                     flt = filters[i].strip()
@@ -118,10 +112,9 @@ def run_single_test(
 
             stdout = b"\n".join(res) + b"\n"
 
-            with open(stdout_file, "wb") as f:
-                f.write(stdout)
-
-    stdout = open(stdout_file, "rb").read() if os.path.exists(stdout_file) else b""
+    if stdout != original:
+        with open(stdout_file, "wb") as f:
+            f.write(stdout)
     stdout = str(stdout, errors="replace", encoding="utf-8")
 
     stderr = open(stderr_file, "rb").read() if os.path.exists(stderr_file) else b""
