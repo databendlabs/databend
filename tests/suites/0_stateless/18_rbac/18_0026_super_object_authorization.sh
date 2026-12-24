@@ -48,7 +48,7 @@ expect_denied() {
 	local output
 	output=$(request "$1" "$2")
 	jq -e --arg privilege "$3" '
-		(.error.code == 1063 or (.error.code == 1006 and (.error.message | contains("PermissionDenied. Code: 1063")))) and
+		.error.code == 1063 and
 		(.error.message | ascii_downcase | contains($privilege | ascii_downcase))
 	' <<<"$output" >/dev/null || {
 		printf '%s\n' "$output"
@@ -95,15 +95,18 @@ GRANT SUPER ON *.* TO super_direct_user;
 CREATE USER super_public_creator IDENTIFIED BY 'super_object_test';
 "
 
-echo '=== Legacy Connection mode allows SUPER management and named usage ==='
+echo '=== Connection names are filtered by default ==='
+expect_visible super_public_creator 'SHOW CONNECTIONS' super_private_conn 0
+
+echo '=== Legacy Connection management still requires access for named usage ==='
+bendsql_connect_root_null --query="SET GLOBAL $connection_check = 0"
 expect_allowed super_direct_user "CREATE CONNECTION super_legacy_conn STORAGE_TYPE = 's3'"
 expect_denied super_public_creator 'DESC CONNECTION super_legacy_conn' Super
 expect_allowed super_direct_user 'DROP CONNECTION super_legacy_conn'
 expect_allowed super_direct_user 'DESC CONNECTION super_private_conn'
 expect_visible super_public_creator 'SHOW CONNECTIONS' super_private_conn 1
 create_stage="CREATE STAGE super_forbidden_stage URL = 's3://bucket' CONNECTION = (CONNECTION_NAME = 'super_private_conn')"
-expect_allowed super_direct_user "$create_stage"
-bendsql_connect_root_null --query='DROP STAGE super_forbidden_stage'
+expect_denied super_direct_user "$create_stage" AccessConnection
 
 echo '=== Only SUPER can enable Connection object checks ==='
 expect_denied super_public_creator "SET GLOBAL $connection_check = 1" Super

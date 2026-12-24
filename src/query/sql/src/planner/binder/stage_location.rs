@@ -255,20 +255,15 @@ where
     }
 
     async fn get_connection(&self, name: &str) -> Result<UserDefinedConnection> {
-        if self
-            .settings
-            .get_enable_experimental_connection_privilege_check()?
-        {
-            let visibility_checker = self
-                .authorization
-                .get_visibility_checker(false, Object::Connection)
-                .await?;
-            if !visibility_checker.check_connection_visibility(name) {
-                return Err(ErrorCode::PermissionDenied(format!(
-                    "Permission denied: privilege AccessConnection is required on connection {name} for user {}",
-                    self.current_user.display(),
-                )));
-            }
+        let visibility_checker = self
+            .authorization
+            .get_visibility_checker(false, Object::Connection)
+            .await?;
+        if !visibility_checker.check_connection_visibility(name) {
+            return Err(ErrorCode::PermissionDenied(format!(
+                "Permission denied: privilege AccessConnection is required on connection {name} for user {}",
+                self.current_user.display(),
+            )));
         }
 
         self.user_api_provider
@@ -311,7 +306,11 @@ where
     async fn resolve_uri_connection(&self, uri: &mut UriLocation) -> Result<()> {
         if let Some(name) = uri.connection.get("connection_name").cloned() {
             let conn = self.resolve_connection(&name).await.map_err(|err| {
-                ErrorCode::BadArguments(format!("fail to get connection_name {name}: {err:?}"))
+                if err.code() == ErrorCode::PERMISSION_DENIED {
+                    err
+                } else {
+                    ErrorCode::BadArguments(format!("fail to get connection_name {name}: {err:?}"))
+                }
             })?;
             apply_uri_connection(uri, &name, conn)?;
         }

@@ -1,10 +1,12 @@
-=== Legacy Connection mode allows SUPER management and named usage ===
+=== Connection names are filtered by default ===
+visible=0
+=== Legacy Connection management still requires access for named usage ===
 allowed
 denied
 allowed
 allowed
 visible=1
-allowed
+denied
 === Only SUPER can enable Connection object checks ===
 denied
 allowed

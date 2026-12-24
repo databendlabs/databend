@@ -53,6 +53,7 @@ for sql in \
 done
 
 create_stage="CREATE STAGE history_access_stage URL = 's3://history-access-test' CONNECTION = (CONNECTION_NAME = 'history_access_conn')"
+run_sql "$administrator" 'SET GLOBAL enable_experimental_connection_privilege_check = 0' >/dev/null
 legacy_connection_id=$(run_sql "$administrator" "$create_stage" | jq -er '.id')
 run_sql "$administrator" 'DROP STAGE history_access_stage' >/dev/null
 run_sql "$administrator" 'SET GLOBAL enable_experimental_connection_privilege_check = 1' >/dev/null
