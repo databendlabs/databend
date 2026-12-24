@@ -1038,6 +1038,44 @@ $$;
 statement ok
 UNSET sql_dialect
 
+# A script variable reference names its SELECT item as `:var` does.
+query IIII
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET r1 := (SELECT count(*) FROM (SELECT 1 AS k, x) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r2 := (SELECT count(*) FROM (SELECT 1 AS k, x::INT) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r3 := (SELECT count(*) FROM (SELECT 1 AS k, x AS x) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r4 := (SELECT x FROM numbers(1) ORDER BY x);
+    RETURN TABLE(SELECT :r1, :r2, :r3, :r4);
+END;
+$$;
+----
+1 1 0 1
+
+query IIII
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET r1 := (SELECT count(*) FROM (SELECT 1 AS k, :x) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r2 := (SELECT count(*) FROM (SELECT 1 AS k, :x::INT) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r3 := (SELECT count(*) FROM (SELECT 1 AS k, :x AS x) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r4 := (SELECT :x FROM numbers(1) ORDER BY :x);
+    RETURN TABLE(SELECT :r1, :r2, :r3, :r4);
+END;
+$$;
+----
+1 1 0 1
+
+query error column x doesn't exist
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET y := (SELECT a.x FROM (SELECT x) a);
+    RETURN y;
+END;
+$$;
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

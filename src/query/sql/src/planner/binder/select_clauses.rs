@@ -418,7 +418,12 @@ impl Binder {
                     }
                     let root = clauses.arena.lower_ast_expr(expr)?;
                     clauses.items.push(SelectItemExpr {
-                        alias: select_item_name(expr, alias, &self.name_resolution_ctx),
+                        alias: select_item_name(
+                            expr,
+                            alias,
+                            &input_context.definition_scope,
+                            &self.name_resolution_ctx,
+                        ),
                         source: SelectItemSource::Expr { expr, root },
                         target: target_position,
                     });
