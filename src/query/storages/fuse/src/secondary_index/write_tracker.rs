@@ -22,8 +22,9 @@
 //! - `_hs/` segment statistics before `_sg/` segments
 //! - `_i_b_v2/` bloom indexes before `_b/` blocks
 //!
-//! If deleting a companion file fails, or if its in-flight write times out, the companion's
-//! parent (`_sg/` or `_b/`) is retained so VACUUM can still derive and collect both.
+//! If deleting a companion file fails, if its `close()` was cancelled, errored, or absorbed an
+//! internal storage retry, or if its in-flight write times out, the companion's parent (`_sg/`
+//! or `_b/`) is retained so VACUUM can still derive and collect both.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -32,6 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use databend_common_exception::Result;
+use databend_common_storage::RetryStats;
+use databend_common_storage::total_opendal_retries;
 use log::warn;
 use opendal::Buffer;
 use opendal::Metadata;
@@ -84,11 +87,28 @@ pub(crate) struct SealedWrites {
 pub(crate) struct WriteTracker {
     state: Mutex<TrackerState>,
     idle: Notify,
+    retry_stats: Option<Arc<RetryStats>>,
 }
 
 impl WriteTracker {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    #[cfg(test)]
+    fn with_retry_stats(stats: Arc<RetryStats>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(TrackerState::default()),
+            idle: Notify::new(),
+            retry_stats: Some(stats),
+        })
+    }
+
+    fn retry_count(&self) -> u64 {
+        match &self.retry_stats {
+            Some(stats) => stats.retried(),
+            None => total_opendal_retries(),
+        }
     }
 
     pub(crate) fn layer(self: &Arc<Self>) -> WriteTrackerLayer {
@@ -251,10 +271,12 @@ impl<W: oio::Write> oio::Write for TrackedWriter<W> {
             return Err(aborted_write_error());
         }
         // Mark uncertain before awaiting the remote PUT / CompleteMultipartUpload: if this
-        // future is cancelled or errors, the object may still land on storage later.
+        // future is cancelled, errors, or absorbs an internal storage retry (e.g. a timed-out
+        // first PUT whose retry succeeded), an earlier PUT may still land on storage later.
+        let retries_before = self.guard.tracker.retry_count();
         self.guard.closing = true;
         let res = self.inner.close().await;
-        if res.is_ok() {
+        if res.is_ok() && self.guard.tracker.retry_count() == retries_before {
             self.guard.closing = false;
         }
         res
@@ -418,12 +440,22 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
     use databend_common_base::runtime::spawn;
     use databend_common_exception::ErrorCode;
+    use databend_common_storage::DatabendRetryInterceptor;
     use opendal::Operator;
+    use opendal::layers::RetryLayer;
+    use opendal::layers::TimeoutLayer;
     use tokio::sync::Notify;
 
     use super::*;
+
+    fn isolated_tracker() -> Arc<WriteTracker> {
+        WriteTracker::with_retry_stats(Arc::new(RetryStats::default()))
+    }
 
     /// Holds `write` or `close` for a matching path until released.
     #[derive(Clone, Debug)]
@@ -520,7 +552,7 @@ mod tests {
         let base_op = Operator::new(opendal::services::Memory::default())
             .unwrap()
             .finish();
-        let tracker = WriteTracker::new();
+        let tracker = isolated_tracker();
         let tracked = base_op.clone().layer(tracker.layer());
 
         let seg_with_stats = "1/2/_sg/00000000000000000000000000000001_v4.json";
@@ -608,7 +640,7 @@ mod tests {
         let base_op = Operator::new(opendal::services::Memory::default())
             .unwrap()
             .finish();
-        let tracker = WriteTracker::new();
+        let tracker = isolated_tracker();
         let tracked = base_op.clone().layer(tracker.layer());
 
         let seg_with_stats = "1/2/_sg/00000000000000000000000000000010_v4.json";
@@ -658,7 +690,7 @@ mod tests {
         let base_op = Operator::new(opendal::services::Memory::default())
             .unwrap()
             .finish();
-        let tracker = WriteTracker::new();
+        let tracker = isolated_tracker();
         let tracked = base_op.clone().layer(tracker.layer());
         let block_without_bloom = "1/2/_b/00000000000000000000000000000013_v4.parquet";
 
@@ -710,7 +742,7 @@ mod tests {
             entered: entered.clone(),
             release: release.clone(),
         });
-        let tracker = WriteTracker::new();
+        let tracker = isolated_tracker();
         let tracked = gated_op.layer(tracker.layer());
 
         tracked.write(seg_path, "seg").await.unwrap();
@@ -773,7 +805,7 @@ mod tests {
             entered: entered.clone(),
             release: release.clone(),
         });
-        let tracker = WriteTracker::new();
+        let tracker = isolated_tracker();
         let tracked = gated_op.layer(tracker.layer());
 
         tracked.write(seg_path, "seg").await.unwrap();
@@ -814,6 +846,7 @@ mod tests {
         entered: Arc<Notify>,
         release: Arc<Notify>,
         landed: Arc<Notify>,
+        remaining_hangs: Arc<AtomicUsize>,
     }
 
     impl<A: Access> Layer<A> for DetachedPutLayer {
@@ -827,6 +860,7 @@ mod tests {
                 entered: self.entered.clone(),
                 release: self.release.clone(),
                 landed: self.landed.clone(),
+                remaining_hangs: self.remaining_hangs.clone(),
             }
         }
     }
@@ -839,6 +873,7 @@ mod tests {
         entered: Arc<Notify>,
         release: Arc<Notify>,
         landed: Arc<Notify>,
+        remaining_hangs: Arc<AtomicUsize>,
     }
 
     struct DetachedPut {
@@ -867,7 +902,7 @@ mod tests {
                     put.landed.notify_one();
                 });
                 put.entered.notify_one();
-                // Wait indefinitely until cancelled by the caller.
+                // Wait indefinitely until cancelled by the caller or timeout layer.
                 std::future::pending::<()>().await;
             }
             self.inner.close().await
@@ -900,7 +935,12 @@ mod tests {
         ) -> opendal::Result<(RpWrite, Self::Writer)> {
             let (rp, writer) = self.inner.write(path, args).await?;
             let normalized = path.trim_start_matches('/');
-            let detached = (normalized == self.target).then(|| DetachedPut {
+            let should_hang = normalized == self.target
+                && self
+                    .remaining_hangs
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok();
+            let detached = should_hang.then(|| DetachedPut {
                 path: normalized.to_string(),
                 backing: self.backing.clone(),
                 entered: self.entered.clone(),
@@ -950,6 +990,7 @@ mod tests {
                 entered: stats_entered.clone(),
                 release: stats_release.clone(),
                 landed: stats_landed.clone(),
+                remaining_hangs: Arc::new(AtomicUsize::new(1)),
             })
             .layer(DetachedPutLayer {
                 target: bloom_path.clone(),
@@ -957,8 +998,9 @@ mod tests {
                 entered: bloom_entered.clone(),
                 release: bloom_release.clone(),
                 landed: bloom_landed.clone(),
+                remaining_hangs: Arc::new(AtomicUsize::new(1)),
             });
-        let tracker = WriteTracker::new();
+        let tracker = isolated_tracker();
         let tracked = layered.layer(tracker.layer());
 
         tracked.write(seg_path, "seg").await.unwrap();
@@ -1014,7 +1056,7 @@ mod tests {
         let base_op = Operator::new(opendal::services::Memory::default())
             .unwrap()
             .finish();
-        let tracker = WriteTracker::new();
+        let tracker = isolated_tracker();
         let tracked = base_op.clone().layer(tracker.layer());
         let path = "1/2/_bd/00000000000000000000000000000050_v1.parquet";
 
@@ -1042,5 +1084,98 @@ mod tests {
         cleanup_task.await.unwrap();
 
         assert!(!base_op.exists(path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_retried_close_retains_parent_when_first_put_lands_late() {
+        let seg_path = "1/2/_sg/00000000000000000000000000000060_v4.json";
+        let stats_path =
+            TableMetaLocationGenerator::gen_segment_stats_location_from_segment_location(seg_path);
+        let block_path = "1/2/_b/00000000000000000000000000000061_v4.parquet";
+        let bloom_path =
+            TableMetaLocationGenerator::gen_bloom_index_location_from_block_location(block_path);
+        let dir_path = "1/2/_bd/00000000000000000000000000000062_v1.parquet";
+
+        let stats_entered = Arc::new(Notify::new());
+        let stats_release = Arc::new(Notify::new());
+        let stats_landed = Arc::new(Notify::new());
+        let bloom_entered = Arc::new(Notify::new());
+        let bloom_release = Arc::new(Notify::new());
+        let bloom_landed = Arc::new(Notify::new());
+
+        let base_op = Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .finish();
+        let retry_stats = Arc::new(RetryStats::default());
+        let global_before = total_opendal_retries();
+        let tracker = WriteTracker::with_retry_stats(retry_stats.clone());
+
+        // Mirror production layer order: WriteTracker -> RetryLayer -> TimeoutLayer -> backend.
+        let tracked = base_op
+            .clone()
+            .layer(DetachedPutLayer {
+                target: stats_path.clone(),
+                backing: base_op.clone(),
+                entered: stats_entered.clone(),
+                release: stats_release.clone(),
+                landed: stats_landed.clone(),
+                remaining_hangs: Arc::new(AtomicUsize::new(1)),
+            })
+            .layer(DetachedPutLayer {
+                target: bloom_path.clone(),
+                backing: base_op.clone(),
+                entered: bloom_entered.clone(),
+                release: bloom_release.clone(),
+                landed: bloom_landed.clone(),
+                remaining_hangs: Arc::new(AtomicUsize::new(1)),
+            })
+            .layer(
+                TimeoutLayer::new()
+                    .with_timeout(Duration::from_millis(30))
+                    .with_io_timeout(Duration::from_millis(30)),
+            )
+            .layer(
+                RetryLayer::new()
+                    .with_min_delay(Duration::from_millis(1))
+                    .with_notify(DatabendRetryInterceptor::new(Some(retry_stats.clone()))),
+            )
+            .layer(tracker.layer());
+
+        tracked.write(seg_path, "seg").await.unwrap();
+        tracked.write(block_path, "blk").await.unwrap();
+        tracked.write(dir_path, "dir").await.unwrap();
+
+        // First `close()` times out and detaches a slow PUT; RetryLayer retries and succeeds.
+        tracked.write(&stats_path, "stats-retry").await.unwrap();
+        tracked.write(&bloom_path, "bloom-retry").await.unwrap();
+        assert!(retry_stats.retried() >= 2);
+        assert!(total_opendal_retries() > global_before);
+
+        // Even though the outer writes returned Ok, cleanup must retain both parent files while
+        // deleting unrelated `_bd/`.
+        tracker
+            .cleanup_with(CLEANUP_DRAIN_TIMEOUT, |batch| {
+                let op = base_op.clone();
+                async move {
+                    op.delete_iter(batch).await?;
+                    Ok(())
+                }
+            })
+            .await;
+
+        assert!(!base_op.exists(dir_path).await.unwrap());
+        assert!(base_op.exists(seg_path).await.unwrap());
+        assert!(base_op.exists(block_path).await.unwrap());
+
+        // First PUTs now land after cleanup completed; their parents remain for VACUUM.
+        stats_release.notify_one();
+        stats_landed.notified().await;
+        bloom_release.notify_one();
+        bloom_landed.notified().await;
+
+        assert!(base_op.exists(&stats_path).await.unwrap());
+        assert!(base_op.exists(seg_path).await.unwrap());
+        assert!(base_op.exists(&bloom_path).await.unwrap());
+        assert!(base_op.exists(block_path).await.unwrap());
     }
 }

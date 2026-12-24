@@ -41,18 +41,18 @@ pub struct RetryStats {
 impl RetryStats {
     /// Number of retries observed so far, of any error kind.
     pub fn retried(&self) -> u64 {
-        self.retried.load(Ordering::Relaxed)
+        self.retried.load(Ordering::Acquire)
     }
 
     /// Number of `RateLimited` retries observed so far.
     pub fn rate_limited(&self) -> u64 {
-        self.rate_limited.load(Ordering::Relaxed)
+        self.rate_limited.load(Ordering::Acquire)
     }
 
     pub(crate) fn record_retry(&self, kind: ErrorKind) {
-        self.retried.fetch_add(1, Ordering::Relaxed);
+        self.retried.fetch_add(1, Ordering::Release);
         if kind == ErrorKind::RateLimited {
-            self.rate_limited.fetch_add(1, Ordering::Relaxed);
+            self.rate_limited.fetch_add(1, Ordering::Release);
         }
     }
 }

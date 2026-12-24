@@ -18,6 +18,8 @@ use std::io::ErrorKind;
 use std::io::Result;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -73,6 +75,16 @@ use crate::unsupported_fs::FS_UNSUPPORTED;
 
 static METRIC_OPENDAL_RETRIES_COUNT: LazyLock<FamilyCounter<Vec<(&'static str, String)>>> =
     LazyLock::new(|| register_counter_family("opendal_retries_count"));
+
+static TOTAL_OPENDAL_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Total retries intercepted by [`DatabendRetryInterceptor`] on this node.
+///
+/// Sample around a storage call to detect whether an internal retry occurred even when
+/// the outer call returned `Ok`.
+pub fn total_opendal_retries() -> u64 {
+    TOTAL_OPENDAL_RETRIES.load(Ordering::Acquire)
+}
 
 /// An in-memory data store is process state owned by [`DataOperator`] and cannot be reopened from
 /// `StorageParams::Memory`; reuse that instance instead of the evictable [`OperatorCache`].
@@ -776,6 +788,7 @@ impl DatabendRetryInterceptor {
 
 impl RetryInterceptor for DatabendRetryInterceptor {
     fn intercept(&self, err: &opendal::Error, dur: Duration) {
+        TOTAL_OPENDAL_RETRIES.fetch_add(1, Ordering::Release);
         let labels = vec![("err", err.kind().to_string())];
         METRIC_OPENDAL_RETRIES_COUNT.get_or_create(&labels).inc();
         if let Some(stats) = &self.retry_stats {
