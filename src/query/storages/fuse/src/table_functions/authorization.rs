@@ -46,6 +46,12 @@ pub async fn check_table_select(
     database_name: &str,
     table: &dyn Table,
 ) -> Result<()> {
+    // Session-local temporary tables have no persistent grants. Check the
+    // resolved object, not the name, which may also refer to a permanent table.
+    if table.is_temp() {
+        return Ok(());
+    }
+
     let is_shared = table.get_table_info().is_shared();
     if is_shared {
         LicenseManagerSwitch::instance()
