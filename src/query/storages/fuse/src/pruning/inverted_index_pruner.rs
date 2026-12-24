@@ -235,8 +235,8 @@ pub fn create_inverted_index_query(
         .as_ref()
         .map(|o| o.lenient)
         .unwrap_or_default();
-    // The lenient grammar parses in linear time, and gives the same AST as the strict one for
-    // a valid query. The strict one doubles its time with every nested group.
+    // Parsed with the lenient grammar, whose time is linear: the strict one doubles its time
+    // with every nested group. The two differ on a few inputs, as `a OR\nb`.
     let (ast, errors) = parse_query_lenient(&inverted_index_info.query_text);
     let query = if lenient {
         // If lenient is TRUE, invalid query text will not report an error.

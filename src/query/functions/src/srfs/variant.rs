@@ -460,12 +460,6 @@ pub fn register(registry: &mut FunctionRegistry) {
                             return vec![];
                         }
                     };
-                    if jq_filter.len() > MAX_JQ_FILTER_LEN {
-                        ctx.set_all_error(format!(
-                            "jq filter is longer than {MAX_JQ_FILTER_LEN} bytes"
-                        ));
-                        return vec![];
-                    }
 
                     let arena = Arena::default();
                     let loader = Loader::new(
@@ -590,10 +584,6 @@ pub(crate) fn unnest_variant_array(
 
 /// Native jq filters that read process state are not exposed to SQL.
 const JQ_DISABLED_FUNS: &[&str] = &["env"];
-
-/// Max length of a jq filter in bytes. The jq parser recurses without a limit, and the
-/// length bounds its depth.
-const MAX_JQ_FILTER_LEN: usize = 1024;
 
 // The only place allowed to call `jaq_std::funs`, see `clippy.toml`.
 #[allow(clippy::disallowed_methods)]

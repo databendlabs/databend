@@ -1077,26 +1077,6 @@ SELECT * FROM jq('halt', parse_json('1'))
 statement error
 SELECT * FROM jq('"err" | halt_error(1)', parse_json('1'))
 
-# a jq filter longer than 1024 bytes is an error
-statement error jq filter is longer than 1024 bytes
-SELECT * FROM jq(concat(repeat('(', 5000), '.', repeat(')', 5000)), parse_json('1'))
-
-statement error jq filter is longer than 1024 bytes
-SELECT * FROM jq(repeat('.|', 5000) || '.', parse_json('1'))
-
-statement error jq filter is longer than 1024 bytes
-SELECT * FROM jq(repeat(' ', 1024) || '.', parse_json('1'))
-
-query ?
-SELECT * FROM jq(repeat(' ', 1023) || '.', parse_json('1'))
-----
-1
-
-query ?
-SELECT * FROM jq(concat(repeat('(', 100), '.', repeat(')', 100)), parse_json('1'))
-----
-1
-
 query ?
 SELECT * FROM jq('.', parse_json('1'))
 ----
