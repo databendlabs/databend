@@ -110,6 +110,25 @@ select * from @s;
 ----
 
 statement ok
+copy into @s from t;
+
+query I
+select count(*) from list_stage(location => '@s');
+----
+1
+
+statement ok
+DROP STAGE s;
+
+statement ok
+CREATE STAGE s;
+
+query I
+select count(*) from list_stage(location => '@s');
+----
+0
+
+statement ok
 DROP STAGE s;
 
 statement ok
