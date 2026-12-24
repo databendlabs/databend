@@ -1166,7 +1166,22 @@ impl KeyRegistry {
             return self.register_alias(cx, arena, id, &alias);
         }
         let Some((tag, children)) = cx.identity_node(arena, id) else {
-            return Registered::no_part(Unidentified::node(arena, id));
+            let unidentified = Unidentified::node(arena, id);
+            // The left operand of `x IN (SELECT ..)` and of the other subquery
+            // comparisons is written in this SELECT, unlike the subquery: its
+            // nodes are parts, and checked against the domain, as any other.
+            let child = match arena.get(id) {
+                CoreExpr::Subquery {
+                    child_expr: Some(child),
+                    ..
+                } => *child,
+                _ => return Registered::no_part(unidentified),
+            };
+            let unidentified = match self.register_node(cx, arena, child) {
+                Registered::Part(_) => unidentified,
+                Registered::NoPart(found) => Unidentified::merge(Some(unidentified), *found),
+            };
+            return Registered::no_part(unidentified);
         };
         let mut unidentified = (!self.identities.ordinary && tag.is_ordinary_only())
             .then(|| Unidentified::node(arena, id));
