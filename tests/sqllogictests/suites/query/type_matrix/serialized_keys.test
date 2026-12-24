@@ -4,9 +4,6 @@
 # Geography and Geometry have no `eq`, so the join compares the tuple (k, k2).
 # The key column is nullable but holds no NULLs: a NULL field inside a tuple
 # key is not what these cases check.
-#
-# The same file is rerun on the legacy join path.
-# run-with-settings: enable_experimental_new_join=0
 
 ## GEOGRAPHY NULL with STRING, composite key
 statement ok

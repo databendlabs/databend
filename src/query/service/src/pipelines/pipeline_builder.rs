@@ -28,17 +28,17 @@ use crate::interpreters::CreateTableInterpreter;
 use crate::physical_plans::PhysicalPlan;
 use crate::pipelines::PipelineBuildResult;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::HashJoinState;
 use crate::pipelines::processors::transforms::HybridLevelStates;
 use crate::servers::flight::v1::exchange::DefaultExchangeInjector;
 use crate::servers::flight::v1::exchange::ExchangeInjector;
 use crate::sessions::QueryContext;
 
 #[derive(Clone)]
-pub enum HashJoinStateRef {
-    OldHashJoinState(Arc<HashJoinState>),
-    /// The map gives the index of each cached column in the build schema.
-    NewHashJoinState(HybridLevelStates, Arc<HashJoinDesc>, HashMap<Symbol, usize>),
+pub struct HashJoinStateRef {
+    pub states: HybridLevelStates,
+    pub desc: Arc<HashJoinDesc>,
+    /// The index of each cached column in the build schema.
+    pub column_map: HashMap<Symbol, usize>,
 }
 
 pub struct PipelineBuilder {
@@ -72,6 +72,15 @@ impl PipelineBuilder {
             hash_join_states: HashMap::new(),
             r_cte_scan_interpreters: vec![],
         }
+    }
+
+    /// A builder for a pipeline that runs beside this one, on its own `QueryContext`.
+    pub fn create_sub_pipeline_builder(&self) -> PipelineBuilder {
+        let sub_context = QueryContext::create_from(self.ctx.as_ref());
+        let mut sub_builder =
+            PipelineBuilder::create(self.func_ctx.clone(), self.settings.clone(), sub_context);
+        sub_builder.hash_join_states = self.hash_join_states.clone();
+        sub_builder
     }
 
     pub fn finalize(mut self, plan: &PhysicalPlan) -> Result<PipelineBuildResult> {

@@ -86,7 +86,6 @@ fn cross_join(probe: DataBlock, build: DataBlock, predicate: Option<Expr>) -> Ha
         non_equi_conditions: predicate.into_iter().map(|p| p.as_remote_expr()).collect(),
         join_type: JoinType::Cross,
         marker_index: None,
-        from_correlated_subquery: false,
         mark_nulls_from_key: false,
         probe_to_build: vec![],
         output_schema: Arc::new(DataSchema::new(fields)),
@@ -100,29 +99,12 @@ fn cross_join(probe: DataBlock, build: DataBlock, predicate: Option<Expr>) -> Ha
     }
 }
 
-/// Runs the join on the legacy and the new executor, which must agree.
 async fn run_cross_join(
     fixture: &TestFixture,
     join: HashJoin,
     block_size: usize,
     spill: bool,
     limit: Option<usize>,
-) -> anyhow::Result<Vec<DataBlock>> {
-    let legacy = run_cross_join_on(fixture, join.clone(), block_size, spill, limit, false).await?;
-    let new = run_cross_join_on(fixture, join, block_size, spill, limit, true).await?;
-    if limit.is_none() {
-        assert_eq!(rows(&legacy), rows(&new));
-    }
-    Ok(new)
-}
-
-async fn run_cross_join_on(
-    fixture: &TestFixture,
-    join: HashJoin,
-    block_size: usize,
-    spill: bool,
-    limit: Option<usize>,
-    new_join: bool,
 ) -> anyhow::Result<Vec<DataBlock>> {
     // QueryContext reapplies session changes on get_settings(), so override
     // the fixture's session default rather than a query-local max_threads.
@@ -135,16 +117,6 @@ async fn run_cross_join_on(
     settings.set_setting("max_block_size".into(), block_size.to_string())?;
     assert_eq!(ctx.get_settings().get_max_threads()?, 2);
     settings.set_setting("force_join_data_spill".into(), u8::from(spill).to_string())?;
-    settings.set_setting(
-        "enable_experimental_new_join".into(),
-        u8::from(new_join).to_string(),
-    )?;
-    if spill {
-        settings.set_setting(
-            "join_spilling_buffer_threshold_per_proc_mb".into(),
-            "0".into(),
-        )?;
-    }
     // A zero-column build is only a row count and never spills, so the
     // probe side does not spill either. The planner, not the pipeline, makes
     // a zero-column side the build, so a zero-column probe still spills here.
@@ -153,13 +125,6 @@ async fn run_cross_join_on(
     plan.adjust_plan_id(&mut 0);
     let mut pipelines = PipelineBuilder::create(ctx.get_function_context()?, settings, ctx.clone())
         .finalize(&plan)?;
-    let pipeline = pipelines.main_pipeline.display_indent().to_string();
-    assert_eq!(
-        pipeline.contains("TransformHashJoin"),
-        new_join,
-        "{pipeline}"
-    );
-    assert_eq!(pipeline.contains("HashJoinProbe"), !new_join, "{pipeline}");
     if let Some(limit) = limit {
         // Attach LIMIT after physical planning so it cannot be pushed into
         // either input: downstream must close an actually active Cross cursor.
@@ -469,10 +434,7 @@ async fn test_cross_join_zero_column_large_counts_and_early_limit() -> anyhow::R
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_cross_join_sql_replay_and_early_limit() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
-    for (threads, buffer_threshold, new_join) in [(1, 0), (2, 0), (1, 1)]
-        .into_iter()
-        .flat_map(|(threads, threshold)| [(threads, threshold, false), (threads, threshold, true)])
-    {
+    for threads in [1, 2] {
         // Keep this setting on the session: otherwise the fixture's default
         // of eight threads overwrites it and can hide per-worker replay bugs.
         fixture
@@ -485,18 +447,9 @@ async fn test_cross_join_sql_replay_and_early_limit() -> anyhow::Result<()> {
                 let settings = ctx.get_settings();
                 settings.set_setting("max_block_size".into(), "3".into())?;
                 settings.set_setting("disable_join_reorder".into(), "1".into())?;
-                settings.set_setting(
-                    "enable_experimental_new_join".into(),
-                    u8::from(new_join).to_string(),
-                )?;
                 settings.set_setting("force_join_data_spill".into(), "1".into())?;
-                settings.set_setting(
-                    "join_spilling_buffer_threshold_per_proc_mb".into(),
-                    buffer_threshold.to_string(),
-                )?;
                 // Unlike a ConstantTableScan, these sources emit many input
-                // blocks per worker. A zero threshold replays them from files; a
-                // nonzero threshold keeps them in memory.
+                // blocks per worker.
                 let join = if filtered {
                     "JOIN numbers(37) b ON a.number <> b.number"
                 } else {
@@ -532,13 +485,8 @@ async fn test_cross_join_sql_replay_and_early_limit() -> anyhow::Result<()> {
                 }
                 assert_eq!(ctx.get_settings().get_max_threads()?, threads);
                 let progress = ctx.get_total_spill_progress();
-                if buffer_threshold == 0 {
-                    assert!(progress.file_nums >= 2, "expected both sides to spill");
-                    assert!(progress.bytes > 0);
-                } else {
-                    assert_eq!(progress.file_nums, 0, "expected no spill files");
-                    assert_eq!(progress.bytes, 0);
-                }
+                assert!(progress.file_nums >= 2, "expected both sides to spill");
+                assert!(progress.bytes > 0);
             }
         }
     }

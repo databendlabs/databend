@@ -555,20 +555,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
                 }),
-                ("join_spilling_partition_bits", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(4),
-                    desc: "Set the number of partitions for join spilling. Default value is 4, it means 2^4 partitions.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=16)),
-                }),
-                ("join_spilling_buffer_threshold_per_proc_mb", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(512),
-                    desc: "Set the spilling buffer threshold (MB) for each join processor.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
                 ("spill_writer_memory_pool_size_mb", DefaultSettingValue {
                     value: UserSettingValue::UInt64(20),
                     desc: "Set the memory pool size (MB) for each spill writer.",
@@ -1815,13 +1801,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
-                ("enable_experimental_new_join", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enables the experimental new join implement",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("experimental_s3_storage_class", DefaultSettingValue {
                     value: {

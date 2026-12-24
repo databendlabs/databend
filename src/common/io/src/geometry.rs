@@ -157,8 +157,32 @@ pub(crate) fn str_to_geo(input: &str) -> Result<(Geometry, Option<i32>)> {
     }
 }
 
+/// Max nesting of parentheses in a WKT text, same as for WKB. The WKT parser recurses on
+/// nested geometries without a limit.
+const MAX_WKT_DEPTH: usize = 128;
+
+fn check_wkt_depth(input: &str) -> Result<()> {
+    let mut depth = 0usize;
+    for byte in input.bytes() {
+        match byte {
+            b'(' => {
+                depth += 1;
+                if depth > MAX_WKT_DEPTH {
+                    return Err(ErrorCode::GeometryError(format!(
+                        "WKT geometry nesting exceeds maximum depth of {MAX_WKT_DEPTH}"
+                    )));
+                }
+            }
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Parses an EWKT input and returns Geometry object and SRID.
 pub(crate) fn ewkt_str_to_geo(input: &str) -> Result<(Geometry, Option<i32>)> {
+    check_wkt_depth(input)?;
     if input.starts_with(['s']) || input.starts_with(['S']) {
         if let Some((srid_input, wkt_input)) = input.split_once(';') {
             let srid_input = srid_input.to_uppercase();
