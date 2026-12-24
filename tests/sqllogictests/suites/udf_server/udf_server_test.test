@@ -719,57 +719,55 @@ select sum((value::Int)::Int) from system.metrics where metric = 'external_runni
 0
 
 statement ok
-CREATE OR REPLACE FUNCTION stage_summary(data_stage STAGE_LOCATION, value INT) RETURNS STRING LANGUAGE python HANDLER = 'stage_summary' ADDRESS = 'http://0.0.0.0:8815';
+CREATE OR REPLACE FUNCTION fetch_url_text(file_url VARCHAR) RETURNS STRING LANGUAGE python HANDLER = 'fetch_url_text' ADDRESS = 'http://0.0.0.0:8815';
 
 statement ok
-CREATE OR REPLACE FUNCTION multi_stage_process(input_stage STAGE_LOCATION, output_stage STAGE_LOCATION, value INT) RETURNS INT LANGUAGE python HANDLER = 'multi_stage_process' ADDRESS = 'http://0.0.0.0:8815';
-
-statement ok
-CREATE OR REPLACE FUNCTION immutable_multi_stage_process(input_stage STAGE_LOCATION, output_stage STAGE_LOCATION, value VARCHAR) RETURNS INT LANGUAGE python IMMUTABLE HANDLER = 'immutable_multi_stage_process' ADDRESS = 'http://0.0.0.0:8815';
-
-statement ok
-CREATE OR REPLACE FUNCTION stage_summary_udtf(data_stage STAGE_LOCATION, arg int) RETURNS TABLE (stage_name varchar, stage_type varchar, bucket varchar,relative_path varchar, value int, summary varchar) LANGUAGE python HANDLER = 'stage_summary_udtf' HEADERS = ('X-Authorization' = '123') ADDRESS = 'http://0.0.0.0:8815';
-
-statement ok
-CREATE OR REPLACE FUNCTION multi_stage_process_udtf(input_stage STAGE_LOCATION, output_stage STAGE_LOCATION, arg int) RETURNS TABLE (input_stage varchar, output_stage varchar, input_bucket varchar, output_bucket varchar, input_relative_path varchar, output_relative_path varchar, result int) LANGUAGE python HANDLER = 'multi_stage_process_udtf' HEADERS = ('X-Authorization' = '123') ADDRESS = 'http://0.0.0.0:8815';
+CREATE OR REPLACE FUNCTION fetch_url_lines_udtf(file_url VARCHAR) RETURNS TABLE (line_no INT, line VARCHAR) LANGUAGE python HANDLER = 'fetch_url_lines_udtf' HEADERS = ('X-Authorization' = '123') ADDRESS = 'http://0.0.0.0:8815';
 
 # Metadata hides authentication headers for scalar and table UDFs. Calls in
 # this file still check that the original headers are sent to the UDF server.
 query TBB
 SELECT name, definition LIKE '%HEADERS = (X-Authorization = ***)%', definition NOT LIKE '%123%'
 FROM system.user_functions
-WHERE name IN ('success_check_headers', 'stage_summary_udtf')
+WHERE name IN ('success_check_headers', 'fetch_url_lines_udtf')
 ORDER BY name
 ----
-stage_summary_udtf 1 1
+fetch_url_lines_udtf 1 1
 success_check_headers 1 1
 
 statement ok
 CREATE OR REPLACE STAGE s3_stage URL = 's3://test/' CONNECTION = ( AWS_KEY_ID = 'minioadmin' AWS_SECRET_KEY = 'minioadmin' ENDPOINT_URL = 'http://127.0.0.1:9900') FILE_FORMAT = (TYPE = CSV);
 
+statement ok
+COPY INTO @s3_stage/presign_test/sample.csv
+FROM (SELECT 1 AS id, 'alpha' AS label UNION ALL SELECT 2 AS id, 'beta' AS label ORDER BY id)
+FILE_FORMAT = (TYPE = CSV)
+SINGLE = true
+USE_RAW_PATH = true
+OVERWRITE = true;
+
 query T
-SELECT stage_summary(@s3_stage/input/2024/, 21)
+SELECT fetch_url_text(get_presigned_url(@s3_stage, 'presign_test/sample.csv'))
 ----
-s3_stage:test:input/2024/:21
+1,alpha
+2,beta
 
-query I
-SELECT multi_stage_process(@s3_stage/input/2024/, @s3_stage/output/2024, 21)
+query IT
+SELECT line_no, line
+FROM fetch_url_lines_udtf((SELECT get_presigned_url(@s3_stage, 'presign_test/sample.csv', 300)))
+ORDER BY line_no
 ----
-29
+1 1,alpha
+2 2,beta
 
-query I
-SELECT immutable_multi_stage_process(@s3_stage/input/2024/, @s3_stage/output/2024, 'hello')
-----
-13
+statement ok
+REMOVE @s3_stage/presign_test/sample.csv;
 
-query ??????
-SELECT * from stage_summary_udtf(@s3_stage/output/2024, 21)
-----
-s3_stage External test output/2024 21 s3_stage:test:output/2024:21
-s3_stage External test output/2024 22 s3_stage:test:output/2024:22
+statement ok
+DROP FUNCTION fetch_url_text;
 
-query ???????
-SELECT * from multi_stage_process_udtf(@s3_stage/input/2024/, @s3_stage/output/2024, 21)
-----
-s3_stage s3_stage test test input/2024/ output/2024 29
-s3_stage s3_stage test test input/2024/ output/2024 30
+statement ok
+DROP FUNCTION fetch_url_lines_udtf;
+
+statement ok
+DROP STAGE s3_stage;

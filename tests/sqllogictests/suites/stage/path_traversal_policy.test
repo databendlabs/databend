@@ -33,5 +33,11 @@ select read_file('@~/../blocked.csv')
 statement error stage path traversal is not allowed by stage_path_traversal_policy
 select read_file('@path_traversal_policy', '../blocked.csv')
 
+statement error stage path traversal is not allowed by stage_path_traversal_policy
+select get_presigned_url(@path_traversal_policy, '../blocked.csv')
+
+statement error stage path traversal is not allowed by stage_path_traversal_policy
+select get_presigned_url(@~, '../blocked.csv')
+
 statement ok
 drop stage if exists path_traversal_policy

@@ -14,6 +14,8 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::fmt::Formatter;
 
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::ErrorCode;
@@ -23,6 +25,7 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_meta_app::principal::masked_headers_for_debug;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::IndexType;
@@ -173,7 +176,7 @@ impl IPhysicalPlan for Udf {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize)]
+#[derive(Clone, Eq, Hash, PartialEq, serde::Deserialize)]
 pub struct UdfFunctionDesc {
     #[serde(default)]
     pub external_access_integrations: Vec<String>,
@@ -187,6 +190,25 @@ pub struct UdfFunctionDesc {
 
     #[serde(alias = "policy_udf_type")]
     pub udf_type: UDFType,
+}
+
+impl Debug for UdfFunctionDesc {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdfFunctionDesc")
+            .field(
+                "external_access_integrations",
+                &self.external_access_integrations,
+            )
+            .field("name", &self.name)
+            .field("func_name", &self.func_name)
+            .field("output_column", &self.output_column)
+            .field("arg_indices", &self.arg_indices)
+            .field("arg_exprs", &self.arg_exprs)
+            .field("data_type", &self.data_type)
+            .field("headers", &masked_headers_for_debug(&self.headers))
+            .field("udf_type", &self.udf_type)
+            .finish()
+    }
 }
 
 impl Serialize for UdfFunctionDesc {
@@ -225,7 +247,6 @@ impl From<UdfFunctionDesc> for ScriptUdfFunctionDesc {
             arg_indices: value.arg_indices,
             arg_exprs: value.arg_exprs,
             data_type: value.data_type,
-            headers: value.headers,
             udf_type: value.udf_type,
         }
     }
@@ -317,5 +338,32 @@ impl PhysicalPlanBuilder {
             stat_info: Some(stat_info),
             meta: PhysicalPlanMeta::new("Udf"),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_udf_function_desc_debug_masks_headers() {
+        let desc = UdfFunctionDesc {
+            external_access_integrations: vec![],
+            name: "f".to_string(),
+            func_name: "h".to_string(),
+            output_column: Symbol::default(),
+            arg_indices: vec![],
+            arg_exprs: vec![],
+            data_type: Box::new(DataType::String),
+            headers: BTreeMap::from([(
+                "Authorization".to_string(),
+                "Bearer top-secret".to_string(),
+            )]),
+            udf_type: UDFType::Server("https://udf.example.com".to_string()),
+        };
+        let dbg = format!("{desc:?}");
+        assert!(dbg.contains("Authorization"), "{dbg}");
+        assert!(dbg.contains("***"), "{dbg}");
+        assert!(!dbg.contains("top-secret"), "{dbg}");
     }
 }

@@ -12,13 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+
+use chrono::Utc;
 use databend_common_base::runtime::CaptureLogSettings;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayloadExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::TableDataType;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::principal::UDFDefinition;
+use databend_common_meta_app::principal::UDFServer;
+use databend_common_meta_app::principal::UDTFServer;
+use databend_common_meta_app::principal::UserDefinedFunction;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_sql::binder::StagePathAccess;
@@ -72,6 +80,7 @@ async fn test_stored_locations_respect_allow_insecure() -> Result<()> {
         .await?;
     for sql in [
         "select read_file('@stored_http_stage/a')",
+        "select get_presigned_url('@stored_http_stage', 'a')",
         "list @stored_http_stage",
     ] {
         let err = query_error(&fixture, sql).await;
@@ -217,6 +226,11 @@ async fn test_read_file_rejects_parent_components() -> Result<()> {
         "select read_file('@read_file_stage', path) from read_file_paths",
         "select read_file(stage_name, '../x') from read_file_paths",
         "select read_file(stage_name, path) from read_file_paths",
+        "select get_presigned_url(@~, '../x')",
+        "select get_presigned_url(@read_file_stage, 'a/../../x')",
+        "select get_presigned_url('@read_file_stage', path) from read_file_paths",
+        "select get_presigned_url(stage_name, '../x') from read_file_paths",
+        "select get_presigned_url(stage_name, path) from read_file_paths",
     ] {
         let err = query_error(&fixture, sql).await;
         assert!(
@@ -224,6 +238,135 @@ async fn test_read_file_rejects_parent_components() -> Result<()> {
                 .contains("stage path traversal is not allowed"),
             "{sql}: {err}"
         );
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_get_presigned_url_disabled_by_policy() -> Result<()> {
+    let mut disabled_config = ConfigBuilder::create().config();
+    disabled_config.query.common.presign_download.enabled = false;
+    let fixture = TestFixture::setup_with_config(&disabled_config).await?;
+    add_external_stage(
+        &fixture,
+        "s3_policy_stage",
+        MockS3::instance().storage_params(),
+    )
+    .await?;
+
+    for sql in [
+        "select get_presigned_url(@s3_policy_stage, 'a.txt')",
+        "select get_presigned_url(@s3_policy_stage, NULL)",
+    ] {
+        let err = query_error(&fixture, sql).await;
+        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
+        assert!(
+            err.message()
+                .contains("PRESIGN Download is disabled by server configuration"),
+            "{sql}: {err}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_get_presigned_url_capped_by_policy() -> Result<()> {
+    let mut capped_config = ConfigBuilder::create().config();
+    capped_config.query.common.presign_download.max_expire_secs = 120;
+    let fixture = TestFixture::setup_with_config(&capped_config).await?;
+    add_external_stage(
+        &fixture,
+        "s3_capped_stage",
+        MockS3::instance().storage_params(),
+    )
+    .await?;
+
+    let stream = fixture
+        .execute_query("select get_presigned_url(@s3_capped_stage, 'dir/file.txt', 3600)")
+        .await?;
+    let blocks: Vec<DataBlock> = stream.try_collect().await?;
+    let val = blocks[0]
+        .get_by_offset(0)
+        .index(0)
+        .expect("expected one row")
+        .to_owned();
+    let url = val.as_string().expect("expected presigned url string");
+    assert!(url.contains("dir/file.txt"), "{url}");
+    assert!(url.contains("X-Amz-Expires=120"), "{url}");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_legacy_stage_location_udf_rejected() -> Result<()> {
+    let mut config = ConfigBuilder::create().config();
+    config.query.common.enable_udf_server = true;
+    config.query.common.udf_server_allow_insecure = true;
+    config.query.common.udf_server_allow_list = vec!["http://127.0.0.1:8815".to_string()];
+    let fixture = TestFixture::setup_with_config(&config).await?;
+    add_external_stage(
+        &fixture,
+        "legacy_s3_stage",
+        MockS3::instance().storage_params(),
+    )
+    .await?;
+
+    let legacy_udf = UserDefinedFunction {
+        name: "legacy_stage_udf".to_string(),
+        description: String::new(),
+        definition: UDFDefinition::UDFServer(UDFServer {
+            external_access_integrations: vec![],
+            address: "http://127.0.0.1:8815".to_string(),
+            handler: "legacy_stage_udf".to_string(),
+            headers: BTreeMap::new(),
+            language: "python".to_string(),
+            arg_names: vec!["src".to_string(), "v".to_string()],
+            arg_types: vec![
+                TableDataType::Nullable(Box::new(TableDataType::StageLocation)),
+                TableDataType::Nullable(Box::new(TableDataType::Number(
+                    databend_common_expression::types::NumberDataType::Int32,
+                ))),
+            ],
+            return_type: TableDataType::Nullable(Box::new(TableDataType::String)),
+            immutable: Some(true),
+        }),
+        created_on: Utc::now(),
+        update_on: Utc::now(),
+    };
+    let legacy_udtf = UserDefinedFunction {
+        name: "legacy_stage_udtf".to_string(),
+        description: String::new(),
+        definition: UDFDefinition::UDTFServer(UDTFServer {
+            address: "http://127.0.0.1:8815".to_string(),
+            handler: "legacy_stage_udtf".to_string(),
+            headers: BTreeMap::new(),
+            language: "python".to_string(),
+            arg_names: vec!["src".to_string()],
+            arg_types: vec![TableDataType::Nullable(Box::new(
+                TableDataType::StageLocation,
+            ))],
+            return_types: vec![("v".to_string(), TableDataType::String)],
+            immutable: None,
+        }),
+        created_on: Utc::now(),
+        update_on: Utc::now(),
+    };
+
+    UserApiProvider::instance()
+        .add_udf_with_owner(&fixture.default_tenant(), legacy_udf, true, None)
+        .await?;
+    UserApiProvider::instance()
+        .add_udf_with_owner(&fixture.default_tenant(), legacy_udtf, true, None)
+        .await?;
+
+    for sql in [
+        "select legacy_stage_udf(@legacy_s3_stage/a.txt, 1)",
+        "select * from legacy_stage_udtf(@legacy_s3_stage/a.txt)",
+    ] {
+        let err = query_error(&fixture, sql).await;
+        assert_eq!(err.code(), ErrorCode::INVALID_ARGUMENT, "{sql}: {err}");
     }
 
     Ok(())

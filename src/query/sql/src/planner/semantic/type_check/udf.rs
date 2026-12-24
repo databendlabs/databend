@@ -48,7 +48,6 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
-use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::types::DataType;
@@ -58,14 +57,14 @@ use databend_common_functions::is_builtin_function;
 use databend_common_meta_app::principal::LambdaUDF;
 use databend_common_meta_app::principal::ScalarUDF;
 use databend_common_meta_app::principal::StageInfo;
-use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::principal::UDAFScript;
 use databend_common_meta_app::principal::UDFDefinition;
 use databend_common_meta_app::principal::UDFScript;
 use databend_common_meta_app::principal::UDFServer;
 use databend_common_meta_app::principal::UserDefinedFunction;
-use databend_common_meta_app::storage::StorageParams;
+use databend_common_storage::StagePresignOp;
 use databend_common_storage::init_stage_operator;
+use databend_common_storage::presign_stage_object;
 use databend_common_users::UserApiProvider;
 use itertools::Itertools;
 use parking_lot::RwLock;
@@ -79,7 +78,6 @@ use super::CoreExprArena;
 use super::CoreExprId;
 use super::CoreUdfCallArgs;
 use super::FullTypeCheckAdapter;
-use super::StageLocationParam;
 use super::TypeChecker;
 use super::UdafNames;
 use super::UdfAdapter;
@@ -381,23 +379,15 @@ impl FullTypeCheckAdapter {
                         location, err
                     ))
                 })?;
-                if !op.info().full_capability().presign {
-                    return Err(ErrorCode::StorageUnsupported(
-                        "storage doesn't support presign operation",
-                    ));
-                }
                 op.stat(&path).await.map_err(|err| {
                     ErrorCode::SemanticError(format!(
                         "Failed to stat UDF import '{}': {}",
                         location, err
                     ))
                 })?;
-                let presigned = op.presign_read(&path, expire).await.map_err(|err| {
-                    ErrorCode::SemanticError(format!(
-                        "Failed to presign UDF import '{}': {}",
-                        location, err
-                    ))
-                })?;
+                let presigned =
+                    presign_stage_object(&stage_info, &op, &path, StagePresignOp::Download, expire)
+                        .await?;
                 let headers = presigned
                     .header()
                     .into_iter()
@@ -564,12 +554,7 @@ impl UdfAdapter for FullTypeCheckAdapter {
         udf_definition: UDFServer,
     ) -> Result<Scalar> {
         let block_entries = args
-            .zip(
-                udf_definition
-                    .arg_types
-                    .iter()
-                    .filter(|ty| ty.remove_nullable() != TableDataType::StageLocation),
-            )
+            .zip(udf_definition.arg_types.iter())
             .map(|(arg, dest_type)| {
                 BlockEntry::new_const_column(table_type_to_data_type(dest_type), arg, 1)
             })
@@ -689,7 +674,6 @@ impl UdfAdapter for FullTypeCheckAdapter {
 
 struct UdfCallResolver<A: UdfAdapter> {
     udf_adapter: A,
-    func_ctx: FunctionContext,
 }
 
 struct UdfArgument {
@@ -826,7 +810,6 @@ where A: super::TypeCheckAdapter
         let udf = {
             let mut udf_resolver = UdfCallResolver {
                 udf_adapter: self.adapter.udf_adapter()?,
-                func_ctx: self.func_ctx.clone(),
             };
             udf_resolver.resolve_udf(span, udf, &arguments)?
         };
@@ -1176,11 +1159,19 @@ where A: UdfAdapter
         span: Span,
         name: String,
         arguments: &[UdfArgument],
-        mut udf_definition: UDFServer,
+        udf_definition: UDFServer,
         validate_address: bool,
     ) -> Result<UdfResolveResult> {
         if validate_address {
             self.udf_adapter.validate_udf_server(&udf_definition)?;
+        }
+        for dest_type in &udf_definition.arg_types {
+            if dest_type.remove_nullable() == TableDataType::StageLocation {
+                return Err(ErrorCode::InvalidArgument(
+                    "Unsupported UDF argument type: STAGE_LOCATION",
+                )
+                .set_span(span));
+            }
         }
         if arguments.len() != udf_definition.arg_types.len() {
             return Err(ErrorCode::InvalidArgument(format!(
@@ -1193,75 +1184,18 @@ where A: UdfAdapter
 
         let mut all_args_const = true;
         let mut args = Vec::with_capacity(arguments.len());
-        let mut stage_locations = Vec::new();
-        for (i, (argument, dest_type)) in arguments
-            .iter()
-            .zip(udf_definition.arg_types.iter())
-            .enumerate()
-        {
+        for (argument, dest_type) in arguments.iter().zip(udf_definition.arg_types.iter()) {
             let dest_type_no_nullable = dest_type.remove_nullable();
-            let is_stage_location = dest_type_no_nullable == TableDataType::StageLocation;
             let dest_type_data = table_type_to_data_type(dest_type);
             let dest_type_no_nullable_data = table_type_to_data_type(&dest_type_no_nullable);
 
             // TODO: support cast constant
             if !matches!(argument.scalar, ScalarExpr::ConstantExpr(_))
-                || (argument.data_type != dest_type_no_nullable_data && !is_stage_location)
+                || argument.data_type != dest_type_no_nullable_data
             {
                 all_args_const = false;
             }
-            if is_stage_location {
-                if udf_definition.arg_names.is_empty() {
-                    return Err(ErrorCode::InvalidArgument(
-                        "StageLocation must have a corresponding variable name",
-                    ));
-                }
-                let Some(Scalar::String(location)) = argument
-                    .scalar
-                    .constant_value(&self.func_ctx)
-                    .map(|(value, _)| value)
-                else {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "invalid parameter {argument} for udf function, expected constant string",
-                        argument = argument.display_name
-                    ))
-                    .set_span(span));
-                };
-                let mut resolved = self
-                    .udf_adapter
-                    .load_stage_locations(std::slice::from_ref(&location))?;
-                let (stage_info, relative_path) = resolved.pop().unwrap();
-
-                if !matches!(stage_info.stage_type, StageType::External) {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "stage {} type is {}, UDF only support External Stage",
-                        stage_info.stage_name, stage_info.stage_type,
-                    ))
-                    .set_span(span));
-                }
-                if let StorageParams::S3(config) = &stage_info.stage_params.storage {
-                    if !config.security_token.is_empty() || !config.role_arn.is_empty() {
-                        return Err(ErrorCode::SemanticError(format!(
-                            "StageLocation: @{} must use a separate credential",
-                            location
-                        )));
-                    }
-                }
-
-                stage_locations.push(StageLocationParam {
-                    param_name: udf_definition.arg_names[i].clone(),
-                    relative_path,
-                    stage_info,
-                });
-                continue;
-            }
             args.push(argument.cast_to(&dest_type_data));
-        }
-        if !stage_locations.is_empty() {
-            let stage_location_value = serde_json::to_string(&stage_locations)?;
-            udf_definition
-                .headers
-                .insert("databend-stage-mapping".to_string(), stage_location_value);
         }
         let immutable = udf_definition.immutable.unwrap_or_default();
         // Keep policy-controlled calls in the execution plan so a cached plan
