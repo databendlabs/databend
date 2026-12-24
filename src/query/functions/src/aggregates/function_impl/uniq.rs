@@ -524,15 +524,18 @@ where T: Decimal + HashtableKeyable
         let DataType::Decimal(size) = data_type.remove_nullable() else {
             unreachable!()
         };
-        let mut builder = ArrayType::<BinaryType>::downcast_builder(builder);
-        let mut buf = Vec::new();
+        // Write each item straight into the binary values to skip a per-key buffer copy.
+        let array = builder.as_array_mut().unwrap();
+        let items = array.builder.as_binary_mut().unwrap();
         for key in self.keys.iter() {
-            buf.clear();
             let scalar = T::upcast_scalar(*key.key(), size);
-            <[Scalar] as BorshSerialize>::serialize(std::slice::from_ref(&scalar), &mut buf)?;
-            builder.put_item(&buf);
+            <[Scalar] as BorshSerialize>::serialize(
+                std::slice::from_ref(&scalar),
+                &mut items.data,
+            )?;
+            items.commit_row();
         }
-        builder.commit_row();
+        array.commit_row();
         Ok(())
     }
 
@@ -550,6 +553,12 @@ where T: Decimal + HashtableKeyable
                 )));
             }
             let scalar = <Scalar as BorshDeserialize>::deserialize_reader(&mut bytes)?;
+            if !bytes.is_empty() {
+                return Err(ErrorCode::BadDataValueType(format!(
+                    "Unexpected {} trailing bytes in serialized Decimal uniq item",
+                    bytes.len()
+                )));
+            }
             let val = decode_decimal_scalar::<T>(scalar)?;
             changed |= self.keys.set_insert(val).is_ok();
         }
@@ -826,6 +835,16 @@ mod tests {
         let mut set64 = DecimalUniqSet::<i64>::new();
         assert!(set64.merge_serialized(cross_variant_wire.as_ref())?);
         assert_eq!(set64.len(), 1);
+
+        // Trailing bytes after the single scalar mean a corrupted item, as with `borsh::from_slice`.
+        let mut trailing_bytes = borsh::to_vec(std::slice::from_ref(&cross_variant))?;
+        trailing_bytes.push(0);
+        let trailing_wire = Scalar::Array(BinaryType::from_data(vec![trailing_bytes]));
+        assert!(
+            DecimalUniqSet::<i64>::new()
+                .merge_serialized(trailing_wire.as_ref())
+                .is_err()
+        );
         Ok(())
     }
 }

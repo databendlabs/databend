@@ -56,6 +56,7 @@ use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextProgress;
 use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextTableAccess;
+use databend_query::test_kits::MockS3;
 use databend_query::test_kits::append_string_sample_data;
 use databend_query::test_kits::*;
 use databend_storages_common_blocks::blocks_to_parquet;
@@ -1178,10 +1179,12 @@ async fn test_refresh_batch_failed_vector_upload_does_not_publish_snapshot() -> 
             .vector_index_v2_location_prefix(),
         version
     );
-    // A real FS error only on vec1 bundle uploads; reads and other branches work.
-    operator
-        .write(&blocker, b"not-a-directory".to_vec())
-        .await?;
+    // Only vec1 bundle uploads fail; reads and other branches work.
+    let blocker = format!(
+        "{}{blocker}",
+        operator.info().root().trim_start_matches('/')
+    );
+    MockS3::instance().fail_writes_under(&blocker);
     let names = vec!["inv1".into(), "vec1".into(), "ngram1".into(), "geo1".into()];
     let ctx = fixture.new_query_ctx().await?;
     let mut pipeline = Pipeline::create();
@@ -1203,7 +1206,7 @@ async fn test_refresh_batch_failed_vector_upload_does_not_publish_snapshot() -> 
         refresh_batch_non_index_metadata(&fixture).await?,
         before_stats
     );
-    operator.delete(&blocker).await?;
+    MockS3::instance().stop_failing_writes_under(&blocker);
     let table = fixture.latest_default_table().await?;
     let ctx = fixture.new_query_ctx().await?;
     let mut pipeline = Pipeline::create();

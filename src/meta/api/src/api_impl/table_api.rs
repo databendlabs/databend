@@ -2178,33 +2178,38 @@ where
     ) -> Result<Vec<(String, TableId, SeqV<TableMeta>)>, KVAppError> {
         debug!(req :? =(&req); "SchemaApi: {}", func_name!());
 
-        let dbid_tbname = DBIdTableName {
-            db_id: req.database_id.db_id,
-            // Use empty name to scan all tables
-            table_name: "".to_string(),
-        };
+        let tables = self.list_table_ids(req).await?;
+        self.mget_listed_table_metas(tables).await
+    }
 
-        let names_and_ids = self
-            .list_pb_vec(ListOptions::unlimited(&DirName::new(dbid_tbname)))
-            .await?;
-        let mut res = Vec::with_capacity(names_and_ids.len());
-        let mut names_and_ids = names_and_ids.into_iter();
+    /// The metadata of the `tables` given by name and id, such as those of `list_table_ids`,
+    /// read in chunks. A table whose metadata is missing is left out, and so is, with a warning,
+    /// one whose metadata cannot be decoded (e.g., written by a newer version), so that one
+    /// unreadable table does not fail a listing. KV and stream errors still fail the read.
+    #[logcall::logcall]
+    #[fastrace::trace]
+    async fn mget_listed_table_metas(
+        &self,
+        tables: Vec<(String, TableId)>,
+    ) -> Result<Vec<(String, TableId, SeqV<TableMeta>)>, KVAppError> {
+        let mut res = Vec::with_capacity(tables.len());
+        let mut tables = tables.into_iter();
         loop {
-            let chunk = names_and_ids
-                .by_ref()
-                .take(Self::CHUNK_SIZE)
-                .collect::<Vec<_>>();
+            let chunk = tables.by_ref().take(Self::CHUNK_SIZE).collect::<Vec<_>>();
             if chunk.is_empty() {
                 break;
             }
-            let ids = chunk.iter().map(|(_, seq_id)| seq_id.data.clone());
+            let ids = chunk.iter().map(|(_, id)| id.clone());
             let strm = self.get_pb_stream_low(ids).await?;
             let seq_metas = strm.collect::<Vec<_>>().await;
             for (result, (name, id)) in seq_metas.into_iter().zip(chunk) {
                 let meta = match result {
                     Ok((_, meta)) => meta,
                     Err(PbApiReadError::PbDecodeError(err)) => {
-                        warn!(req :? = (&req); "list_tables: skip table {}: cannot decode table meta: {}", name.table_name, err);
+                        warn!(
+                            "list_tables: skip table {} (id: {}): cannot decode table meta: {}",
+                            name, id.table_id, err
+                        );
                         continue;
                     }
                     Err(err) => return Err(MetaError::from(err).into()),
@@ -2212,10 +2217,28 @@ where
                 let Some(meta) = meta else {
                     continue;
                 };
-                res.push((name.table_name, id.data, meta));
+                res.push((name, id, meta));
             }
         }
         Ok(res)
+    }
+
+    /// The names and ids of the tables in a database, without reading their metadata.
+    #[logcall::logcall]
+    #[fastrace::trace]
+    async fn list_table_ids(
+        &self,
+        req: ListTableReq,
+    ) -> Result<Vec<(String, TableId)>, KVAppError> {
+        debug!(req :? =(&req); "SchemaApi: {}", func_name!());
+
+        // Use empty name to scan all tables
+        let dir = DirName::new(DBIdTableName::new(req.database_id.db_id, ""));
+        let names_and_ids = self.list_pb_vec(ListOptions::unlimited(&dir)).await?;
+        Ok(names_and_ids
+            .into_iter()
+            .map(|(name, id)| (name.table_name, id.data))
+            .collect())
     }
 
     #[logcall::logcall]

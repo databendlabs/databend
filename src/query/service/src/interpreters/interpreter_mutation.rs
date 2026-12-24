@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::lock::LockTableOption;
@@ -288,20 +287,13 @@ async fn mutation_source_partitions(
         return Ok(Default::default());
     };
 
-    let (filters, filter_used_columns) = if !mutation.direct_filter.is_empty() {
-        let filters =
-            create_push_down_filters(&ctx.get_function_context()?, &mutation.direct_filter)?;
-        let filter_used_columns = mutation
-            .direct_filter
-            .iter()
-            .flat_map(|expr| expr.used_columns())
-            .map(|i| i.as_usize())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        (Some(filters), filter_used_columns)
+    let filters = if !mutation.direct_filter.is_empty() {
+        Some(create_push_down_filters(
+            &ctx.get_function_context()?,
+            &mutation.direct_filter,
+        )?)
     } else {
-        (None, vec![])
+        None
     };
 
     let (is_lazy, is_delete) = if mutation.mutation_type == MutationType::Delete {
@@ -315,13 +307,6 @@ async fn mutation_source_partitions(
         (false, false)
     };
     fuse_table
-        .mutation_read_partitions(
-            ctx,
-            table_snapshot,
-            filter_used_columns,
-            filters,
-            is_lazy,
-            is_delete,
-        )
+        .mutation_read_partitions(ctx, table_snapshot, filters, is_lazy, is_delete)
         .await
 }

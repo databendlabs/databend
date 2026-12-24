@@ -259,10 +259,12 @@ impl SnapshotGenerator for MutationGenerator {
                 ) && !is_materialized_view_engine(&table_info.meta.engine)
                 {
                     // for compaction, a basic but very important verification:
-                    // the number of rows should be the same, but for the index rows a
-                    // rewrite of the hidden table of a SECONDARY index dropped.
+                    // the number of rows should be the same, except for rows
+                    // dropped by the table TTL or by a SECONDARY index rewrite.
                     assert_eq!(
-                        ctx.merged_statistics.row_count + ctx.filtered_rows,
+                        ctx.merged_statistics.row_count
+                            + ctx.filtered_rows
+                            + self.logical_change_delta.1,
                         ctx.removed_statistics.row_count
                     );
                 }

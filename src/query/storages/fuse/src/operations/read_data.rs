@@ -111,7 +111,7 @@ impl FuseTable {
         plan: &DataSourcePlan,
     ) -> Result<usize> {
         let base = self.adjust_io_request(ctx)?;
-        if matches!(self.operator.info().scheme(), "fs" | "memory" | "moka") {
+        if matches!(self.operator.info().scheme(), "memory" | "moka") {
             return Ok(base);
         }
         // Narrow remote projections read tiny ranges per block and are TTFB-bound rather than

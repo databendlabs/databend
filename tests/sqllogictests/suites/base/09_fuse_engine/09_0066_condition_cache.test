@@ -258,7 +258,7 @@ select count(*) from t where d = 2
 # no byte. `like '%none%'` is not pruned by statistics or bloom filters, which would skip the
 # block too.
 statement ok
-create or replace table ext(id int, s string) 'fs:///tmp/09_0066_condition_cache_external/'
+create or replace table ext(id int, s string) 's3://testbucket/09_0066_condition_cache_external/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 insert into ext values (1, 'a'), (2, 'b'), (3, 'c')

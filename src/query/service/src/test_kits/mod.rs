@@ -21,6 +21,8 @@ pub mod config;
 mod context;
 mod fixture;
 mod fuse;
+#[cfg(feature = "mock-s3")]
+mod mock_s3;
 mod old_version_generator;
 
 pub use block_writer::BlockWriter;
@@ -31,3 +33,5 @@ pub use config::config_with_spill;
 pub use context::*;
 pub use fixture::*;
 pub use fuse::*;
+#[cfg(feature = "mock-s3")]
+pub use mock_s3::*;

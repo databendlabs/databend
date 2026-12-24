@@ -5,19 +5,15 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 stmt "create or replace database test_fuse_time_travel_size" 
 
-rm -rf /tmp/test_fuse_time_travel_size/
+aws_s3 rm --recursive s3://testbucket/test_fuse_time_travel_size/
 
-mkdir -p /tmp/test_fuse_time_travel_size/
-
-chmod 777 /tmp/test_fuse_time_travel_size/
-
-stmt "create table test_fuse_time_travel_size.t(c int) 'fs:///tmp/test_fuse_time_travel_size/'" 
+stmt "create table test_fuse_time_travel_size.t(c int) 's3://testbucket/test_fuse_time_travel_size/' ${S3_CONNECTION}"
 
 stmt "insert into test_fuse_time_travel_size.t values (1),(2)" 
 
 result_size=$(echo "select time_travel_size from fuse_time_travel_size('test_fuse_time_travel_size')" | bendsql_connect_root)
 
-expected_size=$(find /tmp/test_fuse_time_travel_size/ -type f -exec du -b  {} + | awk '{sum += $1} END {print sum}')
+expected_size=$(aws_s3 ls --recursive s3://testbucket/test_fuse_time_travel_size/ | awk '{sum += $3} END {print sum}')
 
 if [ $((result_size - expected_size)) -lt 10 ] && [ $((expected_size - result_size)) -lt 10 ]; then
     echo "Size difference is less than 10 bytes"

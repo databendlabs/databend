@@ -1,0 +1,47 @@
+# The standalone CI suite runs apart from base tests that truncate system.metrics.
+# Compare deltas because the HTTP and MySQL runs share the server.
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE OR REPLACE TABLE ttl_metric_before AS
+SELECT labels, value::UINT64 AS n FROM system.metrics WHERE metric = 'fuse_ttl_deleted_rows_total'
+
+statement ok
+CREATE OR REPLACE TABLE ttl_metric (id INT, expires TIMESTAMP) CLUSTER BY (id) TTL expires
+
+statement ok
+INSERT INTO ttl_metric VALUES (1, '2000-01-01')
+
+statement ok
+OPTIMIZE TABLE ttl_metric COMPACT
+
+statement ok
+INSERT INTO ttl_metric VALUES (1, '2000-01-01'), (2, '2000-01-01')
+
+statement ok
+ALTER TABLE ttl_metric RECLUSTER
+
+statement ok
+INSERT INTO ttl_metric VALUES (1, '2000-01-01'), (2, '2000-01-01'), (3, '2000-01-01')
+
+statement ok
+ALTER TABLE ttl_metric MATERIALIZE TTL
+
+query TI rowsort
+SELECT json_extract_path_text(m.labels, 'operation'), m.value::UINT64 - coalesce(b.n, 0)
+FROM system.metrics m LEFT JOIN ttl_metric_before b ON m.labels = b.labels
+WHERE m.metric = 'fuse_ttl_deleted_rows_total'
+----
+compact 1
+materialize_ttl 3
+recluster 2
+
+statement ok
+DROP TABLE ttl_metric
+
+statement ok
+DROP TABLE ttl_metric_before
+
+statement ok
+UNSET enable_compact_after_write

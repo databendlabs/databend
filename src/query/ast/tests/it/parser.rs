@@ -741,7 +741,7 @@ SELECT * from s;"#,
         r#"CREATE STAGE IF NOT EXISTS test_stage url='azblob://load/files/' connection=(account_name='1a2b3c' account_key='4x5y6z') file_format=(type = CSV compression = GZIP record_delimiter=',')"#,
         r#"CREATE OR REPLACE STAGE test_stage url='azblob://load/files/' connection=(account_name='1a2b3c' account_key='4x5y6z') file_format=(type = CSV compression = GZIP record_delimiter=',')"#,
         r#"ALTER STAGE my_stage SET FILE_FORMAT = (TYPE = CSV)"#,
-        r#"ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 'fs:///tmp/'"#,
+        r#"ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 's3://bucket/tmp/'"#,
         r#"ALTER STAGE my_stage UNSET COMMENT, FILE_FORMAT"#,
         r#"DROP STAGE abc"#,
         r#"DROP STAGE ~"#,
@@ -1138,7 +1138,7 @@ SELECT * from s;"#,
         "#,
         r#"
             COPY INTO mytable
-                FROM 'fs:///path/to/data.csv'
+                FROM 's3://bucket/path/to/data.csv'
                 FILE_FORMAT = (
                     type = CSV
                     field_delimiter = ','
@@ -1896,11 +1896,15 @@ fn test_stage_local_filesystem_uri_errors() {
     let cases = [
         (
             "create stage mystage url='/test/load/'",
-            "local filesystem paths must use fs:///path/ instead of /path/",
+            "local filesystem locations are not supported",
         ),
         (
             "create stage mystage url='file:///tmp/00_0002/'",
-            "local filesystem paths must use fs:///path/ instead of file:///path/",
+            "local filesystem locations are not supported",
+        ),
+        (
+            "create stage mystage url='fs:///tmp/00_0002/'",
+            "local filesystem locations are not supported",
         ),
         (
             "create stage mystage url='s3://bucket:abc/path/'",
@@ -2696,5 +2700,84 @@ fn test_unicode_ident_tokenize() {
     for input in err_cases {
         let result: std::result::Result<Vec<_>, _> = Tokenizer::new(input).collect();
         assert!(result.is_err(), "expected error for input: {input}");
+    }
+}
+
+#[test]
+fn test_snowflake_type_names() {
+    let cases = [
+        ("DECIMAL", "Decimal(38, 0)"),
+        ("NUMERIC", "Decimal(38, 0)"),
+        ("NUMBER", "Decimal(38, 0)"),
+        ("DEC", "Decimal(38, 0)"),
+        ("NUMBER(10, 2)", "Decimal(10, 2)"),
+        ("NUMERIC(10, 2)", "Decimal(10, 2)"),
+        ("DEC(10)", "Decimal(10, 0)"),
+        ("BYTEINT", "Int8"),
+        ("FLOAT4", "Float32"),
+        ("FLOAT8", "Float64"),
+        ("DOUBLE PRECISION", "Float64"),
+        ("NCHAR(10)", "STRING"),
+        ("NVARCHAR(10)", "STRING"),
+        ("NVARCHAR2(10)", "STRING"),
+        ("CHAR VARYING(10)", "STRING"),
+        ("CHARACTER VARYING", "STRING"),
+        ("TIMESTAMP_LTZ", "TIMESTAMP"),
+        ("TIMESTAMP_LTZ(3)", "TIMESTAMP"),
+        ("ARRAY", "VARIANT"),
+        ("OBJECT", "VARIANT"),
+        ("ARRAY(INT)", "ARRAY(Int32)"),
+        ("OBJECT(a INT, b VARCHAR)", "TUPLE(a Int32, b STRING)"),
+        ("VECTOR(FLOAT, 3)", "VECTOR(3)"),
+        ("NUMBER NOT NULL", "Decimal(38, 0) NOT NULL"),
+    ];
+    for (sql, expected) in cases {
+        let sql = format!("CAST(c AS {sql})");
+        let tokens = tokenize_sql(&sql).unwrap();
+        let Expr::Cast { target_type, .. } = parse_expr(&tokens, Dialect::PostgreSQL).unwrap()
+        else {
+            panic!("expected a cast: {sql}");
+        };
+        assert_eq!(target_type.to_string(), expected, "{sql}");
+    }
+
+    // Keywords added for the type names stay usable as identifiers.
+    let tokens = tokenize_sql("number + dec + object + byteint").unwrap();
+    parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
+}
+
+#[test]
+fn test_snowflake_copy_options() {
+    let cases = [
+        (
+            r#"COPY INTO t FROM @s FILE_FORMAT = (TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = '"' EMPTY_FIELD_AS_NULL = FALSE NULL_IF = ('NULL')) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE"#,
+            &[
+                r#"FILE_FORMAT = (empty_field_as = STRING, null_if = ('NULL'), quote = '"', type = CSV)"#,
+                "COLUMN_MATCH_MODE = CASE_INSENSITIVE",
+            ][..],
+        ),
+        (
+            r#"COPY INTO t FROM @s FILE_FORMAT = (TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = NONE EMPTY_FIELD_AS_NULL = TRUE) MATCH_BY_COLUMN_NAME = NONE"#,
+            &[
+                "FILE_FORMAT = (empty_field_as = NULL, quote = NONE, type = CSV)",
+                "COLUMN_MATCH_MODE = POSITION",
+            ][..],
+        ),
+        (
+            r#"COPY INTO @s FROM t HEADER = TRUE FILE_FORMAT = (TYPE = CSV)"#,
+            &["FILE_FORMAT = (output_header = true, type = CSV)"][..],
+        ),
+        (
+            r#"COPY INTO @s FROM t FILE_FORMAT = (TYPE = CSV OUTPUT_HEADER = FALSE) HEADER = TRUE"#,
+            &["FILE_FORMAT = (output_header = false, type = CSV)"][..],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let tokens = tokenize_sql(sql).unwrap();
+        let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL).unwrap();
+        let stmt = stmt.to_string();
+        for fragment in expected {
+            assert!(stmt.contains(fragment), "{sql}\n=> {stmt}");
+        }
     }
 }

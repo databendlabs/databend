@@ -1,2 +1,2 @@
-/[^"]*paimon_warehouse
+s3://[^"]*paimon_warehouse
 PAIMON_WAREHOUSE

@@ -26,6 +26,7 @@ use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
+use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::UInt32Type;
 use databend_common_pipeline_transforms::sorts::core::LoserTreeMerger;
@@ -151,23 +152,70 @@ impl TaskInput {
 
 /// Output plan: source `(run, row)` for every output row, output ranges, and per-run row bounds.
 pub(super) struct LineagePlan {
+    /// (run, row in the run). [`plan_lineage`] numbers the rows as stored in the run;
+    /// [`LineagePlan::number_alive_rows`] renumbers them among the unexpired rows. Read
+    /// bounds use the stored rows.
     pub(super) lineage: Vec<BlockIndex>,
     pub(super) ranges: Vec<Range<usize>>,
-    /// `bounds[run][j]..bounds[run][j + 1]` are the rows output `j` takes from `run`.
+    /// `bounds[run][j]..bounds[run][j + 1]` are the rows of `run` that output `j` spans.
+    /// Expired rows in between belong to no output.
     pub(super) bounds: Vec<Vec<u32>>,
+    /// Per-run survival masks. `None` means all rows survive.
+    pub(super) alive: Vec<Option<Bitmap>>,
+}
+
+impl LineagePlan {
+    /// The rows the plan leaves out because they expired.
+    pub(super) fn expired_rows(&self) -> u64 {
+        self.alive
+            .iter()
+            .flatten()
+            .map(|a| a.null_count() as u64)
+            .sum()
+    }
+
+    /// Renumbers each row by its position among the unexpired rows of its run, the order in
+    /// which every field is compacted. All fields and outputs, including outputs gathered
+    /// concurrently from the same slot, share these numbers.
+    pub(super) fn number_alive_rows(&mut self) {
+        if self.alive.iter().all(Option::is_none) {
+            return;
+        }
+        let mut next = vec![0u32; self.alive.len()];
+        for (run, row) in &mut self.lineage {
+            let pos = &mut next[*run as usize];
+            *row = *pos;
+            *pos += 1;
+        }
+    }
 }
 
 pub(super) fn plan_lineage(
     keys: SortKeyDescription,
     enable_fixed_rows: bool,
     runs: &[DataBlock],
+    alive: Vec<Option<Bitmap>>,
     row_bytes: &[f64],
     thresholds: &BlockThresholds,
 ) -> Result<LineagePlan> {
     if u32::try_from(runs.len()).is_err() {
         return Err(ErrorCode::Internal("too many recluster runs"));
     }
-    let mut merge = LineageMerge { keys, runs };
+    if alive.len() != runs.len()
+        || alive
+            .iter()
+            .zip(runs)
+            .any(|(alive, run)| alive.as_ref().is_some_and(|a| a.len() != run.num_rows()))
+    {
+        return Err(ErrorCode::Internal(
+            "recluster alive rows do not match the runs",
+        ));
+    }
+    let mut merge = LineageMerge {
+        keys,
+        runs,
+        alive: &alive,
+    };
     let lineage = select_row_type(&mut merge, enable_fixed_rows)?;
     let ranges = plan_output_ranges(&lineage, row_bytes, thresholds);
     let bounds = output_bounds(&lineage, &ranges, runs.len());
@@ -175,6 +223,7 @@ pub(super) fn plan_lineage(
         lineage,
         ranges,
         bounds,
+        alive,
     })
 }
 
@@ -189,6 +238,8 @@ impl SortedStream for RunStream {
 struct LineageMerge<'a> {
     keys: SortKeyDescription,
     runs: &'a [DataBlock],
+    /// The rows of each run to keep, see [`LineagePlan::alive`].
+    alive: &'a [Option<Bitmap>],
 }
 
 impl RowsTypeVisitor for LineageMerge<'_> {
@@ -230,7 +281,16 @@ impl RowsTypeVisitor for LineageMerge<'_> {
             streams.push(RunStream(None));
         }
         let mut merger = LoserTreeMerger::<R, RunStream>::new(streams, LINEAGE_BATCH_ROWS, None);
-        let mut lineage = Vec::with_capacity(total_rows);
+        let alive = self.alive;
+        let filter = alive.iter().any(Option::is_some);
+        let alive_rows: usize = self
+            .runs
+            .iter()
+            .zip(alive)
+            .map(|(run, alive)| alive.as_ref().map_or(run.num_rows(), Bitmap::true_count))
+            .sum();
+        let mut lineage = Vec::with_capacity(alive_rows);
+        let mut merged_rows = 0;
         while let Some(block) = merger.next_block()? {
             let (
                 Column::Number(NumberColumn::UInt32(runs)),
@@ -242,12 +302,23 @@ impl RowsTypeVisitor for LineageMerge<'_> {
             else {
                 return Err(ErrorCode::Internal("invalid recluster lineage columns"));
             };
-            lineage.extend(runs.iter().copied().zip(rows.iter().copied()));
+            merged_rows += runs.len();
+            let merged = runs.iter().copied().zip(rows.iter().copied());
+            // Every row is merged, as the count below checks, but the expired rows are left
+            // out of the lineage. The rows left keep their row numbers in the run.
+            if filter {
+                lineage.extend(merged.filter(|&(run, row)| {
+                    alive[run as usize]
+                        .as_ref()
+                        .is_none_or(|alive| alive.get_bit(row as usize))
+                }));
+            } else {
+                lineage.extend(merged);
+            }
         }
-        if !merger.is_finished() || lineage.len() != total_rows {
+        if !merger.is_finished() || merged_rows != total_rows {
             return Err(ErrorCode::Internal(format!(
-                "recluster lineage covers {} of {total_rows} rows",
-                lineage.len()
+                "recluster lineage covers {merged_rows} of {total_rows} rows"
             )));
         }
         Ok(lineage)
@@ -298,14 +369,15 @@ fn plan_output_ranges(
 }
 
 fn output_bounds(lineage: &[BlockIndex], ranges: &[Range<usize>], runs: usize) -> Vec<Vec<u32>> {
+    // Rows of a run appear in order, so each bound is one past the last row taken.
     let mut rows = vec![0u32; runs];
     let mut bounds = vec![Vec::with_capacity(ranges.len() + 1); runs];
     for range in ranges {
         for (run, bound) in bounds.iter_mut().enumerate() {
             bound.push(rows[run]);
         }
-        for &(run, _) in &lineage[range.clone()] {
-            rows[run as usize] += 1;
+        for &(run, row) in &lineage[range.clone()] {
+            rows[run as usize] = row + 1;
         }
     }
     for (run, bound) in bounds.iter_mut().enumerate() {
@@ -358,6 +430,7 @@ mod tests {
                 keys(fixed),
                 fixed,
                 &runs,
+                vec![None; 3],
                 &[1.0, 1.0, 1.0],
                 &BlockThresholds::new(2, 1, 1, 10),
             )?;
@@ -381,17 +454,92 @@ mod tests {
         let mut m = LineageMerge {
             keys: keys(false),
             runs: &[run(&[1, 2], &["a", "b"])],
+            alive: &[None],
         };
         assert_eq!(select_row_type(&mut m, false)?, vec![(0, 0), (0, 1)]);
         let mut bad = LineageMerge {
             keys: keys(false),
             runs: &[run(&[2, 1], &["b", "a"]), run(&[3], &["c"])],
+            alive: &[None, None],
         };
         let bad_err = select_row_type(&mut bad, false).unwrap_err();
         assert!(
             bad_err.message().contains(RECLUSTER_LINEAGE_FALLBACK)
                 && bad_err.message().contains("not ordered")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lineage_drops_expired_rows() -> Result<()> {
+        let thresholds = BlockThresholds::new(2, 1, 1, 10);
+        for fixed in [false, true] {
+            let runs = vec![
+                run(&[1, 3, 5, 7], &["a", "c", "e", "g"]),
+                run(&[2, 4, 6], &["b", "d", "f"]),
+                run(&[8], &["h"]),
+                run(&[0, 9], &["z", "i"]),
+            ];
+            // Run 0 loses its first and a middle row, run 1 its last row, run 2 all its
+            // rows; run 3 keeps every row.
+            let alive = vec![
+                Some(Bitmap::from_iter([false, true, false, true])),
+                Some(Bitmap::from_iter([true, true, false])),
+                Some(Bitmap::from_iter([false])),
+                None,
+            ];
+            let mut plan = plan_lineage(keys(fixed), fixed, &runs, alive, &[1.0; 4], &thresholds)?;
+            // The rows keep their numbers in the runs until renumbered.
+            let physical = [(3, 0), (1, 0), (0, 1), (1, 1), (0, 3), (3, 1)];
+            assert_eq!(plan.lineage, physical);
+            assert_eq!(plan.expired_rows(), 4);
+            assert_eq!(plan.ranges.last().map(|r| r.end), Some(6));
+            // Each output spans the rows of a run from the previous output's last row to
+            // its own last row, expired rows included.
+            for (run, bounds) in plan.bounds.iter().enumerate() {
+                assert_eq!(bounds.len(), plan.ranges.len() + 1);
+                assert_eq!(bounds[0], 0);
+                for (j, range) in plan.ranges.iter().enumerate() {
+                    let rows: Vec<u32> = physical[range.clone()]
+                        .iter()
+                        .filter(|(r, _)| *r as usize == run)
+                        .map(|(_, row)| *row)
+                        .collect();
+                    match rows.last() {
+                        Some(last) => {
+                            assert!(rows[0] >= bounds[j]);
+                            assert_eq!(bounds[j + 1], last + 1);
+                        }
+                        None => assert_eq!(bounds[j + 1], bounds[j]),
+                    }
+                }
+            }
+            let last: Vec<u32> = plan.bounds.iter().map(|b| *b.last().unwrap()).collect();
+            assert_eq!(last, vec![4, 2, 0, 2]);
+            plan.number_alive_rows();
+            assert_eq!(plan.lineage, vec![
+                (3, 0),
+                (1, 0),
+                (0, 0),
+                (1, 1),
+                (0, 1),
+                (3, 1)
+            ]);
+        }
+
+        let runs = [run(&[1], &["a"]), run(&[2], &["b"])];
+        let expired = || Some(Bitmap::from_iter([false]));
+        let plan = plan_lineage(
+            keys(false),
+            false,
+            &runs,
+            vec![expired(), expired()],
+            &[1.0; 2],
+            &thresholds,
+        )?;
+        assert!(plan.lineage.is_empty() && plan.ranges.is_empty());
+        let short = vec![Some(Bitmap::from_iter([true, true])), None];
+        assert!(plan_lineage(keys(false), false, &runs, short, &[1.0; 2], &thresholds).is_err());
         Ok(())
     }
 

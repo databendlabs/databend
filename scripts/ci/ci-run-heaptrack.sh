@@ -75,10 +75,10 @@ mkdir -p "$HEAPTRACK_OUTPUT_DIR"
 resolve_package_from_bin() {
 	local bin="$1"
 	case "$bin" in
-	databend-meta | databend-meta-oss | databend-metabench | databend-metactl | databend-metaverifier)
+	databend-meta | databend-metabench | databend-metactl | databend-metaverifier)
 		echo "databend-meta-binaries"
 		;;
-	databend-query | databend-query-oss | table-meta-inspector)
+	databend-query | table-meta-inspector)
 		echo "databend-binaries"
 		;;
 	*)

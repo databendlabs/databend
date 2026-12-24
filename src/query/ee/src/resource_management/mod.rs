@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod resources_management_kubernetes;
 mod resources_management_self_managed;
 mod resources_management_system;
 
@@ -27,7 +26,6 @@ use databend_common_management::WarehouseMgr;
 use databend_common_meta_store::MetaStoreProvider;
 use databend_query::ee_features::ResourcesManagement;
 use databend_query::sessions::BuildInfoRef;
-pub use resources_management_kubernetes::KubernetesResourcesManagement;
 pub use resources_management_self_managed::SelfManagedResourcesManagement;
 pub use resources_management_system::SystemResourcesManagement;
 
@@ -47,7 +45,6 @@ pub async fn init_resources_management(cfg: &InnerConfig, version: BuildInfoRef)
         Some(resources_management) => {
             match resources_management.typ.to_ascii_lowercase().as_str() {
                 "self_managed" => SelfManagedResourcesManagement::create(cfg),
-                "kubernetes_managed" => KubernetesResourcesManagement::create(),
                 "system_managed" => {
                     let meta_api_provider =
                         MetaStoreProvider::new(cfg.meta.to_meta_grpc_client_conf());

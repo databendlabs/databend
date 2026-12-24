@@ -53,6 +53,7 @@ pub use databend_functions_scalar_decimal::strict_decimal_data_type;
 use databend_functions_scalar_numeric_basic_arithmetic::register_numeric_basic_arithmetic;
 pub use hash::CityHasher64;
 pub use hash::DFHash;
+pub use other::SANITIZE_NULLABLE;
 pub use string::ALL_STRING_FUNC_NAMES;
 pub use string::PURE_STRING_FUNC_NAMES;
 pub use variant::nested_to_variant_function;

@@ -210,6 +210,13 @@ impl TableContextCte for QueryContext {
         }
     }
 
+    fn is_m_cte_temp_table(&self, database_name: &str, table_name: &str) -> bool {
+        self.m_cte_temp_table
+            .read()
+            .iter()
+            .any(|(database, table)| database == database_name && table == table_name)
+    }
+
     async fn drop_m_cte_temp_table(&self) -> Result<()> {
         let m_cte_temp_table = self.m_cte_temp_table.read().clone();
         self.drop_cte_temp_tables(&m_cte_temp_table).await?;

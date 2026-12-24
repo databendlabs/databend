@@ -12,281 +12,253 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+//! Two-stage plan of an aggregate whose distinct calls share one key set, and the pieces
+//! [`super::multi_set`] reuses:
+//!
+//! ```text
+//! Aggregate: GROUP BY G; count(..) | sum0(hit) per distinct, merge(partial) per companion
+//! └── [EvalScalar: hit flags]
+//!     └── Aggregate: GROUP BY G ∪ extra_cols; partial companions
+//! ```
+
 use std::sync::Arc;
 
 use databend_common_exception::Result;
+use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 
 use super::classify::ClassifiedAggregate;
+use super::classify::CompanionCall;
+use super::classify::DistinctCall;
 use super::classify::SplitItem;
 use crate::ColumnBindingBuilder;
 use crate::MetadataRef;
-use crate::Symbol;
 use crate::Visibility;
 use crate::optimizer::ir::SExpr;
 use crate::plans::Aggregate;
 use crate::plans::AggregateFunction;
 use crate::plans::BoundColumnRef;
+use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::EvalScalar;
 use crate::plans::FunctionCall;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 
-/// Builds the two-stage deduplication plan when every `COUNT(DISTINCT ...)` call targets the same
-/// set of extra non-group columns (`D \ G`).
-///
-/// Covers both single-column `COUNT(DISTINCT x)` (preserving the direct `Outer <- Inner` shape
-/// matched by `CountDistinct`) and composite `COUNT(DISTINCT k_1, ..., k_m)` (including nullable
-/// arguments and decomposable companion aggregates).
+pub(super) const UINT64: DataType = DataType::Number(NumberDataType::UInt64);
+
 pub(super) fn build_single_set_plan(
     agg: &Aggregate,
     classified: ClassifiedAggregate<'_>,
     child: Arc<SExpr>,
     metadata: &MetadataRef,
 ) -> Result<SExpr> {
-    let extra_cols = &classified.distinct_sets[0];
-    let mut inner_group_items = agg.group_items.clone();
-    for col in extra_cols {
-        inner_group_items.push(ScalarItem {
-            scalar: ScalarExpr::BoundColumnRef((*col).clone()),
-            index: col.column.index,
-        });
-    }
+    let mut inner = Aggregate {
+        group_items: agg.group_items.clone(),
+        ..Default::default()
+    };
+    inner
+        .group_items
+        .extend(classified.extra_cols.iter().map(|col| item_of(col)));
 
-    let needs_mid_eval = classified.items.iter().any(|item| match item {
-        SplitItem::Distinct(call) => {
-            call.args.len() >= 2
-                && call
-                    .args
-                    .iter()
-                    .filter(|col| col.column.data_type.is_nullable())
-                    .count()
-                    >= 2
-        }
-        SplitItem::Companion(_) => false,
-    });
-
-    let mut inner_aggs = Vec::new();
-    let mut mid_items: Vec<ScalarItem> = Vec::new();
-    let mut mid_seen: HashSet<Symbol> = HashSet::new();
-    if needs_mid_eval {
-        for group_item in &agg.group_items {
-            if mid_seen.insert(group_item.index) {
-                mid_items.push(group_item.clone());
-            }
-        }
-    }
-
-    let u64_ty = DataType::Number(NumberDataType::UInt64);
+    let mut mid = Vec::new();
     let mut outer_aggs = Vec::with_capacity(classified.items.len());
-
     for item in classified.items {
-        match item {
-            SplitItem::Distinct(call) => {
-                let nullable_args: Vec<&BoundColumnRef> = call
+        outer_aggs.push(match item {
+            SplitItem::Distinct(dc) => {
+                let nullable: Vec<&BoundColumnRef> = dc
                     .args
                     .iter()
                     .copied()
                     .filter(|col| col.column.data_type.is_nullable())
                     .collect();
-
-                if call.args.len() == 1 {
-                    let col = call.args[0];
-                    if needs_mid_eval && mid_seen.insert(col.column.index) {
-                        mid_items.push(ScalarItem {
-                            index: col.column.index,
-                            scalar: ScalarExpr::BoundColumnRef(col.clone()),
-                        });
+                match (dc.args.as_slice(), &nullable[..]) {
+                    // `count` skips the NULL of its only nullable argument.
+                    ([col], _) | (_, [col]) => distinct_outer(&dc, "count", Some((*col).clone())),
+                    (_, []) => distinct_outer(&dc, "count", None),
+                    _ => {
+                        let not_nulls = nullable
+                            .iter()
+                            .map(|col| call("is_not_null", vec![column(col)]));
+                        let hit = hit_flag(&dc, not_nulls, &mut mid, metadata)?;
+                        distinct_outer(&dc, "sum0", Some(hit))
                     }
-                    outer_aggs.push(ScalarItem {
-                        scalar: ScalarExpr::AggregateFunction(AggregateFunction {
-                            func_name: "count".to_string(),
-                            distinct: false,
-                            params: vec![],
-                            args: vec![ScalarExpr::BoundColumnRef(col.clone())],
-                            sort_descs: vec![],
-                            display_name: format!("count({})", col.column.column_name),
-                            ..call.func.clone()
-                        }),
-                        index: call.output_index,
-                    });
-                } else if nullable_args.is_empty() {
-                    outer_aggs.push(ScalarItem {
-                        scalar: ScalarExpr::AggregateFunction(AggregateFunction {
-                            func_name: "count".to_string(),
-                            distinct: false,
-                            params: vec![],
-                            args: vec![],
-                            sort_descs: vec![],
-                            display_name: "count()".to_string(),
-                            ..call.func.clone()
-                        }),
-                        index: call.output_index,
-                    });
-                } else if nullable_args.len() == 1 {
-                    let ncol = nullable_args[0];
-                    if needs_mid_eval && mid_seen.insert(ncol.column.index) {
-                        mid_items.push(ScalarItem {
-                            index: ncol.column.index,
-                            scalar: ScalarExpr::BoundColumnRef(ncol.clone()),
-                        });
-                    }
-                    outer_aggs.push(ScalarItem {
-                        scalar: ScalarExpr::AggregateFunction(AggregateFunction {
-                            func_name: "count".to_string(),
-                            distinct: false,
-                            params: vec![],
-                            args: vec![ScalarExpr::BoundColumnRef(ncol.clone())],
-                            sort_descs: vec![],
-                            display_name: format!("count({})", ncol.column.column_name),
-                            ..call.func.clone()
-                        }),
-                        index: call.output_index,
-                    });
-                } else {
-                    let cond = all_not_null_predicate(&nullable_args)?;
-                    let hit_expr = ScalarExpr::FunctionCall(FunctionCall::new(
-                        None,
-                        "if".to_string(),
-                        vec![],
-                        vec![
-                            cond,
-                            ScalarExpr::ConstantExpr(ConstantExpr {
-                                span: None,
-                                value: 1u64.into(),
-                            }),
-                            ScalarExpr::ConstantExpr(ConstantExpr {
-                                span: None,
-                                value: 0u64.into(),
-                            }),
-                        ],
-                    )?);
-                    let hit_alias = format!("__split_distinct_valid_{}", call.output_index);
-                    let hit_index = metadata
-                        .write()
-                        .add_derived_column(hit_alias.clone(), u64_ty.clone());
-                    mid_seen.insert(hit_index);
-                    mid_items.push(ScalarItem {
-                        index: hit_index,
-                        scalar: hit_expr,
-                    });
-                    let hit_ref = ScalarExpr::BoundColumnRef(BoundColumnRef {
-                        span: None,
-                        column: ColumnBindingBuilder::new(
-                            hit_alias.clone(),
-                            hit_index,
-                            Box::new(u64_ty.clone()),
-                            Visibility::Visible,
-                        )
-                        .build(),
-                    });
-                    outer_aggs.push(ScalarItem {
-                        scalar: ScalarExpr::AggregateFunction(AggregateFunction {
-                            func_name: "sum0".to_string(),
-                            distinct: false,
-                            params: vec![],
-                            args: vec![hit_ref],
-                            return_type: Box::new(u64_ty.clone()),
-                            sort_descs: vec![],
-                            display_name: format!("sum0({hit_alias})"),
-                            ..call.func.clone()
-                        }),
-                        index: call.output_index,
-                    });
                 }
             }
             SplitItem::Companion(comp) => {
-                let outer_func_name = comp.op.outer_func_name();
-                let inner_type = comp.func.return_type.as_ref().clone();
-                let inner_alias = format!(
-                    "__split_distinct_{}_{}",
-                    comp.func.func_name, comp.output_index
-                );
-                let inner_index = metadata
-                    .write()
-                    .add_derived_column(inner_alias.clone(), inner_type.clone());
-                inner_aggs.push(ScalarItem {
-                    scalar: comp.raw_scalar.clone(),
-                    index: inner_index,
-                });
-                let inner_ref = ScalarExpr::BoundColumnRef(BoundColumnRef {
-                    span: None,
-                    column: ColumnBindingBuilder::new(
-                        inner_alias.clone(),
-                        inner_index,
-                        Box::new(inner_type),
-                        Visibility::Visible,
-                    )
-                    .build(),
-                });
-                if needs_mid_eval && mid_seen.insert(inner_index) {
-                    mid_items.push(ScalarItem {
-                        index: inner_index,
-                        scalar: inner_ref.clone(),
-                    });
-                }
-                outer_aggs.push(ScalarItem {
-                    scalar: ScalarExpr::AggregateFunction(AggregateFunction {
-                        func_name: outer_func_name.to_string(),
-                        args: vec![inner_ref],
-                        display_name: format!("{outer_func_name}({inner_alias})"),
-                        ..comp.func.clone()
-                    }),
-                    index: comp.output_index,
-                });
+                let partial = companion_partial(&comp, &mut inner, metadata);
+                companion_outer(&comp, &partial, &partial)
             }
-        }
+        });
     }
-
-    let inner = Aggregate {
-        group_items: inner_group_items,
-        aggregate_functions: inner_aggs,
-        ..Default::default()
-    };
-    let mut inner_sexpr = SExpr::create_unary(Arc::new(inner.into()), child);
-    if needs_mid_eval {
-        inner_sexpr = SExpr::create_unary(
-            Arc::new(EvalScalar { items: mid_items }.into()),
-            Arc::new(inner_sexpr),
-        );
-    }
-
-    let outer = Aggregate {
-        group_items: agg.group_items.clone(),
-        aggregate_functions: outer_aggs,
-        from_distinct: agg.from_distinct,
-        rank_limit: agg.rank_limit.clone(),
-        grouping_sets: agg.grouping_sets.clone(),
-        adaptive_topk_count: agg.adaptive_topk_count,
-    };
-    Ok(SExpr::create_unary(
-        Arc::new(outer.into()),
-        Arc::new(inner_sexpr),
-    ))
+    Ok(assemble(agg, inner, child, mid, outer_aggs))
 }
 
-pub(super) fn all_not_null_predicate(nullable_cols: &[&BoundColumnRef]) -> Result<ScalarExpr> {
-    let mut iter = nullable_cols.iter();
-    let first = iter.next().expect("non-empty nullable_cols");
-    let mut pred = ScalarExpr::FunctionCall(FunctionCall::new(
-        None,
-        "is_not_null".to_string(),
-        vec![],
-        vec![ScalarExpr::BoundColumnRef((*first).clone())],
-    )?);
-    for col in iter {
-        let next = ScalarExpr::FunctionCall(FunctionCall::new(
-            None,
-            "is_not_null".to_string(),
-            vec![],
-            vec![ScalarExpr::BoundColumnRef((*col).clone())],
-        )?);
-        pred = ScalarExpr::FunctionCall(FunctionCall::new(None, "and".to_string(), vec![], vec![
-            pred, next,
-        ])?);
+/// Counts the deduplicated rows that satisfy all non-empty `conds`, for an outer `sum0`.
+pub(super) fn hit_flag(
+    dc: &DistinctCall<'_>,
+    conds: impl IntoIterator<Item = Result<ScalarExpr>>,
+    mid: &mut Vec<ScalarItem>,
+    metadata: &MetadataRef,
+) -> Result<BoundColumnRef> {
+    let flag = call("if", vec![
+        and_all(conds)?,
+        literal(1u64.into()),
+        literal(0u64.into()),
+    ])?;
+    let name = format!("__split_distinct_hit_{}", dc.output_index);
+    Ok(eval_into(mid, metadata, name, UINT64, flag))
+}
+
+/// The outer `name(arg)` replacing a distinct call.
+pub(super) fn distinct_outer(
+    dc: &DistinctCall<'_>,
+    name: &str,
+    arg: Option<BoundColumnRef>,
+) -> ScalarItem {
+    let display_arg = arg.as_ref().map_or("", |c| c.column.column_name.as_str());
+    let display_name = format!("{name}({display_arg})");
+    ScalarItem {
+        scalar: ScalarExpr::AggregateFunction(AggregateFunction {
+            func_name: name.to_string(),
+            distinct: false,
+            params: vec![],
+            args: arg.iter().map(column).collect(),
+            return_type: Box::new(UINT64),
+            sort_descs: vec![],
+            display_name,
+            ..dc.func.clone()
+        }),
+        index: dc.output_index,
     }
-    Ok(pred)
+}
+
+/// Adds the companion itself to `inner` as a partial aggregate.
+pub(super) fn companion_partial(
+    comp: &CompanionCall<'_>,
+    inner: &mut Aggregate,
+    metadata: &MetadataRef,
+) -> BoundColumnRef {
+    let name = format!(
+        "__split_distinct_{}_{}",
+        comp.func.func_name, comp.output_index
+    );
+    let partial = derive(metadata, name, comp.func.return_type.as_ref().clone());
+    inner.aggregate_functions.push(ScalarItem {
+        scalar: comp.raw_scalar.clone(),
+        index: partial.column.index,
+    });
+    partial
+}
+
+/// The outer merge of a companion over `arg`, its partial or a masked partial.
+pub(super) fn companion_outer(
+    comp: &CompanionCall<'_>,
+    partial: &BoundColumnRef,
+    arg: &BoundColumnRef,
+) -> ScalarItem {
+    let name = comp.op.outer_func_name();
+    ScalarItem {
+        scalar: ScalarExpr::AggregateFunction(AggregateFunction {
+            func_name: name.to_string(),
+            args: vec![column(arg)],
+            display_name: format!("{name}({})", partial.column.column_name),
+            ..comp.func.clone()
+        }),
+        index: comp.output_index,
+    }
+}
+
+/// `Aggregate(outer_aggs) <- [EvalScalar(mid)] <- inner <- child`.
+pub(super) fn assemble(
+    agg: &Aggregate,
+    inner: Aggregate,
+    child: Arc<SExpr>,
+    mid: Vec<ScalarItem>,
+    outer_aggs: Vec<ScalarItem>,
+) -> SExpr {
+    let mut plan = SExpr::create_unary(Arc::new(inner.into()), child);
+    if !mid.is_empty() {
+        plan = SExpr::create_unary(Arc::new(EvalScalar { items: mid }.into()), Arc::new(plan));
+    }
+    let outer = Aggregate {
+        aggregate_functions: outer_aggs,
+        ..agg.clone()
+    };
+    SExpr::create_unary(Arc::new(outer.into()), Arc::new(plan))
+}
+
+/// Derives a column computed by `scalar`, appended to `items`.
+pub(super) fn eval_into(
+    items: &mut Vec<ScalarItem>,
+    metadata: &MetadataRef,
+    name: String,
+    ty: DataType,
+    scalar: ScalarExpr,
+) -> BoundColumnRef {
+    let col = derive(metadata, name, ty);
+    items.push(ScalarItem {
+        index: col.column.index,
+        scalar,
+    });
+    col
+}
+
+pub(super) fn derive(metadata: &MetadataRef, name: String, ty: DataType) -> BoundColumnRef {
+    let index = metadata
+        .write()
+        .add_derived_column(name.clone(), ty.clone());
+    BoundColumnRef {
+        span: None,
+        column: ColumnBindingBuilder::new(name, index, Box::new(ty), Visibility::Visible).build(),
+    }
+}
+
+pub(super) fn item_of(col: &BoundColumnRef) -> ScalarItem {
+    ScalarItem {
+        index: col.column.index,
+        scalar: column(col),
+    }
+}
+
+pub(super) fn column(col: &BoundColumnRef) -> ScalarExpr {
+    ScalarExpr::BoundColumnRef(col.clone())
+}
+
+pub(super) fn literal(value: Scalar) -> ScalarExpr {
+    ScalarExpr::ConstantExpr(ConstantExpr { span: None, value })
+}
+
+pub(super) fn call(name: &str, args: Vec<ScalarExpr>) -> Result<ScalarExpr> {
+    Ok(ScalarExpr::FunctionCall(FunctionCall::new(
+        None,
+        name,
+        vec![],
+        args,
+    )?))
+}
+
+/// Left-deep `and` of non-empty `conds`.
+fn and_all(conds: impl IntoIterator<Item = Result<ScalarExpr>>) -> Result<ScalarExpr> {
+    let mut conds = conds.into_iter();
+    let first = conds.next().expect("non-empty conditions")?;
+    conds.try_fold(first, |acc, cond| call("and", vec![acc, cond?]))
+}
+
+pub(super) fn cast(expr: ScalarExpr, ty: DataType) -> ScalarExpr {
+    ScalarExpr::CastExpr(CastExpr {
+        span: None,
+        is_try: false,
+        argument: Box::new(expr),
+        target_type: Box::new(ty),
+    })
+}
+
+pub(super) fn to_nullable(expr: ScalarExpr, ty: &DataType) -> ScalarExpr {
+    if ty.is_nullable_or_null() {
+        expr
+    } else {
+        cast(expr, ty.wrap_nullable())
+    }
 }

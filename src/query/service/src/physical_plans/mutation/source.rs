@@ -22,7 +22,6 @@ use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -176,8 +175,6 @@ impl IPhysicalPlan for MutationSource {
             );
         }
 
-        let read_partition_columns = self.read_partition_fields.clone();
-
         let is_lazy = self.partitions.partitions_type() == PartInfoType::LazyLevel && is_delete;
         let partition_receiver = if is_lazy {
             let mut segment_locations = Vec::with_capacity(self.partitions.partitions.len());
@@ -190,13 +187,11 @@ impl IPhysicalPlan for MutationSource {
                     snapshot_loc: None,
                 });
             }
-            let projection = Projection::Columns(read_partition_columns);
             if builder.ctx.get_settings().get_enable_prune_pipeline()? {
                 // Prune the segments while the query is running and stream the deletion tasks.
                 let (prune_pipeline, partition_receiver) = table.build_mutation_prune_pipeline(
                     builder.ctx.clone(),
                     self.filters.clone(),
-                    projection,
                     segment_locations,
                 )?;
                 builder.pipelines.push(prune_pipeline);
@@ -213,13 +208,7 @@ impl IPhysicalPlan for MutationSource {
                 Runtime::with_worker_threads(2, Some("do_mutation_block_pruning".to_string()))?
                     .block_on(async move {
                         let (_, partitions) = table
-                            .do_mutation_block_pruning(
-                                ctx.clone(),
-                                filters,
-                                projection,
-                                prune_ctx,
-                                true,
-                            )
+                            .do_mutation_block_pruning(ctx.clone(), filters, prune_ctx, true)
                             .await?;
                         ctx.set_partitions(partitions)
                     })?;
@@ -361,7 +350,10 @@ impl PhysicalPlanBuilder {
                     Ok(rewritten.unwrap_or(expr))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Some(combine_filters(&self.ctx.get_function_context()?, predicates)?.filter)
+            Some(
+                combine_mutation_predicates(&self.ctx.get_function_context()?, predicates)?
+                    .as_remote_expr(),
+            )
         };
         let mut fields = Vec::with_capacity(mutation_source.columns.len());
         for column_index in mutation_source.columns.iter() {
@@ -427,7 +419,6 @@ impl PhysicalPlanBuilder {
     }
 }
 
-/// create push down filters
 pub fn create_push_down_filters(
     func_ctx: &FunctionContext,
     predicates: &[ScalarExpr],
@@ -436,7 +427,11 @@ pub fn create_push_down_filters(
         .iter()
         .map(|p| p.as_expr_with(&|col| col.column_name.clone()))
         .collect::<Result<Vec<_>>>()?;
-    combine_filters(func_ctx, predicates)
+    let filter = combine_mutation_predicates(func_ctx, predicates)?;
+    Ok(Filters {
+        filter: filter.as_remote_expr(),
+        inverted_filter: local_fn!("not").call(vec![filter])?.as_remote_expr(),
+    })
 }
 
 /// A field of a tuple column, however deep: the column and the positions that lead to it.
@@ -481,21 +476,15 @@ impl ExprVisitor<String> for TupleFieldRewriter<'_> {
     }
 }
 
-fn combine_filters(func_ctx: &FunctionContext, predicates: Vec<Expr<String>>) -> Result<Filters> {
+pub(crate) fn combine_mutation_predicates(
+    func_ctx: &FunctionContext,
+    predicates: impl IntoIterator<Item = Expr<String>>,
+) -> Result<Expr<String>> {
     let expr = predicates
         .into_iter()
         .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]))?
         .unwrap();
     let expr = cast_expr_to_non_null_boolean(expr)?;
     let (filter, _) = ConstantFolder::fold(Cow::Owned(expr), func_ctx, &BUILTIN_FUNCTIONS);
-    let filter = filter.into_owned();
-    let remote_filter = filter.as_remote_expr();
-
-    // prepare the inverse filter expression
-    let remote_inverted_filter = local_fn!("not").call(vec![filter])?.as_remote_expr();
-
-    Ok(Filters {
-        filter: remote_filter,
-        inverted_filter: remote_inverted_filter,
-    })
+    Ok(filter.into_owned())
 }

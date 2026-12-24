@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use databend_common_catalog::table::NavigationPoint;
+use databend_common_catalog::table::QualifiedTableId;
+use databend_common_exception::ErrorCode;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::tenant::Tenant;
 
@@ -37,4 +39,16 @@ pub struct DropStreamPlan {
     pub catalog: String,
     pub database: String,
     pub stream_name: String,
+    /// The stream that the binder resolved, which the access check and the drop both use, so
+    /// that a stream replaced in between is not dropped instead. `None` if IF EXISTS found none.
+    pub stream: Option<QualifiedTableId>,
+}
+
+impl DropStreamPlan {
+    pub fn unknown_stream(&self) -> ErrorCode {
+        ErrorCode::UnknownStream(format!(
+            "unknown stream `{}`.`{}` in catalog '{}'",
+            self.database, self.stream_name, self.catalog
+        ))
+    }
 }

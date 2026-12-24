@@ -25,6 +25,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::RemoteExpr;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline::sources::PrefetchAsyncSourcer;
@@ -41,6 +42,8 @@ use databend_common_storages_fuse::operations::CompactTransform;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformCompactIndexJoin;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
+use databend_common_storages_fuse::operations::TtlDrop;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::secondary_index::IndexRowFilter;
 use databend_common_storages_fuse::secondary_index::bind_index_table_by_id;
@@ -48,6 +51,7 @@ use databend_common_storages_fuse::statistics::ColumnDefaults;
 use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
+use crate::interpreters::common::MaintenanceTtl;
 use crate::interpreters::common::check_expected_table_id;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::CommitType;
@@ -70,6 +74,7 @@ pub struct CompactSource {
     /// The directory of the compacted snapshot, if the table is the hidden table of a
     /// SECONDARY index: the rows rewritten keep only the blocks it covers.
     pub block_directory: Option<BlockDirectoryMeta>,
+    pub ttl: Option<RemoteExpr<String>>,
 }
 
 #[typetag::serde]
@@ -93,6 +98,7 @@ impl IPhysicalPlan for CompactSource {
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
             block_directory: self.block_directory.clone(),
+            ttl: self.ttl.clone(),
         })
     }
 
@@ -119,6 +125,14 @@ impl IPhysicalPlan for CompactSource {
             let dal = table.get_operator();
             let column_defaults =
                 Arc::new(ColumnDefaults::new(builder.ctx.clone(), table.schema()));
+            let ttl = self
+                .ttl
+                .as_ref()
+                .map(|ttl| {
+                    TtlDrop::try_create(builder.ctx.get_function_context()?, ttl, table.schema())
+                        .map(Arc::new)
+                })
+                .transpose()?;
 
             let lazy_parts = self
                 .parts
@@ -147,6 +161,7 @@ impl IPhysicalPlan for CompactSource {
                                 virtual_column_layout_policy,
                                 lazy_parts,
                                 column_defaults,
+                                ttl,
                             )
                             .await?;
 
@@ -188,12 +203,25 @@ impl IPhysicalPlan for CompactSource {
             max_threads,
         )?;
         let storage_format = table.get_storage_format();
+        let ttl_filter = self
+            .ttl
+            .as_ref()
+            .map(|ttl| {
+                TransformTtlFilter::try_create(
+                    builder.ctx.get_function_context()?,
+                    ttl,
+                    &block_reader.schema(),
+                )
+            })
+            .transpose()?;
+        let ttl_deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
         builder.main_pipeline.add_block_meta_transformer(|| {
             CompactTransform::create(
                 builder.ctx.clone(),
                 block_reader.clone(),
                 storage_format,
                 stream_ctx.clone(),
+                ttl_filter.clone(),
             )
         });
         let row_filter = IndexRowFilter::try_add(
@@ -236,7 +264,8 @@ impl IPhysicalPlan for CompactSource {
                 MutationKind::Compact,
                 self.table_meta_timestamps,
             )?;
-            proc.into_processor()
+            proc.with_upstream_deleted_rows(ttl_deleted_rows.clone())
+                .into_processor()
         })?;
         if index_merger.is_some() {
             builder.main_pipeline.try_resize(1)?;
@@ -295,10 +324,24 @@ impl PhysicalPlanBuilder {
         };
         check_expected_table_id(tbl.get_id(), *expected_table_id)?;
         tbl.check_mutable_for_maintenance()?;
+        let fuse_table = FuseTable::try_from_table(tbl.as_ref()).map_err(|_| {
+            ErrorCode::Unimplemented(format!(
+                "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",
+                tbl.name(),
+                tbl.engine(),
+            ))
+        })?;
 
         let table_info = tbl.get_table_info().clone();
 
-        let Some((parts, snapshot)) = tbl.compact_blocks(self.ctx.clone(), limit.clone()).await?
+        let ttl = MaintenanceTtl::bind(&self.ctx, &tbl);
+        let Some((parts, snapshot)) = fuse_table
+            .compact_blocks(
+                self.ctx.clone(),
+                limit.clone(),
+                ttl.as_ref().map(|ttl| ttl.drop.clone()),
+            )
+            .await?
         else {
             return Err(ErrorCode::NoNeedToCompact(format!(
                 "No need to do compact for '{database}'.'{table}'"
@@ -316,6 +359,7 @@ impl PhysicalPlanBuilder {
             table_info: table_info.clone(),
             table_meta_timestamps,
             block_directory,
+            ttl: ttl.as_ref().map(|ttl| ttl.predicate.clone()),
             meta: PhysicalPlanMeta::new("ConstantTableScan"),
         });
 
@@ -343,7 +387,7 @@ impl PhysicalPlanBuilder {
             recluster_info: None,
             table_meta_timestamps,
             meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: None,
+            expected_ttl: ttl.map(|ttl| ttl.binding.definition),
         });
 
         root.adjust_plan_id(&mut 0);
