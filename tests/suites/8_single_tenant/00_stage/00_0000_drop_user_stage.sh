@@ -8,6 +8,7 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 user=drop_user_stage_0000
 neighbor=${user}_neighbor
 legacy=${user}_legacy
+legacy_replaced=${user}_legacy_replaced
 password=stage_test_password
 new_password=new_stage_test_password
 
@@ -16,6 +17,7 @@ cleanup() {
 DROP USER IF EXISTS $user;
 DROP USER IF EXISTS $neighbor;
 DROP USER IF EXISTS $legacy;
+DROP USER IF EXISTS $legacy_replaced;
 UNSET GLOBAL enable_user_stage_instance_id;
 "
 }
@@ -42,9 +44,15 @@ stage_prefix() {
 
 cleanup
 trap cleanup EXIT
-bendsql_connect_root_null --query="CREATE USER $legacy IDENTIFIED BY '$password';"
+bendsql_connect_root_null --query="
+CREATE USER $legacy IDENTIFIED BY '$password';
+CREATE USER $legacy_replaced IDENTIFIED BY '$password';
+"
 write_stage_file "$legacy" "$password"
-legacy_prefix="s3://$STORAGE_S3_BUCKET/${STORAGE_S3_ROOT%/}/stage/user/$legacy/"
+write_stage_file "$legacy_replaced" "$password"
+legacy_base="s3://$STORAGE_S3_BUCKET/${STORAGE_S3_ROOT%/}/stage/user"
+legacy_prefix="$legacy_base/$legacy/"
+legacy_replaced_prefix="$legacy_base/$legacy_replaced/"
 printf 'Legacy S3 objects before activation: '
 count_s3_objects "$legacy_prefix"
 
@@ -54,6 +62,14 @@ count_stage_files "$legacy" "$password"
 bendsql_connect_root_null --query="DROP USER $legacy;"
 printf 'Legacy S3 objects after drop: '
 count_s3_objects "$legacy_prefix"
+
+printf 'Legacy S3 objects before replacement: '
+count_s3_objects "$legacy_replaced_prefix"
+bendsql_connect_root_null --query="CREATE OR REPLACE USER $legacy_replaced IDENTIFIED BY '$new_password';"
+replacement_prefix=$(stage_prefix "$legacy_replaced" "$new_password")
+[[ $replacement_prefix != "$legacy_replaced_prefix" ]]
+printf 'Legacy S3 objects after replacement: '
+count_s3_objects "$legacy_replaced_prefix"
 
 bendsql_connect_root_null --query="
 CREATE USER $user IDENTIFIED BY '$password';
@@ -99,10 +115,10 @@ replacement_prefix=$(stage_prefix "$user" "$new_password")
 [[ $replacement_prefix != "$new_prefix" ]]
 printf 'After replacing the user: '
 count_stage_files "$user" "$new_password"
+printf 'Retired S3 objects after replacement: '
+count_s3_objects "$new_prefix"
 write_stage_file "$user" "$new_password"
-# The retired root can be cleaned independently without affecting the new instance.
-aws_s3 rm "$new_prefix" --recursive
-printf 'Replacement stage after retired-root cleanup: '
+printf 'Replacement stage after writing a file: '
 count_stage_files "$user" "$new_password"
 
 for attempt in 1 2 3; do

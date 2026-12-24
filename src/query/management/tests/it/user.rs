@@ -65,13 +65,29 @@ mod add {
         let meta_store = MetaStore::new_local_testing::<DatabendRuntime>().await;
         let user_mgr = UserMgr::create(Arc::new(meta_store), &Tenant::new_literal("tenant1"));
 
-        // First creation should succeed
-        let res = user_mgr.create_user(user_info.clone(), false).await?;
-        assert!(res.is_ok());
+        assert_eq!(
+            None,
+            user_mgr
+                .create_user(user_info.clone(), true)
+                .await?
+                .unwrap()
+        );
 
-        // create_user with overriding=true should succeed even if user exists
-        let res = user_mgr.create_user(user_info.clone(), true).await?;
-        assert!(res.is_ok());
+        let mut replacement = user_info.clone();
+        replacement.stage_id = Some(42);
+        let previous = user_mgr
+            .create_user(replacement.clone(), true)
+            .await?
+            .unwrap();
+        assert_eq!(Some(user_info), previous);
+        assert_eq!(
+            replacement,
+            user_mgr
+                .get_user(&replacement.identity())
+                .await?
+                .unwrap()
+                .data
+        );
 
         Ok(())
     }

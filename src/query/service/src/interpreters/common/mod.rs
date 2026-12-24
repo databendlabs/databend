@@ -27,6 +27,7 @@ mod stage_purge;
 mod stream;
 mod table;
 pub(crate) mod table_maintenance;
+mod user_stage_cleanup;
 mod worker;
 
 mod log;
@@ -68,6 +69,9 @@ pub(crate) use table::check_policy_column;
 pub use table::check_referenced_computed_columns;
 pub(crate) use table::requires_local_write;
 pub use table::stored_computed_column_references;
+pub(crate) use user_stage_cleanup::can_purge_user_stage;
+pub(crate) use user_stage_cleanup::purge_replaced_user_stage;
+pub(crate) use user_stage_cleanup::user_stage_cleanup_enabled;
 pub use worker::get_worker_client_config;
 
 pub use self::metrics::*;

@@ -14,13 +14,10 @@
 
 use std::sync::Arc;
 
-use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
-use databend_common_exception::ErrorCodeResultExt;
 use databend_common_exception::Result;
 use databend_common_management::meta_service_error;
 use databend_common_meta_app::principal::StageInfo;
-use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::schema::TaggableObject;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_sql::plans::DropUserPlan;
@@ -29,7 +26,9 @@ use databend_meta_client::types::MatchSeq;
 use log::debug;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::can_purge_user_stage;
 use crate::interpreters::common::purge_stage;
+use crate::interpreters::common::user_stage_cleanup_enabled;
 use crate::interpreters::interpreter_object_tag::cleanup_object_tags;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
@@ -70,29 +69,8 @@ impl DropUserInterpreter {
                 break;
             }
 
-            // Once all Query nodes allocate IDs, new accounts cannot reuse a legacy root.
-            // Until then, do not purge name-based roots at all.
-            let should_purge = if stage_id.is_some() {
-                true
-            } else if StageInfo::is_valid_prefix_name(&existing.data.name)
-                && user_mgr.user_stage_instance_id_enabled(tenant).await?
-            {
-                // Remove the named-stage check when LegacyInternal support is removed.
-                !user_mgr
-                    .get_stage(tenant, "user")
-                    .await
-                    .or_unknown_stage()?
-                    .is_some_and(|stage| stage.stage_type == StageType::LegacyInternal)
-                    && !user_mgr.get_users(tenant).await?.iter().any(|other| {
-                        other.name == existing.data.name
-                            && other.hostname != existing.data.hostname
-                            && other.stage_id.is_none()
-                    })
-            } else {
-                false
-            };
             // On storage failure leave the old account retryable.
-            if should_purge {
+            if can_purge_user_stage(tenant, &existing.data, Some(&existing.data.hostname)).await? {
                 let stage = StageInfo::new_user_stage(&existing.data.name, stage_id);
                 purge_stage(self.ctx.clone(), &stage).await?;
             }
@@ -132,15 +110,10 @@ impl Interpreter for DropUserInterpreter {
             let tenant = self.ctx.get_tenant();
             let user = &self.plan.user;
             let user_mgr = UserApiProvider::instance();
-            let config = &GlobalConfig::instance().query;
-
-            // Keep storage cleanup scoped to single-tenant deployments. Configured users
-            // cannot be dropped through SQL.
-            let purge_stage = tenant == config.tenant_id
-                && !config.common.management_mode
-                && !config.common.internal_enable_sandbox_tenant
-                && user_mgr.get_configured_user(&user.username).is_none();
-            if purge_stage {
+            // Configured users cannot be dropped through SQL.
+            if user_stage_cleanup_enabled(&tenant)
+                && user_mgr.get_configured_user(&user.username).is_none()
+            {
                 self.purge_stage_and_drop_user(&tenant).await?;
             } else {
                 user_mgr

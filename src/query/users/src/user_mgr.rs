@@ -237,14 +237,14 @@ impl UserApiProvider {
         }
     }
 
-    // Add a new user info.
+    /// Add a user, returning the previous account if its stage prefix was retired.
     #[async_backtrace::framed]
     pub async fn create_user(
         &self,
         tenant: &Tenant,
         mut user_info: UserInfo,
         create_option: &CreateOption,
-    ) -> Result<()> {
+    ) -> Result<Option<UserInfo>> {
         // The user name is the directory of the user stage `@~` under the storage root.
         if !StageInfo::is_valid_prefix_name(&user_info.name) {
             return Err(ErrorCode::IllegalUser(format!(
@@ -280,19 +280,20 @@ impl UserApiProvider {
         } else {
             None
         };
-        let client = self.user_api(tenant);
-        let overriding = create_option.is_overriding();
-        let res = client
-            .create_user(user_info.clone(), overriding)
+        let stage_id = user_info.stage_id;
+        let identity = user_info.identity();
+        let res = self
+            .user_api(tenant)
+            .create_user(user_info, create_option.is_overriding())
             .await
             .map_err(meta_service_error)?;
 
         match (res, create_option) {
-            (Ok(_), _) => Ok(()),
-            (Err(_), CreateOption::CreateIfNotExists) => Ok(()),
+            (Ok(prev), _) => Ok(prev.filter(|prev| prev.stage_id != stage_id)),
+            (Err(_), CreateOption::CreateIfNotExists) => Ok(None),
             (Err(_), _) => Err(ErrorCode::UserAlreadyExists(format!(
                 "User {} already exists.",
-                user_info.identity().display()
+                identity.display()
             ))),
         }
     }

@@ -25,7 +25,7 @@ use opendal::ErrorKind;
 
 use crate::sessions::TableContext;
 
-/// Purge a managed stage before mutating its metadata.
+/// Purge the files under a managed stage prefix.
 /// Callers own any metadata sequence checks and must exclude external stages.
 pub(crate) async fn purge_stage(ctx: Arc<dyn TableContext>, stage: &StageInfo) -> Result<()> {
     ensure_valid_stage_prefix_name(&stage.stage_name)?;

@@ -1628,7 +1628,7 @@ impl DefaultSettings {
                 }),
                 ("enable_user_stage_instance_id", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
-                    desc: "Allocate isolated user-stage roots for new users. Enable only after all warehouses sharing user metadata have upgraded; do not disable or downgrade afterwards.",
+                    desc: "One-way rollout for isolated user-stage roots. Enable only after all warehouses sharing user metadata have upgraded. Do not reset or unset: it would reuse legacy roots for new users and cannot restore compatibility with older readers.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Global,
                     range: Some(SettingRange::Numeric(0..=1)),
