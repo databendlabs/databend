@@ -1139,6 +1139,12 @@ async fn test_binder_grouping_and_srf_paths() -> Result<()> {
             sql: "SELECT a, a + 1 AS k, sum(b) FROM t GROUP BY 1, 2",
         },
         SqlTestCase {
+            name: "folded_dependent_key_keeps_its_group_item",
+            description: "`(a + (1 + 1)) * 3` reads the key `a + 2` once folded, but not as written, so it is not pruned: the SELECT item written as it reads its own key output.",
+            setup_sqls: T,
+            sql: "SELECT (a + (1 + 1)) * 3 FROM t GROUP BY a + 2, (a + (1 + 1)) * 3",
+        },
+        SqlTestCase {
             name: "cast_over_tuple_access_key_allocates_no_extra_symbol",
             description: "Matching `s.2::INT` to the key `s.2` binds the tuple access once: the plan has one symbol for it and no other.",
             setup_sqls: T,
