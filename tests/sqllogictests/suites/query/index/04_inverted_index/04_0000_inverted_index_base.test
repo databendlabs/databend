@@ -961,6 +961,22 @@ SELECT id FROM t_unmatched WHERE match(title, concat(repeat('(', 32), 'apple', r
 1
 2
 
+# the limit counts them, nested or not: 256 groups side by side pass, 257 do not
+query I
+SELECT id FROM t_unmatched WHERE match(title, repeat('(apple) ', 256)) ORDER BY id
+----
+1
+2
+
+statement error (?s)1065.*more than 256
+SELECT id FROM t_unmatched WHERE match(title, repeat('(apple) ', 257))
+
+# the deepest text that passes: 256 NOTs and 256 groups, nested in each other
+query B
+SELECT count() >= 0 FROM t_unmatched WHERE match(title, concat(repeat('NOT (', 256), 'apple', repeat(')', 256)))
+----
+1
+
 # the query text is parsed with the lenient grammar, also when lenient is false: a tab after
 # NOT is an error, and OR before a line break is a term
 statement error 1903

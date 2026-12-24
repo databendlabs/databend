@@ -610,5 +610,6 @@ fn is_column_nullability_cast(scalar: &ScalarExpr) -> bool {
 }
 
 /// Max number of `(` and of `NOT` in a search query text. The tantivy parser recurses on
-/// each without a limit.
+/// each without a limit. They are counted, not their nesting: 257 groups side by side are
+/// rejected too.
 const MAX_SEARCH_QUERY_RECURSIONS: usize = 256;
