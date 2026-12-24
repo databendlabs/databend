@@ -64,9 +64,10 @@ use crate::plans::VisitorMut;
 mod identity;
 
 pub use identity::GroupingKeyIdentities;
-pub(crate) use identity::IdentityContext;
-pub(crate) use identity::IdentityMemo;
+use identity::IdentityContext;
 use identity::KeyMatch;
+pub(crate) use identity::KeyRegistry;
+pub(crate) use identity::WrittenKey;
 use identity::node_span;
 
 #[derive(Clone, Debug, Default)]
