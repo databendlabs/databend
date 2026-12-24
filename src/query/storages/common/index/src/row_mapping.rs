@@ -211,6 +211,19 @@ impl RowMapping {
         }
     }
 
+    /// Whether any row of `source` lands in `outputs`.
+    #[inline]
+    pub fn has_rows_in_range(&self, source: usize, outputs: Range<usize>) -> bool {
+        if outputs.start >= outputs.end {
+            return false;
+        }
+        let start = u32::try_from(outputs.start).unwrap_or(u32::MAX);
+        let end = u32::try_from(outputs.end).unwrap_or(u32::MAX);
+        let entries = &self.sources[source].rows_per_output;
+        let idx = entries.partition_point(|&(ord, _)| ord < start);
+        entries.get(idx).is_some_and(|&(ord, _)| ord < end)
+    }
+
     /// Lineage ranges of `output` in output row order.
     pub fn output_lineage(&self, output: usize) -> &[SourceRows] {
         &self.outputs[output]
@@ -274,6 +287,9 @@ mod tests {
         assert_eq!(mapping.destination(1, 0), (u32::MAX, u32::MAX));
         assert_eq!((mapping.kept_rows(0), mapping.kept_rows(1)), (3, 0));
         assert_eq!((mapping.rows_in(0, 0), mapping.rows_in(1, 0)), (3, 0));
+        assert!(mapping.has_rows_in_range(0, 0..1));
+        assert!(!mapping.has_rows_in_range(0, 1..2));
+        assert!(!mapping.has_rows_in_range(1, 0..1));
         // Neither source lands whole in the output.
         assert_eq!(mapping.single_output(0), None);
         assert!(!mapping.fully_in(0, 0) && !mapping.fully_in(1, 0));

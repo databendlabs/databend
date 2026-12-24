@@ -277,20 +277,8 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
     }
 
     fn restore_build_data(&mut self) -> Result<()> {
-        let data_operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let operator = data_operator.spill_operator();
-
         while let Some(data) = self.steal_restore_build_task() {
-            let buffer_pool = SpillsBufferPool::instance();
-            let mut reader = buffer_pool.reader(
-                operator.clone(),
-                data.path,
-                self.desc.build_schema.clone(),
-                data.row_groups,
-                target,
-                self.read_settings,
-            )?;
+            let mut reader = data.reader(self.desc.build_schema.clone(), self.read_settings)?;
 
             loop {
                 check_interrupt()?;
@@ -531,25 +519,9 @@ impl<'a, T: GraceMemoryJoin> RestoreProbeStream<'a, T> {
         loop {
             check_interrupt()?;
             if self.spills_reader.is_none() {
-                while let Some(data) = self.steal_restore_probe_task() {
-                    if data.row_groups.is_empty() {
-                        continue;
-                    }
-
-                    let data_operator = DataOperator::instance();
-                    let target = SpillTarget::from_storage_params(data_operator.spill_params());
-                    let operator = data_operator.spill_operator();
-                    let buffer_pool = SpillsBufferPool::instance();
-                    let reader = buffer_pool.reader(
-                        operator,
-                        data.path,
-                        self.join.desc.probe_schema.clone(),
-                        data.row_groups,
-                        target,
-                        self.join.read_settings,
-                    )?;
-                    self.spills_reader = Some(reader);
-                    break;
+                if let Some(data) = self.steal_restore_probe_task() {
+                    let schema = self.join.desc.probe_schema.clone();
+                    self.spills_reader = Some(data.reader(schema, self.join.read_settings)?);
                 }
 
                 if self.spills_reader.is_none() {

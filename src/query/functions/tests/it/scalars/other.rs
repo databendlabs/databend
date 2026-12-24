@@ -14,17 +14,67 @@
 
 use std::io::Write;
 
+use databend_common_expression::ContextDep;
+use databend_common_expression::ContextDeps;
+use databend_common_expression::EvaluationStability;
+use databend_common_expression::Expr;
 use databend_common_expression::FromData;
+use databend_common_expression::type_check;
 use databend_common_expression::types::BooleanType;
+use databend_common_expression::types::DataType;
 use databend_common_expression::types::Float32Type;
 use databend_common_expression::types::Float64Type;
 use databend_common_expression::types::Int64Type;
+use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::UInt8Type;
 use databend_common_expression::types::UInt16Type;
+use databend_common_functions::BUILTIN_FUNCTIONS;
 use goldenfile::Mint;
 
+use super::parser;
 use super::run_ast;
+
+#[test]
+fn test_evaluation_stability() {
+    use EvaluationStability::*;
+
+    let registry = &BUILTIN_FUNCTIONS;
+    let columns = [
+        ("seed", DataType::Number(NumberDataType::UInt64)),
+        ("ts", DataType::Timestamp),
+    ];
+    let clock = QueryStable(ContextDeps::EMPTY);
+    let date = QueryStable(ContextDep::CurrentDate | ContextDep::Timezone);
+    for (sql, stability, deterministic, context_dependent) in [
+        ("abs(seed)", Repeatable, true, false),
+        ("rand()", Volatile, false, false),
+        ("rand(seed)", Volatile, false, false),
+        ("uuid()", Volatile, false, false),
+        ("current_timestamp()", clock, false, true),
+        ("today()", date, false, true),
+        ("age(ts)", clock, false, true),
+        ("age(ts, ts)", clock, false, true),
+        ("to_hour(ts)", Repeatable, true, true),
+        ("running_difference(seed::BIGINT)", Repeatable, false, false),
+    ] {
+        let raw_expr = parser::parse_raw_expr(sql, &columns, registry);
+        let expr = type_check::check(raw_expr, registry).unwrap();
+        let Expr::FunctionCall(call) = &expr else {
+            panic!("expected a function call: {sql}");
+        };
+        let property = registry
+            .get_property(&call.function.signature.name)
+            .unwrap();
+        assert_eq!(property.evaluation_stability(), stability, "{sql}");
+        assert_eq!(expr.is_deterministic(registry), deterministic, "{sql}");
+        assert_eq!(
+            registry.is_context_dependent(&call.id),
+            context_dependent,
+            "{sql}"
+        );
+    }
+}
 
 #[test]
 fn test_other() {
