@@ -3189,8 +3189,8 @@ pub fn function_call(i: Input) -> IResult<ExprElement> {
     Ok((rest, elem))
 }
 
-pub fn parse_float(text: &str) -> Result<Literal, ErrorKind> {
-    let text = text.trim_start_matches('0');
+pub fn parse_float(input: &str) -> Result<Literal, ErrorKind> {
+    let text = input.trim_start_matches('0');
     let point_pos = text.find('.');
     let e_pos = text.find(['e', 'E']);
     let (i_part, f_part, e_part) = match (point_pos, e_pos) {
@@ -3201,14 +3201,15 @@ pub fn parse_float(text: &str) -> Result<Literal, ErrorKind> {
     };
     let exp = match e_part {
         Some(s) => match s.parse::<i32>() {
-            Ok(i) => i,
-            Err(_) => return Ok(Literal::Float64(fast_float2::parse(text)?)),
+            Ok(i) => i64::from(i),
+            Err(_) => return Ok(Literal::Float64(fast_float2::parse(input)?)),
         },
         None => 0,
     };
 
-    let i_part_len = i_part.len() as i32;
-    let f_part_len = f_part.len() as i32;
+    // Allow adding the digit counts even at the limits of an i32 exponent.
+    let i_part_len = i_part.len() as i64;
+    let f_part_len = f_part.len() as i64;
     let mut precision = i_part_len + f_part_len;
     if exp > f_part_len {
         precision += exp - f_part_len;
@@ -3217,7 +3218,7 @@ pub fn parse_float(text: &str) -> Result<Literal, ErrorKind> {
     }
 
     if precision > 76 {
-        Ok(Literal::Float64(fast_float2::parse(text)?))
+        Ok(Literal::Float64(fast_float2::parse(input)?))
     } else {
         let mut digits = String::with_capacity(precision as usize);
         digits.push_str(i_part);
@@ -3272,7 +3273,7 @@ pub fn parse_binary(text: &str) -> Result<Literal, ErrorKind> {
     Ok(Literal::Binary(hex::decode(text)?))
 }
 
-fn try_negate_literal(literal: &Literal) -> Option<Literal> {
+pub(crate) fn try_negate_literal(literal: &Literal) -> Option<Literal> {
     match literal {
         Literal::UInt64(value) => Some(Literal::Decimal256 {
             value: -i256::from(*value),

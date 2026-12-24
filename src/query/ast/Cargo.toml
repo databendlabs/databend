@@ -30,7 +30,7 @@ pratt = { workspace = true }
 recursive = { workspace = true }
 rspack-codespan-reporting = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 stacker = { workspace = true }
 strsim = { workspace = true }
 strum = { workspace = true }
