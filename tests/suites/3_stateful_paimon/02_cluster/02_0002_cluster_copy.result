@@ -1,6 +1,6 @@
 ===== COPY without FORCE is rejected =====
 >>>> COPY INTO paimon_fs.regression.write_append FROM 's3://testbucket/paimon_cluster_copy/' connection=(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='http://127.0.0.1:9900') FILE_FORMAT = (TYPE = CSV)
-Error: APIError: QueryFailed: [1006]COPY INTO table regression.write_append with engine PAIMON requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before
+Error: [22000]: QueryFailed: [1006]COPY INTO table regression.write_append with engine PAIMON requires FORCE = TRUE, because the engine does not keep load history to skip files that were loaded before
 <<<<
 ===== COPY into an append-only table =====
 8
@@ -8,6 +8,6 @@ snapshot_delta=1
 8000	31996000	8000
 ===== COPY into a fixed-bucket primary-key table is rejected =====
 >>>> COPY INTO paimon_fs.regression.write_pk_part_b2 FROM (SELECT $1, $2, $1 % 5 FROM @paimon_cluster_copy) FILE_FORMAT = (TYPE = CSV) FORCE = TRUE
-Error: APIError: QueryFailed: [1302]COPY INTO is not supported for the Paimon primary-key table regression.write_pk_part_b2 with fixed buckets, use INSERT INTO ... SELECT instead
+Error: [42000]: QueryFailed: [1302]COPY INTO is not supported for the Paimon primary-key table regression.write_pk_part_b2 with fixed buckets, use INSERT INTO ... SELECT instead
 <<<<
 snapshot_delta=0

@@ -5,5 +5,5 @@
 2
 3
 >>>> SELECT count(*) FROM iceberg_time_travel.t AT (SNAPSHOT => '1');
-Error: APIError: QueryFailed: [2013]No historical data found at given point
+Error: [55000]: QueryFailed: [2013]No historical data found at given point
 <<<<

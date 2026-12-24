@@ -1,25 +1,25 @@
-Error: APIError: QueryFailed: [1065]error: 
+Error: [42000]: QueryFailed: [1065]error: 
   --> SQL:1:8
   |
 1 | select *
   |        ^ 'SELECT *' is used without specifying any tables in the FROM clause.
 
 
-Error: APIError: QueryFailed: [1025]error: 
+Error: [42P01]: QueryFailed: [1025]error: 
   --> SQL:1:15
   |
 1 | select * from t
   |               ^ Unknown table "default"."default".t .
 
 
-Error: APIError: QueryFailed: [1008]error: 
+Error: [42883]: QueryFailed: [1008]error: 
   --> SQL:1:8
   |
 1 | select base64(1)
   |        ^^^^^^^^^ no function matches the given name: 'base64', do you mean 'base64_encode', 'base64_decode_binary', 'base64_decode_string', 'to_base64'?
 
 
-Error: APIError: QueryFailed: [1065]error: 
+Error: [42000]: QueryFailed: [1065]error: 
   --> SQL:1:8
   |
 1 | select to_base64(1)
@@ -30,7 +30,7 @@ candidate functions:
   to_base64(Binary NULL) :: String NULL
 
 
-Error: APIError: QueryFailed: [1006]invalid digit found in string while evaluating function `to_uint64('xx')` in expr `CAST('xx' AS UInt64)`
+Error: [22000]: QueryFailed: [1006]invalid digit found in string while evaluating function `to_uint64('xx')` in expr `CAST('xx' AS UInt64)`
 
 
 hint: no function matches signature `truncate(String, Int64)`, you might need to add explicit type casts.
@@ -44,7 +44,7 @@ candidate functions:
   truncate(Int64 NULL, Int64 NULL) :: Float64 NULL
   truncate(Float32 NULL, Int64 NULL) :: Float64 NULL
   truncate(Float64 NULL, Int64 NULL) :: Float64 NULL, during run expr: `truncate(CAST('xx' AS UInt64), -1)`
-Error: APIError: QueryFailed: [1006]invalid digit found in string while evaluating function `to_uint64('a')` in expr `CAST('a' AS UInt64)`
+Error: [22000]: QueryFailed: [1006]invalid digit found in string while evaluating function `to_uint64('a')` in expr `CAST('a' AS UInt64)`
 
 
 hint: no function matches signature `plus(UInt8, String)`, you might need to add explicit type casts.
@@ -61,7 +61,7 @@ candidate functions:
   plus(Int16, UInt64) :: Int64
   plus(Int16, Int64) :: Int64
 ... and 62 more, during run expr: `1 + CAST('a' AS UInt64)`
-Error: APIError: QueryFailed: [1006]invalid digit found in string while evaluating function `to_int32('a')` in expr `CAST((1, 'a') AS Tuple(String, Int32))`
+Error: [22000]: QueryFailed: [1006]invalid digit found in string while evaluating function `to_int32('a')` in expr `CAST((1, 'a') AS Tuple(String, Int32))`
 
 
 hint: no function matches signature `plus(String, UInt8)`, you might need to add explicit type casts.
@@ -78,18 +78,18 @@ candidate functions:
   plus(Int64, UInt16) :: Int64
   plus(Int64, UInt32) :: Int64
 ... and 66 more, during run expr: `CAST(get(1)(CAST((1, 'a') AS Tuple(String, Int32))) AS UInt64) + 3`
-Error: APIError: QueryFailed: [1025]error: 
+Error: [42P01]: QueryFailed: [1025]error: 
   --> SQL:1:20
   |
 1 | select t1.a:z from t
   |                    ^ Unknown table "default"."default".t .
 
 
-Error: APIError: QueryFailed: [1065]error: 
+Error: [42000]: QueryFailed: [1065]error: 
   --> SQL:1:33
   |
 1 | select * from t2 join t3 using (c)
   |                                 ^ column c specified in USING clause does not exist in left table
 
 
-Error: APIError: QueryFailed: [1025]Unknown table 't'
+Error: [42P01]: QueryFailed: [1025]Unknown table 't'

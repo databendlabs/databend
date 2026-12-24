@@ -39,4 +39,4 @@ total
 [1]	[1]
 [1]	[1]
 ===== unknown suffix rejected =====
-Error: APIError: QueryFailed: [1025]error: 
+Error: [42P01]: QueryFailed: [1025]error: 

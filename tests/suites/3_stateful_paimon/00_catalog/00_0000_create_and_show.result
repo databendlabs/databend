@@ -16,4 +16,4 @@ pk_t
 ===== fully-qualified resolution (catalog -> db -> table) =====
 4
 ===== read-only DDL rejected (database level) =====
-Error: APIError: QueryFailed: [1002]Paimon catalog is read-only: create_database
+Error: [42000]: QueryFailed: [1002]Paimon catalog is read-only: create_database
