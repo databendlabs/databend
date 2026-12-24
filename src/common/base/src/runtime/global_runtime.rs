@@ -324,7 +324,7 @@ pub struct GlobalIORuntime;
 
 pub struct GlobalControlRuntime(pub Runtime);
 
-pub struct GlobalQueryRuntime(pub Runtime);
+pub struct GlobalQueryRuntime(Arc<Runtime>);
 
 /// The runtime that queries prune on. It is initialized with the global
 /// services, so that queries do not spawn and join pruning threads of their own.
@@ -348,6 +348,11 @@ impl GlobalQueryRuntime {
     #[inline(always)]
     pub fn runtime(self: &Arc<Self>) -> &Runtime {
         &self.0
+    }
+
+    #[inline(always)]
+    pub fn runtime_arc(self: &Arc<Self>) -> Arc<Runtime> {
+        self.0.clone()
     }
 }
 
@@ -433,7 +438,7 @@ impl GlobalQueryRuntime {
         let thread_num = std::cmp::max(2, thread_num);
 
         let rt = Runtime::with_worker_threads(thread_num, Some("query-worker".to_owned()))?;
-        GlobalInstance::set(Arc::new(GlobalQueryRuntime(rt)));
+        GlobalInstance::set(Arc::new(GlobalQueryRuntime(Arc::new(rt))));
         Ok(())
     }
 
@@ -443,6 +448,11 @@ impl GlobalQueryRuntime {
 
     pub fn try_instance() -> Option<Arc<GlobalQueryRuntime>> {
         GlobalInstance::try_get()
+    }
+
+    /// The underlying query runtime, `None` where global services are not set up.
+    pub fn try_runtime() -> Option<Arc<Runtime>> {
+        Self::try_instance().map(|rt| rt.runtime_arc())
     }
 }
 
