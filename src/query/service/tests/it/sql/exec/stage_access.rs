@@ -207,7 +207,7 @@ async fn test_user_name_must_be_a_single_path_component() -> Result<()> {
 async fn test_drop_user_preserves_overlapping_legacy_stage() -> Result<()> {
     let fixture = TestFixture::setup().await?;
     fixture
-        .execute_command("SET GLOBAL enable_user_stage_instance_id = 1")
+        .execute_command("SET GLOBAL enable_stage_instance_id = 1")
         .await?;
     let tenant = fixture.default_tenant();
     let users = UserApiProvider::instance();
@@ -243,7 +243,7 @@ async fn test_drop_user_preserves_overlapping_legacy_stage() -> Result<()> {
 async fn test_drop_user_does_not_stat_listed_files() -> Result<()> {
     let fixture = TestFixture::setup().await?;
     fixture
-        .execute_command("SET GLOBAL enable_user_stage_instance_id = 1")
+        .execute_command("SET GLOBAL enable_stage_instance_id = 1")
         .await?;
     let tenant = fixture.default_tenant();
     fixture

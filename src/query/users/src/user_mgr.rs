@@ -229,10 +229,11 @@ impl UserApiProvider {
     pub async fn user_stage_instance_id_enabled(&self, tenant: &Tenant) -> Result<bool> {
         match self
             .setting_api(tenant)
-            .get_setting("enable_user_stage_instance_id")
+            .get_setting("enable_stage_instance_id")
             .await?
         {
-            Some(setting) => Ok(setting.data.value.as_u64()? == 1),
+            // Higher rollout levels must keep user-stage IDs enabled.
+            Some(setting) => Ok(setting.data.value.as_u64()? >= 1),
             None => Ok(false),
         }
     }
