@@ -17,7 +17,6 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::sync::PoisonError;
 
-use databend_base::uniq_id::GlobalUniq;
 use databend_common_base::base::ProgressValues;
 use databend_common_exception::Result;
 use databend_common_expression::BlockPartitionStream;
@@ -25,28 +24,21 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_pipeline::core::check_interrupt;
-use databend_common_pipeline_transforms::traits::Location;
-use databend_common_storage::DataOperator;
 use databend_common_storages_parquet::ReadSettings;
 
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::Join;
 use crate::pipelines::processors::transforms::get_hashes;
 use crate::pipelines::processors::transforms::hash_join_table::hash_bits;
+use crate::pipelines::processors::transforms::new_hash_join::common::JoinSpillWriter;
+use crate::pipelines::processors::transforms::new_hash_join::common::SpillMetadata;
 use crate::pipelines::processors::transforms::new_hash_join::grace::grace_memory::GraceMemoryJoin;
 use crate::pipelines::processors::transforms::new_hash_join::grace::grace_state::GraceHashJoinState;
-use crate::pipelines::processors::transforms::new_hash_join::grace::grace_state::SpillMetadata;
 use crate::pipelines::processors::transforms::new_hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::new_hash_join::join::JoinStream;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
-use crate::sessions::TableContextSpillProgress;
-use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
-use crate::spillers::SpillTarget;
-use crate::spillers::SpillsBufferPool;
 use crate::spillers::SpillsDataReader;
-use crate::spillers::SpillsDataWriter;
 
 const BYTES_PER_MIB: usize = 1024 * 1024;
 
@@ -62,7 +54,7 @@ pub struct GraceHashJoin<T: GraceMemoryJoin> {
     pub(crate) stage: RestoreStage,
     pub(crate) state: Arc<GraceHashJoinState>,
 
-    pub(crate) partitions: Vec<GraceJoinPartition>,
+    pub(crate) partitions: Vec<JoinSpillWriter>,
     pub(crate) build_partition_stream: BlockPartitionStream,
     pub(crate) probe_partition_stream: BlockPartitionStream,
 
@@ -82,8 +74,7 @@ impl<T: GraceMemoryJoin> Join for GraceHashJoin<T> {
 
         for (id, data_block) in ready_partitions {
             check_interrupt()?;
-            self.partitions[id].writer.write(data_block)?;
-            self.partitions[id].writer.flush()?;
+            self.partitions[id].write(data_block)?;
         }
 
         Ok(())
@@ -96,7 +87,7 @@ impl<T: GraceMemoryJoin> Join for GraceHashJoin<T> {
         for id in 0..self.partitions.len() {
             check_interrupt()?;
             let mut partition =
-                GraceJoinPartition::create(&self.location_prefix, self.writer_pool_bytes)?;
+                JoinSpillWriter::create(&self.location_prefix, self.writer_pool_bytes)?;
 
             std::mem::swap(&mut self.partitions[id], &mut partition);
             ready_partitions.push(partition);
@@ -104,16 +95,8 @@ impl<T: GraceMemoryJoin> Join for GraceHashJoin<T> {
 
         for (id, partition) in ready_partitions.into_iter().enumerate() {
             check_interrupt()?;
-            let path = partition.path;
-            let (written, row_groups) = partition.writer.close()?;
-
-            self.state
-                .ctx
-                .add_spill_file(Location::Remote(path.clone()), Layout::Parquet, written);
-            record_join_spill_progress(&self.state.ctx, written, &row_groups);
-
-            if !row_groups.is_empty() {
-                partitions_meta.push((id, SpillMetadata { path, row_groups }));
+            if let Some(metadata) = partition.close(&self.state.ctx)? {
+                partitions_meta.push((id, metadata));
             }
         }
 
@@ -141,8 +124,7 @@ impl<T: GraceMemoryJoin> Join for GraceHashJoin<T> {
 
         for (id, data_block) in ready_partitions {
             check_interrupt()?;
-            self.partitions[id].writer.write(data_block)?;
-            self.partitions[id].writer.flush()?;
+            self.partitions[id].write(data_block)?;
         }
 
         Ok(Box::new(EmptyJoinStream))
@@ -217,7 +199,7 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
         let mut partitions = Vec::with_capacity(16);
 
         for _ in 0..16 {
-            partitions.push(GraceJoinPartition::create(
+            partitions.push(JoinSpillWriter::create(
                 &location_prefix,
                 writer_pool_bytes,
             )?);
@@ -351,8 +333,7 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
         for id in ready_partitions_id {
             check_interrupt()?;
             if let Some(data_block) = self.probe_partition_stream.finalize_partition(id) {
-                self.partitions[id].writer.write(data_block)?;
-                self.partitions[id].writer.flush()?;
+                self.partitions[id].write(data_block)?;
             }
         }
 
@@ -361,16 +342,8 @@ impl<T: GraceMemoryJoin> GraceHashJoin<T> {
 
         for (id, partition) in ready_partitions.into_iter().enumerate() {
             check_interrupt()?;
-            let path = partition.path;
-            let (written, row_groups) = partition.writer.close()?;
-
-            self.state
-                .ctx
-                .add_spill_file(Location::Remote(path.clone()), Layout::Parquet, written);
-            record_join_spill_progress(&self.state.ctx, written, &row_groups);
-
-            if !row_groups.is_empty() {
-                partitions_meta.push((id, SpillMetadata { path, row_groups }));
+            if let Some(metadata) = partition.close(&self.state.ctx)? {
+                partitions_meta.push((id, metadata));
             }
         }
 
@@ -421,47 +394,6 @@ pub enum RestoreStage {
     RestoreBuildFinal,
     RestoreProbe,
     RestoreProbeFinal,
-}
-
-pub struct GraceJoinPartition {
-    path: String,
-    writer: SpillsDataWriter,
-}
-
-impl GraceJoinPartition {
-    pub fn create(prefix: &str, writer_pool_bytes: usize) -> Result<GraceJoinPartition> {
-        let data_operator = DataOperator::instance();
-
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let operator = data_operator.spill_operator();
-        let buffer_pool = SpillsBufferPool::instance();
-        let file_path = format!("{}/{}", prefix, GlobalUniq::unique());
-        let spills_data_writer =
-            buffer_pool.writer(operator, file_path.clone(), writer_pool_bytes, target)?;
-
-        Ok(GraceJoinPartition {
-            path: file_path,
-            writer: spills_data_writer,
-        })
-    }
-}
-
-fn record_join_spill_progress(
-    ctx: &Arc<QueryContext>,
-    written: usize,
-    row_groups: &[parquet::file::metadata::RowGroupMetaData],
-) {
-    if written == 0 && row_groups.is_empty() {
-        return;
-    }
-
-    ctx.get_join_spill_progress().incr(&ProgressValues {
-        rows: row_groups
-            .iter()
-            .map(|row_group| row_group.num_rows() as usize)
-            .sum(),
-        bytes: written,
-    });
 }
 
 pub struct RestoreProbeStream<'a, T: GraceMemoryJoin> {

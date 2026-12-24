@@ -18,38 +18,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
-use databend_common_exception::Result;
-use databend_common_expression::DataSchemaRef;
-use databend_common_storage::DataOperator;
-use databend_common_storages_parquet::ReadSettings;
-use parquet::file::metadata::RowGroupMetaData;
-
 use crate::pipelines::processors::transforms::new_hash_join::common::CStyleCell;
+use crate::pipelines::processors::transforms::new_hash_join::common::SpillMetadata;
 use crate::sessions::QueryContext;
-use crate::spillers::SpillTarget;
-use crate::spillers::SpillsBufferPool;
-use crate::spillers::SpillsDataReader;
-
-#[derive(Clone, Debug)]
-pub struct SpillMetadata {
-    pub path: String,
-    pub row_groups: Vec<RowGroupMetaData>,
-}
-
-impl SpillMetadata {
-    /// Reads the row groups in order, one block each.
-    pub fn reader(self, schema: DataSchemaRef, settings: ReadSettings) -> Result<SpillsDataReader> {
-        let data_operator = DataOperator::instance();
-        SpillsBufferPool::instance().reader(
-            data_operator.spill_operator(),
-            self.path,
-            schema,
-            self.row_groups,
-            SpillTarget::from_storage_params(data_operator.spill_params()),
-            settings,
-        )
-    }
-}
 
 pub struct GraceHashJoinState {
     pub mutex: Mutex<()>,

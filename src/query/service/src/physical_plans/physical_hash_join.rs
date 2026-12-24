@@ -273,27 +273,7 @@ impl IPhysicalPlan for HashJoin {
         }
 
         let desc = Arc::new(HashJoinDesc::create(self)?);
-        let experimental_new_join = builder.settings.get_enable_experimental_new_join()?;
-
-        // Joins without anything to hash stream all pairs on this executor.
-        if !desc.probes_all_pairs()
-            && matches!(
-                self.join_type,
-                JoinType::Inner
-                    | JoinType::Left
-                    | JoinType::LeftSingle
-                    | JoinType::LeftSemi
-                    | JoinType::LeftAnti
-                    | JoinType::Right
-                    | JoinType::RightSingle
-                    | JoinType::RightSemi
-                    | JoinType::RightAnti
-                    | JoinType::Full
-                    | JoinType::LeftMark
-                    | JoinType::RightMark
-            )
-            && experimental_new_join
-        {
+        if builder.settings.get_enable_experimental_new_join()? {
             return self.build_new_join_pipeline(builder, desc);
         }
 

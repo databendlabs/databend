@@ -24,8 +24,8 @@ use databend_common_expression::DataBlock;
 
 use crate::pipelines::processors::transforms::BasicHashJoinState;
 use crate::pipelines::processors::transforms::HashJoinFactory;
+use crate::pipelines::processors::transforms::new_hash_join::common::SpillMetadata;
 use crate::pipelines::processors::transforms::new_hash_join::grace::GraceHashJoinState;
-use crate::pipelines::processors::transforms::new_hash_join::grace::SpillMetadata;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
 
