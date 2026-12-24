@@ -6,7 +6,7 @@
 >>>> DROP TABLE IF EXISTS ee_flashback_metadata.t_row
 >>>> DROP DATABASE IF EXISTS ee_flashback_metadata
 >>>> CREATE DATABASE ee_flashback_metadata
-#### time travel should handle row access policy metadata but flashback should reject it
+#### time travel and flashback should reject a snapshot without the row access policy column
 >>>> CREATE OR REPLACE TABLE ee_flashback_metadata.t_row(a INT, b STRING)
 >>>> INSERT INTO ee_flashback_metadata.t_row VALUES (1, 'alice'), (2, 'bob')
 2
@@ -15,7 +15,7 @@
 2
 #### create and attach row access policy
 #### time travel row policy table at saved snapshot
-true
+Error: APIError: QueryFailed: [2747]Cannot read table 'ee_flashback_metadata'.'t_row': its row access policy reads column 'c', which does not exist in the snapshot being read
 #### flashback row policy table to saved snapshot should fail
 >>>> ALTER TABLE ee_flashback_metadata.t_row FLASHBACK TO (SNAPSHOT => '<saved_snapshot>')
 <<<< expected failure happened
