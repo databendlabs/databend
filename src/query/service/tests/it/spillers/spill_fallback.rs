@@ -17,12 +17,10 @@ use databend_common_expression::FromData;
 use databend_common_expression::types::Int32Type;
 use databend_common_storage::DataOperator;
 use databend_query::sessions::TableContextQueryIdentity;
-use databend_query::sessions::TableContextSettings;
 use databend_query::spillers::Location;
 use databend_query::spillers::SpillerConfig;
 use databend_query::spillers::SpillerDiskConfig;
 use databend_query::spillers::SpillerInner;
-use databend_query::spillers::SpillerType;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::config_with_spill;
 use databend_storages_common_cache::TempDirManager;
@@ -61,14 +59,9 @@ async fn test_spill_fallback_to_remote_when_local_full() -> anyhow::Result<()> {
     let disk_spill = SpillerDiskConfig::new(temp_dir, false)?;
 
     let spiller_config = SpillerConfig {
-        spiller_type: SpillerType::Aggregation,
         location_prefix: ctx.query_id_spill_prefix(),
         disk_spill: Some(disk_spill),
         use_parquet: false,
-        writer_pool_bytes: ctx
-            .get_settings()
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(1024 * 1024),
     };
 
     let operator = DataOperator::instance().spill_operator();

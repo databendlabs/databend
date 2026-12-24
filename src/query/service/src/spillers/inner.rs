@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -36,37 +34,14 @@ use super::Location;
 use super::async_buffer::SpillTarget;
 use super::serialize::*;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SpillerType {
-    Window,
-    OrderBy,
-    Aggregation,
-    MaterializedCTE,
-    ResultSet,
-    Recluster,
-}
-
-impl Display for SpillerType {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        match self {
-            SpillerType::Window => write!(f, "Window"),
-            SpillerType::OrderBy => write!(f, "OrderBy"),
-            SpillerType::Aggregation => write!(f, "Aggregation"),
-            SpillerType::MaterializedCTE => write!(f, "MaterializedCTE"),
-            SpillerType::ResultSet => write!(f, "ResultSet"),
-            SpillerType::Recluster => write!(f, "Recluster"),
-        }
-    }
-}
+const WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Spiller configuration
 #[derive(Clone)]
 pub struct SpillerConfig {
-    pub spiller_type: SpillerType,
     pub location_prefix: String,
     pub disk_spill: Option<SpillerDiskConfig>,
     pub use_parquet: bool,
-    pub writer_pool_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -106,12 +81,10 @@ pub struct SpillerInner<A> {
     pub(super) adapter: A,
     pub(super) operator: Operator,
     location_prefix: String,
-    pub(super) temp_dir: Option<Arc<TempDir>>,
+    temp_dir: Option<Arc<TempDir>>,
     // for dio disabled
-    pub(super) local_operator: Option<Operator>,
-    pub(super) use_parquet: bool,
-    _writer_pool_bytes: usize,
-    _spiller_type: SpillerType,
+    local_operator: Option<Operator>,
+    use_parquet: bool,
 }
 
 impl<A> SpillerInner<A> {
@@ -119,9 +92,7 @@ impl<A> SpillerInner<A> {
         let SpillerConfig {
             location_prefix,
             disk_spill,
-            spiller_type,
             use_parquet,
-            writer_pool_bytes,
         } = config;
 
         let (temp_dir, local_operator) = match disk_spill {
@@ -139,8 +110,6 @@ impl<A> SpillerInner<A> {
             temp_dir,
             local_operator,
             use_parquet,
-            _writer_pool_bytes: writer_pool_bytes,
-            _spiller_type: spiller_type,
         })
     }
 
@@ -152,24 +121,21 @@ impl<A> SpillerInner<A> {
         let instant = Instant::now();
 
         // Spill data to storage.
-        let mut encoder = self.block_encoder();
-        encoder.add_blocks(data_block)?;
-        let data_size = encoder.size();
-        let BlocksEncoder {
-            buf,
-            mut columns_layout,
-            ..
-        } = encoder;
-
+        let align = self
+            .temp_dir
+            .as_ref()
+            .map(|dir| dir.block_alignment())
+            .unwrap_or(Alignment::MIN);
+        let mut buf = DmaWriteBuf::new(align, WRITE_CHUNK_SIZE);
+        let (layout, data_size) = serialize_blocks(data_block, self.use_parquet, &mut buf)?;
         let location = self.write_encodes(data_size, buf).await?;
 
         // Record statistics.
         record_write_profile(&location, instant.elapsed(), data_size);
-        let layout = columns_layout.pop().unwrap();
         Ok((location, layout, data_size))
     }
 
-    pub fn create_unique_location(&self) -> String {
+    fn create_unique_location(&self) -> String {
         format!("{}/{}", self.location_prefix, GlobalUniq::unique())
     }
 
@@ -211,7 +177,7 @@ impl<A> SpillerInner<A> {
         deserialize_block(columns_layout, data)
     }
 
-    pub(super) fn new_location(&self, size: usize) -> Result<Location> {
+    fn new_location(&self, size: usize) -> Result<Location> {
         let location = match &self.temp_dir {
             None => None,
             Some(disk) => disk.new_file_with_size(size)?.map(Location::Local),
@@ -220,7 +186,7 @@ impl<A> SpillerInner<A> {
         Ok(location)
     }
 
-    pub(super) async fn write_encodes(&self, size: usize, buf: DmaWriteBuf) -> Result<Location> {
+    async fn write_encodes(&self, size: usize, buf: DmaWriteBuf) -> Result<Location> {
         let location = self.new_location(size)?;
 
         let mut writer = match (&location, &self.local_operator) {
@@ -234,7 +200,7 @@ impl<A> SpillerInner<A> {
             }
             (Location::Remote(loc), _) => self.operator.writer_with(loc),
         }
-        .chunk(8 * 1024 * 1024)
+        .chunk(WRITE_CHUNK_SIZE)
         .await?;
 
         let buf = buf
@@ -248,15 +214,6 @@ impl<A> SpillerInner<A> {
 
         debug_assert_eq!(size, written);
         Ok(location)
-    }
-
-    pub(super) fn block_encoder(&self) -> BlocksEncoder {
-        let align = self
-            .temp_dir
-            .as_ref()
-            .map(|dir| dir.block_alignment())
-            .unwrap_or(Alignment::MIN);
-        BlocksEncoder::new(self.use_parquet, align, 8 * 1024 * 1024)
     }
 }
 
