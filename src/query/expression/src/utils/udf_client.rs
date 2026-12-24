@@ -30,6 +30,8 @@ use databend_common_base::headers::HEADER_FUNCTION;
 use databend_common_base::headers::HEADER_FUNCTION_HANDLER;
 use databend_common_base::headers::HEADER_QUERY_ID;
 use databend_common_base::headers::HEADER_TENANT;
+use databend_common_base::runtime::profile::Profile;
+use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_grpc::DNSService;
@@ -304,6 +306,7 @@ impl UDFFlightClient {
     ) -> Result<DataBlock> {
         let instant = Instant::now();
 
+        Profile::record_usize_profile(ProfileStatisticsName::ExternalServerRequestCount, 1);
         record_running_requests_external_start(name, 1);
 
         let args = args
@@ -525,7 +528,7 @@ pub fn is_transport_error_message(message: &str) -> bool {
         .any(|snippet| lower.contains(snippet))
 }
 
-/// Metric label (`kind`) of an external server error, used by both UDFs and UDTFs.
+/// Metric label (`error_kind`) of an external server error, used by both UDFs and UDTFs.
 ///
 /// "Server" is the far end of the Flight connection: the UDF server, or a proxy in front
 /// of it. Failures on the databend-query side (connect, DNS, request timeout) have their

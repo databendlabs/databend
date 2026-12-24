@@ -1,9 +1,3 @@
-# A configured UDF bypasses the DDL-time schema check. Nothing listens on this
-# port, so every invocation fails before do_exchange.
-[[query.udfs]]
-name = "history_udf_unavailable"
-definition = "CREATE FUNCTION history_udf_unavailable() RETURNS STRING LANGUAGE python HANDLER = 'ping' ADDRESS = 'http://127.0.0.1:8816'"
-
 [log.history]
 on = true
 interval = 1

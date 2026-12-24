@@ -83,14 +83,6 @@ check_query_log "io-bytes-2" "$INSERT_QUERY_ID" "SELECT count(*) FROM system_his
 
 check_query_log "resource-3" null "SELECT count(*) FROM (SELECT parse_json(message) AS m FROM system_history.log_history WHERE target = 'databend::log::query' AND query_id = '$SELECT_QUERY_ID') WHERE m['log_type'] = 1 AND m['resource_usage'] IS NOT NULL AND m['resource_usage']['list_count'] IS NOT NULL AND m['resource_usage']['cpu_time_ms'] IS NOT NULL AND m['resource_usage']['wait_time_ms'] IS NOT NULL" "1"
 
-check_query_log "udf-1" "$UDF_QUERY_ID" "SELECT count(*) FROM system_history.query_history WHERE resource_usage['external_server_request_count']::UInt64 > 0 AND resource_usage['external_server_retry_count']::UInt64 = 0 AND" "1"
-
-check_query_log "udf-2" "$UDF_RETRY_QUERY_ID" "SELECT concat(resource_usage['external_server_request_count']::String, '/', resource_usage['external_server_retry_count']::String) FROM system_history.query_history WHERE" "2/1"
-
-check_query_log "udf-3" "$SELECT_QUERY_ID" "SELECT count(*) FROM system_history.query_history WHERE resource_usage['external_server_request_count']::UInt64 = 0 AND resource_usage['external_server_retry_count']::UInt64 = 0 AND" "1"
-
-check_query_log "udf-4" "$UDF_CONNECT_FAILURE_QUERY_ID" "SELECT concat(resource_usage['external_server_request_count']::String, '/', resource_usage['external_server_retry_count']::String) FROM system_history.query_history WHERE" "2/1"
-
 check_log_history_integrity
 
 # Timezone tests - regression test for https://github.com/databendlabs/databend/pull/18059

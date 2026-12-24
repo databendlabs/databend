@@ -94,16 +94,13 @@ fn pruning_stats_query_log_extra(part_stats: &HashMap<u32, PartStatistics>) -> R
     }))?)
 }
 
-fn profile_stat_sum(profiles: &[PlanProfile], name: ProfileStatisticsName) -> u64 {
-    let sum: u128 = profiles
+fn profile_stat_ms(profiles: &[PlanProfile], name: ProfileStatisticsName) -> u64 {
+    let nanos: u128 = profiles
         .iter()
         .map(|profile| profile.statistics[name.clone() as usize] as u128)
         .sum();
-    sum.min(u64::MAX as u128) as u64
-}
 
-fn profile_stat_ms(profiles: &[PlanProfile], name: ProfileStatisticsName) -> u64 {
-    profile_stat_sum(profiles, name) / 1_000_000
+    (nanos / 1_000_000).min(u64::MAX as u128) as u64
 }
 
 fn resource_usage_query_log(stats: IoStatsSnapshot, profiles: &[PlanProfile]) -> Value {
@@ -118,13 +115,6 @@ fn resource_usage_query_log(stats: IoStatsSnapshot, profiles: &[PlanProfile]) ->
         "write_duration_ms": stats.write_duration_ms,
         "cpu_time_ms": profile_stat_ms(profiles, ProfileStatisticsName::CpuTime),
         "wait_time_ms": profile_stat_ms(profiles, ProfileStatisticsName::WaitTime),
-        // External server request attempts (including failures before exchange)
-        // and retries; retries that ended in success are otherwise only visible
-        // in logs and profiles.
-        "external_server_request_count":
-            profile_stat_sum(profiles, ProfileStatisticsName::ExternalServerRequestCount),
-        "external_server_retry_count":
-            profile_stat_sum(profiles, ProfileStatisticsName::ExternalServerRetryCount),
     })
 }
 
@@ -629,13 +619,9 @@ mod tests {
         stats.record_operation_duration("write", Duration::from_millis(17));
         stats.record_operation_bytes("write", 23);
 
-        let mut udf_profile = plan_profile_with_times(0, 0);
-        udf_profile.statistics[ProfileStatisticsName::ExternalServerRequestCount as usize] = 9;
-        udf_profile.statistics[ProfileStatisticsName::ExternalServerRetryCount as usize] = 4;
         let profiles = vec![
             plan_profile_with_times(1_100_000, 2_300_000),
             plan_profile_with_times(3_400_000, 4_500_000),
-            udf_profile,
         ];
 
         let stats = resource_usage_query_log(stats.snapshot(), &profiles);
@@ -650,8 +636,6 @@ mod tests {
         assert_eq!(stats["write_duration_ms"].as_u64(), Some(17));
         assert_eq!(stats["cpu_time_ms"].as_u64(), Some(4));
         assert_eq!(stats["wait_time_ms"].as_u64(), Some(6));
-        assert_eq!(stats["external_server_request_count"].as_u64(), Some(9));
-        assert_eq!(stats["external_server_retry_count"].as_u64(), Some(4));
     }
 
     #[test]
@@ -668,7 +652,5 @@ mod tests {
         assert_eq!(stats["write_duration_ms"].as_u64(), Some(0));
         assert_eq!(stats["cpu_time_ms"].as_u64(), Some(0));
         assert_eq!(stats["wait_time_ms"].as_u64(), Some(0));
-        assert_eq!(stats["external_server_request_count"].as_u64(), Some(0));
-        assert_eq!(stats["external_server_retry_count"].as_u64(), Some(0));
     }
 }
