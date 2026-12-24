@@ -69,7 +69,7 @@ c	CREATE TABLE c (
 >>>> create or replace view test.v_subquery as select * from (select c1 from test.t union all select c1 from test.t1) as res;
 >>>> create or replace view test.v_join as select * from (select c1 from test.t union all select c1 from test.t1) as res join t1 on t1.c1=res.c1;
 >>>> show create table test.v_t
-Error: [42P01]: QueryFailed: [1025]Unknown table 'v_t'
+Error: QueryFailed: [1025]Unknown table 'v_t'
 <<<<
 >>>> show create table test.v_union
 v_union	CREATE VIEW `test`.`v_union` AS SELECT c1 FROM test.t UNION ALL SELECT c1 FROM test.t1

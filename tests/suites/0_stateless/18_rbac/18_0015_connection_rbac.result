@@ -9,7 +9,7 @@ c2	s3	access_key_id=mi***in endpoint_url=http://127.0.0.1:9900/ region=auto secr
 c3	s3	access_key_id=*** endpoint_url=http://127.0.0.1:9900/ region=auto secret_access_key=***
 === TEST USER B, C WITH OWNERSHIP OR CREATE/ACCESS PRIVILEGES PRIVILEGES ===
 --- USER b cannot create without CREATE CONNECTION ---
-Error: [42501]: QueryFailed: [1063]Permission denied: privilege [CreateConnection] is required on *.* for user 'b'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: QueryFailed: [1063]Permission denied: privilege [CreateConnection] is required on *.* for user 'b'@'%' with roles [public]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
 --- success, c1,c2,c3 owner role is role1 ---
 c1	azblob	endpoint_url=http://s3.amazonaws.com
 c2	s3	access_key_id=mi***in endpoint_url=http://127.0.0.1:9900/ region=auto secret_access_key=mi***in
@@ -19,7 +19,7 @@ c2	s3	access_key_id=mi***in endpoint_url=http://127.0.0.1:9900/ region=auto secr
 c3	s3	access_key_id=*** endpoint_url=http://127.0.0.1:9900/ region=auto secret_access_key=***
 --- transform c2'ownership from role1 to role2 ---
 --- USER failed to desc conn c2, c2 role is role2 ---
-Error: [42501]: QueryFailed: [1063]Permission denied: privilege [AccessConnection] is required on CONNECTION c2 for user 'b'@'%' with roles [public,role1]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: QueryFailed: [1063]Permission denied: privilege [AccessConnection] is required on CONNECTION c2 for user 'b'@'%' with roles [public,role1]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
 c1	azblob	endpoint_url=http://s3.amazonaws.com
 c3	s3	access_key_id=*** endpoint_url=http://127.0.0.1:9900/ region=auto secret_access_key=***
 --- only return one row c2 ---
@@ -34,16 +34,16 @@ c1	azblob	endpoint_url=http://s3.amazonaws.com
 c2	s3	access_key_id=mi***in endpoint_url=http://127.0.0.1:9900/ region=auto secret_access_key=mi***in
 c3	s3	access_key_id=*** endpoint_url=http://127.0.0.1:9900/ region=auto secret_access_key=***
 --- user b can not drop connection c2 ---
-Error: [42501]: QueryFailed: [1063]Permission denied: privilege [AccessConnection] is required on CONNECTION c2 for user 'b'@'%' with roles [public,role1]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: QueryFailed: [1063]Permission denied: privilege [AccessConnection] is required on CONNECTION c2 for user 'b'@'%' with roles [public,role1]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
 1
-Error: [42501]: QueryFailed: [1063]Permission denied: privilege ACCESS CONNECTION is required on connection c2 for user b
+Error: QueryFailed: [1063]Permission denied: privilege ACCESS CONNECTION is required on connection c2 for user b
 --- revoke access connection from role3 , thne user c can not drop/use connection c1,3 ---
 1
 1
-Error: [42501]: QueryFailed: [1063]Permission denied: privilege ACCESS CONNECTION is required on connection c1 for user c
-Error: [42501]: QueryFailed: [1063]Permission denied: privilege ACCESS CONNECTION is required on connection c3 for user c
-Error: [42501]: QueryFailed: [1063]Permission denied: privilege [AccessConnection] is required on CONNECTION c1 for user 'c'@'%' with roles [public,role2,role3]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
-Error: [42501]: QueryFailed: [1063]Permission denied: privilege [AccessConnection] is required on CONNECTION c3 for user 'c'@'%' with roles [public,role2,role3]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: QueryFailed: [1063]Permission denied: privilege ACCESS CONNECTION is required on connection c1 for user c
+Error: QueryFailed: [1063]Permission denied: privilege ACCESS CONNECTION is required on connection c3 for user c
+Error: QueryFailed: [1063]Permission denied: privilege [AccessConnection] is required on CONNECTION c1 for user 'c'@'%' with roles [public,role2,role3]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
+Error: QueryFailed: [1063]Permission denied: privilege [AccessConnection] is required on CONNECTION c3 for user 'c'@'%' with roles [public,role2,role3]. Note: Please ensure that your current role have the appropriate permissions to create a new Object
 --- user b can drop/use connection c1,3 ---
 invalid input parameter (protocol from connection_name=c1 (azblob) not match with uri protocol (s3).)
 Permission denied: privilege [Super] is required on *.* for user 'b'@'%' with roles [role1]. Note: Please ensure that your current role have the appropriate permissions to create a new Object

@@ -17,5 +17,5 @@ mp	MAP(STRING, INT32)	YES	NULL
 2.50	(2,"y")	[3]	{"b":2}
 2
 >>>> CREATE TABLE iceberg_ctas_types.too_wide (d decimal(76, 2))
-Error: [42000]: QueryFailed: [1302]Iceberg does not support DECIMAL(76, 2): the precision must not exceed 38
+Error: QueryFailed: [1302]Iceberg does not support DECIMAL(76, 2): the precision must not exceed 38
 <<<<

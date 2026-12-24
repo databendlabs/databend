@@ -8,13 +8,13 @@ a	FLOAT	NO	NULL
 b	VARCHAR	NO	NULL	
 c	INT	NO	NULL	
 1
-Error: [22000]: QueryFailed: [1006]fail to auto cast column a (String) to column a (Float32)
+Error: QueryFailed: [1006]fail to auto cast column a (String) to column a (Float32)
 invalid float literal while evaluating function `to_float32('a')` in expr `CAST(a AS Float32)`
-Error: [42703]: QueryFailed: [1058]Cannot find column b
-Error: [22000]: QueryFailed: [1006]null value in column `a` of table `c` violates not-null constraint
+Error: QueryFailed: [1058]Cannot find column b
+Error: QueryFailed: [1006]null value in column `a` of table `c` violates not-null constraint
 1
 0	1
-Error: [22000]: QueryFailed: [1006]invalid float literal while evaluating function `to_float32('a')` in expr `CAST('a' AS Float32)`
+Error: QueryFailed: [1006]invalid float literal while evaluating function `to_float32('a')` in expr `CAST('a' AS Float32)`
 0.0	1
 1
 0.0	1
@@ -35,7 +35,7 @@ not	2
 begin test not NULL column
 1
 1	1
-Error: [22000]: QueryFailed: [1006]null value in column `a` of table `f` violates not-null constraint
+Error: QueryFailed: [1006]null value in column `a` of table `f` violates not-null constraint
 1
 1	1
 	2
@@ -51,10 +51,10 @@ b	NULL	c2
 NULL	3	c3
 d	4	c4
 >>>> ALTER TABLE test_modify_column_type.g MODIFY COLUMN a STRING NOT NULL
-Error: [22000]: QueryFailed: [1006]Cannot change column 'a' to NOT NULL: contains 1 NULL values
+Error: QueryFailed: [1006]Cannot change column 'a' to NOT NULL: contains 1 NULL values
 <<<<
 >>>> ALTER TABLE test_modify_column_type.g MODIFY COLUMN b INT NOT NULL
-Error: [22000]: QueryFailed: [1006]Cannot change column 'b' to NOT NULL: contains 1 NULL values
+Error: QueryFailed: [1006]Cannot change column 'b' to NOT NULL: contains 1 NULL values
 <<<<
 >>>> ALTER TABLE test_modify_column_type.g MODIFY COLUMN c STRING NOT NULL
 >>>> SELECT a,b,c from test_modify_column_type.g

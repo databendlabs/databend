@@ -1,9 +1,9 @@
-Error: [22000]: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'
+Error: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'
 3	INSERT	false	true
 1
 2
-Error: [22000]: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'
+Error: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'
 3	INSERT	false	true
-Error: [22000]: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'
-Error: [22000]: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'
-Error: [22000]: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'
+Error: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'
+Error: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'
+Error: QueryFailed: [2733]Change tracking has been missing for the time range requested on table 'db_stream'.'base'

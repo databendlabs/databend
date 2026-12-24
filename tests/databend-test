@@ -86,10 +86,11 @@ def run_single_test(
         with open(stdout_file, "rb") as f:
             original = f.read()
     stdout = original.replace(args.database.encode(), b"default")
-    # Keep SQLSTATE and the message, not the query ID or transient retry count.
+    # Compare the server error code and message, not BendSQL's version-specific header.
     stdout = re.sub(
-        rb"(?m)^Error: \[([0-9A-Z]{5}) query_id=[0-9a-fA-F]{32}(?: attempts=\d+)?\]:",
-        rb"Error: [\1]:",
+        rb"(?m)^Error: (?:APIError|\[[0-9A-Z]{5}"
+        rb"(?: query_id=[0-9a-fA-F]{32})?(?: attempts=\d+)?\]): QueryFailed: ",
+        b"Error: QueryFailed: ",
         stdout,
     )
 

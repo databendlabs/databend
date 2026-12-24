@@ -9,4 +9,4 @@
 2
 3
 ===== read-only DDL in paimon catalog =====
-Error: [42000]: QueryFailed: [3902]Paimon catalog is read-only, CREATE TABLE is not supported
+Error: QueryFailed: [3902]Paimon catalog is read-only, CREATE TABLE is not supported
