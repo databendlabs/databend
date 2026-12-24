@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt;
@@ -32,6 +33,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 
 use super::Base;
+use super::OrderColRebuilder;
 use super::RowsStat;
 use super::SortCollectedMeta;
 use super::SortSpillParams;
@@ -69,7 +71,8 @@ enum Step<A: SortAlgorithm, S: SortSpiller> {
 
 struct StepCollect<A: SortAlgorithm, S: SortSpiller> {
     params: SortSpillParams,
-    sampler: FixedRateSampler<StdRng>,
+    /// `None` when the restore merges all runs at once and needs no bounds.
+    sampler: Option<FixedRateSampler<StdRng>>,
     streams: Vec<BoundBlockStream<A::Rows, S>>,
 }
 
@@ -94,14 +97,29 @@ where
 {
     pub fn new(base: Base<S>, params: SortSpillParams) -> Self {
         let step = Step::Collect(StepCollect {
-            sampler: FixedRateSampler::new(
-                vec![base.sort_row_offset],
-                params.batch_rows,
-                params.batch_rows * params.num_merge,
-                params.batch_rows,
-                StdRng::seed_from_u64(rand::random()),
-            )
-            .unwrap(),
+            sampler: Some(
+                FixedRateSampler::new(
+                    vec![base.sort_row_offset],
+                    params.batch_rows,
+                    params.batch_rows * params.num_merge,
+                    params.batch_rows,
+                    StdRng::seed_from_u64(rand::random()),
+                )
+                .unwrap(),
+            ),
+            params,
+            streams: vec![],
+        });
+
+        Self { base, step }
+    }
+
+    /// For callers that ignore `OutputData::bound`. Restoring bound by bound
+    /// splits a block of nearly every run at each bound and may spill the
+    /// merged tails again.
+    pub fn new_unbounded(base: Base<S>, params: SortSpillParams) -> Self {
+        let step = Step::Collect(StepCollect {
+            sampler: None,
             params,
             streams: vec![],
         });
@@ -175,6 +193,12 @@ where
             log::debug!(before, current_len = sort.current.len(); "compact streams by domain");
         }
 
+        // Shortest streams last: prepare_merge restores from the end and
+        // merge_current merges from the end, so a merged stream is not rewritten
+        // by every following merge. Equal lengths prefer resident heads.
+        sort.current
+            .sort_by_cached_key(|s| (Reverse(s.total_rows()), s.first_has_data()));
+
         let num_merge = sort.prepare_merge(memory_settings)?;
         assert!(num_merge >= 2);
         log::debug!(
@@ -186,7 +210,8 @@ where
         if sort.current.len() <= num_merge {
             sort.restore_and_output(&self.base)
         } else {
-            sort.merge_current(&self.base, num_merge)?;
+            let width = intermediate_merge_width(sort.current.len(), num_merge);
+            sort.merge_current(&self.base, width)?;
             Ok(OutputData {
                 block: None,
                 bound: (u32::MAX, None),
@@ -248,16 +273,18 @@ impl<A: SortAlgorithm, S: SortSpiller> StepCollect<A, S> {
     ) -> Result<()> {
         let batch_rows = self.params.batch_rows;
 
-        for data in &input_data {
-            self.sampler.add_block(data.clone());
+        if let Some(sampler) = &mut self.sampler {
+            for data in &input_data {
+                sampler.add_block(data.clone());
+            }
+            sampler.compact_blocks(false);
         }
-        self.sampler.compact_blocks(false);
 
         let sorted = if input_data.len() == 1 {
             let data = input_data.pop().unwrap();
             let mut block = base.new_block(data);
             if spill == RunSpill::Always {
-                block.spill(&base.spiller)?;
+                base.spill_block(&mut block)?;
             }
             vec![block].into()
         } else {
@@ -273,16 +300,16 @@ impl<A: SortAlgorithm, S: SortSpiller> StepCollect<A, S> {
                 // The merger retains its input until the run is exhausted, so
                 // merged output must stop accumulating once the budget is reached.
                 if !spilling && base.spiller.memory_settings().check_spill() {
-                    // Keep the head resident for restore, like merge_current.
+                    // Keep the head resident for restore.
                     for b in sorted.iter_mut().skip(1) {
                         check_interrupt()?;
 
-                        b.spill(&base.spiller)?;
+                        base.spill_block(b)?;
                     }
                     spilling = true;
                 }
                 if spilling && (spill == RunSpill::Always || !sorted.is_empty()) {
-                    block.spill(&base.spiller)?;
+                    base.spill_block(&mut block)?;
                 }
                 sorted.push_back(block);
             }
@@ -296,9 +323,14 @@ impl<A: SortAlgorithm, S: SortSpiller> StepCollect<A, S> {
     }
 
     fn next_step(&mut self, base: &Base<S>) -> Result<StepSort<A, S>> {
-        self.sampler.compact_blocks(true);
-        let sampled_rows = std::mem::take(&mut self.sampler.dense_blocks);
-        let bounds = base.determine_bounds::<A>(sampled_rows, self.params.batch_rows)?;
+        let bounds = match &mut self.sampler {
+            Some(sampler) => {
+                sampler.compact_blocks(true);
+                let sampled_rows = std::mem::take(&mut sampler.dense_blocks);
+                base.determine_bounds::<A>(sampled_rows, self.params.batch_rows)?
+            }
+            None => Bounds::default(),
+        };
 
         Ok(StepSort {
             bounds,
@@ -318,6 +350,17 @@ pub struct OutputData {
     pub finish: bool,
 }
 
+/// How many of `streams` to merge now, given that at most `num_merge` can be
+/// merged at once: no more than needed for all later merges to be full. With
+/// `num_merge` 32, 40 streams take one merge of 9 instead of one of 32.
+fn intermediate_merge_width(streams: usize, num_merge: usize) -> usize {
+    debug_assert!(num_merge >= 2 && streams > num_merge);
+    match (streams - 1) % (num_merge - 1) {
+        0 => num_merge,
+        extra => extra + 1,
+    }
+}
+
 impl<A: SortAlgorithm, S: SortSpiller> StepSort<A, S> {
     fn next_bound(&mut self) {
         match self.bounds.next_bound() {
@@ -329,7 +372,6 @@ impl<A: SortAlgorithm, S: SortSpiller> StepSort<A, S> {
 
     #[fastrace::trace(name = "StepSort::merge_current")]
     fn merge_current(&mut self, base: &Base<S>, num_merge: usize) -> Result<()> {
-        self.current.sort_by_key(|s| s.first_has_data());
         for s in &mut self.current {
             s.set_prefetch(0);
         }
@@ -345,9 +387,7 @@ impl<A: SortAlgorithm, S: SortSpiller> StepSort<A, S> {
             check_interrupt()?;
 
             let mut block = base.new_block(data);
-            if !sorted.is_empty() {
-                block.spill(&base.spiller)?;
-            }
+            base.spill_block(&mut block)?;
             sorted.push_back(block);
         }
         debug_assert!(merger.is_finished());
@@ -436,7 +476,11 @@ impl<A: SortAlgorithm, S: SortSpiller> StepSort<A, S> {
             check_interrupt()?;
 
             let mut block = base.new_block(data);
-            block.spill(&base.spiller)?;
+            // Later bounds need these blocks again; prepare_merge spills the
+            // resident ones if memory runs short by then.
+            if base.spiller.memory_settings().check_spill() {
+                base.spill_block(&mut block)?;
+            }
             sorted.blocks.push_back(block);
         }
         debug_assert!(merger.is_finished());
@@ -573,6 +617,7 @@ impl<S: SortSpiller> Base<S> {
             bound,
             sort_row_offset: self.sort_row_offset,
             spiller: self.spiller.clone(),
+            order_col_rebuilder: self.order_col_rebuilder.clone(),
             prefetch: 0,
             fetch: HashMap::new(),
             _r: Default::default(),
@@ -581,6 +626,10 @@ impl<S: SortSpiller> Base<S> {
 
     fn new_block(&self, data: DataBlock) -> SpillableBlock {
         SpillableBlock::new(data, self.sort_row_offset)
+    }
+
+    fn spill_block(&self, block: &mut SpillableBlock) -> Result<()> {
+        block.spill(&self.spiller, self.order_col_rebuilder.is_some())
     }
 
     fn determine_bounds<A: SortAlgorithm>(
@@ -705,9 +754,12 @@ impl SpillableBlock {
         R::from_column(&self.domain).unwrap()
     }
 
-    fn spill(&mut self, spiller: &impl SortSpiller) -> Result<()> {
-        let data = self.data.take().unwrap();
+    fn spill(&mut self, spiller: &impl SortSpiller, drop_order_col: bool) -> Result<()> {
+        let mut data = self.data.take().unwrap();
         if self.location.is_none() {
+            if drop_order_col {
+                data.pop_columns(1);
+            }
             let location = spiller.spill(data)?;
             self.location = Some(location);
         }
@@ -762,6 +814,7 @@ struct BoundBlockStream<R: Rows, S: SortSpiller> {
     bound: Option<Scalar>,
     sort_row_offset: usize,
     spiller: S,
+    order_col_rebuilder: Option<OrderColRebuilder>,
     prefetch: usize,
     fetch: HashMap<String, S::Reader>,
     _r: PhantomData<R>,
@@ -800,6 +853,7 @@ impl<R: Rows, S: SortSpiller> BoundBlockStream<R, S> {
         let bound = streams[0].bound.clone();
         let sort_row_offset = streams[0].sort_row_offset;
         let spiller = streams[0].spiller.clone();
+        let order_col_rebuilder = streams[0].order_col_rebuilder.clone();
 
         debug_assert!(
             streams.iter().all(|s| s.bound == bound),
@@ -829,6 +883,7 @@ impl<R: Rows, S: SortSpiller> BoundBlockStream<R, S> {
                 bound: bound.clone(),
                 sort_row_offset,
                 spiller: spiller.clone(),
+                order_col_rebuilder: order_col_rebuilder.clone(),
                 prefetch: 0,
                 fetch: HashMap::new(),
                 _r: Default::default(),
@@ -851,6 +906,7 @@ impl<R: Rows, S: SortSpiller> BoundBlockStream<R, S> {
             bound: self.bound.clone(),
             sort_row_offset: self.sort_row_offset,
             spiller: self.spiller.clone(),
+            order_col_rebuilder: self.order_col_rebuilder.clone(),
             prefetch: self.prefetch,
             fetch: HashMap::new(),
             _r: Default::default(),
@@ -957,12 +1013,17 @@ impl<R: Rows, S: SortSpiller> BoundBlockStream<R, S> {
             .remove(location)
             .expect("fetch state not found for spilled block location")
             .read()?;
-        block.data = Some(if block.processed != 0 {
+        let mut data = if block.processed != 0 {
             debug_assert_eq!(block.rows + block.processed, data.num_rows());
             data.slice(block.processed..data.num_rows())
         } else {
             data
-        });
+        };
+        if let Some(rebuild) = &self.order_col_rebuilder {
+            let order_col = rebuild(&data)?;
+            data.add_column(order_col);
+        }
+        block.data = Some(data);
         debug_assert_eq!(
             block.domain,
             get_domain(
@@ -984,7 +1045,7 @@ impl<R: Rows, S: SortSpiller> BoundBlockStream<R, S> {
             if b.data.is_some() {
                 check_interrupt()?;
 
-                b.spill(&self.spiller)?;
+                b.spill(&self.spiller, self.order_col_rebuilder.is_some())?;
             }
         }
         Ok(())
@@ -1178,6 +1239,7 @@ mod tests {
             bound,
             sort_row_offset,
             spiller: spiller.clone(),
+            order_col_rebuilder: None,
             prefetch: 0,
             fetch: HashMap::new(),
             _r: Default::default(),
@@ -1287,7 +1349,7 @@ mod tests {
         // Spill some blocks if requested
         if with_spilled {
             // Spill the second block
-            blocks[1].spill(spiller)?;
+            blocks[1].spill(spiller, false)?;
         }
 
         if !with_sliced {
@@ -1304,7 +1366,7 @@ mod tests {
             let mut spillable_block =
                 create_spillable_block(&block, 5..8, &schema, sort_desc, sort_row_offset);
 
-            spillable_block.spill(spiller)?;
+            spillable_block.spill(spiller, false)?;
             spillable_block.data = Some(
                 spiller
                     .reader(spillable_block.location.as_ref().unwrap())?
@@ -1367,6 +1429,7 @@ mod tests {
             bound,
             sort_row_offset,
             spiller: spiller.clone(),
+            order_col_rebuilder: None,
             prefetch: 0,
             fetch: HashMap::new(),
             _r: Default::default(),
@@ -1573,7 +1636,7 @@ mod tests {
 
             let mut block = SpillableBlock::new(data, 1);
             if spill {
-                block.spill(&spiller)?;
+                block.spill(&spiller, false)?;
             }
             blocks.push_back(block);
         }
@@ -1583,6 +1646,7 @@ mod tests {
             bound,
             sort_row_offset: 1,
             spiller,
+            order_col_rebuilder: None,
             prefetch: 0,
             fetch: HashMap::new(),
             _r: Default::default(),
@@ -1607,6 +1671,7 @@ mod tests {
             bound,
             sort_row_offset: 1,
             spiller,
+            order_col_rebuilder: None,
             prefetch: 0,
             fetch: HashMap::new(),
             _r: Default::default(),
@@ -1753,6 +1818,7 @@ mod tests {
             spiller,
             sort_row_offset: 1,
             limit: None,
+            order_col_rebuilder: None,
         };
         let params = SortSpillParams {
             batch_rows: 2,
@@ -1827,6 +1893,116 @@ mod tests {
         assert_eq!(resident, vec![false; 6]);
         assert_eq!(spilled, 6);
         assert_eq!(restored, want);
+        Ok(())
+    }
+
+    #[test]
+    fn test_intermediate_merge_width() {
+        assert_eq!(intermediate_merge_width(40, 32), 9);
+        assert_eq!(intermediate_merge_width(33, 32), 2);
+        assert_eq!(intermediate_merge_width(63, 32), 32);
+        assert_eq!(intermediate_merge_width(5, 2), 2);
+        // Every merge after the first is full, and the last one takes all streams.
+        for num_merge in 2..20 {
+            for total in num_merge + 1..200 {
+                let mut streams = total + 1 - intermediate_merge_width(total, num_merge);
+                while streams > num_merge {
+                    assert_eq!(intermediate_merge_width(streams, num_merge), num_merge);
+                    streams = streams + 1 - num_merge;
+                }
+                assert_eq!(streams, num_merge);
+            }
+        }
+    }
+
+    /// Spill 16 interleaved runs of 8 rows, then restore them merging two at a time.
+    /// Returns the rows written after collection and the restored values.
+    fn run_multi_pass_restore(unbounded: bool, drop_order_col: bool) -> Result<(usize, Vec<i32>)> {
+        const RUNS: i32 = 16;
+        // An exhausted budget keeps the merge width at two.
+        let memory_settings = MemorySettings::builder()
+            .with_max_memory_usage(0)
+            .with_spill_unit_size(1024)
+            .with_workload_group(false)
+            .build();
+        let map = Arc::new(Mutex::new(HashMap::new()));
+        let base = Base {
+            spiller: MockSpiller {
+                map: map.clone(),
+                memory_settings: memory_settings.clone(),
+            },
+            sort_row_offset: 1,
+            limit: None,
+            order_col_rebuilder: drop_order_col.then(|| -> OrderColRebuilder {
+                Arc::new(|data| Ok(data.get_by_offset(0).to_column()))
+            }),
+        };
+        let params = SortSpillParams {
+            batch_rows: 2,
+            num_merge: 2,
+            prefetch: false,
+            stream_regroup: false,
+        };
+        let mut sort_spill = if unbounded {
+            SortSpill::<HeapSort<SimpleRowsAsc<Int32Type>>, _>::new_unbounded(base, params)
+        } else {
+            SortSpill::new(base, params)
+        };
+        for run in 0..RUNS {
+            let input = (0..2)
+                .map(|part| {
+                    let col = Int32Type::from_data(
+                        (0..4)
+                            .map(|i| (i * 2 + part) * RUNS + run)
+                            .collect::<Vec<_>>(),
+                    );
+                    DataBlock::new_from_columns(vec![col.clone(), col])
+                })
+                .collect();
+            sort_spill.sort_input_data(input, RunSpill::Always)?;
+        }
+
+        let spilled_rows = || {
+            let map = map.lock().unwrap();
+            let columns = if drop_order_col { 1 } else { 2 };
+            assert!(map.values().all(|b| b.num_columns() == columns));
+            map.values().map(|b| b.num_rows()).sum::<usize>()
+        };
+        let collected = spilled_rows();
+        assert_eq!(collected, RUNS as usize * 8);
+
+        let mut restored = Vec::new();
+        loop {
+            let output = sort_spill.on_restore(&memory_settings)?;
+            if let Some(block) = output.block {
+                assert_eq!(block.num_columns(), 2);
+                let col = block.get_by_offset(0).to_column();
+                restored.extend(
+                    Int32Type::try_downcast_column(&col)
+                        .unwrap()
+                        .iter()
+                        .copied(),
+                );
+            }
+            if output.finish {
+                break;
+            }
+        }
+        Ok((spilled_rows() - collected, restored))
+    }
+
+    #[test]
+    fn test_multi_pass_restore() -> Result<()> {
+        let want = (0..128).collect::<Vec<_>>();
+        for drop_order_col in [false, true] {
+            let (rewritten, restored) = run_multi_pass_restore(true, drop_order_col)?;
+            assert_eq!(restored, want);
+            // 16 runs shrink to 2 in three levels, each writing every row once.
+            assert_eq!(rewritten, 128 * 3);
+
+            let (_, restored) = run_multi_pass_restore(false, drop_order_col)?;
+            assert_eq!(restored, want);
+        }
         Ok(())
     }
 

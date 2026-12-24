@@ -100,7 +100,7 @@ impl<A: SortAlgorithm, S: SortSpiller> MergeSorter<A, S> {
         assert_eq!(self.status(), MergeSortStatus::Collecting);
         assert!(!self.blocks.is_empty());
         self.spill
-            .get_or_insert_with(|| SortSpill::new(self.base.clone(), params));
+            .get_or_insert_with(|| SortSpill::new_unbounded(self.base.clone(), params));
         self.state = State::Spill {
             finish_input: false,
             spill: RunSpill::Always,
