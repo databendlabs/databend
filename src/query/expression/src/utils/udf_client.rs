@@ -85,6 +85,7 @@ const TRANSPORT_ERROR_SNIPPETS: &[&str] = &[
 enum FlightDecodeIssue {
     TransportInterrupted,
     ServerStatus(String),
+    LocalFailure(String),
     SchemaMismatch,
     MalformedData,
     Other,
@@ -456,6 +457,10 @@ fn handle_flight_decode_error(func_name: &str, err: FlightError) -> ErrorCode {
         FlightDecodeIssue::ServerStatus(status) => ErrorCode::UDFDataError(format!(
             "The user-defined function \"{func_name}\" reported an error: {status}. Review the UDF server logs."
         )),
+        // Only the failure text, not its source details: retries decide on this message.
+        FlightDecodeIssue::LocalFailure(message) => ErrorCode::UDFDataError(format!(
+            "The request to the user-defined function \"{func_name}\" failed: {message}"
+        )),
         FlightDecodeIssue::SchemaMismatch => ErrorCode::UDFDataError(format!(
             "The user-defined function \"{func_name}\" returned an unexpected schema. Ensure the UDF definition matches the server output. (details: {err_text})"
         )),
@@ -497,8 +502,15 @@ fn classify_arrow_error(err: &ArrowError) -> FlightDecodeIssue {
     }
 }
 
+/// Tells statuses written by the far end from local failures by their source, not by
+/// their text: a status decoded from the response trailers has no source, while tonic
+/// keeps the hyper/h2/io error as the source of a status it builds locally.
 fn classify_status(status: &Status) -> FlightDecodeIssue {
-    classify_error_message(status.message())
+    if status.source().is_none() {
+        FlightDecodeIssue::ServerStatus(status.message().to_string())
+    } else {
+        classify_error_message(status.message())
+    }
 }
 
 fn classify_external_error(error: &(dyn StdError + Send + Sync + 'static)) -> FlightDecodeIssue {
@@ -513,11 +525,12 @@ fn classify_external_error(error: &(dyn StdError + Send + Sync + 'static)) -> Fl
     }
 }
 
+/// Classifies a local failure by its text.
 fn classify_error_message(message: &str) -> FlightDecodeIssue {
     if is_transport_error_message(message) {
         FlightDecodeIssue::TransportInterrupted
     } else {
-        FlightDecodeIssue::ServerStatus(message.to_string())
+        FlightDecodeIssue::LocalFailure(message.to_string())
     }
 }
 
@@ -536,8 +549,11 @@ pub fn is_transport_error_message(message: &str) -> bool {
 ///
 /// - `ServerError`: the far end returned an error status in the result stream (wrapped as
 ///   `reported an error`), whatever its text says. The UDF server's own failures, such as
-///   a connection pool timeout or a DNS error of its database, belong here.
+///   a connection pool timeout or a reset connection to an API it calls, belong here.
+/// - `ConnectTimeout` / `ConnectError`: `UDFFlightClient::connect` failed (`Cannot connect`).
 /// - `ConnectionReset`: the far end reset the HTTP/2 stream or the TCP connection.
+/// - Other local failures (`The request ... failed`) are labeled by their text only, as
+///   their source details are left out of the message.
 /// - `RequestTimeout`: the request exceeded `external_server_request_timeout_secs`. tonic
 ///   reports it as `Status::cancelled("Timeout expired")` before the result stream starts,
 ///   so it never carries `reported an error`.
@@ -548,8 +564,8 @@ pub fn error_kind(message: &str) -> &'static str {
         || message.contains("timed out");
     if message.contains("reported an error") {
         "ServerError"
-    } else if mentions_timeout && message.contains("connect,") {
-        // Error(Connect, Custom)
+    } else if mentions_timeout && message.contains("cannot connect") {
+        // The connector returns `io::Error(TimedOut, Elapsed)`, possibly in a `ConnectError`.
         "ConnectTimeout"
     } else if message.contains("cannot connect") {
         "ConnectError"
@@ -573,13 +589,20 @@ mod tests {
 
     use super::*;
 
+    /// A status tonic builds from a local hyper/h2/io failure, keeping it as the source.
+    fn local_status(message: &str, source: std::io::Error) -> Status {
+        let mut status = Status::new(Code::Internal, message);
+        status.set_source(Arc::new(source));
+        status
+    }
+
     #[test]
     fn transport_error_returns_interrupt_hint() {
         let err = handle_flight_decode_error(
             "test_udf",
-            FlightError::Tonic(Box::new(Status::new(
-                Code::Internal,
+            FlightError::Tonic(Box::new(local_status(
                 "h2 protocol error: error reading a body from connection",
+                std::io::Error::from(std::io::ErrorKind::BrokenPipe),
             ))),
         );
         let message = err.message();
@@ -635,35 +658,89 @@ mod tests {
 
     #[test]
     fn error_kind_labels() {
-        let server = |message: &str| {
-            let status = Status::new(Code::Unknown, message);
+        let decode = |status: Status| {
             handle_flight_decode_error("f", FlightError::Tonic(Box::new(status))).message()
         };
-        // Failures inside the UDF server, e.g. of its own database connections, whatever
-        // their text says.
+        // Statuses from the trailers have no source: failures inside the UDF server, e.g. of
+        // its own database or HTTP connections, whatever their text says.
         for message in [
             "psycopg_pool.PoolTimeout: no connection",
             "database connection timeout expired",
             "cannot connect to database: timed out",
             "DNS error: lookup failed",
+            "ConnectionResetError: [Errno 104] Connection reset by peer",
+            "requests.exceptions.ConnectionError: [Errno 111] Connection refused",
+            "h2 protocol error: error reading a body from connection",
         ] {
-            assert_eq!(error_kind(&server(message)), "ServerError", "{message}");
+            let status = Status::new(Code::Unknown, message);
+            let decoded = decode(status);
+            assert_eq!(error_kind(&decoded), "ServerError", "{message}");
+            // The server's text stays in the message, so `retry_on` still decides on it.
+            assert_eq!(
+                is_transport_error_message(&decoded),
+                is_transport_error_message(message),
+                "{message}"
+            );
         }
-        // The far end resets the stream or the connection.
-        for message in [
-            "h2 protocol error: Reset(StreamId(1), INTERNAL_ERROR, Remote)",
-            "Connection reset by peer (os error 104)",
+        // The far end resets the stream or the connection; `Status` displays the source.
+        for source in [
+            std::io::Error::other("Error { kind: Reset(StreamId(1), INTERNAL_ERROR, Remote) }"),
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "Connection reset by peer (os error 104)",
+            ),
         ] {
-            assert_eq!(error_kind(&server(message)), "ConnectionReset", "{message}");
+            let status = local_status("h2 protocol error: error reading a body", source);
+            let message = decode(status);
+            assert!(message.contains("stopped responding"), "{message}");
+            assert_eq!(error_kind(&message), "ConnectionReset", "{message}");
         }
+        // A local failure whose text is not a transport error: hyper displays only
+        // `connection error`, and the reset is in the source. The message keeps the text
+        // alone, so `retry_on` still retries it, and it is not blamed on the server.
+        let status = local_status(
+            "connection error",
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "Connection reset by peer (os error 104)",
+            ),
+        );
+        let message = decode(status);
+        assert!(
+            message.contains(
+                "The request to the user-defined function \"f\" failed: connection error"
+            ),
+            "{message}"
+        );
+        assert!(!is_transport_error_message(&message), "{message}");
+        assert_eq!(error_kind(&message), "Other", "{message}");
+        let io_error = handle_flight_decode_error(
+            "f",
+            FlightError::ExternalError(Box::new(std::io::Error::other("disk quota exceeded"))),
+        )
+        .message();
+        assert_eq!(error_kind(&io_error), "Other", "{io_error}");
         // Failures of databend-query reaching the UDF server; `inner_do_exchange` converts
         // the request timeout with `?`.
         let timeout = ErrorCode::from(Status::cancelled("Timeout expired")).message();
         for (message, kind) in [
             (timeout.as_str(), "RequestTimeout"),
             (
-                "transport error: Error(Connect, Custom { kind: TimedOut })",
+                "Cannot connect to UDF Server http://udf:8815/: tonic::transport::Error(Transport, \
+                 ConnectError(\"tcp connect error\", 10.0.0.1:8815, \
+                 Custom { kind: TimedOut, error: Elapsed(()) }))",
                 "ConnectTimeout",
+            ),
+            (
+                "Cannot connect to UDF Server http://udf:8815/: tonic::transport::Error(Transport, \
+                 Custom { kind: TimedOut, error: Elapsed(()) })",
+                "ConnectTimeout",
+            ),
+            (
+                "Cannot connect to UDF Server http://udf:8815/: tonic::transport::Error(Transport, \
+                 ConnectError(\"tcp connect error\", 10.0.0.1:8815, \
+                 Os { code: 111, kind: ConnectionRefused, message: \"Connection refused\" }))",
+                "ConnectError",
             ),
             (
                 "Cannot connect to UDF Server http://udf:8815: dns error",
