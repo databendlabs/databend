@@ -24,13 +24,13 @@ use databend_meta_client::types::SeqV;
 #[async_trait::async_trait]
 pub trait UserApi: Sync + Send {
     /// Create a user.
-    /// Returns `Ok(Ok(()))` on success.
+    /// On success, returns the previous user info from the same write, if replaced.
     /// Returns `Ok(Err(ExistError))` if the user already exists and `overriding` is false.
     async fn create_user(
         &self,
         user_info: UserInfo,
         overriding: bool,
-    ) -> Result<Result<(), ExistError<UserIdentResource, UserIdentity>>, MetaError>;
+    ) -> Result<Result<Option<UserInfo>, ExistError<UserIdentResource, UserIdentity>>, MetaError>;
 
     /// Get a user by identity.
     /// Returns `Some(SeqV)` if the user exists, `None` otherwise.

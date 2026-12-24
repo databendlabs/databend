@@ -128,7 +128,8 @@ impl UserApi for UserMgr {
         &self,
         user_info: UserInfo,
         overriding: bool,
-    ) -> Result<Result<(), ExistError<UserIdentResource, UserIdentity>>, MetaError> {
+    ) -> Result<Result<Option<UserInfo>, ExistError<UserIdentResource, UserIdentity>>, MetaError>
+    {
         let ident = TenantUserIdent::new_user_host(
             self.tenant.clone(),
             &user_info.name,
@@ -148,7 +149,7 @@ impl UserApi for UserMgr {
             return Ok(Err(ident.exist_error(func_name!())));
         }
 
-        Ok(Ok(()))
+        Ok(Ok(res.prev.map(|prev| prev.data)))
     }
 
     #[async_backtrace::framed]

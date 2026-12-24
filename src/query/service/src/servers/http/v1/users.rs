@@ -31,6 +31,7 @@ use poem::web::Json;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::interpreters::common::purge_replaced_user_stage;
 use crate::servers::http::v1::HttpQueryContext;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -165,9 +166,15 @@ async fn create_user(ctx: &HttpQueryContext, req: CreateUserRequest) -> Result<(
         );
     }
     let tenant = ctx.session.get_current_tenant();
-    user_api
+    let previous = user_api
         .create_user(&tenant, user_info, &CreateOption::CreateOrReplace)
         .await?;
+    purge_replaced_user_stage(
+        ctx.session.create_query_context(ctx.version),
+        &tenant,
+        previous,
+    )
+    .await;
     Ok(())
 }
 
