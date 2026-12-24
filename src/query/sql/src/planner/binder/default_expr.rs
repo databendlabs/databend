@@ -551,7 +551,7 @@ fn is_statement_constant(expr: &ScalarExpr) -> bool {
             (clock
                 || BUILTIN_FUNCTIONS
                     .get_property(name)
-                    .is_none_or(|p| !p.non_deterministic))
+                    .is_none_or(|p| p.is_deterministic()))
                 && call.arguments.iter().all(is_statement_constant)
         }
         _ => expr.is_deterministic(),

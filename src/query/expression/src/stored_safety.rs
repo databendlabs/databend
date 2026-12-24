@@ -78,7 +78,7 @@ impl<Index: ColumnIndex> Expr<Index> {
                 reduce_cast_safe
                     && registry
                         .get_property(&call.name)
-                        .is_none_or(|p| p.kind == FunctionKind::Scalar && !p.non_deterministic)
+                        .is_none_or(|p| p.kind == FunctionKind::Scalar && p.is_deterministic())
                     && call
                         .args
                         .iter()
