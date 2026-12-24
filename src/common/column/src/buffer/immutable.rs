@@ -51,12 +51,10 @@ use crate::types::NativeType;
 /// assert_eq!(vec, vec![1, 2, 3]);
 ///
 /// // cloning and slicing is `O(1)` (data is shared)
-/// let mut buffer: Buffer<u32> = vec![1, 2, 3].into();
+/// let buffer: Buffer<u32> = vec![1, 2, 3].into();
 /// let mut sliced = buffer.clone();
 /// sliced.slice(1, 1);
 /// assert_eq!(sliced.as_ref(), [2].as_ref());
-/// // but cloning forbids getting mut since `slice` and `buffer` now share data
-/// assert_eq!(buffer.get_mut_slice(), None);
 /// ```
 #[derive(Clone)]
 pub struct Buffer<T> {
@@ -238,20 +236,6 @@ impl<T> Buffer<T> {
     #[inline]
     pub unsafe fn get_mut(&mut self) -> Option<&mut Vec<T>> {
         Arc::get_mut(&mut self.data).and_then(|b| b.get_vec())
-    }
-
-    /// Returns a mutable reference to its slice, if possible.
-    ///
-    /// This operation returns [`Some`] iff this [`Buffer`]:
-    /// * has not been cloned (i.e. [`Arc`]`::get_mut` yields [`Some`])
-    /// * has not been imported from the c data interface (FFI)
-    #[inline]
-    pub fn get_mut_slice(&mut self) -> Option<&mut [T]> {
-        let offset = self.offset();
-        Arc::get_mut(&mut self.data)
-            .and_then(|b| b.get_vec())
-            // Safety: the invariant of this struct
-            .map(|x| unsafe { x.get_unchecked_mut(offset..offset + self.length) })
     }
 
     /// Get the strong count of underlying `Arc` data buffer.

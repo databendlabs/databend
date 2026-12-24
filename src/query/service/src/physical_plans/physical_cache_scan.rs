@@ -20,6 +20,7 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::plans::CacheSource;
+use databend_common_storages_parquet::ReadSettings;
 
 use crate::physical_plans::format::CacheScanFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -84,20 +85,22 @@ impl IPhysicalPlan for CacheScan {
                     max_block_size,
                 ))
             }
-            Some(HashJoinStateRef::NewHashJoinState(hash_join_state, column_map)) => {
-                let mut column_offsets = Vec::with_capacity(cache_source.column_indices.len());
+            Some(HashJoinStateRef::NewHashJoinState(states, desc, column_map)) => {
+                let mut column_indexes = Vec::with_capacity(cache_source.column_indices.len());
                 for index in &cache_source.column_indices {
-                    let Some(offset) = column_map.get(index) else {
+                    let Some(index_in_build) = column_map.get(index) else {
                         return Err(ErrorCode::Internal(format!(
                             "Hash join cache column {} not found in build projection",
                             index
                         )));
                     };
-                    column_offsets.push(*offset);
+                    column_indexes.push(*index_in_build);
                 }
                 CacheSourceState::NewHashJoinCacheState(NewHashJoinCacheState::new(
-                    column_offsets,
-                    hash_join_state.clone(),
+                    column_indexes,
+                    states.clone(),
+                    desc.clone(),
+                    ReadSettings::from_settings(&builder.settings)?,
                 ))
             }
             None => {

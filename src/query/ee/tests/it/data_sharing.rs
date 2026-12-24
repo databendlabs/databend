@@ -29,6 +29,7 @@ use databend_enterprise_query::test_kits::context::EESetup;
 use databend_meta_runtime::DatabendRuntime;
 use databend_query::sessions::Session;
 use databend_query::sessions::TableContextTableAccess;
+use databend_query::test_kits::MockS3;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_command;
 use jwt_simple::algorithms::ES256KeyPair;
@@ -120,12 +121,16 @@ async fn test_data_sharing_existing_bindings_require_license() -> anyhow::Result
         .internal_enable_sandbox_tenant = true;
     setup.config_mut().query.common.databend_enterprise_license = Some(enabled.clone());
     let fixture = TestFixture::setup_with_custom(setup).await?;
+    let connection_sql = format!(
+        "CREATE CONNECTION conn {}",
+        MockS3::instance().connection_sql()
+    );
     for sql in [
         "CREATE DATABASE provider",
         "CREATE TABLE provider.t(a INT) CHANGE_TRACKING = TRUE",
         "CREATE TABLE provider.other(a INT)",
         "INSERT INTO provider.t VALUES (1)",
-        "CREATE CONNECTION conn STORAGE_TYPE = 'fs'",
+        connection_sql.as_str(),
         "CREATE SHARE s CONNECTION = conn",
         "GRANT USAGE ON DATABASE provider TO SHARE s",
         "GRANT SELECT ON TABLE provider.t TO SHARE s",

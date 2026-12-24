@@ -607,6 +607,75 @@ async fn test_cow_correlated_update_marks_only_target_scan_lazy() -> Result<()> 
     Ok(())
 }
 
+/// On a change tracking table, the target scan of a copy-on-write DELETE neither fills in nor
+/// requires the stream columns: the DELETE computes them when it rewrites a block. A
+/// copy-on-write UPDATE still fills them in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cow_delete_target_scan_skips_stream_columns() -> Result<()> {
+    use databend_common_sql::optimizer::ir::PExpr;
+    use databend_common_sql::plans::PhysicalRelOperator;
+
+    fn target_scan_fills_stream_columns(node: &PExpr, table_index: usize) -> Option<bool> {
+        if let PhysicalRelOperator::Scan(scan) = node.plan()
+            && scan.table_index == table_index
+        {
+            return Some(scan.update_stream_columns);
+        }
+        node.children()
+            .find_map(|child| target_scan_fills_stream_columns(child, table_index))
+    }
+
+    let ctx = LiteTableContext::create().await?;
+    ctx.register_setup_sql(
+        "CREATE TABLE target_ct(a Int64, b Int64) ENGINE = FUSE change_tracking = true",
+    )
+    .await?;
+    ctx.register_setup_sql("CREATE TABLE source_ct(a Int64)")
+        .await?;
+
+    for (sql, is_delete) in [
+        ("DELETE FROM target_ct WHERE _block_name != ''", true),
+        (
+            "DELETE FROM target_ct WHERE a IN (SELECT a FROM source_ct) AND _origin_block_id IS NULL",
+            true,
+        ),
+        (
+            "UPDATE target_ct SET b = b + 1 WHERE _block_name != ''",
+            false,
+        ),
+    ] {
+        let raw = ctx.bind_sql(sql).await?;
+        let Plan::DataMutation { metadata, .. } = &raw else {
+            unreachable!()
+        };
+        let metadata = metadata.clone();
+        let opt_ctx =
+            OptimizerContext::new(ctx.clone(), metadata.clone(), ctx.get_function_context()?)
+                .with_settings(&ctx.get_settings())?;
+        let optimized = optimize(opt_ctx, raw).await?;
+        let Plan::DataMutation { s_expr, .. } = &optimized else {
+            unreachable!()
+        };
+        let s_expr = s_expr.planned()?;
+        let mutation = s_expr.plan().as_mutation().unwrap();
+        assert!(mutation.in_place.is_none(), "{sql}: not copy-on-write");
+
+        let fills = target_scan_fills_stream_columns(s_expr, mutation.target_table_index);
+        assert_eq!(fills, Some(!is_delete), "{sql}");
+        let requires_stream_column = {
+            let metadata = metadata.read();
+            mutation
+                .required_columns
+                .iter()
+                .any(|column| metadata.column(*column).is_stream_column())
+        };
+        assert_eq!(requires_stream_column, !is_delete, "{sql}");
+        s_expr.child(0)?.validate_types(&metadata)?;
+        s_expr.child(0)?.validate_column_scope(&metadata)?;
+    }
+    Ok(())
+}
+
 struct LocalityCase {
     name: &'static str,
     sql: &'static str,

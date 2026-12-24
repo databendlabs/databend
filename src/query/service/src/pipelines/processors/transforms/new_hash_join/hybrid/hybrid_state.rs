@@ -24,6 +24,7 @@ use databend_common_expression::DataBlock;
 
 use crate::pipelines::processors::transforms::BasicHashJoinState;
 use crate::pipelines::processors::transforms::HashJoinFactory;
+use crate::pipelines::processors::transforms::new_hash_join::common::SpillMetadata;
 use crate::pipelines::processors::transforms::new_hash_join::grace::GraceHashJoinState;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
@@ -120,6 +121,15 @@ impl HybridHashJoinState {
         };
         *next_level = Some(states.clone());
         Ok(states)
+    }
+
+    /// The `index`-th file holding build rows of this level, once it switched to grace mode.
+    pub fn spilled_build_file(&self, index: usize) -> Option<SpillMetadata> {
+        let next_level = self
+            .next_level
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        next_level.as_ref()?.grace.build_file(index)
     }
 
     pub fn reset_next_level_states(&self) {

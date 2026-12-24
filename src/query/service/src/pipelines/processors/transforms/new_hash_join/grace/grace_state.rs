@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 
 use crate::pipelines::processors::transforms::new_hash_join::common::CStyleCell;
 use crate::pipelines::processors::transforms::new_hash_join::common::SpillMetadata;
@@ -44,5 +45,12 @@ impl GraceHashJoinState {
             restore_probe_queue: CStyleCell::new(VecDeque::new()),
             restore_partition: CStyleCell::new(None),
         })
+    }
+
+    /// The `index`-th spilled build file. The files stay listed until the probe input is finished.
+    pub fn build_file(&self, index: usize) -> Option<SpillMetadata> {
+        let locked = self.mutex.lock();
+        let _locked = locked.unwrap_or_else(PoisonError::into_inner);
+        self.build_row_groups.values().flatten().nth(index).cloned()
     }
 }

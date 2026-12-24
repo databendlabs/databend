@@ -6,9 +6,6 @@ license = { workspace = true }
 publish = { workspace = true }
 edition = { workspace = true }
 
-[features]
-storage-hdfs = []
-
 [dependencies]
 anyerror = { workspace = true }
 base64 = { workspace = true }

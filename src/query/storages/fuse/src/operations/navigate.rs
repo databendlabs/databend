@@ -63,6 +63,12 @@ use crate::io::TableMetaLocationGenerator;
 use crate::io::snapshot_history;
 use crate::operations::check_table_ref_access;
 
+#[derive(Clone, Copy)]
+pub enum SnapshotSchema {
+    Current,
+    Historical,
+}
+
 impl FuseTable {
     #[fastrace::trace]
     #[async_backtrace::framed]
@@ -202,6 +208,21 @@ impl FuseTable {
         format_version: u64,
         s3_storage_class: S3StorageClass,
     ) -> Result<Arc<FuseTable>> {
+        self.load_snapshot_table(
+            snapshot,
+            format_version,
+            s3_storage_class,
+            SnapshotSchema::Historical,
+        )
+    }
+
+    pub(super) fn load_snapshot_table(
+        &self,
+        snapshot: &TableSnapshot,
+        format_version: u64,
+        s3_storage_class: S3StorageClass,
+        schema: SnapshotSchema,
+    ) -> Result<Arc<FuseTable>> {
         // The `seq` of ident that we cloned here is JUST a place holder
         // we should NOT use it other than a pure place holder.
         let mut table_info = self.table_info.clone();
@@ -217,7 +238,9 @@ impl FuseTable {
             .meta_location_generator
             .gen_snapshot_location(&snapshot.snapshot_id, format_version)?;
 
-        if self.apply_snapshot_metadata_to_meta(&mut table_info.meta, snapshot)? {
+        if matches!(schema, SnapshotSchema::Historical)
+            && self.apply_snapshot_metadata_to_meta(&mut table_info.meta, snapshot)?
+        {
             // Read-only Time Travel discards root-specific virtual metadata and applies
             // best-effort policy projection, unlike persistent CLONE.
             table_info.meta.virtual_schema = None;

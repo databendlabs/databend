@@ -2287,7 +2287,7 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
     });
     let ty_int8 = value(
         TypeName::Int8,
-        rule! { ( INT8 | TINYINT ) ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
+        rule! { ( INT8 | TINYINT | BYTEINT ) ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
     );
     let ty_int16 = value(
         TypeName::Int16,
@@ -2301,19 +2301,21 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
         TypeName::Int64,
         rule! { ( INT64 | SIGNED | BIGINT ) ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
     );
-    let ty_float32 = value(TypeName::Float32, rule! { FLOAT32 | FLOAT | REAL });
-    let ty_float64 = value(
-        TypeName::Float64,
-        rule! { (FLOAT64 | DOUBLE)  ~ PRECISION? },
-    );
+    let ty_float32 = value(TypeName::Float32, rule! { FLOAT32 | FLOAT4 | FLOAT | REAL });
+    let ty_float64 = alt((
+        value(TypeName::Float64, rule! { FLOAT8 }),
+        value(TypeName::Float64, rule! { (FLOAT64 | DOUBLE) ~ PRECISION? }),
+    ));
+    // `DECIMAL`, `NUMERIC`, `NUMBER` and `DEC` are synonyms. Without precision
+    // they default to `DECIMAL(38, 0)`, as in Snowflake.
     let ty_decimal = map_res(
-        rule! { DECIMAL ~ ( "(" ~ #literal_u64 ~ ( "," ~ ^#literal_u64 )? ~ ")" )? },
+        rule! { ( DECIMAL | NUMERIC | NUMBER | DEC ) ~ ( "(" ~ #literal_u64 ~ ( "," ~ ^#literal_u64 )? ~ ")" )? },
         |(_, opt_precision)| {
             let (precision, scale) = match opt_precision {
                 Some((_, precision, scale, _)) => {
                     (precision, scale.map(|(_, scale)| scale).unwrap_or(0))
                 }
-                None => (18, 3),
+                None => (38, 0),
             };
 
             Ok(TypeName::Decimal {
@@ -2326,17 +2328,23 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
             })
         },
     );
-    let ty_numeric = value(
-        TypeName::Decimal {
-            precision: 18,
-            scale: 3,
-        },
-        rule! { NUMERIC },
-    );
 
     let ty_array = map(
         rule! { ARRAY ~ "(" ~ #type_name ~ ")" },
         |(_, _, item_type, _)| TypeName::Array(Box::new(item_type)),
+    );
+    // Untyped semi-structured `ARRAY` and `OBJECT` are stored as `VARIANT`.
+    let ty_semi_structured = value(TypeName::Variant, rule! { ARRAY | OBJECT });
+    let ty_object = map(
+        rule! { OBJECT ~ "(" ~ #comma_separated_list1(rule! { #ident ~ #type_name }) ~ ")" },
+        |(_, _, fields, _)| {
+            let (fields_name, fields_type): (Vec<Identifier>, Vec<TypeName>) =
+                fields.into_iter().unzip();
+            TypeName::Tuple {
+                fields_name: Some(fields_name),
+                fields_type,
+            }
+        },
     );
     let ty_map = map(
         rule! { MAP ~ "(" ~ #type_name ~ "," ~ #type_name ~ ")" },
@@ -2371,23 +2379,29 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
     let ty_date = value(TypeName::Date, rule! { DATE });
     let ty_interval = value(TypeName::Interval, rule! { INTERVAL });
     let ty_datetime = map(
-        rule! { ( DATETIME | TIMESTAMP ) ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
+        rule! { ( DATETIME | TIMESTAMP | TIMESTAMP_LTZ ) ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
         |(_, _)| TypeName::Timestamp,
     );
     let ty_binary = value(
         TypeName::Binary,
         rule! { ( BINARY | VARBINARY | LONGBLOB | MEDIUMBLOB |  TINYBLOB | BLOB ) ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
     );
+    let ty_char_varying = value(
+        TypeName::String,
+        rule! { ( CHAR | CHARACTER | NCHAR ) ~ VARYING ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
+    );
     let ty_string = value(
         TypeName::String,
-        rule! { ( STRING | VARCHAR | CHAR | CHARACTER | TEXT ) ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
+        rule! { ( STRING | VARCHAR | NVARCHAR | NVARCHAR2 | CHAR | CHARACTER | NCHAR | TEXT ) ~ ( "(" ~ ^#literal_u64 ~ ^")" )? },
     );
     let ty_variant = value(TypeName::Variant, rule! { VARIANT | JSON });
     let ty_geometry = value(TypeName::Geometry, rule! { GEOMETRY });
     let ty_geography = value(TypeName::Geography, rule! { GEOGRAPHY });
+    // `VECTOR(FLOAT, <dim>)` is accepted as a synonym of `VECTOR(<dim>)`,
+    // whose elements are always Float32.
     let ty_vector = map(
-        rule! { VECTOR ~ ^"(" ~ ^#literal_u64 ~ ^")" },
-        |(_, _, dimension, _)| TypeName::Vector(dimension),
+        rule! { VECTOR ~ ^"(" ~ ( FLOAT ~ "," )? ~ ^#literal_u64 ~ ^")" },
+        |(_, _, _, dimension, _)| TypeName::Vector(dimension),
     );
     let ty_stage_location = value(TypeName::StageLocation, rule! { STAGE_LOCATION });
     let ty_timestamp_tz = value(
@@ -2422,6 +2436,8 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
             | #ty_float64
             | #ty_decimal
             | #ty_array
+            | #ty_object : "OBJECT(<name> <type>, ...)"
+            | #ty_semi_structured
             | #ty_map
             | #ty_bitmap
             | #ty_tuple : "TUPLE(<type>, ...)"
@@ -2435,8 +2451,8 @@ pub fn type_name(i: Input) -> IResult<TypeName> {
             | #ty_timestamp_ntz
             | #ty_datetime
             | #ty_interval
-            | #ty_numeric
             | #ty_binary
+            | #ty_char_varying
             | #ty_string
             | #ty_variant
             | #ty_geometry

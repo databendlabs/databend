@@ -352,8 +352,6 @@ build_exceptions! {
     UnclusteredTable(1118, "55000"),
     /// Unmatch mask policy return type
     UnmatchMaskPolicyReturnType(1121, "22000"),
-    /// Empty share endpoint config
-    EmptyShareEndpointConfig(1130),
     /// Unknown row policy
     UnknownRowAccessPolicy(1131, "42704"),
     /// Alter Table error

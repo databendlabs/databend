@@ -12,17 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The string columns a prewhere filter reads only the byte lengths of, so that the scan reads
-//! only the lengths of their values (see `BlockReader::with_length_only_columns`).
-//!
-//! A column qualifies when the filter reads it only through `octet_length(c)` and comparisons
-//! with `''`: they are `octet_length(c) = 0` or `octet_length(c) > 0` (or constant), and are
-//! evaluated from the lengths of the values in their views (see `compare_empty_string`). They
-//! are left as they are: on a dictionary, `c <> ''` compares its values, while `octet_length(c)
-//! > 0` decodes it.
+//! Identifies columns that expressions read only through value-eliding predicates:
+//! - `length_only_columns[_of]`: `String` / `Nullable(String)` columns read only via
+//!   `octet_length(c)` or comparisons with `''` (`BlockReader::with_length_only_columns`).
+//! - `null_only_variant_columns_of`: `Nullable(Variant)` columns read only via `is_not_null(c)`
+//!   (`IS NULL` / `is_null(c)` lower to `not(is_not_null(c))` before physical planning),
+//!   allowing virtual-column sidecar reads to skip JSONB re-serialization.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use databend_common_expression::Cast;
 use databend_common_expression::ColumnIndex;
@@ -41,40 +40,53 @@ pub fn length_only_columns<I: ColumnIndex>(filter: &Expr<I>) -> impl Iterator<It
 pub fn length_only_columns_of<I: ColumnIndex>(
     exprs: impl IntoIterator<Item = impl Borrow<Expr<I>>>,
 ) -> impl Iterator<Item = I> {
+    qualifying_columns_of(exprs, length_of)
+}
+
+/// The `Nullable(Variant)` columns referenced in `exprs` solely via `is_not_null(col)`.
+pub fn null_only_variant_columns_of<I: ColumnIndex>(
+    exprs: impl IntoIterator<Item = impl Borrow<Expr<I>>>,
+) -> HashSet<I> {
+    qualifying_columns_of(exprs, null_only_variant_of).collect()
+}
+
+fn qualifying_columns_of<I: ColumnIndex>(
+    exprs: impl IntoIterator<Item = impl Borrow<Expr<I>>>,
+    qualifies: fn(&FunctionCall<I>) -> Option<&I>,
+) -> impl Iterator<Item = I> {
+    fn visit<I: ColumnIndex>(
+        expr: &Expr<I>,
+        qualifies: fn(&FunctionCall<I>) -> Option<&I>,
+        state: &mut HashMap<I, bool>,
+    ) -> bool {
+        match expr {
+            Expr::Constant(_) => true,
+            Expr::ColumnRef(column) => {
+                state.insert(column.id.clone(), false);
+                true
+            }
+            Expr::Cast(Cast { expr, .. }) => visit(expr, qualifies, state),
+            Expr::FunctionCall(call) => {
+                if let Some(column) = qualifies(call) {
+                    state.entry(column.clone()).or_insert(true);
+                    return true;
+                }
+                call.args.iter().all(|arg| visit(arg, qualifies, state))
+            }
+            Expr::LambdaFunctionCall(_) => false,
+        }
+    }
+
     exprs
         .into_iter()
-        .try_fold(HashMap::new(), |mut length_only, expr| {
-            visit(expr.borrow(), &mut length_only).then_some(length_only)
+        .try_fold(HashMap::new(), |mut state, expr| {
+            visit(expr.borrow(), qualifies, &mut state).then_some(state)
         })
         .into_iter()
         .flatten()
-        .filter_map(|(column, length_only)| length_only.then_some(column))
+        .filter_map(|(column, ok)| ok.then_some(column))
 }
 
-/// Records in `length_only` whether each column `expr` reads is read only for its lengths.
-/// `false` if `expr` has a lambda, whose body is not looked into.
-fn visit<I: ColumnIndex>(expr: &Expr<I>, length_only: &mut HashMap<I, bool>) -> bool {
-    match expr {
-        Expr::Constant(_) => true,
-        Expr::ColumnRef(column) => {
-            length_only.insert(column.id.clone(), false);
-            true
-        }
-        Expr::Cast(Cast { expr, .. }) => visit(expr, length_only),
-        Expr::FunctionCall(call) => {
-            if let Some(column) = length_of(call) {
-                length_only.entry(column.clone()).or_insert(true);
-                return true;
-            }
-            call.args.iter().all(|arg| visit(arg, length_only))
-        }
-        Expr::LambdaFunctionCall(_) => false,
-    }
-}
-
-/// The column of `octet_length(c)` or of a comparison of `c` with `''`, if `call` is one: they
-/// depend only on the length of `c` (`c > ''` is `c <> ''`, `c <= ''` is `c = ''`). Not
-/// `length(c)`, which counts the characters.
 fn length_of<I: ColumnIndex>(call: &FunctionCall<I>) -> Option<&I> {
     match (call.function.signature.name.as_str(), call.args.as_slice()) {
         ("octet_length", [arg]) => string_column(arg),
@@ -84,6 +96,17 @@ fn length_of<I: ColumnIndex>(call: &FunctionCall<I>) -> Option<&I> {
                 (None, Some(column)) if is_empty_string(left) => Some(column),
                 _ => None,
             }
+        }
+        _ => None,
+    }
+}
+
+fn null_only_variant_of<I: ColumnIndex>(call: &FunctionCall<I>) -> Option<&I> {
+    match (call.function.signature.name.as_str(), call.args.as_slice()) {
+        ("is_not_null", [Expr::ColumnRef(col)])
+            if col.data_type == DataType::Nullable(Box::new(DataType::Variant)) =>
+        {
+            Some(&col.id)
         }
         _ => None,
     }
@@ -163,19 +186,46 @@ mod tests {
         ]);
         assert_eq!(columns(&filter), ["title", "url"]);
 
-        // Other uses read the values.
         let filter = call("and_filters", &[
             call("noteq", &[url.clone(), string("")]),
             call("noteq", &[title.clone(), string("a")]),
             call("like", &[url.clone(), string("%a%")]),
         ]);
         assert!(columns(&filter).is_empty());
-        let filter = call("eq", &[url.clone(), title.clone()]);
-        assert!(columns(&filter).is_empty());
-        let filter = call("gt", &[
-            call("length", &[url.clone()]),
-            call("to_uint64", &[id.clone()]),
+        assert!(columns(&call("eq", &[url.clone(), title])).is_empty());
+        assert!(
+            columns(&call("gt", &[
+                call("length", &[url]),
+                call("to_uint64", &[id]),
+            ]))
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_null_only_variant_columns() {
+        let v_id = column("v['id']", DataType::Nullable(Box::new(DataType::Variant)));
+        let v_obj = column("v['item']", DataType::Nullable(Box::new(DataType::Variant)));
+        let v_str = column("v['id']::String", DataType::String.wrap_nullable());
+
+        let expr = call("and_filters", &[
+            call("is_not_null", &[v_id.clone()]),
+            call("not", &[call("is_not_null", &[v_obj.clone()])]),
+            call("is_not_null", &[v_str]),
         ]);
-        assert!(columns(&filter).is_empty());
+        assert_eq!(
+            null_only_variant_columns_of([&expr]),
+            HashSet::from(["v['id']".to_string(), "v['item']".to_string()])
+        );
+
+        let mixed = call("and_filters", &[
+            call("is_not_null", &[v_id]),
+            call("is_not_null", &[v_obj.clone()]),
+            call("is_not_null", &[call("get", &[v_obj, string("k")])]),
+        ]);
+        assert_eq!(
+            null_only_variant_columns_of([&mixed]),
+            HashSet::from(["v['id']".to_string()])
+        );
     }
 }

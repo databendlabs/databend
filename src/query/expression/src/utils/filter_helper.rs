@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 use databend_common_column::bitmap::Bitmap;
 use databend_common_column::bitmap::MutableBitmap;
@@ -190,25 +189,26 @@ impl FilterHelpers {
 
                 values.retain(|v| !invalid_results.contains(v));
                 if results.is_empty() && !values.is_empty() {
-                    let mut results_all_used = true;
-                    // let's check or function that
-                    // for the equality columns set,let's call `ecs`
-                    // if any side of `or` of the name columns is not in `ecs`, it's valid
-                    // otherwise, it's invalid
-                    expr.visit_func(&["or", "or_filters"], &mut |call| {
-                        for arg in call.args.iter() {
-                            let mut ecs = HashSet::new();
-                            arg.find_function_literals("eq", &mut |col_name, _scalar, _| {
-                                ecs.insert(col_name.name());
-                            });
-
-                            if !ecs.contains(*name) {
-                                results_all_used = false;
-                            }
-                        }
-                    });
-
-                    if results_all_used {
+                    // No single value is required, as in `name = 'a' OR name = 'b'`. Take them
+                    // all only if the filter is false once every one of them is false, so that
+                    // each row passing it equals one of them.
+                    let replaced =
+                        expr.replace_function_literals("eq", &mut |col_name, scalar, func| {
+                            (col_name.name() == *name && values.contains(scalar)).then(|| {
+                                Expr::Constant(Constant {
+                                    span: None,
+                                    scalar: Scalar::Boolean(false),
+                                    data_type: func.function.signature.return_type.clone(),
+                                })
+                            })
+                        });
+                    let (folded_expr, _) =
+                        ConstantFolder::fold(Cow::Owned(replaced), func_ctx, fn_registry);
+                    if let Expr::Constant(Constant {
+                        scalar: Scalar::Boolean(false),
+                        ..
+                    }) = folded_expr.as_ref()
+                    {
                         results = values;
                     }
                 }

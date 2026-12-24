@@ -33,9 +33,13 @@ use databend_common_meta_app::schema::catalog_id_ident::CatalogId;
 use databend_common_meta_app::schema::catalog_name_ident::CatalogNameIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_storages_paimon::PaimonTable;
+use databend_query::test_kits::MOCK_S3_ACCESS_KEY_ID;
+use databend_query::test_kits::MOCK_S3_BUCKET;
+use databend_query::test_kits::MOCK_S3_REGION;
+use databend_query::test_kits::MOCK_S3_SECRET_ACCESS_KEY;
+use databend_query::test_kits::MockS3;
 use databend_query::test_kits::TestFixture;
 use paimon::Catalog;
-use paimon::CatalogOptions;
 use paimon::FileSystemCatalog;
 use paimon::Options;
 use paimon::catalog::Identifier;
@@ -44,7 +48,6 @@ use paimon::spec::IntType;
 use paimon::spec::Schema;
 use paimon::spec::VarCharType;
 use paimon::table::BranchManager;
-use tempfile::TempDir;
 
 static PAIMON_IT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -84,19 +87,58 @@ pub async fn setup_paimon_fixture() -> databend_common_exception::Result<Arc<Tes
 }
 
 pub struct TestWarehouse {
-    pub _dir: TempDir,
     pub warehouse: String,
 }
 
 impl TestWarehouse {
     pub fn new() -> Self {
-        let dir = TempDir::new().expect("tempdir");
-        let warehouse = dir.path().to_str().expect("utf8 path").to_string();
+        let root = MockS3::unique_root();
         Self {
-            _dir: dir,
-            warehouse,
+            warehouse: format!("s3://{MOCK_S3_BUCKET}{root}paimon"),
         }
     }
+}
+
+pub fn paimon_options(warehouse: &str) -> HashMap<String, String> {
+    HashMap::from([
+        ("metastore".to_string(), "filesystem".to_string()),
+        ("warehouse".to_string(), warehouse.to_string()),
+        (
+            "s3.endpoint".to_string(),
+            MockS3::instance().endpoint_url().to_string(),
+        ),
+        (
+            "s3.access-key".to_string(),
+            MOCK_S3_ACCESS_KEY_ID.to_string(),
+        ),
+        (
+            "s3.secret-key".to_string(),
+            MOCK_S3_SECRET_ACCESS_KEY.to_string(),
+        ),
+        ("s3.region".to_string(), MOCK_S3_REGION.to_string()),
+        ("s3.path-style-access".to_string(), "true".to_string()),
+    ])
+}
+
+pub async fn mark_dir(warehouse: &str, path: &str) {
+    let root = warehouse
+        .strip_prefix(&format!("s3://{MOCK_S3_BUCKET}"))
+        .expect("warehouse on the test S3 server");
+    // Built directly: a warehouse is set up before the fixture.
+    let builder = opendal::services::S3::default()
+        .endpoint(MockS3::instance().endpoint_url())
+        .region(MOCK_S3_REGION)
+        .bucket(MOCK_S3_BUCKET)
+        .root(root)
+        .access_key_id(MOCK_S3_ACCESS_KEY_ID)
+        .secret_access_key(MOCK_S3_SECRET_ACCESS_KEY);
+    let operator = opendal::Operator::new(builder)
+        .expect("operator on the warehouse")
+        .finish();
+    operator
+        .write(path, Vec::<u8>::new())
+        .await
+        .expect("mark the directory");
 }
 
 pub fn catalog_info(warehouse: &str) -> Arc<CatalogInfo> {
@@ -105,10 +147,7 @@ pub fn catalog_info(warehouse: &str) -> Arc<CatalogInfo> {
         CatalogId::new(1),
         CatalogMeta {
             catalog_option: CatalogOption::Paimon(PaimonCatalogOption {
-                options: HashMap::from([
-                    ("metastore".to_string(), "filesystem".to_string()),
-                    ("warehouse".to_string(), warehouse.to_string()),
-                ]),
+                options: paimon_options(warehouse),
             }),
             created_on: Utc::now(),
         },
@@ -117,8 +156,9 @@ pub fn catalog_info(warehouse: &str) -> Arc<CatalogInfo> {
 
 pub fn filesystem_catalog(warehouse: &str) -> FileSystemCatalog {
     let mut options = Options::new();
-    options.set(CatalogOptions::METASTORE, "filesystem");
-    options.set(CatalogOptions::WAREHOUSE, warehouse);
+    for (key, value) in paimon_options(warehouse) {
+        options.set(key, value);
+    }
     FileSystemCatalog::new(options).expect("filesystem catalog")
 }
 
@@ -128,6 +168,7 @@ pub async fn setup_append_table(warehouse: &str) -> Identifier {
         .create_database("db", false, HashMap::new())
         .await
         .expect("create db");
+    mark_dir(warehouse, "db.db").await;
     let schema = Schema::builder()
         .column("id", DataType::Int(IntType::new()))
         .column("name", DataType::VarChar(VarCharType::string_type()))
@@ -138,6 +179,7 @@ pub async fn setup_append_table(warehouse: &str) -> Identifier {
         .create_table(&identifier, schema, false)
         .await
         .expect("create append table");
+    mark_dir(warehouse, &format!("db.db/{}", identifier.object())).await;
     let table = catalog.get_table(&identifier).await.expect("get table");
     write_batch(&table, vec![1, 2, 3], vec!["a", "b", "c"]).await;
     identifier
@@ -149,6 +191,7 @@ pub async fn setup_multi_split_append_table(warehouse: &str) -> Identifier {
         .create_database("db", false, HashMap::new())
         .await
         .expect("create db");
+    mark_dir(warehouse, "db.db").await;
     let schema = Schema::builder()
         .column("part", DataType::Int(IntType::new()))
         .column("id", DataType::Int(IntType::new()))
@@ -161,6 +204,7 @@ pub async fn setup_multi_split_append_table(warehouse: &str) -> Identifier {
         .create_table(&identifier, schema, false)
         .await
         .expect("create partitioned append table");
+    mark_dir(warehouse, &format!("db.db/{}", identifier.object())).await;
     let table = catalog.get_table(&identifier).await.expect("get table");
     for part in 0..4 {
         write_partitioned_batch(&table, part, vec![part], vec![format!("p{part}")]).await;
@@ -174,6 +218,7 @@ pub async fn setup_pk_table(warehouse: &str) -> Identifier {
         .create_database("db", false, HashMap::new())
         .await
         .expect("create db");
+    mark_dir(warehouse, "db.db").await;
     let schema = Schema::builder()
         .column("id", DataType::Int(IntType::new()))
         .column("name", DataType::VarChar(VarCharType::string_type()))
@@ -186,6 +231,7 @@ pub async fn setup_pk_table(warehouse: &str) -> Identifier {
         .create_table(&identifier, schema, false)
         .await
         .expect("create pk table");
+    mark_dir(warehouse, &format!("db.db/{}", identifier.object())).await;
     let table = catalog.get_table(&identifier).await.expect("get table");
     write_batch(&table, vec![1], vec!["old"]).await;
     write_batch(&table, vec![1], vec!["new"]).await;
@@ -198,6 +244,7 @@ pub async fn setup_branch_table(warehouse: &str) -> Identifier {
         .create_database("db", false, HashMap::new())
         .await
         .expect("create db");
+    mark_dir(warehouse, "db.db").await;
     let schema = Schema::builder()
         .column("part", DataType::Int(IntType::new()))
         .column("id", DataType::Int(IntType::new()))
@@ -210,11 +257,13 @@ pub async fn setup_branch_table(warehouse: &str) -> Identifier {
         .create_table(&identifier, schema, false)
         .await
         .expect("create branch table");
+    mark_dir(warehouse, &format!("db.db/{}", identifier.object())).await;
     let table = catalog.get_table(&identifier).await.expect("get table");
     BranchManager::new(table.file_io().clone(), table.location().to_string())
         .create_branch("dev")
         .await
         .expect("create branch");
+    mark_dir(warehouse, "db.db/branch_t/branch/branch-dev").await;
     let branch_table = paimon::Table::new(
         table.file_io().clone(),
         Identifier::new("db", "branch_t$branch_dev"),
@@ -295,10 +344,7 @@ pub async fn databend_table(
         .expect("get paimon table");
     PaimonTable::from_paimon_table(
         catalog_info(warehouse),
-        HashMap::from([
-            ("metastore".to_string(), "filesystem".to_string()),
-            ("warehouse".to_string(), warehouse.to_string()),
-        ]),
+        paimon_options(warehouse),
         paimon_table,
     )
     .expect("databend table")
@@ -319,8 +365,17 @@ pub fn part_infos(
 }
 
 pub fn create_paimon_catalog_sql(warehouse: &str) -> String {
+    let mut options = paimon_options(warehouse)
+        .into_iter()
+        .map(|(key, value)| match key.contains('.') {
+            true => format!("\"{key}\" = '{value}'"),
+            false => format!("{key} = '{value}'"),
+        })
+        .collect::<Vec<_>>();
+    options.sort();
     format!(
-        "CREATE CATALOG paimon_it TYPE = PAIMON CONNECTION = (METASTORE = 'filesystem', WAREHOUSE = '{warehouse}')"
+        "CREATE CATALOG paimon_it TYPE = PAIMON CONNECTION = ({})",
+        options.join(", ")
     )
 }
 

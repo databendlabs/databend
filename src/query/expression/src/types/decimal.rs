@@ -2916,6 +2916,23 @@ const MIN_DECIMAL256_BYTES_FOR_EACH_PRECISION: [i256; 76] = [
 #[repr(C)]
 pub struct i256(pub ethnum::I256);
 
+unsafe impl databend_common_hashtable::HashtableKeyable for i256 {
+    #[inline(always)]
+    fn is_zero(this: &std::mem::MaybeUninit<Self>) -> bool {
+        unsafe { this.assume_init_ref().0 == ethnum::I256::ZERO }
+    }
+
+    #[inline(always)]
+    fn equals_zero(this: &Self) -> bool {
+        this.0 == ethnum::I256::ZERO
+    }
+
+    #[inline(always)]
+    fn hash(&self) -> u64 {
+        databend_common_hashtable::HashtableKeyable::hash(&self.0)
+    }
+}
+
 impl i256 {
     /// The additive identity for this integer type, i.e. `0`.
     pub const ZERO: Self = Self(ethnum::I256([0; 2]));

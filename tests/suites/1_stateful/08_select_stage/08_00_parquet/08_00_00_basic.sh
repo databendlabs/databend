@@ -13,22 +13,21 @@ echo "create stage s1 FILE_FORMAT = (type = PARQUET);" | bendsql_connect_root
 echo "copy into @s1 from t1;" | bendsql_connect_root | cut -d$'\t' -f1,2
 echo "select * from @s1;" | bendsql_connect_root
 
-DATADIR_PATH="/tmp/08_00_00"
-rm -rf ${DATADIR_PATH}
-DATADIR="fs://$DATADIR_PATH/"
-echo "copy into '${DATADIR}' from t1 FILE_FORMAT = (type = PARQUET);" | bendsql_connect_root | cut -d$'\t' -f1,2
+DATADIR="s3://testbucket/08_00_00/"
+aws_s3 rm --recursive "${DATADIR}"
+echo "copy into '${DATADIR}' ${S3_CONNECTION} from t1 FILE_FORMAT = (type = PARQUET);" | bendsql_connect_root | cut -d$'\t' -f1,2
 
 #echo '--- uri'
 #echo "select * from '${DATADIR}';" | bendsql_connect_root
 
 echo '--- external stage'
 echo "drop stage if exists s2;" | bendsql_connect_root
-echo "create stage s2 url = '${DATADIR}' FILE_FORMAT = (type = PARQUET);"  | bendsql_connect_root
+echo "create stage s2 url = '${DATADIR}' ${S3_CONNECTION} FILE_FORMAT = (type = PARQUET);"  | bendsql_connect_root
 echo "select * from @s2;" | bendsql_connect_root
 
 echo '--- file_format'
 echo "drop stage if exists s3;" | bendsql_connect_root
-echo "create stage s3 url = '${DATADIR}' FILE_FORMAT = (type = CSV);"  | bendsql_connect_root
+echo "create stage s3 url = '${DATADIR}' ${S3_CONNECTION} FILE_FORMAT = (type = CSV);"  | bendsql_connect_root
 echo "select * from @s3 (FILE_FORMAT => 'PARQUET');" | bendsql_connect_root
 
 echo "drop table if exists t2;" | bendsql_connect_root
@@ -52,14 +51,17 @@ echo 'select count(), min(a), max(a), min(row_number), max(row_number), count(di
 echo 'truncate table small_parquet_streaming;' | bendsql_connect_root
 # A valid 332-byte Parquet file with one UInt64 column and zero rows.
 EMPTY_PARQUET_DIR="/tmp/databend_empty_parquet_$$"
+EMPTY_PARQUET_URL="s3://testbucket/databend_empty_parquet_$$/"
 mkdir -p "$EMPTY_PARQUET_DIR"
 printf '%s' 'UEFSMRUEFQAVAkwVABUAEgAAABUEGSw1ABgGc2NoZW1hFQIAFQQlAhgBYSUcTKwTQBIAAAAWABkcGRwmABwVBBklAAYZGAFhFQIWABYcFh4mACYIKRwVBBUAFQIAAAAWHBYAJggWHgAZHBgMQVJST1c6c2NoZW1hGKABLy8vLy8zQUFBQUFRQUFBQUFBQUtBQXdBQmdBRkFBZ0FDZ0FBQUFBQkJBQU1BQUFBQ0FBSUFBQUFCQUFJQUFBQUJBQUFBQUVBQUFBVUFBQUFFQUFVQUFnQUJnQUhBQXdBQUFBUUFCQUFBQUFBQUFFQ0VBQUFBQmdBQUFBRUFBQUFBQUFBQUFFQUFBQmhBQVlBQ0FBRUFBWUFBQUJBQUFBQQAYIHBhcnF1ZXQtY3BwLWFycm93IHZlcnNpb24gMjEuMC4wGRwcAAAAMQEAAFBBUjE=' | base64 --decode > "$EMPTY_PARQUET_DIR/empty.parquet"
+aws_s3 cp "$EMPTY_PARQUET_DIR/empty.parquet" "${EMPTY_PARQUET_URL}empty.parquet"
 echo 'drop stage if exists empty_parquet;' | bendsql_connect_root
-echo "create stage empty_parquet url = 'fs://$EMPTY_PARQUET_DIR/' file_format = (type = parquet);" | bendsql_connect_root
+echo "create stage empty_parquet url = '${EMPTY_PARQUET_URL}' ${S3_CONNECTION} file_format = (type = parquet);" | bendsql_connect_root
 echo "copy /*+ set_var(parquet_fast_read_bytes=1073741824) set_var(max_block_size=65536) */ into small_parquet_streaming from (select a, metadata\$file_row_number from @empty_parquet) force=true;" | bendsql_connect_root | cut -d$'\t' -f2
 echo 'select count() from small_parquet_streaming;' | bendsql_connect_root
 echo 'drop stage empty_parquet;' | bendsql_connect_root
 rm -rf "$EMPTY_PARQUET_DIR"
+aws_s3 rm --recursive "${EMPTY_PARQUET_URL}"
 echo 'drop table small_parquet_streaming;' | bendsql_connect_root
 
 ## generate large parquet files will cause timeout, we comment it now
@@ -87,4 +89,4 @@ echo "select * from @s1 order by a except (select * from @s4 order by a)" | bend
 echo 'remove @s4;' | bendsql_connect_root
 echo 'remove @s1;' | bendsql_connect_root
 
-rm -rf ${DATADIR_PATH}
+aws_s3 rm --recursive "${DATADIR}"

@@ -6,7 +6,7 @@ use test_fuse_snapshot_without_meta_cache;
 
 
 statement ok
-create or replace table t(c int) 'fs:///tmp/test_fuse_snapshot_without_meta_cache/';
+create or replace table t(c int) 's3://testbucket/test_fuse_snapshot_without_meta_cache/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 # check table meta cache is disabled
 

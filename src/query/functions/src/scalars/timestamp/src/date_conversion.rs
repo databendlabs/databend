@@ -94,7 +94,7 @@ fn current_date_in_timezone() -> ContextDeps {
 }
 
 pub(super) fn register_real_time_functions(registry: &mut FunctionRegistry) {
-    registry.register_aliases("now", &["current_timestamp"]);
+    registry.register_aliases("now", &["current_timestamp", "getdate"]);
     registry.register_aliases("today", &["current_date"]);
 
     registry.properties.insert(

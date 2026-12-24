@@ -14,11 +14,14 @@
 
 #![feature(once_cell_try)]
 
+mod retired;
 mod settings;
 mod settings_default;
 mod settings_getter_setter;
 mod settings_global;
 
+pub use retired::RETIRED_SETTINGS;
+pub use retired::is_retired_setting;
 pub use settings::ChangeValue;
 pub use settings::ScopeLevel;
 pub use settings::Settings;

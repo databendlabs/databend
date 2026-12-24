@@ -1,5 +1,6 @@
 import os
 import platform
+import subprocess
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -14,12 +15,27 @@ QUERY_URL = "http://localhost:8000/v1/query"
 QUERY_AUTH = ("root", "root")
 
 
-def _quote_sql_string(value):
-    return str(value).replace("'", "''")
+# The S3 server of the test deployments (scripts/ci/ci-setup-minio.sh); the
+# query server can not write the local filesystem.
+S3_ENDPOINT = os.environ.get("STORAGE_S3_ENDPOINT_URL", "http://127.0.0.1:9900")
+S3_CONNECTION = (
+    "connection=(access_key_id='minioadmin' secret_access_key='minioadmin' "
+    f"endpoint_url='{S3_ENDPOINT}')"
+)
 
 
-def _stage_fs_url(path):
-    return f"fs://{_quote_sql_string(path)}/"
+def _download(url, path):
+    env = dict(
+        os.environ,
+        AWS_ACCESS_KEY_ID="minioadmin",
+        AWS_SECRET_ACCESS_KEY="minioadmin",
+        AWS_EC2_METADATA_DISABLED="true",
+    )
+    subprocess.run(
+        ["aws", "--endpoint-url", S3_ENDPOINT, "s3", "cp", "--only-show-errors", url, str(path)],
+        env=env,
+        check=True,
+    )
 
 
 def _execute_sql(sql):
@@ -63,11 +79,12 @@ def test_parquet_unload_is_readable_by_configured_pyarrow(tmp_path, compression)
     assert pa.__version__ == expected_version
 
     stage_name = f"pyarrow_compat_{uuid.uuid4().hex[:8]}"
+    stage_url = f"s3://testbucket/nox/{stage_name}/"
     output_path = tmp_path / "unload.parquet"
 
     _execute_sql(
         f"create stage {stage_name} "
-        f"url='{_stage_fs_url(tmp_path)}' "
+        f"url='{stage_url}' {S3_CONNECTION} "
         f"file_format=(type=parquet compression={compression})"
     )
     try:
@@ -95,6 +112,7 @@ def test_parquet_unload_is_readable_by_configured_pyarrow(tmp_path, compression)
             "single=true use_raw_path=true overwrite=true"
         )
 
+        _download(f"{stage_url}unload.parquet", output_path)
         table = pq.read_table(output_path)
 
         assert table.schema.field("b").type == pa.bool_()

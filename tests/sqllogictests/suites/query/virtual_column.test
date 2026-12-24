@@ -1522,6 +1522,131 @@ select id, data['rare']::int from t_s1_mixed_lifecycle where data['rare']::int =
 statement ok
 drop table t_s1_mixed_lifecycle
 
+# Validity-only (`null_only`) virtual column reads for `IS [NOT] NULL` across scalar,
+# JSON `null` (`IS NOT NULL` = true), missing key (`false`), object, sparse shared,
+# and multi-type `Coalesce` paths (in prewhere, filter, and projection).
+statement ok
+create table t_vc_null_only (
+    id int,
+    data variant
+) enable_virtual_column = true virtual_column_max_direct_columns = 2;
+
+statement ok
+insert into t_vc_null_only values
+    (1, parse_json('{"hot_a":"s1","hot_b":10,"mixed":"str_v","obj":{"k":1},"sparse":99}')),
+    (2, parse_json('{"hot_a":null,"hot_b":20,"mixed":42,"obj":{}}')),
+    (3, parse_json('{"hot_b":30,"obj":{"s":"v"}}')),
+    (4, parse_json('{"hot_b":40}'));
+
+statement ok
+refresh virtual column on t_vc_null_only;
+
+query I rowsort
+select id from t_vc_null_only where data['hot_a'] is not null;
+----
+1
+2
+
+query I rowsort
+select id from t_vc_null_only where data['hot_a'] is null;
+----
+3
+4
+
+query I rowsort
+select id from t_vc_null_only where data['mixed'] is not null;
+----
+1
+2
+
+query I rowsort
+select id from t_vc_null_only where data['sparse'] is not null;
+----
+1
+
+query IBBBB rowsort
+select
+    id,
+    data['hot_a'] is not null,
+    data['mixed'] is not null,
+    data['obj'] is not null,
+    data['sparse'] is null
+from t_vc_null_only;
+----
+1 1 1 1 0
+2 1 1 1 1
+3 0 0 1 1
+4 0 0 0 1
+
+# When the Variant value itself is also projected, full JSONB bytes are still materialized.
+query IT rowsort
+select id, data['hot_a'] from t_vc_null_only where data['hot_a'] is not null;
+----
+1 "s1"
+2 null
+
+statement ok
+drop table t_vc_null_only;
+
+# Metadata-only `_vb_v2` detach on managed tables when `enable_virtual_column = false`.
+statement ok
+create table t_vc_detach_managed (
+    id int,
+    data variant
+) enable_virtual_column = true data_retention_period_in_hours = 0 approx_distinct_columns = 'id';
+
+statement ok
+insert into t_vc_detach_managed values
+    (1, parse_json('{"a":"x","b":10}')),
+    (2, parse_json('{"a":"y","b":20}'));
+
+statement ok
+refresh virtual column on t_vc_detach_managed;
+
+query I
+select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_vc_detach_managed') where virtual_column_size > 0;
+----
+1
+
+statement ok
+alter table t_vc_detach_managed set options (enable_virtual_column = false);
+
+# Metadata-only detach commits a new head snapshot without `virtual_block_meta` while preserving
+# historical `_vb_v2` files until `VACUUM TABLE` prunes the prior snapshot.
+query I
+vacuum virtual column from t_vc_detach_managed;
+----
+0
+
+query IIII
+select
+    (select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_vc_detach_managed') where virtual_column_size is not null),
+    (select count() from fuse_segment('test_virtual_column', 't_vc_detach_managed') where virtual_block_count > 0),
+    (select count() from system.tables where database = 'test_virtual_column' and name = 't_vc_detach_managed' and virtual_column_size is not null),
+    (select approx_count_distinct(id) from t_vc_detach_managed);
+----
+0 0 0 2
+
+# Base Parquet block location is untouched (zero base-block rewrites across snapshots).
+query I
+select count(distinct block_location) from fuse_block('test_virtual_column', 't_vc_detach_managed');
+----
+1
+
+query I
+vacuum virtual column from t_vc_detach_managed;
+----
+0
+
+query IT rowsort
+select id, data['a']::string from t_vc_detach_managed;
+----
+1 x
+2 y
+
+statement ok
+drop table t_vc_detach_managed;
+
 statement ok
 unset max_threads
 

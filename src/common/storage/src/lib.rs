@@ -81,6 +81,8 @@ pub use fault_injection_layer::FaultKind;
 pub use fault_injection_layer::FaultOp;
 pub use fault_injection_layer::FaultRule;
 
+pub mod external_catalog_policy;
+
 mod http_client;
 pub use http_client::StorageHttpClient;
 
@@ -117,7 +119,6 @@ pub use parquet::read_metadata_async;
 pub use parquet::read_parquet_schema_async_rs;
 
 mod stage;
-pub use stage::STDIN_FD;
 pub use stage::StageFileInfo;
 pub use stage::StageFileInfoStream;
 pub use stage::StageFileStatus;
@@ -127,6 +128,12 @@ pub use stage::ensure_valid_stage_prefix_name;
 pub use stage::init_stage_operator;
 pub use stage::internal_stage_storage_params;
 pub use stage::is_stage_path_traversal;
+
+mod unsupported_fs;
+pub use unsupported_fs::init_unsupported_fs_operator;
+
+mod subdir_layer;
+pub use subdir_layer::SubdirLayer;
 
 mod storage_encryption;
 pub use storage_encryption::StorageEncryptionHandler;

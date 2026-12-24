@@ -45,6 +45,10 @@ impl Binder {
             return Ok(());
         };
 
+        let definition_parent = bind_context
+            .parent
+            .as_ref()
+            .map(|parent| Arc::new(parent.as_ref().clone()));
         for (idx, cte) in with.ctes.iter().enumerate() {
             let cte_name = self.normalize_identifier(&cte.alias.name).name;
             if bind_context.cte_context.cte_map.contains_key(&cte_name) {
@@ -99,6 +103,7 @@ impl Binder {
                 columns: vec![],
                 materialized_cte_info,
                 user_specified_materialized: cte.user_specified_materialized,
+                definition_parent: definition_parent.clone(),
             };
             // If the CTE is materialized, we'll construct a temp table for it.
             if cte.user_specified_materialized {

@@ -21,7 +21,8 @@ Support Platform: `linux/amd64`, `linux/arm64`
 ## How to use
 
 
-### Run default config with fs backend
+### Run default config with built-in S3 storage
+By default, the container starts a built-in S3-compatible object storage service (`rustfs` on port `9000`, storing objects under `/var/lib/minio`) together with `databend-meta` and `databend-query`.
 ```
 docker run -p 8000:8000 datafuselabs/databend
 ```
@@ -38,15 +39,15 @@ docker run \
 > NOTE:
 > if `QUERY_DEFAULT_USER` or `QUERY_DEFAULT_PASSWORD` is not specified, a default root user with no password will be added.
 
-### Run with MinIO as backend
-*NOTE:* setting `MINIO_ENABLED` will trigger a runtime MinIO binary download.
+### Expose built-in S3 port and persist data locally
 
 ```
 docker run \
     -p 8000:8000 \
     -p 9000:9000 \
-    -e MINIO_ENABLED=true \
+    -v meta_storage_dir:/var/lib/databend/meta \
     -v minio_data_dir:/var/lib/minio \
+    -v log_dir:/var/log/databend \
     datafuselabs/databend
 ```
 
@@ -63,12 +64,17 @@ docker run \
     datafuselabs/databend
 ```
 
-### Run with persistent local storage & logs
+### Run with external S3 service and persistent meta & logs
+Local filesystem storage is not supported: keep table data on S3 as above, or mount `/var/lib/minio` for the built-in S3 service.
 ```
 docker run \
     -p 8000:8000 \
+    -e QUERY_STORAGE_TYPE=s3 \
+    -e AWS_S3_ENDPOINT="http://some_s3_endpoint" \
+    -e AWS_S3_BUCKET=some_bucket \
+    -e AWS_ACCESS_KEY_ID=some_key \
+    -e AWS_SECRET_ACCESS_KEY=some_secret \
     -v meta_storage_dir:/var/lib/databend/meta \
-    -v query_storage_dir:/var/lib/databend/query \
     -v log_dir:/var/log/databend \
     datafuselabs/databend
 ```

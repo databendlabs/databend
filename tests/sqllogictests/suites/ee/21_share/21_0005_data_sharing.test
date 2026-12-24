@@ -29,13 +29,13 @@ statement ok
 DROP CONNECTION IF EXISTS share_conn_incompatible_e2e
 
 statement ok
-CREATE CONNECTION share_conn_e2e STORAGE_TYPE = 'fs'
+CREATE CONNECTION share_conn_e2e STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
-CREATE CONNECTION share_conn_replacement_e2e STORAGE_TYPE = 'fs'
+CREATE CONNECTION share_conn_replacement_e2e STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
-CREATE CONNECTION share_conn_incompatible_e2e STORAGE_TYPE = 's3'
+CREATE CONNECTION share_conn_incompatible_e2e STORAGE_TYPE = 'gcs'
 
 statement ok
 DROP SHARE IF EXISTS connectionless_share_e2e
@@ -93,7 +93,7 @@ GRANT SELECT ON TABLE share_provider_db_e2e.orders TO SHARE share_e2e
 statement error (?s).*only supports Fuse provider tables.*RANDOM.*
 GRANT SELECT ON TABLE share_provider_db_e2e.random_rows TO SHARE share_e2e
 
-statement error (?s).*storage type.*s3.*does not match provider table storage type.*fs.*
+statement error (?s).*storage type.*gcs.*does not match provider table storage type.*s3.*
 ALTER SHARE share_e2e SET CONNECTION = share_conn_incompatible_e2e
 
 statement ok
@@ -254,7 +254,7 @@ statement ok
 DROP CONNECTION IF EXISTS consumer_reshare_conn_e2e
 
 statement ok
-CREATE CONNECTION consumer_reshare_conn_e2e STORAGE_TYPE = 'fs'
+CREATE CONNECTION consumer_reshare_conn_e2e STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE OR REPLACE SHARE consumer_reshare_e2e CONNECTION = consumer_reshare_conn_e2e

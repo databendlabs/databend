@@ -25,12 +25,11 @@ use crate::principal::UserPrivilegeType;
 // some statements like `SELECT 1`, `SHOW USERS`, `SHOW ROLES`, `SHOW TABLES` will be
 // rewritten to the queries on the system tables, we need to skip the privilege check on
 // these tables.
-pub const SYSTEM_TABLES_ALLOW_LIST: [&str; 25] = [
+pub const SYSTEM_TABLES_ALLOW_LIST: [&str; 24] = [
     "catalogs",
     "columns",
     "databases",
     "databases_with_history",
-    "dictionaries",
     "tables",
     "views",
     "tables_with_history",
@@ -315,7 +314,10 @@ impl UserGrantSet {
     }
 
     pub fn revoke_privileges(&mut self, object: &GrantObject, privileges: UserPrivilegeSet) {
-        let privileges: BitFlags<UserPrivilegeType> = privileges.into();
+        let mut privileges: BitFlags<UserPrivilegeType> = privileges.into();
+        if privileges.contains(BitFlags::from(object.available_privileges(false))) {
+            privileges |= UserPrivilegeType::Set | UserPrivilegeType::CreateDataMask;
+        }
         let new_entries = self
             .entries
             .iter()
@@ -364,5 +366,32 @@ impl fmt::Display for UserGrantSet {
             write!(f, "{}, ", entry)?;
         }
         write!(f, "ROLES: {:?}", self.roles())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use enumflags2::make_bitflags;
+
+    use super::*;
+
+    #[test]
+    fn revoke_all_clears_legacy_discarded_privilege_bits() {
+        let mut grants = UserGrantSet::empty();
+        grants.grant_privileges(
+            &GrantObject::Global,
+            UserPrivilegeSet::available_privileges_on_global(),
+        );
+        assert!(!grants.verify_privilege(&GrantObject::Global, UserPrivilegeType::CreateDataMask));
+
+        let legacy_bits: UserPrivilegeSet =
+            make_bitflags!(UserPrivilegeType::{ Set | CreateDataMask }).into();
+        grants.grant_privileges(&GrantObject::Global, legacy_bits);
+
+        grants.revoke_privileges(
+            &GrantObject::Global,
+            UserPrivilegeSet::available_privileges_on_global(),
+        );
+        assert!(grants.entries().is_empty());
     }
 }

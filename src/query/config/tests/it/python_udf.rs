@@ -31,12 +31,23 @@ fn python_external_access_requires_operator_opt_in() {
             .enable_python_udf_external_access
     );
     for (arguments, enabled) in [
-        (vec!["databend-query"], false),
+        (vec!["databend-query", "--storage-type=memory"], false),
         (
-            vec!["databend-query", "--enable-python-udf-external-access"],
+            vec![
+                "databend-query",
+                "--storage-type=memory",
+                "--enable-python-udf-external-access",
+            ],
             true,
         ),
-        (vec!["databend-query", "--enable-udf-server"], false),
+        (
+            vec![
+                "databend-query",
+                "--storage-type=memory",
+                "--enable-udf-server",
+            ],
+            false,
+        ),
     ] {
         let config: InnerConfig = Args::try_parse_from(arguments)
             .unwrap()
@@ -48,8 +59,10 @@ fn python_external_access_requires_operator_opt_in() {
             enabled
         );
     }
-    let config: Config =
-        toml::from_str("[query]\nenable_python_udf_external_access = true\n").unwrap();
+    let config: Config = toml::from_str(
+        "[storage]\ntype = 'memory'\n[query]\nenable_python_udf_external_access = true\n",
+    )
+    .unwrap();
     let config: InnerConfig = config.try_into().unwrap();
     assert!(config.query.common.enable_python_udf_external_access);
 }

@@ -620,11 +620,11 @@ mod tests {
         let block = cursor
             .next(&build, &BTreeSet::from([0]), &mut None, 16)?
             .unwrap();
-        let mut window = int_buffer(&block, 1);
+        let window = int_buffer(&block, 1);
         drop(block);
-        assert!(window.get_mut_slice().is_none());
+        assert_eq!(window.shared_count_strong(), 2);
         drop(cursor);
-        assert!(window.get_mut_slice().is_some());
+        assert_eq!(window.shared_count_strong(), 1);
         Ok(())
     }
 

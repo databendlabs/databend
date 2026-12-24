@@ -19,10 +19,8 @@ use databend_common_config::SpillConfig;
 use databend_common_config::UDFConfig;
 use databend_common_config::UserAuthConfig;
 use databend_common_config::UserConfig;
-use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::tenant::Tenant;
-use tempfile::TempDir;
 
 pub struct ConfigBuilder {
     conf: InnerConfig,
@@ -60,10 +58,8 @@ ADDRESS = 'https://databend.com';"
         // set node_id to a unique value
         conf.query.node_id = GlobalUniq::unique();
 
-        // set storage to fs for tests; individual tests may override this
-        let tmp_dir = TempDir::new().expect("create tmp dir failed");
-        let root = tmp_dir.path().to_str().unwrap().to_string();
-        conf.storage.params = StorageParams::Fs(StorageFsConfig { root });
+        // Back storage with the in-process S3 server; it serves plain HTTP.
+        conf.storage.params = test_storage_params();
         conf.storage.allow_insecure = true;
 
         ConfigBuilder { conf }
@@ -82,11 +78,6 @@ ADDRESS = 'https://databend.com';"
 
     pub fn api_tls_server_cert(mut self, value: impl Into<String>) -> ConfigBuilder {
         self.conf.query.common.api_tls_server_cert = value.into();
-        self
-    }
-
-    pub fn api_tls_server_root_ca_cert(mut self, value: impl Into<String>) -> ConfigBuilder {
-        self.conf.query.common.api_tls_server_root_ca_cert = value.into();
         self
     }
 
@@ -131,14 +122,6 @@ ADDRESS = 'https://databend.com';"
 
     pub fn http_handler_tls_server_cert(mut self, value: impl Into<String>) -> ConfigBuilder {
         self.conf.query.common.http_handler_tls_server_cert = value.into();
-        self
-    }
-
-    pub fn http_handler_tls_server_root_ca_cert(
-        mut self,
-        value: impl Into<String>,
-    ) -> ConfigBuilder {
-        self.conf.query.common.http_handler_tls_server_root_ca_cert = value.into();
         self
     }
 
@@ -196,4 +179,14 @@ pub fn config_with_spill() -> InnerConfig {
     );
 
     conf
+}
+
+#[cfg(feature = "mock-s3")]
+fn test_storage_params() -> StorageParams {
+    crate::test_kits::MockS3::instance().storage_params()
+}
+
+#[cfg(not(feature = "mock-s3"))]
+fn test_storage_params() -> StorageParams {
+    panic!("test storage needs the `mock-s3` feature of databend-query")
 }

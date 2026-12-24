@@ -28,6 +28,7 @@ use super::join::HistogramStatOutput;
 use super::join::JoinConditionContribution;
 use super::join::JoinSideStats;
 use super::join::JoinStats;
+use crate::ColumnSet;
 use crate::Symbol;
 use crate::optimizer::ir::Side;
 
@@ -210,9 +211,11 @@ impl JoinStats {
         &mut self,
         input_columns: &ColumnStatSet,
         side: Side,
+        columns: Option<&ColumnSet>,
     ) -> Result<ColumnStatSet> {
         input_columns
             .iter()
+            .filter(|(column, _)| columns.is_none_or(|columns| columns.contains(column)))
             .map(|(column, input_stat)| {
                 let stat = self.rebuild_column(*column, input_stat, side)?;
                 Ok((*column, stat))
