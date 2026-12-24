@@ -134,7 +134,7 @@ path without duplicating the file, add a directive comment anywhere in the test 
 
 ```
 # run-with-settings: enable_fixed_rows_sort=0
-# run-with-settings: enable_experimental_new_join=0, join_spilling_memory_ratio=0
+# run-with-settings: enable_selector_executor=0, force_join_data_spill=1
 ```
 
 Every directive line adds one extra pass over the whole file. The runner always executes the

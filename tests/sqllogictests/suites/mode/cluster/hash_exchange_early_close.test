@@ -13,9 +13,6 @@ set enforce_shuffle_join = 1
 statement ok
 set disable_join_reorder = 1
 
-statement ok
-set enable_experimental_new_join = 1
-
 # Keep unmatched probe rows flowing after the matching destination finishes.
 statement ok
 set enable_join_runtime_filter = 0
@@ -89,9 +86,6 @@ unset enforce_shuffle_join
 
 statement ok
 unset disable_join_reorder
-
-statement ok
-unset enable_experimental_new_join
 
 statement ok
 unset enable_join_runtime_filter

@@ -224,7 +224,7 @@ impl Binder {
         // CTE of this query created stays allowed, including where a later
         // producer of a legacy definition reads it by its generated name.
         if table_meta.is_temp()
-            && !self.definition_scope.is_session()
+            && self.definition_scope.is_stored_definition()
             && !self.ctx.is_m_cte_temp_table(&database, table_meta.name())
         {
             return Err(ErrorCode::TableEngineNotSupported(format!(

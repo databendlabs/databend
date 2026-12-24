@@ -24,6 +24,7 @@ use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_expression::Scalar;
+use databend_common_expression::hash_util::hash_by_method_for_bloom;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
@@ -33,7 +34,6 @@ use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::JoinRuntimeFilterPacket;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::RuntimeFilterPacket;
 use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::SerializableDomain;
-use crate::pipelines::processors::transforms::hash_join::util::hash_by_method_for_bloom;
 
 struct SingleFilterBuilder {
     id: usize,
@@ -244,10 +244,10 @@ impl RuntimeFilterLocalBuilder {
         Ok(())
     }
 
-    pub fn finish(self, spill_happened: bool) -> Result<JoinRuntimeFilterPacket> {
+    pub fn finish(self) -> Result<JoinRuntimeFilterPacket> {
         let total_rows = self.total_rows;
 
-        if spill_happened || self.disabled {
+        if self.disabled {
             return Ok(JoinRuntimeFilterPacket::disable_all(total_rows));
         }
 

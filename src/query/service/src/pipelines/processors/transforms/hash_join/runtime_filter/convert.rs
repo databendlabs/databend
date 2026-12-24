@@ -49,15 +49,6 @@ const RUNTIME_BLOOM_FILTER_FPP: f64 = 0.01;
 ///
 /// Each runtime filter (identified by packet.id) is built once and then applied to multiple scans.
 /// The probe_targets in RuntimeFilterDesc specify all (probe_key, scan_id) pairs where this filter should be applied.
-pub async fn build_runtime_filter_infos(
-    p: JoinRuntimeFilterPacket,
-    d: HashMap<usize, &RuntimeFilterDesc>,
-    s: u64,
-    t: usize,
-) -> Result<HashMap<usize, RuntimeFilterInfo>> {
-    build_runtime_filter_infos_with_exact(p, d, s, t, HashMap::new()).await
-}
-
 pub async fn build_runtime_filter_infos_with_exact(
     packet: JoinRuntimeFilterPacket,
     descs: HashMap<usize, &RuntimeFilterDesc>,
@@ -83,7 +74,7 @@ pub async fn build_runtime_filter_infos_with_exact(
                 && &t.exact.probe_exprs[0] == pk
         })
     };
-    if !packet.disable_all_due_to_spill && total_build_rows == 0 && packet.packets.is_none() {
+    if !packet.disabled && total_build_rows == 0 && packet.packets.is_none() {
         let mut range_descs: Vec<_> = descs
             .values()
             .copied()
@@ -336,6 +327,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
     use databend_common_catalog::sbbf::Sbbf;
     use databend_common_exception::Result;
     use databend_common_expression::ColumnBuilder;
@@ -364,11 +356,20 @@ mod tests {
     use super::build_bloom_filter;
     use super::build_inlist_filter;
     use super::build_min_max_filter;
-    use super::build_runtime_filter_infos;
+    use super::build_runtime_filter_infos_with_exact;
     use crate::pipelines::processors::transforms::hash_join::desc::RuntimeFilterDesc;
     use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::JoinRuntimeFilterPacket;
     use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::RuntimeFilterPacket;
     use crate::pipelines::processors::transforms::hash_join::runtime_filter::packet::SerializableDomain;
+
+    async fn build_runtime_filter_infos(
+        p: JoinRuntimeFilterPacket,
+        d: HashMap<usize, &RuntimeFilterDesc>,
+        s: u64,
+        t: usize,
+    ) -> Result<HashMap<usize, RuntimeFilterInfo>> {
+        build_runtime_filter_infos_with_exact(p, d, s, t, HashMap::new()).await
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_build_runtime_filter_infos_selectivity_threshold_only_disables_bloom() {

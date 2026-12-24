@@ -2071,7 +2071,7 @@ fn test_reserved_error() {
     let mut mint = Mint::new("tests/it/testdata");
     let file = &mut mint.new_goldenfile("reserved-error.txt").unwrap();
     let cases = &[r#"CREATE OR
-            REPLACE FUNCTION ai_list_files (data_stage STAGE_LOCATION, l INT) RETURNS TABLE (
+            REPLACE FUNCTION list_files (file_url VARCHAR, l INT) RETURNS TABLE (
             stage VARCHAR,
             relative_path VARCHAR,
             path VARCHAR,
@@ -2081,7 +2081,7 @@ fn test_reserved_error() {
             content_type VARCHAR,
             etag VARCHAR,
             truncated BOOLEAN
-           ) LANGUAGE python HANDLER='ai_list_files' address='https://api.bendml.com'"#];
+           ) LANGUAGE python HANDLER='list_files' address='https://example.com'"#];
 
     for case in cases {
         run_parser(file, statement_body, case);

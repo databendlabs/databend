@@ -69,15 +69,25 @@ impl Binder {
         let settings = self.ctx.get_settings();
         let default_nulls_first = settings.get_nulls_first();
 
+        // An integer is a position, also when a script variable reference resolves to one.
+        let position_of = |position, order: &OrderByExpr| match &order.expr {
+            Expr::Literal {
+                value: Literal::UInt64(index),
+                ..
+            } => Some(*index as usize),
+            Expr::ColumnRef { .. } => {
+                let (_, index) = clauses
+                    .arena()
+                    .position_literal(clauses.order_by(position))?;
+                Some(index as usize)
+            }
+            _ => None,
+        };
         let order_items = order_by
             .iter()
             .enumerate()
-            .filter_map(|(position, order)| match &order.expr {
-                Expr::Literal {
-                    value: Literal::UInt64(index),
-                    ..
-                } => {
-                    let index = *index as usize;
+            .filter_map(|(position, order)| match position_of(position, order) {
+                Some(index) => {
                     let projection_column = if index > 0
                         && let Some(projection_column) = select_info.column_at(index - 1)
                     {
@@ -98,7 +108,7 @@ impl Binder {
                             .unwrap_or_else(|| default_nulls_first(asc)),
                     }))
                 }
-                _ => {
+                None => {
                     let mut scalar_binder = ScalarBinder::new(
                         bind_context,
                         self.ctx.clone(),

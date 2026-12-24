@@ -16,6 +16,8 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::VirtualColumnLayout;
@@ -114,6 +116,9 @@ pub struct TransformSerializeBlock {
     recluster_merged_names: Vec<String>,
     /// Where the compaction output being written with merged inverted indexes goes.
     compact_target: Option<CompactIndexTarget>,
+    /// Rows a step before the serializers removed, which no block's log counts. The
+    /// serializers that share it report it once their input finishes.
+    upstream_deleted_rows: Option<Arc<AtomicU64>>,
 }
 
 impl TransformSerializeBlock {
@@ -370,7 +375,13 @@ impl TransformSerializeBlock {
             compact_target: None,
             pending_merge_hll: false,
             pending_logical_change: (0, 0),
+            upstream_deleted_rows: None,
         })
+    }
+
+    pub fn with_upstream_deleted_rows(mut self, rows: Option<Arc<AtomicU64>>) -> Self {
+        self.upstream_deleted_rows = rows;
+        self
     }
 
     pub fn into_processor(self) -> Result<ProcessorPtr> {
@@ -435,6 +446,14 @@ impl Processor for TransformSerializeBlock {
         }
 
         if self.input.is_finished() {
+            if let Some(rows) = &self.upstream_deleted_rows {
+                let rows = rows.swap(0, Ordering::Relaxed);
+                if rows > 0 {
+                    let data_block = Self::mutation_logs(MutationLogEntry::DoNothing, 0, rows);
+                    self.output.push_data(Ok(data_block));
+                    return Ok(Event::NeedConsume);
+                }
+            }
             self.output.finish();
             return Ok(Event::Finished);
         }
@@ -493,11 +512,17 @@ impl Processor for TransformSerializeBlock {
                 }
                 SerializeDataMeta::SerializeBlock(serialize_block) => {
                     if input_data.is_empty() {
-                        // delete a whole block, block level
-                        let data_block = Self::mutation_logs(
-                            MutationLogEntry::DeletedBlock {
+                        let entry = match self.kind {
+                            // A compact task writes to a new segment: one whose rows all
+                            // expired replaces no block.
+                            MutationKind::Compact => MutationLogEntry::DoNothing,
+                            // delete a whole block, block level
+                            _ => MutationLogEntry::DeletedBlock {
                                 index: serialize_block.index,
                             },
+                        };
+                        let data_block = Self::mutation_logs(
+                            entry,
                             serialize_block.logical_updated_rows,
                             serialize_block.logical_deleted_rows,
                         );
@@ -530,12 +555,13 @@ impl Processor for TransformSerializeBlock {
                 }
                 SerializeDataMeta::CompactExtras(compact_extras) => {
                     // compact extras
+                    let deleted_rows = compact_extras.deleted_rows;
                     let data_block = Self::mutation_logs(
                         MutationLogEntry::CompactExtras {
                             extras: compact_extras,
                         },
                         0,
-                        0,
+                        deleted_rows,
                     );
                     self.output.push_data(Ok(data_block));
                     Ok(Event::NeedConsume)

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::lock::LockTableOption;
@@ -28,7 +27,6 @@ use databend_common_expression::SendableDataBlockStream;
 use databend_common_expression::types::UInt64Type;
 use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::EmptySink;
-use databend_common_sql::ColumnEntry;
 use databend_common_sql::binder::MutationStrategy;
 use databend_common_sql::binder::MutationType;
 use databend_common_sql::executor::physical_plans::MutationKind;
@@ -289,22 +287,13 @@ async fn mutation_source_partitions(
         return Ok(Default::default());
     };
 
-    let (filters, filter_used_columns) = if !mutation.direct_filter.is_empty() {
-        let filters =
-            create_push_down_filters(&ctx.get_function_context()?, &mutation.direct_filter)?;
-        let metadata = mutation.metadata.read();
-        let filter_used_columns = mutation
-            .direct_filter
-            .iter()
-            .flat_map(|expr| expr.used_columns())
-            .filter(|symbol| !matches!(metadata.column(*symbol), ColumnEntry::InternalColumn(_)))
-            .map(|i| i.as_usize())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        (Some(filters), filter_used_columns)
+    let filters = if !mutation.direct_filter.is_empty() {
+        Some(create_push_down_filters(
+            &ctx.get_function_context()?,
+            &mutation.direct_filter,
+        )?)
     } else {
-        (None, vec![])
+        None
     };
 
     let (is_lazy, is_delete) = if mutation.mutation_type == MutationType::Delete {
@@ -318,13 +307,6 @@ async fn mutation_source_partitions(
         (false, false)
     };
     fuse_table
-        .mutation_read_partitions(
-            ctx,
-            table_snapshot,
-            filter_used_columns,
-            filters,
-            is_lazy,
-            is_delete,
-        )
+        .mutation_read_partitions(ctx, table_snapshot, filters, is_lazy, is_delete)
         .await
 }

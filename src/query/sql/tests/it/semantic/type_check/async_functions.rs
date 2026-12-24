@@ -45,6 +45,36 @@ async fn test_type_check_async_functions() -> Result<()> {
             setup_sqls: &[],
             sql: "nextval(db.seq)",
         },
+        SqlTestCase {
+            name: "get_presigned_url_bare_stage",
+            description: "get_presigned_url should accept bare @stage syntax and resolve stage info.",
+            setup_sqls: &[],
+            sql: "get_presigned_url(@stage, 'dir/file.xlsx')",
+        },
+        SqlTestCase {
+            name: "get_presigned_url_with_expire",
+            description: "get_presigned_url should accept quoted @stage and an expiration duration in seconds.",
+            setup_sqls: &[],
+            sql: "get_presigned_url('@stage', 'dir/file.xlsx', 600)",
+        },
+        SqlTestCase {
+            name: "get_presigned_url_rejects_invalid_arity",
+            description: "get_presigned_url should require two or three arguments.",
+            setup_sqls: &[],
+            sql: "get_presigned_url('@stage')",
+        },
+        SqlTestCase {
+            name: "get_presigned_url_rejects_non_positive_expire",
+            description: "get_presigned_url should reject zero or negative constant expiration.",
+            setup_sqls: &[],
+            sql: "get_presigned_url(@stage, 'file.xlsx', 0)",
+        },
+        SqlTestCase {
+            name: "get_presigned_url_rejects_stage_subpath",
+            description: "get_presigned_url stage argument must be a stage name without a subpath.",
+            setup_sqls: &[],
+            sql: "get_presigned_url(@stage/sub, 'file.xlsx')",
+        },
     ];
 
     run_type_check_cases("async_functions.txt", &cases).await

@@ -26,6 +26,7 @@ extern crate core;
 mod aggregate;
 mod aggregate_group_keys;
 mod arrow;
+mod arrow_conversion;
 mod block;
 mod block_thresholds;
 mod block_vec;
@@ -48,6 +49,7 @@ mod kernel;
 mod meta_scalar;
 mod nullable_input;
 
+mod reset_null_values;
 mod scalar_hash;
 mod schema;
 mod serde;

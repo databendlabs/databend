@@ -155,9 +155,6 @@ unset bloom_runtime_filter_threshold;
 statement ok
 set force_join_data_spill = 1;
 
-statement ok
-set join_spilling_buffer_threshold_per_proc_mb = 1;
-
 query TII rowsort
 select * from rf_dist_results;
 ----
@@ -298,9 +295,6 @@ unset enforce_broadcast_join;
 
 statement ok
 unset force_join_data_spill;
-
-statement ok
-unset join_spilling_buffer_threshold_per_proc_mb;
 
 statement ok
 drop view rf_dist_results;

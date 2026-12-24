@@ -173,7 +173,6 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         snapshot: Arc<TableSnapshot>,
-        col_indices: Vec<FieldIndex>,
         filters: Option<Filters>,
         is_lazy: bool,
         is_delete: bool,
@@ -195,23 +194,20 @@ impl FuseTable {
                 Partitions::create(PartitionsShuffleKind::Mod, segments),
             ))
         } else {
-            let projection = Projection::Columns(col_indices.clone());
             let prune_ctx = MutationBlockPruningContext {
                 segment_locations: create_segment_location_vector(snapshot.segments.clone(), None),
                 block_count: Some(snapshot.summary.block_count as usize),
             };
-            self.do_mutation_block_pruning(ctx, filters, projection, prune_ctx, is_delete)
+            self.do_mutation_block_pruning(ctx, filters, prune_ctx, is_delete)
                 .await
         }
     }
 
     #[async_backtrace::framed]
-    #[allow(clippy::too_many_arguments)]
     pub async fn do_mutation_block_pruning(
         &self,
         ctx: Arc<dyn TableContext>,
         filters: Option<Filters>,
-        projection: Projection,
         prune_ctx: MutationBlockPruningContext,
         is_delete: bool,
     ) -> Result<(PartStatistics, Partitions)> {
@@ -219,7 +215,7 @@ impl FuseTable {
             segment_locations,
             block_count,
         } = prune_ctx;
-        let mut pruner = self.create_mutation_pruner(ctx.clone(), filters, projection)?;
+        let mut pruner = self.create_mutation_pruner(ctx.clone(), filters)?;
 
         let block_metas = if is_delete {
             pruner.delete_pruning(segment_locations).await?
@@ -304,10 +300,8 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         filters: Option<Filters>,
-        projection: Projection,
     ) -> Result<FusePruner> {
         let push_down = Some(PushDownInfo {
-            projection: Some(projection),
             filters: filters.clone(),
             ..PushDownInfo::default()
         });
@@ -366,10 +360,9 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         filters: Option<Filters>,
-        projection: Projection,
         segment_locations: Vec<SegmentLocation>,
     ) -> Result<(Pipeline, Receiver<Result<PartInfoPtr>>)> {
-        let pruner = self.create_mutation_pruner(ctx.clone(), filters, projection)?;
+        let pruner = self.create_mutation_pruner(ctx.clone(), filters)?;
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let max_io_requests = self.adjust_io_request(&ctx)?;
         let (part_info_tx, part_info_rx) = async_channel::bounded(max_io_requests);

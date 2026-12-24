@@ -11,6 +11,7 @@
   <p>
     <a href="https://app.databend.com/">Databend Cloud</a> ·
     <a href="#quick-start">Quick Start</a> ·
+    <a href="#use-cases">Use Cases</a> ·
     <a href="#benchmarks">Benchmarks</a> ·
     <a href="https://docs.databend.com/guides">Documentation</a> ·
     <a href="https://docs.databend.com/llms.txt">llms.txt</a> ·
@@ -39,6 +40,19 @@ Databend replaces separate OLAP, search, and ETL clusters with a single stateles
 | **[Security & SQL Auditability](https://docs.databend.com/guides/security)** | RBAC, clone-inherited column masking and row policies, OS-sandboxed Python UDFs with SQL egress rules, and `system_history` audit logs. |
 
 ![Databend Architecture](https://github.com/user-attachments/assets/288dea8d-0243-4c45-8d18-d4d402b08075)
+
+## Use Cases
+
+Production workloads running on Databend ([All Use Cases →](https://www.databend.com/use-cases/)):
+
+| Workload | Scale & Pattern |
+| :--- | :--- |
+| **[Agent Traces & AI](https://www.databend.com/solutions/agent-trace/)** | **TB/hour** ingest · **10B+ events/day** for model evals |
+| **[Real-Time Analytics](https://www.databend.com/solutions/real-time-analytics/)** | **100B+ rows/month** via built-in `Stream` + `Task` |
+| **[Observability](https://www.databend.com/solutions/observability/)** | **100K+ rows/s** logs & traces with SQL + BM25 search |
+| **[Data Warehousing](https://www.databend.com/solutions/data-warehousing/)** | **Multi-PB** lakehouse tables over Parquet & Iceberg |
+
+**Industries**: [Gaming](https://www.databend.com/solutions/gaming/) · [Cybersecurity](https://www.databend.com/solutions/cybersecurity/) · [Financial Services](https://www.databend.com/solutions/banking/) · [Crypto & Web3](https://www.databend.com/solutions/crypto/) · [E-Commerce](https://www.databend.com/solutions/e-commerce/)
 
 ## Benchmarks
 

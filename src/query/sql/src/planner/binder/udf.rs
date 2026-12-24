@@ -199,11 +199,6 @@ impl Binder {
                 match arg_types {
                     UDFArgs::Types(types) => {
                         for arg_type in types {
-                            if matches!(arg_type, TypeName::StageLocation) {
-                                return Err(ErrorCode::InvalidArgument(
-                                    "StageLocation must have a corresponding variable name",
-                                ));
-                            }
                             arg_datatypes.push(resolve_type_name_udf(arg_type)?);
                         }
                     }

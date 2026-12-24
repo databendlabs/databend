@@ -879,10 +879,6 @@ async fn test_distributed_mutation_row_id_shuffle_locality() -> Result<()> {
             ctx.get_settings()
                 .set_setting("enforce_shuffle_join".to_string(), "1".to_string())?;
         }
-        if case.name == "mixed_merge_outer_right_join" {
-            ctx.get_settings()
-                .set_setting("enable_experimental_new_join".to_string(), "1".to_string())?;
-        }
         for (setup, rows) in [(TARGET, case.target_rows), (SOURCE, case.source_rows)] {
             ctx.register_table_sql_with_stats(
                 setup,

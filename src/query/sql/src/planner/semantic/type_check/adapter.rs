@@ -236,7 +236,7 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
         Ok(())
     }
 
-    fn resolve_read_file_stage_info(&self, span: Span, stage_name: &str) -> Result<StageInfo> {
+    fn resolve_stage_file_info(&self, span: Span, stage_name: &str) -> Result<StageInfo> {
         self.block_on(async move {
             let (stage_info, _) = StageResolver::from_table_context(
                 self.ctx.clone(),

@@ -14,7 +14,6 @@
 
 use std::io;
 use std::io::Write;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -292,27 +291,6 @@ impl SpillsBufferPool {
             sender,
         }));
         receiver
-    }
-
-    pub fn fetch_ranges(
-        &self,
-        op: Operator,
-        location: String,
-        fetch_ranges: Vec<Range<u64>>,
-        settings: ReadSettings,
-    ) -> Result<Vec<Bytes>> {
-        let response = BufferOperatorResp::pending();
-        let operator = BufferOperator::Fetch(FetchOperator {
-            span: Span::enter_with_local_parent("FetchOperator"),
-            op,
-            location,
-            response: response.clone(),
-            fetch_ranges,
-            settings,
-        });
-        self.operator(operator);
-
-        response.wait_and_take()
     }
 }
 
@@ -686,15 +664,6 @@ pub struct ReadBufferOperator {
     sender: async_channel::Sender<Result<Buffer>>,
 }
 
-pub struct FetchOperator {
-    span: Span,
-    location: String,
-    op: Operator,
-    fetch_ranges: Vec<Range<u64>>,
-    settings: ReadSettings,
-    response: Arc<BufferOperatorResp<Result<Vec<Bytes>>>>,
-}
-
 pub struct BufferWriterTaskOperator {
     span: Span,
     writer: Writer,
@@ -753,7 +722,6 @@ impl<T> BufferOperatorResp<T> {
 pub enum BufferOperator {
     WriterTask(BufferWriterTaskOperator),
     CreateWriter(CreateWriterOperator),
-    Fetch(FetchOperator),
     ReadBuffer(ReadBufferOperator),
     ReaderTask(ReaderTaskOperator),
 }
@@ -763,7 +731,6 @@ impl BufferOperator {
         match self {
             BufferOperator::WriterTask(op) => &op.span,
             BufferOperator::CreateWriter(op) => &op.span,
-            BufferOperator::Fetch(op) => &op.span,
             BufferOperator::ReadBuffer(op) => &op.span,
             BufferOperator::ReaderTask(op) => &op.span,
         }
@@ -802,15 +769,6 @@ impl Background {
                             let result = op.op.read(&op.path).await.map_err(ErrorCode::from);
                             let _ = op.sender.send(result).await;
                         }
-                    }),
-                );
-            }
-            BufferOperator::Fetch(op) => {
-                spawn(
-                    async_backtrace::location!(String::from("fetch_task")).frame(async move {
-                        let res =
-                            get_ranges(&op.fetch_ranges, &op.settings, &op.location, &op.op).await;
-                        op.response.done(res.map(|(chunks, _)| chunks));
                     }),
                 );
             }

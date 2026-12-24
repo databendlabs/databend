@@ -175,7 +175,7 @@ impl<'a> SelectClauseExprs<'a> {
         name_resolution_ctx: &NameResolutionContext,
         udaf_scripts: &HashSet<String>,
         grouped: bool,
-    ) {
+    ) -> Result<()> {
         let Self {
             arena,
             items,
@@ -227,6 +227,7 @@ impl<'a> SelectClauseExprs<'a> {
                     arena.resolve_names(*root, &scope(ExprContext::GroupClaue, group_by_aliases));
                 }
             }
+            group.resolve_positions(arena, items.len())?;
         }
         for (root, context) in having
             .iter()
@@ -244,6 +245,7 @@ impl<'a> SelectClauseExprs<'a> {
         {
             arena.resolve_names(root, &scope(context, all));
         }
+        Ok(())
     }
 
     /// The expression roots of the SELECT items.
@@ -415,8 +417,15 @@ impl Binder {
                         aliased_positions.push(position);
                     }
                     let root = clauses.arena.lower_ast_expr(expr)?;
+                    let named = clauses
+                        .arena
+                        .with_script_values(expr, &input_context.definition_scope)?;
                     clauses.items.push(SelectItemExpr {
-                        alias: select_item_name(expr, alias, &self.name_resolution_ctx),
+                        alias: select_item_name(
+                            named.as_ref().unwrap_or(expr),
+                            alias,
+                            &self.name_resolution_ctx,
+                        ),
                         source: SelectItemSource::Expr { expr, root },
                         target: target_position,
                     });
@@ -517,14 +526,14 @@ impl Binder {
         clauses: &mut SelectClauseExprs<'_>,
         udaf_names: &HashSet<String>,
         grouped: bool,
-    ) {
+    ) -> Result<()> {
         let udaf_scripts = Self::udaf_scripts(input_context, udaf_names);
         clauses.resolve_names(
             input_context,
             &self.name_resolution_ctx,
             &udaf_scripts,
             grouped,
-        );
+        )
     }
 
     /// The names in `udaf_names` of UDAF scripts, loaded into the UDF cache of

@@ -98,6 +98,7 @@ pub use default_expr::DefaultExprBinder;
 pub use default_expr::is_session_independent_default;
 pub use definition_scope::CteResolution;
 pub use definition_scope::DefinitionScope;
+pub use definition_scope::ScriptVarRef;
 pub use explain::ExplainConfig;
 pub use file_format::parse_file_format;
 pub use file_format::resolve_file_format;

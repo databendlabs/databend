@@ -1,8 +1,7 @@
 # run-with-settings: force_join_data_spill=1
 # run-with-settings: max_threads=4, max_block_size=2
 
-# The NULL marks of mark joins, which the legacy hash join gets wrong in some
-# cases (so this file does not run with enable_experimental_new_join=0):
+# The NULL marks of mark joins:
 # - IN or ANY over an empty subquery is false, even for a NULL value;
 # - a NULL condition of a pair makes the row NULL unless another pair is true,
 #   whichever side the subquery is built on.

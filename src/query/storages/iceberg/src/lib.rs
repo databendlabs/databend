@@ -28,6 +28,7 @@ mod parquet_schema;
 mod partition;
 mod predicate;
 mod statistics;
+mod storage_policy;
 pub mod table;
 
 pub use append::IcebergCommitSink;

@@ -18,6 +18,7 @@ pub(crate) mod fmt;
 mod iterator;
 mod view;
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -381,6 +382,101 @@ impl<T: ViewType + ?Sized> BinaryViewColumnGeneric<T> {
             unsafe { mutable.push_view_unchecked(*view, buffers) }
         }
         mutable.freeze()
+    }
+
+    /// Garbage collect with dict compressed
+    pub fn gc_with_dict(&self, validity: Option<Bitmap>) -> Self {
+        if self.buffers.is_empty() {
+            return self.clone();
+        }
+        let mut map = HashMap::new();
+        let mut mutable = BinaryViewColumnBuilder::with_capacity(self.len());
+        let buffers = self.buffers.as_ref();
+
+        for (idx, (val, view)) in self.iter().zip(self.views.iter()).enumerate() {
+            // if it's null
+            if validity.as_ref().map(|v| !v.get_bit(idx)).unwrap_or(false) {
+                let default_v = View::new_inline(&[]);
+                mutable.views.push(default_v);
+                continue;
+            }
+
+            // did not care about buffer for small values
+            if view.length <= View::MAX_INLINE_SIZE {
+                mutable.total_bytes_len += view.length as usize;
+                mutable.views.push(*view);
+                continue;
+            }
+
+            match map.entry(val.to_bytes()) {
+                std::collections::hash_map::Entry::Occupied(v) => {
+                    unsafe { mutable.push_duplicated_view_unchecked(*v.get()) };
+                }
+                std::collections::hash_map::Entry::Vacant(vacant_entry) => {
+                    unsafe { mutable.push_view_unchecked(*view, buffers) };
+                    let last_view = mutable.views.last().unwrap();
+                    vacant_entry.insert(*last_view);
+                }
+            }
+        }
+        mutable.freeze()
+    }
+
+    /// Garbage collect when the data buffers hold bytes that no view references. Unlike
+    /// [`Self::maybe_gc`], there is no size threshold, and views that reference the same bytes
+    /// are counted once, and keep sharing them.
+    pub fn gc_unreferenced(self) -> Self {
+        // Inlined values reference no buffer.
+        let ranges = || {
+            self.views
+                .iter()
+                .filter(|view| view.length > View::MAX_INLINE_SIZE)
+                .map(|view| {
+                    let start = view.offset as u64;
+                    (view.buffer_idx, start, start + view.length as u64)
+                })
+        };
+
+        // Views in buffer order that do not overlap, as a builder or a filter leaves them, each
+        // reference their own bytes.
+        let mut ordered = true;
+        let mut referenced = 0;
+        let mut end = (0, 0);
+        for (buffer, start, stop) in ranges() {
+            ordered &= (buffer, start) >= end;
+            end = (buffer, stop);
+            referenced += stop - start;
+        }
+        let total = self.total_buffer_len() as u64;
+        if ordered {
+            return if total > referenced { self.gc() } else { self };
+        }
+
+        // Views out of order, as a take or a dictionary leaves them, may repeat or overlap:
+        // count the bytes they cover once.
+        let mut ranges = ranges().collect::<Vec<_>>();
+        ranges.sort_unstable();
+        let mut covered = 0;
+        let mut end = (0, 0);
+        for (buffer, start, stop) in ranges {
+            let start = if buffer == end.0 {
+                start.max(end.1)
+            } else {
+                start
+            };
+            if stop > start {
+                covered += stop - start;
+                end = (buffer, stop);
+            }
+        }
+        if total <= covered {
+            self
+        } else if referenced > covered {
+            // Keeps one copy of a value that several rows reference.
+            self.gc_with_dict(None)
+        } else {
+            self.gc()
+        }
     }
 
     pub fn is_sliced(&self) -> bool {

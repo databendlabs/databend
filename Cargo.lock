@@ -4130,6 +4130,7 @@ dependencies = [
  "arrow-schema",
  "async-backtrace",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "databend-common-ast",
  "databend-common-base",
@@ -4163,6 +4164,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "typetag",
+ "url",
  "uuid",
 ]
 
@@ -4227,6 +4229,7 @@ dependencies = [
  "databend-common-meta-app",
  "databend-common-pipeline",
  "databend-common-pipeline-transforms",
+ "databend-common-storage",
  "databend-common-users",
  "databend-meta-client 260205.13.7",
  "databend-storages-common-table-meta",
@@ -4239,6 +4242,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "typetag",
+ "url",
 ]
 
 [[package]]
@@ -7938,7 +7942,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.8.0"
-source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#15aee17e565d16da842f4ba636e5b1cba3def662"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -7993,7 +7997,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-glue"
 version = "0.8.0"
-source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#15aee17e565d16da842f4ba636e5b1cba3def662"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8009,7 +8013,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-hms"
 version = "0.8.0"
-source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#15aee17e565d16da842f4ba636e5b1cba3def662"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8031,7 +8035,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.8.0"
-source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#15aee17e565d16da842f4ba636e5b1cba3def662"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "async-trait",
  "chrono",
@@ -8051,7 +8055,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-s3tables"
 version = "0.8.0"
-source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#15aee17e565d16da842f4ba636e5b1cba3def662"
+source = "git+https://github.com/databendlabs/iceberg-rust?branch=dev#3d7e4b1873c0799b0b119baa54efb76932e18970"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8606,8 +8610,7 @@ dependencies = [
 [[package]]
 name = "jsonb"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67a0bcfcd844ffabd0e9e7b49d07f0b6259afe139c417da6e6a33843662d8e74"
+source = "git+https://github.com/databendlabs/jsonb?rev=d1bbf33#d1bbf33e5bd570ccd8da6cbdd83097178c8a116d"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -8615,6 +8618,7 @@ dependencies = [
  "itoa",
  "jaq-json",
  "jiff",
+ "memchr",
  "nom 8.0.0",
  "num-traits",
  "ordered-float 5.1.0",
