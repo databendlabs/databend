@@ -22,3 +22,4 @@ mod executor;
 pub use executor::Client;
 pub use executor::Executor;
 pub use executor::ReturnValue;
+pub use executor::ScriptVarValue;

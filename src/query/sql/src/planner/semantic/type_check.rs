@@ -143,6 +143,11 @@ pub struct CoreExprArena<'a> {
     pub(super) aggregate_function_registry: &'static AggregateRegistry,
     /// How identifiers are normalized, for the parameters of lambdas.
     name_resolution_ctx: NameResolutionContext,
+    /// LIKE and bracket access calls on script variable references, see
+    /// `CoreExprArena::lower_script_values`.
+    script_var_ref_calls: Vec<CoreExprId>,
+    // Keyed by the original AST column's address, not its span.
+    script_var_values: HashMap<usize, Result<&'a Expr>>,
 }
 
 enum CoreExpr<'a> {

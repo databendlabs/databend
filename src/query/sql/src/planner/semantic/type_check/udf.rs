@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -87,6 +88,7 @@ use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
 use crate::BindContext;
 use crate::ColumnBindingBuilder;
+use crate::DefinitionScope;
 use crate::Metadata;
 use crate::NameResolutionContext;
 use crate::Symbol;
@@ -801,7 +803,7 @@ where A: super::TypeCheckAdapter
             return Err(aggregate_in_definition(kind).set_span(span));
         }
         if let Some(body) = aggregating_body {
-            return self.resolve_aggregating_sql_udf(span, udf, body, ast_args);
+            return self.resolve_aggregating_sql_udf(span, udf, body, arena, ast_args);
         }
 
         let is_udaf = matches!(&udf.definition, UDFDefinition::UDAFScript(_));
@@ -893,6 +895,7 @@ where A: super::TypeCheckAdapter
         span: Span,
         udf: UserDefinedFunction,
         body: Expr,
+        arena: &CoreExprArena<'_>,
         args: &[Expr],
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         let (parameters, return_type): (Vec<(String, Option<TypeName>)>, _) = match &udf.definition
@@ -929,18 +932,19 @@ where A: super::TypeCheckAdapter
             .into_iter()
             .zip(args)
             .map(|((name, target_type), arg)| {
+                let arg = arena.substitute_script_var_refs(arg)?;
                 let arg = match target_type {
                     Some(target_type) => Expr::Cast {
                         span: arg.span(),
-                        expr: Box::new(arg.clone()),
+                        expr: Box::new(arg),
                         target_type,
                         pg_style: false,
                     },
-                    None => arg.clone(),
+                    None => arg,
                 };
-                (name, arg)
+                Ok((name, arg))
             })
-            .collect::<HashMap<_, _>>();
+            .collect::<Result<HashMap<_, _>>>()?;
         let mut expr = body;
         expr.walk_mut(&mut SqlUdfParameterSubstitution {
             arguments: &arguments,
@@ -1655,6 +1659,99 @@ impl SqlUdfParameterSubstitution<'_> {
         }
         func.lambda = lambda;
         result
+    }
+}
+
+impl CoreExprArena<'_> {
+    fn substitute_script_var_refs(&self, arg: &Expr) -> Result<Expr> {
+        if self.script_var_values.is_empty() {
+            return Ok(arg.clone());
+        }
+        substitute_column_refs(arg, &|column| {
+            let value = self
+                .script_var_values
+                .get(&std::ptr::from_ref(column).addr());
+            value.cloned().transpose()
+        })
+    }
+
+    /// `expr` with the script variable references it lowers to column references
+    /// read as their values, as `:var` is written, if it has any. An object name,
+    /// e.g. of a sequence, is no reference.
+    pub(crate) fn with_script_values(
+        &self,
+        expr: &Expr,
+        scope: &DefinitionScope,
+    ) -> Result<Option<Expr>> {
+        if !scope.has_script_var_refs() {
+            return Ok(None);
+        }
+        let value = |column: &ColumnRef| match column {
+            ColumnRef {
+                database: None,
+                table,
+                column: ColumnID::Name(ident),
+            } => Ok(scope
+                .script_var_ref(table.as_ref(), ident)
+                .filter(|_| self.lowers_column_ref(column))),
+            _ => Ok(None),
+        };
+        substitute_column_refs(expr, &value).map(Some)
+    }
+
+    fn lowers_column_ref(&self, column: &ColumnRef) -> bool {
+        self.nodes.iter().any(|node| {
+            matches!(node, CoreExpr::ColumnRef { column: lowered, .. } if std::ptr::eq(*lowered, column))
+        })
+    }
+}
+
+/// `expr` with each column reference replaced by its value from `value`, if any.
+fn substitute_column_refs<'a>(
+    expr: &Expr,
+    value: &dyn Fn(&ColumnRef) -> Result<Option<&'a Expr>>,
+) -> Result<Expr> {
+    let mut result = expr.clone();
+    let mut substitutions = ScriptVarSubstitutions {
+        value,
+        replacements: VecDeque::new(),
+    };
+    expr.walk(&mut substitutions)?;
+    result.walk_mut(&mut substitutions)?;
+    debug_assert!(substitutions.replacements.is_empty());
+    Ok(result)
+}
+
+// Collect by AST identity before cloning; apply in the same traversal order.
+struct ScriptVarSubstitutions<'a, 'v> {
+    value: &'v dyn Fn(&ColumnRef) -> Result<Option<&'a Expr>>,
+    replacements: VecDeque<Option<&'a Expr>>,
+}
+
+impl AstVisitor for ScriptVarSubstitutions<'_, '_> {
+    type Error = ErrorCode;
+    type Break = ();
+
+    fn visit_expr(&mut self, expr: &Expr) -> Result<VisitControl> {
+        if let Expr::ColumnRef { column, .. } = expr {
+            self.replacements.push_back((self.value)(column)?);
+        }
+        Ok(VisitControl::Continue)
+    }
+}
+
+impl AstVisitorMut for ScriptVarSubstitutions<'_, '_> {
+    type Error = ErrorCode;
+    type Break = ();
+
+    fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
+        if matches!(expr, Expr::ColumnRef { .. }) {
+            if let Some(value) = self.replacements.pop_front().unwrap() {
+                *expr = value.clone();
+            }
+            return Ok(VisitControl::SkipChildren);
+        }
+        Ok(VisitControl::Continue)
     }
 }
 

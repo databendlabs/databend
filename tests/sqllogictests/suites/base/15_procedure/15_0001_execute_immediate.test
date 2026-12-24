@@ -296,7 +296,8 @@ $$;
 ----
 1
 
-query error `id` is ambiguous in a subquery
+# A bare name SQL resolves nothing by reads the script variable.
+query I
 EXECUTE IMMEDIATE $$
 BEGIN
     LET id := 1;
@@ -304,6 +305,8 @@ BEGIN
     RETURN y;
 END;
 $$;
+----
+1
 
 query error `number` is ambiguous in a subquery
 EXECUTE IMMEDIATE $$
@@ -324,6 +327,816 @@ END;
 $$;
 ----
 2
+
+# So does `r.col` of a row variable.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET rs RESULTSET := SELECT number + 1 AS n FROM numbers(3);
+    LET total := 0;
+    FOR r IN rs DO
+        LET c := (SELECT count(*) FROM numbers(10) AS t WHERE t.number < r.n);
+        total := total + c;
+    END FOR;
+    RETURN total;
+END;
+$$;
+----
+6
+
+query error `k` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 2;
+    LET y := (SELECT number AS k FROM numbers(3) ORDER BY k LIMIT 1);
+    RETURN y;
+END;
+$$;
+
+query error `x` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 2;
+    LET y := (SELECT array_transform([1, 2], x -> x + 1));
+    RETURN y;
+END;
+$$;
+
+# A variable in a grouping key is the key a SELECT item writes the same way.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET m := 3;
+    LET y := (SELECT count(*) FROM (SELECT number % m AS g, count(*) FROM numbers(10) GROUP BY number % m));
+    RETURN y;
+END;
+$$;
+----
+3
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET m := 4;
+    LET y := (SELECT count(DISTINCT number % m) FROM numbers(10));
+    RETURN y;
+END;
+$$;
+----
+4
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 3;
+    LET y := (SELECT count(*) FROM numbers(n));
+    RETURN y;
+END;
+$$;
+----
+3
+
+# UNPIVOT columns are not script variable references.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET a := 100;
+    LET y := (SELECT sum(v) FROM (SELECT 1 AS a, 2 AS b) UNPIVOT(v FOR k IN (a, b))) + (SELECT a);
+    RETURN y;
+END;
+$$;
+----
+103
+
+# Nor is a PIVOT column.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 100;
+    LET y := (SELECT count(*) FROM (SELECT 1 AS id, 'a' AS k, 1 AS v UNION ALL SELECT 1, 'b', 2) PIVOT(sum(v) FOR k IN ('a', 'b'))) + (SELECT k);
+    RETURN y;
+END;
+$$;
+----
+101
+
+# PIVOT values read script variables.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET p := 'a';
+    LET y := (SELECT count(*) FROM (SELECT 1 AS id, 'a' AS k, 2 AS v) PIVOT(sum(v) FOR k IN (p)));
+    RETURN y;
+END;
+$$;
+----
+1
+
+# Bracket keys and LIKE patterns match GROUP BY as literals do.
+statement ok
+CREATE OR REPLACE TABLE t_script_group_key(a ARRAY(INT));
+
+statement ok
+INSERT INTO t_script_group_key VALUES ([10, 20]);
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT a[k] FROM t_script_group_key GROUP BY a[1]);
+    RETURN y;
+END;
+$$;
+----
+10
+
+
+statement ok
+CREATE OR REPLACE TABLE t_script_like(s STRING);
+
+statement ok
+INSERT INTO t_script_like VALUES ('abc');
+
+query B
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET p := 'a%';
+    LET y := (SELECT s LIKE p FROM t_script_like GROUP BY s LIKE 'a%');
+    RETURN y;
+END;
+$$;
+----
+1
+
+query B
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET p := 'a%';
+    LET y := (SELECT s LIKE p ESCAPE '!' FROM t_script_like GROUP BY s LIKE 'a%' ESCAPE '!');
+    RETURN y;
+END;
+$$;
+----
+1
+
+statement ok
+DROP TABLE t_script_like;
+
+statement ok
+CREATE OR REPLACE TABLE t_script_decimal(s STRING);
+
+statement ok
+INSERT INTO t_script_decimal VALUES ('1.23');
+
+query R
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET p := 10;
+    LET y := (SELECT to_decimal(p, 2)(s) FROM t_script_decimal GROUP BY to_decimal(10, 2)(s));
+    RETURN y;
+END;
+$$;
+----
+1.23
+
+statement ok
+DROP TABLE t_script_decimal;
+
+statement ok
+DROP TABLE t_script_group_key;
+
+# ORDER BY of a set operation.
+query error can only order by column
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 1;
+    LET y := (SELECT count(*) FROM (SELECT number FROM numbers(3) UNION ALL SELECT number FROM numbers(2) ORDER BY n));
+    RETURN y;
+END;
+$$;
+
+# The lambda of COLUMNS(...).
+query error `c` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET c := 'b';
+    LET y := (SELECT COLUMNS(c -> c = 'a') FROM (SELECT 7 AS a, 9 AS b));
+    RETURN y;
+END;
+$$;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 'b';
+    LET y := (SELECT COLUMNS(c -> c = x) FROM (SELECT 7 AS a, 9 AS b));
+    RETURN y;
+END;
+$$;
+----
+9
+
+# An integer in ORDER BY or GROUP BY is a position.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT number FROM numbers(3) ORDER BY k DESC LIMIT 1);
+    RETURN y;
+END;
+$$;
+----
+2
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT count(*) FROM (SELECT number % 2 AS a, count(*) FROM numbers(4) GROUP BY k));
+    RETURN y;
+END;
+$$;
+----
+2
+
+query error ORDER BY position 5 is not in select list
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 5;
+    LET y := (SELECT number FROM numbers(3) ORDER BY k LIMIT 1);
+    RETURN y;
+END;
+$$;
+
+query error GROUP BY position 5 is not in select list
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 5;
+    LET y := (SELECT count(*) FROM (SELECT number % 2 AS a, count(*) FROM numbers(4) GROUP BY k));
+    RETURN y;
+END;
+$$;
+
+# `+5` and `+k` are no positions.
+query I
+SELECT count(*) FROM (SELECT number FROM numbers(3) ORDER BY +5)
+----
+3
+
+query I
+SELECT count(*) FROM numbers(3) GROUP BY +0
+----
+3
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 5;
+    LET y := (SELECT count(*) FROM (SELECT number FROM numbers(3) ORDER BY +k));
+    RETURN y;
+END;
+$$;
+----
+3
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 0;
+    LET y := (SELECT count(*) FROM (SELECT count(*) FROM numbers(3) GROUP BY +k));
+    RETURN y;
+END;
+$$;
+----
+1
+
+# A materialized CTE column of the same name stays ambiguous.
+statement ok
+CREATE OR REPLACE TABLE t_script_variant(v VARIANT);
+
+statement ok
+INSERT INTO t_script_variant SELECT parse_json('{"message": {"a": 1}}');
+
+query error `message` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET message := 'x';
+    LET y := (WITH c AS (SELECT v['message'] AS message FROM t_script_variant) SELECT message['a'] FROM c WHERE EXISTS (SELECT 1 FROM c));
+    RETURN y;
+END;
+$$;
+
+statement ok
+DROP TABLE t_script_variant;
+
+# The body of a SQL UDF is no script text; its arguments are.
+statement ok
+CREATE OR REPLACE FUNCTION f_script_names AS (a) -> sum(a) + array_transform([1], x -> x + 1)[1];
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_names(number) FROM numbers(3)) + (SELECT x);
+    RETURN y;
+END;
+$$;
+----
+105
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 10;
+    LET y := (SELECT f_script_names(number + n) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+35
+
+statement ok
+DROP FUNCTION f_script_names;
+
+statement ok
+CREATE OR REPLACE FUNCTION f_script_capture AS (a) -> sum(array_sum(array_transform([1, 2], x -> a + x)));
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_capture(x) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+609
+
+query error `x` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_capture(x) FROM (SELECT number AS x FROM numbers(3)));
+    RETURN y;
+END;
+$$;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_capture(array_sum(array_transform([1], z -> x + z))) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+615
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT total FROM (SELECT 0 AS x, f_script_capture(array_sum(array_transform([1], z -> x + z))) AS total FROM numbers(3)));
+    RETURN y;
+END;
+$$;
+----
+615
+
+query error `x` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT total FROM (SELECT 0 AS x, f_script_capture(x) AS total FROM numbers(3)));
+    RETURN y;
+END;
+$$;
+
+statement ok
+DROP FUNCTION f_script_capture;
+
+# UDF arguments read script variables at the call site.
+statement ok
+CREATE OR REPLACE FUNCTION f_script_subquery AS (a) -> sum(a) + (SELECT a FROM (SELECT 1 AS x));
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_subquery(x) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+400
+
+statement ok
+CREATE OR REPLACE FUNCTION f_script_subquery_arg AS (a) -> sum(1) + (SELECT a FROM (SELECT 1 AS x));
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT f_script_subquery_arg((SELECT x)) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+103
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT total FROM (SELECT 0 AS x, f_script_subquery_arg((SELECT x)) AS total FROM numbers(3)));
+    RETURN y;
+END;
+$$;
+----
+103
+
+query error `x` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 7;
+    LET y := (SELECT f_script_subquery_arg((SELECT x WHERE x = 7)) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+
+statement ok
+DROP FUNCTION f_script_subquery_arg;
+
+statement ok
+DROP FUNCTION f_script_subquery;
+
+statement ok
+CREATE OR REPLACE FUNCTION f_script_having AS (a) -> sum(1) + a;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT count(*) AS x FROM numbers(3) HAVING f_script_having(sum(x)) = 303);
+    RETURN y;
+END;
+$$;
+----
+3
+
+statement ok
+DROP FUNCTION f_script_having;
+
+statement ok
+CREATE OR REPLACE FUNCTION f_script_sum AS (a) -> sum(a);
+
+statement ok
+CREATE OR REPLACE SEQUENCE s_script_names;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET s_script_names := 10;
+    LET y := (SELECT f_script_sum(nextval(s_script_names)) FROM numbers(3));
+    RETURN y;
+END;
+$$;
+----
+6
+
+query B
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET s_script_names := 10;
+    LET y := (SELECT a."nextval(s_script_names)" > 0 FROM (SELECT nextval(s_script_names)) a);
+    RETURN y;
+END;
+$$;
+----
+1
+
+statement ok
+DROP SEQUENCE s_script_names;
+
+statement ok
+DROP FUNCTION f_script_sum;
+
+# A bracket key on a tuple.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT (10, 20)[k]);
+    RETURN y;
+END;
+$$;
+----
+10
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT [(10, 20)][k][k]);
+    RETURN y;
+END;
+$$;
+----
+10
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET k := 1;
+    LET y := (SELECT [(10, 20)][number + 1][k] FROM numbers(1));
+    RETURN y;
+END;
+$$;
+----
+10
+
+# Internal column names.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET _row_id := 7;
+    LET y := (SELECT _row_id);
+    RETURN y;
+END;
+$$;
+----
+7
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET rs RESULTSET := SELECT 7 AS _row_id;
+    FOR r IN rs DO
+        RETURN (SELECT r._row_id);
+    END FOR;
+END;
+$$;
+----
+7
+
+statement ok
+CREATE OR REPLACE TABLE t_script_rowid_1(a INT);
+
+statement ok
+CREATE OR REPLACE TABLE t_script_rowid_2(b INT);
+
+statement ok
+INSERT INTO t_script_rowid_1 VALUES (1);
+
+statement ok
+INSERT INTO t_script_rowid_2 VALUES (2);
+
+statement error The table of the internal column `_row_id` is ambiguous
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET _row_id := 7;
+    LET y := (SELECT _row_id FROM t_script_rowid_1 CROSS JOIN t_script_rowid_2 LIMIT 1);
+    RETURN y;
+END;
+$$;
+
+statement ok
+DROP TABLE t_script_rowid_1;
+
+statement ok
+DROP TABLE t_script_rowid_2;
+
+statement error `_row_id` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET _row_id := 7;
+    LET y := (SELECT 5 AS _row_id WHERE _row_id = 7);
+    RETURN y;
+END;
+$$;
+
+statement error `_row_id` is ambiguous in a subquery
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET _row_id := 7;
+    LET y := (SELECT (SELECT _row_id) FROM (SELECT 5 AS _row_id) AS t);
+    RETURN y;
+END;
+$$;
+
+# Temporary tables of the session.
+statement ok
+CREATE OR REPLACE TEMP TABLE t_script_temp(a INT);
+
+statement ok
+INSERT INTO t_script_temp VALUES (1), (2);
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 1;
+    LET y := (SELECT count(*) FROM t_script_temp) + (SELECT n);
+    RETURN y;
+END;
+$$;
+----
+3
+
+statement ok
+DROP TABLE t_script_temp;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET rs RESULTSET := SELECT 1 AS n;
+    FOR r IN rs DO
+        RETURN (SELECT number FROM numbers(3) ORDER BY number DESC LIMIT r.n);
+    END FOR;
+END;
+$$;
+----
+2
+
+# Names in IDENTIFIER($v) and IDENTIFIER(:v) are no script variable references.
+statement ok
+SET VARIABLE script_names_ident = 'x';
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 100;
+    LET y := (SELECT IDENTIFIER($script_names_ident) FROM (SELECT 1 AS x)) + (SELECT x);
+    RETURN y;
+END;
+$$;
+----
+101
+
+statement ok
+UNSET VARIABLE script_names_ident;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET c := 'x';
+    LET x := 100;
+    LET y := (SELECT IDENTIFIER(:c) FROM (SELECT 1 AS x)) + (SELECT x);
+    RETURN y;
+END;
+$$;
+----
+101
+
+query II
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET c := 'x';
+    LET a := (SELECT b FROM (SELECT sum(x) OVER () AS a, 2 AS x, sum(IDENTIFIER(:c)) OVER () AS b FROM numbers(3)) LIMIT 1);
+    LET b := (SELECT b FROM (SELECT sum(:x) OVER () AS a, 2 AS x, sum(IDENTIFIER(:c)) OVER () AS b FROM numbers(3)) LIMIT 1);
+    RETURN TABLE(SELECT :a, :b);
+END;
+$$;
+----
+6 6
+
+statement ok
+CREATE OR REPLACE FUNCTION f_script_js_inc (INT) RETURNS INT LANGUAGE javascript HANDLER = 'f' AS $$
+export function f(v) { return v + 1; }
+$$
+
+query BB
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET c := 'x';
+    LET r1 := (SELECT a = b FROM (SELECT f_script_js_inc(x) AS a, 2 AS x, f_script_js_inc(IDENTIFIER(:c)) AS b));
+    LET r2 := (SELECT a = b FROM (SELECT f_script_js_inc(:x) AS a, 2 AS x, f_script_js_inc(IDENTIFIER(:c)) AS b));
+    RETURN TABLE(SELECT :r1, :r2);
+END;
+$$;
+----
+0 0
+
+statement ok
+DROP FUNCTION f_script_js_inc;
+
+# A statement reads the dialect set before it.
+query T
+EXECUTE IMMEDIATE $$
+BEGIN
+    SET sql_dialect = 'Hive';
+    LET y := (SELECT "x" FROM (SELECT 1 AS x));
+    RETURN y;
+END;
+$$;
+----
+x
+
+statement ok
+UNSET sql_dialect
+
+statement error `v` cannot be read by its bare name after `sql_dialect` changes
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET v := 1;
+    SET sql_dialect = 'Hive';
+    LET y := (SELECT v FROM (SELECT 1 AS a));
+    RETURN y;
+END;
+$$;
+
+statement ok
+UNSET sql_dialect
+
+# A script variable reference names its SELECT item as `:var` does.
+query IIII
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET r1 := (SELECT count(*) FROM (SELECT 1 AS k, x) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r2 := (SELECT count(*) FROM (SELECT 1 AS k, x::INT) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r3 := (SELECT count(*) FROM (SELECT 1 AS k, x AS x) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r4 := (SELECT x FROM numbers(1) ORDER BY x);
+    RETURN TABLE(SELECT :r1, :r2, :r3, :r4);
+END;
+$$;
+----
+1 1 0 1
+
+query IIII
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET r1 := (SELECT count(*) FROM (SELECT 1 AS k, :x) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r2 := (SELECT count(*) FROM (SELECT 1 AS k, :x::INT) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r3 := (SELECT count(*) FROM (SELECT 1 AS k, :x AS x) a NATURAL JOIN (SELECT 1 AS k, 2 AS x) b);
+    LET r4 := (SELECT :x FROM numbers(1) ORDER BY :x);
+    RETURN TABLE(SELECT :r1, :r2, :r3, :r4);
+END;
+$$;
+----
+1 1 0 1
+
+query error column x doesn't exist
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET y := (SELECT a.x FROM (SELECT x) a);
+    RETURN y;
+END;
+$$;
+
+# LIMIT and OFFSET read no column.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET n := 2;
+    LET y := (SELECT sum(number) FROM (SELECT number FROM numbers(10) ORDER BY number LIMIT n OFFSET n));
+    RETURN y;
+END;
+$$;
+----
+5
+
+# View text is no script text.
+statement ok
+CREATE OR REPLACE TABLE t_script_names(id INT, v INT);
+
+statement ok
+INSERT INTO t_script_names (id, v) VALUES (1, 10), (2, 20);
+
+statement ok
+CREATE OR REPLACE VIEW v_script_names AS SELECT id FROM t_script_names;
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT count(*) FROM v_script_names) + (SELECT id);
+    RETURN y;
+END;
+$$;
+----
+102
+
+statement ok
+ALTER TABLE t_script_names DROP COLUMN id;
+
+query error doesn't exist
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT count(*) FROM v_script_names) + (SELECT id);
+    RETURN y;
+END;
+$$;
+
+statement ok
+DROP VIEW v_script_names;
+
+statement ok
+DROP TABLE t_script_names;
 
 query error `fallback` is not defined
 EXECUTE IMMEDIATE $$

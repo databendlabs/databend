@@ -400,6 +400,8 @@ struct NameResolutionCandidates {
     /// The internal column of the name, if no column has it, or the error
     /// finding its table.
     internal: Option<Result<ResolvedRef>>,
+    /// Skip an internal column that no table has instead of failing.
+    skip_internal_without_table: bool,
 }
 
 impl NameResolutionCandidates {
@@ -956,8 +958,38 @@ impl BindContext {
             column,
             available_aliases,
             name_resolution_ctx,
+            false,
         )?;
         Self::finish_resolve_name(column, result)
+    }
+
+    /// Like `resolve_name_in`, but `None` if the name refers to nothing.
+    pub(crate) fn try_resolve_name_in(
+        &self,
+        order: NameOrder,
+        database: Option<&str>,
+        table: Option<&str>,
+        column: &Identifier,
+        available_aliases: AliasLookup<'_>,
+        name_resolution_ctx: &NameResolutionContext,
+    ) -> Result<Option<ResolvedRef>> {
+        if name_resolution_ctx.deny_column_reference {
+            return Ok(None);
+        }
+        // An internal column that no table has is no match; several is ambiguous.
+        let result = self.resolve_name_candidates(
+            order,
+            database,
+            table,
+            column,
+            available_aliases,
+            name_resolution_ctx,
+            true,
+        )?;
+        if result.is_empty() {
+            return Ok(None);
+        }
+        Self::finish_resolve_name(column, result).map(Some)
     }
 
     fn resolve_name_candidates(
@@ -968,6 +1000,7 @@ impl BindContext {
         column: &Identifier,
         available_aliases: AliasLookup<'_>,
         name_resolution_ctx: &NameResolutionContext,
+        skip_internal_without_table: bool,
     ) -> Result<NameResolutionCandidates> {
         let name = &column.name;
         let column_case_sensitive = name_resolution_ctx.is_case_sensitive(column);
@@ -982,7 +1015,10 @@ impl BindContext {
             return Err(err.set_span(column.span));
         }
 
-        let mut result = NameResolutionCandidates::default();
+        let mut result = NameResolutionCandidates {
+            skip_internal_without_table,
+            ..Default::default()
+        };
         for source in order.sources() {
             match source {
                 NameSource::Columns => Self::search_bound_columns_in_context(
@@ -1168,14 +1204,15 @@ impl BindContext {
                 table_name: table.map(|n| n.to_owned()),
                 internal_column,
             };
-            result.internal = Some(
-                bind_context
-                    .get_internal_column_table_index(&column_binding)
-                    .map(|table_index| ResolvedRef::InternalColumn {
-                        table_index,
-                        column: column_binding.internal_column,
-                    }),
-            );
+            result.internal = match bind_context.find_internal_column_table_index(&column_binding) {
+                Ok(Some(table_index)) => Some(Ok(ResolvedRef::InternalColumn {
+                    table_index,
+                    column: column_binding.internal_column,
+                })),
+                Ok(None) if result.skip_internal_without_table => None,
+                Ok(None) => Some(Err(internal_column_table_not_found(&column_binding))),
+                Err(err) => Some(Err(err)),
+            };
         }
     }
 
@@ -1329,7 +1366,15 @@ impl BindContext {
         &self,
         column_binding: &InternalColumnBinding,
     ) -> Result<IndexType> {
-        if let Some(table_name) = &column_binding.table_name {
+        self.find_internal_column_table_index(column_binding)?
+            .ok_or_else(|| internal_column_table_not_found(column_binding))
+    }
+
+    fn find_internal_column_table_index(
+        &self,
+        column_binding: &InternalColumnBinding,
+    ) -> Result<Option<IndexType>> {
+        if column_binding.table_name.is_some() {
             for column in &self.columns {
                 if column_binding.database_name.is_some()
                     && column.database_name != column_binding.database_name
@@ -1340,12 +1385,10 @@ impl BindContext {
                     continue;
                 }
                 if let Some(table_index) = column.table_index {
-                    return Ok(table_index);
+                    return Ok(Some(table_index));
                 }
             }
-            Err(ErrorCode::SemanticError(format!(
-                "Table `{table_name}` is not found in the bind context"
-            )))
+            Ok(None)
         } else {
             let mut table_indices = BTreeSet::new();
             for column in &self.columns {
@@ -1356,19 +1399,13 @@ impl BindContext {
                     table_indices.insert(table_index);
                 }
             }
-            if table_indices.is_empty() {
-                return Err(ErrorCode::SemanticError(format!(
-                    "The table of the internal column `{}` is not found",
-                    column_binding.internal_column.column_name()
-                )));
-            }
             if table_indices.len() > 1 {
                 return Err(ErrorCode::SemanticError(format!(
                     "The table of the internal column `{}` is ambiguous",
                     column_binding.internal_column.column_name()
                 )));
             }
-            Ok(*table_indices.first().unwrap())
+            Ok(table_indices.first().copied())
         }
     }
 
@@ -1585,6 +1622,18 @@ impl BindContext {
         let result = f(self);
         self.expr_context = old;
         result
+    }
+}
+
+fn internal_column_table_not_found(column_binding: &InternalColumnBinding) -> ErrorCode {
+    match &column_binding.table_name {
+        Some(table_name) => ErrorCode::SemanticError(format!(
+            "Table `{table_name}` is not found in the bind context"
+        )),
+        None => ErrorCode::SemanticError(format!(
+            "The table of the internal column `{}` is not found",
+            column_binding.internal_column.column_name()
+        )),
     }
 }
 
