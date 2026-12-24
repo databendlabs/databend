@@ -976,6 +976,19 @@ $$;
 ----
 101
 
+query II
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET x := 1;
+    LET c := 'x';
+    LET a := (SELECT b FROM (SELECT sum(x) OVER () AS a, 2 AS x, sum(IDENTIFIER(:c)) OVER () AS b FROM numbers(3)) LIMIT 1);
+    LET b := (SELECT b FROM (SELECT sum(:x) OVER () AS a, 2 AS x, sum(IDENTIFIER(:c)) OVER () AS b FROM numbers(3)) LIMIT 1);
+    RETURN TABLE(SELECT :a, :b);
+END;
+$$;
+----
+6 6
+
 # LIMIT and OFFSET read no column.
 query I
 EXECUTE IMMEDIATE $$

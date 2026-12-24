@@ -56,7 +56,6 @@ use crate::binder::Visibility;
 use crate::binder::select::SelectItem;
 use crate::binder::select::SelectList;
 use crate::binder::window::WindowInfo;
-use crate::binder::window::find_replaced_window_function;
 use crate::optimizer::ir::SExpr;
 use crate::planner::binder::BindContext;
 use crate::planner::binder::Binder;
@@ -287,7 +286,7 @@ impl Binder {
                 agg_info.lookup_udaf_call_column(udaf, &item.alias).unwrap()
             }
             ScalarExpr::WindowFunction(win) => {
-                find_replaced_window_function(window_info, win, &item.alias).unwrap()
+                window_info.lookup_window_column(win, &item.alias).unwrap()
             }
             _ => self.create_derived_column_binding(
                 item.alias.clone(),
