@@ -57,7 +57,7 @@ fn qualifies(part: &Expr<String>, column: &str) -> bool {
             .get(column)
             .is_some_and(|data_type| !is_float(data_type) || compares_only(part))
         && part.is_deterministic(&BUILTIN_FUNCTIONS)
-        && !has_lambda(part)
+        && !has_disallowed_call(part)
 }
 
 /// `predicate`, of [`index_predicate`], over the column `key` of type `key_type` instead: the
@@ -107,11 +107,15 @@ fn is_float(data_type: &DataType) -> bool {
     matches!(data_type.remove_nullable(), DataType::Number(n) if n.is_float())
 }
 
-fn has_lambda(expr: &Expr<String>) -> bool {
+/// Rejects lambdas and functions whose output depends on static column nullability (e.g.
+/// `typeof(x)` returns `"INT"` on `INT NOT NULL` but `"INT NULL"` on the nullable index key).
+fn has_disallowed_call(expr: &Expr<String>) -> bool {
     match expr {
         Expr::ColumnRef(_) | Expr::Constant(_) => false,
-        Expr::Cast(cast) => has_lambda(&cast.expr),
-        Expr::FunctionCall(call) => call.args.iter().any(has_lambda),
+        Expr::Cast(cast) => has_disallowed_call(&cast.expr),
+        Expr::FunctionCall(call) => {
+            call.function.signature.name == "typeof" || call.args.iter().any(has_disallowed_call)
+        }
         Expr::LambdaFunctionCall(_) => true,
     }
 }
@@ -252,6 +256,28 @@ mod tests {
         let both = call("and_filters", vec![eq, divide]);
         assert!(index_predicate(&both, "f")?.is_some());
         assert!(!covers(&both, "f"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_predicate_rejects_typeof() -> Result<()> {
+        let b = column("b", NumberDataType::Int32);
+        let typeof_b = call("typeof", vec![b.clone()]);
+        let eq = call("eq", vec![
+            typeof_b,
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::String("INT".to_string()),
+                data_type: DataType::String,
+            }),
+        ]);
+        assert!(index_predicate(&eq, "b")?.is_none());
+        assert!(!covers(&eq, "b"));
+
+        let b_eq = call("eq", vec![b, constant(NumberScalar::Int32(1))]);
+        let both = call("and_filters", vec![b_eq, eq]);
+        assert!(index_predicate(&both, "b")?.is_some());
+        assert!(!covers(&both, "b"));
         Ok(())
     }
 }

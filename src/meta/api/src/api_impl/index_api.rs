@@ -15,11 +15,13 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use databend_common_expression::ComputedExpr;
 use databend_common_meta_app::KeyExistsBuilder;
 use databend_common_meta_app::KeyWithTenant;
 use databend_common_meta_app::app_error::AppError;
 use databend_common_meta_app::app_error::DuplicatedIndexColumnId;
 use databend_common_meta_app::app_error::IndexColumnIdNotFound;
+use databend_common_meta_app::app_error::TableVersionMismatched;
 use databend_common_meta_app::app_error::UnknownTableId;
 use databend_common_meta_app::id_generator::IdGenerator;
 use databend_common_meta_app::schema::CreateIndexReply;
@@ -55,6 +57,7 @@ use databend_meta_client::kvapi::ListOptions;
 use databend_meta_client::kvapi::StructKey;
 use databend_meta_client::types::Change;
 use databend_meta_client::types::ConditionResult::Eq;
+use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::MetaError;
 use databend_meta_client::types::SeqV;
 use databend_meta_client::types::TxnOp;
@@ -369,6 +372,32 @@ where
                 options: req.options.clone(),
             };
             if let Some(template) = &req.index_table {
+                // Re-check the base table schema on every retry: a concurrent ALTER COLUMN or
+                // segment_format change may have invalidated the pre-built hidden-table template.
+                let valid = req
+                    .column_ids
+                    .first()
+                    .filter(|_| req.column_ids.len() == 1)
+                    .and_then(|cid| table_meta.schema.field_of_column_id(*cid).ok())
+                    .is_some_and(|field| {
+                        !matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+                            && template.schema.fields().first().map(|f| f.data_type())
+                                == Some(&field.data_type().wrap_nullable())
+                    })
+                    && !table_meta
+                        .options
+                        .get("segment_format")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("column_oriented"));
+                if !valid {
+                    return Err(KVAppError::AppError(AppError::TableVersionMismatched(
+                        TableVersionMismatched::new(
+                            req.table_id,
+                            MatchSeq::Exact(0),
+                            tb_meta_seq,
+                            "creating SECONDARY index: base table schema or options changed",
+                        ),
+                    )));
+                }
                 let id = match index_table_id {
                     Some(id) => id,
                     None => *index_table_id.insert(fetch_id(self, IdGenerator::table_id()).await?),

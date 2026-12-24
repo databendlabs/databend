@@ -25,6 +25,7 @@ use databend_common_pipeline::core::SharedLockGuard;
 use log::info;
 use log::warn;
 
+use crate::interpreters::common::refresh_index_zone_map;
 use crate::interpreters::hook::compact_hook::compact_after_write_enabled;
 use crate::interpreters::hook::resolve_current_table_name_by_id;
 use crate::sessions::QueryContext;
@@ -128,8 +129,17 @@ impl TableHookTask {
             });
         }
         // The hidden table of a SECONDARY index has no indexes of its own, and its
-        // statistics serve no query.
-        if self.target.secondary_index.is_none() {
+        // statistics serve no query. Refresh its SegmentZoneMap after maintenance (or
+        // after transaction commit when deferred with compact disabled).
+        if let Some(binding) = &self.target.secondary_index {
+            refresh_index_zone_map(
+                &self.ctx,
+                &self.target.catalog,
+                &self.target.database,
+                binding,
+            )
+            .await;
+        } else {
             self.execute_refresh().await;
             if let Some(guard) = self.lock_guard.take() {
                 drop(guard.try_take());

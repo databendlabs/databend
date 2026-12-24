@@ -195,6 +195,11 @@ impl Binder {
                 table.name()
             )));
         }
+        if *index_type == AstTableIndexType::Secondary && table.is_column_oriented() {
+            return Err(ErrorCode::UnsupportedIndex(
+                "SECONDARY index does not support column-oriented segments",
+            ));
+        }
         if is_mv {
             let catalog_impl = self.ctx.get_catalog(&catalog).await?;
             let definition = get_materialized_view_handler()

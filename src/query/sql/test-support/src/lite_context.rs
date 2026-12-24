@@ -286,6 +286,13 @@ impl DummyCatalog {
             if table.get_id() == req.table_id
                 && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
             {
+                if matches!(
+                    req.create_option,
+                    databend_common_meta_app::schema::CreateOption::CreateIfNotExists
+                ) && fake.table_info.meta.indexes.contains_key(&req.name)
+                {
+                    return Ok(());
+                }
                 let mut fake = fake.clone();
                 fake.table_info.meta.indexes.insert(
                     req.name.clone(),
@@ -1558,23 +1565,8 @@ impl LiteTableContext {
                 let Plan::CreateTableIndex(p) = plan else {
                     unreachable!("create index statement must bind to CreateTableIndexPlan");
                 };
-                let index_type = match p.index_type {
-                    databend_common_ast::ast::TableIndexType::Inverted => {
-                        databend_common_meta_app::schema::TableIndexType::Inverted
-                    }
-                    databend_common_ast::ast::TableIndexType::Ngram => {
-                        databend_common_meta_app::schema::TableIndexType::Ngram
-                    }
-                    databend_common_ast::ast::TableIndexType::Vector => {
-                        databend_common_meta_app::schema::TableIndexType::Vector
-                    }
-                    databend_common_ast::ast::TableIndexType::Spatial => {
-                        databend_common_meta_app::schema::TableIndexType::Spatial
-                    }
-                    databend_common_ast::ast::TableIndexType::Secondary => {
-                        databend_common_meta_app::schema::TableIndexType::Secondary
-                    }
-                };
+                let index_type =
+                    databend_common_meta_app::schema::TableIndexType::from(p.index_type);
                 self.default_catalog.add_table_index(CreateTableIndexReq {
                     create_option: p.create_option,
                     index_type,

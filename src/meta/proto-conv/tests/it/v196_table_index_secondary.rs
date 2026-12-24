@@ -43,7 +43,7 @@ fn test_decode_v196_table_index_secondary() -> anyhow::Result<()> {
         97, 55, 98, 48, 1, 160, 6, 196, 1, 168, 6, 24, 200, 2, 0, 226, 2, 64, 10, 5, 105, 100, 120,
         95, 98, 18, 55, 10, 5, 105, 100, 120, 95, 98, 18, 1, 1, 24, 1, 34, 32, 48, 102, 55, 98, 51,
         101, 57, 97, 54, 99, 50, 100, 52, 101, 56, 102, 57, 97, 49, 98, 50, 99, 51, 100, 52, 101,
-        53, 102, 54, 97, 55, 98, 48, 5, 160, 6, 196, 1, 168, 6, 24, 160, 6, 196, 1, 168, 6, 24,
+        53, 102, 54, 97, 55, 98, 48, 5, 160, 6, 196, 1, 168, 6, 24, 160, 6, 196, 1, 168, 6, 196, 1,
     ];
 
     let want = || mt::TableMeta {
@@ -59,13 +59,29 @@ fn test_decode_v196_table_index_secondary() -> anyhow::Result<()> {
     common::test_pb_from_to(func_name!(), want())?;
     common::test_load_old(func_name!(), table_meta_v196.as_slice(), 196, want())?;
 
-    // A reader without field 44 skips the SECONDARY index and still loads the
-    // table, because field 31 only carries index types it knows.
-    let mut old_view = want().to_pb();
-    old_view.secondary_indexes.clear();
-    let mut ordinary_only = want();
-    ordinary_only.indexes.remove("idx_b");
-    assert_eq!(mt::TableMeta::from_pb(old_view)?, ordinary_only);
+    // Both a base table carrying SECONDARY indexes and a hidden SECONDARY index table
+    // require reader version 196, blocking v195 readers from opening hidden tables or
+    // silently dropping field 44 on write-back.
+    let base_pb = want().to_pb();
+    assert_eq!(base_pb.min_reader_ver, 196);
+
+    let hidden = mt::TableMeta {
+        options: btreemap! {
+            mt::OPT_KEY_SECONDARY_INDEX_OF.to_string() => "42".to_string(),
+        },
+        ..Default::default()
+    };
+    let hidden_pb = hidden.to_pb();
+    assert_eq!(hidden_pb.min_reader_ver, 196);
+    assert_eq!(mt::TableMeta::from_pb(hidden_pb)?, hidden);
+
+    // Ordinary tables without SECONDARY indexes keep the baseline min_reader_ver.
+    let mut ordinary = want();
+    ordinary.indexes.remove("idx_b");
+    assert_eq!(
+        ordinary.to_pb().min_reader_ver,
+        databend_common_proto_conv::MIN_READER_VER
+    );
 
     Ok(())
 }

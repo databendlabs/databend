@@ -217,6 +217,28 @@ idx_dt t_types(dt)
 idx_f t_types(f)
 idx_ts t_types(ts)
 
+# Column-oriented segments and SECONDARY indexes are mutually rejected.
+statement ok
+CREATE TABLE t_col (a INT, b INT) segment_format = 'column_oriented' storage_format = 'parquet'
+
+statement error 1601
+CREATE INDEX idx_col ON t_col (b)
+
+statement ok
+CREATE TABLE t_row (a INT, b INT) storage_format = 'parquet'
+
+statement ok
+CREATE INDEX idx_row ON t_row (b)
+
+statement error 1132
+ALTER TABLE t_row SET OPTIONS (segment_format = 'column_oriented')
+
+statement ok
+DROP INDEX idx_row ON t_row
+
+statement ok
+ALTER TABLE t_row SET OPTIONS (segment_format = 'column_oriented')
+
 statement ok
 USE default
 

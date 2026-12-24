@@ -142,11 +142,21 @@ pub async fn refresh_secondary_index(
         let written = if blocks.is_empty() {
             None
         } else {
-            let mut build_res = PipelineBuildResult::create();
-            let slot =
-                refresh.build_index_rows(ctx.clone(), blocks, &mut build_res.main_pipeline)?;
-            execute_pipeline(ctx, build_res).await?;
-            Some(slot.take()?)
+            let build_res = async {
+                let mut build_res = PipelineBuildResult::create();
+                let slot =
+                    refresh.build_index_rows(ctx.clone(), blocks, &mut build_res.main_pipeline)?;
+                execute_pipeline(ctx, build_res).await?;
+                slot.take()
+            }
+            .await;
+            match build_res {
+                Ok(written) => Some(written),
+                Err(e) => {
+                    refresh.cleanup_directory(&directory).await;
+                    return Err(e);
+                }
+            }
         };
         let base = refresh.base().get_table_info();
         let database = base.database_name()?;
@@ -173,22 +183,41 @@ pub async fn refresh_secondary_index(
         }
 
         let hint = ctx.get_compaction_num_block_hint(&hidden.name);
-        if hint > 0 && compact_after_write_enabled(ctx) {
-            let hook = TxnTableHook {
-                catalog: base.catalog().to_string(),
-                database: database.to_string(),
-                table: hidden.name.clone(),
-                table_id: hidden.ident.table_id,
-                compaction_num_block_hint: hint,
-                written_segments: Default::default(),
-                enable_auto_analyze: false,
-                secondary_index: Some(refresh.binding()),
-            };
-            if ctx.txn_mgr().lock().is_active() {
+        let compact_hint = if compact_after_write_enabled(ctx) {
+            hint
+        } else {
+            0
+        };
+        if ctx.txn_mgr().lock().is_active() {
+            // Defer both maintenance and post-commit SegmentZoneMap refresh until transaction
+            // commit; rollback discards the hook without publishing a zone map.
+            if compact_hint > 0 || wrote {
+                let hook = TxnTableHook {
+                    catalog: base.catalog().to_string(),
+                    database: database.to_string(),
+                    table: hidden.name.clone(),
+                    table_id: hidden.ident.table_id,
+                    compaction_num_block_hint: compact_hint,
+                    written_segments: Default::default(),
+                    enable_auto_analyze: false,
+                    secondary_index: Some(refresh.binding()),
+                };
                 ctx.txn_mgr()
                     .lock()
                     .defer_table_hook(hook, before.as_deref());
-            } else {
+            }
+        } else {
+            if compact_hint > 0 {
+                let hook = TxnTableHook {
+                    catalog: base.catalog().to_string(),
+                    database: database.to_string(),
+                    table: hidden.name.clone(),
+                    table_id: hidden.ident.table_id,
+                    compaction_num_block_hint: compact_hint,
+                    written_segments: Default::default(),
+                    enable_auto_analyze: false,
+                    secondary_index: Some(refresh.binding()),
+                };
                 // Use an independent session even in autocommit. Async maintenance
                 // must not join a later transaction on the caller's session.
                 Box::pin(execute_deferred_table_hooks(
@@ -198,9 +227,9 @@ pub async fn refresh_secondary_index(
                 ))
                 .await;
             }
-        }
-        if wrote {
-            refresh_index_zone_map(ctx, base.catalog(), database, &refresh.binding()).await;
+            if wrote {
+                refresh_index_zone_map(ctx, base.catalog(), database, &refresh.binding()).await;
+            }
         }
         return Ok(refreshed);
     }
@@ -211,7 +240,7 @@ pub async fn refresh_secondary_index(
 /// Otherwise only a recluster round refreshes it, and a refresh whose sorted runs need no
 /// recluster would leave every lookup reading all the segments of the hidden table. Failures
 /// do not fail the refresh.
-async fn refresh_index_zone_map(
+pub(crate) async fn refresh_index_zone_map(
     ctx: &Arc<QueryContext>,
     catalog: &str,
     database: &str,

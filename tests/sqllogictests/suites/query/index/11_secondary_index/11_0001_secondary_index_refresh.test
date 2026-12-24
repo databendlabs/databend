@@ -229,6 +229,75 @@ REFRESH INDEX idx_c ON t
 ----
 0
 
+# Columns added without an explicit DEFAULT index their implicit NULL / type default on older blocks.
+statement ok
+CREATE TABLE t_add (a INT)
+
+statement ok
+INSERT INTO t_add VALUES (1), (2)
+
+statement ok
+ALTER TABLE t_add ADD COLUMN b INT NULL
+
+statement ok
+ALTER TABLE t_add ADD COLUMN c INT NOT NULL
+
+statement ok
+ALTER TABLE t_add ADD COLUMN d STRING NOT NULL
+
+statement ok
+INSERT INTO t_add VALUES (3, 10, 20, 'hi')
+
+statement ok
+CREATE INDEX idx_add_b ON t_add (b)
+
+statement ok
+CREATE INDEX idx_add_c ON t_add (c)
+
+statement ok
+CREATE INDEX idx_add_d ON t_add (d)
+
+query I
+REFRESH INDEX idx_add_b ON t_add
+----
+2
+
+query I
+REFRESH INDEX idx_add_c ON t_add
+----
+2
+
+query I
+REFRESH INDEX idx_add_d ON t_add
+----
+2
+
+query I
+SELECT a FROM t_add WHERE b IS NULL ORDER BY a
+----
+1
+2
+
+query I
+SELECT a FROM t_add WHERE c = 0 ORDER BY a
+----
+1
+2
+
+query I
+SELECT a FROM t_add WHERE d = '' ORDER BY a
+----
+1
+2
+
+query I
+SELECT a FROM t_add WHERE b = 10 AND c = 20 AND d = 'hi'
+----
+3
+
+statement ok
+DROP TABLE t_add
+
 # Dropped hidden tables are not listed either.
 query T
 SELECT name FROM system.tables_with_history WHERE database = 'test_secondary_index_refresh' ORDER BY name

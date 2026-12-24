@@ -87,11 +87,14 @@ fn in_list(expr: &Expr<String>) -> Option<InList> {
             {
                 return None;
             }
-            let mut values: Vec<Scalar> = array
-                .iter()
-                .filter(|value| !value.is_null())
-                .map(|value| value.to_owned())
-                .collect();
+            // `contains([.., NULL], NULL)` is true, so skip exact pruning when the array holds NULL.
+            let mut values = Vec::with_capacity(array.len());
+            for value in array.iter() {
+                if value.is_null() {
+                    return None;
+                }
+                values.push(value.to_owned());
+            }
             values.sort();
             values.dedup();
             Some(InList {
@@ -312,6 +315,23 @@ mod tests {
         // The other OR branch can match even though the IN list misses the range.
         let or = call("or", vec![a_in(), a_gt(10)]);
         assert_ne!(fold(&or, 0, lo, hi, 0), Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn test_in_list_keeps_nullable_array_with_null() -> Result<()> {
+        // `contains([1, 2, NULL], NULL)` is true: a block whose non-NULL range misses `[1, 2]`
+        // but contains NULLs must not be pruned.
+        let a = column("a", DataType::Number(NumberDataType::Int32).wrap_nullable());
+        let filter = call("contains", vec![
+            array(Int32Type::from_opt_data(vec![Some(1), Some(2), None])),
+            a,
+        ]);
+        assert_ne!(fold(&filter, 0, int(9), int(10), 2), Some(false));
+        assert_ne!(
+            fold(&filter, 0, Scalar::Null, Scalar::Null, ROWS),
+            Some(false)
+        );
         Ok(())
     }
 }

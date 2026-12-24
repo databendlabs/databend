@@ -76,8 +76,6 @@ use uuid::Uuid;
 const MERGE_SLICE_ROWS: usize = 1024;
 /// Keys sampled from each buffered block to cut a run into partitions.
 const SAMPLES_PER_BLOCK: usize = 64;
-/// The smallest run budget, for nodes with little memory.
-const MIN_RUN_BYTES: usize = 256 << 20;
 /// The run budget when the memory of queries is not limited.
 const UNLIMITED_RUN_BYTES: usize = 4 << 30;
 /// The offset of the block ID in the index rows, a binary UUID in those the build emits and
@@ -87,17 +85,17 @@ const BLOCK_ID_OFFSET: usize = 1;
 const BINARY_UUID_ROW_BYTES: usize = 16 + size_of::<u64>();
 
 /// Bytes of index rows a run buffers, given `max_memory_usage` and `max_query_memory_usage`:
-/// half the memory a query may use on a node, at least [`MIN_RUN_BYTES`]. The merge of a run
-/// holds the run, the encoded keys of one slice of each buffered block, and the blocks on
-/// their way to the serializers, about two per thread; the other half is left to them and to
-/// the reads before.
+/// half the memory a query may use on a node, capped at [`UNLIMITED_RUN_BYTES`]. The merge of
+/// a run holds the run, the encoded keys of one slice of each buffered block, and the blocks
+/// on their way to the serializers, about two per thread; the other half is left to them and
+/// to the reads before.
 pub fn run_memory_budget(max_memory_usage: u64, max_query_memory_usage: u64) -> usize {
     let limit = match (max_memory_usage as usize, max_query_memory_usage as usize) {
         (0, 0) => return UNLIMITED_RUN_BYTES,
         (0, limit) | (limit, 0) => limit,
         (node, query) => node.min(query),
     };
-    (limit / 2).max(MIN_RUN_BYTES)
+    (limit / 2).max(1)
 }
 
 /// How the index rows are sorted and cut.
@@ -718,9 +716,11 @@ mod tests {
     #[test]
     fn test_run_budget_follows_query_limit() {
         let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
         assert_eq!(run_memory_budget(24 * gib, 12 * gib), 6 << 30);
         assert_eq!(run_memory_budget(24 * gib, 0), 12 << 30);
-        assert_eq!(run_memory_budget(1 << 20, 0), MIN_RUN_BYTES);
+        assert_eq!(run_memory_budget(24 * gib, 256 * mib), 128 << 20);
+        assert_eq!(run_memory_budget(mib, 0), 512 << 10);
         assert_eq!(run_memory_budget(0, 0), UNLIMITED_RUN_BYTES);
     }
 }

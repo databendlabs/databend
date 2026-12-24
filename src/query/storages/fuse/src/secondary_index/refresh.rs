@@ -40,6 +40,7 @@ use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::secondary_index_table_name;
 use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_cache::Reader;
 use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
@@ -53,9 +54,11 @@ use log::info;
 use log::warn;
 use uuid::Uuid;
 
+use crate::FuseSegmentFormat;
 use crate::FuseTable;
 use crate::io::FuseCaches;
 use crate::io::SegmentInfoReader;
+use crate::io::TableFiles;
 use crate::operations::ConflictResolveContext;
 use crate::operations::is_auto_vacuum_enabled;
 use crate::operations::set_maintenance_hint;
@@ -69,6 +72,7 @@ use crate::secondary_index::file_uuid;
 use crate::secondary_index::index_block_id;
 use crate::secondary_index::merge::DirectoryMerger;
 use crate::secondary_index::merge::align_segments;
+use crate::segment_format_from_location;
 use crate::statistics::reducers::merge_statistics_mut;
 
 /// Whether the cluster key ranges of the blocks `a` and `b` summarize overlap, so that a
@@ -330,6 +334,11 @@ impl SecondaryIndexRefresh {
         // directory of that snapshot covers, unless a FLASHBACK of the base table made it so.
         let base = base.refresh(ctx.as_ref()).await?;
         let fuse = FuseTable::try_from_table(base.as_ref())?;
+        if fuse.is_column_oriented() {
+            return Err(refresh_error(
+                "SECONDARY index does not support column-oriented segments",
+            ));
+        }
         let target = fuse.read_table_snapshot_with_policy(policy).await?;
 
         let invalid = |what: &str| {
@@ -470,34 +479,47 @@ impl SecondaryIndexRefresh {
 
         let generator = hidden.meta_location_generator();
         let segments_location = generator.gen_block_directory_location(self.timestamps);
-        let write_dictionary = write_segments(&operator, segments_location.clone(), &new_segments);
-        let merge = async {
+        // Write `segments` first so any error while writing `blocks` can cleanly abort its
+        // multipart upload and delete the unpublished `segments` file without racing cancellation.
+        write_segments(&operator, segments_location.clone(), &new_segments).await?;
+        let merge_result = async {
             let mut writer = BlocksWriter::create(
                 &operator,
                 generator.gen_block_directory_location(self.timestamps),
             )
             .await?;
-            let mut merger = DirectoryMerger::new(&alignment.old_to_new, &delta_ids)?;
-            let mut rows = Vec::new();
-            if let Some((directory, _)) = &old {
-                let reader = BlocksReader::open(
-                    &operator,
-                    &directory.blocks_location,
-                    directory.blocks_footer_offset,
-                    Some(cache.clone()),
-                )
-                .await?;
-                for group in 0..reader.num_row_groups() {
-                    ctx.check_aborting()
-                        .map_err(|e| e.with_context("refreshing a SECONDARY index"))?;
-                    let old_rows = reader.read_row_group(group).await?;
-                    merger.merge_old(&old_rows.ids, &old_rows.segment_idx, &mut rows)?;
-                    writer.push(&rows).await?;
-                    rows.clear();
+            let build = async {
+                let mut merger = DirectoryMerger::new(&alignment.old_to_new, &delta_ids)?;
+                let mut rows = Vec::new();
+                if let Some((directory, _)) = &old {
+                    let reader = BlocksReader::open(
+                        &operator,
+                        &directory.blocks_location,
+                        directory.blocks_footer_offset,
+                        Some(cache.clone()),
+                    )
+                    .await?;
+                    for group in 0..reader.num_row_groups() {
+                        ctx.check_aborting()
+                            .map_err(|e| e.with_context("refreshing a SECONDARY index"))?;
+                        let old_rows = reader.read_row_group(group).await?;
+                        merger.merge_old(&old_rows.ids, &old_rows.segment_idx, &mut rows)?;
+                        writer.push(&rows).await?;
+                        rows.clear();
+                    }
                 }
+                let added = merger.finish(&mut rows);
+                writer.push(&rows).await?;
+                Ok::<_, ErrorCode>(added)
             }
-            let added = merger.finish(&mut rows);
-            writer.push(&rows).await?;
+            .await;
+            let added = match build {
+                Ok(added) => added,
+                Err(e) => {
+                    writer.abort().await;
+                    return Err(e);
+                }
+            };
             let num_rows = writer.num_rows();
             let (blocks_location, blocks_footer_offset) = writer.finish().await?;
             info!(
@@ -508,9 +530,20 @@ impl SecondaryIndexRefresh {
                 added.len()
             );
             Ok::<_, ErrorCode>((added, blocks_location, blocks_footer_offset))
+        }
+        .await;
+        let (added, blocks_location, blocks_footer_offset) = match merge_result {
+            Ok(result) => result,
+            Err(e) => {
+                if let Err(del_err) = operator.delete(&segments_location.0).await {
+                    warn!(
+                        "failed to clean up unpublished block directory segments {}: {del_err}",
+                        segments_location.0
+                    );
+                }
+                return Err(e);
+            }
         };
-        let ((), (added, blocks_location, blocks_footer_offset)) =
-            futures::try_join!(write_dictionary, merge)?;
 
         let mut delta = delta.into_iter().map(Some).collect::<Vec<_>>();
         let blocks = added
@@ -547,6 +580,13 @@ impl SecondaryIndexRefresh {
         let reader = SegmentInfoReader::new(base.get_operator(), base.schema());
         let file_owner = base.file_owner();
 
+        for (_, location) in segments {
+            if segment_format_from_location(&location.0) == FuseSegmentFormat::Column {
+                return Err(refresh_error(
+                    "SECONDARY index does not support column-oriented segments",
+                ));
+            }
+        }
         let mut blocks = Vec::new();
         for batch in segments.chunks(SEGMENT_READ_BATCH) {
             ctx.check_aborting()
@@ -589,6 +629,57 @@ impl SecondaryIndexRefresh {
         Ok(blocks)
     }
 
+    /// Best-effort removes unpublished `_bd/` files written by an aborted attempt before commit.
+    pub async fn cleanup_directory(&self, directory: &BlockDirectoryMeta) {
+        let operator = self.index_table().get_operator();
+        for path in [
+            directory.segments_location.0.as_str(),
+            directory.blocks_location.0.as_str(),
+        ] {
+            if let Err(err) = operator.delete(path).await {
+                warn!("failed to clean up unpublished block directory file {path}: {err}");
+            }
+        }
+    }
+
+    /// Best-effort removes `_bd/` and unpublished index segments/blocks after a confirmed
+    /// non-commit (e.g. pre-commit abort or definite Meta CAS rejection). Never call when the
+    /// Meta commit outcome is ambiguous.
+    async fn cleanup_unpublished(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        directory: &BlockDirectoryMeta,
+        segments: &[Location],
+    ) {
+        self.cleanup_directory(directory).await;
+        if segments.is_empty() {
+            return;
+        }
+        let hidden = self.index_table();
+        let operator = hidden.get_operator();
+        let reader = SegmentInfoReader::new(operator.clone(), hidden.schema());
+        let mut paths = Vec::new();
+        for seg_loc in segments {
+            paths.push(seg_loc.0.clone());
+            if let Ok(seg) = reader.read(seg_loc, &CachePolicy::READ_ONLY).await
+                && let Ok(metas) = seg.block_metas()
+            {
+                for block in metas {
+                    paths.push(block.location.0.clone());
+                    if let Some(bloom) = &block.bloom_filter_index_location {
+                        paths.push(bloom.0.clone());
+                    }
+                }
+            }
+        }
+        if let Err(err) = TableFiles::create(ctx, operator)
+            .remove_file_in_batch(&paths)
+            .await
+        {
+            warn!("failed to clean up unpublished secondary index objects: {err}");
+        }
+    }
+
     /// Commits a snapshot of the hidden table with the index rows `written` adds, if any, and
     /// `directory`, expecting the version of the hidden table the attempt started from.
     ///
@@ -606,11 +697,34 @@ impl SecondaryIndexRefresh {
         directory: BlockDirectoryMeta,
         written: Option<WrittenIndexRows>,
     ) -> Result<()> {
+        let written_segments: Vec<Location> = match &written {
+            Some(WrittenIndexRows { commit_meta, .. }) => {
+                match &commit_meta.conflict_resolve_context {
+                    ConflictResolveContext::AppendOnly((merged, _)) => {
+                        merged.merged_segments.clone()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            None => Vec::new(),
+        };
         let base_info = self.base.get_table_info();
-        let catalog = ctx.get_catalog(base_info.catalog()).await?;
-        let latest = catalog
-            .get_table_meta_by_id(base_info.ident.table_id)
-            .await?;
+        let catalog = match ctx.get_catalog(base_info.catalog()).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.cleanup_unpublished(ctx, &directory, &written_segments)
+                    .await;
+                return Err(e);
+            }
+        };
+        let latest = match catalog.get_table_meta_by_id(base_info.ident.table_id).await {
+            Ok(latest) => latest,
+            Err(e) => {
+                self.cleanup_unpublished(ctx, &directory, &written_segments)
+                    .await;
+                return Err(e);
+            }
+        };
         let rebound = latest
             .as_ref()
             .and_then(|meta| meta.data.indexes.get(&self.index.name))
@@ -618,6 +732,8 @@ impl SecondaryIndexRefresh {
                 index.version == self.index.version && index.options == self.index.options
             });
         if !rebound {
+            self.cleanup_unpublished(ctx, &directory, &written_segments)
+                .await;
             return Err(refresh_error(format!(
                 "SECONDARY index {} was dropped or created again during the refresh",
                 self.index.name
@@ -629,14 +745,14 @@ impl SecondaryIndexRefresh {
         let seq = Some(hidden.get_table_info().ident.seq);
         let previous = self.previous.clone();
         let mut overlapping = false;
-        let mut snapshot = match written {
+        let snapshot_res = match written {
             None => match &previous {
                 Some(previous) => TableSnapshot::try_from_previous(
                     previous.clone(),
                     cluster_key_info,
                     seq,
                     self.timestamps,
-                )?,
+                ),
                 None => TableSnapshot::try_new(
                     seq,
                     None,
@@ -646,12 +762,14 @@ impl SecondaryIndexRefresh {
                     cluster_key_info,
                     None,
                     self.timestamps,
-                )?,
+                ),
             },
             Some(written) => {
                 let ConflictResolveContext::AppendOnly((merged, _)) =
                     written.commit_meta.conflict_resolve_context
                 else {
+                    self.cleanup_unpublished(ctx, &directory, &written_segments)
+                        .await;
                     return Err(ErrorCode::Internal(
                         "index rows of a SECONDARY index are not an append",
                     ));
@@ -688,13 +806,21 @@ impl SecondaryIndexRefresh {
                     cluster_key_info,
                     table_statistics_location,
                     self.timestamps,
-                )?
+                )
             }
         };
-        snapshot.block_directory = Some(directory);
+        let mut snapshot = match snapshot_res {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                self.cleanup_unpublished(ctx, &directory, &written_segments)
+                    .await;
+                return Err(e);
+            }
+        };
+        snapshot.block_directory = Some(directory.clone());
         let imperfect_blocks = snapshot.summary.block_count - snapshot.summary.perfect_block_count;
 
-        hidden
+        if let Err(e) = hidden
             .commit_to_meta_server(
                 ctx.as_ref(),
                 hidden.get_table_info(),
@@ -704,7 +830,20 @@ impl SecondaryIndexRefresh {
                 &None,
                 &hidden.get_operator(),
             )
-            .await?;
+            .await
+        {
+            // Clean up only when Meta definitely rejected the commit before applying writes.
+            if matches!(
+                e.code(),
+                ErrorCode::TABLE_VERSION_MISMATCHED
+                    | ErrorCode::UNKNOWN_TABLE_ID
+                    | ErrorCode::UNKNOWN_TABLE
+            ) {
+                self.cleanup_unpublished(ctx, &directory, &written_segments)
+                    .await;
+            }
+            return Err(e);
+        }
         set_maintenance_hint(
             ctx.as_ref(),
             hidden.get_table_info(),

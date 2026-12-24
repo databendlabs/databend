@@ -159,17 +159,22 @@ impl FileWriter {
         Ok(self.output.write(bytes).await?)
     }
 
+    /// Aborts an incomplete upload so no orphaned multipart upload remains.
+    async fn abort(mut self) {
+        if let Err(abort) = self.output.abort().await {
+            log::warn!(
+                "failed to abort block directory file {}: {abort}",
+                self.location.0
+            );
+        }
+    }
+
     /// Writes the footer and returns the offset it starts at.
     async fn finish(mut self) -> Result<(Location, u64)> {
         match self.finish_inner().await {
             Ok(footer_offset) => Ok((self.location, footer_offset)),
             Err(e) => {
-                if let Err(abort) = self.output.abort().await {
-                    log::warn!(
-                        "failed to abort block directory file {}: {abort}",
-                        self.location.0
-                    );
-                }
+                self.abort().await;
                 Err(e)
             }
         }
@@ -207,7 +212,10 @@ pub async fn write_segments(operator: &Operator, location: Location, ids: &[Uuid
     }
     let mut writer = FileWriter::create(operator, location, segments_schema()).await?;
     for chunk in ids.chunks(ROW_GROUP_ROWS) {
-        writer.write_row_group(vec![uuid_array(chunk)]).await?;
+        if let Err(e) = writer.write_row_group(vec![uuid_array(chunk)]).await {
+            writer.abort().await;
+            return Err(e);
+        }
     }
     writer.finish().await?;
     Ok(())
@@ -325,9 +333,17 @@ impl BlocksWriter {
         self.file.write_row_group(vec![ids, segment_idx]).await
     }
 
+    /// Aborts the open upload if writing failed before [`BlocksWriter::finish`].
+    pub async fn abort(self) {
+        self.file.abort().await;
+    }
+
     /// Returns the location and the footer offset of the file.
     pub async fn finish(mut self) -> Result<(Location, u64)> {
-        self.flush_row_group().await?;
+        if let Err(e) = self.flush_row_group().await {
+            self.file.abort().await;
+            return Err(e);
+        }
         self.file.finish().await
     }
 }

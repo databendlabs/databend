@@ -139,8 +139,15 @@ impl SecondaryIndexRefresh {
         {
             false => None,
             true => {
-                let value = DefaultExprBinder::try_new(ctx.clone())?
-                    .get_session_independent_missing_scalar(&base.schema(), field)?;
+                let value = match DefaultExprBinder::try_new(ctx.clone())?
+                    .get_session_independent_missing_scalar(&base.schema(), field)?
+                {
+                    Some(value) => Some(value),
+                    None if field.default_expr().is_none() => {
+                        Some(Scalar::default_value(&DataType::from(field.data_type())))
+                    }
+                    None => None,
+                };
                 Some(value.ok_or_else(|| {
                     ErrorCode::RefreshIndexError(format!(
                         "some blocks of table {} do not store column {}, and its default depends on the session; fill the column first, e.g. with UPDATE",

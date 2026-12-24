@@ -246,6 +246,56 @@ SELECT a FROM t WHERE b = 42 ORDER BY a
 4
 6
 
+# contains([.., NULL], x) must not prune matching NULL rows (plain or indexed).
+statement ok
+CREATE TABLE t_null_in (x INT NULL)
+
+statement ok
+INSERT INTO t_null_in VALUES (9), (10), (NULL), (NULL)
+
+query I
+SELECT count(*) FROM t_null_in WHERE contains([1, 2, NULL], x)
+----
+2
+
+statement ok
+CREATE INDEX idx_x ON t_null_in (x)
+
+query I
+REFRESH INDEX idx_x ON t_null_in
+----
+1
+
+query I
+SELECT count(*) FROM t_null_in WHERE contains([1, 2, NULL], x)
+----
+2
+
+# Type-sensitive predicates on NOT NULL columns must keep their result after refresh.
+statement ok
+CREATE TABLE t_typeof (x INT NOT NULL)
+
+statement ok
+INSERT INTO t_typeof VALUES (1), (2)
+
+query I
+SELECT x FROM t_typeof WHERE concat(typeof(x), to_string(x)) = 'INT1'
+----
+1
+
+statement ok
+CREATE INDEX idx_typeof_x ON t_typeof (x)
+
+query I
+REFRESH INDEX idx_typeof_x ON t_typeof
+----
+1
+
+query I
+SELECT x FROM t_typeof WHERE concat(typeof(x), to_string(x)) = 'INT1'
+----
+1
+
 statement ok
 UNSET enable_partial_update_dual_write
 

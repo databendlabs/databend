@@ -111,7 +111,7 @@ impl TableInfo {
     }
 
     pub fn database_name(&self) -> Result<&str> {
-        if self.engine() != "FUSE" {
+        if self.engine() != "FUSE" && !crate::schema::is_materialized_view_engine(self.engine()) {
             return Err(ErrorCode::Internal(format!(
                 "Invalid engine: {}",
                 self.engine()

@@ -60,6 +60,7 @@ pub use ownership::grant_table_ownership;
 pub use ownership::revoke_table_ownership;
 pub use query_log::InterpreterQueryLog;
 pub use result_cache::result_cache_key;
+pub(crate) use secondary_index::refresh_index_zone_map;
 pub use secondary_index::refresh_secondary_index;
 pub use secondary_index::secondary_index_table_meta;
 pub use stream::build_update_stream_reqs;

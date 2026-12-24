@@ -20,7 +20,7 @@ USE test_secondary_index_computed
 
 ## A VIRTUAL column has no stored values to index.
 statement ok
-CREATE TABLE v (id INT, w INT AS (id + 1) VIRTUAL)
+CREATE TABLE v (id INT, w BIGINT AS (id + 1) VIRTUAL)
 
 statement error 1601
 CREATE INDEX idx_w ON v (w)
@@ -39,7 +39,7 @@ statement ok
 INSERT INTO s VALUES (3, 'c')
 
 statement ok
-ALTER TABLE s ADD COLUMN h INT AS (id % 2) STORED
+ALTER TABLE s ADD COLUMN h INT AS (CAST(id % 2 AS INT)) STORED
 
 statement ok
 CREATE INDEX idx_h ON s (h)

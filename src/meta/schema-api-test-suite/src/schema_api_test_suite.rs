@@ -9295,8 +9295,15 @@ impl SchemaApiTestSuite {
         {
             info!("--- secondary index: bound hidden table, no index data to mark");
             let index_name_4 = "idx4".to_string();
+            let index_schema = |key_type: TableDataType| {
+                Arc::new(TableSchema::new(vec![
+                    TableField::new("index_key", key_type.wrap_nullable()),
+                    TableField::new("block_id", TableDataType::Binary),
+                ]))
+            };
             let create = |create_option, index_type| {
                 let index_table = (index_type == TableIndexType::Secondary).then(|| TableMeta {
+                    schema: index_schema(TableDataType::String),
                     options: maplit::btreemap! {"data_retention_period_in_hours".to_string() => "1".to_string()},
                     ..TableMeta::default()
                 });
@@ -9319,6 +9326,15 @@ impl SchemaApiTestSuite {
             let index_table = async |id: u64| -> anyhow::Result<TableMeta> {
                 Ok(mt.get_table_by_id(id).await?.unwrap().data)
             };
+
+            // A stale hidden-table template whose key type disagrees with the base column is rejected.
+            let mut mismatched = create(CreateOption::Create, TableIndexType::Secondary);
+            mismatched.index_table.as_mut().unwrap().schema =
+                index_schema(TableDataType::Number(NumberDataType::Int64));
+            assert!(matches!(
+                mt.create_table_index(mismatched).await,
+                Err(KVAppError::AppError(AppError::TableVersionMismatched(_)))
+            ));
 
             // The index and its hidden table name each other by ID.
             mt.create_table_index(create(CreateOption::Create, TableIndexType::Secondary))
