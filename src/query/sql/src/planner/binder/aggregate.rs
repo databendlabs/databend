@@ -1592,22 +1592,54 @@ impl Binder {
         }
 
         // Remove dependent group items, group by a, f(a, b), f(a), b ---> group by a,b
-        let mut results = vec![];
-        let mut other_group_items = bind_context
-            .aggregate_info
-            .group_items
+        let group_items = bind_context.aggregate_info.group_items.clone();
+        let mut other_group_items = group_items
             .iter()
             .map(|item| item.scalar.clone())
             .collect::<HashSet<_>>();
-        for item in bind_context.aggregate_info.group_items.iter() {
+        let mut pruned = Vec::with_capacity(group_items.len());
+        for item in group_items.iter() {
             other_group_items.remove(&item.scalar);
-            if prune_by_children(&item.scalar, &other_group_items) {
-                other_group_items.insert(item.scalar.clone());
-                continue;
-            }
-            results.push(item.clone());
+            pruned.push(prune_by_children(&item.scalar, &other_group_items));
             other_group_items.insert(item.scalar.clone());
         }
+        // A pruned key is computed after the aggregate from the keys it reads,
+        // to which the nodes written as it are matched as written. Pruning
+        // compares bound forms, which may be folded: `(a + (1 + 1)) * 3` reads
+        // the key `a + 2` bound, but not as written, and keeps its own item.
+        if pruned.contains(&true) {
+            let mut kept = KeyRegistry::ordinary();
+            for (key, item) in group_items.iter().enumerate() {
+                if pruned[key] {
+                    continue;
+                }
+                for (written, _) in ordinary_keys.iter().filter(|(_, s)| *s == item.scalar) {
+                    // A key without an identity is read only by its item.
+                    let _ =
+                        kept.register(select_items.exprs(), self.name_resolution_ctx, written, key);
+                }
+            }
+            for (key, item) in group_items.iter().enumerate() {
+                if pruned[key]
+                    && !ordinary_keys.iter().filter(|(_, s)| *s == item.scalar).all(
+                        |(written, _)| {
+                            kept.reads_only_keys(
+                                select_items.exprs(),
+                                self.name_resolution_ctx,
+                                written,
+                            )
+                        },
+                    )
+                {
+                    pruned[key] = false;
+                }
+            }
+        }
+        let results = group_items
+            .into_iter()
+            .zip(pruned)
+            .filter_map(|(item, pruned)| (!pruned).then_some(item))
+            .collect();
 
         bind_context.aggregate_info.replace_group_items(results);
 

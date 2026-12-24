@@ -664,6 +664,59 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         part.map(|_| KeyMatch::Part)
     }
 
+    /// Whether every column under the node `id` is under a node that reads
+    /// one of the keys `identities` of this SELECT, as binding after the
+    /// aggregate matches the nodes, outermost first, see `key_match`. A node
+    /// out of the domain reads none. The items of an alias are walked as
+    /// matching expands them.
+    #[recursive::recursive]
+    fn reads_only_keys(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        identities: &GroupingKeyIdentities,
+    ) -> bool {
+        if matches!(
+            self.key_match(arena, id, identities, 0),
+            Some(KeyMatch::Exact(_) | KeyMatch::Prefix { .. })
+        ) {
+            return true;
+        }
+        if let Some(alias) = self.alias_reference(arena, id) {
+            return alias
+                .positions
+                .iter()
+                .all(|position| self.item_reads_only_keys(*position, identities));
+        }
+        let Some((tag, children)) = self.identity_node(arena, id) else {
+            return false;
+        };
+        if matches!(tag, NodeTag::Column(_) | NodeTag::InternalColumn(..)) {
+            return false;
+        }
+        children.into_iter().all(|child| {
+            self.with_identity_child(arena, id, child, |this| {
+                this.reads_only_keys(arena, child, identities)
+            })
+        })
+    }
+
+    fn item_reads_only_keys(
+        &mut self,
+        position: usize,
+        identities: &GroupingKeyIdentities,
+    ) -> bool {
+        let Some(items) = self.items else {
+            return false;
+        };
+        match &items.item(position).source {
+            SelectItemSource::Expr { root, .. } => {
+                self.reads_only_keys(items.arena(), *root, identities)
+            }
+            SelectItemSource::Star { column, .. } => identities.column_key(*column).is_some(),
+        }
+    }
+
     /// `j['x']['y']` over the key `j['x']`, see the module documentation. The
     /// longest key wins, as the outermost node does. Over the key `j`, the
     /// base itself matches, so this is not reached. Only the keys that end in
@@ -1003,6 +1056,26 @@ impl KeyRegistry {
 
     pub(crate) fn finish(self) -> GroupingKeyIdentities {
         self.identities
+    }
+
+    /// Whether each way in `written` that GROUP BY writes a key reads only
+    /// the keys registered so far, written in a SELECT whose items are
+    /// `items`, see `register`. Then the key is computed from them after the
+    /// aggregate, where the nodes written as it are matched to them; else it
+    /// needs a group item of its own, even if its bound form is computed
+    /// from theirs, e.g. after folding.
+    pub(crate) fn reads_only_keys(
+        &self,
+        items: &SelectClauseExprs<'_>,
+        object_names: NameResolutionContext,
+        written: &[WrittenKey],
+    ) -> bool {
+        let mut memo = IdentityMemo::default();
+        let mut cx = IdentityContext::new(Some(items), object_names, &mut memo);
+        written.iter().all(|written| match written {
+            WrittenKey::Expr(root) => cx.reads_only_keys(items.arena(), *root, &self.identities),
+            WrittenKey::Item(position) => cx.item_reads_only_keys(*position, &self.identities),
+        })
     }
 
     /// Register `key` as each way in `written` that GROUP BY writes it, in a
