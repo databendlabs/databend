@@ -133,75 +133,12 @@ impl AuthMgr {
                 let tenant = session.get_current_tenant();
                 let identity = UserIdentity::new(&user_name, "%");
 
-                // create a new user for this identity if not exists
-                let user = match user_api
+                let ensure_user = jwt.custom.ensure_user.as_ref();
+                let mut user = match user_api
                     .get_user_with_client_ip(&tenant, identity.clone(), client_ip.as_deref())
                     .await
                 {
-                    Ok(mut user_info) => {
-                        if user_info.auth_info != AuthInfo::JWT {
-                            return Err(ErrorCode::AuthenticateFailure(
-                                "Authentication failed: user exists but is not configured for JWT authentication",
-                            ));
-                        }
-                        if let Some(ensure_user) = jwt.custom.ensure_user {
-                            let current_roles = user_info.grants.roles_vec();
-                            // ensure jwt roles to user if not exists
-                            if let Some(ref roles) = ensure_user.roles {
-                                for role in roles.iter() {
-                                    if !current_roles.contains(role) {
-                                        info!(
-                                            "JWT grant role to user: {} -> {}",
-                                            user_info.name, role
-                                        );
-                                        user_api
-                                            .grant_role_to_user(
-                                                &tenant,
-                                                user_info.identity(),
-                                                role.clone(),
-                                            )
-                                            .await?;
-                                        user_info.grants.grant_role(role.clone());
-                                    }
-                                }
-                            }
-                            if let Some(ref jwt_default_role) = ensure_user.default_role {
-                                // grant default role to user if not exists
-                                if !user_info.grants.roles().contains(jwt_default_role) {
-                                    info!(
-                                        "JWT grant default role to user: {} -> {}",
-                                        user_info.name, jwt_default_role
-                                    );
-                                    user_api
-                                        .grant_role_to_user(
-                                            &tenant,
-                                            user_info.identity(),
-                                            jwt_default_role.clone(),
-                                        )
-                                        .await?;
-                                    user_info.grants.grant_role(jwt_default_role.clone());
-                                }
-                                // ensure default role to jwt role
-                                if user_info.option.default_role() != Some(jwt_default_role) {
-                                    info!(
-                                        "JWT update default role for user: {} -> {}",
-                                        user_info.name, jwt_default_role
-                                    );
-                                    user_api
-                                        .update_user_default_role(
-                                            &tenant,
-                                            user_info.identity(),
-                                            Some(jwt_default_role.clone()),
-                                        )
-                                        .await?;
-                                    user_info
-                                        .option
-                                        .set_default_role(Some(jwt_default_role.clone()));
-                                }
-                            }
-                        }
-                        user_info
-                    }
+                    Ok(user) => user,
                     Err(e) => {
                         match e.code() {
                             ErrorCode::UNKNOWN_USER => {}
@@ -215,42 +152,72 @@ impl AuthMgr {
                                 )));
                             }
                         }
-                        let ensure_user = jwt
-                            .custom
-                            .ensure_user
-                            .ok_or_else(|| ErrorCode::AuthenticateFailure(format!("JWT authentication failed: ensure_user claim is missing and user does not exist: {}", e.message())))?;
-                        // create a new user if not exists
-                        let mut user_info = UserInfo::new(&user_name, "%", AuthInfo::JWT);
-                        if let Some(ref roles) = ensure_user.roles {
-                            for role in roles.clone().into_iter() {
-                                user_info.grants.grant_role(role);
-                            }
+                        let ensure_user = ensure_user.ok_or_else(|| {
+                            ErrorCode::AuthenticateFailure(format!(
+                                "JWT authentication failed: ensure_user claim is missing and user does not exist: {}",
+                                e.message()
+                            ))
+                        })?;
+                        let mut user = UserInfo::new(&user_name, "%", AuthInfo::JWT);
+                        for role in ensure_user
+                            .roles
+                            .iter()
+                            .flatten()
+                            .chain(&ensure_user.default_role)
+                        {
+                            user.grants.grant_role(role.clone());
                         }
-                        if let Some(ref default_role) = ensure_user.default_role {
-                            if !user_info.grants.roles().contains(default_role) {
-                                user_info.grants.grant_role(default_role.clone());
-                            }
-                            user_info
-                                .option
-                                .set_default_role(Some(default_role.clone()));
-                        }
-                        info!("JWT create user: {}", user_info.name);
+                        user.option
+                            .set_default_role(ensure_user.default_role.clone());
+                        info!("JWT create user: {}", user.name);
                         user_api
-                            .create_user(&tenant, user_info, &CreateOption::CreateIfNotExists)
+                            .create_user(&tenant, user, &CreateOption::CreateIfNotExists)
                             .await?;
-                        // The insert may have lost to another login. Use the persisted
-                        // account, including its stage ID, rather than the proposed user.
-                        let persisted = user_api
+                        // Another login may win the insert. Use the stored account and its stage ID.
+                        user_api
                             .get_user_with_client_ip(&tenant, identity, client_ip.as_deref())
-                            .await?;
-                        if persisted.auth_info != AuthInfo::JWT {
-                            return Err(ErrorCode::AuthenticateFailure(
-                                "Authentication failed: user exists but is not configured for JWT authentication",
-                            ));
-                        }
-                        persisted
+                            .await?
                     }
                 };
+
+                if user.auth_info != AuthInfo::JWT {
+                    return Err(ErrorCode::AuthenticateFailure(
+                        "Authentication failed: user exists but is not configured for JWT authentication",
+                    ));
+                }
+                // Reconcile the current token even if the account came from a raced insert.
+                if let Some(ensure_user) = ensure_user {
+                    for role in ensure_user
+                        .roles
+                        .iter()
+                        .flatten()
+                        .chain(&ensure_user.default_role)
+                    {
+                        if !user.grants.roles().contains(role) {
+                            info!("JWT grant role to user: {} -> {}", user.name, role);
+                            user_api
+                                .grant_role_to_user(&tenant, user.identity(), role.clone())
+                                .await?;
+                            user.grants.grant_role(role.clone());
+                        }
+                    }
+                    if let Some(default_role) = &ensure_user.default_role
+                        && user.option.default_role() != Some(default_role)
+                    {
+                        info!(
+                            "JWT update default role for user: {} -> {}",
+                            user.name, default_role
+                        );
+                        user_api
+                            .update_user_default_role(
+                                &tenant,
+                                user.identity(),
+                                Some(default_role.clone()),
+                            )
+                            .await?;
+                        user.option.set_default_role(Some(default_role.clone()));
+                    }
+                }
 
                 // check global network policy if user is not account admin
                 if !user.is_account_admin() && !global_network_policy.is_empty() {

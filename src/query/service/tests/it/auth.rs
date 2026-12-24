@@ -16,6 +16,8 @@ use base64::engine::general_purpose;
 use base64::prelude::*;
 use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::UserInfo;
+use databend_common_meta_app::principal::UserSetting;
+use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_users::CustomClaims;
 use databend_common_users::EnsureUser;
@@ -822,8 +824,18 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
     let mut session = TestFixture::create_dummy_session().await;
     let auth_mgr = AuthMgr::instance();
     let user_name = "test-ensure-default-role-user";
+    let tenant = session.get_current_tenant();
+    let user_api = UserApiProvider::instance();
+    user_api
+        .setting_api(&tenant)
+        .set_setting(UserSetting::create(
+            "enable_stage_instance_id",
+            UserSettingValue::UInt64(1),
+        ))
+        .await?;
 
-    // First, create a user with some roles but no default role
+    // First, create a user with some roles but no default role.
+    let stage_id;
     {
         let custom_claims = CustomClaims::new().with_ensure_user(EnsureUser {
             roles: Some(vec!["role1".to_string(), "role2".to_string()]),
@@ -846,6 +858,8 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
         assert!(roles.contains(&"role1".to_string()));
         assert!(roles.contains(&"role2".to_string()));
         assert!(user_info.option.default_role().is_none());
+        stage_id = user_info.stage_id;
+        assert!(stage_id.is_some());
     }
 
     // Now test ensure default role - set JWT role as default
@@ -938,6 +952,13 @@ async fn test_auth_mgr_ensure_default_role() -> anyhow::Result<()> {
         assert!(roles.contains(&"role2".to_string()));
         assert!(roles.contains(&"role3".to_string()));
         assert_eq!(user_info.option.default_role(), Some(&"role3".to_string()));
+        assert_eq!(user_info.stage_id, stage_id);
+        let persisted = user_api.get_user(&tenant, user_info.identity()).await?;
+        assert_eq!(
+            persisted.option.default_role(),
+            user_info.option.default_role()
+        );
+        assert_eq!(persisted.stage_id, stage_id);
     }
 
     Ok(())
