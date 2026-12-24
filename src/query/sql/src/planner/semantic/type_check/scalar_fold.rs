@@ -335,9 +335,9 @@ where A: TypeCheckAdapter
             domain: None,
             removable: false,
             deterministic: args.iter().all(|(_, facts)| facts.deterministic)
-                && !BUILTIN_FUNCTIONS
+                && BUILTIN_FUNCTIONS
                     .get_property(func_name)
-                    .is_some_and(|property| property.non_deterministic),
+                    .is_none_or(|property| property.is_deterministic()),
             column_free,
             evaluable,
         };
@@ -421,15 +421,14 @@ where A: TypeCheckAdapter
         let Some(property) = BUILTIN_FUNCTIONS.get_property(func_name) else {
             return;
         };
-        if !property.non_deterministic {
+        if property.is_deterministic() {
             return;
         }
-        if property.context_deps.is_empty() {
+        let deps = property.context_deps();
+        if deps.is_empty() {
             self.adapter.set_result_cache_uncacheable();
         } else {
-            self.func_ctx
-                .query_specific_values
-                .record_deps(property.context_deps);
+            self.func_ctx.query_specific_values.record_deps(deps);
         }
     }
 
@@ -437,9 +436,9 @@ where A: TypeCheckAdapter
         call: &expr::FunctionCall<usize>,
         arg_facts: &[ArgFacts],
     ) -> bool {
-        !BUILTIN_FUNCTIONS
+        BUILTIN_FUNCTIONS
             .get_property(&call.function.signature.name)
-            .is_some_and(|property| property.non_deterministic)
+            .is_none_or(|property| property.is_deterministic())
             && arg_facts.iter().all(|arg| arg.deterministic)
     }
 

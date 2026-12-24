@@ -1471,10 +1471,10 @@ impl Display for FunctionSignature {
 impl Display for FunctionProperty {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         let mut properties = Vec::new();
-        if self.non_deterministic {
+        if !self.is_deterministic() {
             properties.push("non_deterministic".to_string());
         }
-        for dep in self.context_deps.iter() {
+        for dep in self.context_deps().iter() {
             properties.push(format!("depends_on_{}", dep.name()));
         }
         if self.depends_on_other_rows {

@@ -217,9 +217,7 @@ mod tests {
             |_, _, _| FunctionDomain::Full,
             |a, b, _| a > b,
         );
-        let prop = FunctionProperty::default()
-            .non_deterministic()
-            .depends_on_other_rows();
+        let prop = FunctionProperty::default().depends_on_other_rows();
         r.properties.insert("rd".into(), prop);
         r.register_1_arg_core::<Int64Type, Int64Type, _, _>(
             "rd",
