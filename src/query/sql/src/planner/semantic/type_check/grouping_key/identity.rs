@@ -296,6 +296,13 @@ impl GroupingKeyIdentities {
 /// What identifies an async function besides its arguments.
 fn async_function_tag(function: &CoreAsyncFunction<'_>) -> String {
     match function {
+        // TODO: The tag uses the sequence name as written; the display name of
+        // the bound call, by which the async rewriter shares one value among
+        // calls, uses it normalized. Since v1.2.968, before keys were matched
+        // by how they are written, `nextval(S)` reads the value of `nextval(s)`,
+        // but `nextval("s")`, which names the same sequence, is another call
+        // with another value, in a key too. Decide whether a name written two
+        // ways is one call.
         CoreAsyncFunction::NextVal { sequence } => format!("nextval/{sequence}"),
         CoreAsyncFunction::ReadFile(function) => {
             format!("read_file/{}", function.stage.is_some())
