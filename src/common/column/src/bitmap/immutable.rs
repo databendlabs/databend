@@ -319,7 +319,7 @@ impl Bitmap {
                     let vec = chunk_iter_to_vec(chunks.chain(std::iter::once(remainder)));
                     MutableBitmap::from_vec(vec, data.length)
                 } else {
-                    MutableBitmap::from_vec(data.bytes.as_ref().to_vec(), data.length)
+                    MutableBitmap::from_vec(data.as_slice().0.to_vec(), data.length)
                 }
             }
             Either::Right(data) => data,

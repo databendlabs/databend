@@ -35,7 +35,13 @@ serde_json = { workspace = true }
 simdutf8 = { workspace = true }
 
 [dev-dependencies]
+divan = { workspace = true }
 proptest = { workspace = true }
+rand = { workspace = true }
+
+[[bench]]
+name = "select"
+harness = false
 
 [lints]
 workspace = true

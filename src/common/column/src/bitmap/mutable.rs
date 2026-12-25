@@ -95,11 +95,12 @@ impl MutableBitmap {
         }
     }
 
-    /// Initializes a new [`MutableBitmap`] from a [`Vec<u8>`] and a length.
+    /// Initializes a new [`MutableBitmap`] from a [`Vec<u8>`] and a length, dropping the bytes
+    /// past `length`, since appends start after the last byte.
     /// # Errors
     /// This function errors iff `length > bytes.len() * 8`
     #[inline]
-    pub fn try_new(bytes: Vec<u8>, length: usize) -> Result<Self, Error> {
+    pub fn try_new(mut bytes: Vec<u8>, length: usize) -> Result<Self, Error> {
         if length > bytes.len().saturating_mul(8) {
             return Err(Error::InvalidArgumentError(format!(
                 "The length of the bitmap ({}) must be `<=` to the number of bytes times 8 ({})",
@@ -107,6 +108,7 @@ impl MutableBitmap {
                 bytes.len().saturating_mul(8)
             )));
         }
+        bytes.truncate(length.div_ceil(8));
         Ok(Self {
             length,
             buffer: bytes,
