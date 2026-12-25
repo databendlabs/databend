@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 
 use databend_common_ast::ast::Statement;
-use databend_common_ast::ast::TypeName;
 use databend_common_ast::ast::UDFArgs;
 use databend_common_ast::ast::UDFDefinition;
 use databend_common_ast::parser::Dialect;
@@ -66,11 +65,6 @@ impl BuiltinUDFs {
                     match &arg_types {
                         UDFArgs::Types(types) => {
                             for arg_type in types {
-                                if matches!(arg_type, TypeName::StageLocation) {
-                                    return Err(ErrorCode::InvalidArgument(
-                                        "StageLocation must have a corresponding variable name",
-                                    ));
-                                }
                                 arg_datatypes.push(resolve_type_name_udf(arg_type)?);
                             }
                         }

@@ -1,7 +1,7 @@
 >>>> drop table if exists t16
 >>>> create table t16(a int, b int)
 >>>> drop stage if exists s16
->>>> create stage s16 url='fs:///tmp/00_0016/';
+>>>> create stage s16 url='s3://testbucket/00_0016/' connection=(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='http://127.0.0.1:9900');
 >>>> unset global purge_duplicated_files_in_copy;
 >>>> copy into t16 from @s16 file_format = (type = CSV) purge = true
 i1.csv	2	0	NULL	NULL

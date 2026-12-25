@@ -460,14 +460,24 @@ def test_no_session(caps):
         final_uri = body["final_uri"]
         next_uri = body["next_uri"]
         assert next_uri and next_uri != final_uri, body
-        response = client.get(
-            f"http://localhost:8000{next_uri}", auth=auth, headers=headers, timeout=30
-        )
-        assert response.status_code == 200, response.text
-        assert HEADER_SESSION not in response.headers, response.headers
-        body = response.json()
-        assert body["error"] is None, body
-        assert body["data"] == [["2"], ["3"]], body
+        # Finalizing a still-running query can close it before execution finishes.
+        data = body["data"]
+        for _ in range(10):
+            response = client.get(
+                f"http://localhost:8000{next_uri}", auth=auth, headers=headers, timeout=30
+            )
+            assert response.status_code == 200, response.text
+            assert HEADER_SESSION not in response.headers, response.headers
+            body = response.json()
+            assert body["error"] is None, body
+            data.extend(body["data"])
+            next_uri = body["next_uri"]
+            if next_uri == final_uri:
+                break
+            assert next_uri, body
+        else:
+            pytest.fail("pagination did not finish within 10 pages")
+        assert data == [[str(i)] for i in range(5)], data
         response = client.get(
             f"http://localhost:8000{final_uri}", auth=auth, headers=headers, timeout=30
         )

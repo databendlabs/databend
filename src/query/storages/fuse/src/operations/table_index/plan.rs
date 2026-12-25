@@ -487,35 +487,32 @@ impl IndexPresence {
         concurrency: usize,
         eager: bool,
     ) -> Result<Vec<(usize, u16)>> {
-        // Local `fs` `readdir` leaves `content_length == 0` and serves `stat` locally.
-        if self.operator.info().scheme() != "fs" {
-            let mut pending: HashMap<&str, usize> = HashMap::new();
-            for (_, _, path, _) in checks {
-                if let Some(prefix) = index_v2_prefix(path)
-                    && !self.listed.contains_key(prefix)
-                {
-                    *pending.entry(prefix).or_insert(0) += 1;
-                }
+        let mut pending: HashMap<&str, usize> = HashMap::new();
+        for (_, _, path, _) in checks {
+            if let Some(prefix) = index_v2_prefix(path)
+                && !self.listed.contains_key(prefix)
+            {
+                *pending.entry(prefix).or_insert(0) += 1;
             }
-            let mut to_list: Vec<String> = pending
-                .into_iter()
-                .filter(|(prefix, count)| {
-                    let prior = self.seen.get(*prefix).copied().unwrap_or(0);
-                    prior + usize::from(eager) * count >= self.threshold
-                })
-                .map(|(prefix, _)| prefix.to_string())
-                .collect();
-            to_list.sort_unstable();
-            for prefix in to_list {
-                let entries = list_prefix_sizes(
-                    &self.operator,
-                    &prefix,
-                    self.ctx.as_ref(),
-                    self.max_list_entries,
-                )
-                .await?;
-                self.listed.insert(prefix, entries);
-            }
+        }
+        let mut to_list: Vec<String> = pending
+            .into_iter()
+            .filter(|(prefix, count)| {
+                let prior = self.seen.get(*prefix).copied().unwrap_or(0);
+                prior + usize::from(eager) * count >= self.threshold
+            })
+            .map(|(prefix, _)| prefix.to_string())
+            .collect();
+        to_list.sort_unstable();
+        for prefix in to_list {
+            let entries = list_prefix_sizes(
+                &self.operator,
+                &prefix,
+                self.ctx.as_ref(),
+                self.max_list_entries,
+            )
+            .await?;
+            self.listed.insert(prefix, entries);
         }
 
         let mut missing = Vec::new();

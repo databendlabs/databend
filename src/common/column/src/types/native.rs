@@ -172,98 +172,6 @@ impl NativeType for F64 {
     }
 }
 
-/// The in-memory representation of the DayMillisecond variant of arrow's "Interval" logical type.
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Hash, Zeroable, Pod)]
-#[allow(non_camel_case_types)]
-#[repr(C)]
-pub struct days_ms(pub i32, pub i32);
-
-impl days_ms {
-    /// A new [`days_ms`].
-    #[inline]
-    pub fn new(days: i32, milliseconds: i32) -> Self {
-        Self(days, milliseconds)
-    }
-
-    /// The number of days
-    #[inline]
-    pub fn days(&self) -> i32 {
-        self.0
-    }
-
-    /// The number of milliseconds
-    #[inline]
-    pub fn milliseconds(&self) -> i32 {
-        self.1
-    }
-}
-
-impl NativeType for days_ms {
-    const PRIMITIVE: PrimitiveType = PrimitiveType::DaysMs;
-    type Bytes = [u8; 8];
-    #[inline]
-    fn to_le_bytes(&self) -> Self::Bytes {
-        let days = self.0.to_le_bytes();
-        let ms = self.1.to_le_bytes();
-        let mut result = [0; 8];
-        result[0] = days[0];
-        result[1] = days[1];
-        result[2] = days[2];
-        result[3] = days[3];
-        result[4] = ms[0];
-        result[5] = ms[1];
-        result[6] = ms[2];
-        result[7] = ms[3];
-        result
-    }
-
-    #[inline]
-    fn to_be_bytes(&self) -> Self::Bytes {
-        let days = self.0.to_be_bytes();
-        let ms = self.1.to_be_bytes();
-        let mut result = [0; 8];
-        result[0] = days[0];
-        result[1] = days[1];
-        result[2] = days[2];
-        result[3] = days[3];
-        result[4] = ms[0];
-        result[5] = ms[1];
-        result[6] = ms[2];
-        result[7] = ms[3];
-        result
-    }
-
-    #[inline]
-    fn from_le_bytes(bytes: Self::Bytes) -> Self {
-        let mut days = [0; 4];
-        days[0] = bytes[0];
-        days[1] = bytes[1];
-        days[2] = bytes[2];
-        days[3] = bytes[3];
-        let mut ms = [0; 4];
-        ms[0] = bytes[4];
-        ms[1] = bytes[5];
-        ms[2] = bytes[6];
-        ms[3] = bytes[7];
-        Self(i32::from_le_bytes(days), i32::from_le_bytes(ms))
-    }
-
-    #[inline]
-    fn from_be_bytes(bytes: Self::Bytes) -> Self {
-        let mut days = [0; 4];
-        days[0] = bytes[0];
-        days[1] = bytes[1];
-        days[2] = bytes[2];
-        days[3] = bytes[3];
-        let mut ms = [0; 4];
-        ms[0] = bytes[4];
-        ms[1] = bytes[5];
-        ms[2] = bytes[6];
-        ms[3] = bytes[7];
-        Self(i32::from_be_bytes(days), i32::from_be_bytes(ms))
-    }
-}
-
 /// The in-memory representation of the MonthDayNano variant of the "Interval" logical type.
 #[derive(
     Debug,
@@ -404,12 +312,6 @@ impl NativeType for months_days_micros {
     }
 }
 
-impl std::fmt::Display for days_ms {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}d {}ms", self.days(), self.milliseconds())
-    }
-}
-
 impl std::fmt::Display for months_days_micros {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
@@ -419,15 +321,6 @@ impl std::fmt::Display for months_days_micros {
             self.days(),
             self.microseconds()
         )
-    }
-}
-
-impl Neg for days_ms {
-    type Output = Self;
-
-    #[inline(always)]
-    fn neg(self) -> Self::Output {
-        Self::new(-self.days(), -self.milliseconds())
     }
 }
 

@@ -1,0 +1,63 @@
+## Copyright 2023 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+# Virtual computed column expressions are no script text.
+
+statement ok
+CREATE OR REPLACE DATABASE test_script_name_virtual_column
+
+statement ok
+USE test_script_name_virtual_column
+
+statement ok
+CREATE TABLE t(id INT, v INT, w BIGINT AS (id + v) VIRTUAL)
+
+statement ok
+INSERT INTO t (id, v) VALUES (1, 10), (2, 20)
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT sum(w) FROM t) + (SELECT id);
+    RETURN y;
+END;
+$$;
+----
+133
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT count(*) FROM t WHERE w > 15) + (SELECT id);
+    RETURN y;
+END;
+$$;
+----
+101
+
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT max(w) FROM (SELECT * FROM t)) + (SELECT id);
+    RETURN y;
+END;
+$$;
+----
+122
+
+statement ok
+DROP DATABASE test_script_name_virtual_column

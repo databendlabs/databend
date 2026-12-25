@@ -43,6 +43,18 @@ select check_json('{ "x" : "abc", "y" : false, "z": 10} ')
 ----
 NULL
 
+# Extended syntax: `undefined`, `inf` and a comma after the last member of an object are
+# valid.
+query TTT
+select check_json('undefined'), check_json('inf'), check_json('{"a":1,}')
+----
+NULL NULL NULL
+
+query B
+select check_json('undefine') is not null
+----
+1
+
 query T
 select check_json('[1,')
 ----

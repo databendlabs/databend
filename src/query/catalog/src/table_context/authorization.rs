@@ -65,4 +65,10 @@ pub trait TableContextAuthorization: Send + Sync {
     /// Returns a grant-only visibility checker (no ownership loaded).
     /// Callers handle ownership lazily via the public helper.
     async fn get_db_table_grant_checker(&self) -> Result<GrantObjectVisibilityChecker>;
+
+    /// Whether the query has listed all ownerships of the tenant, so that a visibility checker
+    /// with ownerships costs no more meta requests.
+    fn ownerships_listed(&self) -> bool {
+        false
+    }
 }

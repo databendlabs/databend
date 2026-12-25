@@ -104,6 +104,9 @@ impl Rule for RuleGroupingSetsToUnion {
         let RelOperator::Aggregate(agg) = agg_expr.plan() else {
             return Ok(());
         };
+        if agg.from_distinct {
+            return Ok(());
+        }
         let agg_input = agg_expr.child(0)?;
         let agg_input_columns: Vec<Symbol> = RelExpr::with_s_expr(agg_input)
             .derive_relational_prop()?

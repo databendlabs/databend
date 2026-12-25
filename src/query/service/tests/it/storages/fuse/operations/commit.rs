@@ -30,7 +30,6 @@ use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::query_kind::QueryKind;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReport;
@@ -46,7 +45,6 @@ use databend_common_catalog::table_function::TableFunction;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_io::prelude::InputFormatSettings;
@@ -139,7 +137,6 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
 use futures::TryStreamExt;
-use walkdir::WalkDir;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fuse_occ_retry() -> anyhow::Result<()> {
@@ -299,17 +296,18 @@ async fn test_commit_to_meta_server() -> anyhow::Result<()> {
 
             let operator = fuse_table.get_operator();
             let table_data_prefix = fuse_table.meta_location_generator().prefix();
-            let storage_meta_data = operator.info();
-            let storage_prefix = storage_meta_data.root();
 
             let mut ss_count = 0;
             // check snapshot dir
-            for entry in WalkDir::new(format!(
-                "{}/{}/{}",
-                storage_prefix, table_data_prefix, FUSE_TBL_SNAPSHOT_PREFIX
-            )) {
-                let entry = entry.unwrap();
-                if entry.file_type().is_file() {
+            let mut lister = operator
+                .lister_with(&format!(
+                    "{}/{}/",
+                    table_data_prefix, FUSE_TBL_SNAPSHOT_PREFIX
+                ))
+                .recursive(true)
+                .await?;
+            while let Some(entry) = lister.try_next().await? {
+                if entry.metadata().is_file() {
                     ss_count += 1;
                 }
             }
@@ -872,21 +870,6 @@ impl TableContextRuntimeFilter for CtxDelegation {
 
     fn runtime_filter_reports(&self) -> HashMap<usize, Vec<RuntimeFilterReport>> {
         HashMap::new()
-    }
-
-    fn get_bloom_runtime_filter_with_id(
-        &self,
-        _id: usize,
-    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
-        todo!()
-    }
-
-    fn get_inlist_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        todo!()
-    }
-
-    fn get_min_max_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        todo!()
     }
 
     fn has_bloom_runtime_filters(&self, _id: usize) -> bool {

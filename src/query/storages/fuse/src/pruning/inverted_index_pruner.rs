@@ -30,6 +30,7 @@ use opendal::Operator;
 use tantivy::query::Query;
 use tantivy::query::QueryClone;
 use tantivy::query::QueryParser;
+use tantivy::query::QueryParserError;
 use tantivy::query_grammar::parse_query_lenient;
 
 use crate::io::create_index_schema;
@@ -234,17 +235,21 @@ pub fn create_inverted_index_query(
         .as_ref()
         .map(|o| o.lenient)
         .unwrap_or_default();
+    // Parsed with the lenient grammar, whose time is linear: the strict one doubles its time
+    // with every nested group. The two differ on a few inputs, as `a OR\nb`.
+    let (ast, errors) = parse_query_lenient(&inverted_index_info.query_text);
     let query = if lenient {
         // If lenient is TRUE, invalid query text will not report an error.
         query_parser
-            .parse_query_lenient(&inverted_index_info.query_text)
+            .build_query_from_user_input_ast_lenient(ast.clone())
             .0
     } else {
-        query_parser.parse_query(&inverted_index_info.query_text)?
+        if !errors.is_empty() {
+            let query_text = inverted_index_info.query_text.clone();
+            return Err(QueryParserError::SyntaxError(query_text).into());
+        }
+        query_parser.build_query_from_user_input_ast(ast.clone())?
     };
-    // The AST only supplements query_terms() with expansion warmups; it does not change the
-    // executable query or its lenient/strict parsing behavior.
-    let (ast, _) = parse_query_lenient(&inverted_index_info.query_text);
     let warmup = InvertedIndexWarmupInfo::try_create(
         query.as_ref(),
         &ast,

@@ -1,0 +1,202 @@
+# Types inferred by TableField::try_from, and by TableField::from_foreign_arrow if they differ
+int8 (Int8): Int8 NULL
+int32 (Int32): Int32 NULL
+int64 (Int64): Int64 NULL
+uint64 (UInt64): UInt64 NULL
+float32 (Float32): Float32 NULL
+float64 (Float64): Float64 NULL
+boolean (Boolean): Boolean NULL
+utf8 (Utf8): String NULL
+large_utf8 (LargeUtf8): String NULL
+utf8_view (Utf8View): String NULL
+binary (Binary): Binary NULL
+large_binary (LargeBinary): Binary NULL
+binary_view (BinaryView): Binary NULL
+fixed_size_binary_2 (FixedSizeBinary(2)): Binary NULL
+decimal64_10_2 (Decimal64(10, 2)): Decimal(10, 2) NULL
+decimal128_10_2 (Decimal128(10, 2)): Decimal(10, 2) NULL
+decimal128_38_0 (Decimal128(38, 0)): Decimal(38, 0) NULL
+decimal256_40_0 (Decimal256(40, 0)): Decimal(40, 0) NULL
+date32 (Date32): Date NULL
+date64 (Date64): Date NULL
+timestamp_us (Timestamp(µs)): Timestamp NULL
+timestamp_s (Timestamp(s)): Timestamp NULL
+timestamp_ns_tz (Timestamp(ns, "+08:00")): Timestamp NULL
+int64_with_null (Int64): Int64 NULL
+utf8_with_null (Utf8): String NULL
+list_int32_with_null_row (List(Int32)): Array(Int32 NULL) NULL
+fixed_list_float32_2_with_null_row (FixedSizeList(2 x Float32)): Array(Float32 NULL) NULL
+fixed_list_int32_2_not_null_items_with_null_row (FixedSizeList(2 x non-null Int32)): Array(Int32) NULL
+list_timestamp_s_out_of_range (List(Timestamp(s))): Array(Timestamp NULL) NULL
+list_timestamp_s_out_of_range_in_null_row (List(Timestamp(s))): Array(Timestamp NULL) NULL
+null (Null): NULL
+list_int32 (List(Int32)): Array(Int32 NULL) NULL
+list_utf8 (List(Utf8)): Array(String NULL) NULL
+large_list_int64 (LargeList(Int64)): Array(Int64 NULL) NULL
+fixed_list_float32_2 (FixedSizeList(2 x Float32)): Array(Float32 NULL) NULL
+fixed_list_float32_2_null_item (FixedSizeList(2 x Float32)): Array(Float32 NULL) NULL
+fixed_list_uint64_1 (FixedSizeList(1 x non-null UInt64)): Array(UInt64) NULL
+struct_int8_utf8 (Struct("a": Int8, "b": Utf8)): Tuple(a Int8 NULL, b String NULL) NULL
+map_utf8_int32 (Map("entries": non-null Struct("key": non-null Utf8, "value": Int32), unsorted)): Map(String, Int32 NULL) NULL
+dictionary_utf8 (Dictionary(Int32, Utf8)): String NULL
+decimal_negative_scale (Decimal128(10, -2)): error 1001 / error 1001
+timestamp_ms_tz (Timestamp(ms, "UTC")): Timestamp NULL
+fixed_binary (FixedSizeBinary(4)): Binary NULL
+float16 (Float16): error 1001 / error 1001
+list_of_variant (List(LargeBinary, field: 'Variant_on_LargeBinary', metadata: {"Extension": "Variant"})): Array(Variant NULL)
+struct_of_opaque (Struct("Opaque_on_FixedSizeList(1 x non-null UInt64)": FixedSizeList(1 x non-null UInt64), metadata: {"Extension": "Opaque"})): Tuple(Opaque_on_FixedSizeList(1 x non-null UInt64) Opaque(1) NULL,) NULL / error 1010
+map_utf8_int32_field (Map("entries": non-null Struct("key": non-null Utf8, "value": Int32), unsorted)): Map(String, Int32 NULL) NULL
+dictionary_large_binary (Dictionary(Int32, LargeBinary)): Binary NULL
+
+# Arrow types each extension type is inferred on, by both unless noted; on the others it is malformed (error 1010)
+EmptyArray: Boolean
+EmptyMap: Boolean
+Variant: Binary, LargeBinary
+Bitmap: Binary, LargeBinary
+Geometry: Binary, LargeBinary
+Geography: Binary, LargeBinary
+Interval: Decimal128(38, 0)
+TimestampTz: Decimal128(38, 0)
+TimestampNtz: Timestamp(µs)
+Unknown: (none)
+Vector: FixedSizeList(4 x non-null Float32), FixedSizeList(4 x Float32)
+Opaque: FixedSizeList(3 x non-null UInt64) (try_from only)
+
+# Inputs accepted for each type by Column::from_arrow_rs (internal) and Column::from_foreign_arrow (import); both reject the others.
+
+NULL
+  null: NULL [NULL, NULL, NULL]
+
+Array(Nothing)
+  boolean: Array(Nothing) [true, true, true]
+
+Map(Nothing)
+  boolean: Map(Nothing) [true, true, true]
+
+Boolean
+  boolean: Boolean [true, false, false]
+
+Binary
+  binary: Binary [6162, , 0001]
+  large_binary: Binary [78, 797a, ]
+  binary_view: Binary [6162, , 6c6f6e6720656e6f7567682062696e617279]
+  fixed_size_binary_2: Binary [6162, 6364, 0001]
+
+String
+  utf8: String [1, , 2020-01-02]
+  large_utf8: String [x, {"a":1}, 3]
+  utf8_view: String [a, bb, a longer string]
+  dictionary_utf8: String [q, p, q]
+
+Int32
+  int32: Int32 [1, 2, 3]
+  date32: import only: Int32 [0, 1, 19000]
+
+Int64
+  int64: Int64 [1, 2, 9223372036854775807]
+  date64: import only: Int64 [0, 86400000, -86400000]
+  timestamp_us: import only: Int64 [1, 2000000, -3]
+  timestamp_s: import only: Int64 [1, 2, 1700000000]
+  timestamp_ns_tz: import only: Int64 [1000, 2000000, 3]
+
+Float64
+  float64: Float64 [1.5, 0.0, 1e300]
+
+Decimal(10, 2)
+  decimal64_10_2: Decimal(10, 2) [1.23, 0.00, -0.01]
+  decimal128_10_2: Decimal(10, 2) [1.23, 10000000.00, -0.01]
+
+Decimal(38, 0)
+  decimal128_38_0: Decimal(38, 0) [1, 0, 56713727820156410577229101238628035242]
+
+Timestamp
+  timestamp_us: Timestamp [1970-01-01T00:00:00.000001, 1970-01-01T00:00:02, 1969-12-31T23:59:59.999997]
+  timestamp_s: import only: Timestamp [1970-01-01T00:00:01, 1970-01-01T00:00:02, 2023-11-14T22:13:20]
+  timestamp_ns_tz: import only: Timestamp [1970-01-01T00:00:00.000001, 1970-01-01T00:00:00.002, 1970-01-01T00:00:00]
+
+TimestampTz
+  decimal128_38_0: TimestampTz [1, 0, 56713727820156410577229101238628035242]
+
+Timestamp_Ntz
+  timestamp_us: Timestamp_Ntz [1970-01-01T00:00:00.000001, 1970-01-01T00:00:02, 1969-12-31T23:59:59.999997]
+
+Date
+  date32: Date [1970-01-01, 1970-01-02, 2022-01-08]
+  date64: import only: Date [1970-01-01, 1970-01-02, 1969-12-31]
+
+Interval
+  decimal128_38_0: Interval [1, 0, 56713727820156410577229101238628035242]
+
+Int64 NULL
+  int64: Int64 NULL [1, 2, 9223372036854775807]
+  date64: import only: Int64 NULL [0, 86400000, -86400000]
+  timestamp_us: import only: Int64 NULL [1, 2000000, -3]
+  timestamp_s: import only: Int64 NULL [1, 2, 1700000000]
+  timestamp_ns_tz: import only: Int64 NULL [1000, 2000000, 3]
+  int64_with_null: Int64 NULL [1, NULL, 3]
+
+String NULL
+  utf8: String NULL [1, , 2020-01-02]
+  large_utf8: String NULL [x, {"a":1}, 3]
+  utf8_view: String NULL [a, bb, a longer string]
+  utf8_with_null: String NULL [a, NULL, c]
+  dictionary_utf8: String NULL [q, p, q]
+
+Array(Int32)
+  list_int32: Array(Int32) [[1, 2], [3], []]
+
+Array(Int32) NULL
+  list_int32_with_null_row: Array(Int32) NULL [[1], NULL, []]
+  fixed_list_int32_2_not_null_items_with_null_row: Array(Int32) NULL [[1, 2], NULL]
+  list_int32: Array(Int32) NULL [[1, 2], [3], []]
+
+Array(Timestamp NULL)
+
+Array(Timestamp NULL) NULL
+  list_timestamp_s_out_of_range_in_null_row: import only: Array(Timestamp NULL) NULL [[1970-01-01T00:00:01], NULL]
+
+Array(Int64)
+  list_timestamp_s_out_of_range: import only: Array(Int64) [[1, 9223372036855]]
+
+Array(String)
+  list_utf8: Array(String) [[5], [], [x, 7]]
+
+Map(String, Int32 NULL)
+  map_utf8_int32: Map(String, Int32 NULL) [{k1: 1, k2: 2}, {}, {k3: 3}]
+
+Tuple(Int8 NULL, String)
+  struct_int8_utf8: Tuple(Int8 NULL, String) [{1: 1, 2: a}, {1: 2, 2: b}, {1: 3, 2: c}]
+
+Bitmap
+  binary: Bitmap [6162, , 0001]
+  large_binary: Bitmap [78, 797a, ]
+  binary_view: Bitmap [6162, , 6c6f6e6720656e6f7567682062696e617279]
+  fixed_size_binary_2: Bitmap [6162, 6364, 0001]
+
+Variant
+  binary: Variant [6162, , 0001]
+  large_binary: Variant [78, 797a, ]
+  binary_view: Variant [6162, , 6c6f6e6720656e6f7567682062696e617279]
+  fixed_size_binary_2: Variant [6162, 6364, 0001]
+
+Geometry
+  binary: Geometry [6162, , 0001]
+  large_binary: Geometry [78, 797a, ]
+  binary_view: Geometry [6162, , 6c6f6e6720656e6f7567682062696e617279]
+  fixed_size_binary_2: Geometry [6162, 6364, 0001]
+
+Geography
+  binary: Geography [6162, , 0001]
+  large_binary: Geography [78, 797a, ]
+  binary_view: Geography [6162, , 6c6f6e6720656e6f7567682062696e617279]
+  fixed_size_binary_2: Geography [6162, 6364, 0001]
+
+Vector(2)
+  fixed_list_float32_2: Vector(2) [[1.0, 2.0], [0.5, 0.0], [3.0, 4.0]]
+
+Vector(2) NULL
+  fixed_list_float32_2_with_null_row: Vector(2) NULL [[1.0, 2.0], NULL]
+  fixed_list_float32_2: Vector(2) NULL [[1.0, 2.0], [0.5, 0.0], [3.0, 4.0]]
+
+Opaque(1)
+  fixed_list_uint64_1: internal only: Opaque(1) [[7], [8], [9]]

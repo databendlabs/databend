@@ -61,7 +61,7 @@ pub struct PreEncodedColumnChunk {
     pub dictionary_page_offset: Option<i64>,
 }
 
-fn write_single_field_to_writers(
+pub(super) fn write_single_field_to_writers(
     single_schema: &Arc<Schema>,
     writers: &mut [ArrowColumnWriter],
     entry: BlockEntry,

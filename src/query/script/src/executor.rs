@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use databend_common_ast::Span;
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::Statement;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 
@@ -23,6 +24,8 @@ use crate::ir::ColumnAccess;
 use crate::ir::IterRef;
 use crate::ir::LabelRef;
 use crate::ir::ScriptIR;
+use crate::ir::ScriptVarRef;
+use crate::ir::ScriptVarSource;
 use crate::ir::SetRef;
 use crate::ir::VarRef;
 
@@ -31,7 +34,7 @@ pub trait Client {
     type Set: Clone;
 
     #[allow(async_fn_in_trait)]
-    async fn query(&self, query: &str) -> Result<Self::Set>;
+    async fn query(&self, stmt: &Statement, names: Vec<ScriptVarValue>) -> Result<Self::Set>;
     fn var_to_ast(&self, scalar: &Self::Var) -> Result<Expr>;
     fn read_from_set(&self, block: &Self::Set, row: usize, col: &ColumnAccess)
     -> Result<Self::Var>;
@@ -46,6 +49,13 @@ pub trait Client {
 pub enum ReturnValue<C: Client> {
     Var(C::Var),
     Set(C::Set),
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptVarValue {
+    pub table: Option<String>,
+    pub column: String,
+    pub value: Expr,
 }
 
 #[derive(Debug)]
@@ -120,14 +130,13 @@ impl<C: Client> Executor<C> {
             .clone();
         match &line {
             ScriptIR::Query { stmt, to_set } => {
-                let sql = stmt
-                    .subst(self.client.unquoted_ident_case_sensitive()?, |var| {
-                        self.client.var_to_ast(self.get_var(&var)?)
-                    })?
-                    .to_string();
+                let query = stmt.subst(self.client.unquoted_ident_case_sensitive()?, |var| {
+                    self.client.var_to_ast(self.get_var(&var)?)
+                })?;
+                let names = self.script_var_values(&stmt.script_var_refs)?;
                 let block = self
                     .client
-                    .query(&sql)
+                    .query(&query, names)
                     .await
                     .map_err(|err| err.set_span(stmt.span))?;
                 self.sets.insert(to_set.clone(), block);
@@ -200,6 +209,33 @@ impl<C: Client> Executor<C> {
         self.pc += 1;
 
         Ok(())
+    }
+
+    /// A row variable column missing from the current row has no value; SQL resolves it.
+    fn script_var_values(&self, names: &[ScriptVarRef]) -> Result<Vec<ScriptVarValue>> {
+        let mut values = Vec::with_capacity(names.len());
+        for name in names {
+            let value = match &name.value {
+                ScriptVarSource::Var(var) => self.client.var_to_ast(self.get_var(var)?)?,
+                ScriptVarSource::Column { iter, column } => {
+                    let cursor = self.get_iter(iter)?;
+                    if cursor.row >= cursor.len {
+                        continue;
+                    }
+                    let block = self.get_set(&cursor.set)?;
+                    let Ok(scalar) = self.client.read_from_set(block, cursor.row, column) else {
+                        continue;
+                    };
+                    self.client.var_to_ast(&scalar)?
+                }
+            };
+            values.push(ScriptVarValue {
+                table: name.table.clone(),
+                column: name.column.clone(),
+                value,
+            });
+        }
+        Ok(values)
     }
 
     fn get_var(&self, var: &VarRef) -> Result<&C::Var> {

@@ -1,0 +1,29 @@
+create stream requires source SELECT
+create stream on a temporary table is rejected as temporary
+turning change tracking on requires source ALTER
+create stream with source SELECT and ALTER
+create stream with source SELECT once change tracking is on
+OWNERSHIP	stream_priv_role
+stream reads require source SELECT
+0
+1
+a	INT
+sink	a
+1
+0
+s	a
+s2	a
+s3	a
+sink	a
+s	a
+s2	a
+s3	a
+sink	a
+s	a
+s2	a
+s	a
+s2	a
+1
+1
+the owner drops its streams
+0

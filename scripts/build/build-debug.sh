@@ -28,17 +28,17 @@ else
 	case "$QUERY_FEATURE_PROFILE" in
 	default | full) ;;
 	lean)
-		query_build_args=(--no-default-features --features "simd")
-		echo "Building databend-query with QUERY_FEATURE_PROFILE=lean (features: simd)"
+		query_build_args=(--no-default-features)
+		echo "Building databend-query with QUERY_FEATURE_PROFILE=lean (no-default-features)"
 		;;
 	stage)
-		query_build_args=(--no-default-features --features "simd,storage-stage")
-		echo "Building databend-query with QUERY_FEATURE_PROFILE=stage (features: simd,storage-stage)"
+		query_build_args=(--no-default-features --features "databend-query/storage-stage")
+		echo "Building databend-query with QUERY_FEATURE_PROFILE=stage (features: databend-query/storage-stage)"
 		;;
 	*)
 		echo "Unknown QUERY_FEATURE_PROFILE: $QUERY_FEATURE_PROFILE"
 		echo "Supported profiles: default, full, lean, stage"
-		echo "Or set QUERY_FEATURES explicitly, for example: QUERY_FEATURES=simd,storage-stage"
+		echo "Or set QUERY_FEATURES explicitly, for example: QUERY_FEATURES=databend-query/storage-stage"
 		exit 1
 		;;
 	esac

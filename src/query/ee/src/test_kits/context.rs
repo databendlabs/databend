@@ -15,14 +15,11 @@
 use databend_common_config::InnerConfig;
 use databend_common_exception::Result;
 use databend_common_license::license::LicenseInfo;
-use databend_common_meta_app::storage::StorageFsConfig;
-use databend_common_meta_app::storage::StorageParams;
 use databend_query::test_kits::*;
 use jwt_simple::algorithms::ECDSAP256KeyPairLike;
 use jwt_simple::prelude::Claims;
 use jwt_simple::prelude::Duration;
 use jwt_simple::prelude::ES256KeyPair;
-use tempfile::TempDir;
 
 use crate::test_kits::setup::TestFixture;
 
@@ -57,10 +54,6 @@ impl EESetup {
         let mut conf = ConfigBuilder::create().config();
         conf.query.common.databend_enterprise_license = Some(token);
         conf.storage.allow_insecure = true;
-
-        let tmp_dir = TempDir::new().expect("create tmp dir failed");
-        let root = tmp_dir.path().to_str().unwrap().to_string();
-        conf.storage.params = StorageParams::Fs(StorageFsConfig { root });
         Self {
             config: conf,
             pk: public_key,

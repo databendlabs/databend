@@ -459,7 +459,9 @@ impl DefaultExprBinder {
                     AsyncFunctionArgument::AutoIncrement { .. } => {
                         unreachable!("expect AsyncFunctionArgument::SequenceFunction")
                     }
-                    AsyncFunctionArgument::Sleep | AsyncFunctionArgument::ReadFile(_) => {
+                    AsyncFunctionArgument::Sleep
+                    | AsyncFunctionArgument::ReadFile(_)
+                    | AsyncFunctionArgument::GetPresignedUrl(_) => {
                         unreachable!("expect AsyncFunctionArgument::SequenceFunction")
                     }
                 };
@@ -551,7 +553,7 @@ fn is_statement_constant(expr: &ScalarExpr) -> bool {
             (clock
                 || BUILTIN_FUNCTIONS
                     .get_property(name)
-                    .is_none_or(|p| !p.non_deterministic))
+                    .is_none_or(|p| p.is_deterministic()))
                 && call.arguments.iter().all(is_statement_constant)
         }
         _ => expr.is_deterministic(),

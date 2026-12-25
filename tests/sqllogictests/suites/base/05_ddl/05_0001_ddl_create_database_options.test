@@ -5,7 +5,7 @@ statement ok
 DROP CONNECTION IF EXISTS my_s3_connection
 
 statement ok
-CREATE CONNECTION IF NOT EXISTS my_s3_connection STORAGE_TYPE = 'fs'
+CREATE CONNECTION IF NOT EXISTS my_s3_connection STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 DROP DATABASE IF EXISTS test_db_options
@@ -13,19 +13,19 @@ DROP DATABASE IF EXISTS test_db_options
 statement ok
 CREATE DATABASE test_db_options OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'my_s3_connection',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/test-bucket/data/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/test-bucket/data/'
 )
 
 query TT
 show create database test_db_options
 ----
-test_db_options CREATE DATABASE `test_db_options` ENGINE=DEFAULT OPTIONS (DEFAULT_STORAGE_CONNECTION='my_s3_connection', DEFAULT_STORAGE_PATH='fs:///tmp/test-bucket/data/')
+test_db_options CREATE DATABASE `test_db_options` ENGINE=DEFAULT OPTIONS (DEFAULT_STORAGE_CONNECTION='my_s3_connection', DEFAULT_STORAGE_PATH='s3://testbucket/test-bucket/data/')
 
 # Test ALTER DATABASE SET OPTIONS with valid paired options
 statement ok
 ALTER DATABASE test_db_options SET OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'my_s3_connection',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/updated-bucket/path/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/updated-bucket/path/'
 )
 
 # Test ALTER DATABASE with invalid DEFAULT_STORAGE_CONNECTION which does not exist
@@ -45,18 +45,18 @@ statement ok
 DROP CONNECTION IF EXISTS my_connection
 
 statement ok
-CREATE CONNECTION IF NOT EXISTS my_connection STORAGE_TYPE = 'fs'
+CREATE CONNECTION IF NOT EXISTS my_connection STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE OR REPLACE DATABASE test_db_mixed ENGINE = DEFAULT OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'my_connection',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/mixed_path/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/mixed_path/'
 )
 
 query TT
 show create database test_db_mixed
 ----
-test_db_mixed CREATE DATABASE `test_db_mixed` ENGINE=DEFAULT OPTIONS (DEFAULT_STORAGE_CONNECTION='my_connection', DEFAULT_STORAGE_PATH='fs:///tmp/mixed_path/')
+test_db_mixed CREATE DATABASE `test_db_mixed` ENGINE=DEFAULT OPTIONS (DEFAULT_STORAGE_CONNECTION='my_connection', DEFAULT_STORAGE_PATH='s3://testbucket/mixed_path/')
 
 statement ok
 DROP DATABASE test_db_mixed
@@ -73,7 +73,17 @@ CREATE DATABASE test_db_invalid OPTIONS (
 statement error 1006
 CREATE DATABASE test_db_path_mismatch OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'my_connection',
-    DEFAULT_STORAGE_PATH = 's3://test-bucket/mismatch/'
+    DEFAULT_STORAGE_PATH = 'gcs://test-bucket/mismatch/'
+)
+
+# Local filesystem storage is not supported
+statement error local filesystem locations are not supported
+CREATE CONNECTION fs_connection STORAGE_TYPE = 'fs'
+
+statement error local filesystem locations are not supported
+CREATE DATABASE test_db_fs OPTIONS (
+    DEFAULT_STORAGE_CONNECTION = 'my_connection',
+    DEFAULT_STORAGE_PATH = 'fs:///tmp/fs_path/'
 )
 
 # Test invalid path format - should fail
@@ -88,16 +98,16 @@ CREATE DATABASE test_db_invalid_url OPTIONS (
 statement error 2004
 CREATE DATABASE test_db_invalid2 OPTIONS (
     conn = 'test',
-    path = 'fs:///tmp/path',
+    path = 's3://testbucket/path',
     DEFAULT_STORAGE_CONNECTION = 'my_conn',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/bucket/path'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/bucket/path'
 )
 
 # ALTER DATABASE IF EXISTS should be a no-op for missing database
 statement ok
 ALTER DATABASE IF EXISTS missing_db SET OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'my_connection',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/if_exists_check/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/if_exists_check/'
 )
 
 # Test incomplete options - DEFAULT_STORAGE_CONNECTION without DEFAULT_STORAGE_PATH
@@ -110,16 +120,16 @@ CREATE DATABASE test_db_incomplete1 OPTIONS (
 # Test incomplete options - DEFAULT_STORAGE_PATH without DEFAULT_STORAGE_CONNECTION
 statement error 1006
 CREATE DATABASE test_db_incomplete2 OPTIONS (
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/bucket/path'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/bucket/path'
 )
 
 # Test ALTER DATABASE options
 # Create connection for this test
 statement ok
-CREATE CONNECTION IF NOT EXISTS temp_test STORAGE_TYPE = 'fs'
+CREATE CONNECTION IF NOT EXISTS temp_test STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
-CREATE OR REPLACE DATABASE temp_db OPTIONS (DEFAULT_STORAGE_CONNECTION = 'temp_test', DEFAULT_STORAGE_PATH = 'fs:///tmp/test_db/')
+CREATE OR REPLACE DATABASE temp_db OPTIONS (DEFAULT_STORAGE_CONNECTION = 'temp_test', DEFAULT_STORAGE_PATH = 's3://testbucket/test_db/')
 
 # ALTER with single option should now succeed (the other option already exists in database)
 statement ok
@@ -142,12 +152,12 @@ DROP DATABASE temp_db
 
 # Test ALTER DATABASE can modify single option (the other already exists in database)
 statement ok
-CREATE CONNECTION IF NOT EXISTS alter_test_conn STORAGE_TYPE = 'fs'
+CREATE CONNECTION IF NOT EXISTS alter_test_conn STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE OR REPLACE DATABASE test_alter_single OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'alter_test_conn',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/original_path/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/original_path/'
 )
 
 # Alter only connection - should succeed now
@@ -159,7 +169,7 @@ ALTER DATABASE test_alter_single SET OPTIONS (
 # Alter only path - should succeed now
 statement ok
 ALTER DATABASE test_alter_single SET OPTIONS (
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/new_path/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/new_path/'
 )
 
 # Test with non-existent connection
@@ -169,7 +179,7 @@ DROP DATABASE IF EXISTS test_db_nonexistent_conn
 statement error 1006
 CREATE DATABASE test_db_nonexistent_conn OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'nonexistent_connection',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/test-path/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/test-path/'
 )
 
 # Test duplicate options - should fail
@@ -177,14 +187,14 @@ statement error 2004
 CREATE DATABASE test_db_duplicate OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'test',
     DEFAULT_STORAGE_CONNECTION = 'test2',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/dup/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/dup/'
 )
 
 statement error 2004
 CREATE DATABASE test_db_duplicate2 OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'test',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/dup1/',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/dup2/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/dup1/',
+    DEFAULT_STORAGE_PATH = 's3://testbucket/dup2/'
 )
 
 statement ok

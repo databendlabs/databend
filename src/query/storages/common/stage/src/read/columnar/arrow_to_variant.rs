@@ -30,7 +30,10 @@ pub fn read_record_batch_to_variant_column(
 ) -> databend_common_exception::Result<()> {
     let mut columns = Vec::with_capacity(record_batch.columns().len());
     for (array, field) in record_batch.columns().iter().zip(schema.fields()) {
-        columns.push(Column::from_arrow_rs(array.clone(), field.data_type())?)
+        columns.push(Column::from_foreign_arrow(
+            array.clone(),
+            field.data_type(),
+        )?)
     }
     let column = Column::Tuple(columns);
     for scalar in column.iter() {

@@ -346,10 +346,8 @@ impl TestFixture {
 
     pub fn storage_root(&self) -> &str {
         match &self.conf.storage.params {
-            StorageParams::Fs(fs) => &fs.root,
-            _ => {
-                unreachable!()
-            }
+            StorageParams::S3(s3) => &s3.root,
+            params => unreachable!("unexpected test storage {params}"),
         }
     }
 

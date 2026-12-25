@@ -19,7 +19,6 @@ flight_api_address = "0.0.0.0:9091"
 mysql_handler_host = "0.0.0.0"
 mysql_handler_port = 3307
 
-
 # Databend Query HTTP Handler.
 http_handler_host = "0.0.0.0"
 http_handler_port = 8000
@@ -54,9 +53,14 @@ client_timeout_in_second = 60
 
 # Storage config.
 [storage]
-# fs|s3
-type = "fs"
+# s3 | azblob | obs | oss | gcs. Local filesystem storage is not supported.
+type = "s3"
+# The test S3 server (scripts/ci/ci-setup-minio.sh) serves plain HTTP.
+allow_insecure = true
 
-# FS storage.
-[storage.fs]
-data_path = "management_data"
+[storage.s3]
+bucket = "testbucket"
+root = "management"
+endpoint_url = "http://127.0.0.1:9900"
+access_key_id = "minioadmin"
+secret_access_key = "minioadmin"

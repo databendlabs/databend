@@ -41,7 +41,6 @@ use databend_common_catalog::plan::StreamColumn;
 use databend_common_catalog::table::Bound;
 use databend_common_catalog::table::ColumnRange;
 use databend_common_catalog::table::ColumnStatisticsProvider;
-use databend_common_catalog::table::CompactionLimits;
 use databend_common_catalog::table::DistributionLevel;
 use databend_common_catalog::table::NavigationDescriptor;
 use databend_common_catalog::table::ReusablePrunedMetas;
@@ -99,6 +98,7 @@ use databend_common_storage::StorageMetrics;
 use databend_common_storage::StorageMetricsLayer;
 use databend_common_storage::init_operator;
 use databend_common_storage::init_operator_with_policy_scope;
+use databend_common_storage::init_unsupported_fs_operator;
 use databend_common_storage::is_history_log_table;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
@@ -333,6 +333,7 @@ impl FuseTable {
                 let storage_params = table_info.meta.storage_params.clone();
                 match storage_params {
                     // External or attached table.
+                    Some(StorageParams::Fs(_)) => Ok(init_unsupported_fs_operator()?),
                     Some(sp) => {
                         // Special handling for history tables. Since history
                         // table storage params are fully generated from server
@@ -1914,16 +1915,6 @@ impl Table for FuseTable {
     }
 
     #[async_backtrace::framed]
-    async fn compact_blocks(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        limits: CompactionLimits,
-    ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
-        self.check_format_supported()?;
-        self.do_compact_blocks(ctx, limits).await
-    }
-
-    #[async_backtrace::framed]
     async fn revert_to(
         &self,
         ctx: Arc<dyn TableContext>,
@@ -2150,10 +2141,13 @@ mod tests {
     use databend_common_meta_app::schema::TableInfo;
     use databend_common_meta_app::schema::TableMeta;
     use databend_common_meta_app::storage::S3StorageClass;
+    use databend_common_meta_app::storage::StorageFsConfig;
     use databend_common_meta_app::storage::StorageParams;
     use databend_common_meta_app::storage::StorageS3Config;
     use databend_storages_common_table_meta::table::OPT_KEY_BLOOM_INDEX_COLUMNS;
+    use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
     use databend_storages_common_table_meta::table::OPT_KEY_S3_STORAGE_CLASS;
+    use databend_storages_common_table_meta::table::OPT_KEY_TABLE_ATTACHED_DATA_URI;
     use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
     use databend_storages_common_table_meta::table_id_ranges::TEMP_TBL_ID_BEGIN;
 
@@ -2413,6 +2407,29 @@ mod tests {
             err.code(),
             databend_common_exception::ErrorCode::TABLE_OPTION_INVALID
         );
+    }
+
+    #[tokio::test]
+    async fn test_fs_table_in_old_meta_loads_without_io() {
+        let mut info = table_info_with_db("default");
+        info.meta.storage_params = Some(StorageParams::Fs(StorageFsConfig::default()));
+        info.meta
+            .options
+            .insert(OPT_KEY_DATABASE_ID.to_owned(), "1".to_owned());
+        let attached = {
+            let mut info = info.clone();
+            info.meta.options.insert(
+                OPT_KEY_TABLE_ATTACHED_DATA_URI.to_owned(),
+                "fs:///data/".to_owned(),
+            );
+            info
+        };
+
+        for info in [info, attached] {
+            let table = FuseTable::try_create(info, None, true).unwrap();
+            let err = table.get_operator().read("a").await.unwrap_err();
+            assert_eq!(err.kind(), opendal::ErrorKind::Unsupported);
+        }
     }
 
     #[test]

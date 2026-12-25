@@ -731,7 +731,6 @@ mod tests {
     use databend_common_config::GlobalConfig;
     use databend_common_exception::Result;
     use databend_common_meta_app::principal::StageInfo;
-    use databend_common_meta_app::storage::StorageFsConfig;
     use databend_common_meta_app::storage::StorageParams;
     use databend_common_meta_app::tenant::Tenant;
     use databend_common_meta_store::MetaStore;
@@ -752,10 +751,8 @@ mod tests {
     use crate::test_kits::ConfigBuilder;
     use crate::test_kits::TestFixture;
 
-    fn fs_storage(dir: &tempfile::TempDir) -> StorageParams {
-        StorageParams::Fs(StorageFsConfig {
-            root: format!("{}/", dir.path().display()),
-        })
+    fn test_storage() -> StorageParams {
+        crate::test_kits::MockS3::instance().storage_params()
     }
 
     async fn history_log(
@@ -802,9 +799,9 @@ mod tests {
         config.storage.allow_insecure = false;
         let fixture = TestFixture::setup_with_config(&config).await?;
         let tenant = fixture.default_tenant();
-        let history_dir = tempfile::tempdir()?;
+        let history_storage = test_storage();
         let (history_log, _store) =
-            history_log(&tenant, "history_stage", fs_storage(&history_dir)).await?;
+            history_log(&tenant, "history_stage", history_storage.clone()).await?;
         history_log.prepare().await?;
         assert!(history_log.tables.len() > 1);
         for table in history_log.tables.iter() {
@@ -842,9 +839,7 @@ mod tests {
         config.storage.allow_insecure = false;
         let fixture = TestFixture::setup_with_config(&config).await?;
         let tenant = fixture.default_tenant();
-        let history_dir = tempfile::tempdir()?;
-        let (history_log, _store) =
-            history_log(&tenant, "history_stage", fs_storage(&history_dir)).await?;
+        let (history_log, _store) = history_log(&tenant, "history_stage", test_storage()).await?;
         history_log.prepare().await?;
 
         let table = history_log
@@ -878,9 +873,7 @@ mod tests {
         config.storage.allow_insecure = false;
         let fixture = TestFixture::setup_with_config(&config).await?;
         let tenant = fixture.default_tenant();
-        let history_dir = tempfile::tempdir()?;
-        let (history_log, _store) =
-            history_log(&tenant, "history_stage", fs_storage(&history_dir)).await?;
+        let (history_log, _store) = history_log(&tenant, "history_stage", test_storage()).await?;
         history_log.prepare().await?;
 
         history_log
@@ -903,19 +896,18 @@ mod tests {
         let fixture = TestFixture::setup_with_config(&config).await?;
         let tenant = fixture.default_tenant();
         let stage_name = "history_stage";
+        let history_storage = test_storage();
 
-        let history_dir = tempfile::tempdir()?;
-        let other_dir = tempfile::tempdir()?;
         // A stage left with other storage, e.g. before the configured
         // storage changed.
-        let other_stage = StageInfo::new_external_stage(fs_storage(&other_dir), false)
-            .with_stage_name(stage_name);
+        let other_stage =
+            StageInfo::new_external_stage(test_storage(), false).with_stage_name(stage_name);
         UserApiProvider::instance()
             .add_stage(&tenant, other_stage, false, None)
             .await?;
 
         let (history_log, _store) =
-            history_log(&tenant, stage_name, fs_storage(&history_dir)).await?;
+            history_log(&tenant, stage_name, history_storage.clone()).await?;
         history_log.prepare().await?;
 
         let stage = UserApiProvider::instance()

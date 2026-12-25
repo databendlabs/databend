@@ -391,14 +391,19 @@ impl JsonObjectAggBuilder {
     fn route() -> NameRoute {
         let arguments = Self::json_object_agg_arguments();
         let metadata = Self::JSON_OBJECT_AGG_METADATA;
-        NameRoute::new(&["json_object_agg"], arguments, metadata, NullInput::Native)
-            .with_validator(Self::validate_request)
-            .then(MergeRoute::new(false, JsonObjectAggBuilder::create))
-            .then(MergeRoute::new(true, JsonObjectAggBuilder::create))
-            .then(PlainRoute::new(JsonObjectAggBuilder::create))
-            .then(IfRoute::direct(JsonObjectAggBuilder::create))
-            .then(StateRoute::direct(JsonObjectAggBuilder::create))
-            .then(DistinctAliasRoute::direct(JsonObjectAggBuilder::create))
+        NameRoute::new(
+            &["json_object_agg", "object_agg"],
+            arguments,
+            metadata,
+            NullInput::Native,
+        )
+        .with_validator(Self::validate_request)
+        .then(MergeRoute::new(false, JsonObjectAggBuilder::create))
+        .then(MergeRoute::new(true, JsonObjectAggBuilder::create))
+        .then(PlainRoute::new(JsonObjectAggBuilder::create))
+        .then(IfRoute::direct(JsonObjectAggBuilder::create))
+        .then(StateRoute::direct(JsonObjectAggBuilder::create))
+        .then(DistinctAliasRoute::direct(JsonObjectAggBuilder::create))
     }
 
     fn validate_request(request: &RawAggregateCall<'_>) -> Result<()> {

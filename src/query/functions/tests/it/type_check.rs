@@ -539,6 +539,15 @@ fn test_find_leveled_eq_filters() {
             vec![],
             vec![],
         ),
+        // An equality compared with another value does not require the column to equal it.
+        ("(database = 'a') = (c = 'x')", vec![], vec![], vec![]),
+        ("not (database = 'a' and c = 'x')", vec![], vec![], vec![]),
+        (
+            "(database = 'a' or database = 'b') = (c = 'x')",
+            vec![],
+            vec![],
+            vec![],
+        ),
     ];
 
     let cols = vec![

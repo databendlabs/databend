@@ -7,12 +7,14 @@ echo "drop table if exists test_table;" | bendsql_connect_root
 echo "drop STAGE if exists s2;" | bendsql_connect_root
 echo "CREATE STAGE s2;" | bendsql_connect_root
 
+STAGE_URL=s3://testbucket/copy_into_stage2/
+# Unloaded files are downloaded here to be checked.
 STAGE_DIR=/tmp/copy_into_stage2
 
-rm -rf "$STAGE_DIR"
+aws_s3 rm --recursive "$STAGE_URL"
 
 echo "drop stage if exists s1;" | bendsql_connect_root
-echo "create stage s1 url = 'fs:///$STAGE_DIR/' FILE_FORMAT = (type = PARQUET)" | bendsql_connect_root
+echo "create stage s1 url = '$STAGE_URL' ${S3_CONNECTION} FILE_FORMAT = (type = PARQUET)" | bendsql_connect_root
 
 echo "CREATE TABLE test_table (
     id INTEGER,
@@ -27,6 +29,8 @@ done
 
 check_csv() {
 	echo "---${1}"
+	rm -rf "$STAGE_DIR"
+	aws_s3 cp --recursive "$STAGE_URL${1}/" "$STAGE_DIR"/${1}/
 	ls "$STAGE_DIR"/${1} | wc -l | sed 's/ //g'
   cat "$STAGE_DIR"/${1}/* | wc -l | sed 's/ //g'
 }
@@ -45,9 +49,7 @@ echo "drop table if exists t1;" | bendsql_connect_root
 echo "create table t1 (a int);" | bendsql_connect_root
 
 ## CSV slice block by 1024, so we should get 2 CSV files but one parquet file.
-for i in $(seq 1 2000);do
-  echo "$i" >> "$STAGE_DIR"/big.csv
-done
+seq 1 2000 | aws_s3 cp - "$STAGE_URL"big.csv
 echo "copy into t1 from @s1/big.csv FILE_FORMAT = (type = CSV);" | bendsql_connect_root
 echo "copy into @s1/csv_big_20 from t1 FILE_FORMAT = (type = CSV) MAX_FILE_SIZE = 20;" | bendsql_connect_root
 check_csv "csv_big_20"

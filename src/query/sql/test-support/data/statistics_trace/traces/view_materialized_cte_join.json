@@ -29,7 +29,7 @@
       "statistics": {
         "num_rows": 4,
         "data_size": 67,
-        "data_size_compressed": 764,
+        "data_size_compressed": 770,
         "index_size": 842,
         "bloom_index_size": 842,
         "ngram_index_size": null,
@@ -134,7 +134,7 @@
       "statistics": {
         "num_rows": 4,
         "data_size": 67,
-        "data_size_compressed": 764,
+        "data_size_compressed": 770,
         "index_size": 842,
         "bloom_index_size": 842,
         "ngram_index_size": null,
@@ -187,7 +187,7 @@
       "statistics": {
         "num_rows": 4,
         "data_size": 67,
-        "data_size_compressed": 764,
+        "data_size_compressed": 770,
         "index_size": 842,
         "bloom_index_size": 842,
         "ngram_index_size": null,

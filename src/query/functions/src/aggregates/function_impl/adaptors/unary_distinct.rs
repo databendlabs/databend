@@ -20,8 +20,10 @@ use databend_common_expression::AggrStateType;
 use databend_common_expression::types::*;
 use databend_common_expression::utils::column_merge_validity;
 use databend_common_expression::with_column_view_iter;
+use databend_common_expression::with_decimal_mapped_type;
 use databend_common_expression::with_number_mapped_type;
 
+use super::super::uniq::DecimalUniqSet;
 use super::super::uniq::DistinctSet;
 use super::super::uniq::ScalarUniqSet;
 use super::super::uniq::StringDistinctSet;
@@ -89,6 +91,11 @@ pub(crate) fn create_unary_distinct<const SKIP_NULLS: bool, C: Combinator>(
         DataType::String => create::<StringDistinctSet, SKIP_NULLS, C>(
             combinator, signature, metadata, nested, state, arg_type
         ),
+        DataType::Decimal(size) => with_decimal_mapped_type!(|DECIMAL| match size.data_kind() {
+            DecimalDataKind::DECIMAL => create::<DecimalUniqSet<DECIMAL>, SKIP_NULLS, C>(
+                combinator, signature, metadata, nested, state, arg_type
+            ),
+        }),
         _ => create::<ScalarUniqSet, SKIP_NULLS, C>(
             combinator, signature, metadata, nested, state, arg_type
         ),
@@ -213,7 +220,7 @@ impl<S: DistinctSet, const SKIP_NULLS: bool> AggregateEval for UnaryDistinctEval
         input
             .states
             .try_for_each_first_state::<UnaryDistinctState<S>>(None, |state| {
-                state.keys.serialize(&mut input.builders[0])
+                state.keys.serialize(&self.arg_type, &mut input.builders[0])
             })
     }
 

@@ -50,6 +50,7 @@ use databend_storages_common_table_meta::table::StreamMode;
 use log::info;
 
 use crate::FuseTable;
+use crate::io::FuseCaches;
 use crate::io::SegmentsIO;
 use crate::io::SnapshotsIO;
 use crate::pruning::FusePruner;
@@ -667,20 +668,36 @@ impl FuseTable {
         &self,
         base_location: &String,
     ) -> Result<Arc<TableSnapshot>> {
-        match SnapshotsIO::read_snapshot(
+        SnapshotsIO::read_snapshot(
             base_location.to_string(),
             self.get_operator(),
             CachePolicy::DEFAULT,
         )
         .await
-        {
-            Ok((base_snapshot, _)) => Ok(base_snapshot),
-            Err(_) => Err(ErrorCode::IllegalStream(format!(
-                "Failed to read the offset snapshot: {:?}, maybe purged",
-                base_location
-            ))),
-        }
+        .map(|(snapshot, _)| snapshot)
+        .map_err(|_| offset_snapshot_error(base_location))
     }
+
+    /// Checks that the offset snapshot of a stream still exists, without reading it. Returns
+    /// the error of [`Self::changes_read_offset_snapshot`] if it does not. A snapshot that exists
+    /// but fails to decode passes here, which is acceptable: reading the stream still reports it,
+    /// and reading every snapshot is the cost this check avoids.
+    pub async fn check_changes_offset_snapshot(&self, base_location: &str) -> Result<()> {
+        if FuseCaches::instance().snapshots.contains(base_location) {
+            return Ok(());
+        }
+        self.get_operator_ref()
+            .stat(base_location)
+            .await
+            .map(|_| ())
+            .map_err(|_| offset_snapshot_error(base_location))
+    }
+}
+
+fn offset_snapshot_error(location: &str) -> ErrorCode {
+    ErrorCode::IllegalStream(format!(
+        "Failed to read the offset snapshot: {location:?}, maybe purged"
+    ))
 }
 
 fn replace_push_downs(

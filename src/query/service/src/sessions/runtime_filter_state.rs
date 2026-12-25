@@ -18,14 +18,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterInfo;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReport;
 use databend_common_catalog::runtime_filter_info::RuntimeScanFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
-use databend_common_expression::Expr;
 use parking_lot::RwLock;
 
 #[derive(Default)]
@@ -94,30 +92,6 @@ impl RuntimeFilterState {
             .get(&id)
             .map(|v| v.filters.clone())
             .unwrap_or_default()
-    }
-
-    pub fn get_bloom_runtime_filter_with_id(
-        &self,
-        id: usize,
-    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
-        self.get_runtime_filters(id)
-            .into_iter()
-            .filter_map(|entry| entry.bloom.map(|bloom| (entry.probe_expr, bloom.filter)))
-            .collect()
-    }
-
-    pub fn get_inlist_runtime_filter_with_id(&self, id: usize) -> Vec<Expr<String>> {
-        self.get_runtime_filters(id)
-            .into_iter()
-            .filter_map(|entry| entry.inlist)
-            .collect()
-    }
-
-    pub fn get_min_max_runtime_filter_with_id(&self, id: usize) -> Vec<Expr<String>> {
-        self.get_runtime_filters(id)
-            .into_iter()
-            .filter_map(|entry| entry.min_max)
-            .collect()
     }
 
     pub fn runtime_filter_reports(&self) -> HashMap<usize, Vec<RuntimeFilterReport>> {

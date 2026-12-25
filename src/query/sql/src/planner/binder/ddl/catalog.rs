@@ -191,6 +191,7 @@ fn parse_iceberg_rest_catalog(
         warehouse = options.remove("warehouse").ok_or_else(|| {
             ErrorCode::InvalidArgument("warehouse for iceberg catalog is not specified")
         })?;
+        reject_local_warehouse("iceberg", &warehouse, false)?;
     }
 
     let option = match typ.as_str() {
@@ -243,6 +244,7 @@ fn parse_paimon_catalog(mut options: BTreeMap<String, String>) -> Result<PaimonC
     let warehouse = options.remove("warehouse").ok_or_else(|| {
         ErrorCode::InvalidArgument("warehouse for paimon catalog is not specified")
     })?;
+    reject_local_warehouse("paimon", &warehouse, metastore == "filesystem")?;
     if metastore == "rest" && !options.contains_key("uri") {
         return Err(ErrorCode::InvalidArgument(
             "uri for paimon rest catalog is not specified",
@@ -253,4 +255,17 @@ fn parse_paimon_catalog(mut options: BTreeMap<String, String>) -> Result<PaimonC
     Ok(PaimonCatalogOption {
         options: options.into_iter().collect(),
     })
+}
+
+fn reject_local_warehouse(catalog: &str, warehouse: &str, path_only: bool) -> Result<()> {
+    let local = warehouse.starts_with('/')
+        || warehouse.starts_with("file:")
+        || warehouse.starts_with("fs:")
+        || (path_only && !warehouse.contains("://"));
+    if local {
+        return Err(ErrorCode::StorageUnsupported(format!(
+            "{catalog} catalog warehouse {warehouse:?} is on the local filesystem, which is not supported; use an object storage location such as s3://bucket/path/"
+        )));
+    }
+    Ok(())
 }

@@ -145,6 +145,10 @@ impl TableContextAuthorization for QueryContext {
     async fn get_db_table_grant_checker(&self) -> Result<GrantObjectVisibilityChecker> {
         self.shared.session.get_db_table_grant_checker().await
     }
+
+    fn ownerships_listed(&self) -> bool {
+        self.shared.ownerships_listed()
+    }
 }
 
 #[async_trait::async_trait]

@@ -26,6 +26,7 @@ fn test_query_settings_from_env() {
         [
             ("QUERY_SETTINGS_MAX_THREADS", Some("8")),
             ("QUERY_SETTINGS_TIMEZONE", Some("Asia/Shanghai")),
+            ("STORAGE_TYPE", Some("s3")),
         ],
         || Config::load_with_config_file(""),
     )
@@ -56,6 +57,7 @@ fn test_query_settings_from_file_and_env() {
         [
             ("QUERY_SETTINGS_TIMEZONE", Some("Asia/Shanghai")),
             ("QUERY_SETTINGS_ENABLE_AUTO_MATERIALIZE_CTE", Some("0")),
+            ("STORAGE_TYPE", Some("s3")),
         ],
         || Config::load_with_config_file(&path),
     )

@@ -233,6 +233,89 @@ select a, s from t6
 ----
 x x+
 
+# Implicit T -> Nullable(T) widening for STORED and VIRTUAL computed columns
+# when NOT NULL is omitted in CREATE TABLE / ALTER TABLE ADD COLUMN / MODIFY COLUMN.
+statement ok
+create table t_null_widen(
+    v variant not null,
+    a string not null,
+    has_id boolean as (v['id'] is not null) stored,
+    has_k boolean as (v['k'] is not null) virtual
+)
+
+statement ok
+alter table t_null_widen add column a_len bigint unsigned as (length(a)) stored
+
+statement ok
+alter table t_null_widen add column a_is_z boolean as (a = 'z') virtual
+
+statement error 1065
+alter table t_null_widen add column bad_type int as ('abc') stored
+
+statement ok
+insert into t_null_widen(v, a) values
+    (parse_json('{"id":"x1"}'), 'hello'),
+    (parse_json('{"k":1}'), 'z')
+
+query TBBBBBI
+select a, has_id, v['id'] is not null, has_k, v['k'] is not null, a_is_z, a_len
+from t_null_widen
+order by a
+----
+hello 1 1 0 0 0 5
+z 0 0 1 1 1 1
+
+query TT
+select typeof(has_id), typeof(has_k) from (select * from t_null_widen) limit 1
+----
+BOOLEAN NULL BOOLEAN NULL
+
+statement ok
+alter table t_null_widen modify column a string null
+
+query TII
+select a, a_len, length(a) from t_null_widen order by a
+----
+hello 5 5
+z 1 1
+
+# Table indexes must reject VIRTUAL computed columns (no persisted physical data)
+# across all four index types while allowing STORED computed columns.
+statement ok
+create table t_idx_guard(
+    raw_doc variant,
+    s_str string as (raw_doc['title']::string) stored,
+    v_str string as (raw_doc['title']::string) virtual,
+    s_vec vector(3) as ([1.0, 2.0, 3.0]::vector(3)) stored,
+    v_vec vector(3) as ([1.0, 2.0, 3.0]::vector(3)) virtual,
+    s_geo geometry as (to_geometry('POINT(1 2)')) stored,
+    v_geo geometry as (to_geometry('POINT(1 2)')) virtual
+)
+
+statement error 1601
+create inverted index idx_v_inv on t_idx_guard(v_str)
+
+statement error 1601
+create ngram index idx_v_ng on t_idx_guard(v_str)
+
+statement error 1601
+create vector index idx_v_vec on t_idx_guard(v_vec) distance='cosine'
+
+statement error 1601
+create spatial index idx_v_geo on t_idx_guard(v_geo)
+
+statement ok
+create inverted index idx_s_inv on t_idx_guard(s_str)
+
+statement ok
+create ngram index idx_s_ng on t_idx_guard(s_str)
+
+statement ok
+create vector index idx_s_vec on t_idx_guard(s_vec) distance='cosine'
+
+statement ok
+create spatial index idx_s_geo on t_idx_guard(s_geo)
+
 statement ok
 USE default
 

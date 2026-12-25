@@ -50,6 +50,14 @@ Recluster is the only statement that builds a zone map, so the writer and
 reader steps that need one run `OPTIMIZE TABLE ... RECLUSTER` after two inserts
 with overlapping cluster key ranges.
 
+## TTL over a segment summary written before #21267
+
+Before #21267, a segment that merged blocks from before and after `ADD COLUMN` took
+the added column's statistics from the newer blocks only (#21244), and such summaries
+are not repaired (#21305). In `ttl_legacy_summary_backward`, a 1.2.954 writer leaves
+such a segment; under `TTL expires`, the current reader's COMPACT and RECLUSTER FINAL
+must keep the row of the block the summary leaves out.
+
 ## Partial UPDATE dual-write compatibility
 
 With `enable_partial_update_dual_write`, a partial UPDATE writes each changed

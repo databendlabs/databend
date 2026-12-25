@@ -180,6 +180,79 @@ evaluation (internal):
 +--------+-----------------------------------------------------------------------------+
 
 
+ast            : __sanitize_nullable(a)
+raw expr       : __sanitize_nullable(a::String NULL)
+checked expr   : __sanitize_nullable<String NULL>(a)
+evaluation:
++--------+------------------------------+------------------------------+
+|        | a                            | Output                       |
++--------+------------------------------+------------------------------+
+| Type   | String NULL                  | String NULL                  |
+| Domain | {"shown"..="shown"} ∪ {NULL} | {"shown"..="shown"} ∪ {NULL} |
+| Row 0  | 'shown'                      | 'shown'                      |
+| Row 1  | NULL                         | NULL                         |
++--------+------------------------------+------------------------------+
+evaluation (internal):
++--------+---------------------------------------------------------------------------------------------------------------------+
+| Column | Data                                                                                                                |
++--------+---------------------------------------------------------------------------------------------------------------------+
+| a      | Column(NullableColumn { column: StringColumn[shown, hidden, longer than an inlined view], validity: [0b______01] }) |
+| Output | NullableColumn { column: StringColumn[shown, ], validity: [0b______01] }                                            |
++--------+---------------------------------------------------------------------------------------------------------------------+
+
+
+ast            : assume_not_null(if(id % 2 = 1, __sanitize_nullable(if(visible, secret, NULL)), NULL))
+raw expr       : assume_not_null(if(eq(modulo(id::UInt8, 2), 1), __sanitize_nullable(if(visible::Boolean, secret::String, NULL)), NULL))
+checked expr   : assume_not_null<T0=String><T0 NULL>(if<T0=String NULL><Boolean NULL, T0, T0>(CAST<Boolean>(eq<UInt8, UInt8>(modulo<UInt8, UInt8>(id, 2_u8), 1_u8) AS Boolean NULL), __sanitize_nullable<String NULL>(if<T0=String NULL><Boolean NULL, T0, T0>(CAST<Boolean>(visible AS Boolean NULL), CAST<String>(secret AS String NULL), CAST<NULL>(NULL AS String NULL))), CAST<NULL>(NULL AS String NULL)))
+optimized expr : assume_not_null<T0=String><T0 NULL>(if<T0=String NULL><Boolean NULL, T0, T0>(CAST<Boolean>(eq<UInt8, UInt8>(modulo<UInt8, UInt8>(id, 2_u8), 1_u8) AS Boolean NULL), __sanitize_nullable<String NULL>(if<T0=String NULL><Boolean NULL, T0, T0>(CAST<Boolean>(visible AS Boolean NULL), CAST<String>(secret AS String NULL), NULL)), NULL))
+evaluation:
++--------+---------+---------------+---------------------------------------------------+---------------------------------------------------+
+|        | id      | visible       | secret                                            | Output                                            |
++--------+---------+---------------+---------------------------------------------------+---------------------------------------------------+
+| Type   | UInt8   | Boolean       | String                                            | String                                            |
+| Domain | {1..=4} | {FALSE, TRUE} | {"hidden"..="shown, longer than an inlined view"} | {"hidden"..="shown, longer than an inlined view"} |
+| Row 0  | 1       | true          | 'shown, longer than an inlined view'              | 'shown, longer than an inlined view'              |
+| Row 1  | 2       | false         | 'hidden, longer than an inlined view'             | ''                                                |
+| Row 2  | 3       | true          | 'short'                                           | 'short'                                           |
+| Row 3  | 4       | false         | 'hidden'                                          | ''                                                |
++--------+---------+---------------+---------------------------------------------------+---------------------------------------------------+
+evaluation (internal):
++---------+--------------------------------------------------------------------------------------------------------------+
+| Column  | Data                                                                                                         |
++---------+--------------------------------------------------------------------------------------------------------------+
+| id      | Column(UInt8([1, 2, 3, 4]))                                                                                  |
+| visible | Column(Boolean([0b____0101]))                                                                                |
+| secret  | Column(StringColumn[shown, longer than an inlined view, hidden, longer than an inlined view, short, hidden]) |
+| Output  | StringColumn[shown, longer than an inlined view, , short, ]                                                  |
++---------+--------------------------------------------------------------------------------------------------------------+
+
+
+ast            : assume_not_null(if(id % 2 = 1, __sanitize_nullable(if(visible, secret, '***')), NULL))
+raw expr       : assume_not_null(if(eq(modulo(id::UInt8, 2), 1), __sanitize_nullable(if(visible::Boolean, secret::String, '***')), NULL))
+checked expr   : assume_not_null<T0=String><T0 NULL>(if<T0=String NULL><Boolean NULL, T0, T0>(CAST<Boolean>(eq<UInt8, UInt8>(modulo<UInt8, UInt8>(id, 2_u8), 1_u8) AS Boolean NULL), CAST<String>(__sanitize_nullable<String>(if<T0=String><Boolean NULL, T0, T0>(CAST<Boolean>(visible AS Boolean NULL), secret, "***")) AS String NULL), CAST<NULL>(NULL AS String NULL)))
+optimized expr : assume_not_null<T0=String><T0 NULL>(if<T0=String NULL><Boolean NULL, T0, T0>(CAST<Boolean>(eq<UInt8, UInt8>(modulo<UInt8, UInt8>(id, 2_u8), 1_u8) AS Boolean NULL), CAST<String>(__sanitize_nullable<String>(if<T0=String><Boolean NULL, T0, T0>(CAST<Boolean>(visible AS Boolean NULL), secret, "***")) AS String NULL), NULL))
+evaluation:
++--------+---------+---------------+---------------------------------------------------+------------------------------------------------+
+|        | id      | visible       | secret                                            | Output                                         |
++--------+---------+---------------+---------------------------------------------------+------------------------------------------------+
+| Type   | UInt8   | Boolean       | String                                            | String                                         |
+| Domain | {1..=4} | {FALSE, TRUE} | {"hidden"..="shown, longer than an inlined view"} | {"***"..="shown, longer than an inlined view"} |
+| Row 0  | 1       | true          | 'shown, longer than an inlined view'              | 'shown, longer than an inlined view'           |
+| Row 1  | 2       | false         | 'hidden, longer than an inlined view'             | ''                                             |
+| Row 2  | 3       | true          | 'short'                                           | 'short'                                        |
+| Row 3  | 4       | false         | 'hidden'                                          | ''                                             |
++--------+---------+---------------+---------------------------------------------------+------------------------------------------------+
+evaluation (internal):
++---------+--------------------------------------------------------------------------------------------------------------+
+| Column  | Data                                                                                                         |
++---------+--------------------------------------------------------------------------------------------------------------+
+| id      | Column(UInt8([1, 2, 3, 4]))                                                                                  |
+| visible | Column(Boolean([0b____0101]))                                                                                |
+| secret  | Column(StringColumn[shown, longer than an inlined view, hidden, longer than an inlined view, short, hidden]) |
+| Output  | StringColumn[shown, longer than an inlined view, , short, ]                                                  |
++---------+--------------------------------------------------------------------------------------------------------------+
+
+
 ast            : inet_aton('1.2.3.4')
 raw expr       : inet_aton('1.2.3.4')
 checked expr   : inet_aton<String>("1.2.3.4")

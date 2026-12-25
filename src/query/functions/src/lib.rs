@@ -56,7 +56,8 @@ pub fn is_cacheable_function(name: &str) -> bool {
 #[ctor]
 pub static BUILTIN_FUNCTIONS: FunctionRegistry = builtin_functions();
 
-pub const ASYNC_FUNCTIONS: [Ascii<&str>; 3] = [
+pub const ASYNC_FUNCTIONS: [Ascii<&str>; 4] = [
+    Ascii::new("get_presigned_url"),
     Ascii::new("nextval"),
     Ascii::new("read_file"),
     Ascii::new("sleep"),

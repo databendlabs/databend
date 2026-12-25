@@ -19,7 +19,6 @@ use std::sync::Arc;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_expression::Expr;
-use databend_common_expression::FunctionKind;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 
@@ -365,11 +364,12 @@ impl Join {
         left_stat_info: Arc<StatInfo>,
         right_stat_info: Arc<StatInfo>,
         stat_ctx: &StatContext,
+        columns: Option<&ColumnSet>,
     ) -> Result<Arc<StatInfo>> {
         let mut estimator =
             JoinStatsEstimator::new(self.join_type, left_stat_info, right_stat_info);
         estimator.evaluate_join(self, stat_ctx)?;
-        estimator.finish()
+        estimator.finish(columns)
     }
 
     pub fn replace_column(&mut self, old: Symbol, new: Symbol) -> Result<()> {
@@ -441,8 +441,7 @@ impl Join {
         match self.join_type {
             Full | LeftMark | RightSingle | InnerAny | LeftAny | RightAny | Asof | LeftAsof
             | RightAsof | FullAsof => Ok(false),
-            Right | RightAnti | RightSemi => Ok(s.get_enable_experimental_new_join()?
-                && !s.get_force_join_data_spill()?
+            Right | RightAnti | RightSemi => Ok(!s.get_force_join_data_spill()?
                 && !self.equi_conditions.is_empty()
                 && self.single_to_inner.is_none()),
             _ => Ok(true),
@@ -768,7 +767,7 @@ impl Operator for Join {
     fn derive_stats(&self, rel_expr: &RelExpr, stat_ctx: &StatContext) -> Result<Arc<StatInfo>> {
         let left_stat_info = rel_expr.derive_cardinality_child(0, stat_ctx)?;
         let right_stat_info = rel_expr.derive_cardinality_child(1, stat_ctx)?;
-        let stat_info = self.derive_join_stats(left_stat_info, right_stat_info, stat_ctx)?;
+        let stat_info = self.derive_join_stats(left_stat_info, right_stat_info, stat_ctx, None)?;
         Ok(stat_info)
     }
 }
@@ -1040,11 +1039,7 @@ fn shuffle_expr_is_covered(expr: &Expr<Symbol>, direct: &[&JoinEquiCondition], s
         }
         Expr::FunctionCall(function) => {
             BUILTIN_FUNCTIONS
-                .get_property(&function.function.signature.name)
-                .is_some_and(|property| {
-                    property.kind == FunctionKind::Scalar && !property.non_deterministic
-                })
-                && !BUILTIN_FUNCTIONS.is_context_dependent(&function.id)
+                .is_context_independent_scalar(&function.id, &function.function.signature.name)
                 && function
                     .args
                     .iter()

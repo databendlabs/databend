@@ -5,7 +5,7 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 
 # Should be <root>/tests/data/
-TMP="/tmp/00_0005"
+DIR="s3://testbucket/00_0003/"
 
 for force in 'false'  'true'
 do
@@ -21,13 +21,12 @@ do
 done
 
 gen_files() {
-  rm -rf $TMP
-  mkdir $TMP
-  cp  "$TESTS_DATA_DIR"/parquet/ii/* $TMP
+  aws_s3 rm --recursive "$DIR"
+  aws_s3 cp --recursive "$TESTS_DATA_DIR"/parquet/ii/ "$DIR"
 }
 
 echo "drop stage if exists s5;" | bendsql_connect_root
-echo "create stage s5 url = 'fs://$TMP/' FILE_FORMAT = (type = PARQUET)" | bendsql_connect_root
+echo "create stage s5 url = '$DIR' ${S3_CONNECTION} FILE_FORMAT = (type = PARQUET)" | bendsql_connect_root
 
 
 for force in 'false'  'true'
@@ -42,7 +41,7 @@ do
 			table="test_max_files_force_${force}_purge_${purge}"
 			copied=$(echo "copy into ${table} from (select * from @s5 t) max_files=2 force=${force} purge=${purge}" | bendsql_connect_root | wc -l  |  sed 's/ //g')
 			echo "copied ${copied} files"
-		  remain=$(ls -1 $TMP | wc -l |  sed 's/ //g')
+		  remain=$(aws_s3 ls "$DIR" | wc -l |  sed 's/ //g')
 			echo "remain ${remain} files"
 			remain=$(echo "select count(*) from ${table}" | bendsql_connect_root)
 			echo "remain ${remain} rows"

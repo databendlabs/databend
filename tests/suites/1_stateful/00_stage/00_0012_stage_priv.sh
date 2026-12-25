@@ -25,10 +25,8 @@ for i in $(seq 1 10); do
     echo "insert into test_table (id,name,age) values(1,'2',3), (4, '5', 6);" | bendsql_connect_root
 done
 
-STAGE_DIR=/tmp/copy_into_stage2
-
-rm -rf "$STAGE_DIR"
-echo "create stage s1 url = 'fs:///$STAGE_DIR/' FILE_FORMAT = (type = CSV)" | bendsql_connect_root
+aws_s3 rm --recursive s3://testbucket/00_0012_stage_priv/
+echo "create stage s1 url = 's3://testbucket/00_0012_stage_priv/' ${S3_CONNECTION} FILE_FORMAT = (type = CSV)" | bendsql_connect_root
 
 echo "create user u1 identified by 'password';" | bendsql_connect_root
 echo "grant insert on default.test_table to u1;" | bendsql_connect_root
@@ -120,18 +118,17 @@ echo "select 1 from list_stage(location => '@s3')" | $TEST_USER_CONNECT
 echo "select 1 from inspect_parquet('@s3')" | $TEST_USER_CONNECT
 
 echo "=== check external location ==="
-rm -rf /tmp/00_0012
-mkdir -p /tmp/00_0012
-cat <<EOF >/tmp/00_0012/i0.csv
+aws_s3 rm --recursive s3://testbucket/00_0012/
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0012/i0.csv
 1,1
 2,2
 EOF
 
 echo "drop table if exists t" | bendsql_connect_root
-echo "select \$1, \$2 from 'fs:///tmp/00_0012/' (FILE_FORMAT => 'CSV')" | $TEST_USER_CONNECT
+echo "select \$1, \$2 from 's3://testbucket/00_0012/' (FILE_FORMAT => 'CSV', connection => ${S3_CONNECTION_OPTIONS})" | $TEST_USER_CONNECT
 echo "create table t(c1 int, c2 int)" | bendsql_connect_root
 echo "grant select, insert on default.t to u1" | bendsql_connect_root
-echo "copy into t from 'fs:///tmp/00_0012/' FILE_FORMAT = (type = CSV);" | $TEST_USER_CONNECT
+echo "copy into t from 's3://testbucket/00_0012/' ${S3_CONNECTION} FILE_FORMAT = (type = CSV);" | $TEST_USER_CONNECT
 echo "select * from t" | bendsql_connect_root
 
 echo "=== check access user's local stage ==="
@@ -151,17 +148,17 @@ echo "create table t(id int)" | bendsql_connect_root
 
 echo "grant insert, delete on default.t to b" | bendsql_connect_root
 
-cat <<EOF >/tmp/00_0012/i1.csv
+cat <<EOF | aws_s3 cp - s3://testbucket/00_0012/i1.csv
 1
 2
 EOF
 
-echo "insert into t select \$1 from 'fs:///tmp/00_0020/' (FILE_FORMAT => 'CSV');" | $USER_B_CONNECT
+echo "insert into t select \$1 from 's3://testbucket/00_0020/' (FILE_FORMAT => 'CSV', connection => ${S3_CONNECTION_OPTIONS});" | $USER_B_CONNECT
 
 echo "grant select on system.* to b" | bendsql_connect_root
 
-echo "insert into t select \$1 from 'fs:///tmp/00_0020/' (FILE_FORMAT => 'CSV');" | $USER_B_CONNECT
+echo "insert into t select \$1 from 's3://testbucket/00_0020/' (FILE_FORMAT => 'CSV', connection => ${S3_CONNECTION_OPTIONS});" | $USER_B_CONNECT
 
 echo "drop table if exists t" | bendsql_connect_root
 echo "drop user if exists b" | bendsql_connect_root
-rm -rf /tmp/00_0012
+aws_s3 rm --recursive s3://testbucket/00_0012/

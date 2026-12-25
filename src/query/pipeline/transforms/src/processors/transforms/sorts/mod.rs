@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
+use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
+use databend_common_expression::Column;
 use databend_common_expression::DataBlock;
 use databend_common_expression::local_block_meta_serde;
 use enum_as_inner::EnumAsInner;
@@ -55,11 +59,16 @@ mod sort_route;
 mod sort_spill;
 mod sort_spill_regroup;
 
+/// Recomputes the trailing order column of a restored block that was spilled without it.
+pub type OrderColRebuilder = Arc<dyn Fn(&DataBlock) -> Result<Column> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Base<S: Send + Clone> {
     pub spiller: S,
     pub sort_row_offset: usize,
     pub limit: Option<usize>,
+    /// When set, spilled blocks leave out the order column.
+    pub order_col_rebuilder: Option<OrderColRebuilder>,
 }
 
 #[derive(Debug)]

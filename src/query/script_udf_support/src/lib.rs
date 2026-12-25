@@ -56,8 +56,6 @@ mod script_udf_stub {
     pub use udaf_script_stub::create_udaf_script_function;
 }
 
-use std::collections::BTreeMap;
-
 use databend_common_expression::types::DataType;
 use databend_common_sql::IndexType;
 use databend_common_sql::Symbol;
@@ -71,7 +69,6 @@ pub struct ScriptUdfFunctionDesc {
     pub arg_indices: Vec<IndexType>,
     pub arg_exprs: Vec<String>,
     pub data_type: Box<DataType>,
-    pub headers: BTreeMap<String, String>,
     pub udf_type: UDFType,
 }
 

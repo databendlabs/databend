@@ -186,6 +186,8 @@ impl AggregateEval for AggregateUdfScript {
             .runtime
             .finish(&state)
             .map_err(|e| ErrorCode::UDFRuntimeError(format!("failed to merge_result: {e}")))?;
+        // The runtime builds it from the field of the return type (`arrow_field_from_data_type`),
+        // so it has the layout Databend writes for the type.
         let result = Column::from_arrow_rs(array, &self.runtime.return_type())?;
         input.builder.append_column(&result);
         Ok(())

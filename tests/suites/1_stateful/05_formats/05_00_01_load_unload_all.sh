@@ -30,8 +30,9 @@ test_format() {
 	echo "---${1}"
 	rm -rf /tmp/test_load_unload
 	mkdir /tmp/test_load_unload
+	aws_s3 rm --recursive s3://testbucket/test_load_unload/
 	echo "drop stage if exists s1" | bendsql_connect_root
-	echo "create stage s1 url='fs:///tmp/test_load_unload/'" | bendsql_connect_root
+	echo "create stage s1 url='s3://testbucket/test_load_unload/' ${S3_CONNECTION}" | bendsql_connect_root
 	echo "truncate table test_load_unload" | bendsql_connect_root
 
 	# insert
@@ -39,7 +40,9 @@ test_format() {
 
 	# unload1
 	echo "copy into @s1/unload1/ from test_load_unload file_format=(type=${1})" | bendsql_connect_root
+	aws_s3 cp --recursive s3://testbucket/test_load_unload/unload1/ /tmp/test_load_unload/unload1/
 	mv `ls /tmp/test_load_unload/unload1/*` /tmp/test_load_unload/unload1.txt
+	aws_s3 cp /tmp/test_load_unload/unload1.txt s3://testbucket/test_load_unload/unload1.txt
 	cat /tmp/test_load_unload/unload1.txt
 
 	# load unload1
@@ -48,6 +51,7 @@ test_format() {
 
 	# unload2
 	echo "copy into @s1/unload2/ from test_load_unload file_format=(type=${1})" | bendsql_connect_root
+  aws_s3 cp --recursive s3://testbucket/test_load_unload/unload2/ /tmp/test_load_unload/unload2/
   mv `ls /tmp/test_load_unload/unload2/*` /tmp/test_load_unload/unload2.txt
   diff /tmp/test_load_unload/unload1.txt /tmp/test_load_unload/unload2.txt
 }

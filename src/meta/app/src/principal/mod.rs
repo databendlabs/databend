@@ -131,6 +131,7 @@ pub use user_defined_function::UDFServer;
 pub use user_defined_function::UDTF;
 pub use user_defined_function::UDTFServer;
 pub use user_defined_function::UserDefinedFunction;
+pub use user_defined_function::masked_headers_for_debug;
 pub use user_grant::GrantEntry;
 pub use user_grant::GrantObject;
 pub use user_grant::SENSITIVE_SYSTEM_RESOURCE;

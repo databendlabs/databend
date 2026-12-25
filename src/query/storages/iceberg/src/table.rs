@@ -104,7 +104,7 @@ impl IcebergTable {
         let (table, statistics) = Self::parse_engine_options(&info.meta.engine_options)?;
         let snapshot_id = Self::parse_snapshot_id(&info.meta.engine_options)?;
         let catalog = IcebergMutableCatalog::try_create(info.catalog_info.clone())?;
-        let catalog = catalog.iceberg_catalog();
+        let catalog = catalog.iceberg_catalog()?;
         let table = with_refreshing_credentials(catalog.clone(), table)?;
 
         Ok(Box::new(Self {
@@ -186,7 +186,7 @@ impl IcebergTable {
                 .map(|s| s.parse::<ColumnId>())
                 .transpose()?
                 .unwrap_or(0);
-            let mut field = TableField::try_from(arrow_f.as_ref())?;
+            let mut field = TableField::from_foreign_arrow(arrow_f.as_ref())?;
             field.column_id = field_id;
             fields.push(field);
         }
@@ -361,7 +361,10 @@ impl IcebergTable {
         let table_schema = self.info.schema();
 
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let op: Arc<IcebergFileIO> = Arc::new(IcebergFileIO::new(self.table.file_io().clone()));
+        let op: Arc<IcebergFileIO> = Arc::new(IcebergFileIO::new(
+            self.table.file_io().clone(),
+            self.table.metadata().location(),
+        ));
         if let Some(true) = self
             .table
             .metadata()

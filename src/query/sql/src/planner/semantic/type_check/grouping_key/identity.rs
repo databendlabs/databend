@@ -116,7 +116,7 @@ enum NodeTag {
     Udf(String),
     ScalarFunction {
         func_name: &'static str,
-        params: Vec<String>,
+        params: usize,
     },
     Session(&'static str),
 }
@@ -288,6 +288,9 @@ fn async_function_tag(function: &CoreAsyncFunction<'_>) -> String {
         CoreAsyncFunction::ReadFile(function) => {
             format!("read_file/{}", function.stage.is_some())
         }
+        CoreAsyncFunction::GetPresignedUrl(function) => {
+            format!("get_presigned_url/{}", function.expire.is_some())
+        }
         CoreAsyncFunction::Sleep(_) => "sleep".to_string(),
     }
 }
@@ -342,6 +345,7 @@ fn describe_out_of_domain(expr: &CoreExpr<'_>) -> String {
             let name = match function {
                 CoreAsyncFunction::NextVal { .. } => "nextval",
                 CoreAsyncFunction::ReadFile(_) => "read_file",
+                CoreAsyncFunction::GetPresignedUrl(_) => "get_presigned_url",
                 CoreAsyncFunction::Sleep(_) => "sleep",
             };
             format!("async function {name}")
@@ -482,7 +486,7 @@ where A: TypeCheckAdapter
             } => (
                 NodeTag::ScalarFunction {
                     func_name,
-                    params: params.iter().map(|(name, _)| name.clone()).collect(),
+                    params: params.len(),
                 },
                 params
                     .iter()

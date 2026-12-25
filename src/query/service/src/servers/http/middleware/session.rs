@@ -97,7 +97,6 @@ pub enum EndpointKind {
     HeartBeat,
     StartQuery,
     PollQuery,
-    NoAuth,
     Verify,
     UploadToStage,
     SystemInfo,
@@ -165,10 +164,7 @@ fn extract_baggage_from_headers(headers: &HeaderMap) -> Option<Vec<(String, Stri
     Some(result)
 }
 
-fn get_credential(req: &Request, endpoint_kind: EndpointKind) -> Result<Credential> {
-    if matches!(endpoint_kind, EndpointKind::NoAuth) {
-        return Ok(Credential::NoNeed);
-    }
+fn get_credential(req: &Request) -> Result<Credential> {
     let std_auth_headers: Vec<_> = req.headers().get_all(AUTHORIZATION).iter().collect();
     if std_auth_headers.len() > 1 {
         let msg = &format!(
@@ -362,7 +358,7 @@ impl<E> HTTPSessionEndpoint<E> {
 
         login_history.user_agent = user_agent.clone().unwrap_or_default();
 
-        let credential = get_credential(req, self.endpoint_kind)?;
+        let credential = get_credential(req)?;
         login_history.auth_type = credential.type_name();
 
         // Extract and record username from credential before authenticate

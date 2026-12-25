@@ -185,9 +185,14 @@ impl Binder {
             // A CTE definition is bound at the point of its `WITH` clause, not at the point
             // where it is referenced. Chaining the referencing context as a parent would let
             // the body bind its columns — a CTE referenced from a lateral subquery would
-            // silently correlate with whatever the subquery's left side produces. Earlier
-            // CTEs still resolve through the cloned `cte_context`.
-            parent: None,
+            // silently correlate with whatever the subquery's left side produces. The scope
+            // enclosing the `WITH` clause stays visible, so a CTE defined inside a correlated
+            // subquery can still reference the outer query. Earlier CTEs still resolve
+            // through the cloned `cte_context`.
+            parent: cte_info
+                .definition_parent
+                .as_ref()
+                .map(|parent| Box::new(parent.as_ref().clone())),
             binding_depth: bind_context.next_depth()?,
             bound_internal_columns: BTreeMap::new(),
             bound_virtual_columns: BTreeMap::new(),

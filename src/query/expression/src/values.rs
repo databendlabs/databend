@@ -46,6 +46,7 @@ use geozero::wkb::FromWkb;
 use geozero::wkb::WkbDialect;
 use geozero::wkt::Ewkt;
 use itertools::Itertools;
+use jsonb::JSONB_NULL;
 use jsonb::RawJsonb;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -105,7 +106,6 @@ use crate::types::timestamp_ntz::TIMESTAMP_NTZ_MIN;
 use crate::types::timestamp_ntz::TimestampNtzType;
 use crate::types::timestamp_ntz::check_timestamp_ntz;
 use crate::types::timestamp_tz::TimestampTzType;
-use crate::types::variant::JSONB_NULL;
 use crate::types::vector::VectorColumn;
 use crate::types::vector::VectorColumnBuilder;
 use crate::types::*;
@@ -2858,160 +2858,6 @@ impl ColumnBuilder {
                 ));
             }
         };
-
-        Ok(())
-    }
-
-    pub fn push_fix_len_binaries(&mut self, reader: &[u8], step: usize, rows: usize) -> Result<()> {
-        match self {
-            ColumnBuilder::Null { len } => *len += rows,
-            ColumnBuilder::EmptyArray { len } => *len += rows,
-            ColumnBuilder::EmptyMap { len } => *len += rows,
-            ColumnBuilder::Number(builder) => with_number_mapped_type!(|NUM_TYPE| match builder {
-                NumberColumnBuilder::NUM_TYPE(builder) => {
-                    for row in 0..rows {
-                        let mut reader = &reader[step * row..];
-                        let value: NUM_TYPE = reader.read_scalar()?;
-                        builder.push(value);
-                    }
-                }
-            }),
-            ColumnBuilder::Decimal(builder) => {
-                with_decimal_mapped_type!(|DECIMAL_TYPE| match builder {
-                    DecimalColumnBuilder::DECIMAL_TYPE(builder, _) => {
-                        for row in 0..rows {
-                            let mut reader = &reader[step * row..];
-                            builder.push(DECIMAL_TYPE::de_binary(&mut reader));
-                        }
-                    }
-                })
-            }
-            ColumnBuilder::Boolean(builder) => {
-                for row in 0..rows {
-                    let mut reader = &reader[step * row..];
-                    let v: bool = reader.read_scalar()?;
-                    builder.push(v);
-                }
-            }
-            ColumnBuilder::Binary(builder)
-            | ColumnBuilder::Variant(builder)
-            | ColumnBuilder::Bitmap(builder)
-            | ColumnBuilder::Geometry(builder)
-            | ColumnBuilder::Geography(builder) => {
-                for row in 0..rows {
-                    let reader = &reader[step * row..];
-                    builder.put_slice(reader);
-                    builder.commit_row();
-                }
-            }
-            ColumnBuilder::String(builder) => {
-                for row in 0..rows {
-                    let bytes = &reader[step * row..];
-
-                    #[cfg(debug_assertions)]
-                    databend_common_column::binview::CheckUTF8::check_utf8(&bytes).unwrap();
-
-                    let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-                    builder.put_and_commit(s);
-                }
-            }
-            ColumnBuilder::Timestamp(builder) => {
-                for row in 0..rows {
-                    let mut reader = &reader[step * row..];
-                    let mut value: i64 = reader.read_scalar()?;
-                    clamp_timestamp(&mut value);
-                    builder.push(value);
-                }
-            }
-            ColumnBuilder::TimestampTz(builder) => {
-                for row in 0..rows {
-                    let mut reader = &reader[step * row..];
-                    let value = timestamp_tz(i128::de_binary(&mut reader));
-                    check_timestamp(value.timestamp()).map_err(ErrorCode::BadArguments)?;
-                    builder.push(value);
-                }
-            }
-            ColumnBuilder::TimestampNtz(builder) => {
-                for row in 0..rows {
-                    let mut reader = &reader[step * row..];
-                    let value: i64 = reader.read_scalar()?;
-                    builder.push(check_timestamp_ntz(value).map_err(ErrorCode::BadArguments)?);
-                }
-            }
-            ColumnBuilder::Date(builder) => {
-                for row in 0..rows {
-                    let mut reader = &reader[step * row..];
-                    let value: i32 = reader.read_scalar()?;
-                    builder.push(check_date(i64::from(value)).map_err(ErrorCode::BadArguments)?);
-                }
-            }
-            ColumnBuilder::Interval(builder) => {
-                for row in 0..rows {
-                    let mut reader = &reader[step * row..];
-                    builder.push(months_days_micros(i128::de_binary(&mut reader)));
-                }
-            }
-            ColumnBuilder::Array(builder) => {
-                for row in 0..rows {
-                    let mut reader = &reader[step * row..];
-                    let len = reader.read_uvarint()?;
-                    for _ in 0..len {
-                        builder.builder.push_binary(&mut reader)?;
-                    }
-                    builder.commit_row();
-                }
-            }
-            ColumnBuilder::Map(builder) => {
-                const KEY: usize = 0;
-                const VALUE: usize = 1;
-                for row in 0..rows {
-                    let mut reader = &reader[step * row..];
-                    let map_builder = builder.builder.as_tuple_mut().unwrap();
-                    let len = reader.read_uvarint()?;
-                    for _ in 0..len {
-                        map_builder[KEY].push_binary(&mut reader)?;
-                        map_builder[VALUE].push_binary(&mut reader)?;
-                    }
-                    builder.commit_row();
-                }
-            }
-            ColumnBuilder::Nullable(_) => {
-                unimplemented!()
-            }
-            ColumnBuilder::Tuple(fields) => {
-                for row in 0..rows {
-                    let mut reader = &reader[step * row..];
-                    for field in fields.iter_mut() {
-                        field.push_binary(&mut reader)?;
-                    }
-                }
-            }
-            ColumnBuilder::Vector(builder) => match builder {
-                VectorColumnBuilder::Int8((values, dimension)) => {
-                    for row in 0..rows {
-                        let mut reader = &reader[step * row..];
-                        for _ in 0..*dimension {
-                            let val = reader.read_scalar::<i8>()?;
-                            values.push(val);
-                        }
-                    }
-                }
-                VectorColumnBuilder::Float32((values, dimension)) => {
-                    for row in 0..rows {
-                        let mut reader = &reader[step * row..];
-                        for _ in 0..*dimension {
-                            let val = reader.read_scalar::<F32>()?;
-                            values.push(val);
-                        }
-                    }
-                }
-            },
-            ColumnBuilder::Opaque(_) => {
-                return Err(ErrorCode::Unimplemented(
-                    "Opaque types don't support push_fix_len_binaries",
-                ));
-            }
-        }
 
         Ok(())
     }

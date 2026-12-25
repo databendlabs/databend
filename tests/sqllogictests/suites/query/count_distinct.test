@@ -529,5 +529,191 @@ select count(distinct i32), count(*), count(i32), count(d), count(k3) from t
 statement ok
 unset enable_partitioned_count_distinct
 
+# Decimal64 / Decimal128 / Decimal256, composite nullable COUNT(DISTINCT), companion SUM/AVG,
+# multi-distinct GroupingSets expansion, forced spills, and uniq_state compatibility.
+statement ok
+create table dec_multi(
+    g smallint null,
+    hg bigint not null,
+    d64 decimal(18, 2) null,
+    d128 decimal(38, 0) null,
+    d256 decimal(76, 4) null,
+    amt decimal(18, 2) null
+)
+
+statement ok
+insert into dec_multi select
+    if(number % 13 = 0, null, (number % 4)::smallint),
+    number % 500,
+    if(number % 253 = 0, null, (number % 250 - 125)::decimal(18, 2)),
+    if(number % 257 = 0, null, (number % 1000)::decimal(38, 0) * 1000000000000000000::decimal(38, 0) + 7::decimal(38, 0)),
+    if(number % 263 = 0, null, (number % 300 - 150)::decimal(76, 4)),
+    if(number % 9 = 0, null, (number % 20)::decimal(18, 2))
+from numbers(30000)
+
+query III
+select count(distinct d64), count(distinct d128), count(distinct d256) from dec_multi
+----
+250 1000 300
+
+query I
+select count(distinct d64) from dec_multi where d64 is null
+----
+0
+
+# Grouped COUNT(DISTINCT) with Decimal64 group keys and Decimal128 counted keys.
+query II
+select sum(c), count() from (select d64, count(distinct d128) c from dec_multi where d64 is not null group by d64)
+----
+1000 250
+
+query II
+select g, count(distinct d128) from dec_multi group by g order by g nulls first
+----
+NULL 1000
+0 250
+1 250
+2 250
+3 250
+
+# Composite nullable COUNT(DISTINCT a, b): rows with ANY null argument are skipped, while
+# companion SUM/AVG/COUNT(*) still include those rows.
+statement ok
+create table comp_null(g int not null, a int null, b decimal(38, 0) null, v int null)
+
+statement ok
+insert into comp_null values
+    (1, 10, 100, 5),
+    (1, 10, 100, 7),
+    (1, 10, null, 11),
+    (1, null, 100, 13),
+    (1, null, null, 17),
+    (1, 20, 200, null),
+    (2, null, 300, 19),
+    (2, 30, null, 23)
+
+query IIII
+select count(distinct a, b), count(*), sum(v), min(v) from comp_null
+----
+2 8 95 5
+
+query IIIIR
+select g, count(distinct a, b), count(*), sum(v), avg(v) from comp_null group by g order by g
+----
+1 2 6 53 10.6
+2 0 2 42 21.0
+
+statement ok
+create table comp_empty(g int not null, a int null, b decimal(38, 0) null, v int null)
+
+query III
+select count(distinct a, b), count(*), sum(v) from comp_empty
+----
+0 0 NULL
+
+query III
+select count(distinct a), count(distinct b), sum(v) from comp_empty
+----
+0 0 NULL
+
+# Multi-distinct + companion SUM / AVG / MIN / MAX / COUNT(*): ungrouped, few-group, and high-group.
+query IIIIRR
+select
+    count(distinct d64),
+    count(distinct d128),
+    count(distinct d64, d128),
+    count(*),
+    sum(amt),
+    round(avg(amt), 4)
+from dec_multi
+----
+250 1000 1000 30000 253321.00 9.4998
+
+query IIIIIR
+select
+    g,
+    count(distinct d64),
+    count(distinct d128),
+    count(distinct d256),
+    count(*),
+    sum(amt)
+from dec_multi
+group by g
+order by g nulls first
+----
+NULL 250 1000 300 2308 19482.00
+0 125 250 75 6923 49232.00
+1 125 250 75 6923 55381.00
+2 125 250 75 6923 61528.00
+3 125 250 75 6923 67698.00
+
+# High-cardinality GROUP BY (`hg` = 500 groups over 30K rows) exercises `DecimalUniqSet` directly.
+query III
+select count(), sum(c1), sum(c2) from (
+    select hg, count(distinct d128) c1, count(distinct d256) c2
+    from dec_multi
+    group by hg
+)
+----
+500 1000 1500
+
+# Persisted `uniq_state` / `uniq_merge` round-trip on Decimal columns.
+query III
+select uniq_merge(s64), uniq_merge(s128), uniq_merge(s256) from (
+    select g, uniq_state(d64) s64, uniq_state(d128) s128, uniq_state(d256) s256
+    from dec_multi
+    group by g
+)
+----
+250 1000 300
+
+# Single-item COUNT(DISTINCT bitmap) regression check (previously broken by pre-bind AST GROUP BY rewrite),
+# UnaryDistinct SUM/AVG(DISTINCT decimal) replay via DecimalUniqSet, canonical composite key-set sharing,
+# and nullable group-key overlap (`COUNT(DISTINCT g, d128)` must return 0 for the `g IS NULL` group).
+query I
+select count(distinct bmp) from (select to_bitmap('1,2,3') as bmp union all select to_bitmap('1,2,3') union all select to_bitmap('2,3,4'))
+----
+2
+
+query RRR
+select sum(distinct d128), sum(distinct d64), round(avg(distinct d64), 4) from dec_multi
+----
+499500000000000000007000 -125.00 -0.5000
+
+query II
+select count(distinct d64, d128), count(distinct d128, d64) from dec_multi
+----
+1000 1000
+
+query II
+select g, count(distinct g, d128) from dec_multi group by g order by g nulls first
+----
+NULL 0
+0 250
+1 250
+2 250
+3 250
+
+# Forced spills across Decimal distinct aggregation and multi-distinct GroupingSets.
+statement ok
+set force_aggregate_data_spill = 1
+
+query IIIR
+settings (max_threads = 2) select count(distinct d64), count(distinct d128), count(distinct d64, d128), sum(amt) from dec_multi
+----
+250 1000 1000 253321.00
+
+query II
+settings (max_threads = 2) select g, count(distinct d128) from dec_multi group by g order by g nulls first
+----
+NULL 1000
+0 250
+1 250
+2 250
+3 250
+
+statement ok
+unset force_aggregate_data_spill
+
 statement ok
 drop database count_distinct

@@ -96,10 +96,11 @@ auto_sync_interval = 60
 
 # Storage config.
 [storage]
-# fs | s3 | azblob | obs | oss
-type = "fs"
+# s3 | azblob | obs | oss
+type = "s3"
 
-# Set a local folder to store your data.
-# Comment out this block if you're NOT using local file system as storage.
-[storage.fs]
-data_path = "/tmp/bendsave"
+[storage.s3]
+bucket = "bendsave"
+endpoint_url = "http://127.0.0.1:9900"
+access_key_id = "minioadmin"
+secret_access_key = "minioadmin"

@@ -119,20 +119,6 @@ impl View {
         }
     }
 
-    #[inline]
-    pub fn new_from_bytes(bytes: &[u8], buffer_idx: u32, offset: u32) -> Self {
-        debug_assert!(bytes.len() <= u32::MAX as usize);
-
-        // SAFETY: We verify the invariant with the outer if statement
-        unsafe {
-            if bytes.len() as u32 <= Self::MAX_INLINE_SIZE {
-                Self::new_inline_unchecked(bytes)
-            } else {
-                Self::new_noninline_unchecked(bytes, buffer_idx, offset)
-            }
-        }
-    }
-
     /// Constructs a byteslice from this view.
     ///
     /// # Safety

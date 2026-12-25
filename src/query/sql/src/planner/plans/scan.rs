@@ -27,6 +27,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::stat_distribution::StatCardinality;
 use databend_common_expression::types::DataType;
 use databend_common_statistics::Histogram;
+use databend_common_statistics::StatCount;
 use databend_storages_common_table_meta::meta::ColumnCountMinSketch;
 use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::table::ChangeType;
@@ -73,6 +74,9 @@ pub struct ScanColumnStatistics {
     /// the table, typed as `sum` returns it without the Nullable wrapper. Only a
     /// scan that reads every row, unfiltered, may use it.
     pub sum: Option<Scalar>,
+    /// Whether `basic` may count fewer NULLs than the column has, so that its null count is
+    /// only a lower bound, as for a field of a nullable tuple (`collect_statistics.rs`).
+    pub null_count_lower_bound: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -387,11 +391,20 @@ impl Operator for Scan {
             }
             if let Some(scan_col_stat) = v {
                 let histogram = self.statistics.histograms.get(k).cloned().flatten();
-                if let Ok(Some(column_stat)) = scan_col_stat.basic.to_column_stat(
+                if let Ok(Some(mut column_stat)) = scan_col_stat.basic.to_column_stat(
                     num_rows,
                     histogram,
                     scan_col_stat.histogram_spacing_unit,
                 ) {
+                    // A count of NULLs in every row is exact even as a lower bound.
+                    if scan_col_stat.null_count_lower_bound
+                        && let StatCount::Exact(null_count) = column_stat.null_count()
+                        && num_rows != Some(null_count)
+                    {
+                        let upper =
+                            num_rows.map_or(f64::INFINITY, |rows| rows.max(null_count) as f64);
+                        column_stat.set_null_count(StatCount::estimate(null_count as f64, upper));
+                    }
                     column_stats.insert(*k, column_stat);
                 }
             }
@@ -546,6 +559,7 @@ mod tests {
                                 &DataType::Timestamp,
                             ),
                             sum: None,
+                            null_count_lower_bound: false,
                         }),
                     ),
                     (
@@ -556,6 +570,7 @@ mod tests {
                                 &DataType::TimestampTz.wrap_nullable(),
                             ),
                             sum: None,
+                            null_count_lower_bound: false,
                         }),
                     ),
                     (Symbol::new(3), None),
@@ -714,6 +729,7 @@ mod tests {
                         basic,
                         histogram_spacing_unit: 1.0,
                         sum: None,
+                        null_count_lower_bound: false,
                     }),
                 )]
                 .into_iter()

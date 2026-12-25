@@ -32,7 +32,7 @@ struct BooleanBuilder;
 impl BooleanBuilder {
     fn register(registry: &mut AggregateRegistry) {
         NameRoute::new(
-            &["bool_and"],
+            &["bool_and", "booland_agg"],
             BooleanBuilder::boolean_arguments(),
             BooleanBuilder::BOOL_AND_METADATA,
             NullInput::Filter,
@@ -45,7 +45,7 @@ impl BooleanBuilder {
         .then(DistinctAliasRoute::unary(Self::create::<true>))
         .register(registry);
         NameRoute::new(
-            &["bool_or"],
+            &["bool_or", "boolor_agg"],
             BooleanBuilder::boolean_arguments(),
             BooleanBuilder::BOOL_OR_METADATA,
             NullInput::Filter,

@@ -157,31 +157,6 @@ jobs:
         with:
           name: test-sqllogic-standalone-cloud
 
-  standalone_minio:
-    runs-on:
-      - self-hosted
-      - ${{ inputs.runner_arch }}
-      - Linux
-      - 4c
-      - "${{ inputs.runner_provider }}"
-    strategy:
-      fail-fast: false
-      matrix:
-        dirs:
-          - "query"
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/test_sqllogic_standalone_linux_minio
-        timeout-minutes: 15
-        with:
-          dirs: ${{ matrix.dirs }}
-          handlers: http,mysql
-      - name: Upload failure
-        if: failure()
-        uses: ./.github/actions/artifact_failure
-        with:
-          name: test-sqllogic-standalone-minio-${{ matrix.dirs }}
-
   standalone_minio_with_bendsave:
     runs-on:
       - self-hosted
@@ -203,7 +178,7 @@ jobs:
         with:
           name: test-sqllogic-standalone-minio-tpch-http-with-bendsave
 
-  cluster_with_minio_http_handler:
+  cluster_http_handler:
     runs-on:
       - self-hosted
       - ${{ inputs.runner_arch }}
@@ -212,7 +187,6 @@ jobs:
       - "${{ inputs.runner_provider }}"
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/setup_minio
       # Temp-table, transaction, and RESULT_SCAN cases run against one Query node,
       # without Nginx round-robin. The stateful cluster test_forward.py suite
       # still checks cross-node sticky forwarding.
@@ -220,18 +194,11 @@ jobs:
         with:
           dirs: http_handler
           handlers: http
-        env:
-          STORAGE_TYPE: s3
-          STORAGE_S3_BUCKET: testbucket
-          STORAGE_S3_ROOT: admin
-          STORAGE_S3_ENDPOINT_URL: http://127.0.0.1:9900
-          STORAGE_S3_ACCESS_KEY_ID: minioadmin
-          STORAGE_S3_SECRET_ACCESS_KEY: minioadmin
       - name: Upload failure
         if: failure()
         uses: ./.github/actions/artifact_failure
         with:
-          name: test-sqllogic-cluster-minio-http-handler
+          name: test-sqllogic-cluster-http-handler
 
   standalone_iceberg_tpch:
     runs-on:
@@ -325,11 +292,8 @@ jobs:
     strategy:
       fail-fast: false
       # size variants are GLOBAL settings applied by the stage hook, so they
-      # run sequentially inside one job per (storage, dedup) pair.
+      # run sequentially inside one job per dedup variant.
       matrix:
-        storage:
-          - "s3"
-          - "fs"
         dedup:
           - "full_path"
           - "sub_path"
@@ -338,7 +302,6 @@ jobs:
       - uses: ./.github/actions/test_sqllogic_stage
         timeout-minutes: 20
         with:
-          storage: ${{ matrix.storage }}
           dedup: ${{ matrix.dedup }}
           dirs: stage
           handlers: http,mysql
@@ -346,7 +309,7 @@ jobs:
         if: failure()
         uses: ./.github/actions/artifact_failure
         with:
-          name: test-sqllogic-stage-${{ matrix.storage }}-${{ matrix.dedup }}
+          name: test-sqllogic-stage-${{ matrix.dedup }}
 
   standalone_no_table_meta_cache:
     runs-on:

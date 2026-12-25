@@ -39,6 +39,7 @@ use crate::Metadata;
 use crate::ScalarBinder;
 use crate::ScalarExpr;
 use crate::Symbol;
+use crate::TtlBinding;
 use crate::binder::Binder;
 use crate::binder::bind_mutation::mutation_expression::MutationExpression;
 use crate::binder::bind_mutation::mutation_expression::MutationExpressionBindResult;
@@ -90,8 +91,7 @@ pub struct Mutation {
     pub strategy: MutationStrategy,
     pub matched_clauses: Vec<MatchedClause>,
     pub unmatched_clauses: Vec<UnmatchedClause>,
-    /// TTL deletions bind raw values and recheck this definition on commit conflicts.
-    pub expected_ttl: Option<String>,
+    pub expected_ttl: Option<TtlBinding>,
 }
 
 impl Mutation {
@@ -175,6 +175,10 @@ impl Binder {
             .ctx
             .get_table(&catalog_name, &database_name, &table_name)
             .await?;
+        // Taking the lock evicts the table used to build the MATERIALIZE TTL predicate.
+        if let Some(ttl) = &expected_ttl {
+            ttl.validate(table.get_table_info())?;
+        }
         let table_schema = table.schema();
 
         let mut bind_result = expression
@@ -311,7 +315,7 @@ impl Binder {
             predicate_column_index: None,
             direct_filter: vec![],
             truncate_table: false,
-            expected_ttl,
+            expected_ttl: expected_ttl.map(|ttl| ttl.definition),
             in_place,
         };
 
@@ -622,7 +626,13 @@ impl Binder {
                 }
             }
             MutationStrategy::MatchedOnly | MutationStrategy::MixedMatched => {
-                let update_stream_columns = table.change_tracking_enabled();
+                // A DELETE uses only the `_row_id` of the rows this scan matches. When it rewrites
+                // a block, it reads the block again and computes the stream columns of the rows it
+                // keeps; a block whose rows are all deleted is dropped without reading it. So the
+                // scan neither requires nor fills in the stream columns, and a filter on a stream
+                // column sees the stored value, as in a SELECT.
+                let update_stream_columns =
+                    table.change_tracking_enabled() && *mutation_type != MutationType::Delete;
                 let is_lazy_table = match mutation_type {
                     MutationType::Merge => {
                         self.ctx.get_settings().get_enable_merge_into_row_fetch()?

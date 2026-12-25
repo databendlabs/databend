@@ -56,14 +56,24 @@ use crate::with_number_type;
 /// monotonicity cannot be proven for that range.
 pub type MonotonicityCheck = fn(&FunctionContext, &[Domain]) -> Option<usize>;
 
+/// The guarantee shared by all overloads of a function name. This describes repeated
+/// evaluation, not whether an optimizer may change the number of calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvaluationStability {
+    /// Repeatable with the same argument values and execution settings. A function that depends
+    /// on other rows additionally requires the same input order and block boundaries.
+    Repeatable,
+    /// Repeatable with the same arguments and relevant query context (for example, its start
+    /// time). A nonempty set lists the context a cross-query cache must key on; an empty set
+    /// means there is no supported cross-query cache key.
+    QueryStable(ContextDeps),
+    /// No repeatability guarantee for the function name, even with fixed inputs and context.
+    Volatile,
+}
+
 #[derive(Debug, Clone)]
 pub struct FunctionProperty {
-    pub non_deterministic: bool,
-    /// For a non-deterministic function, the context its value depends on, e.g. the date the
-    /// query started on for `today()`: queries that agree on it get the same value, so caches
-    /// keyed by it may reuse what the value went into. Empty when the value differs for every
-    /// query, as for `now()`.
-    pub context_deps: ContextDeps,
+    evaluation_stability: EvaluationStability,
     /// The result for a row also depends on the other rows of the input block, e.g. on the
     /// preceding rows. Removing input rows before the function is evaluated can change its
     /// result for the rows that remain, so a filter must not be moved below it.
@@ -94,16 +104,31 @@ impl FunctionProperty {
         self
     }
 
-    pub fn non_deterministic(mut self) -> Self {
-        self.non_deterministic = true;
+    pub fn with_evaluation_stability(mut self, stability: EvaluationStability) -> Self {
+        self.evaluation_stability = stability;
         self
     }
 
-    /// The function is non-deterministic only through `deps`, see `context_deps`.
-    pub fn depends_on(mut self, deps: impl Into<ContextDeps>) -> Self {
-        self.non_deterministic = true;
-        self.context_deps = deps.into();
-        self
+    pub fn evaluation_stability(&self) -> EvaluationStability {
+        self.evaluation_stability
+    }
+
+    /// The conservative name-level check. It does not check execution settings or function kind.
+    pub fn is_deterministic(&self) -> bool {
+        !self.depends_on_other_rows && self.evaluation_stability == EvaluationStability::Repeatable
+    }
+
+    /// The function is query-stable. If `deps` is nonempty, matching those dependencies also
+    /// permits cross-query reuse.
+    pub fn depends_on(self, deps: impl Into<ContextDeps>) -> Self {
+        self.with_evaluation_stability(EvaluationStability::QueryStable(deps.into()))
+    }
+
+    pub fn context_deps(&self) -> ContextDeps {
+        match self.evaluation_stability {
+            EvaluationStability::QueryStable(deps) => deps,
+            _ => ContextDeps::EMPTY,
+        }
     }
 
     pub fn depends_on_other_rows(mut self) -> Self {
@@ -140,8 +165,7 @@ impl FunctionProperty {
 impl Default for FunctionProperty {
     fn default() -> Self {
         FunctionProperty {
-            non_deterministic: false,
-            context_deps: ContextDeps::EMPTY,
+            evaluation_stability: EvaluationStability::Repeatable,
             depends_on_other_rows: false,
             scalar_args_from: None,
             dictionary_eval: false,

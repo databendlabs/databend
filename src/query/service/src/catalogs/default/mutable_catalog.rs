@@ -597,11 +597,12 @@ impl Catalog for MutableCatalog {
             set_hint(None);
             return Err(DefaultDatabase::unknown_table_error(db_name, table_name));
         };
+        let (_, id, meta) = table_niv.unpack();
         set_hint(Some(TableIdHint {
             db_id,
-            table_id: table_niv.id().table_id,
+            table_id: id.table_id,
         }));
-        let table_info = DefaultDatabase::table_info(db_name, table_name, table_niv);
+        let table_info = DefaultDatabase::table_info(db_name, table_name, id, meta);
         Ok((db.get_table_by_info(&table_info)?, Some(db_id)))
     }
 

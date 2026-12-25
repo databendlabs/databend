@@ -41,7 +41,6 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sources::AsyncSource;
 use databend_common_pipeline::sources::AsyncSourcer;
 use databend_common_pipeline::sources::EmptySource;
-use paimon::CatalogFactory;
 use paimon::catalog::Identifier;
 use serde::Deserialize;
 use serde::Serialize;
@@ -50,12 +49,12 @@ use super::PaimonSystemTableKind;
 use super::read_system_table;
 use crate::PAIMON_ENGINE;
 use crate::ParsedName;
-use crate::error::map_paimon_result;
 use crate::parse_system_name;
+use crate::storage_policy::create_catalog;
+use crate::storage_policy::load_table;
 use crate::table::PaimonTableDescriptor;
 use crate::table::catalog_options_from_info;
 use crate::table::descriptor::PAIMON_TABLE_DESCRIPTOR_KEY;
-use crate::table::options_from_map;
 use crate::table::parse_descriptor;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -292,9 +291,13 @@ impl AsyncSource for PaimonSystemSource {
         }
         self.finished = true;
 
-        let options = options_from_map(&self.catalog_options)?;
-        let catalog = map_paimon_result(CatalogFactory::create(options).await)?;
-        let loaded = map_paimon_result(catalog.get_table(&self.catalog_identifier).await)?;
+        let catalog = create_catalog(&self.catalog_options).await?;
+        let loaded = load_table(
+            catalog.as_ref(),
+            &self.catalog_options,
+            &self.catalog_identifier,
+        )
+        .await?;
         let table = paimon::Table::new(
             loaded.file_io().clone(),
             self.descriptor.identifier.clone(),

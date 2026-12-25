@@ -56,6 +56,7 @@ mod simplify_outer_join;
 mod split_grouped_count_distinct;
 mod stat_derivation;
 mod statistics_trace;
+mod stored_column_rewrite;
 mod type_consistency;
 mod typed_constant;
 mod union_all;

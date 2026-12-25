@@ -13,13 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Wrappers for total order on Floats.  See the [`OrderedFloat`] and [`NotNan`] docs for details.
+//! Wrappers for total order on Floats. See the [`OrderedFloat`] docs for details.
 
 extern crate std;
 
-use core::borrow::Borrow;
 use core::cmp::Ordering;
-use core::convert::TryFrom;
 use core::fmt;
 use core::hash::Hash;
 use core::hash::Hasher;
@@ -40,7 +38,6 @@ use core::ops::RemAssign;
 use core::ops::Sub;
 use core::ops::SubAssign;
 use core::str::FromStr;
-use std::error::Error;
 
 use bytemuck::Pod;
 use bytemuck::Zeroable;
@@ -669,27 +666,6 @@ impl<T: NumCast> NumCast for OrderedFloat<T> {
 }
 
 macro_rules! impl_as_primitive {
-    (@ (NotNan<$T: ty>) => $(#[$cfg:meta])* impl (NotNan<$U: ty>) ) => {
-        $(#[$cfg])*
-        impl AsPrimitive<NotNan<$U>> for NotNan<$T> {
-            #[inline] fn as_(self) -> NotNan<$U> {
-                // Safety: `NotNan` guarantees that the value is not NaN.
-                unsafe {NotNan::new_unchecked(self.0 as $U) }
-            }
-        }
-    };
-    (@ ($T: ty) => $(#[$cfg:meta])* impl (NotNan<$U: ty>) ) => {
-        $(#[$cfg])*
-        impl AsPrimitive<NotNan<$U>> for $T {
-            #[inline] fn as_(self) -> NotNan<$U> { NotNan(self as $U) }
-        }
-    };
-    (@ (NotNan<$T: ty>) => $(#[$cfg:meta])* impl ($U: ty) ) => {
-        $(#[$cfg])*
-        impl AsPrimitive<$U> for NotNan<$T> {
-            #[inline] fn as_(self) -> $U { self.0 as $U }
-        }
-    };
     (@ (OrderedFloat<$T: ty>) => $(#[$cfg:meta])* impl (OrderedFloat<$U: ty>) ) => {
         $(#[$cfg])*
         impl AsPrimitive<OrderedFloat<$U>> for OrderedFloat<$T> {
@@ -716,9 +692,6 @@ macro_rules! impl_as_primitive {
 impl_as_primitive!((OrderedFloat<f32>) => { (OrderedFloat<f32>), (OrderedFloat<f64>) });
 impl_as_primitive!((OrderedFloat<f64>) => { (OrderedFloat<f32>), (OrderedFloat<f64>) });
 
-impl_as_primitive!((NotNan<f32>) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((NotNan<f64>) => { (NotNan<f32>), (NotNan<f64>) });
-
 impl_as_primitive!((u8) => { (OrderedFloat<f32>), (OrderedFloat<f64>) });
 impl_as_primitive!((i8) => { (OrderedFloat<f32>), (OrderedFloat<f64>) });
 impl_as_primitive!((u16) => { (OrderedFloat<f32>), (OrderedFloat<f64>) });
@@ -732,22 +705,8 @@ impl_as_primitive!((isize) => { (OrderedFloat<f32>), (OrderedFloat<f64>) });
 impl_as_primitive!((f32) => { (OrderedFloat<f32>), (OrderedFloat<f64>) });
 impl_as_primitive!((f64) => { (OrderedFloat<f32>), (OrderedFloat<f64>) });
 
-impl_as_primitive!((u8) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((i8) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((u16) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((i16) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((u32) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((i32) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((u64) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((i64) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((usize) => { (NotNan<f32>), (NotNan<f64>) });
-impl_as_primitive!((isize) => { (NotNan<f32>), (NotNan<f64>) });
-
 impl_as_primitive!((OrderedFloat<f32>) => { (u8), (u16), (u32), (u64), (usize), (i8), (i16), (i32), (i64), (isize), (f32), (f64) });
 impl_as_primitive!((OrderedFloat<f64>) => { (u8), (u16), (u32), (u64), (usize), (i8), (i16), (i32), (i64), (isize), (f32), (f64) });
-
-impl_as_primitive!((NotNan<f32>) => { (u8), (u16), (u32), (u64), (usize), (i8), (i16), (i32), (i64), (isize), (f32), (f64) });
-impl_as_primitive!((NotNan<f64>) => { (u8), (u16), (u32), (u64), (usize), (i8), (i16), (i32), (i64), (isize), (f32), (f64) });
 
 impl<T: FromPrimitive> FromPrimitive for OrderedFloat<T> {
     fn from_i64(n: i64) -> Option<Self> {
@@ -1093,560 +1052,6 @@ impl<T: FloatCore + Num> Num for OrderedFloat<T> {
     }
 }
 
-/// A wrapper around floats providing an implementation of `Eq`, `Ord` and `Hash`.
-///
-/// A NaN value cannot be stored in this type.
-///
-/// ```
-/// use ordered_float::NotNan;
-///
-/// let mut v = [NotNan::new(2.0).unwrap(), NotNan::new(1.0).unwrap()];
-/// v.sort();
-/// assert_eq!(v, [1.0, 2.0]);
-/// ```
-///
-/// Because `NotNan` implements `Ord` and `Eq`, it can be used as a key in a `HashSet`,
-/// `HashMap`, `BTreeMap`, or `BTreeSet` (unlike the primitive `f32` or `f64` types):
-///
-/// ```
-/// # use ordered_float::NotNan;
-/// # use std::collections::HashSet;
-///
-/// let mut s: HashSet<NotNan<f32>> = HashSet::new();
-/// let key = NotNan::new(1.0).unwrap();
-/// s.insert(key);
-/// assert!(s.contains(&key));
-/// ```
-///
-/// Arithmetic on NotNan values will panic if it produces a NaN value:
-///
-/// ```should_panic
-/// # use ordered_float::NotNan;
-/// let a = NotNan::new(std::f32::INFINITY).unwrap();
-/// let b = NotNan::new(std::f32::NEG_INFINITY).unwrap();
-///
-/// // This will panic:
-/// let c = a + b;
-/// ```
-#[allow(clippy::derive_ord_xor_partial_ord)]
-#[derive(PartialOrd, PartialEq, Default, Clone, Copy)]
-#[repr(transparent)]
-pub struct NotNan<T>(T);
-
-impl<T: FloatCore> NotNan<T> {
-    /// Create a `NotNan` value.
-    ///
-    /// Returns `Err` if `val` is NaN
-    pub fn new(val: T) -> Result<Self, FloatIsNan> {
-        match val {
-            ref val if val.is_nan() => Err(FloatIsNan),
-            val => Ok(NotNan(val)),
-        }
-    }
-}
-
-impl<T> NotNan<T> {
-    /// Get the value out.
-    #[inline]
-    pub fn into_inner(self) -> T {
-        self.0
-    }
-
-    /// Create a `NotNan` value from a value that is guaranteed to not be NaN
-    ///
-    /// # Safety
-    ///
-    /// Behaviour is undefined if `val` is NaN
-    #[inline]
-    pub const unsafe fn new_unchecked(val: T) -> Self {
-        NotNan(val)
-    }
-
-    /// Create a `NotNan` value from a value that is guaranteed to not be NaN
-    ///
-    /// # Safety
-    ///
-    /// Behaviour is undefined if `val` is NaN
-    #[deprecated(
-        since = "2.5.0",
-        note = "Please use the new_unchecked function instead."
-    )]
-    #[inline]
-    pub const unsafe fn unchecked_new(val: T) -> Self {
-        unsafe { Self::new_unchecked(val) }
-    }
-}
-
-impl<T: FloatCore> AsRef<T> for NotNan<T> {
-    #[inline]
-    fn as_ref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl Borrow<f32> for NotNan<f32> {
-    #[inline]
-    fn borrow(&self) -> &f32 {
-        &self.0
-    }
-}
-
-impl Borrow<f64> for NotNan<f64> {
-    #[inline]
-    fn borrow(&self) -> &f64 {
-        &self.0
-    }
-}
-
-#[allow(clippy::derive_ord_xor_partial_ord)]
-impl<T: FloatCore> Ord for NotNan<T> {
-    fn cmp(&self, other: &NotNan<T>) -> Ordering {
-        // Can't use unreachable_unchecked because unsafe code can't depend on FloatCore impl.
-        // https://github.com/reem/rust-ordered-float/issues/150
-        self.partial_cmp(other)
-            .expect("partial_cmp failed for non-NaN value")
-    }
-}
-
-impl<T: FloatCore> Hash for NotNan<T> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        let bits = raw_double_bits(&canonicalize_signed_zero(self.0));
-        bits.hash(state)
-    }
-}
-
-impl<T: fmt::Debug> fmt::Debug for NotNan<T> {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl<T: FloatCore + fmt::Display> fmt::Display for NotNan<T> {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl NotNan<f64> {
-    /// Converts this [`NotNan`]`<`[`f64`]`>` to a [`NotNan`]`<`[`f32`]`>` while giving up on
-    /// precision, [using `roundTiesToEven` as rounding mode, yielding `Infinity` on
-    /// overflow](https://doc.rust-lang.org/reference/expressions/operator-expr.html#semantics).
-    ///
-    /// Note: For the reverse conversion (from `NotNan<f32>` to `NotNan<f64>`), you can use
-    /// `.into()`.
-    pub fn as_f32(self) -> NotNan<f32> {
-        // This is not destroying invariants, as it is a pure rounding operation. The only two special
-        // cases are where f32 would be overflowing, then the operation yields Infinity, or where
-        // the input is already NaN, in which case the invariant is already broken elsewhere.
-        NotNan(self.0 as f32)
-    }
-}
-
-impl From<NotNan<f32>> for f32 {
-    #[inline]
-    fn from(value: NotNan<f32>) -> Self {
-        value.0
-    }
-}
-
-impl From<NotNan<f64>> for f64 {
-    #[inline]
-    fn from(value: NotNan<f64>) -> Self {
-        value.0
-    }
-}
-
-impl TryFrom<f32> for NotNan<f32> {
-    type Error = FloatIsNan;
-    #[inline]
-    fn try_from(v: f32) -> Result<Self, Self::Error> {
-        NotNan::new(v)
-    }
-}
-
-impl TryFrom<f64> for NotNan<f64> {
-    type Error = FloatIsNan;
-    #[inline]
-    fn try_from(v: f64) -> Result<Self, Self::Error> {
-        NotNan::new(v)
-    }
-}
-
-macro_rules! impl_from_int_primitive {
-    ($primitive:ty, $inner:ty) => {
-        impl From<$primitive> for NotNan<$inner> {
-            fn from(source: $primitive) -> Self {
-                // the primitives with which this macro will be called cannot hold a value that
-                // f64::from would convert to NaN, so this does not hurt invariants
-                NotNan(<$inner as From<$primitive>>::from(source))
-            }
-        }
-    };
-}
-
-impl_from_int_primitive!(i8, f64);
-impl_from_int_primitive!(i16, f64);
-impl_from_int_primitive!(i32, f64);
-impl_from_int_primitive!(u8, f64);
-impl_from_int_primitive!(u16, f64);
-impl_from_int_primitive!(u32, f64);
-
-impl_from_int_primitive!(i8, f32);
-impl_from_int_primitive!(i16, f32);
-impl_from_int_primitive!(u8, f32);
-impl_from_int_primitive!(u16, f32);
-
-impl From<NotNan<f32>> for NotNan<f64> {
-    #[inline]
-    fn from(v: NotNan<f32>) -> NotNan<f64> {
-        unsafe { NotNan::new_unchecked(v.0 as f64) }
-    }
-}
-
-impl<T: FloatCore> Deref for NotNan<T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T: FloatCore + PartialEq> Eq for NotNan<T> {}
-
-impl<T: FloatCore> PartialEq<T> for NotNan<T> {
-    #[inline]
-    fn eq(&self, other: &T) -> bool {
-        self.0 == *other
-    }
-}
-
-/// Adds a float directly.
-///
-/// Panics if the provided value is NaN or the computation results in NaN
-impl<T: FloatCore> Add<T> for NotNan<T> {
-    type Output = Self;
-
-    #[inline]
-    fn add(self, other: T) -> Self {
-        NotNan::new(self.0 + other).expect("Addition resulted in NaN")
-    }
-}
-
-/// Adds a float directly.
-///
-/// Panics if the provided value is NaN.
-impl<T: FloatCore + Sum> Sum for NotNan<T> {
-    fn sum<I: Iterator<Item = NotNan<T>>>(iter: I) -> Self {
-        NotNan::new(iter.map(|v| v.0).sum()).expect("Sum resulted in NaN")
-    }
-}
-
-impl<'a, T: FloatCore + Sum + 'a> Sum<&'a NotNan<T>> for NotNan<T> {
-    #[inline]
-    fn sum<I: Iterator<Item = &'a NotNan<T>>>(iter: I) -> Self {
-        iter.cloned().sum()
-    }
-}
-
-/// Subtracts a float directly.
-///
-/// Panics if the provided value is NaN or the computation results in NaN
-impl<T: FloatCore> Sub<T> for NotNan<T> {
-    type Output = Self;
-
-    #[inline]
-    fn sub(self, other: T) -> Self {
-        NotNan::new(self.0 - other).expect("Subtraction resulted in NaN")
-    }
-}
-
-/// Multiplies a float directly.
-///
-/// Panics if the provided value is NaN or the computation results in NaN
-impl<T: FloatCore> Mul<T> for NotNan<T> {
-    type Output = Self;
-
-    #[inline]
-    fn mul(self, other: T) -> Self {
-        NotNan::new(self.0 * other).expect("Multiplication resulted in NaN")
-    }
-}
-
-impl<T: FloatCore + Product> Product for NotNan<T> {
-    fn product<I: Iterator<Item = NotNan<T>>>(iter: I) -> Self {
-        NotNan::new(iter.map(|v| v.0).product()).expect("Product resulted in NaN")
-    }
-}
-
-impl<'a, T: FloatCore + Product + 'a> Product<&'a NotNan<T>> for NotNan<T> {
-    #[inline]
-    fn product<I: Iterator<Item = &'a NotNan<T>>>(iter: I) -> Self {
-        iter.cloned().product()
-    }
-}
-
-/// Divides a float directly.
-///
-/// Panics if the provided value is NaN or the computation results in NaN
-impl<T: FloatCore> Div<T> for NotNan<T> {
-    type Output = Self;
-
-    #[inline]
-    fn div(self, other: T) -> Self {
-        NotNan::new(self.0 / other).expect("Division resulted in NaN")
-    }
-}
-
-/// Calculates `%` with a float directly.
-///
-/// Panics if the provided value is NaN or the computation results in NaN
-impl<T: FloatCore> Rem<T> for NotNan<T> {
-    type Output = Self;
-
-    #[inline]
-    fn rem(self, other: T) -> Self {
-        NotNan::new(self.0 % other).expect("Rem resulted in NaN")
-    }
-}
-
-macro_rules! impl_not_nan_binop {
-    ($imp:ident, $method:ident, $assign_imp:ident, $assign_method:ident) => {
-        impl<T: FloatCore> $imp for NotNan<T> {
-            type Output = Self;
-
-            #[inline]
-            fn $method(self, other: Self) -> Self {
-                self.$method(other.0)
-            }
-        }
-
-        impl<T: FloatCore> $imp<&T> for NotNan<T> {
-            type Output = NotNan<T>;
-
-            #[inline]
-            fn $method(self, other: &T) -> Self::Output {
-                self.$method(*other)
-            }
-        }
-
-        impl<T: FloatCore> $imp<&Self> for NotNan<T> {
-            type Output = NotNan<T>;
-
-            #[inline]
-            fn $method(self, other: &Self) -> Self::Output {
-                self.$method(other.0)
-            }
-        }
-
-        impl<T: FloatCore> $imp for &NotNan<T> {
-            type Output = NotNan<T>;
-
-            #[inline]
-            fn $method(self, other: Self) -> Self::Output {
-                (*self).$method(other.0)
-            }
-        }
-
-        impl<T: FloatCore> $imp<NotNan<T>> for &NotNan<T> {
-            type Output = NotNan<T>;
-
-            #[inline]
-            fn $method(self, other: NotNan<T>) -> Self::Output {
-                (*self).$method(other.0)
-            }
-        }
-
-        impl<T: FloatCore> $imp<T> for &NotNan<T> {
-            type Output = NotNan<T>;
-
-            #[inline]
-            fn $method(self, other: T) -> Self::Output {
-                (*self).$method(other)
-            }
-        }
-
-        impl<T: FloatCore> $imp<&T> for &NotNan<T> {
-            type Output = NotNan<T>;
-
-            #[inline]
-            fn $method(self, other: &T) -> Self::Output {
-                (*self).$method(*other)
-            }
-        }
-
-        impl<T: FloatCore + $assign_imp> $assign_imp<T> for NotNan<T> {
-            #[inline]
-            fn $assign_method(&mut self, other: T) {
-                *self = (*self).$method(other);
-            }
-        }
-
-        impl<T: FloatCore + $assign_imp> $assign_imp<&T> for NotNan<T> {
-            #[inline]
-            fn $assign_method(&mut self, other: &T) {
-                *self = (*self).$method(*other);
-            }
-        }
-
-        impl<T: FloatCore + $assign_imp> $assign_imp for NotNan<T> {
-            #[inline]
-            fn $assign_method(&mut self, other: Self) {
-                (*self).$assign_method(other.0);
-            }
-        }
-
-        impl<T: FloatCore + $assign_imp> $assign_imp<&Self> for NotNan<T> {
-            #[inline]
-            fn $assign_method(&mut self, other: &Self) {
-                (*self).$assign_method(other.0);
-            }
-        }
-    };
-}
-
-impl_not_nan_binop! {Add, add, AddAssign, add_assign}
-impl_not_nan_binop! {Sub, sub, SubAssign, sub_assign}
-impl_not_nan_binop! {Mul, mul, MulAssign, mul_assign}
-impl_not_nan_binop! {Div, div, DivAssign, div_assign}
-impl_not_nan_binop! {Rem, rem, RemAssign, rem_assign}
-
-// Will panic if NaN value is return from the operation
-macro_rules! impl_not_nan_pow {
-    ($inner:ty, $rhs:ty) => {
-        impl Pow<$rhs> for NotNan<$inner> {
-            type Output = NotNan<$inner>;
-            #[inline]
-            fn pow(self, rhs: $rhs) -> NotNan<$inner> {
-                NotNan::new(<$inner>::pow(self.0, rhs)).expect("Pow resulted in NaN")
-            }
-        }
-
-        impl<'a> Pow<&'a $rhs> for NotNan<$inner> {
-            type Output = NotNan<$inner>;
-            #[inline]
-            fn pow(self, rhs: &'a $rhs) -> NotNan<$inner> {
-                NotNan::new(<$inner>::pow(self.0, *rhs)).expect("Pow resulted in NaN")
-            }
-        }
-
-        impl<'a> Pow<$rhs> for &'a NotNan<$inner> {
-            type Output = NotNan<$inner>;
-            #[inline]
-            fn pow(self, rhs: $rhs) -> NotNan<$inner> {
-                NotNan::new(<$inner>::pow(self.0, rhs)).expect("Pow resulted in NaN")
-            }
-        }
-
-        impl<'a, 'b> Pow<&'a $rhs> for &'b NotNan<$inner> {
-            type Output = NotNan<$inner>;
-            #[inline]
-            fn pow(self, rhs: &'a $rhs) -> NotNan<$inner> {
-                NotNan::new(<$inner>::pow(self.0, *rhs)).expect("Pow resulted in NaN")
-            }
-        }
-    };
-}
-
-impl_not_nan_pow! {f32, i8}
-impl_not_nan_pow! {f32, i16}
-impl_not_nan_pow! {f32, u8}
-impl_not_nan_pow! {f32, u16}
-impl_not_nan_pow! {f32, i32}
-impl_not_nan_pow! {f64, i8}
-impl_not_nan_pow! {f64, i16}
-impl_not_nan_pow! {f64, u8}
-impl_not_nan_pow! {f64, u16}
-impl_not_nan_pow! {f64, i32}
-impl_not_nan_pow! {f32, f32}
-impl_not_nan_pow! {f64, f32}
-impl_not_nan_pow! {f64, f64}
-
-// This also should panic on NaN
-macro_rules! impl_not_nan_self_pow {
-    ($base:ty, $exp:ty) => {
-        impl Pow<NotNan<$exp>> for NotNan<$base> {
-            type Output = NotNan<$base>;
-            #[inline]
-            fn pow(self, rhs: NotNan<$exp>) -> NotNan<$base> {
-                NotNan::new(self.0.pow(rhs.0)).expect("Pow resulted in NaN")
-            }
-        }
-
-        impl<'a> Pow<&'a NotNan<$exp>> for NotNan<$base> {
-            type Output = NotNan<$base>;
-            #[inline]
-            fn pow(self, rhs: &'a NotNan<$exp>) -> NotNan<$base> {
-                NotNan::new(self.0.pow(rhs.0)).expect("Pow resulted in NaN")
-            }
-        }
-
-        impl<'a> Pow<NotNan<$exp>> for &'a NotNan<$base> {
-            type Output = NotNan<$base>;
-            #[inline]
-            fn pow(self, rhs: NotNan<$exp>) -> NotNan<$base> {
-                NotNan::new(self.0.pow(rhs.0)).expect("Pow resulted in NaN")
-            }
-        }
-
-        impl<'a, 'b> Pow<&'a NotNan<$exp>> for &'b NotNan<$base> {
-            type Output = NotNan<$base>;
-            #[inline]
-            fn pow(self, rhs: &'a NotNan<$exp>) -> NotNan<$base> {
-                NotNan::new(self.0.pow(rhs.0)).expect("Pow resulted in NaN")
-            }
-        }
-    };
-}
-
-impl_not_nan_self_pow! {f32, f32}
-impl_not_nan_self_pow! {f64, f32}
-impl_not_nan_self_pow! {f64, f64}
-
-impl<T: FloatCore> Neg for NotNan<T> {
-    type Output = Self;
-
-    #[inline]
-    fn neg(self) -> Self {
-        NotNan(-self.0)
-    }
-}
-
-impl<T: FloatCore> Neg for &NotNan<T> {
-    type Output = NotNan<T>;
-
-    #[inline]
-    fn neg(self) -> Self::Output {
-        NotNan(-self.0)
-    }
-}
-
-/// An error indicating an attempt to construct NotNan from a NaN
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct FloatIsNan;
-
-impl Error for FloatIsNan {
-    fn description(&self) -> &str {
-        "NotNan constructed with NaN"
-    }
-}
-
-impl fmt::Display for FloatIsNan {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "NotNan constructed with NaN")
-    }
-}
-
-impl From<FloatIsNan> for std::io::Error {
-    #[inline]
-    fn from(e: FloatIsNan) -> std::io::Error {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
-    }
-}
-
 #[inline]
 /// Used for hashing. Input must not be zero or NaN.
 fn raw_double_bits<F: FloatCore>(f: &F) -> u64 {
@@ -1654,210 +1059,6 @@ fn raw_double_bits<F: FloatCore>(f: &F) -> u64 {
     let exp_u64 = exp as u16 as u64;
     let sign_u64 = (sign > 0) as u64;
     (man & MAN_MASK) | ((exp_u64 << 52) & EXP_MASK) | ((sign_u64 << 63) & SIGN_MASK)
-}
-
-impl<T: FloatCore> Zero for NotNan<T> {
-    #[inline]
-    fn zero() -> Self {
-        NotNan(T::zero())
-    }
-
-    #[inline]
-    fn is_zero(&self) -> bool {
-        self.0.is_zero()
-    }
-}
-
-impl<T: FloatCore> One for NotNan<T> {
-    #[inline]
-    fn one() -> Self {
-        NotNan(T::one())
-    }
-}
-
-impl<T: FloatCore> Bounded for NotNan<T> {
-    #[inline]
-    fn min_value() -> Self {
-        NotNan(T::min_value())
-    }
-
-    #[inline]
-    fn max_value() -> Self {
-        NotNan(T::max_value())
-    }
-}
-
-impl<T: FloatCore + FromStr> FromStr for NotNan<T> {
-    type Err = ParseNotNanError<T::Err>;
-
-    /// Convert a &str to `NotNan`. Returns an error if the string fails to parse,
-    /// or if the resulting value is NaN
-    ///
-    /// ```
-    /// use ordered_float::NotNan;
-    ///
-    /// assert!("-10".parse::<NotNan<f32>>().is_ok());
-    /// assert!("abc".parse::<NotNan<f32>>().is_err());
-    /// assert!("NaN".parse::<NotNan<f32>>().is_err());
-    /// ```
-    fn from_str(src: &str) -> Result<Self, Self::Err> {
-        src.parse()
-            .map_err(ParseNotNanError::ParseFloatError)
-            .and_then(|f| NotNan::new(f).map_err(|_| ParseNotNanError::IsNaN))
-    }
-}
-
-impl<T: FloatCore + FromPrimitive> FromPrimitive for NotNan<T> {
-    fn from_i64(n: i64) -> Option<Self> {
-        T::from_i64(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_u64(n: u64) -> Option<Self> {
-        T::from_u64(n).and_then(|n| NotNan::new(n).ok())
-    }
-
-    fn from_isize(n: isize) -> Option<Self> {
-        T::from_isize(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_i8(n: i8) -> Option<Self> {
-        T::from_i8(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_i16(n: i16) -> Option<Self> {
-        T::from_i16(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_i32(n: i32) -> Option<Self> {
-        T::from_i32(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_usize(n: usize) -> Option<Self> {
-        T::from_usize(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_u8(n: u8) -> Option<Self> {
-        T::from_u8(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_u16(n: u16) -> Option<Self> {
-        T::from_u16(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_u32(n: u32) -> Option<Self> {
-        T::from_u32(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_f32(n: f32) -> Option<Self> {
-        T::from_f32(n).and_then(|n| NotNan::new(n).ok())
-    }
-    fn from_f64(n: f64) -> Option<Self> {
-        T::from_f64(n).and_then(|n| NotNan::new(n).ok())
-    }
-}
-
-impl<T: FloatCore> ToPrimitive for NotNan<T> {
-    fn to_i64(&self) -> Option<i64> {
-        self.0.to_i64()
-    }
-    fn to_u64(&self) -> Option<u64> {
-        self.0.to_u64()
-    }
-
-    fn to_isize(&self) -> Option<isize> {
-        self.0.to_isize()
-    }
-    fn to_i8(&self) -> Option<i8> {
-        self.0.to_i8()
-    }
-    fn to_i16(&self) -> Option<i16> {
-        self.0.to_i16()
-    }
-    fn to_i32(&self) -> Option<i32> {
-        self.0.to_i32()
-    }
-    fn to_usize(&self) -> Option<usize> {
-        self.0.to_usize()
-    }
-    fn to_u8(&self) -> Option<u8> {
-        self.0.to_u8()
-    }
-    fn to_u16(&self) -> Option<u16> {
-        self.0.to_u16()
-    }
-    fn to_u32(&self) -> Option<u32> {
-        self.0.to_u32()
-    }
-    fn to_f32(&self) -> Option<f32> {
-        self.0.to_f32()
-    }
-    fn to_f64(&self) -> Option<f64> {
-        self.0.to_f64()
-    }
-}
-
-/// An error indicating a parse error from a string for `NotNan`.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum ParseNotNanError<E> {
-    /// A plain parse error from the underlying float type.
-    ParseFloatError(E),
-    /// The parsed float value resulted in a NaN.
-    IsNaN,
-}
-
-impl<E: fmt::Debug + Error + 'static> Error for ParseNotNanError<E> {
-    fn description(&self) -> &str {
-        "Error parsing a not-NaN floating point value"
-    }
-
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            ParseNotNanError::ParseFloatError(e) => Some(e),
-            ParseNotNanError::IsNaN => None,
-        }
-    }
-}
-
-impl<E: fmt::Display> fmt::Display for ParseNotNanError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            ParseNotNanError::ParseFloatError(e) => write!(f, "Parse error: {}", e),
-            ParseNotNanError::IsNaN => write!(f, "NotNan parser encounter a NaN"),
-        }
-    }
-}
-
-impl<T: FloatCore> Num for NotNan<T> {
-    type FromStrRadixErr = ParseNotNanError<T::FromStrRadixErr>;
-
-    fn from_str_radix(src: &str, radix: u32) -> Result<Self, Self::FromStrRadixErr> {
-        T::from_str_radix(src, radix)
-            .map_err(ParseNotNanError::ParseFloatError)
-            .and_then(|n| NotNan::new(n).map_err(|_| ParseNotNanError::IsNaN))
-    }
-}
-
-impl<T: FloatCore + Signed> Signed for NotNan<T> {
-    #[inline]
-    fn abs(&self) -> Self {
-        NotNan(self.0.abs())
-    }
-
-    fn abs_sub(&self, other: &Self) -> Self {
-        NotNan::new(Signed::abs_sub(&self.0, &other.0)).expect("Subtraction resulted in NaN")
-    }
-
-    #[inline]
-    fn signum(&self) -> Self {
-        NotNan(self.0.signum())
-    }
-    #[inline]
-    fn is_positive(&self) -> bool {
-        #[expect(clippy::disallowed_methods)]
-        self.0.is_positive()
-    }
-    #[inline]
-    fn is_negative(&self) -> bool {
-        #[expect(clippy::disallowed_methods)]
-        self.0.is_negative()
-    }
-}
-
-impl<T: FloatCore> NumCast for NotNan<T> {
-    fn from<F: ToPrimitive>(n: F) -> Option<Self> {
-        T::from(n).and_then(|n| NotNan::new(n).ok())
-    }
 }
 
 macro_rules! impl_float_const_method {
@@ -1894,8 +1095,6 @@ macro_rules! impl_float_const {
 }
 
 impl_float_const!(OrderedFloat, OrderedFloat);
-// Float constants are not NaN.
-impl_float_const!(NotNan, |x| unsafe { NotNan::new_unchecked(x) });
 
 mod impl_serde {
     extern crate serde;
@@ -1908,8 +1107,6 @@ mod impl_serde {
     use self::serde::Serialize;
     use self::serde::Serializer;
     use self::serde::de::Error;
-    use self::serde::de::Unexpected;
-    use super::NotNan;
     use super::OrderedFloat;
 
     #[cfg(test)]
@@ -1918,8 +1115,6 @@ mod impl_serde {
     use self::serde_test::Configure;
     #[cfg(test)]
     use self::serde_test::Token;
-    #[cfg(test)]
-    use self::serde_test::assert_de_tokens_error;
     #[cfg(test)]
     use self::serde_test::assert_tokens;
 
@@ -1963,22 +1158,6 @@ mod impl_serde {
         }
     }
 
-    impl<T: FloatCore + Serialize> Serialize for NotNan<T> {
-        #[inline]
-        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            self.0.serialize(s)
-        }
-    }
-
-    impl<'de, T: FloatCore + Deserialize<'de>> Deserialize<'de> for NotNan<T> {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            let float = T::deserialize(d)?;
-            NotNan::new(float).map_err(|_| {
-                Error::invalid_value(Unexpected::Float(f64::NAN), &"float (but not NaN)")
-            })
-        }
-    }
-
     #[test]
     fn test_ordered_float() {
         let float = OrderedFloat(1.0f64);
@@ -2010,20 +1189,6 @@ mod impl_serde {
         let float = OrderedFloat(f64::neg_infinity());
         assert_tokens(&float.compact(), &[Token::F64(f64::neg_infinity())]);
     }
-
-    #[test]
-    fn test_not_nan() {
-        let float = NotNan(1.0f64);
-        assert_tokens(&float, &[Token::F64(1.0)]);
-    }
-
-    #[test]
-    fn test_fail_on_nan() {
-        assert_de_tokens_error::<NotNan<f64>>(
-            &[Token::F64(f64::NAN)],
-            "invalid value: floating point `NaN`, expected float (but not NaN)",
-        );
-    }
 }
 
 mod impl_borsh {
@@ -2031,9 +1196,6 @@ mod impl_borsh {
 
     use std::io::Read;
 
-    use num_traits::float::FloatCore;
-
-    use super::NotNan;
     use super::OrderedFloat;
 
     impl borsh::BorshSerialize for OrderedFloat<f32> {
@@ -2070,44 +1232,11 @@ mod impl_borsh {
         }
     }
 
-    impl<T> borsh::BorshSerialize for NotNan<T>
-    where T: borsh::BorshSerialize
-    {
-        #[inline]
-        fn serialize<W: borsh::io::Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-            <T as borsh::BorshSerialize>::serialize(&self.0, writer)
-        }
-    }
-
-    impl<T> borsh::BorshDeserialize for NotNan<T>
-    where T: FloatCore + borsh::BorshDeserialize
-    {
-        #[inline]
-        fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
-            let float = <T as borsh::BorshDeserialize>::deserialize_reader(reader)?;
-            NotNan::new(float).map_err(|_| {
-                borsh::io::Error::new(
-                    borsh::io::ErrorKind::InvalidData,
-                    "expected a non-NaN float",
-                )
-            })
-        }
-    }
-
     #[test]
     fn test_ordered_float() {
         let float = OrderedFloat(1.0f64);
         let buffer = borsh::to_vec(&float).expect("failed to serialize value");
         let deser_float: OrderedFloat<f64> =
-            borsh::from_slice(&buffer).expect("failed to deserialize value");
-        assert_eq!(deser_float, float);
-    }
-
-    #[test]
-    fn test_not_nan() {
-        let float = NotNan(1.0f64);
-        let buffer = borsh::to_vec(&float).expect("failed to serialize value");
-        let deser_float: NotNan<f64> =
             borsh::from_slice(&buffer).expect("failed to deserialize value");
         assert_eq!(deser_float, float);
     }
@@ -2123,21 +1252,11 @@ mod impl_rand {
     use serde::Deserialize;
     use serde::Serialize;
 
-    use super::NotNan;
     use super::OrderedFloat;
 
     macro_rules! impl_distribution {
         ($dist:ident, $($f:ty),+) => {
             $(
-            impl Distribution<NotNan<$f>> for $dist {
-                fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> NotNan<$f> {
-                    // 'rand' never generates NaN values in the Standard, Open01, or
-                    // OpenClosed01 distributions. Using 'new_unchecked' is therefore
-                    // safe.
-                    unsafe { NotNan::new_unchecked(self.sample(rng)) }
-                }
-            }
-
             impl Distribution<OrderedFloat<$f>> for $dist {
                 fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> OrderedFloat<$f> {
                     OrderedFloat(self.sample(rng))
@@ -2150,23 +1269,6 @@ mod impl_rand {
     impl_distribution! { Standard, f32, f64 }
     impl_distribution! { Open01, f32, f64 }
     impl_distribution! { OpenClosed01, f32, f64 }
-
-    /// A sampler for a uniform distribution
-    #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-    pub struct UniformNotNan<T>(UniformFloat<T>);
-    impl SampleUniform for NotNan<f32> {
-        type Sampler = UniformNotNan<f32>;
-    }
-    impl SampleUniform for NotNan<f64> {
-        type Sampler = UniformNotNan<f64>;
-    }
-    impl<T> PartialEq for UniformNotNan<T>
-    where UniformFloat<T>: PartialEq
-    {
-        fn eq(&self, other: &Self) -> bool {
-            self.0 == other.0
-        }
-    }
 
     /// A sampler for a uniform distribution
     #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -2187,28 +1289,6 @@ mod impl_rand {
 
     macro_rules! impl_uniform_sampler {
         ($f:ty) => {
-            impl UniformSampler for UniformNotNan<$f> {
-                type X = NotNan<$f>;
-                fn new<B1, B2>(low: B1, high: B2) -> Self
-                where
-                    B1: SampleBorrow<Self::X> + Sized,
-                    B2: SampleBorrow<Self::X> + Sized,
-                {
-                    UniformNotNan(UniformFloat::<$f>::new(low.borrow().0, high.borrow().0))
-                }
-                fn new_inclusive<B1, B2>(low: B1, high: B2) -> Self
-                where
-                    B1: SampleBorrow<Self::X> + Sized,
-                    B2: SampleBorrow<Self::X> + Sized,
-                {
-                    UniformSampler::new(low, high)
-                }
-                fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> Self::X {
-                    // UniformFloat.sample() will never return NaN.
-                    unsafe { NotNan::new_unchecked(self.0.sample(rng)) }
-                }
-            }
-
             impl UniformSampler for UniformOrdered<$f> {
                 type X = OrderedFloat<$f>;
                 fn new<B1, B2>(low: B1, high: B2) -> Self

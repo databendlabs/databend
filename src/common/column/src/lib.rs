@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![feature(portable_simd)]
 #![allow(clippy::unconditional_recursion)]
 #![allow(clippy::non_canonical_partial_ord_impl)]
 #![allow(clippy::len_without_is_empty)]
@@ -27,7 +26,6 @@ pub mod buffer;
 pub mod error;
 pub mod fmt;
 pub mod iterator;
-pub mod offset;
 pub mod types;
 
 #[macro_use]

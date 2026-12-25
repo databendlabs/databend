@@ -12,17 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::env::temp_dir;
 use std::fs;
 use std::io::Write;
 
 use databend_common_config::CacheConfig;
 use databend_common_config::CacheStorageTypeConfig;
-use databend_common_config::CatalogConfig;
-use databend_common_config::CatalogHiveConfig;
+use databend_common_config::Config;
 use databend_common_config::InnerConfig;
-use databend_common_config::ThriftProtocol;
+use databend_common_meta_app::storage::StorageFsConfig;
+use databend_common_meta_app::storage::StorageParams;
 use pretty_assertions::assert_eq;
 
 // From env, defaulting.
@@ -58,7 +57,6 @@ fn test_env_config_s3() -> anyhow::Result<()> {
             ),
             ("STORAGE_TYPE", Some("s3")),
             ("STORAGE_NUM_CPUS", Some("16")),
-            ("STORAGE_FS_DATA_PATH", Some("/tmp/test")),
             ("STORAGE_S3_REGION", Some("us.region")),
             ("STORAGE_S3_ENDPOINT_URL", Some("http://127.0.0.1:10024")),
             ("STORAGE_S3_ACCESS_KEY_ID", Some("us.key.id")),
@@ -113,7 +111,6 @@ fn test_env_config_s3() -> anyhow::Result<()> {
             assert_eq!(16, configured.storage.storage_num_cpus);
 
             // config of fs should not be loaded, take default value.
-            assert_eq!("_data", configured.storage.fs.data_path);
 
             // Storage type is fs, gcs related value should be default.
             assert_eq!(
@@ -138,122 +135,22 @@ fn test_env_config_s3() -> anyhow::Result<()> {
                 2 * 1024 * 1024 * 1024,
                 configured.cache.table_bloom_index_filter_size
             );
-            assert_eq!(HashMap::new(), configured.catalogs);
         },
     );
 
     Ok(())
 }
 
-// From env, defaulting.
 #[test]
-fn test_env_config_fs() -> anyhow::Result<()> {
+fn test_env_config_fs_is_rejected() -> anyhow::Result<()> {
     temp_env::with_vars(
-        vec![
-            ("LOG_LEVEL", Some("DEBUG")),
-            ("QUERY_TENANT_ID", Some("tenant-1")),
-            ("QUERY_CLUSTER_ID", Some("cluster-1")),
-            ("QUERY_MYSQL_HANDLER_HOST", Some("127.0.0.1")),
-            ("QUERY_MYSQL_HANDLER_PORT", Some("3306")),
-            ("QUERY_MAX_ACTIVE_SESSIONS", Some("255")),
-            ("QUERY_HTTP_HANDLER_HOST", Some("1.2.3.4")),
-            ("QUERY_HTTP_HANDLER_PORT", Some("8001")),
-            ("QUERY_FLIGHT_API_ADDRESS", Some("1.2.3.4:9091")),
-            ("QUERY_ADMIN_API_ADDRESS", Some("1.2.3.4:8081")),
-            ("QUERY_METRIC_API_ADDRESS", Some("1.2.3.4:7071")),
-            ("CACHE_ENABLE_TABLE_META_CACHE", Some("true")),
-            ("CACHE_DISK_PATH", Some("_cache_env")),
-            ("CACHE_DISK_MAX_BYTES", Some("512")),
-            ("CACHE_TABLE_META_SNAPSHOT_COUNT", Some("256")),
-            ("CACHE_TABLE_META_SEGMENT_BYTES", Some("1024000")),
-            ("META_ENDPOINTS", Some("0.0.0.0:9191")),
-            ("CACHE_TABLE_BLOOM_INDEX_META_COUNT", Some("3000")),
-            (
-                "CACHE_TABLE_BLOOM_INDEX_FILTER_COUNT",
-                Some(format!("{}", 1024 * 1024 * 1024).as_str()),
-            ),
-            (
-                "CACHE_TABLE_BLOOM_INDEX_FILTER_SIZE",
-                Some(format!("{}", 2u64 * 1024 * 1024 * 1024).as_str()),
-            ),
-            ("STORAGE_TYPE", Some("fs")),
-            ("STORAGE_NUM_CPUS", Some("16")),
-            ("STORAGE_FS_DATA_PATH", Some("/tmp/test")),
-            ("STORAGE_S3_REGION", Some("us.region")),
-            ("STORAGE_S3_ENDPOINT_URL", Some("http://127.0.0.1:10024")),
-            ("STORAGE_S3_ACCESS_KEY_ID", Some("us.key.id")),
-            ("STORAGE_S3_SECRET_ACCESS_KEY", Some("us.key")),
-            ("STORAGE_S3_BUCKET", Some("us.bucket")),
-            (
-                "STORAGE_GCS_ENDPOINT_URL",
-                Some("http://gcs.storage.cname_map.local"),
-            ),
-            ("STORAGE_GCS_BUCKET", Some("gcs.bucket")),
-            ("STORAGE_GCS_ROOT", Some("/path/to/root")),
-            ("STORAGE_GCS_CREDENTIAL", Some("gcs.credential")),
-            ("STORAGE_OSS_BUCKET", Some("oss.bucket")),
-            (
-                "STORAGE_OSS_ENDPOINT_URL",
-                Some("https://oss-cn-litang.example.com"),
-            ),
-            ("STORAGE_OSS_ROOT", Some("oss.root")),
-            ("STORAGE_OSS_ACCESS_KEY_ID", Some("access_key_id")),
-            ("STORAGE_OSS_ACCESS_KEY_SECRET", Some("access_key_secret")),
-            ("QUERY_TABLE_ENGINE_MEMORY_ENABLED", Some("true")),
-            ("CONFIG_FILE", None),
-        ],
+        vec![("STORAGE_TYPE", Some("fs")), ("CONFIG_FILE", None)],
         || {
-            let configured = InnerConfig::load_for_test()
-                .expect("must success")
-                .into_config();
-
-            assert_eq!("DEBUG", configured.log.level);
-
-            assert_eq!("tenant-1", configured.query.tenant_id);
-            assert_eq!("cluster-1", configured.query.cluster_id);
-            assert_eq!("127.0.0.1", configured.query.mysql_handler_host);
-            assert_eq!(3306, configured.query.mysql_handler_port);
-            assert_eq!(255, configured.query.max_active_sessions);
-            assert_eq!("1.2.3.4", configured.query.http_handler_host);
-            assert_eq!(8001, configured.query.http_handler_port);
-
-            assert_eq!(1, configured.meta.endpoints.len());
-            assert_eq!("0.0.0.0:9191", configured.meta.endpoints[0]);
-
-            assert_eq!("1.2.3.4:9091", configured.query.flight_api_address);
-            assert_eq!("1.2.3.4:8081", configured.query.admin_api_address);
-            assert_eq!("1.2.3.4:7071", configured.query.metric_api_address);
-
-            assert_eq!("fs", configured.storage.typ);
-            assert_eq!(16, configured.storage.storage_num_cpus);
-
-            assert_eq!("/tmp/test", configured.storage.fs.data_path);
-
-            // Storage type is fs, s3 related value should be default.
-            assert_eq!("", configured.storage.s3.region);
-            assert_eq!(
-                "https://s3.amazonaws.com",
-                configured.storage.s3.endpoint_url
-            );
-
-            // Storage type is fs, gcs related value should be default.
-            assert_eq!(
-                "https://storage.googleapis.com",
-                configured.storage.gcs.gcs_endpoint_url
-            );
-            assert_eq!("", configured.storage.gcs.gcs_bucket);
-            assert_eq!("", configured.storage.gcs.gcs_root);
-            assert_eq!("", configured.storage.gcs.credential);
-
-            assert!(configured.cache.enable_table_meta_cache);
-            assert_eq!("_cache_env", configured.cache.disk_cache_config.path);
-            assert_eq!(Some(512), configured.cache.disk_cache_config.max_bytes);
-            assert_eq!(1024000, configured.cache.table_meta_segment_bytes);
-            assert_eq!(256, configured.cache.table_meta_snapshot_count);
-            assert_eq!(3000, configured.cache.table_bloom_index_meta_count);
-            assert_eq!(
-                2 * 1024 * 1024 * 1024,
-                configured.cache.table_bloom_index_filter_size
+            let err = InnerConfig::load_for_test().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("storage type `fs` is not supported"),
+                "{err}"
             );
         },
     );
@@ -293,7 +190,6 @@ fn test_env_config_gcs() -> anyhow::Result<()> {
             ),
             ("STORAGE_TYPE", Some("gcs")),
             ("STORAGE_NUM_CPUS", Some("16")),
-            ("STORAGE_FS_DATA_PATH", Some("/tmp/test")),
             ("STORAGE_S3_REGION", Some("us.region")),
             ("STORAGE_S3_ENDPOINT_URL", Some("http://127.0.0.1:10024")),
             ("STORAGE_S3_ACCESS_KEY_ID", Some("us.key.id")),
@@ -351,7 +247,6 @@ fn test_env_config_gcs() -> anyhow::Result<()> {
             assert_eq!("gcs.credential", configured.storage.gcs.credential);
 
             // Storage type is gcs, fs related value should stay default.
-            assert_eq!("_data", configured.storage.fs.data_path);
 
             // Storage type is gcs, s3 related value should be default.
             assert_eq!("", configured.storage.s3.region);
@@ -417,7 +312,6 @@ fn test_env_config_oss() -> anyhow::Result<()> {
             ),
             ("STORAGE_TYPE", Some("oss")),
             ("STORAGE_NUM_CPUS", Some("16")),
-            ("STORAGE_FS_DATA_PATH", Some("/tmp/test")),
             ("STORAGE_S3_REGION", Some("us.region")),
             ("STORAGE_S3_ENDPOINT_URL", Some("http://127.0.0.1:10024")),
             ("STORAGE_S3_ACCESS_KEY_ID", Some("us.key.id")),
@@ -477,7 +371,6 @@ fn test_env_config_oss() -> anyhow::Result<()> {
             );
 
             // config of fs should not be loaded, take default value.
-            assert_eq!("_data", configured.storage.fs.data_path);
 
             // Storage type is oss, gcs related value should be default.
             assert_eq!(
@@ -546,7 +439,6 @@ fn test_env_config_webhdfs() -> anyhow::Result<()> {
             ),
             ("STORAGE_TYPE", Some("webhdfs")),
             ("STORAGE_NUM_CPUS", Some("16")),
-            ("STORAGE_FS_DATA_PATH", Some("/tmp/test")),
             ("STORAGE_S3_REGION", Some("us.region")),
             ("STORAGE_S3_ENDPOINT_URL", Some("http://127.0.0.1:10024")),
             ("STORAGE_S3_ACCESS_KEY_ID", Some("us.key.id")),
@@ -606,7 +498,6 @@ fn test_env_config_webhdfs() -> anyhow::Result<()> {
             );
 
             // config of fs should not be loaded, take default value.
-            assert_eq!("_data", configured.storage.fs.data_path);
 
             // Storage type is webhdfs, gcs related value should be default.
             assert_eq!(
@@ -705,9 +596,6 @@ rpc_tls_meta_service_domain_name = "localhost"
 type = "s3"
 num_cpus = 0
 
-[storage.fs]
-data_path = "./.databend/data"
-
 [storage.s3]
 region = ""
 endpoint_url = "https://s3.amazonaws.com"
@@ -800,66 +688,6 @@ path = "_cache"
                 CacheStorageTypeConfig::Disk
             );
             assert_eq!(cache_config.disk_cache_config.path, "_cache");
-
-            // NOTE:
-            //
-            // after the config conversion procedure:
-            // Outer -> Inner -> Outer
-            //
-            // config in `catalog` field will be moved to `catalogs` field
-            assert!(cfg.catalog.address.is_empty());
-            assert!(cfg.catalog.protocol.is_empty());
-            // config in `catalog` field, with name of "hive"
-            assert!(cfg.catalogs.contains_key("hive"), "catalogs is none!");
-            // config in `catalogs` field, with name of "my_hive"
-            assert!(cfg.catalogs.contains_key("my_hive"), "catalogs is none!");
-
-            let inner: CatalogConfig = cfg.catalogs["my_hive"].clone();
-            assert_eq!("hive", inner.ty);
-            assert_eq!(
-                "127.0.0.1:9083", inner.hive.metastore_address,
-                "address incorrect"
-            );
-            assert_eq!("binary", inner.hive.protocol, "protocol incorrect");
-        },
-    );
-
-    // remove temp file
-    fs::remove_file(file_path)?;
-
-    Ok(())
-}
-
-/// Test old hive catalog
-#[test]
-fn test_override_config_old_hive_catalog() -> anyhow::Result<()> {
-    let file_path = temp_dir().join("databend_test_override_config_old_hive_catalog.toml");
-
-    let mut f = fs::File::create(&file_path)?;
-    f.write_all(
-        r#"
-[catalog]
-address = "1.1.1.1:10000"
-protocol = "binary"
-"#
-        .as_bytes(),
-    )?;
-
-    // Make sure all data flushed.
-    f.flush()?;
-
-    temp_env::with_vars(
-        vec![("CONFIG_FILE", Some(file_path.to_string_lossy().as_ref()))],
-        || {
-            let cfg = InnerConfig::load_for_test().expect("config load success");
-
-            assert_eq!(cfg.catalogs["hive"], CatalogConfig {
-                ty: "hive".to_string(),
-                hive: CatalogHiveConfig {
-                    metastore_address: "1.1.1.1:10000".to_string(),
-                    protocol: ThriftProtocol::Binary.to_string(),
-                },
-            });
         },
     );
 
@@ -901,42 +729,108 @@ spill_local_disk_path = "/data/spill"
     Ok(())
 }
 
-/// Test new hive catalog
+/// `[spill.storage]` is the only storage section that accepts a local directory.
 #[test]
-fn test_override_config_new_hive_catalog() -> anyhow::Result<()> {
-    let file_path = temp_dir().join("databend_test_override_config_new_hive_catalog.toml");
+fn test_spill_fs_storage_config() -> anyhow::Result<()> {
+    let file_path = temp_dir().join("databend_test_spill_fs_storage_config.toml");
 
     let mut f = fs::File::create(&file_path)?;
     f.write_all(
         r#"
-[catalogs.my_hive]
-type = "hive"
-address = "1.1.1.1:12000"
-protocol = "binary"
+[spill.storage]
+type = "fs"
+
+[spill.storage.fs]
+data_path = "/data/spill_storage"
 "#
         .as_bytes(),
     )?;
-
-    // Make sure all data flushed.
     f.flush()?;
 
     temp_env::with_vars(
         vec![("CONFIG_FILE", Some(file_path.to_string_lossy().as_ref()))],
         || {
-            let cfg = InnerConfig::load_for_test().expect("config load success");
+            let cfg = InnerConfig::load_for_test().expect("config load failed");
 
-            assert_eq!(cfg.catalogs["my_hive"], CatalogConfig {
-                ty: "hive".to_string(),
-                hive: CatalogHiveConfig {
-                    metastore_address: "1.1.1.1:12000".to_string(),
-                    protocol: ThriftProtocol::Binary.to_string(),
-                },
-            });
+            assert_eq!(
+                cfg.spill.storage_params,
+                Some(StorageParams::Fs(StorageFsConfig {
+                    root: "/data/spill_storage".to_string(),
+                }))
+            );
         },
     );
 
-    // remove temp file
     fs::remove_file(file_path)?;
+
+    Ok(())
+}
+
+/// Platform `manage-service` runs `management_mode = true` without object storage (either with a
+/// legacy `[storage] type = "fs"` section or without `[storage]`), while non-management nodes must
+/// still reject both.
+#[tokio::test]
+async fn test_management_mode_allows_omitted_or_legacy_fs_storage() -> anyhow::Result<()> {
+    for (suffix, storage_toml) in [
+        (
+            "legacy_fs",
+            r#"
+[storage]
+type = "fs"
+
+[storage.fs]
+data_path = "/var/lib/databend/query/"
+"#,
+        ),
+        ("omitted", ""),
+    ] {
+        let file_path = temp_dir().join(format!(
+            "databend_test_management_mode_storage_{suffix}.toml"
+        ));
+        fs::write(
+            &file_path,
+            format!(
+                r#"
+[query]
+tenant_id = "default"
+cluster_id = "default"
+management_mode = true
+disable_system_table_load = true
+
+[meta]
+endpoints = ["meta-service.databend-system.svc:9191"]
+username = "root"
+password = "root"
+{storage_toml}
+"#
+            ),
+        )?;
+
+        let outer = temp_env::with_vars(
+            [("STORAGE_TYPE", None::<&str>), ("CONFIG_FILE", None)],
+            || Config::load_with_config_file(file_path.to_string_lossy().as_ref()),
+        )?;
+        fs::remove_file(&file_path)?;
+
+        let inner = InnerConfig::init(outer, true).await?;
+        assert!(inner.query.common.management_mode);
+        assert_eq!(inner.storage.params, StorageParams::Memory);
+    }
+
+    // Non-management nodes must still reject both omitted storage and `fs`.
+    for (storage_type, expected) in [
+        ("", "storage type is not configured"),
+        ("fs", "storage type `fs` is not supported"),
+    ] {
+        let mut outer = Config::default();
+        outer.query.management_mode = false;
+        outer.storage.typ = storage_type.to_string();
+        let err = match InnerConfig::init(outer, false).await {
+            Ok(_) => panic!("expected non-management storage `{storage_type}` to fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains(expected), "{err}");
+    }
 
     Ok(())
 }
@@ -959,6 +853,15 @@ fn test_env_config_obsoleted_silently_ignored() -> anyhow::Result<()> {
             "QUERY_SHARE_ENDPOINT_ADDRESS",
             Some("http://127.0.0.1:8080"),
         ),
+        (
+            "QUERY_HTTP_HANDLER_TLS_SERVER_ROOT_CA_CERT",
+            Some("/tmp/ca.pem"),
+        ),
+        ("QUERY_API_TLS_SERVER_ROOT_CA_CERT", Some("/tmp/ca.pem")),
+        ("STORAGE_HDFS_NAME_NODE", Some("hdfs://127.0.0.1:9000")),
+        ("STORAGE_HDFS_ROOT", Some("/data")),
+        ("CATALOG_ADDRESS", Some("127.0.0.1:9083")),
+        ("CATALOG_PROTOCOL", Some("binary")),
         ("QUERY_MAX_CACHED_QUERIES_PROFILES", Some("50")),
         ("CACHE_ENABLE_TABLE_BLOOM_INDEX_CACHE", Some("false")),
         ("CACHE_TABLE_META_SEGMENT_COUNT", Some("100")),

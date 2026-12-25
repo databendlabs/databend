@@ -19,10 +19,10 @@ statement ok
 use  setting_num_snapshot_to_keep;
 
 statement ok
-create or replace table t (c int) 'fs:///tmp/setting_num_snapshot_to_keep/';
+create or replace table t (c int) 's3://testbucket/setting_num_snapshot_to_keep/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 statement ok
-create or replace stage stage_av url = 'fs:///tmp/setting_num_snapshot_to_keep/';
+create or replace stage stage_av url = 's3://testbucket/setting_num_snapshot_to_keep/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin');
 
 # Enable auto vacuum
 statement ok

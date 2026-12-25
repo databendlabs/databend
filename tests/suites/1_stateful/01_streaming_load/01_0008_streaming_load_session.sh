@@ -6,9 +6,12 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DATA="/tmp/streaming_load_08"
 rm -rf $DATA
 mkdir $DATA
-stmt "create or replace stage streaming_load_08 url='fs://$DATA/';"
+# The files are unloaded to S3, then streamed from a local copy.
+aws_s3 rm --recursive s3://testbucket/streaming_load_08/
+stmt "create or replace stage streaming_load_08 url='s3://testbucket/streaming_load_08/' ${S3_CONNECTION};"
 stmt "CREATE or replace TABLE streaming_load_08 (c1 string, c2 int);"
 stmt "copy into @streaming_load_08/data.csv from (select '2020-01-02', 110) file_format=(type=csv)  single=true include_query_id=false use_raw_path=true detailed_output=true overwrite=true;"
+aws_s3 cp s3://testbucket/streaming_load_08/data.csv "$DATA/data.csv"
 
 curl -i -sS \
  	-H "x-databend-query-id:load-csv" \

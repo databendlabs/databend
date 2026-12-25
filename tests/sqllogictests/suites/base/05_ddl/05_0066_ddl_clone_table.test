@@ -8,12 +8,12 @@ statement ok
 CREATE DATABASE db_05_clone
 
 statement ok
-CREATE CONNECTION IF NOT EXISTS clone_target_defaults STORAGE_TYPE = 'fs'
+CREATE CONNECTION IF NOT EXISTS clone_target_defaults STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE DATABASE db_05_clone_target OPTIONS (
     DEFAULT_STORAGE_CONNECTION = 'clone_target_defaults',
-    DEFAULT_STORAGE_PATH = 'fs:///tmp/05_clone_defaults/'
+    DEFAULT_STORAGE_PATH = 's3://testbucket/05_clone_defaults/'
 )
 
 statement ok
@@ -57,7 +57,7 @@ query T
 SELECT storage_param FROM system.tables
 WHERE database = 'db_05_clone_target' AND name = 'uses_defaults'
 ----
-fs | root=/tmp/05_clone_defaults/
+s3 | bucket=testbucket,root=/05_clone_defaults/,endpoint=http://127.0.0.1:9900,ak=mi***in,iam_role=
 
 # Cross-database clones are independent tables.
 statement ok

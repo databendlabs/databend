@@ -37,7 +37,6 @@ use rand::Rng;
 use crate::spillers::LiteSpiller;
 use crate::spillers::SpillerConfig;
 use crate::spillers::SpillerDiskConfig;
-use crate::spillers::SpillerType;
 use crate::test_kits::ConfigBuilder;
 
 #[global_allocator]
@@ -191,11 +190,9 @@ async fn init() -> Result<LiteSpiller> {
         .transpose()?;
 
     let spiller_config = SpillerConfig {
-        spiller_type: SpillerType::OrderBy,
         location_prefix: "_query_spill".to_string(),
         disk_spill,
         use_parquet: true,
-        writer_pool_bytes: 20 * 1024 * 1024,
     };
     let operator = DataOperator::instance().spill_operator();
     LiteSpiller::new(operator, spiller_config)

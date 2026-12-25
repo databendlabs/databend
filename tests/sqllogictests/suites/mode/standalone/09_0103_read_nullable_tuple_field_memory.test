@@ -1,0 +1,60 @@
+statement ok
+DROP DATABASE IF EXISTS db_09_0103_memory
+
+statement ok
+CREATE DATABASE db_09_0103_memory
+
+statement ok
+USE db_09_0103_memory
+
+# A field of a NULL tuple is NULL in a MEMORY table too, whether the tuple column of a block
+# holds NULL rows or is a NULL constant.
+statement ok
+CREATE TABLE t (
+    id INT NOT NULL,
+    v TUPLE(x INT NOT NULL, y STRING NOT NULL) NULL,
+    w TUPLE(a TUPLE(b INT NOT NULL) NULL, c INT NOT NULL) NULL
+) ENGINE = MEMORY
+
+statement ok
+INSERT INTO t VALUES (1, (10, 'a'), ((100,), 1000)), (2, NULL, NULL), (3, (30, 'c'), (NULL, 3000))
+
+statement ok
+INSERT INTO t SELECT 4, NULL, NULL
+
+query IT
+SELECT id, v FROM t ORDER BY id
+----
+1 (10,"a")
+2 NULL
+3 (30,"c")
+4 NULL
+
+query ITI
+SELECT id, v:y, v:x FROM t ORDER BY id
+----
+1 a 10
+2 NULL NULL
+3 c 30
+4 NULL NULL
+
+query III
+SELECT id, w:a:b, w:c FROM t ORDER BY id
+----
+1 100 1000
+2 NULL NULL
+3 NULL 3000
+4 NULL NULL
+
+query I
+SELECT count(*) FROM t WHERE v:x IS NULL
+----
+2
+
+query II
+SELECT count(v:x), count(w:a:b) FROM t
+----
+2 1
+
+statement ok
+DROP DATABASE db_09_0103_memory

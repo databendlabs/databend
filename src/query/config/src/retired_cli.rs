@@ -189,6 +189,32 @@ pub struct RetiredCliArgs {
         value_name = "VALUE"
     )]
     pub disk_cache_virtual_column_meta_size: Option<String>,
+
+    #[clap(
+        long = "http-handler-tls-server-root-ca-cert",
+        hide = true,
+        value_name = "VALUE"
+    )]
+    pub http_handler_tls_server_root_ca_cert: Option<String>,
+
+    #[clap(
+        long = "api-tls-server-root-ca-cert",
+        hide = true,
+        value_name = "VALUE"
+    )]
+    pub api_tls_server_root_ca_cert: Option<String>,
+
+    #[clap(long = "storage-hdfs-name-node", hide = true, value_name = "VALUE")]
+    pub storage_hdfs_name_node: Option<String>,
+
+    #[clap(long = "storage-hdfs-root", hide = true, value_name = "VALUE")]
+    pub storage_hdfs_root: Option<String>,
+
+    #[clap(long = "hive-meta-store-address", hide = true, value_name = "VALUE")]
+    pub hive_meta_store_address: Option<String>,
+
+    #[clap(long = "hive-thrift-protocol", hide = true, value_name = "VALUE")]
+    pub hive_thrift_protocol: Option<String>,
 }
 
 impl RetiredCliArgs {
@@ -311,6 +337,18 @@ impl RetiredCliArgs {
                 "--disk-cache-virtual-column-meta-size",
                 &self.disk_cache_virtual_column_meta_size,
             ),
+            (
+                "--http-handler-tls-server-root-ca-cert",
+                &self.http_handler_tls_server_root_ca_cert,
+            ),
+            (
+                "--api-tls-server-root-ca-cert",
+                &self.api_tls_server_root_ca_cert,
+            ),
+            ("--storage-hdfs-name-node", &self.storage_hdfs_name_node),
+            ("--storage-hdfs-root", &self.storage_hdfs_root),
+            ("--hive-meta-store-address", &self.hive_meta_store_address),
+            ("--hive-thrift-protocol", &self.hive_thrift_protocol),
         ];
 
         for (flag, value) in entries {

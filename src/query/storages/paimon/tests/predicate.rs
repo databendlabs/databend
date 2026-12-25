@@ -111,12 +111,9 @@ fn dummy_read_builder(fields: &[DataField]) -> paimon::ReadBuilder<'static> {
         schema_builder = schema_builder.partition_keys(["part"]);
     }
     let table = Box::leak(Box::new(paimon::Table::new(
-        paimon::io::FileIOBuilder::new("fs").build().unwrap(),
+        paimon::io::FileIOBuilder::new("memory").build().unwrap(),
         paimon::catalog::Identifier::new("db", "t"),
-        std::env::temp_dir()
-            .join("paimon-predicate-test")
-            .to_string_lossy()
-            .into_owned(),
+        "memory:///paimon-predicate-test".to_string(),
         paimon::spec::TableSchema::new(0, &schema_builder.build().unwrap()),
         None,
     )));

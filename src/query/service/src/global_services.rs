@@ -166,8 +166,7 @@ impl GlobalServices {
                 (CatalogType::Paimon, Arc::new(PaimonCreator)),
             ];
 
-            CatalogManager::init(config, Arc::new(default_catalog), catalog_creator, version)
-                .await?;
+            CatalogManager::init(config, Arc::new(default_catalog), catalog_creator).await?;
         }
 
         QueriesQueueManager::init(config.query.common.max_running_queries as usize, config).await?;

@@ -5,21 +5,16 @@ CURDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 name="unload_csv_max_file_size"
 
-path="/tmp/$name/"
-# rm -r $path/*
+path="s3://testbucket/$name/"
+aws_s3 rm --recursive "$path"
 
 stmt "drop stage if exists ${name};"
-stmt "create stage ${name} url='fs://$path'"
+stmt "create stage ${name} url='$path' ${S3_CONNECTION}"
 stmt "copy into @${name} from (select * from numbers(100000000)) max_file_size=100000 file_format=(type=csv)"
 
-cat $path/* | wc -l | sed 's/ //g'
+echo "select count(\$1) from @${name} (file_format => 'csv')" | bendsql_connect_root
 
-
-if [[ "$OSTYPE" == "darwin"* ]]; then
-		file_sizes=($(find "$path" -type f -exec stat -f "%z" {} + | sort -n -r))
-else
-		file_sizes=($(find "$path" -type f -exec stat -c "%s" {} + | sort -n -r))
-fi
+file_sizes=($(aws_s3 ls --recursive "$path" | awk '{print $3}' | sort -n -r))
 max_size=${file_sizes[1]}
 
 if [ "$max_size" -gt 120000 ]; then

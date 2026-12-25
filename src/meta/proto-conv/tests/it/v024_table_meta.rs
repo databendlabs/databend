@@ -20,6 +20,7 @@ use chrono::Utc;
 use databend_common_expression as ex;
 use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::schema as mt;
+use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
 use fastrace::func_name;
 use maplit::btreemap;
@@ -132,7 +133,7 @@ fn test_decode_v24_table_meta() -> anyhow::Result<()> {
         )),
         engine: "44".to_string(),
         engine_options: btreemap! {s("abc") => s("def")},
-        storage_params: Some(StorageParams::default()),
+        storage_params: Some(StorageParams::Fs(StorageFsConfig::default())),
         part_prefix: "lulu_".to_string(),
         options: btreemap! {s("xyz") => s("foo")},
         cluster_key: None,

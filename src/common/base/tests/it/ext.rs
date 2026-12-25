@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use databend_common_base::vec_ext::VecExt;
-use databend_common_base::vec_ext::VecU8Ext;
 use quickcheck::quickcheck;
 
 #[test]
@@ -59,16 +58,4 @@ fn test_extend_from_slice_unchecked() {
         vec.len() == 1 + values.len() && vec[1..] == values[..]
     }
     quickcheck(prop as fn(Vec<i32>) -> bool);
-}
-
-#[test]
-fn test_store_value_uncheckd() {
-    fn prop(value: i32) -> bool {
-        let mut vec: Vec<u8> = Vec::with_capacity(std::mem::size_of::<i32>());
-        unsafe {
-            vec.store_value_uncheckd(&value);
-        }
-        vec.len() == std::mem::size_of::<i32>() && vec[0..4] == value.to_le_bytes()
-    }
-    quickcheck(prop as fn(i32) -> bool);
 }

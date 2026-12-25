@@ -27,8 +27,10 @@ use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
+use databend_common_expression::BLOCK_NAME_COL_NAME;
 use databend_common_expression::FieldIndex;
 use databend_common_expression::RemoteExpr;
+use databend_common_expression::SEGMENT_NAME_COL_NAME;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_metrics::storage::*;
 use databend_common_pipeline::core::ExecutionInfo;
@@ -36,8 +38,6 @@ use databend_common_pipeline::core::Pipeline;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_index::RangeIndex;
-use databend_storages_common_pruner::RangeIndexInput;
-use databend_storages_common_pruner::RangePruner;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use log::info;
@@ -50,6 +50,7 @@ use crate::operations::mutation::MutationAction;
 use crate::operations::mutation::MutationPartInfo;
 use crate::operations::mutation::MutationSource;
 use crate::pruning::BlockPruner;
+use crate::pruning::FullDeletionMatcher;
 use crate::pruning::FusePruner;
 use crate::pruning::SegmentPruner;
 use crate::pruning::create_segment_location_vector;
@@ -89,12 +90,26 @@ impl FuseTable {
         let block_reader =
             self.create_block_reader(ctx.clone(), projection, CachePolicy::READ_ONLY)?;
 
-        let schema = block_reader.schema().as_ref().clone();
-        let filter_expr = Arc::new(filter.map(|v| {
-            v.as_expr(&BUILTIN_FUNCTIONS)
-                .project_column_ref(|name| schema.index_of(name))
-                .unwrap()
-        }));
+        // A DELETE filter may read `_block_name` and `_segment_name`: the source evaluates
+        // them as the two columns following the columns it reads.
+        let schema = block_reader.schema();
+        let num_fields = schema.num_fields();
+        let filter = filter.map(|v| v.as_expr(&BUILTIN_FUNCTIONS));
+        let filter_reads_locations = filter.as_ref().is_some_and(|expr| {
+            let columns = expr.column_refs();
+            columns.contains_key(BLOCK_NAME_COL_NAME) || columns.contains_key(SEGMENT_NAME_COL_NAME)
+        });
+        let filter_expr = Arc::new(
+            filter
+                .map(|expr| {
+                    expr.project_column_ref(|name| match name.as_str() {
+                        BLOCK_NAME_COL_NAME => Ok(num_fields),
+                        SEGMENT_NAME_COL_NAME => Ok(num_fields + 1),
+                        _ => schema.index_of(name),
+                    })
+                })
+                .transpose()?,
+        );
 
         let num_column_indices = self.schema_with_stream().fields().len();
         let remain_column_indices: Vec<usize> = all_column_indices
@@ -140,6 +155,7 @@ impl FuseTable {
                     mutation_action.clone(),
                     output,
                     filter_expr.clone(),
+                    filter_reads_locations,
                     block_reader.clone(),
                     remain_reader.clone(),
                     ops.clone(),
@@ -157,7 +173,6 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         snapshot: Arc<TableSnapshot>,
-        col_indices: Vec<FieldIndex>,
         filters: Option<Filters>,
         is_lazy: bool,
         is_delete: bool,
@@ -179,23 +194,20 @@ impl FuseTable {
                 Partitions::create(PartitionsShuffleKind::Mod, segments),
             ))
         } else {
-            let projection = Projection::Columns(col_indices.clone());
             let prune_ctx = MutationBlockPruningContext {
                 segment_locations: create_segment_location_vector(snapshot.segments.clone(), None),
                 block_count: Some(snapshot.summary.block_count as usize),
             };
-            self.do_mutation_block_pruning(ctx, filters, projection, prune_ctx, is_delete)
+            self.do_mutation_block_pruning(ctx, filters, prune_ctx, is_delete)
                 .await
         }
     }
 
     #[async_backtrace::framed]
-    #[allow(clippy::too_many_arguments)]
     pub async fn do_mutation_block_pruning(
         &self,
         ctx: Arc<dyn TableContext>,
         filters: Option<Filters>,
-        projection: Projection,
         prune_ctx: MutationBlockPruningContext,
         is_delete: bool,
     ) -> Result<(PartStatistics, Partitions)> {
@@ -203,7 +215,7 @@ impl FuseTable {
             segment_locations,
             block_count,
         } = prune_ctx;
-        let mut pruner = self.create_mutation_pruner(ctx.clone(), filters, projection)?;
+        let mut pruner = self.create_mutation_pruner(ctx.clone(), filters)?;
 
         let block_metas = if is_delete {
             pruner.delete_pruning(segment_locations).await?
@@ -211,21 +223,15 @@ impl FuseTable {
             pruner.read_pruning(segment_locations).await?
         };
 
-        let mut whole_block_deletions = std::collections::HashSet::new();
-
-        if !block_metas.is_empty() {
-            if let Some(range_index) = pruner.get_inverse_range_index() {
-                for (block_meta_idx, block_meta) in &block_metas {
-                    let range_input =
-                        RangeIndexInput::from_block_meta(block_meta.as_ref(), None, None);
-                    if !range_index.should_keep(&range_input, None) {
-                        // this block should be deleted completely
-                        whole_block_deletions
-                            .insert((block_meta_idx.segment_idx, block_meta_idx.block_idx));
-                    }
-                }
-            }
-        }
+        let whole_block_deletions = block_metas
+            .iter()
+            .filter(|(index, block_meta)| {
+                pruner
+                    .full_deletion_matcher
+                    .matches_block(index, block_meta)
+            })
+            .map(|(index, _)| (index.segment_idx, index.block_idx))
+            .collect::<std::collections::HashSet<_>>();
 
         let range_block_metas = block_metas
             .clone()
@@ -294,10 +300,8 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         filters: Option<Filters>,
-        projection: Projection,
     ) -> Result<FusePruner> {
         let push_down = Some(PushDownInfo {
-            projection: Some(projection),
             filters: filters.clone(),
             ..PushDownInfo::default()
         });
@@ -328,6 +332,8 @@ impl FuseTable {
             //  - for those blocks that need to be deleted completely, they will be filtered out.
             //  - for those blocks that need to be deleted partially, they will NOT be filtered out.
             //
+            // `FullDeletionMatcher` also deletes completely the segments and blocks whose
+            // `_segment_name` and `_block_name` make the filter true.
             let inverse = inverse.as_expr(&BUILTIN_FUNCTIONS);
             let func_ctx = ctx.get_function_context()?;
             let range_index = RangeIndex::try_create(
@@ -336,7 +342,10 @@ impl FuseTable {
                 self.schema(),
                 StatisticsOfColumns::default(), // TODO default values
             )?;
-            pruner.set_inverse_range_index(range_index);
+            pruner.full_deletion_matcher = FullDeletionMatcher::create(
+                range_index,
+                pruner.pruning_ctx.internal_column_pruner.clone(),
+            );
         }
         Ok(pruner)
     }
@@ -351,10 +360,9 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         filters: Option<Filters>,
-        projection: Projection,
         segment_locations: Vec<SegmentLocation>,
     ) -> Result<(Pipeline, Receiver<Result<PartInfoPtr>>)> {
-        let pruner = self.create_mutation_pruner(ctx.clone(), filters, projection)?;
+        let pruner = self.create_mutation_pruner(ctx.clone(), filters)?;
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let max_io_requests = self.adjust_io_request(&ctx)?;
         let (part_info_tx, part_info_rx) = async_channel::bounded(max_io_requests);
@@ -383,14 +391,14 @@ impl FuseTable {
 
         // Only the steps reading the storage run as async processors; the CPU bound
         // pruning runs as sync processors, so that it does not block the IO runtime.
-        let inverse_range_index = pruner.get_inverse_range_index();
+        let full_deletion_matcher = pruner.full_deletion_matcher.clone();
         let stats = Arc::new(MutationPruneStats::default());
         prune_pipeline.add_transform(|input, output| {
             MutationSegmentTransform::create(
                 input,
                 output,
                 pruner.pruning_ctx.clone(),
-                inverse_range_index.clone(),
+                full_deletion_matcher.clone(),
                 stats.clone(),
             )
         })?;
@@ -412,7 +420,7 @@ impl FuseTable {
                 input,
                 output,
                 block_pruner.clone(),
-                inverse_range_index.clone(),
+                full_deletion_matcher.clone(),
                 schema.clone(),
                 stats.clone(),
             )

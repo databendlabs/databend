@@ -53,6 +53,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::DistributedRangeReclusterPlan;
 use databend_common_storages_fuse::operations::ReclusterFinalCarry;
 use databend_common_storages_fuse::operations::ReclusterMode;
+use databend_common_storages_fuse::operations::TtlDrop;
 use databend_common_storages_fuse::operations::VectorFinalPlan;
 use databend_common_storages_fuse::operations::VectorReclusterBlock;
 use databend_common_storages_fuse::operations::is_auto_vacuum_enabled;
@@ -69,6 +70,7 @@ use rand::Rng;
 use crate::clusters::ClusterHelper;
 use crate::interpreters::Interpreter;
 use crate::interpreters::InterpreterClusteringHistory;
+use crate::interpreters::common::MaintenanceTtl;
 use crate::interpreters::common::check_expected_table_id;
 use crate::interpreters::common::check_maintenance_target;
 use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
@@ -90,6 +92,7 @@ use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::pipelines::processors::recluster_lineage::RECLUSTER_LINEAGE_FALLBACK;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
+use crate::sessions::TableContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextLicense;
 use crate::sessions::TableContextProgress;
@@ -110,6 +113,10 @@ fn is_index_merge_schema_mismatch_retry(err: &ErrorCode, allow_index_merge_fallb
     allow_index_merge_fallback && err.message().contains(INVERTED_INDEX_MERGE_SCHEMA_MISMATCH)
 }
 
+fn is_lineage_fallback_retry(err: &ErrorCode, allow_lineage_fallback: bool) -> bool {
+    allow_lineage_fallback && err.message().contains(RECLUSTER_LINEAGE_FALLBACK)
+}
+
 fn is_retryable_recluster_error(err: &ErrorCode, allow_lineage_fallback: bool) -> bool {
     matches!(
         err.code(),
@@ -118,7 +125,7 @@ fn is_retryable_recluster_error(err: &ErrorCode, allow_lineage_fallback: bool) -
             | ErrorCode::TABLE_VERSION_MISMATCHED
             | ErrorCode::UNRESOLVABLE_CONFLICT
     ) || err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
-        || (allow_lineage_fallback && err.message().contains(RECLUSTER_LINEAGE_FALLBACK))
+        || is_lineage_fallback_retry(err, allow_lineage_fallback)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -191,6 +198,7 @@ impl Interpreter for ReclusterTableInterpreter {
             let start = SystemTime::now();
             let timeout = Duration::from_secs(recluster_timeout_secs);
             let is_final = self.plan.is_final;
+            let ttl = self.maintenance_ttl().await;
             // Vector FINAL: what it does is decided from the blocks when it starts (see
             // `vector_final_plan`); the full pass starts at once. This scans every block
             // meta, so it is skipped when FINAL rewrites part of the table at most:
@@ -247,6 +255,7 @@ impl Interpreter for ReclusterTableInterpreter {
                         &mut push_downs,
                         &mut linear_final_carry,
                         &mut progress,
+                        ttl.as_ref(),
                     )
                     .await;
 
@@ -287,16 +296,16 @@ impl Interpreter for ReclusterTableInterpreter {
                             &e,
                             !linear_final_carry.is_index_merge_disabled(),
                         );
+                        let lineage_fallback =
+                            is_lineage_fallback_retry(&e, allow_lineage_fallback);
                         let retryable = schema_mismatch_fallback
+                            || lineage_fallback
                             || (is_final
                                 && is_retryable_recluster_error(&e, allow_lineage_fallback));
                         if schema_mismatch_fallback {
                             linear_final_carry.disable_index_merge();
                         }
-                        if retryable
-                            && allow_lineage_fallback
-                            && e.message().contains(RECLUSTER_LINEAGE_FALLBACK)
-                        {
+                        if lineage_fallback {
                             linear_final_carry.disable_lineage_gather();
                         }
                         if retryable {
@@ -486,12 +495,29 @@ impl ReclusterTableInterpreter {
         }
     }
 
+    async fn maintenance_ttl(&self) -> Option<MaintenanceTtl> {
+        // Do not apply table-wide expiration to RECLUSTER WHERE.
+        if self.plan.selection.is_some() {
+            return None;
+        }
+        let ReclusterPlan {
+            catalog,
+            database,
+            table,
+            ..
+        } = &self.plan;
+        let tbl = self.ctx.get_table(catalog, database, table).await.ok()?;
+        let ctx: Arc<dyn TableContext> = self.ctx.clone();
+        MaintenanceTtl::bind(&ctx, &tbl)
+    }
+
     async fn execute_recluster(
         &self,
         round: usize,
         push_downs: &mut Option<PushDownInfo>,
         linear_final_carry: &mut ReclusterFinalCarry,
         progress: &mut ReclusterProgress,
+        ttl: Option<&MaintenanceTtl>,
     ) -> Result<ReclusterRoundOutcome> {
         self.ctx.clear_table_meta_timestamps_cache();
         self.ctx.clear_pending_round_error();
@@ -529,7 +555,7 @@ impl ReclusterTableInterpreter {
         let claim_manager =
             (use_segment_claims && !tbl.is_temp()).then(CoordinationManager::instance);
         let mut claim_retries = 0;
-        let (parts, snapshot, claim_guard) = loop {
+        let (parts, snapshot, claim_guard, round_ttl) = loop {
             check_maintenance_target(tbl.as_ref(), &self.plan.target)?;
             if tbl.cluster_key_meta().is_none() {
                 return Err(ErrorCode::UnclusteredTable(format!(
@@ -546,6 +572,8 @@ impl ReclusterTableInterpreter {
             } else {
                 HashSet::new()
             };
+            // The round selects, plans and commits by the same TTL.
+            let round_ttl = ttl.filter(|ttl| ttl.binding.validate(tbl.get_table_info()).is_ok());
             let candidate = self
                 .build_linear_candidate(
                     tbl.as_ref(),
@@ -553,20 +581,21 @@ impl ReclusterTableInterpreter {
                     *limit,
                     linear_final_carry,
                     &claimed_segments,
+                    round_ttl.map(|ttl| ttl.drop.clone()),
                 )
                 .await?;
             let Some((parts, snapshot, segments)) = candidate else {
                 return Ok(ReclusterRoundOutcome::NoParts);
             };
             let Some(claim_manager) = &claim_manager else {
-                break (parts, snapshot, None);
+                break (parts, snapshot, None, round_ttl);
             };
 
             let claim = claim_manager
                 .try_segment_claim(self.ctx.clone(), tbl.get_id(), segments)
                 .await?;
             if claim.is_some() {
-                break (parts, snapshot, claim);
+                break (parts, snapshot, claim, round_ttl);
             }
 
             metrics_inc_segment_claim_conflicts();
@@ -609,9 +638,11 @@ impl ReclusterTableInterpreter {
             snapshot,
             claim_manager.is_some(),
             linear_final_carry.is_index_merge_disabled(),
+            linear_final_carry.is_lineage_disabled(),
+            round_ttl,
         )?;
         physical_plan.adjust_plan_id(&mut 0);
-        if self.plan.is_final && self.ctx.get_cluster().nodes.len() > 1 {
+        if (self.plan.is_final || round > 1) && self.ctx.get_cluster().nodes.len() > 1 {
             self.ctx.next_exchange_generation();
         }
         let mut build_res =
@@ -622,6 +653,9 @@ impl ReclusterTableInterpreter {
                     let will_retry = is_index_merge_schema_mismatch_retry(
                         &err,
                         !linear_final_carry.is_index_merge_disabled(),
+                    ) || is_lineage_fallback_retry(
+                        &err,
+                        !linear_final_carry.is_lineage_disabled(),
                     ) || (self.plan.is_final
                         && is_retryable_recluster_error(
                             &err,
@@ -723,6 +757,9 @@ impl ReclusterTableInterpreter {
             let will_retry = is_index_merge_schema_mismatch_retry(
                 err,
                 !linear_final_carry.is_index_merge_disabled(),
+            ) || is_lineage_fallback_retry(
+                err,
+                !linear_final_carry.is_lineage_disabled(),
             ) || (self.plan.is_final
                 && is_retryable_recluster_error(err, !linear_final_carry.is_lineage_disabled()));
             if will_retry && let Some(claim_manager) = &claim_manager {
@@ -742,6 +779,7 @@ impl ReclusterTableInterpreter {
         limit: Option<usize>,
         linear_final_carry: &mut ReclusterFinalCarry,
         claimed_segments: &HashSet<String>,
+        ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Option<(ReclusterCandidate, Arc<TableSnapshot>, Vec<String>)>> {
         let fuse_table = FuseTable::try_from_table(tbl)?;
         // Missing `aggressive_recluster` marks a pre-option clustered table. Keep
@@ -769,6 +807,7 @@ impl ReclusterTableInterpreter {
                     mode,
                     linear_final_carry,
                     claimed_segments,
+                    ttl.clone(),
                 )
                 .await?
         {
@@ -788,6 +827,7 @@ impl ReclusterTableInterpreter {
                     mode,
                     linear_final_carry,
                     claimed_segments,
+                    ttl,
                 )
                 .await?
             else {
@@ -817,6 +857,7 @@ impl ReclusterTableInterpreter {
         Ok(Some((candidate, snapshot, claimed_sources)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_linear_plan(
         &self,
         tbl: &dyn Table,
@@ -824,6 +865,8 @@ impl ReclusterTableInterpreter {
         snapshot: Arc<TableSnapshot>,
         acquire_commit_lock: bool,
         disable_index_merge: bool,
+        disable_lineage: bool,
+        ttl: Option<&MaintenanceTtl>,
     ) -> Result<PhysicalPlan> {
         let table_meta_timestamps = self
             .ctx
@@ -836,6 +879,7 @@ impl ReclusterTableInterpreter {
             virtual_schemas,
             removed_segment_indexes,
             removed_segment_summary,
+            deleted_rows,
         ) = match candidate {
             ReclusterCandidate::Linear(mut parts) => {
                 if disable_index_merge {
@@ -853,6 +897,8 @@ impl ReclusterTableInterpreter {
                     task_batches: parts.task_batches,
                     table_meta_timestamps,
                     table_info: table_info.clone(),
+                    ttl: ttl.map(|ttl| ttl.predicate.clone()),
+                    disable_lineage,
                     meta: PhysicalPlanMeta::new("Recluster"),
                 });
                 (
@@ -862,6 +908,7 @@ impl ReclusterTableInterpreter {
                     parts.virtual_schemas,
                     parts.removed_segment_indexes,
                     parts.removed_segment_summary,
+                    parts.deleted_rows,
                 )
             }
             ReclusterCandidate::DistributedRange(mut plan) => {
@@ -893,6 +940,9 @@ impl ReclusterTableInterpreter {
                     table_index: usize::MAX,
                     scan_id: usize::MAX,
                 };
+                let ttl_filter = ttl
+                    .filter(|_| plan.ttl_filter)
+                    .map(|ttl| ttl.predicate.clone());
                 let source = PhysicalPlan::new(ReclusterRangeSource {
                     meta: PhysicalPlanMeta::new("ReclusterRangeSource"),
                     source: Box::new(src_plan),
@@ -901,6 +951,7 @@ impl ReclusterTableInterpreter {
                     split_keys: plan.split_keys.clone(),
                     num_buckets: plan.num_buckets,
                     output_schema: DataSchemaRefExt::create(stats_gen.out_fields),
+                    ttl: ttl_filter.clone(),
                 });
                 let is_dist = self.ctx.get_cluster().nodes.len() > 1;
                 let sink_input = if is_dist {
@@ -941,6 +992,7 @@ impl ReclusterTableInterpreter {
                     use_lineage_gather: plan.use_lineage_gather,
                     virtual_column_layout: plan.virtual_column_layout,
                     is_local: !is_dist,
+                    ttl: ttl_filter,
                 });
                 (
                     sink,
@@ -949,6 +1001,7 @@ impl ReclusterTableInterpreter {
                     plan.virtual_schemas,
                     plan.removed_segment_indexes,
                     plan.removed_segment_summary,
+                    plan.deleted_rows,
                 )
             }
         };
@@ -978,10 +1031,11 @@ impl ReclusterTableInterpreter {
                 virtual_schemas,
                 removed_segment_indexes,
                 removed_statistics: removed_segment_summary,
+                deleted_rows,
                 acquire_commit_lock,
             }),
             meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: None,
+            expected_ttl: ttl.map(|ttl| ttl.binding.definition.clone()),
         }))
     }
 
@@ -1232,6 +1286,8 @@ mod tests {
         let lineage_err = ErrorCode::Internal(format!(
             "{RECLUSTER_LINEAGE_FALLBACK}: recluster input run is not ordered"
         ));
+        assert!(is_lineage_fallback_retry(&lineage_err, true));
+        assert!(!is_lineage_fallback_retry(&lineage_err, false));
         assert!(is_retryable_recluster_error(&lineage_err, true));
         assert!(!is_retryable_recluster_error(&lineage_err, false));
 

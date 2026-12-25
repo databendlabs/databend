@@ -39,7 +39,7 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::transforms::AsyncFunctionBranch;
-use crate::pipelines::processors::transforms::ReadFileContext;
+use crate::pipelines::processors::transforms::StageFileAsyncContext;
 use crate::pipelines::processors::transforms::TransformAsyncFunction;
 use crate::pipelines::processors::transforms::TransformBranchedAsyncFunction;
 use crate::pipelines::processors::transforms::TransformResortAddOnWithoutSourceSchema;
@@ -185,7 +185,7 @@ fn fill_mutation_append_columns(
             Ok(TransformBranchedAsyncFunction {
                 ctx: ctx.clone(),
                 branches: branches.clone(),
-                read_file_ctx: ReadFileContext::try_new(&ctx)?,
+                stage_file_ctx: StageFileAsyncContext::try_new(&ctx)?,
             })
         })?;
     }

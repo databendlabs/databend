@@ -36,21 +36,15 @@ from (
 statement ok
 unset force_aggregate_data_spill;
 
-# Keep old hash join workers in the spill round protocol after LIMIT finishes.
+# Spilled hash join workers must finish after LIMIT closes their outputs.
 statement ok
 set max_threads = 4;
-
-statement ok
-set enable_experimental_new_join = 0;
 
 statement ok
 set force_join_data_spill = 1;
 
 statement ok
 set disable_join_reorder = 1;
-
-statement ok
-set join_spilling_buffer_threshold_per_proc_mb = 1;
 
 query I
 select count(*) from (
@@ -81,5 +75,5 @@ right join numbers_mt(16384) b on p.number = b.number;
 16384 8192
 
 statement ok
-unset (enable_experimental_new_join, force_join_data_spill, disable_join_reorder,
-       max_threads, max_block_size, join_spilling_buffer_threshold_per_proc_mb);
+unset (force_join_data_spill, disable_join_reorder, max_threads,
+       max_block_size);

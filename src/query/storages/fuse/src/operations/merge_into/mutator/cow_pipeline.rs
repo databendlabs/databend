@@ -54,7 +54,7 @@ pub(super) fn limit_matched_io_operator(op: Operator, max_io_requests: usize) ->
 }
 
 pub fn is_remote_object_storage(op: &Operator) -> bool {
-    !matches!(op.info().scheme(), "fs" | "memory" | "moka")
+    !matches!(op.info().scheme(), "memory" | "moka")
 }
 
 pub fn compute_matched_prefetch_width(max_threads: usize, max_io_requests: usize) -> usize {

@@ -21,7 +21,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_meta_app::schema::DeleteLockRevReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::LockKey;
-use databend_common_meta_app::storage::StorageFsConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_meta_app::storage::StorageS3Config;
 use databend_common_meta_store::MetaStore;
@@ -232,25 +231,11 @@ async fn test_get_storage_accessor_s3() -> anyhow::Result<()> {
         bucket: "bucket".to_string(),
         access_key_id: "access_key_id".to_string(),
         secret_access_key: "secret_access_key".to_string(),
-        disable_credential_loader: true,
         ..Default::default()
     });
     let fixture = TestFixture::setup_with_config(&conf).await?;
     let ctx = fixture.new_query_ctx().await?;
 
-    let _ = ctx.get_application_level_data_operator()?;
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn test_get_storage_accessor_fs() -> anyhow::Result<()> {
-    let mut conf = ConfigBuilder::create().config();
-    conf.storage.params = StorageParams::Fs(StorageFsConfig {
-        root: "/tmp".to_string(),
-    });
-    let fixture = TestFixture::setup_with_config(&conf).await?;
-    let ctx = fixture.new_query_ctx().await?;
     let _ = ctx.get_application_level_data_operator()?;
 
     Ok(())

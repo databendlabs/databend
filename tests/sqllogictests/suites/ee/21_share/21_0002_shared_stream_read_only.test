@@ -1,5 +1,5 @@
 # Shared stream sources stay read only after caching and batch navigation.
-# Uses sandbox tenants and the fs connection, as in the other sharing suites.
+# Uses sandbox tenants and the S3 connection, as in the other sharing suites.
 statement ok
 SET sandbox_tenant = 'shared_stream_readonly_provider'
 
@@ -16,7 +16,7 @@ statement ok
 CREATE TABLE readonly_provider.t(a INT) change_tracking = true
 
 statement ok
-CREATE CONNECTION readonly_conn STORAGE_TYPE = 'fs'
+CREATE CONNECTION readonly_conn STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE SHARE readonly_share CONNECTION = readonly_conn

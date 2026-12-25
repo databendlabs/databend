@@ -33,6 +33,7 @@ use databend_common_storages_fuse::io::cut_page;
 use databend_storages_common_table_meta::meta::Compression;
 use opendal::Buffer;
 
+use super::plan::RunBounds;
 use super::plan::TaskInput;
 
 pub(super) const MAX_WINDOW: usize = 8 << 20;
@@ -48,6 +49,8 @@ pub(super) struct DecodeWork {
     pub(super) field: usize,
     pub(super) seq: u32,
     pub(super) chunks: Vec<LeafBytes>,
+    /// The first row, when the rows of every earlier page are known.
+    pub(super) start: Option<usize>,
     pub(super) rows: Option<usize>,
     pub(super) max_rows: usize,
     pub(super) bytes: usize,
@@ -243,7 +246,7 @@ struct FieldCut {
 }
 
 impl FieldCut {
-    fn emit(&mut self, counts: &[usize], run_rows: usize, bounds: &[u32]) -> DecodeWork {
+    fn emit(&mut self, counts: &[usize], run_rows: usize, bounds: &RunBounds) -> DecodeWork {
         let first_off = self.leaves[0].pages.front().map_or(0, |p| p.offset);
         let start_row = self
             .rows
@@ -286,11 +289,12 @@ impl FieldCut {
         }
         let last = self.leaves.iter().all(|l| l.done() && l.pages.is_empty());
         let work = DecodeWork {
-            priority: output_of(bounds, start_row),
+            priority: bounds.output_of(start_row),
             run: self.run,
             field: self.field,
             seq: self.next_seq,
             chunks,
+            start: self.rows,
             rows,
             max_rows: rows.unwrap_or(values.max(1)),
             bytes,
@@ -312,6 +316,8 @@ pub(super) struct ReadUnit {
     whole: bool,
     pub(super) fetched: usize,
     pub(super) once: bool,
+    pub(super) parked: bool,
+    pub(super) epoch: u64,
 }
 
 pub(super) struct ReadWindow {
@@ -320,26 +326,21 @@ pub(super) struct ReadWindow {
     pub(super) eligible: bool,
 }
 
-fn output_of(bounds: &[u32], row: usize) -> usize {
-    let outputs = bounds.len() - 1;
-    bounds
-        .partition_point(|&b| (b as usize) <= row)
-        .saturating_sub(1)
-        .min(outputs.saturating_sub(1))
-}
+/// Min-heap candidate key `(!once, priority, run, unit, epoch)` ordering forced reads first.
+pub(super) type CandidateKey = (bool, usize, usize, usize, u64);
 
 pub(super) struct StreamCut {
     fields: Vec<FieldCut>,
     index: Vec<Vec<Option<usize>>>,
     pub(super) units: Vec<ReadUnit>,
-    pub(super) candidates: BinaryHeap<Reverse<(usize, usize, usize)>>,
+    pub(super) candidates: BinaryHeap<Reverse<CandidateKey>>,
     pub(super) parked: Vec<usize>,
     pub(super) hi: usize,
     pub(super) works: Vec<DecodeWork>,
 }
 
 impl StreamCut {
-    pub(super) fn new(input: &TaskInput, bounds: &[Vec<u32>]) -> Self {
+    pub(super) fn new(input: &TaskInput, bounds: &[RunBounds]) -> Self {
         let mut cut = Self {
             fields: Vec::new(),
             index: Vec::with_capacity(input.runs.len()),
@@ -409,6 +410,8 @@ impl StreamCut {
                         whole: false,
                         fetched: 0,
                         once: false,
+                        parked: false,
+                        epoch: 0,
                     });
                 }
                 let ui = cut.units.len() - 1;
@@ -427,10 +430,13 @@ impl StreamCut {
         cut
     }
 
-    pub(super) fn push_candidate(&mut self, unit: usize, input: &TaskInput, bounds: &[Vec<u32>]) {
+    pub(super) fn push_candidate(&mut self, unit: usize, input: &TaskInput, bounds: &[RunBounds]) {
         if let Some(w) = self.window(unit, input, bounds) {
+            let u = &mut self.units[unit];
+            u.parked = false;
+            u.epoch += 1;
             self.candidates
-                .push(Reverse((w.priority, self.units[unit].run, unit)));
+                .push(Reverse((!u.once, w.priority, u.run, unit, u.epoch)));
         }
     }
 
@@ -438,7 +444,7 @@ impl StreamCut {
         &self,
         unit: usize,
         input: &TaskInput,
-        bounds: &[Vec<u32>],
+        bounds: &[RunBounds],
     ) -> Option<ReadWindow> {
         let u = &self.units[unit];
         if u.fetched >= u.len {
@@ -452,24 +458,24 @@ impl StreamCut {
                 u.len
             };
             return Some(ReadWindow {
-                priority: output_of(bounds, 0),
+                priority: bounds.output_of(0),
                 range: u.fetched..end,
-                eligible: u.once || bounds[self.hi] > 0,
+                eligible: u.once || bounds.at(self.hi) > 0,
             });
         }
         let (fc, li) = u.members[0];
         let leaf = &self.fields[fc].leaves[li];
         let run_rows = input.runs[u.run].rows;
         let start_row = leaf.rows_before(u.fetched, run_rows);
-        let priority = output_of(bounds, start_row);
-        let target = leaf.offset_of(bounds[priority + 1] as usize, run_rows);
+        let priority = bounds.output_of(start_row);
+        let target = leaf.offset_of(bounds.at(priority + 1) as usize, run_rows);
         let end = target
             .clamp(u.fetched + MIN_WINDOW, u.fetched + MAX_WINDOW)
             .min(u.len);
         Some(ReadWindow {
             priority,
             range: u.fetched..end,
-            eligible: u.once || start_row < bounds[self.hi] as usize,
+            eligible: u.once || start_row < bounds.at(self.hi) as usize,
         })
     }
 
@@ -479,9 +485,10 @@ impl StreamCut {
         start: usize,
         buffer: Buffer,
         input: &TaskInput,
-        bounds: &[Vec<u32>],
+        bounds: &[RunBounds],
     ) -> Result<()> {
         let end = start + buffer.len();
+        let mut any_cut = false;
         for (fc, li) in self.units[unit].members.clone() {
             let lc = &mut self.fields[fc].leaves[li];
             let (from, to) = (start.max(lc.unit_offset), end.min(lc.unit_offset + lc.len));
@@ -495,14 +502,27 @@ impl StreamCut {
                 off += len;
             }
             if lc.cut()? {
+                any_cut = true;
                 let run = self.fields[fc].run;
                 self.form(fc, false, input.runs[run].rows, &bounds[run]);
             }
         }
+        if any_cut
+            && (!self.units[unit].parked
+                || self.window(unit, input, bounds).is_some_and(|w| w.eligible))
+        {
+            self.push_candidate(unit, input, bounds);
+        }
         Ok(())
     }
 
-    pub(super) fn form(&mut self, field_cut: usize, force: bool, run_rows: usize, bounds: &[u32]) {
+    pub(super) fn form(
+        &mut self,
+        field_cut: usize,
+        force: bool,
+        run_rows: usize,
+        bounds: &RunBounds,
+    ) {
         let fc = &mut self.fields[field_cut];
         if fc.whole {
             if fc.leaves.iter().all(LeafCut::done) && fc.leaves.iter().any(|l| !l.pages.is_empty())
@@ -546,7 +566,7 @@ impl StreamCut {
         &mut self,
         lagging: &[(usize, usize)],
         input: &TaskInput,
-        bounds: &[Vec<u32>],
+        bounds: &[RunBounds],
     ) -> Result<()> {
         let mut progress = false;
         for &(run, field) in lagging {
@@ -707,7 +727,7 @@ mod tests {
             hi: 1,
             works: vec![],
         };
-        cut.form(0, false, 6000, &[0, 6000]);
+        cut.form(0, false, 6000, &RunBounds::from_dense(&[0, 6000]));
         assert_eq!(cut.works.len(), 4);
         assert_eq!(cut.works[0].bytes, 4096 + 100);
         assert!(cut.works[1..].iter().all(|w| w.bytes == 100));
@@ -715,12 +735,12 @@ mod tests {
         assert!(cut.works[3].last);
         assert!(cut.fields[0].leaves[0].dictionary.is_none());
 
-        let bounds = [0, 10, 10, 30];
+        let bounds = RunBounds::from_dense(&[0, 10, 10, 30]);
         assert_eq!(
             (
-                output_of(&bounds, 0),
-                output_of(&bounds, 10),
-                output_of(&bounds, 30)
+                bounds.output_of(0),
+                bounds.output_of(10),
+                bounds.output_of(30)
             ),
             (0, 2, 2)
         );

@@ -55,8 +55,6 @@ use databend_common_ast::ast::ShowStatsTarget;
 use databend_common_ast::ast::ShowTablesStatusStmt;
 use databend_common_ast::ast::ShowTablesStmt;
 use databend_common_ast::ast::Statement;
-use databend_common_ast::ast::TableIndexDefinition;
-use databend_common_ast::ast::TableIndexType as AstTableIndexType;
 use databend_common_ast::ast::TableReference;
 use databend_common_ast::ast::TableType;
 use databend_common_ast::ast::TruncateTableStmt;
@@ -120,7 +118,6 @@ use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_users::UserApiProvider;
 use databend_storages_common_table_meta::meta::VectorDistanceType;
-use databend_storages_common_table_meta::table::INVERTED_INDEX_OPT_USER_DICTIONARY;
 use databend_storages_common_table_meta::table::OPT_KEY_AGGRESSIVE_RECLUSTER;
 use databend_storages_common_table_meta::table::OPT_KEY_CLUSTER_TYPE;
 use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
@@ -143,17 +140,16 @@ use derive_visitor::Visitor;
 use derive_visitor::VisitorMut;
 use log::debug;
 use parking_lot::RwLock;
-use uuid::Uuid;
 
 use crate::BindContext;
 use crate::DefaultExprBinder;
 use crate::Planner;
 use crate::SelectBuilder;
 use crate::StoredKeyNormalizer;
+use crate::TtlBinding;
 use crate::bind_ttl_definition;
 use crate::binder::Binder;
 use crate::binder::ConstraintExprBinder;
-use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
 use crate::binder::scalar::ScalarBinder;
 use crate::materialize_ttl_predicate;
@@ -1253,10 +1249,6 @@ impl Binder {
             options.insert(OPT_KEY_DATABASE_ID.to_owned(), db_id.to_string());
 
             let config = GlobalConfig::instance();
-            let is_blocking_fs = matches!(
-                storage_params.as_ref().unwrap_or(&config.storage.params),
-                StorageParams::Fs(_)
-            );
 
             // we should persist the storage format and compression type instead of using the default value in fuse table
             if !options.contains_key(OPT_KEY_STORAGE_FORMAT) {
@@ -1273,13 +1265,7 @@ impl Binder {
 
             if !options.contains_key(OPT_KEY_TABLE_COMPRESSION) {
                 let default_compression = match config.query.common.default_compression.as_str() {
-                    "" | "auto" => {
-                        if is_blocking_fs {
-                            "lz4"
-                        } else {
-                            "zstd"
-                        }
-                    }
+                    "" | "auto" => "zstd",
                     _ => config.query.common.default_compression.as_str(),
                 };
                 options.insert(
@@ -2067,7 +2053,8 @@ impl Binder {
                     selection: Some(selection),
                     with: None,
                 };
-                self.bind_delete(bind_context, &stmt, Some(ttl)).await
+                let binding = TtlBinding::new(tbl.get_table_info(), ttl);
+                self.bind_delete(bind_context, &stmt, Some(binding)).await
             }
             AlterTableAction::FlashbackTo { point } => {
                 let point = self.resolve_data_travel_point(bind_context, point)?;
@@ -2764,95 +2751,6 @@ impl Binder {
         }
 
         Ok(constraints)
-    }
-
-    /// Returns the index definitions plus, for inverted indexes declaring `user_dictionary`, the
-    /// resolved stage location the interpreter must snapshot once the table storage exists.
-    #[async_backtrace::framed]
-    async fn analyze_table_indexes(
-        &self,
-        table_schema: TableSchemaRef,
-        table_index_defs: &[TableIndexDefinition],
-    ) -> Result<(
-        BTreeMap<String, TableIndex>,
-        Option<BTreeMap<String, IndexUserDictionary>>,
-    )> {
-        let mut table_indexes = BTreeMap::new();
-        let mut index_user_dictionaries: Option<BTreeMap<String, IndexUserDictionary>> = None;
-        for table_index_def in table_index_defs {
-            let name = self.normalize_object_identifier(&table_index_def.index_name);
-            if table_indexes.contains_key(&name) {
-                return Err(ErrorCode::BadArguments(format!(
-                    "Duplicated index name: {}",
-                    name
-                )));
-            }
-            let (index_type, column_ids, options) = match table_index_def.index_type {
-                AstTableIndexType::Inverted => {
-                    let column_ids = Self::validate_inverted_index_columns(
-                        table_schema.clone(),
-                        &table_index_def.columns,
-                    )?;
-                    let options =
-                        Self::validate_inverted_index_options(&table_index_def.index_options)?;
-                    if let Some(location) = options.get(INVERTED_INDEX_OPT_USER_DICTIONARY) {
-                        let (stage_info, path) = StageResolver::from_table_context(
-                            self.ctx.clone(),
-                            UserApiProvider::instance(),
-                            GlobalConfig::instance().storage.allow_insecure,
-                        )?
-                        .resolve_stage_location(location, StagePathAccess::Read)
-                        .await?;
-                        index_user_dictionaries
-                            .get_or_insert_with(BTreeMap::new)
-                            .insert(name.clone(), IndexUserDictionary {
-                                stage_info,
-                                path,
-                                location: location.clone(),
-                            });
-                    }
-                    (TableIndexType::Inverted, column_ids, options)
-                }
-                AstTableIndexType::Ngram => {
-                    let column_ids = Self::validate_ngram_index_columns(
-                        table_schema.clone(),
-                        &table_index_def.columns,
-                    )?;
-                    let options =
-                        Self::validate_ngram_index_options(&table_index_def.index_options)?;
-                    (TableIndexType::Ngram, column_ids, options)
-                }
-                AstTableIndexType::Vector => {
-                    let column_ids = Self::validate_vector_index_columns(
-                        table_schema.clone(),
-                        &table_index_def.columns,
-                    )?;
-                    let options =
-                        Self::validate_vector_index_options(&table_index_def.index_options)?;
-                    (TableIndexType::Vector, column_ids, options)
-                }
-                AstTableIndexType::Spatial => {
-                    let column_ids = Self::validate_spatial_index_columns(
-                        table_schema.clone(),
-                        &table_index_def.columns,
-                    )?;
-                    let options =
-                        Self::validate_spatial_index_options(&table_index_def.index_options)?;
-                    (TableIndexType::Spatial, column_ids, options)
-                }
-            };
-
-            let table_index = TableIndex {
-                index_type,
-                name: name.clone(),
-                column_ids,
-                sync_creation: table_index_def.sync_creation,
-                version: Uuid::new_v4().simple().to_string(),
-                options,
-            };
-            table_indexes.insert(name, table_index);
-        }
-        Ok((table_indexes, index_user_dictionaries))
     }
 
     #[async_backtrace::framed]

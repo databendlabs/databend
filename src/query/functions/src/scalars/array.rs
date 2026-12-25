@@ -125,6 +125,7 @@ pub fn register(registry: &mut FunctionRegistry) {
     registry.register_aliases("length", &["array_length", "array_size"]);
     registry.register_aliases("slice", &["array_slice"]);
     registry.register_aliases("range", &["array_generate_range"]);
+    registry.register_aliases("array_concat", &["array_cat"]);
 
     register_array_aggr(registry);
 

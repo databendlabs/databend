@@ -24,7 +24,6 @@ pub(crate) const ID_GEN_DICTIONARY: &str = "dictionary_id";
 pub(crate) const ID_GEN_CATALOG: &str = "catalog_id";
 
 pub(crate) const ID_GEN_SHARE: &str = "share_id";
-pub(crate) const ID_GEN_SHARE_ENDPOINT: &str = "share_endpoint_id";
 
 pub(crate) const ID_GEN_DATA_MASK: &str = "data_mask";
 pub(crate) const ID_GEN_ROW_POLICY: &str = "row_access";
@@ -75,10 +74,6 @@ impl IdGenerator {
     /// Create a key for generating share id with kvapi::KVApi
     pub fn share_id() -> Self {
         Self::new(ID_GEN_SHARE)
-    }
-
-    pub fn share_endpoint_id() -> Self {
-        Self::new(ID_GEN_SHARE_ENDPOINT)
     }
 
     pub fn index_id() -> Self {
@@ -137,10 +132,6 @@ mod t {
         assert_round_trip(IdGenerator::table_id(), "__fd_id_gen/table_id");
         assert_round_trip(IdGenerator::database_id(), "__fd_id_gen/database_id");
         assert_round_trip(IdGenerator::share_id(), "__fd_id_gen/share_id");
-        assert_round_trip(
-            IdGenerator::share_endpoint_id(),
-            "__fd_id_gen/share_endpoint_id",
-        );
         assert_round_trip(IdGenerator::index_id(), "__fd_id_gen/index_id");
         assert_round_trip(IdGenerator::data_mask_id(), "__fd_id_gen/data_mask");
         assert_round_trip(IdGenerator::table_lock_id(), "__fd_id_gen/table_lock_id");

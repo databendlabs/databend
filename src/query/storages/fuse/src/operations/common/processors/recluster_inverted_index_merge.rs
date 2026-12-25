@@ -18,7 +18,8 @@
 //! index bundles and prefetches sibling stream heads as soon as `start()` is called, and (2)
 //! runs parallel index merge as soon as `set_lineage()` publishes output row lineage.
 //! [`TransformReclusterIndexMerge`] collects serialized `ReclusterIndexOutput` blocks, awaits the
-//! merged outputs, attaches `BlockIndexMeta`s, and emits `MutationLogs`.
+//! merged outputs, attaches `BlockIndexMeta`s, and emits `MutationLogs`. It passes on the logs
+//! in which the serializers report the rows a TTL deleted; the merge leaves those rows out.
 
 use std::io;
 use std::sync::Arc;
@@ -184,10 +185,29 @@ impl ReclusterIndexMergeInputs {
             .map(|i| i.index_name().to_owned())
             .collect()
     }
+
+    /// Total compressed bundle bytes across `sources` for the largest single merged index
+    /// (since `ReclusterIndexMergeState` opens and merges one index at a time).
+    pub fn max_single_index_source_bytes(&self, sources: &[Vec<BlockIndexMeta>]) -> u64 {
+        let mut max_bytes = 0u64;
+        for index in &self.indexes {
+            let name = index.index_name();
+            let sum = sources
+                .iter()
+                .flat_map(|metas| metas.iter())
+                .filter(|m| m.index_name == name)
+                .map(|m| m.size)
+                .fold(0u64, u64::saturating_add);
+            max_bytes = max_bytes.max(sum);
+        }
+        max_bytes
+    }
 }
 
 struct LineageWait {
     outputs: Option<ReclusterIndexLineage>,
+    /// Source rows the published lineage leaves out.
+    removed_rows: u64,
     aborted: bool,
 }
 
@@ -230,6 +250,7 @@ impl ReclusterIndexMergeState {
             cancelled: Arc::new(AtomicBool::new(false)),
             lineage: Mutex::new(LineageWait {
                 outputs: None,
+                removed_rows: 0,
                 aborted: false,
             }),
             lineage_cv: Condvar::new(),
@@ -249,11 +270,13 @@ impl ReclusterIndexMergeState {
         }
     }
 
-    pub fn set_lineage(self: &Arc<Self>, outputs: ReclusterIndexLineage) {
+    /// Publishes the lineage of every output. `removed_rows` source rows belong to no output.
+    pub fn set_lineage(self: &Arc<Self>, outputs: ReclusterIndexLineage, removed_rows: u64) {
         self.start();
         let mut slot = self.lineage.lock().unwrap();
         if slot.outputs.is_none() {
             slot.outputs = Some(outputs);
+            slot.removed_rows = removed_rows;
             self.lineage_cv.notify_all();
         }
     }
@@ -283,7 +306,7 @@ impl ReclusterIndexMergeState {
             check().map_err(|e| ErrorCode::AbortedQuery(e.to_string()))?;
             first.prepare(&self.operator, self.threads, &check)?;
         }
-        let outputs = {
+        let (outputs, removed_rows) = {
             let mut slot = self.lineage.lock().unwrap();
             loop {
                 if slot.aborted || self.cancelled.load(Ordering::Acquire) {
@@ -291,7 +314,7 @@ impl ReclusterIndexMergeState {
                 }
                 self.abort_checker.try_check_aborting()?;
                 if let Some(outputs) = slot.outputs.clone() {
-                    break outputs;
+                    break (outputs, slot.removed_rows);
                 }
                 slot = self
                     .lineage_cv
@@ -308,6 +331,7 @@ impl ReclusterIndexMergeState {
                 locations: self.locations.clone(),
                 table_meta_timestamps: self.table_meta_timestamps,
                 outputs: outputs.clone(),
+                removed_rows,
                 threads: self.threads,
                 max_live_writer_bytes: self.max_live_writer_bytes,
                 check_interrupt: check.clone(),
@@ -392,13 +416,23 @@ impl ReclusterIndexMergeState {
     /// Checks that `outputs`, all written blocks of the task, hold every source row once
     /// in output order and match the lineage published early, if any; then waits for the
     /// merged indexes and records them in the outputs. Sorts `outputs` by output row.
-    pub fn finish_outputs(self: &Arc<Self>, outputs: &mut [ReclusterIndexOutput]) -> Result<()> {
+    /// `removed_rows` source rows belong to no output.
+    pub fn finish_outputs(
+        self: &Arc<Self>,
+        outputs: &mut [ReclusterIndexOutput],
+        removed_rows: u64,
+    ) -> Result<()> {
         self.abort_checker.try_check_aborting()?;
         let expected: u64 = self.inputs.source_rows.iter().map(|&r| u64::from(r)).sum();
         let actual_rows: u64 = outputs.iter().map(|o| o.meta.block_meta.row_count).sum();
-        if actual_rows != expected {
+        if actual_rows + removed_rows != expected {
             self.abort();
             return Err(ErrorCode::Internal("recluster index merge lost input rows"));
+        }
+        // Every row expired: no output needs an index.
+        if outputs.is_empty() {
+            self.abort();
+            return Ok(());
         }
         outputs.sort_unstable_by_key(|o| o.output_row);
         let mut next_row = 0u64;
@@ -413,19 +447,17 @@ impl ReclusterIndexMergeState {
                 .checked_add(out.meta.block_meta.row_count)
                 .ok_or_else(|| ErrorCode::Internal("recluster index output rows overflow"))?;
         }
-        let mismatch = self
-            .lineage
-            .lock()
-            .unwrap()
-            .outputs
-            .as_ref()
-            .map(|expected| {
-                expected.len() != outputs.len()
+        let mismatch = {
+            let slot = self.lineage.lock().unwrap();
+            slot.outputs.as_ref().map(|expected| {
+                slot.removed_rows != removed_rows
+                    || expected.len() != outputs.len()
                     || expected
                         .iter()
                         .zip(outputs.iter())
                         .any(|(e, o)| !Arc::ptr_eq(e, &o.rows) && **e != *o.rows)
-            });
+            })
+        };
         match mismatch {
             Some(true) => {
                 self.abort();
@@ -436,7 +468,7 @@ impl ReclusterIndexMergeState {
             Some(false) => {}
             None => {
                 let actual_lineage = Arc::new(outputs.iter().map(|o| o.rows.clone()).collect());
-                self.set_lineage(actual_lineage);
+                self.set_lineage(actual_lineage, removed_rows);
             }
         }
         let all_written = self.wait_results()?;
@@ -479,6 +511,8 @@ pub fn index_merge_writer_budget(query_mem: usize, merges: usize) -> usize {
 pub struct TransformReclusterIndexMerge {
     state: Arc<ReclusterIndexMergeState>,
     outputs: Vec<ReclusterIndexOutput>,
+    /// Reported by the serializers once their inputs finish.
+    removed_rows: u64,
     finished: bool,
 }
 
@@ -487,6 +521,7 @@ impl TransformReclusterIndexMerge {
         Self {
             state,
             outputs: Vec::new(),
+            removed_rows: 0,
             finished: false,
         }
     }
@@ -505,6 +540,21 @@ impl AccumulatingTransform for TransformReclusterIndexMerge {
 
     fn transform(&mut self, mut block: DataBlock) -> Result<Vec<DataBlock>> {
         self.state.start();
+        // A serializer reports the deleted rows with a log of its own: pass it on.
+        if let Some(logs) = block.get_meta().and_then(MutationLogs::downcast_ref_from) {
+            let deleted_only = logs.logical_updated_rows == 0
+                && logs
+                    .entries
+                    .iter()
+                    .all(|entry| matches!(entry, MutationLogEntry::DoNothing));
+            if !deleted_only {
+                return Err(ErrorCode::Internal(
+                    "recluster index merge received a mutation log other than deleted rows",
+                ));
+            }
+            self.removed_rows += logs.logical_deleted_rows;
+            return Ok(vec![block]);
+        }
         let output = block
             .take_meta()
             .and_then(ReclusterIndexOutput::downcast_from)
@@ -523,7 +573,8 @@ impl AccumulatingTransform for TransformReclusterIndexMerge {
             self.outputs.clear();
             return Ok(vec![]);
         }
-        self.state.finish_outputs(&mut self.outputs)?;
+        self.state
+            .finish_outputs(&mut self.outputs, self.removed_rows)?;
         Ok(self
             .outputs
             .drain(..)

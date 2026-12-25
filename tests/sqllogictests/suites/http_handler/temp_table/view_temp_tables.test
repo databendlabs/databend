@@ -1,0 +1,83 @@
+statement ok
+CREATE OR REPLACE DATABASE view_temp_db
+
+statement ok
+USE view_temp_db
+
+statement ok
+CREATE TABLE allowed_regions(region VARCHAR)
+
+statement ok
+INSERT INTO allowed_regions VALUES ('east')
+
+statement ok
+CREATE TABLE sales(region VARCHAR, amount INT)
+
+statement ok
+INSERT INTO sales VALUES ('east', 1), ('west', 2)
+
+statement ok
+CREATE VIEW filtered_sales AS SELECT * FROM sales WHERE region IN (SELECT region FROM allowed_regions)
+
+statement ok
+CREATE VIEW qualified_filtered_sales AS SELECT * FROM view_temp_db.sales WHERE region IN (SELECT region FROM view_temp_db.allowed_regions)
+
+statement ok
+CREATE VIEW scalar_filtered_sales AS SELECT * FROM sales WHERE amount <= (SELECT count(*) FROM allowed_regions)
+
+statement ok
+CREATE VIEW all_sales AS SELECT * FROM sales
+
+query TI
+SELECT * FROM filtered_sales
+----
+east 1
+
+# A temporary table with the name of a table a view reads must not stand in for it.
+statement ok
+CREATE TEMP TABLE allowed_regions(region VARCHAR)
+
+statement ok
+INSERT INTO allowed_regions VALUES ('east'), ('west')
+
+statement error 1302
+SELECT * FROM filtered_sales
+
+statement error 1302
+SELECT * FROM qualified_filtered_sales
+
+statement error 1302
+SELECT * FROM scalar_filtered_sales
+
+statement error 1302
+SELECT * FROM (SELECT * FROM filtered_sales) t
+
+# The session still reads its own temporary table directly.
+query I
+SELECT count(*) FROM allowed_regions
+----
+2
+
+# Views that do not read the shadowed name are unaffected.
+query I
+SELECT count(*) FROM all_sales
+----
+2
+
+# A view cannot be defined over a temporary table.
+statement error 1302
+CREATE VIEW temp_view AS SELECT * FROM allowed_regions
+
+statement error 1302
+CREATE OR REPLACE VIEW all_sales AS SELECT * FROM allowed_regions
+
+statement ok
+DROP TABLE allowed_regions
+
+query TI
+SELECT * FROM filtered_sales
+----
+east 1
+
+statement ok
+DROP DATABASE view_temp_db

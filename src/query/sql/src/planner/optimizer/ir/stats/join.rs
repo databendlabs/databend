@@ -419,7 +419,7 @@ impl JoinStatsEstimator {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<Arc<StatInfo>> {
+    pub(crate) fn finish(self, columns: Option<&ColumnSet>) -> Result<Arc<StatInfo>> {
         if self.output_is_proven_empty() {
             return Ok(Arc::new(StatInfo {
                 cardinality: 0.0,
@@ -455,8 +455,8 @@ impl JoinStatsEstimator {
                 &none
             };
             std::iter::chain(
-                stats.output_column_stats(left_stats, Side::Left)?,
-                stats.output_column_stats(right_stats, Side::Right)?,
+                stats.output_column_stats(left_stats, Side::Left, columns)?,
+                stats.output_column_stats(right_stats, Side::Right, columns)?,
             )
             .collect()
         };

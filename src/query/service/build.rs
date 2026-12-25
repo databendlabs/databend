@@ -20,12 +20,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OPT_LEVEL");
 
     // Features declared in `src/query/service/Cargo.toml`.
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SIMD");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_PYTHON_UDF");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_JEMALLOC");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_MEMORY_PROFILING");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_STORAGE_HDFS");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_IO_URING");
 
     let mut features = env::vars()
         .filter_map(|(k, v)| {

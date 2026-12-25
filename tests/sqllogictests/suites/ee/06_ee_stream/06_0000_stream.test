@@ -48,6 +48,19 @@ create stream s1 on table t1
 statement ok
 create stream s1 on table t append_only = true
 
+# Same source, different offsets. A filter on has_data must use the computed values.
+query T
+select name from system.streams where database = 'test_stream' and has_data
+----
+s
+
+# A name compared with another column does not restrict the listing to that name.
+query T
+select name from system.streams where database = 'test_stream' and ((name = 's') = has_data) order by name
+----
+s
+s1
+
 statement ok
 create stream `a'b_stream` on table t append_only = true
 
@@ -153,6 +166,18 @@ t2 CREATE TABLE t2 ( a INT NULL ) ENGINE=FUSE CHANGE_TRACKING='true' COMPRESSION
 statement ok
 insert into t2 values(3),(4)
 
+# Only s3 was created on an empty table, without an offset snapshot.
+query TBTB
+select name, snapshot_location is not null, invalid_reason, has_data from system.streams where database = 'test_stream' and (name = 's2' or name = 's3') order by name
+----
+s2 1 (empty) 1
+s3 0 (empty) 1
+
+query TB
+select name, has_data from system.streams where table_name = 'test_stream.t2'
+----
+s3 1
+
 query ITB
 select a, change$action, change$is_update from s3
 ----
@@ -233,8 +258,22 @@ show columns from s2
 statement ok
 create table t(a int) change_tracking = true
 
+# A replacement with the same name is not the stream's source and exposes no columns.
 statement error 2733
 select * from s2
+
+statement error 2733
+desc s2
+
+query I
+select count(*) from system.columns where database = 'test_stream' and table = 's2'
+----
+0
+
+query TTB
+select name, invalid_reason, has_data from system.streams where database = 'test_stream' and name = 's2'
+----
+s2 Base table 'test_stream'.'t' dropped, cannot read from stream 'test_stream'.'s2' 0
 
 statement error 1302
 drop table s2

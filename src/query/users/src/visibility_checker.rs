@@ -998,17 +998,6 @@ pub struct TablePrivilegeTarget<'a> {
     pub table_id: u64,
 }
 
-/// Result of `filter_db_tables_by_visibility`.
-pub struct DbTableVisibilityResult {
-    /// Indexes into the input `tables` slice that are visible.
-    pub visible_table_indexes: Vec<usize>,
-    /// Whether the database itself is visible. True when:
-    /// - db grant hit, OR
-    /// - db ownership hit, OR
-    /// - any table grant/ownership hit (table visibility implies parent db visibility)
-    pub db_visible: bool,
-}
-
 /// Maximum batch size for `mget_ownerships` calls to avoid oversized RPC payloads.
 /// Aligned with `KVPbApi::CHUNK_SIZE = 256` as the default batch size.
 pub const MGET_OWNERSHIP_BATCH_SIZE: usize = 256;
@@ -1149,18 +1138,7 @@ pub async fn filter_tables_by_privilege(
     Ok(visible)
 }
 
-/// Filter tables under a single database by visibility using grant-first + lazy ownership.
-///
-/// This is the public helper extracted from `system::util::filter_tables_with_optimized_path`.
-/// It only does judgment — callers keep their own object types and use the returned indexes
-/// to pick visible items from their original collections.
-///
-/// Logic:
-/// 1. Check each table against the grant-only checker; collect visible + unresolved.
-/// 2. If unresolved remain, check database ownership via `get_ownership` (preserves
-///    "missing owner role → ACCOUNT_ADMIN" semantics).
-/// 3. If still unresolved, batch-query table ownerships via `mget_ownerships`.
-/// 4. Any table hit (grant or ownership) makes the parent database visible.
+/// Return visible table indexes, checking grants first, then database and table ownership.
 pub async fn filter_db_tables_by_visibility(
     checker: &GrantObjectVisibilityChecker,
     effective_roles: &[RoleInfo],
@@ -1169,26 +1147,21 @@ pub async fn filter_db_tables_by_visibility(
     db_name: &str,
     db_id: u64,
     tables: &[TableVisibilityTarget<'_>],
-) -> Result<DbTableVisibilityResult> {
+) -> Result<Vec<usize>> {
     let mut visible_table_indexes = Vec::with_capacity(tables.len());
     let mut unresolved: Vec<usize> = Vec::new();
-    let mut db_visible = false;
 
     // Phase 1: grant check
     for (i, t) in tables.iter().enumerate() {
         if checker.check_table_visibility(catalog_name, db_name, t.table_name, db_id, t.table_id) {
             visible_table_indexes.push(i);
-            db_visible = true;
         } else {
             unresolved.push(i);
         }
     }
 
     if unresolved.is_empty() {
-        return Ok(DbTableVisibilityResult {
-            visible_table_indexes,
-            db_visible,
-        });
+        return Ok(visible_table_indexes);
     }
 
     // Phase 2: database ownership check (uses get_ownership to preserve role-existence semantics)
@@ -1206,25 +1179,15 @@ pub async fn filter_db_tables_by_visibility(
         t.elapsed()
     );
 
-    if let Some(db_owner_info) = db_ownership {
-        if is_role_owner(Some(&db_owner_info.role), effective_roles) {
-            // Database owner can see all tables
-            db_visible = true;
-            for idx in unresolved {
-                visible_table_indexes.push(idx);
-            }
-            return Ok(DbTableVisibilityResult {
-                visible_table_indexes,
-                db_visible,
-            });
-        }
+    if let Some(owner) = db_ownership
+        && is_role_owner(Some(&owner.role), effective_roles)
+    {
+        visible_table_indexes.extend(unresolved);
+        return Ok(visible_table_indexes);
     }
 
     // Phase 3: batch table ownership check
-    for batch_start in (0..unresolved.len()).step_by(MGET_OWNERSHIP_BATCH_SIZE) {
-        let batch_end = (batch_start + MGET_OWNERSHIP_BATCH_SIZE).min(unresolved.len());
-        let batch = &unresolved[batch_start..batch_end];
-
+    for batch in unresolved.chunks(MGET_OWNERSHIP_BATCH_SIZE) {
         let ownership_objects: Vec<OwnershipObject> = batch
             .iter()
             .map(|&idx| OwnershipObject::Table {
@@ -1242,18 +1205,14 @@ pub async fn filter_db_tables_by_visibility(
             t.elapsed()
         );
 
-        for (batch_idx, ownership) in ownerships.into_iter().enumerate() {
-            if let Some(owner_info) = ownership {
-                if is_role_owner(Some(&owner_info.role), effective_roles) {
-                    visible_table_indexes.push(batch[batch_idx]);
-                    db_visible = true;
-                }
+        for (&index, ownership) in batch.iter().zip(ownerships) {
+            if let Some(owner) = ownership
+                && is_role_owner(Some(&owner.role), effective_roles)
+            {
+                visible_table_indexes.push(index);
             }
         }
     }
 
-    Ok(DbTableVisibilityResult {
-        visible_table_indexes,
-        db_visible,
-    })
+    Ok(visible_table_indexes)
 }

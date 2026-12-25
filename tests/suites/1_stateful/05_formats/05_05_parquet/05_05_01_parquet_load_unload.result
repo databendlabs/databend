@@ -12,7 +12,7 @@
      i array(tuple(string, int))
  );
 >>>> drop stage if exists s1
->>>> create stage s1 url='fs:///tmp/test_load_unload/'
+>>>> create stage s1 url='s3://testbucket/test_load_unload_parquet/' connection=(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='http://127.0.0.1:9900')
 >>>> truncate table test_load_unload
 >>>> insert into test_load_unload values
  	('a"b', 1, ['a"b'], '{"k":"v"}', '2044-05-06T03:25:02.868894-07:00', 010.011, ('a', 5),

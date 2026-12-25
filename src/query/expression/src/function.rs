@@ -50,6 +50,7 @@ use crate::cast_plan::resolve_registered_cast;
 use crate::function_stat::DeriveStat;
 use crate::function_stat::ScalarFunctionStat;
 use crate::property::Domain;
+use crate::property::EvaluationStability;
 use crate::property::FunctionProperty;
 use crate::type_check::try_unify_signature;
 use crate::types::*;
@@ -660,7 +661,15 @@ impl FunctionRegistry {
         )
     }
 
-    /// Register a group of functions whose result or domain can depend on [`FunctionContext`].
+    /// Whether a resolved scalar call is repeatable without matching execution settings.
+    /// Does not check the call's arguments or any implicit casts.
+    pub fn is_context_independent_scalar(&self, id: &FunctionID, sig_name: &str) -> bool {
+        self.get_property(sig_name)
+            .is_some_and(|p| p.kind == crate::FunctionKind::Scalar && p.is_deterministic())
+            && !self.is_context_dependent(id)
+    }
+
+    /// Mark the overloads added by `register` as dependent on [`FunctionContext`].
     ///
     /// Only functions and factories added by `register` are marked. Existing overloads with the
     /// same name remain context independent.
@@ -676,10 +685,24 @@ impl FunctionRegistry {
         }
     }
 
+    /// Whether the overload can depend on [`FunctionContext`]: every overload of a query-stable
+    /// function, and the overloads registered by `register_context_dependent`.
     pub fn is_context_dependent(&self, id: &FunctionID) -> bool {
-        self.context_dependent_functions
-            .get(id.name().as_ref())
-            .is_some_and(|ids| ids.contains(&id.id()))
+        let name = id.name();
+        self.is_query_stable(&name)
+            || self
+                .context_dependent_functions
+                .get(name.as_ref())
+                .is_some_and(|ids| ids.contains(&id.id()))
+    }
+
+    fn is_query_stable(&self, name: &str) -> bool {
+        self.properties.get(name).is_some_and(|property| {
+            matches!(
+                property.evaluation_stability(),
+                EvaluationStability::QueryStable(_)
+            )
+        })
     }
 
     /// Register a group of numeric/decimal conversion functions whose result or domain can
@@ -722,10 +745,7 @@ impl FunctionRegistry {
         let Some(property) = self.get_property(sig_name) else {
             return false;
         };
-        if property.kind != crate::FunctionKind::Scalar
-            || property.non_deterministic
-            || !property.context_deps.is_empty()
-        {
+        if property.kind != crate::FunctionKind::Scalar || !property.is_deterministic() {
             return false;
         }
         if !self.is_context_dependent(id) {

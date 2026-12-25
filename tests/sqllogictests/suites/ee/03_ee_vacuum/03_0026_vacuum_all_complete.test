@@ -56,7 +56,7 @@ statement ok
 SET enable_experimental_table_ref = 1
 
 statement ok
-CREATE OR REPLACE STAGE stage_vacuum_all_complete URL = 'fs:///tmp/vacuum_all_complete/'
+CREATE OR REPLACE STAGE stage_vacuum_all_complete URL = 's3://testbucket/vacuum_all_complete/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 REMOVE @stage_vacuum_all_complete
@@ -65,7 +65,7 @@ REMOVE @stage_vacuum_all_complete
 # Case 1: Orphaned `_vb_v2/` sidecars reclaimed cleanly & idempotently
 # ----------------------------------------------------------------------
 statement ok
-CREATE TABLE t_vc (id INT, v VARIANT) 'fs:///tmp/vacuum_all_complete/t_vc/' storage_format = 'parquet' enable_virtual_column = true
+CREATE TABLE t_vc (id INT, v VARIANT) 's3://testbucket/vacuum_all_complete/t_vc/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 INSERT INTO t_vc VALUES (1, '{"a":1, "b":2}'), (2, '{"a":3, "b":4}')
@@ -139,7 +139,7 @@ CREATE TABLE t_idx (
     VECTOR INDEX idx_vec (emb) m = 10 ef_construct = 40 distance = 'cosine',
     SPATIAL INDEX idx_spa (geom),
     SPATIAL INDEX idx_spa2 (geom2)
-) 'fs:///tmp/vacuum_all_complete/t_idx/'
+) 's3://testbucket/vacuum_all_complete/t_idx/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 INSERT INTO t_idx VALUES
@@ -192,7 +192,7 @@ CREATE TABLE t_replace_idx (
     INVERTED INDEX idx_r_inv (body),
     VECTOR INDEX idx_r_vec (emb) m = 10 ef_construct = 40 distance = 'cosine',
     SPATIAL INDEX idx_r_spa (geom)
-) 'fs:///tmp/vacuum_all_complete/t_replace_idx/'
+) 's3://testbucket/vacuum_all_complete/t_replace_idx/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 INSERT INTO t_replace_idx VALUES
@@ -240,7 +240,7 @@ CREATE TABLE t_spatial_active (
     id INT,
     geom GEOMETRY,
     SPATIAL INDEX idx_geo (geom)
-) 'fs:///tmp/vacuum_all_complete/t_spatial_active/'
+) 's3://testbucket/vacuum_all_complete/t_spatial_active/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 INSERT INTO t_spatial_active VALUES (1, TO_GEOMETRY('POINT(10 10)')), (2, TO_GEOMETRY('POINT(11 11)'))
@@ -257,7 +257,7 @@ statement ok
 DELETE FROM t_spatial_active WHERE id <= 2
 
 statement ok
-CREATE TABLE t_stats (id INT, k INT) 'fs:///tmp/vacuum_all_complete/t_stats/'
+CREATE TABLE t_stats (id INT, k INT) 's3://testbucket/vacuum_all_complete/t_stats/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 INSERT INTO t_stats VALUES (1, 10), (2, 20)
@@ -341,7 +341,7 @@ CREATE TABLE t_ret (
     body VARCHAR,
     v VARIANT,
     INVERTED INDEX idx_ret (body)
-) 'fs:///tmp/vacuum_all_complete/t_ret/' storage_format = 'parquet' enable_virtual_column = true data_retention_period_in_hours = 24
+) 's3://testbucket/vacuum_all_complete/t_ret/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true data_retention_period_in_hours = 24
 
 statement ok
 INSERT INTO t_ret VALUES (1, 'keep retention token', '{"x":1}')
@@ -834,6 +834,74 @@ DROP TABLE t_spa_clone
 statement ok
 DROP TABLE t_spa_clone_src
 
+# Metadata-only `_vb_v2` detachment and reclamation after `enable_virtual_column = false`
+# without rewriting base Parquet blocks.
+statement ok
+CREATE TABLE t_vc_disable_reclaim (
+    id INT,
+    v VARIANT
+) 's3://testbucket/vacuum_all_complete/t_vc_disable_reclaim/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' ENABLE_VIRTUAL_COLUMN = true DATA_RETENTION_PERIOD_IN_HOURS = 0 APPROX_DISTINCT_COLUMNS = 'id'
+
+statement ok
+INSERT INTO t_vc_disable_reclaim VALUES
+    (1, PARSE_JSON('{"a":"x","b":10}')),
+    (2, PARSE_JSON('{"a":"y","b":20}'))
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_vc_disable_reclaim
+
+query II
+SELECT
+    count(),
+    (SELECT count() FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_disable_reclaim') WHERE virtual_column_size > 0)
+FROM list_stage(location => '@stage_vacuum_all_complete')
+WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v2/%'
+----
+1 1
+
+statement ok
+ALTER TABLE t_vc_disable_reclaim SET OPTIONS (enable_virtual_column = false)
+
+# Metadata-only detach clears `virtual_block_meta` on the head snapshot without deleting `_vb_v2`
+# while the historical snapshot is still retained, then `VACUUM TABLE` prunes the expired snapshot
+# and reclaims `_vb_v2` without rewriting the base Parquet block.
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc_disable_reclaim
+----
+0
+
+statement ok
+VACUUM TABLE t_vc_disable_reclaim
+
+query IIII
+SELECT
+    (SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v2/%'),
+    (SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc_disable_reclaim/%/_b/%'),
+    (SELECT count() FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_disable_reclaim') WHERE virtual_column_size IS NOT NULL),
+    (SELECT count() FROM system.tables WHERE database = 'db_03_vacuum_all_complete' AND name = 't_vc_disable_reclaim' AND virtual_column_size IS NOT NULL)
+----
+0 1 0 0
+
+# Second run is a clean idempotent no-op, HLL stats remain intact, and queries fall back to base VARIANT.
+query I
+VACUUM VIRTUAL COLUMN FROM t_vc_disable_reclaim
+----
+0
+
+query I
+SELECT APPROX_COUNT_DISTINCT(id) FROM t_vc_disable_reclaim
+----
+2
+
+query IT
+SELECT id, v['a']::STRING FROM t_vc_disable_reclaim ORDER BY id
+----
+1 x
+2 y
+
+statement ok
+DROP TABLE t_vc_disable_reclaim
+
 # Cleanup
 statement ok
 REMOVE @stage_vacuum_all_complete
@@ -845,7 +913,19 @@ statement ok
 DROP DATABASE db_03_vacuum_all_complete
 
 statement ok
-SET enable_experimental_clone_table = 0
+UNSET data_retention_time_in_days
 
 statement ok
-SET enable_experimental_table_ref = 0
+UNSET enable_table_snapshot_stats
+
+statement ok
+UNSET vector_index_build_threshold
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+UNSET enable_experimental_clone_table
+
+statement ok
+UNSET enable_experimental_table_ref

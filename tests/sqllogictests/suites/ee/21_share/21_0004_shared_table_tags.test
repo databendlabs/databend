@@ -1,5 +1,5 @@
 # Shared tables cannot change provider snapshot tags, even with ALTER privileges.
-# Uses sandbox tenants and the fs connection, as in the other sharing suites.
+# Uses sandbox tenants and the S3 connection, as in the other sharing suites.
 # Per-user privileges and direct handler calls are covered by EE Rust tests.
 statement ok
 SET enable_experimental_table_ref = 1
@@ -20,7 +20,7 @@ statement ok
 CREATE TABLE tags_provider.t(a INT)
 
 statement ok
-CREATE CONNECTION tags_conn STORAGE_TYPE = 'fs'
+CREATE CONNECTION tags_conn STORAGE_TYPE = 's3' ENDPOINT_URL = 'http://127.0.0.1:9900' ACCESS_KEY_ID = 'minioadmin' SECRET_ACCESS_KEY = 'minioadmin'
 
 statement ok
 CREATE SHARE tags_share CONNECTION = tags_conn

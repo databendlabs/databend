@@ -298,3 +298,74 @@ fn test_expr_key_equivalences_and_strict_distinctions() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn test_stored_eval_safe_datetime_format_rules() -> Result<()> {
+    let sql_default_ctx = FunctionContext {
+        rounding_mode: true,
+        parse_datetime_ignore_remainder: true,
+        date_format_style: "oracle".to_string(),
+        ..Default::default()
+    };
+
+    for safe_sql in [
+        "to_date(v['d']::STRING, '%Y-%m-%d')",
+        "try_to_date(v['d']::STRING, 'YYYY-MM-DD')",
+        "to_timestamp(v['ts']::STRING, '%Y-%m-%dT%H:%M:%S%.f%z')",
+        "try_to_timestamp(v['ts']::STRING, '%Y-%m-%dT%H:%M:%S%.f%:z')",
+        "try_to_timestamp(v['ts']::STRING, 'YYYY-MM-DD\"T\"HH24:MI:SS.FFTZH:TZM')",
+        "try_to_timestamp(v['ts']::STRING, '%s')",
+    ] {
+        let expr = bind_sql_expr(safe_sql, &sql_default_ctx)?;
+        assert!(
+            expr.is_stored_eval_safe(&sql_default_ctx, &BUILTIN_FUNCTIONS),
+            "expected safe datetime format call: {safe_sql}"
+        );
+        assert!(
+            bind_sql_expr_with_validator(safe_sql, &sql_default_ctx, true).is_ok(),
+            "expected pre-fold acceptance: {safe_sql}"
+        );
+    }
+
+    // Literal `-04:00` (without `%z`) leaves `parsed.offset() == None` and reads session `tz`;
+    // formats without offset, mixed `%s` + civil fields, and dynamic format expressions must all fail.
+    for unsafe_sql in [
+        "try_to_timestamp(v['ts']::STRING, '%Y-%m-%dT%H:%M:%S%.f-04:00')",
+        "try_to_timestamp(v['ts']::STRING, '%Y-%m-%d %H:%M:%S')",
+        "try_to_timestamp(v['ts']::STRING, '%s %Y')",
+        "try_to_timestamp(v['ts']::STRING, '')",
+        "try_to_timestamp(v['ts']::STRING, v['fmt']::STRING)",
+    ] {
+        let expr = bind_sql_expr(unsafe_sql, &sql_default_ctx)?;
+        assert!(
+            !expr.is_stored_eval_safe(&sql_default_ctx, &BUILTIN_FUNCTIONS),
+            "expected unsafe datetime format call: {unsafe_sql}"
+        );
+    }
+
+    // Non-default `parse_datetime_ignore_remainder = false` must conservatively skip stored timestamps.
+    let strict_rem_ctx = FunctionContext {
+        parse_datetime_ignore_remainder: false,
+        ..sql_default_ctx.clone()
+    };
+    let ts_expr = bind_sql_expr(
+        "try_to_timestamp(v['ts']::STRING, '%Y-%m-%dT%H:%M:%S%.f%z')",
+        &strict_rem_ctx,
+    )?;
+    assert!(!ts_expr.is_stored_eval_safe(&strict_rem_ctx, &BUILTIN_FUNCTIONS));
+
+    // Under `date_format_style = 'mysql'`, pure `%`-strftime remains safe while Oracle tokens reject.
+    let mysql_style_ctx = FunctionContext {
+        date_format_style: "mysql".to_string(),
+        ..sql_default_ctx
+    };
+    let strftime_date = bind_sql_expr("try_to_date(v['d']::STRING, '%Y-%m-%d')", &mysql_style_ctx)?;
+    let oracle_date = bind_sql_expr(
+        "try_to_date(v['d']::STRING, 'YYYY-MM-DD')",
+        &mysql_style_ctx,
+    )?;
+    assert!(strftime_date.is_stored_eval_safe(&mysql_style_ctx, &BUILTIN_FUNCTIONS));
+    assert!(!oracle_date.is_stored_eval_safe(&mysql_style_ctx, &BUILTIN_FUNCTIONS));
+
+    Ok(())
+}

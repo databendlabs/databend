@@ -44,7 +44,8 @@ use crate::operations::mutation::processors::CompactIndexTarget;
 pub struct CompactAssemblyMeta {
     pub outputs: Vec<BlockMetaIndex>,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
-    /// The source blocks in order, for the merge of their inverted indexes.
+    /// The source blocks in order, for the merge of their inverted indexes. Empty when the
+    /// TTL removed rows, as the merge maps every source row: the outputs are indexed again.
     pub sources: Vec<Arc<BlockMeta>>,
 }
 
@@ -148,7 +149,11 @@ impl TransformCompactAssembly {
     ) -> Result<Vec<DataBlock>> {
         let rows = block.num_rows();
         let ranges = self.ranges(&block, meta);
-        let merge = match &self.index_merger {
+        let merge = match self
+            .index_merger
+            .as_ref()
+            .filter(|_| !meta.sources.is_empty())
+        {
             Some(merger) => {
                 let source_rows: Vec<usize> = meta
                     .sources

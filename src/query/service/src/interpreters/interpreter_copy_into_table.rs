@@ -428,7 +428,7 @@ impl CopyIntoTableInterpreter {
                 } else {
                     let new_fields: Vec<_> = new_fields.into_iter().sorted().collect();
                     for (_, f) in new_fields {
-                        let mut tf: TableField = (&f).try_into()?;
+                        let mut tf = TableField::from_foreign_arrow(&f)?;
                         is_valid_column(tf.name())?;
                         tf.data_type = tf.data_type.wrap_nullable();
                         if let Some(exprs) = &mut stage_table_info.default_exprs {

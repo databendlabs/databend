@@ -15,3 +15,4 @@
 mod adaptive_concurrency;
 mod adaptive_deleter;
 mod column_node;
+mod external_catalog_policy;

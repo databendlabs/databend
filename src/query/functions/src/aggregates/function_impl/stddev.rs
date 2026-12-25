@@ -52,6 +52,8 @@ impl StddevBuilder {
     fn register(registry: &mut AggregateRegistry) {
         Self::route::<STD_POP>().register(registry);
         Self::route::<STD_SAMP>().register(registry);
+        Self::route::<VAR_POP>().register(registry);
+        Self::route::<VAR_SAMP>().register(registry);
     }
 }
 
@@ -66,6 +68,11 @@ impl StddevBuilder {
         let (names, metadata) = match TYPE {
             STD_POP => (&["stddev_pop", "std"][..], Self::STDDEV_POP_METADATA),
             STD_SAMP => (&["stddev_samp", "stddev"][..], Self::STDDEV_SAMP_METADATA),
+            VAR_POP => (&["var_pop", "variance_pop"][..], Self::VAR_POP_METADATA),
+            VAR_SAMP => (
+                &["var_samp", "variance_samp", "variance"][..],
+                Self::VAR_SAMP_METADATA,
+            ),
             _ => unreachable!(),
         };
         NameRoute::new(names, Self::stddev_arguments(), metadata, NullInput::Filter)
@@ -102,6 +109,30 @@ impl StddevBuilder {
             description: "calculates sample standard deviation",
             definition: "stddev_samp(expr)",
             example: "select stddev_samp(number) from numbers(10)",
+        },
+    };
+
+    const VAR_POP_METADATA: AggregateMetadata = AggregateMetadata {
+        null_argument_result: NullArgumentResult::Null,
+        eager_aggregation: EagerAggregation::Unsupported,
+        sort_policy: SortPolicy::Unsupported,
+        documentation: AggregateDocumentation {
+            category: "Aggregate",
+            description: "calculates population variance",
+            definition: "var_pop(expr)",
+            example: "select var_pop(number) from numbers(10)",
+        },
+    };
+
+    const VAR_SAMP_METADATA: AggregateMetadata = AggregateMetadata {
+        null_argument_result: NullArgumentResult::Null,
+        eager_aggregation: EagerAggregation::Unsupported,
+        sort_policy: SortPolicy::Unsupported,
+        documentation: AggregateDocumentation {
+            category: "Aggregate",
+            description: "calculates sample variance",
+            definition: "var_samp(expr)",
+            example: "select var_samp(number) from numbers(10)",
         },
     };
 }

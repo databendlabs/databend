@@ -1485,6 +1485,7 @@ WHERE ta.task_name = {task_name}
         let client = ScriptClient {
             ctx: context.clone(),
             log_statements: true,
+            dialect: sql_dialect,
         };
         let mut executor = Executor::load(span, client, compiled);
         let settings = context.get_settings();

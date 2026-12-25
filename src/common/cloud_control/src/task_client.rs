@@ -104,16 +104,6 @@ impl TaskClient {
         Ok(resp.into_inner())
     }
 
-    // TODO: richer error handling on Task Error
-    pub async fn show_task_runs(
-        &self,
-        req: Request<crate::pb::ShowTaskRunsRequest>,
-    ) -> Result<crate::pb::ShowTaskRunsResponse> {
-        let mut client = self.task_client.clone();
-        let resp = client.show_task_runs(req).await?;
-        Ok(resp.into_inner())
-    }
-
     pub async fn show_task_runs_full(
         &self,
         config: ClientConfig,

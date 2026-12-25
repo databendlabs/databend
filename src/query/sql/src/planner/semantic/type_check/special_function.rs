@@ -99,7 +99,9 @@ pub(crate) fn is_context_function(name: &str) -> bool {
         "database",
         "currentdatabase",
         "current_database",
+        "current_schema",
         "version",
+        "current_version",
         "user",
         "currentuser",
         "current_user",
@@ -144,7 +146,9 @@ impl<'a, A> TypeChecker<'a, A> {
             Ascii::new("database"),
             Ascii::new("currentdatabase"),
             Ascii::new("current_database"),
+            Ascii::new("current_schema"),
             Ascii::new("version"),
+            Ascii::new("current_version"),
             Ascii::new("user"),
             Ascii::new("currentuser"),
             Ascii::new("current_user"),
@@ -198,11 +202,12 @@ impl<'a> CoreExprArena<'a> {
                 check_function_arity(span, func_name, args.len(), 0, Some(0))?;
                 SpecialFunction::Namespace(NamespaceFunction::CurrentDatabase)
             }
-            "current_database" => {
+            // A Snowflake schema maps to a Databend database.
+            "current_database" | "current_schema" => {
                 check_function_arity(span, func_name, args.len(), 0, Some(0))?;
                 SpecialFunction::Namespace(NamespaceFunction::CurrentDatabase)
             }
-            "version" => {
+            "version" | "current_version" => {
                 check_function_arity(span, func_name, args.len(), 0, Some(0))?;
                 SpecialFunction::Session(SessionFunction::Version)
             }

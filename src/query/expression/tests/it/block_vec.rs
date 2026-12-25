@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_column::types::timestamp_tz;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::ChunkIndex;
@@ -300,6 +301,30 @@ fn test_take_expands_mixed_or_different_const() -> Result<()> {
         actual.get_by_offset(2).to_column(),
         StringType::from_data(vec!["y", "x", "y"])
     );
+    Ok(())
+}
+
+#[test]
+fn test_take_expands_equal_const_stored_differently() -> Result<()> {
+    // The same instant at two offsets.
+    let scalars = [0, 8 * 3600].map(|offset| Scalar::TimestampTz(timestamp_tz::new(0, offset)));
+    let block = |scalar: &Scalar| {
+        DataBlock::new(
+            vec![const_entry(DataType::TimestampTz, scalar.clone(), 1)],
+            1,
+        )
+    };
+    let vec = DataBlockVec::from_blocks(scalars.iter().map(block).collect())?;
+
+    let mut indices = ChunkIndex::default();
+    indices.push_merge(0, 0);
+    indices.push_merge(1, 0);
+    let actual = vec.take(&indices);
+
+    for (row, expected) in scalars.iter().enumerate() {
+        let actual = actual.get_by_offset(0).index(row).unwrap();
+        assert!(actual.same_stored_value(&expected.as_ref()));
+    }
     Ok(())
 }
 

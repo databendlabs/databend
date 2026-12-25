@@ -132,7 +132,7 @@ impl Drop for ActiveReadGuard {
 
 #[inline]
 fn is_remote_object_store(scheme: &str) -> bool {
-    scheme != Scheme::Fs.into_static() && scheme != Scheme::Memory.into_static()
+    scheme != Scheme::Memory.into_static()
 }
 
 pub struct MergeIOReader {}
@@ -147,7 +147,7 @@ impl MergeIOReader {
     ///   without blocking via lock-free in-flight observation when concurrent remote reads already
     ///   saturate the node's split target, and filled in place into one contiguous `BytesMut`
     ///   reassembled via `unsplit` into a single-chunk [`Buffer`].
-    /// - Local `Fs` and `Memory` backends bypass remote splitting and activity tracking.
+    /// - The `Memory` backend bypasses remote splitting and activity tracking.
     #[async_backtrace::framed]
     pub async fn merge_io_read(
         read_settings: &ReadSettings,
@@ -198,7 +198,6 @@ impl MergeIOReader {
 
         let start = Instant::now();
         let scheme = op.info().scheme();
-        let is_local_fs = scheme == Scheme::Fs.into_static();
         let is_remote = is_remote_object_store(scheme);
         let reader = op.reader(location).await?;
 
@@ -234,19 +233,12 @@ impl MergeIOReader {
                     UnlimitedFuture::create(async move {
                         let _active_guard = active_guard;
 
-                        if is_local_fs {
-                            metrics_inc_remote_io_seeks_after_merged(1);
-                            metrics_inc_remote_io_read_bytes_after_merged(len);
-                            // Keep the file read chunks without copying the whole range again.
-                            return Ok::<_, opendal::Error>((idx, reader.read(seg.range).await?));
-                        }
-
                         if !is_remote {
                             metrics_inc_remote_io_seeks_after_merged(1);
                             metrics_inc_remote_io_read_bytes_after_merged(len);
                             let mut buf = BytesMut::with_capacity(len as usize);
                             reader.read_into(&mut buf, seg.range).await?;
-                            return Ok((idx, Buffer::from(buf.freeze())));
+                            return Ok::<_, opendal::Error>((idx, Buffer::from(buf.freeze())));
                         }
 
                         let parts = tracker.effective_split_parts(desired_parts);
@@ -343,7 +335,6 @@ mod tests {
     use opendal::raw::AccessorInfo;
     use opendal::raw::OpRead;
     use opendal::raw::RpRead;
-    use opendal::services::Fs;
 
     use super::*;
 
@@ -721,52 +712,6 @@ mod tests {
         )
         .await;
         assert!(err.is_err());
-        assert_eq!(tracker.active_splittable.load(Ordering::Acquire), 0);
-        assert_eq!(tracker.active_non_splittable.load(Ordering::Acquire), 0);
-    }
-
-    #[tokio::test]
-    async fn test_merge_io_read_keeps_local_fs_chunks() {
-        const SIZE: usize = 5 * 1024 * 1024;
-        let data: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("block"), &data).unwrap();
-        // OpenDAL FS returns chunks of at most 2 MiB.
-        let op = Operator::new(Fs::default().root(dir.path().to_str().unwrap()))
-            .unwrap()
-            .finish();
-        let read_settings = ReadSettings {
-            max_gap_size: 48,
-            max_range_size: 512 * 1024,
-            parquet_fast_read_bytes: u64::MAX,
-        };
-        // Columns 0 and 1 merge into one read, column 2 is a read of its own (never split on local FS).
-        let raw_ranges = [(0, 0..64), (1, 64..128), (2, 1024 * 1024..SIZE as u64)];
-        let tracker = Arc::new(RemoteSplitTracker::new(16));
-
-        let result = MergeIOReader::merge_io_read_with_policy(
-            &read_settings,
-            op,
-            "block",
-            &raw_ranges,
-            1024 * 1024,
-            &tracker,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(result.owner_memory.chunks.len(), 2);
-        for (column_id, range) in raw_ranges {
-            let (chunk_idx, offsets) = result.columns_chunk_offsets[&column_id].clone();
-            let chunk = result.owner_memory.get_chunk(chunk_idx, "block").unwrap();
-            if column_id == 2 {
-                assert!(chunk.clone().count() > 1);
-            }
-            assert_eq!(
-                chunk.slice(offsets).to_bytes().as_ref(),
-                &data[range.start as usize..range.end as usize]
-            );
-        }
         assert_eq!(tracker.active_splittable.load(Ordering::Acquire), 0);
         assert_eq!(tracker.active_non_splittable.load(Ordering::Acquire), 0);
     }

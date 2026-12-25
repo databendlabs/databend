@@ -47,7 +47,7 @@ struct ApproxCountDistinctBuilder;
 impl ApproxCountDistinctBuilder {
     fn register(registry: &mut AggregateRegistry) {
         NameRoute::new(
-            &["approx_count_distinct"],
+            &["approx_count_distinct", "hll"],
             ArgumentsPattern::fixed(vec![ArgumentPattern::any()]),
             Self::APPROX_COUNT_DISTINCT_METADATA,
             NullInput::Filter,

@@ -16,8 +16,6 @@ export STORAGE_ALLOW_INSECURE=true
 
 TEST_HANDLERS=${TEST_HANDLERS:-"http,mysql"}
 BUILD_PROFILE=${BUILD_PROFILE:-debug}
-TEST_STAGE_STORAGE=${TEST_STAGE_STORAGE:-fs}
-export TEST_STAGE_STORAGE
 
 sqllogic_filter stage
 
@@ -52,13 +50,15 @@ for dedup in "${dedups[@]}"; do
 	for size in small large; do
 		echo "Starting standalone DatabendQuery and DatabendMeta (clean state)"
 		stop_servers
-		rm -rf ./.databend/meta1 ./.databend/stateless_test_data ./.databend/_cache
+		rm -rf ./.databend/meta1 ./.databend/_cache
+		AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_EC2_METADATA_DISABLED=true \
+			aws --endpoint-url http://127.0.0.1:9900 s3 rm --recursive --only-show-errors s3://testbucket/admin/
 		./scripts/ci/deploy/databend-query-standalone.sh
 
-		echo "Starting databend-sqllogic stage tests: storage=${TEST_STAGE_STORAGE} dedup=${dedup} size=${size}"
+		echo "Starting databend-sqllogic stage tests: dedup=${dedup} size=${size}"
 		if ! TEST_STAGE_DEDUP=${dedup} TEST_STAGE_SIZE=${size} \
 			target/"${BUILD_PROFILE}"/databend-sqllogictests "${SQLLOGIC_FILTER[@]}" --handlers "${TEST_HANDLERS}" --parallel 1; then
-			echo "::error::stage variant failed: storage=${TEST_STAGE_STORAGE} dedup=${dedup} size=${size}"
+			echo "::error::stage variant failed: dedup=${dedup} size=${size}"
 			failed+=("${dedup}/${size}")
 		fi
 	done

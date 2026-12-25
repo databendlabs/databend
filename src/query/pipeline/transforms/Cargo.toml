@@ -30,7 +30,6 @@ log = { workspace = true }
 match-template = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true }
 typetag = { workspace = true }
 
 [dev-dependencies]
@@ -42,6 +41,7 @@ databend-base = { workspace = true }
 divan = { workspace = true }
 itertools = { workspace = true }
 proptest = { workspace = true }
+tokio = { workspace = true }
 
 [[bench]]
 name = "bench"

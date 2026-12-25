@@ -881,6 +881,9 @@ impl Rule for RuleHierarchicalGroupingSetsToUnion {
         let RelOperator::Aggregate(agg) = s_expr.child(0)?.plan() else {
             return Ok(());
         };
+        if agg.from_distinct {
+            return Ok(());
+        }
 
         let Some(grouping_sets) = &agg.grouping_sets else {
             return Ok(());

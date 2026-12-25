@@ -46,7 +46,7 @@ struct MomentsBuilder;
 impl MomentsBuilder {
     fn register(registry: &mut AggregateRegistry) {
         NameRoute::new(
-            &["skewness"],
+            &["skewness", "skew"],
             MomentsBuilder::moments_arguments(),
             MomentsBuilder::SKEWNESS_METADATA,
             NullInput::Filter,

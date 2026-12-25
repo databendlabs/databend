@@ -141,6 +141,57 @@ fn test_range_index_prunes_nullable_integer_column_eq_numeric_string_literal() {
     assert!(!index.apply(&stats, None, None, None, |_| false).unwrap());
 }
 
+/// Blocks written before a field of a nullable tuple read as NULL where the tuple is NULL counted
+/// no NULL for those rows, so `IS NULL` on such a field cannot prune by a null count of 0.
+#[test]
+fn test_range_index_keeps_null_tuple_fields() {
+    let int = TableDataType::Number(NumberDataType::Int32);
+    let tuple = |nullable: bool| {
+        let tuple = TableDataType::Tuple {
+            fields_name: vec!["x".to_string()],
+            fields_type: vec![int.clone()],
+        };
+        if nullable {
+            tuple.wrap_nullable()
+        } else {
+            tuple
+        }
+    };
+    let schema = Arc::new(TableSchema::new(vec![
+        TableField::new("v", tuple(true)),
+        TableField::new("w", tuple(false)),
+    ]));
+    let n = |n: i32| Scalar::Number(n.into());
+    // The fields store 0 in every row, counted as no NULL.
+    let stats = create_stats(&[("v:x", n(0), n(0)), ("w:x", n(0), n(0))], &schema);
+    for (name, data_type, kept) in [
+        ("v:x", DataType::from(&int.wrap_nullable()), true),
+        ("w:x", DataType::from(&int).wrap_nullable(), false),
+    ] {
+        let column = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: name.to_string(),
+            data_type,
+            display_name: name.to_string(),
+        });
+        let is_not_null =
+            check_function(None, "is_not_null", &[], vec![column], &BUILTIN_FUNCTIONS).unwrap();
+        let expr = check_function(None, "not", &[], vec![is_not_null], &BUILTIN_FUNCTIONS).unwrap();
+        let index = RangeIndex::try_create(
+            FunctionContext::default(),
+            &expr,
+            schema.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            index.apply(&stats, Some(3), None, None, |_| false).unwrap(),
+            kept,
+            "{name}"
+        );
+    }
+}
+
 /// `fold` tells the blocks where a filter is true for every row from those where it is false for
 /// every row, and from the others.
 #[test]

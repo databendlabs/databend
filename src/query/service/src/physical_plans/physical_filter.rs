@@ -172,21 +172,29 @@ impl PhysicalPlanBuilder {
             }
         }
 
+        let predicates: Vec<RemoteExpr> = filter
+            .predicates
+            .iter()
+            .map(|scalar| {
+                let expr = scalar.type_check_in(input_schema.as_ref())?;
+                let expr = cast_expr_to_non_null_boolean(expr)?;
+                let (expr, _) =
+                    ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
+                Ok(expr.as_remote_expr())
+            })
+            .collect::<Result<_>>()?;
+        let input = super::scan_read_hints::apply_fuse_scan_read_hints(
+            input,
+            &predicates,
+            &projections,
+            false,
+        );
+
         Ok(PhysicalPlan::new(Filter {
             meta: PhysicalPlanMeta::new("Filter"),
             projections,
             input,
-            predicates: filter
-                .predicates
-                .iter()
-                .map(|scalar| {
-                    let expr = scalar.type_check_in(input_schema.as_ref())?;
-                    let expr = cast_expr_to_non_null_boolean(expr)?;
-                    let (expr, _) =
-                        ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
-                    Ok(expr.as_remote_expr())
-                })
-                .collect::<Result<_>>()?,
+            predicates,
 
             stat_info: Some(stat_info),
             is_secure: false,

@@ -40,6 +40,7 @@ use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::TableContext;
+use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use log::warn;
 
 use crate::columns_table::dump_tables;
@@ -125,11 +126,15 @@ impl StatisticsTable {
         push_downs: Option<PushDownInfo>,
         catalog: &Arc<dyn Catalog>,
     ) -> Result<Vec<TableColumnStatistics>> {
-        let database_and_tables = dump_tables(&ctx, push_downs, catalog).await?;
+        let (databases, _) = dump_tables(&ctx, push_downs, catalog).await?;
         let mut rows: Vec<TableColumnStatistics> = vec![];
-        for (database, tables) in database_and_tables {
-            for table in tables {
-                rows.extend(Self::dump_table_columns(&ctx, catalog, &database, &table).await?);
+        for db in databases {
+            for table in db.tables {
+                // A stream's provider reports base table statistics, not the stream's delta.
+                if table.engine() == STREAM_ENGINE {
+                    continue;
+                }
+                rows.extend(Self::dump_table_columns(&ctx, catalog, &db.name, &table).await?);
             }
         }
         Ok(rows)

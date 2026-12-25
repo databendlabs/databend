@@ -1026,14 +1026,7 @@ mod tests {
 
     #[test]
     fn test_storage_params_endpoints_empty_for_local_variants() {
-        use databend_common_meta_app::storage::StorageFsConfig;
-
-        for sp in [
-            StorageParams::Fs(StorageFsConfig::default()),
-            StorageParams::Memory,
-        ] {
-            assert!(storage_params_endpoints(&sp).is_empty());
-        }
+        assert!(storage_params_endpoints(&StorageParams::Memory).is_empty());
     }
 
     fn allowlist_only() -> CompiledPolicy {

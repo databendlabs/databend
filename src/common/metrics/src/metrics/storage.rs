@@ -25,6 +25,8 @@ use databend_common_base::runtime::metrics::register_gauge;
 use databend_common_base::runtime::metrics::register_histogram_in_milliseconds;
 use prometheus_client::encoding::EncodeLabelSet;
 
+use crate::VecLabels;
+
 // Common metrics.
 static OMIT_FILTER_ROWGROUPS: LazyLock<Counter> =
     LazyLock::new(|| register_counter("omit_filter_rowgroups"));
@@ -133,6 +135,8 @@ static COMMIT_COPIED_FILES: LazyLock<Counter> =
 static COMMIT_MILLISECONDS: LazyLock<Counter> =
     LazyLock::new(|| register_counter("fuse_commit_milliseconds"));
 static COMMIT_ABORTS: LazyLock<Counter> = LazyLock::new(|| register_counter("fuse_commit_aborts"));
+static TTL_DELETED_ROWS: LazyLock<FamilyCounter<VecLabels>> =
+    LazyLock::new(|| register_counter_family("fuse_ttl_deleted_rows"));
 static REMOTE_IO_SEEKS: LazyLock<Counter> =
     LazyLock::new(|| register_counter("fuse_remote_io_seeks"));
 static REMOTE_IO_SEEKS_AFTER_MERGED: LazyLock<Counter> =
@@ -560,6 +564,15 @@ pub fn metrics_inc_commit_milliseconds(c: u128) {
 
 pub fn metrics_inc_commit_aborts() {
     COMMIT_ABORTS.inc();
+}
+
+/// Counts the rows a commit deleted because they expired by the table TTL, by the
+/// statement that deleted them (`operation`): `compact`, `recluster` or `materialize_ttl`.
+/// Not by table: the number of tables is unbounded. The `mutation.ttl_deleted` log has
+/// the table id.
+pub fn metrics_inc_ttl_deleted_rows(operation: &'static str, rows: u64) {
+    let labels = &vec![("operation", operation.to_string())];
+    TTL_DELETED_ROWS.get_or_create(labels).inc_by(rows);
 }
 
 pub fn metrics_inc_remote_io_seeks(c: u64) {

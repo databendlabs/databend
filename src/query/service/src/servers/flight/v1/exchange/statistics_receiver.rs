@@ -21,6 +21,7 @@ use databend_common_base::JoinHandle;
 use databend_common_base::runtime::Runtime;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_storages_common_index::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 use futures_util::future::Either;
 use futures_util::future::select;
 use tokio::sync::broadcast::Sender;
@@ -164,6 +165,9 @@ impl StatisticsReceiver {
     ) {
         if cause.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
             || cause.message().contains(RECLUSTER_LINEAGE_FALLBACK)
+            || cause
+                .message()
+                .contains(INVERTED_INDEX_MERGE_SCHEMA_MISMATCH)
         {
             round_overflowed.store(true, Ordering::Release);
             let _ = shutdown_tx.send(true);

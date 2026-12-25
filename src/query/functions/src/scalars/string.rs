@@ -113,7 +113,9 @@ pub fn register(registry: &mut FunctionRegistry) {
         "char_length",
         "character_length",
         "length_utf8",
+        "len",
     ]);
+    registry.register_aliases("locate", &["charindex"]);
     registry.register_aliases("substr", &[
         "substring",
         "mid",

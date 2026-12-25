@@ -180,7 +180,6 @@ pub async fn load_databend_meta() -> Result<(
 /// Load epochfs storage from uri.
 ///
 /// S3: `s3://bucket/path/to/root/?region=us-east-1&access_key_id=xxx&secret_access_key=xxx`
-/// Fs: `fs://path/to/data`
 pub async fn load_bendsave_storage(uri: &str) -> Result<Operator> {
     let uri = http::Uri::from_str(uri)?;
     let scheme = uri.scheme_str().unwrap_or_default();
@@ -202,11 +201,6 @@ pub async fn load_bendsave_storage(uri: &str) -> Result<Operator> {
             map.insert("bucket".to_string(), name.to_string());
             map.insert("root".to_string(), path.to_string());
             let op = Operator::from_iter::<opendal::services::S3>(map)?.finish();
-            Ok(op)
-        }
-        "fs" => {
-            map.insert("root".to_string(), format!("/{name}/{path}"));
-            let op = Operator::from_iter::<opendal::services::Fs>(map)?.finish();
             Ok(op)
         }
         _ => Err(anyhow::anyhow!("Unsupported scheme: {}", scheme)),
@@ -245,9 +239,7 @@ mod tests {
         assert_eq!(op.info().name(), "bendsave");
         assert_eq!(op.info().root(), "/tmp/");
 
-        let op = load_bendsave_storage("fs://opt").await?;
-        assert_eq!(op.info().scheme(), Scheme::Fs.into_static());
-        assert_eq!(op.info().root(), "/opt");
+        assert!(load_bendsave_storage("fs://opt").await.is_err());
         Ok(())
     }
 }
