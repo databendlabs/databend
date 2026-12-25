@@ -37,7 +37,7 @@ use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_materialized_view::get_materialized_view_handler;
+use databend_enterprise_features::materialized_view::get_materialized_view_handler;
 use log::warn;
 
 use super::ObjectDomain;

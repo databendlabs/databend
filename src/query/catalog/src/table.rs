@@ -45,7 +45,6 @@ use databend_storages_common_table_meta::meta::ColumnCountMinSketch;
 use databend_storages_common_table_meta::meta::ColumnTopN;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
-use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::ChangeType;
 use databend_storages_common_table_meta::table::OPT_KEY_TEMP_PREFIX;
 use databend_storages_common_table_meta::table_id_ranges::is_temp_table_id;
@@ -396,23 +395,6 @@ pub trait Table: Sync + Send {
     }
 
     #[async_backtrace::framed]
-    /// `push_downs` restricts the compaction to the segments its filters do not prune.
-    async fn compact_blocks(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        limits: CompactionLimits,
-        push_downs: Option<PushDownInfo>,
-    ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
-        let (_, _, _) = (ctx, limits, push_downs);
-
-        Err(ErrorCode::Unimplemented(format!(
-            "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",
-            self.name(),
-            self.get_table_info().engine(),
-        )))
-    }
-
-    #[async_backtrace::framed]
     async fn revert_to(
         &self,
         ctx: Arc<dyn TableContext>,
@@ -560,6 +542,14 @@ pub trait TableExt: Table {
     }
 }
 impl<T: ?Sized> TableExt for T where T: Table {}
+
+/// A table ID together with the ID of the database that holds it, as grants and ownership by ID
+/// identify a table.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct QualifiedTableId {
+    pub db_id: u64,
+    pub table_id: u64,
+}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum TimeNavigation {

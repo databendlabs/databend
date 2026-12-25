@@ -29,6 +29,7 @@ use super::Base;
 use super::MergeSort;
 use super::MergeSortStatus;
 use super::MergeSorter;
+use super::OrderColRebuilder;
 use super::RunSpill;
 use super::SortSpillParams;
 use super::TransformSortMergeLimit;
@@ -82,12 +83,14 @@ where
         input_has_order_col: bool,
         enable_restore_prefetch: bool,
         enable_sort_spill_stream_regroup: bool,
+        order_col_rebuilder: Option<OrderColRebuilder>,
     ) -> Result<Self> {
         assert!(max_block_size > 0);
         let base = Base {
             spiller,
             sort_row_offset,
             limit: limit.map(|(limit, _)| limit),
+            order_col_rebuilder,
         };
         let (name, inner) = match limit {
             Some((limit, true)) => (

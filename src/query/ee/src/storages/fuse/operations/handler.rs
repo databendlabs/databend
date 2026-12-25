@@ -15,16 +15,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::AbortChecker;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::TableInfo;
-use databend_enterprise_vacuum_handler::VacuumHandler;
-use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
-use databend_enterprise_vacuum_handler::vacuum_handler::VacuumDropTablesResult;
-use databend_enterprise_vacuum_handler::vacuum_handler::VacuumTempOptions;
+use databend_enterprise_features::vacuum::VacuumDropTablesResult;
+use databend_enterprise_features::vacuum::VacuumHandler;
+use databend_enterprise_features::vacuum::VacuumTempOptions;
+use databend_enterprise_features::vacuum::set_vacuum_handler;
 
 use crate::storages::fuse::operations::vacuum_table_v2::do_vacuum2;
 use crate::storages::fuse::operations::vacuum_temporary_files::do_vacuum_temporary_files;
@@ -65,9 +64,7 @@ impl VacuumHandler for RealVacuumHandler {
 
 impl RealVacuumHandler {
     pub fn init() -> Result<()> {
-        let rm = RealVacuumHandler {};
-        let wrapper = VacuumHandlerWrapper::new(Box::new(rm));
-        GlobalInstance::set(Arc::new(wrapper));
+        set_vacuum_handler(Arc::new(RealVacuumHandler {}));
         Ok(())
     }
 }

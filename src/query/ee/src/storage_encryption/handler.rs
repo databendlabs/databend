@@ -14,14 +14,13 @@
 
 use std::sync::Arc;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::session_type::SessionType;
 use databend_common_config::InnerConfig;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_enterprise_storage_encryption::StorageEncryptionHandler;
-use databend_enterprise_storage_encryption::StorageEncryptionHandlerWrapper;
+use databend_common_storage::StorageEncryptionHandler;
+use databend_common_storage::set_storage_encryption_handler;
 use databend_query::sessions::BuildInfoRef;
 use databend_query::sessions::SessionManager;
 
@@ -55,8 +54,7 @@ impl RealStorageEncryptionHandler {
             cfg: cfg.clone(),
             version,
         };
-        let wrapper = StorageEncryptionHandlerWrapper::new(Box::new(handler));
-        GlobalInstance::set(Arc::new(wrapper));
+        set_storage_encryption_handler(Arc::new(handler));
         Ok(())
     }
 }

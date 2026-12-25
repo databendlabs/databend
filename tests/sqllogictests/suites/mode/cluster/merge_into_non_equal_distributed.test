@@ -2,9 +2,6 @@ statement ok
 set enable_mutation_in_place_update = 0;
 
 statement ok
-set enable_distributed_merge_into = 1;
-
-statement ok
 drop table if exists t1;
 
 statement ok
@@ -317,5 +314,3 @@ select * from t1 order by a;
 9
 10
 
-statement ok
-set enable_distributed_merge_into = 0;

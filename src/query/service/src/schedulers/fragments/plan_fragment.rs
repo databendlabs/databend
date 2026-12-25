@@ -812,7 +812,8 @@ impl DeriveHandle for ReclusterDeriveHandle {
             meta: recluster.meta.clone(),
             table_info: recluster.table_info.clone(),
             table_meta_timestamps: recluster.table_meta_timestamps,
-            lineage_disabled: recluster.lineage_disabled,
+            ttl: recluster.ttl.clone(),
+            disable_lineage: recluster.disable_lineage,
         }))
     }
 }

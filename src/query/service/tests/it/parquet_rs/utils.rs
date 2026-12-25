@@ -16,12 +16,15 @@ use std::sync::Arc;
 
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::Result;
+use databend_common_meta_app::storage::StorageParams;
 use databend_common_sql::Planner;
 use databend_common_sql::plans::Plan;
+use databend_common_storage::DataOperator;
 use databend_query::physical_plans::PhysicalPlanBuilder;
 use databend_query::sessions::TableContext;
 use databend_query::test_kits::ConfigBuilder;
 use databend_query::test_kits::TestFixture;
+use tempfile::NamedTempFile;
 
 pub async fn create_parquet_test_fixture() -> TestFixture {
     let mut conf = ConfigBuilder::create().config();
@@ -48,4 +51,26 @@ pub async fn get_data_source_plan(ctx: Arc<dyn TableContext>, sql: &str) -> Resu
         unreachable!()
     };
     Ok(plan)
+}
+
+pub async fn stage_file(file: &NamedTempFile) -> String {
+    let name = file.path().file_name().unwrap().to_str().unwrap();
+    let data = std::fs::read(file.path()).unwrap();
+    let data_op = DataOperator::instance();
+    data_op
+        .operator()
+        .write(&format!("parquet_rs/{name}"), data)
+        .await
+        .unwrap();
+    let StorageParams::S3(s3) = data_op.params() else {
+        unreachable!("parquet_rs tests use MockS3")
+    };
+    let key = match s3.root.trim_matches('/') {
+        "" => format!("parquet_rs/{name}"),
+        root => format!("{root}/parquet_rs/{name}"),
+    };
+    format!(
+        "'s3://{}/{key}' (connection => (endpoint_url = '{}', access_key_id = '{}', secret_access_key = '{}', region = '{}'))",
+        s3.bucket, s3.endpoint_url, s3.access_key_id, s3.secret_access_key, s3.region
+    )
 }

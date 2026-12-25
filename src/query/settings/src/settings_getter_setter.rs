@@ -358,17 +358,8 @@ impl Settings {
         })
     }
 
-    // Get storage read buffer size.
-    pub fn get_storage_read_buffer_size(&self) -> Result<u64> {
-        self.try_get_u64("storage_read_buffer_size")
-    }
-
     pub fn get_input_read_buffer_size(&self) -> Result<u64> {
         self.try_get_u64("input_read_buffer_size")
-    }
-
-    pub fn get_enable_new_copy_for_text_formats(&self) -> Result<u64> {
-        self.try_get_u64("enable_new_copy_for_text_formats")
     }
 
     pub fn get_enable_purge_duplicated_files_in_copy(&self) -> Result<bool> {
@@ -477,14 +468,6 @@ impl Settings {
         Ok(self.try_get_u64("materialized_cte_spilling_memory_ratio")? as usize)
     }
 
-    pub fn get_join_spilling_partition_bits(&self) -> Result<usize> {
-        Ok(self.try_get_u64("join_spilling_partition_bits")? as usize)
-    }
-
-    pub fn get_join_spilling_buffer_threshold_per_proc(&self) -> Result<usize> {
-        Ok(self.try_get_u64("join_spilling_buffer_threshold_per_proc_mb")? as usize)
-    }
-
     pub fn get_spill_writer_memory_pool_size_mb(&self) -> Result<usize> {
         Ok(self.try_get_u64("spill_writer_memory_pool_size_mb")? as usize)
     }
@@ -499,10 +482,6 @@ impl Settings {
 
     pub fn get_inlist_to_join_threshold(&self) -> Result<usize> {
         Ok(self.try_get_u64("inlist_to_join_threshold")? as usize)
-    }
-
-    pub fn get_bloom_runtime_filter(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_bloom_runtime_filter")? != 0)
     }
 
     pub fn get_enable_join_runtime_filter(&self) -> Result<bool> {
@@ -553,10 +532,6 @@ impl Settings {
         Ok(self.try_get_u64("max_cte_recursive_depth")? as usize)
     }
 
-    pub fn get_enable_materialized_cte(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_materialized_cte")? != 0)
-    }
-
     pub fn get_sql_dialect(&self) -> Result<Dialect> {
         match self.try_get_string("sql_dialect")?.to_lowercase().as_str() {
             "hive" => Ok(Dialect::Hive),
@@ -569,21 +544,6 @@ impl Settings {
 
     pub fn get_date_format_style(&self) -> Result<String> {
         Ok(self.try_get_string("date_format_style")?.to_lowercase())
-    }
-
-    pub fn get_collation(&self) -> Result<&str> {
-        match self.try_get_string("collation")?.to_lowercase().as_str() {
-            "utf8" => Ok("utf8"),
-            _ => Ok("binary"),
-        }
-    }
-
-    pub fn get_enable_hive_parquet_predict_pushdown(&self) -> Result<u64> {
-        self.try_get_u64("enable_hive_parquet_predict_pushdown")
-    }
-
-    pub fn get_hive_parquet_chunk_size(&self) -> Result<u64> {
-        self.try_get_u64("hive_parquet_chunk_size")
     }
 
     pub fn get_load_file_metadata_expire_hours(&self) -> Result<u64> {
@@ -741,6 +701,10 @@ impl Settings {
         self.try_set_u64("enable_table_lock", value)
     }
 
+    pub fn get_enable_compatible_masking_policy(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_compatible_masking_policy")? != 0)
+    }
+
     pub fn get_enable_experimental_column_initial_default(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_experimental_column_initial_default")? != 0)
     }
@@ -789,10 +753,6 @@ impl Settings {
         Ok(self.try_get_u64("enable_distributed_copy_into")? != 0)
     }
 
-    pub fn get_enable_distributed_merge_into(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_distributed_merge_into")? != 0)
-    }
-
     pub fn get_enable_distributed_replace(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_distributed_replace_into")? != 0)
     }
@@ -826,16 +786,16 @@ impl Settings {
         Ok(self.try_get_u64("enable_auto_analyze")? != 0)
     }
 
-    pub fn get_enable_aggregating_index_scan(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_aggregating_index_scan")? != 0)
-    }
-
     pub fn get_enable_materialized_view_rewrite(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_materialized_view_rewrite")? != 0)
     }
 
     pub fn get_enable_partial_update_dual_write(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_partial_update_dual_write")? != 0)
+    }
+
+    pub fn get_enable_maintenance_ttl(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_maintenance_ttl")? != 0)
     }
 
     pub fn get_enable_compact_after_write(&self) -> Result<bool> {
@@ -856,14 +816,6 @@ impl Settings {
 
     pub fn get_auto_compaction_segments_limit(&self) -> Result<u64> {
         self.try_get_u64("auto_compaction_segments_limit")
-    }
-
-    pub fn get_use_parquet2(&self) -> Result<bool> {
-        Ok(self.try_get_u64("use_parquet2")? != 0)
-    }
-
-    pub fn set_use_parquet2(&self, val: bool) -> Result<()> {
-        self.try_set_u64("use_parquet2", u64::from(val))
     }
 
     pub fn get_enable_replace_into_partitioning(&self) -> Result<bool> {
@@ -891,10 +843,6 @@ impl Settings {
         Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
     }
 
-    pub fn get_enable_recluster_lineage_gather(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_recluster_lineage_gather")? != 0)
-    }
-
     pub fn get_enable_recluster_compact_window_segments(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_recluster_compact_window_segments")? != 0)
     }
@@ -915,12 +863,12 @@ impl Settings {
         self.try_get_u64("recluster_block_size")
     }
 
-    pub fn set_compact_max_block_selection(&self, val: u64) -> Result<()> {
-        self.try_set_u64("compact_max_block_selection", val)
-    }
-
     pub fn get_compact_max_block_selection(&self) -> Result<u64> {
         self.try_get_u64("compact_max_block_selection")
+    }
+
+    pub fn get_compact_newest_data_wait_secs(&self) -> Result<u64> {
+        self.try_get_u64("compact_newest_data_wait_secs")
     }
 
     pub fn get_ddl_column_type_nullable(&self) -> Result<bool> {
@@ -1007,10 +955,6 @@ impl Settings {
         }
     }
 
-    pub fn get_enable_refresh_aggregating_index_after_write(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_refresh_aggregating_index_after_write")? != 0)
-    }
-
     pub fn get_parse_datetime_ignore_remainder(&self) -> Result<bool> {
         Ok(self.try_get_u64("parse_datetime_ignore_remainder")? != 0)
     }
@@ -1027,9 +971,6 @@ impl Settings {
         Ok(self.try_get_u64("enable_timestamp_ntz")? != 0)
     }
 
-    pub fn get_enable_dst_hour_fix(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_dst_hour_fix")? != 0)
-    }
     pub fn get_disable_variant_check(&self) -> Result<bool> {
         Ok(self.try_get_u64("disable_variant_check")? != 0)
     }
@@ -1138,30 +1079,13 @@ impl Settings {
         Ok(self.try_get_u64("enable_selector_executor")? == 1)
     }
 
-    pub fn get_dynamic_sample_time_budget_ms(&self) -> Result<u64> {
-        self.try_get_u64("dynamic_sample_time_budget_ms")
-    }
-
-    pub fn get_enable_backpressure_spiller(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_backpressure_spiller")? != 0)
-    }
-
     // Get grouping_sets_channel_size.
     pub fn get_grouping_sets_channel_size(&self) -> Result<u64> {
         self.try_get_u64("grouping_sets_channel_size")
     }
 
-    // Set grouping_sets_channel_size.
-    pub fn set_grouping_sets_channel_size(&self, val: u64) -> Result<()> {
-        self.try_set_u64("grouping_sets_channel_size", val)
-    }
-
     pub fn get_short_sql_max_length(&self) -> Result<u64> {
         self.try_get_u64("short_sql_max_length")
-    }
-
-    pub fn set_short_sql_max_length(&self, val: u64) -> Result<()> {
-        self.try_set_u64("short_sql_max_length", val)
     }
 
     pub fn get_enable_prune_pipeline(&self) -> Result<bool> {
@@ -1286,10 +1210,6 @@ impl Settings {
         self.try_get_u64("max_query_memory_usage")
     }
 
-    pub fn set_max_query_memory_usage(&self, max_memory_usage: u64) -> Result<()> {
-        self.try_set_u64("max_query_memory_usage", max_memory_usage)
-    }
-
     pub fn get_allow_query_exceeded_limit(&self) -> Result<bool> {
         Ok(self.try_get_u64("allow_query_exceeded_limit")? == 1)
     }
@@ -1373,10 +1293,6 @@ impl Settings {
         Ok(self.try_get_u64("enable_stored_column_rewrite")? != 0)
     }
 
-    pub fn set_enable_stored_column_rewrite(&self, val: u64) -> Result<()> {
-        self.try_set_u64("enable_stored_column_rewrite", val)
-    }
-
     pub fn get_enable_parallel_union_all(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_parallel_union_all")? == 1)
     }
@@ -1395,10 +1311,6 @@ impl Settings {
 
     pub fn get_queries_queue_retry_timeout(&self) -> Result<u64> {
         self.try_get_u64("queries_queue_retry_timeout")
-    }
-
-    pub fn get_enable_experimental_new_join(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_experimental_new_join")? == 1)
     }
 
     pub fn get_s3_storage_class(&self) -> Result<S3StorageClass> {

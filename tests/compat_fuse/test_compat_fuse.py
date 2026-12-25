@@ -19,6 +19,22 @@ import urllib.request
 from pathlib import Path
 
 
+# Every version keeps its data on the test S3 server, see scripts/ci/ci-setup-minio.sh.
+# Configs of old versions use local filesystem storage, which the current version cannot
+# read, so the storage of all versions is set by env, which overrides the config file.
+S3_ENDPOINT = "http://127.0.0.1:9900"
+S3_DATA_URL = "s3://testbucket/admin/"
+STORAGE_ENV = {
+    "STORAGE_TYPE": "s3",
+    "STORAGE_ALLOW_INSECURE": "true",
+    "STORAGE_S3_BUCKET": "testbucket",
+    "STORAGE_S3_ROOT": "admin",
+    "STORAGE_S3_ENDPOINT_URL": S3_ENDPOINT,
+    "STORAGE_S3_ACCESS_KEY_ID": "minioadmin",
+    "STORAGE_S3_SECRET_ACCESS_KEY": "minioadmin",
+}
+
+
 def load_test_cases(path: Path) -> list[dict | list[dict]]:
     """Load standalone cases and shared-data case groups from YAML."""
     import yaml
@@ -62,7 +78,7 @@ def wait_tcp_port(port: int, timeout: int = 20) -> None:
                 print(f" === Port {port} is ready")
                 return
         except (socket.error, socket.timeout):
-            time.sleep(0.5)
+            time.sleep(0.05)
     raise TimeoutError(f"Port {port} did not become available within {timeout} seconds")
 
 
@@ -83,20 +99,25 @@ def get_arch() -> str:
 
 def kill_proc(name: str) -> None:
     """Kill all processes matching name, force-kill if still alive."""
-    print(f" === Kill {name} ...")
-
-    result = subprocess.run(["killall", name], check=False)
+    result = subprocess.run(["killall", name], check=False, capture_output=True)
     if result.returncode != 0:
-        print(f" === No {name} to kill")
         return
 
-    time.sleep(1)
+    print(f" === Kill {name} ...")
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if (
+            subprocess.run(
+                ["pgrep", name], check=False, capture_output=True
+            ).returncode
+            != 0
+        ):
+            print(f" === Done kill {name}")
+            return
+        time.sleep(0.05)
 
-    result = subprocess.run(["pgrep", name], check=False, capture_output=True)
-    if result.returncode == 0:
-        print(f" === {name} still alive, force killing")
-        subprocess.run(["killall", "-9", name], check=False)
-
+    print(f" === {name} still alive, force killing")
+    subprocess.run(["killall", "-9", name], check=False, capture_output=True)
     print(f" === Done kill {name}")
 
 
@@ -195,7 +216,6 @@ class TestContext:
 
         kill_proc("databend-query")
         kill_proc("databend-meta")
-        time.sleep(1)
 
     def start_metasrv(self, ver: str) -> subprocess.Popen:
         """Start databend-meta, track process, wait for port 9191."""
@@ -204,10 +224,10 @@ class TestContext:
 
         print(f" === Start {metasrv_path} databend-meta...")
 
-        f = open(stdout_file, "w")
-        proc = subprocess.Popen(
-            [metasrv_path, "--single", "--log-level=DEBUG"], stdout=f, stderr=f
-        )
+        with open(stdout_file, "w") as f:
+            proc = subprocess.Popen(
+                [metasrv_path, "--single", "--log-level=DEBUG"], stdout=f, stderr=f
+            )
         self.processes.append(proc)
 
         try:
@@ -215,7 +235,6 @@ class TestContext:
         except TimeoutError:
             proc.terminate()
             proc.wait()
-            f.close()
             with open(stdout_file, "r") as log:
                 print(log.read())
             raise RuntimeError(f"Failed to start {metasrv_path}")
@@ -230,20 +249,21 @@ class TestContext:
 
         print(f" === Start {query_path} databend-query... config: {config_path}")
 
-        f = open(stdout_file, "w")
-        proc = subprocess.Popen(
-            [
-                query_path,
-                "-c",
-                config_path,
-                "--log-level",
-                "DEBUG",
-                "--meta-endpoints",
-                "0.0.0.0:9191",
-            ],
-            stdout=f,
-            stderr=f,
-        )
+        with open(stdout_file, "w") as f:
+            proc = subprocess.Popen(
+                [
+                    query_path,
+                    "-c",
+                    config_path,
+                    "--log-level",
+                    "DEBUG",
+                    "--meta-endpoints",
+                    "0.0.0.0:9191",
+                ],
+                stdout=f,
+                stderr=f,
+                env={**os.environ, **STORAGE_ENV},
+            )
         self.processes.append(proc)
 
         try:
@@ -252,7 +272,6 @@ class TestContext:
         except TimeoutError:
             proc.terminate()
             proc.wait()
-            f.close()
             with open(stdout_file, "r") as log:
                 print(log.read())
             raise RuntimeError(f"Failed to start {query_path} with {config_path}")
@@ -270,7 +289,6 @@ class TestContext:
                 proc.wait()
         if proc in self.processes:
             self.processes.remove(proc)
-        time.sleep(1)
 
     def install_enterprise_license(self) -> None:
         """Install the CI license on the active query, when provided."""
@@ -333,11 +351,30 @@ class TestContext:
             print("        (--cmd ver not supported by this build)")
 
     def clean_data_dir(self) -> None:
-        """Remove and recreate the .databend data directory."""
+        """Remove the table data on S3 and recreate the .databend data directory."""
         print(" === Clean data dir")
         if self.data_dir.exists():
             shutil.rmtree(self.data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                "aws",
+                "--endpoint-url",
+                S3_ENDPOINT,
+                "s3",
+                "rm",
+                "--recursive",
+                "--only-show-errors",
+                S3_DATA_URL,
+            ],
+            env={
+                **os.environ,
+                "AWS_ACCESS_KEY_ID": STORAGE_ENV["STORAGE_S3_ACCESS_KEY_ID"],
+                "AWS_SECRET_ACCESS_KEY": STORAGE_ENV["STORAGE_S3_SECRET_ACCESS_KEY"],
+                "AWS_EC2_METADATA_DISABLED": "true",
+            },
+            check=True,
+        )
 
     def check_versions(self, query_versions: list[str]) -> None:
         """Print all binaries used by a compatibility scenario."""
@@ -358,11 +395,19 @@ class TestContext:
         print(" === All binaries OK")
 
     def upgrade_meta(self) -> None:
-        """Start each declared meta version once to upgrade its on-disk state."""
+        """Start each intermediate meta version once to upgrade on-disk state.
+
+        `meta_versions[0]` already ran in Phase 1 (writer) and `meta_versions[-1]`
+        runs immediately in Phase 3 (reader), so only intermediate versions need
+        a standalone upgrade pass.
+        """
+        intermediate = self.meta_versions[1:-1]
+        if not intermediate:
+            return
         print(" === Upgrade meta on-disk data")
-        for ver in self.meta_versions:
+        for ver in intermediate:
             self.start_metasrv(ver)
-            time.sleep(3)
+            time.sleep(2)
             self.cleanup()
 
     def run_test(self, clean_data: bool = True, install_license: bool = False) -> None:
@@ -408,6 +453,10 @@ def download_query_config(version: str) -> None:
     bend_repo_url = "https://github.com/datafuselabs/databend"
     query_config_dir = str(Path(query_rel_config_path()).parent)
     repo_local_dir = f"v{version}_config"
+    expected_config = Path(repo_local_dir) / query_rel_config_path()
+    if expected_config.exists():
+        print(f" === Config exists: {expected_config}")
+        return
 
     print(f" === Download query config.toml from {version}:{query_config_dir}")
 

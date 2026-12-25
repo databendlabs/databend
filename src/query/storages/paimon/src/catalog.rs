@@ -34,8 +34,6 @@ use databend_common_meta_app::schema::CommitTableMetaReply;
 use databend_common_meta_app::schema::CommitTableMetaReq;
 use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
-use databend_common_meta_app::schema::CreateDictionaryReply;
-use databend_common_meta_app::schema::CreateDictionaryReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -44,7 +42,6 @@ use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::CreateTableReply;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::DeleteLockRevReq;
-use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
 use databend_common_meta_app::schema::DropSequenceReply;
@@ -55,14 +52,12 @@ use databend_common_meta_app::schema::DropTableReply;
 use databend_common_meta_app::schema::ExtendLockRevReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
-use databend_common_meta_app::schema::GetDictionaryReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
 use databend_common_meta_app::schema::GetSequenceReply;
 use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
-use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
@@ -73,7 +68,6 @@ use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::PaimonCatalogOption;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
-use databend_common_meta_app::schema::RenameDictionaryReq;
 use databend_common_meta_app::schema::RenameTableReply;
 use databend_common_meta_app::schema::RenameTableReq;
 use databend_common_meta_app::schema::SetTableColumnMaskPolicyReply;
@@ -92,21 +86,20 @@ use databend_common_meta_app::schema::UndropTableReq;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
-use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_storage::StorageSecurityRegistry;
 use databend_common_users::GrantObjectVisibilityChecker;
 use databend_meta_client::types::MetaId;
 use databend_meta_client::types::SeqV;
 use educe::Educe;
-use paimon::CatalogFactory;
-use paimon::Options;
 use paimon::catalog::Catalog as PaimonInnerCatalog;
 
 use crate::ParsedName;
-use crate::error::map_paimon_error;
 use crate::error::map_paimon_result;
 use crate::error::read_only;
 use crate::parse_system_name;
+use crate::storage_policy::create_catalog;
+use crate::storage_policy::ensure_secure_catalog_options;
 use crate::system::PaimonSystemTable;
 use crate::table::PaimonTable;
 
@@ -123,8 +116,11 @@ pub struct PaimonCatalog {
     info: Arc<CatalogInfo>,
     #[educe(Debug(ignore))]
     catalog_options: HashMap<String, String>,
+    /// The Paimon catalog, or why the storage policy rejects the catalog
+    /// options. The error is returned on use, so that listing catalogs and
+    /// dropping this one keep working.
     #[educe(Debug(ignore))]
-    ctl: Arc<dyn PaimonInnerCatalog>,
+    ctl: std::result::Result<Arc<dyn PaimonInnerCatalog>, ErrorCode>,
 }
 
 /// CONNECTION option keys with dots (e.g. `s3.region`) must be written as quoted idents
@@ -150,12 +146,25 @@ impl PaimonCatalog {
                 ));
             }
         };
-        let mut paimon_options = Options::new();
-        for (key, value) in &options {
-            paimon_options.set(key, value.clone());
-        }
-        let ctl = databend_common_base::runtime::block_on(CatalogFactory::create(paimon_options))
-            .map_err(map_paimon_error)?;
+        // Policy errors are returned on use; others, such as an unreachable
+        // REST catalog server, fail here as before.
+        let created = match ensure_secure_catalog_options(
+            &options,
+            StorageSecurityRegistry::allow_insecure(),
+        ) {
+            Ok(()) => databend_common_base::runtime::block_on(create_catalog(&options)),
+            Err(err) => Err(err),
+        };
+        let ctl = match created {
+            Err(err) if err.code() == ErrorCode::STORAGE_INSECURE => {
+                Err(ErrorCode::StorageInsecure(format!(
+                    "paimon catalog `{}`: {}",
+                    info.name_ident.catalog_name,
+                    err.message()
+                )))
+            }
+            res => Ok(res?),
+        };
         Ok(Self {
             info,
             catalog_options: options,
@@ -171,7 +180,7 @@ impl PaimonCatalog {
         &self.catalog_options
     }
 
-    pub fn paimon_catalog(&self) -> Arc<dyn PaimonInnerCatalog> {
+    pub fn paimon_catalog(&self) -> Result<Arc<dyn PaimonInnerCatalog>> {
         self.ctl.clone()
     }
 }
@@ -213,7 +222,7 @@ impl Catalog for PaimonCatalog {
 
     #[async_backtrace::framed]
     async fn exists_database(&self, _tenant: &Tenant, db_name: &str) -> Result<bool> {
-        let db_names = map_paimon_result(self.ctl.list_databases().await)?;
+        let db_names = map_paimon_result(self.paimon_catalog()?.list_databases().await)?;
         Ok(db_names.iter().any(|name| name == db_name))
     }
 
@@ -223,7 +232,7 @@ impl Catalog for PaimonCatalog {
 
     #[async_backtrace::framed]
     async fn list_databases(&self, _tenant: &Tenant) -> Result<Vec<Arc<dyn Database>>> {
-        let db_names = map_paimon_result(self.ctl.list_databases().await)?;
+        let db_names = map_paimon_result(self.paimon_catalog()?.list_databases().await)?;
         Ok(db_names
             .into_iter()
             .map(|db_name| {
@@ -481,35 +490,6 @@ impl Catalog for PaimonCatalog {
 
     async fn drop_sequence(&self, _req: DropSequenceReq) -> Result<DropSequenceReply> {
         Err(read_only("drop_sequence"))
-    }
-
-    async fn create_dictionary(&self, _req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
-        Err(read_only("create_dictionary"))
-    }
-
-    async fn drop_dictionary(
-        &self,
-        _dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>> {
-        Err(read_only("drop_dictionary"))
-    }
-
-    async fn get_dictionary(
-        &self,
-        _req: DictionaryNameIdent,
-    ) -> Result<Option<GetDictionaryReply>> {
-        Err(read_only("get_dictionary"))
-    }
-
-    async fn list_dictionaries(
-        &self,
-        _req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>> {
-        Err(read_only("list_dictionaries"))
-    }
-
-    async fn rename_dictionary(&self, _req: RenameDictionaryReq) -> Result<()> {
-        Err(read_only("rename_dictionary"))
     }
 
     async fn get_autoincrement_next_value(

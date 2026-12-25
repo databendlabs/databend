@@ -375,33 +375,12 @@ fn parse_computed_expr_with_table_schema(
     name_resolution_ctx: &NameResolutionContext,
     sql_dialect: Dialect,
 ) -> Result<Expr<ColumnBinding>> {
-    let mut bind_context = BindContext::new();
-    let mut metadata = Metadata::default();
-    for (index, table_field) in table_schema.fields().iter().enumerate() {
-        let column_index = metadata.add_base_table_column(
-            table_field.name().clone(),
-            table_field.data_type().clone(),
-            0,
-            None,
-            index as ColumnId,
-            None,
-            None,
-        );
-        let column = ColumnBindingBuilder::new(
-            table_field.name().clone(),
-            column_index,
-            Box::new(DataType::from(table_field.data_type())),
-            Visibility::Visible,
-        )
-        .build();
-        bind_context.add_column_binding(column);
-    }
-
+    let (mut bind_context, metadata) = bind_base_columns_from_schema(table_schema, true);
     let mut type_checker = TypeChecker::try_create(
         &mut bind_context,
         ctx,
         name_resolution_ctx,
-        Arc::new(RwLock::new(metadata)),
+        metadata,
         &[],
         false,
     )?;
@@ -446,25 +425,36 @@ pub fn parse_computed_table_field_index_expr(
     .project_column_ref(|binding| Ok(binding.index.as_field_index()))
 }
 
-pub fn parse_computed_expr_to_string(
-    ctx: Arc<dyn TableContext>,
-    table_schema: TableSchemaRef,
-    field: &TableField,
-    ast: &AExpr,
-) -> Result<String> {
+/// Whether a computed-column expression of `expr_type` satisfies a declared column `field_type`.
+///
+/// Permits exact matches and implicit top-level `T -> Nullable(T)` widening so DDL definitions
+/// that omit `NOT NULL` (e.g. `has_id BOOLEAN AS (v['id'] IS NOT NULL) STORED`) do not reject
+/// non-nullable expressions.
+pub fn is_computed_column_type_compatible(expr_type: &DataType, field_type: &DataType) -> bool {
+    expr_type == field_type || &expr_type.wrap_nullable() == field_type
+}
+
+fn bind_base_columns_from_schema(
+    table_schema: &TableSchema,
+    include_computed: bool,
+) -> (BindContext, MetadataRef) {
     let mut bind_context = BindContext::new();
     let mut metadata = Metadata::default();
-    for field in table_schema.fields().iter() {
-        // ALTER TABLE supplies the full schema. Only expose base columns, as in CREATE TABLE.
-        if field.computed_expr().is_some() {
+    for (index, field) in table_schema.fields().iter().enumerate() {
+        if !include_computed && field.computed_expr().is_some() {
             continue;
         }
+        let col_id = if include_computed {
+            index as ColumnId
+        } else {
+            field.column_id
+        };
         let column_index = metadata.add_base_table_column(
             field.name().clone(),
             field.data_type().clone(),
             0,
             None,
-            field.column_id,
+            col_id,
             None,
             None,
         );
@@ -472,13 +462,23 @@ pub fn parse_computed_expr_to_string(
             ColumnBindingBuilder::new(
                 field.name().clone(),
                 column_index,
-                Box::new(field.data_type().into()),
+                Box::new(DataType::from(field.data_type())),
                 Visibility::Visible,
             )
             .build(),
         );
     }
+    (bind_context, Arc::new(RwLock::new(metadata)))
+}
 
+pub fn parse_computed_expr_to_string(
+    ctx: Arc<dyn TableContext>,
+    table_schema: TableSchemaRef,
+    field: &TableField,
+    ast: &AExpr,
+) -> Result<String> {
+    // ALTER TABLE supplies the full schema; expose only base columns, matching CREATE TABLE.
+    let (mut bind_context, metadata) = bind_base_columns_from_schema(&table_schema, false);
     let settings = ctx.get_settings();
     let name_resolution_ctx = NameResolutionContext::try_from(settings.as_ref())?;
     // Computed columns are persisted and re-evaluated in other sessions.
@@ -487,7 +487,7 @@ pub fn parse_computed_expr_to_string(
         &mut bind_context,
         adapter,
         &name_resolution_ctx,
-        Arc::new(RwLock::new(metadata)),
+        metadata,
         &[],
     )?;
 
@@ -498,7 +498,8 @@ pub fn parse_computed_expr_to_string(
             ast
         )));
     }
-    if data_type != DataType::from(field.data_type()) {
+    let target_type = DataType::from(field.data_type());
+    if !is_computed_column_type_compatible(&data_type, &target_type) {
         return Err(ErrorCode::SemanticError(format!(
             "expected computed column expression have type {}, but `{}` has type {}.",
             field.data_type(),

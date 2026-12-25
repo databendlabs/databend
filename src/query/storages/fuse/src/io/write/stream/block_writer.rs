@@ -26,6 +26,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
@@ -539,13 +540,19 @@ impl FuseBlockWriter {
         }
         let inverted_index_size = (inverted_index_size > 0).then_some(inverted_index_size);
         let inverted_index_metas = collect_block_index_metas(inverted_index_metas);
-        let perfect = self.properties.block_thresholds.check_perfect_block(
+        let perfect = self.properties.block_thresholds.is_full(BlockSize::new(
             self.row_count,
             self.block_size,
             file_size,
-        );
+        ));
         let cluster_stats = match &self.properties.cluster_stats_override {
-            Some(stats) => Some(stats.clone()),
+            Some(stats) => {
+                let mut stats = stats.clone();
+                if self.properties.demote_partial_level && !perfect {
+                    stats.level = 0;
+                }
+                Some(stats)
+            }
             None => self.cluster_stats_state.finalize(perfect)?,
         };
         let (bloom_filter_index_location, bloom_filter_index_size, ngram_filter_index_size) =
@@ -714,6 +721,9 @@ pub struct FuseBlockWriteOptions {
     /// Writes a column group file, under the column group prefix, instead of a block file.
     column_group_file: bool,
     cluster_stats_override: Option<ClusterStatistics>,
+    /// Reset `cluster_stats_override` of a partial block to level 0 so it remains
+    /// compactable. Recluster preserves the level because it tracks passes over the data.
+    demote_partial_level: bool,
     // Exact PARTITION BY values for the block being written; extracted by the caller
     // before serialization since all rows of one block share one partition.
     partition_stats_override: Option<PartitionStatistics>,
@@ -839,6 +849,7 @@ impl FuseBlockWriteOptions {
             exact_distinct: false,
             column_group_file: false,
             cluster_stats_override: None,
+            demote_partial_level: false,
             partition_stats_override: None,
         }))
     }
@@ -863,6 +874,7 @@ impl FuseBlockWriteOptions {
         serialize_hll: bool,
         column_group_file: bool,
         cluster_stats_override: Option<ClusterStatistics>,
+        demote_partial_level: bool,
         partition_stats_override: Option<PartitionStatistics>,
     ) -> Result<Arc<Self>> {
         let bloom_ndv_columns = bloom_columns_map
@@ -911,6 +923,7 @@ impl FuseBlockWriteOptions {
             exact_distinct: true,
             column_group_file,
             cluster_stats_override,
+            demote_partial_level,
             partition_stats_override,
         }))
     }

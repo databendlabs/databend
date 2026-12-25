@@ -47,6 +47,7 @@ use crate::FuseTable;
 use crate::SegmentLocation;
 use crate::io::SegmentsIO;
 use crate::io::TableFileOwner;
+use crate::operations::TtlDrop;
 use crate::operations::recluster::CandidateScore;
 use crate::operations::recluster::ReclusterCandidateKind;
 use crate::operations::recluster::ReclusterCandidateWindow;
@@ -309,6 +310,7 @@ impl FuseTable {
         mode: ReclusterMode,
         carry: &mut ReclusterFinalCarry,
         claimed_segments: &HashSet<String>,
+        ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Option<(ReclusterParts, Arc<TableSnapshot>)>> {
         let start = Instant::now();
 
@@ -330,7 +332,8 @@ impl FuseTable {
         };
 
         let mut mutator = ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?
-            .with_vector_full_pass(carry.vector_full_pass.clone());
+            .with_vector_full_pass(carry.vector_full_pass.clone())
+            .with_ttl(ttl);
 
         // Carry is tied to the current cluster key because cached block metas
         // may be normalized during candidate probing.
@@ -469,6 +472,7 @@ impl FuseTable {
             let mut compaction_windows = Vec::new();
             // Tracks whether LIMIT has consumed a non-pruned scan range.
             let mut scan_had_compact_segments = false;
+            let mut expired_segments = Vec::new();
 
             if !scan_locations.is_empty() {
                 if recluster_segment_pruner.is_none() {
@@ -496,6 +500,10 @@ impl FuseTable {
                     scan_locations,
                 )
                 .await?;
+                let (probe_segments, expired) = mutator
+                    .split_expired_segments(probe_segments, carry, max_threads)
+                    .await?;
+                expired_segments = expired;
 
                 let pct = if number_segments > 0 {
                     scan_end as f64 * 100.0 / number_segments as f64
@@ -620,7 +628,7 @@ impl FuseTable {
                 }
             }
 
-            let (_, parts) = if pending_windows.is_empty() && compaction_windows.is_empty() {
+            let (_, mut parts) = if pending_windows.is_empty() && compaction_windows.is_empty() {
                 (0, ReclusterParts::default())
             } else {
                 // Step 3: choose task candidates. Reaching the early-accept
@@ -750,6 +758,12 @@ impl FuseTable {
                     .materialize_task_candidates(&live_segments, selected)
                     .await?
             };
+
+            parts.deleted_rows += mutator.drop_expired_segments(
+                expired_segments,
+                &mut parts.removed_segment_indexes,
+                &mut parts.removed_segment_summary,
+            );
 
             // Tasks fit in one segment claim. Repacked windows add segments beyond it, which
             // the caller claims in several claims.

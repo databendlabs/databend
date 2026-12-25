@@ -26,6 +26,7 @@ use databend_common_catalog::plan::gen_mutation_stream_meta;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockEntry;
 use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
@@ -34,6 +35,7 @@ use databend_common_expression::Value;
 use databend_common_expression::types::Bitmap;
 use databend_common_expression::types::BooleanType;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::StringType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::Event;
 use databend_common_pipeline::core::OutputPort;
@@ -88,6 +90,9 @@ pub struct MutationSource {
     /// the partitions are taken from the query context.
     partition_receiver: Option<Receiver<Result<PartInfoPtr>>>,
     filter: Arc<Option<Expr>>,
+    /// The filter reads `_block_name` and `_segment_name` as the two columns following the
+    /// columns of `block_reader`.
+    filter_reads_locations: bool,
     block_reader: Arc<BlockReader>,
     remain_reader: Arc<Option<BlockReader>>,
     operators: Vec<BlockOperator>,
@@ -108,6 +113,7 @@ impl MutationSource {
         action: MutationAction,
         output: Arc<OutputPort>,
         filter: Arc<Option<Expr>>,
+        filter_reads_locations: bool,
         block_reader: Arc<BlockReader>,
         remain_reader: Arc<Option<BlockReader>>,
         operators: Vec<BlockOperator>,
@@ -121,6 +127,7 @@ impl MutationSource {
             ctx: ctx.clone(),
             partition_receiver,
             filter,
+            filter_reads_locations,
             block_reader,
             remain_reader,
             operators,
@@ -215,8 +222,22 @@ impl Processor for MutationSource {
                         &BUILTIN_FUNCTIONS,
                         false,
                     );
-                    let bitmap: Bitmap = executor
-                        .select_to_bitmap(&data_block)
+                    let bitmap = if self.filter_reads_locations {
+                        let Some(index) = &fuse_part.block_meta_index else {
+                            return Err(ErrorCode::Internal("It's a bug. Need block meta index"));
+                        };
+                        let mut filter_block = data_block.clone();
+                        for location in [&index.block_location, &index.segment_location] {
+                            filter_block.add_entry(BlockEntry::new_const_column_arg::<StringType>(
+                                location.clone(),
+                                rows,
+                            ));
+                        }
+                        executor.select_to_bitmap(&filter_block)
+                    } else {
+                        executor.select_to_bitmap(&data_block)
+                    };
+                    let bitmap: Bitmap = bitmap
                         .map_err(|e| e.add_message("eval filter failed:"))?
                         .into();
                     let affect_rows = bitmap.len() - bitmap.null_count();

@@ -15,8 +15,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::Utc;
-use databend_common_base::base::BuildInfoRef;
 use databend_common_base::base::GlobalInstance;
 use databend_common_config::InnerConfig;
 use databend_common_exception::ErrorCode;
@@ -25,15 +23,11 @@ use databend_common_meta_api::CatalogApi;
 use databend_common_meta_app::KeyExistsBuilder;
 use databend_common_meta_app::KeyUnknownBuilder;
 use databend_common_meta_app::app_error::AppError;
-use databend_common_meta_app::schema::CatalogIdIdent;
 use databend_common_meta_app::schema::CatalogInfo;
-use databend_common_meta_app::schema::CatalogMeta;
 use databend_common_meta_app::schema::CatalogNameIdent;
-use databend_common_meta_app::schema::CatalogOption;
 use databend_common_meta_app::schema::CatalogType;
 use databend_common_meta_app::schema::CreateCatalogReq;
 use databend_common_meta_app::schema::DropCatalogReq;
-use databend_common_meta_app::schema::HiveCatalogOption;
 use databend_common_meta_app::schema::ListCatalogReq;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_store::MetaStore;
@@ -52,8 +46,6 @@ pub struct CatalogManager {
 
     /// default_catalog is the DEFAULT catalog.
     pub default_catalog: Arc<dyn Catalog>,
-    /// external catalogs is the external catalogs that configured in config.
-    pub external_catalogs: HashMap<String, Arc<dyn Catalog>>,
 
     /// catalog_creators is the catalog creators that registered.
     pub catalog_creators: HashMap<CatalogType, Arc<dyn CatalogCreator>>,
@@ -73,11 +65,8 @@ impl CatalogManager {
         conf: &InnerConfig,
         default_catalog: Arc<dyn Catalog>,
         catalog_creators: Vec<(CatalogType, Arc<dyn CatalogCreator>)>,
-        version: BuildInfoRef,
     ) -> Result<()> {
-        GlobalInstance::set(
-            Self::try_create(conf, default_catalog, catalog_creators, version).await?,
-        );
+        GlobalInstance::set(Self::try_create(conf, default_catalog, catalog_creators).await?);
 
         Ok(())
     }
@@ -88,7 +77,6 @@ impl CatalogManager {
         conf: &InnerConfig,
         default_catalog: Arc<dyn Catalog>,
         catalog_creators: Vec<(CatalogType, Arc<dyn CatalogCreator>)>,
-        _version: BuildInfoRef,
     ) -> Result<Arc<CatalogManager>> {
         let meta = {
             let provider = Arc::new(MetaStoreProvider::new(conf.meta.to_meta_grpc_client_conf()));
@@ -98,44 +86,11 @@ impl CatalogManager {
             })?
         };
 
-        let tenant = conf.query.tenant_id.clone();
-        let catalog_creators = HashMap::from_iter(catalog_creators.into_iter());
-
-        // init external catalogs.
-        let mut external_catalogs = HashMap::default();
-        for (name, ctl_cfg) in conf.catalogs.iter() {
-            let creator = catalog_creators.get(&CatalogType::Hive).ok_or_else(|| {
-                ErrorCode::BadArguments(format!("unknown catalog type: {:?}", CatalogType::Hive))
-            })?;
-
-            if ctl_cfg.ty.as_str() != "hive" {
-                return Err(ErrorCode::CatalogNotSupported(format!(
-                    "got unsupported catalog type in config: {}",
-                    ctl_cfg.ty
-                )));
-            }
-
-            let hive_ctl_cfg = &ctl_cfg.hive;
-
-            let ctl_info = CatalogInfo {
-                id: CatalogIdIdent::new(&tenant, 0).into(),
-                name_ident: CatalogNameIdent::new(tenant.clone(), name).into(),
-                meta: CatalogMeta {
-                    catalog_option: CatalogOption::Hive(HiveCatalogOption {
-                        address: hive_ctl_cfg.metastore_address.clone(),
-                        storage_params: None,
-                    }),
-                    created_on: Utc::now(),
-                },
-            };
-            let ctl = creator.try_create(Arc::new(ctl_info))?;
-            external_catalogs.insert(name.clone(), ctl);
-        }
+        let catalog_creators = HashMap::from_iter(catalog_creators);
 
         let catalog_manager = Self {
             meta,
             default_catalog,
-            external_catalogs,
             catalog_creators,
             catalog_caches: Default::default(),
         };
@@ -205,9 +160,6 @@ impl CatalogManager {
             return self.get_default_catalog(session_state);
         }
 
-        if let Some(ctl) = self.external_catalogs.get(catalog_name) {
-            return Ok(ctl.clone());
-        }
         let tenant = Tenant::new_or_err(tenant, func_name!())?;
         let ident = CatalogNameIdent::new(tenant, catalog_name);
         // Get catalog from metasrv.
@@ -225,12 +177,6 @@ impl CatalogManager {
         if req.catalog_name() == CATALOG_DEFAULT {
             return Err(ErrorCode::BadArguments(
                 "default catalog cannot be created".to_string(),
-            ));
-        }
-
-        if self.external_catalogs.contains_key(req.catalog_name()) {
-            return Err(ErrorCode::BadArguments(
-                "catalog already exists that cannot be created".to_string(),
             ));
         }
 
@@ -261,12 +207,6 @@ impl CatalogManager {
             ));
         }
 
-        if self.external_catalogs.contains_key(catalog_name) {
-            return Err(ErrorCode::BadArguments(
-                "catalog already exists that cannot be dropped".to_string(),
-            ));
-        }
-
         let dropped = self.meta.drop_catalog(&req.name_ident).await?;
         if dropped.is_none() {
             if req.if_exists {
@@ -286,11 +226,6 @@ impl CatalogManager {
         session_state: SessionState,
     ) -> Result<Vec<Arc<dyn Catalog>>> {
         let mut catalogs = vec![self.get_default_catalog(session_state.clone())?];
-
-        // insert external catalogs.
-        for ctl in self.external_catalogs.values() {
-            catalogs.push(ctl.clone());
-        }
 
         // fetch catalogs from metasrv.
         let infos = self

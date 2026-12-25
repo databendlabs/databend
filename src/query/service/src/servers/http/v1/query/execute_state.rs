@@ -66,7 +66,6 @@ use crate::sessions::TableContextSettings;
 use crate::spillers::LiteSpiller;
 use crate::spillers::SpillerConfig;
 use crate::spillers::SpillerDiskConfig;
-use crate::spillers::SpillerType;
 
 type Sender = SizedChannelSender<LiteSpiller>;
 
@@ -676,13 +675,9 @@ impl ExecuteState {
 
             let location_prefix = ctx.query_id_spill_prefix();
             let config = SpillerConfig {
-                spiller_type: SpillerType::ResultSet,
                 location_prefix,
                 disk_spill,
                 use_parquet: settings.get_spilling_file_format()?.is_parquet(),
-                writer_pool_bytes: settings
-                    .get_spill_writer_memory_pool_size_mb()?
-                    .saturating_mul(1024 * 1024),
             };
             let op = DataOperator::instance().spill_operator();
             Some(LiteSpiller::new(op, config)?)

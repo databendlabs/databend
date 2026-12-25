@@ -29,7 +29,6 @@ use super::utils::get_bit;
 use super::utils::set;
 use super::utils::set_bit;
 use crate::bitmap::utils::merge_reversed;
-use crate::bitmap::utils::set_bit_unchecked;
 use crate::error::Error;
 
 /// A container of booleans. [`MutableBitmap`] is semantically equivalent
@@ -96,11 +95,12 @@ impl MutableBitmap {
         }
     }
 
-    /// Initializes a new [`MutableBitmap`] from a [`Vec<u8>`] and a length.
+    /// Initializes a new [`MutableBitmap`] from a [`Vec<u8>`] and a length, dropping the bytes
+    /// past `length`, since appends start after the last byte.
     /// # Errors
     /// This function errors iff `length > bytes.len() * 8`
     #[inline]
-    pub fn try_new(bytes: Vec<u8>, length: usize) -> Result<Self, Error> {
+    pub fn try_new(mut bytes: Vec<u8>, length: usize) -> Result<Self, Error> {
         if length > bytes.len().saturating_mul(8) {
             return Err(Error::InvalidArgumentError(format!(
                 "The length of the bitmap ({}) must be `<=` to the number of bytes times 8 ({})",
@@ -108,6 +108,7 @@ impl MutableBitmap {
                 bytes.len().saturating_mul(8)
             )));
         }
+        bytes.truncate(length.div_ceil(8));
         Ok(Self {
             length,
             buffer: bytes,
@@ -347,14 +348,6 @@ impl MutableBitmap {
                 .resize((self.length + additional).saturating_add(7) / 8, 0);
             self.length += additional;
         }
-    }
-
-    /// Sets the position `index` to `value`
-    /// # Safety
-    /// Caller must ensure that `index < self.len()`
-    #[inline]
-    pub unsafe fn set_unchecked(&mut self, index: usize, value: bool) {
-        unsafe { set_bit_unchecked(self.buffer.as_mut_slice(), index, value) }
     }
 
     /// Shrinks the capacity of the [`MutableBitmap`] to fit its current length.

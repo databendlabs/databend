@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::Statement;
 use databend_common_ast::ast::TableAlias;
 use databend_common_ast::ast::quote::NamePosition;
 use databend_common_ast::parser::Dialect;
@@ -31,10 +32,13 @@ use databend_common_expression::display::scalar_ref_to_string;
 use databend_common_meta_app::principal::SENSITIVE_SYSTEM_RESOURCE;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_script::Client;
+use databend_common_script::ScriptVarValue;
 use databend_common_script::ir::ColumnAccess;
+use databend_common_sql::DefinitionScope;
 use databend_common_sql::Metadata;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::Planner;
+use databend_common_sql::ScriptVarRef;
 use databend_common_version::BUILD_INFO;
 use futures_util::TryStreamExt;
 use itertools::Itertools;
@@ -127,6 +131,10 @@ pub struct QueryResult {
 
 pub struct ScriptClient {
     pub(crate) ctx: Arc<QueryContext>,
+    // A task has no outer query in the query history, so each statement is logged as one.
+    pub(crate) log_statements: bool,
+    /// The dialect the script was parsed in.
+    pub(crate) dialect: Dialect,
 }
 
 impl ScriptClient {
@@ -165,7 +173,11 @@ impl Client for ScriptClient {
     type Var = Scalar;
     type Set = QueryResult;
 
-    async fn query(&self, query: &str) -> databend_common_exception::Result<Self::Set> {
+    async fn query(
+        &self,
+        stmt: &Statement,
+        names: Vec<ScriptVarValue>,
+    ) -> databend_common_exception::Result<Self::Set> {
         // Note: we can't use `QueryContext::create_from`, which does not create a new query.
         // It clones the outer QueryContext and, crucially, shares the same QueryContextShared that the HTTP query engine is already using for the top‑level EXECUTE IMMEDIATE. That shared state contains the running executor and the HTTP PageManager (see HttpQuery::try_create and ExecuteState::pull_and_send). When the RETURN TABLE sub‑query is executed with that shared context, its batches are published straight into the HTTP response queue as if they were the final query result. The HTTP handler drains those pages immediately, so by the time the script engine tries to build the ReturnValue::Set, blocks is empty and the returned table has zero rows. Running the same SELECT outside of the script still works because that query isn’t executed inside an already running HTTP context.
         // Each script statement is a new query, but must plan against the parent's cluster.
@@ -181,22 +193,47 @@ impl Client for ScriptClient {
         }
 
         let mut planner = Planner::new(ctx.clone());
-        let extras = planner.parse_sql(query)?;
+        let query = stmt.to_string();
+        // Only bare-name references need the AST; other statements are reparsed in the current
+        // dialect, which a statement before them may have changed.
+        let extras = if names.is_empty() {
+            planner.parse_sql(&query)?
+        } else if ctx.get_settings().get_sql_dialect()? == self.dialect {
+            let names = names
+                .into_iter()
+                .map(|name| ScriptVarRef {
+                    table: name.table,
+                    column: name.column,
+                    value: name.value,
+                })
+                .collect();
+            planner = planner.with_definition_scope(DefinitionScope::script(names));
+            planner.prepare_stmt(stmt.clone())?
+        } else {
+            let name = &names[0];
+            let name = match &name.table {
+                Some(table) => format!("{table}.{}", name.column),
+                None => name.column.clone(),
+            };
+            return Err(ErrorCode::ScriptSemanticError(format!(
+                "`{name}` cannot be read by its bare name after `sql_dialect` changes; use a `:var` reference"
+            )));
+        };
         auto_commit_if_not_allowed_in_transaction(ctx.clone(), &extras.statement).await?;
         let plan = planner.plan_stmt(&extras.statement, false).await?;
         if lineage_enabled() {
             // The statement's lineage reports its own hash, as a top-level query does.
-            attach_query_hash(&ctx, &mut Some(extras.statement), query)?;
+            attach_query_hash(&ctx, &mut Some(extras.statement), &query)?;
         }
 
         let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
         // Each script statement is a query of its own, so it emits its own lineage.
-        let stream = interpreter
-            .execute_with_hooks(
-                ctx.clone(),
-                QueryFinishHooks::nested_with_hooks().with_lineage(),
-            )
-            .await?;
+        let hooks = if self.log_statements {
+            QueryFinishHooks::top_level()
+        } else {
+            QueryFinishHooks::nested_with_hooks().with_lineage()
+        };
+        let stream = interpreter.execute_with_hooks(ctx.clone(), hooks).await?;
         let blocks = stream.try_collect::<Vec<_>>().await?;
         let mut schema = plan.schema();
         if let Some(real_schema) = interpreter.get_dynamic_schema().await {

@@ -30,7 +30,6 @@ use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::query_kind::QueryKind;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReport;
@@ -46,7 +45,6 @@ use databend_common_catalog::table_function::TableFunction;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_io::prelude::InputFormatSettings;
@@ -61,8 +59,6 @@ use databend_common_meta_app::schema::CommitTableMetaReply;
 use databend_common_meta_app::schema::CommitTableMetaReq;
 use databend_common_meta_app::schema::CreateDatabaseReply;
 use databend_common_meta_app::schema::CreateDatabaseReq;
-use databend_common_meta_app::schema::CreateDictionaryReply;
-use databend_common_meta_app::schema::CreateDictionaryReq;
 use databend_common_meta_app::schema::CreateLockRevReply;
 use databend_common_meta_app::schema::CreateLockRevReq;
 use databend_common_meta_app::schema::CreateSequenceReply;
@@ -71,7 +67,6 @@ use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::CreateTableReply;
 use databend_common_meta_app::schema::CreateTableReq;
 use databend_common_meta_app::schema::DeleteLockRevReq;
-use databend_common_meta_app::schema::DictionaryMeta;
 use databend_common_meta_app::schema::DropDatabaseReply;
 use databend_common_meta_app::schema::DropDatabaseReq;
 use databend_common_meta_app::schema::DropSequenceReply;
@@ -82,14 +77,12 @@ use databend_common_meta_app::schema::DropTableReply;
 use databend_common_meta_app::schema::ExtendLockRevReq;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReply;
 use databend_common_meta_app::schema::GetAutoIncrementNextValueReq;
-use databend_common_meta_app::schema::GetDictionaryReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReply;
 use databend_common_meta_app::schema::GetSequenceNextValueReq;
 use databend_common_meta_app::schema::GetSequenceReply;
 use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::GetTableCopiedFileReply;
 use databend_common_meta_app::schema::GetTableCopiedFileReq;
-use databend_common_meta_app::schema::ListDictionaryReq;
 use databend_common_meta_app::schema::ListLockRevReq;
 use databend_common_meta_app::schema::ListLocksReq;
 use databend_common_meta_app::schema::ListSequencesReply;
@@ -99,7 +92,6 @@ use databend_common_meta_app::schema::LockMeta;
 use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::RenameDatabaseReply;
 use databend_common_meta_app::schema::RenameDatabaseReq;
-use databend_common_meta_app::schema::RenameDictionaryReq;
 use databend_common_meta_app::schema::RenameTableReply;
 use databend_common_meta_app::schema::RenameTableReq;
 use databend_common_meta_app::schema::SetTableColumnMaskPolicyReply;
@@ -120,7 +112,6 @@ use databend_common_meta_app::schema::UpdateMultiTableMetaResult;
 use databend_common_meta_app::schema::UpsertTableOptionReply;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
-use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_pipeline::core::LockGuard;
 use databend_common_pipeline::core::PlanProfile;
@@ -146,7 +137,6 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
 use futures::TryStreamExt;
-use walkdir::WalkDir;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fuse_occ_retry() -> anyhow::Result<()> {
@@ -306,17 +296,18 @@ async fn test_commit_to_meta_server() -> anyhow::Result<()> {
 
             let operator = fuse_table.get_operator();
             let table_data_prefix = fuse_table.meta_location_generator().prefix();
-            let storage_meta_data = operator.info();
-            let storage_prefix = storage_meta_data.root();
 
             let mut ss_count = 0;
             // check snapshot dir
-            for entry in WalkDir::new(format!(
-                "{}/{}/{}",
-                storage_prefix, table_data_prefix, FUSE_TBL_SNAPSHOT_PREFIX
-            )) {
-                let entry = entry.unwrap();
-                if entry.file_type().is_file() {
+            let mut lister = operator
+                .lister_with(&format!(
+                    "{}/{}/",
+                    table_data_prefix, FUSE_TBL_SNAPSHOT_PREFIX
+                ))
+                .recursive(true)
+                .await?;
+            while let Some(entry) = lister.try_next().await? {
+                if entry.metadata().is_file() {
                     ss_count += 1;
                 }
             }
@@ -881,21 +872,6 @@ impl TableContextRuntimeFilter for CtxDelegation {
         HashMap::new()
     }
 
-    fn get_bloom_runtime_filter_with_id(
-        &self,
-        _id: usize,
-    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
-        todo!()
-    }
-
-    fn get_inlist_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        todo!()
-    }
-
-    fn get_min_max_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        todo!()
-    }
-
     fn has_bloom_runtime_filters(&self, _id: usize) -> bool {
         todo!()
     }
@@ -1207,35 +1183,6 @@ impl Catalog for FakedCatalog {
                 .retryable_update_multi_table_meta(tenant, req)
                 .await
         }
-    }
-
-    async fn create_dictionary(&self, _req: CreateDictionaryReq) -> Result<CreateDictionaryReply> {
-        todo!()
-    }
-
-    async fn drop_dictionary(
-        &self,
-        _dict_ident: DictionaryNameIdent,
-    ) -> Result<Option<SeqV<DictionaryMeta>>> {
-        todo!()
-    }
-
-    async fn get_dictionary(
-        &self,
-        _req: DictionaryNameIdent,
-    ) -> Result<Option<GetDictionaryReply>> {
-        todo!()
-    }
-
-    async fn list_dictionaries(
-        &self,
-        _req: ListDictionaryReq,
-    ) -> Result<Vec<(String, DictionaryMeta)>> {
-        todo!()
-    }
-
-    async fn rename_dictionary(&self, _req: RenameDictionaryReq) -> Result<()> {
-        todo!()
     }
 
     async fn get_autoincrement_next_value(

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +34,7 @@ use databend_common_meta_app::schema::TableNameIdent;
 use databend_common_meta_app::schema::UpdateTableMetaReq;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_sql::plans::VacuumTablesPlan;
+use databend_common_storage::DataOperator;
 use databend_common_storage::FaultInjection;
 use databend_common_storage::FaultKind;
 use databend_common_storage::FaultOp;
@@ -71,45 +71,45 @@ use futures::TryStreamExt;
 
 async fn table_storage_files(
     ctx: &QueryContext,
-    storage_root: &str,
     db_name: &str,
     table_name: &str,
-) -> Result<Vec<std::path::PathBuf>> {
+) -> Result<Vec<String>> {
     let tenant = ctx.get_tenant();
     let catalog = ctx.get_default_catalog()?;
     let table = catalog.get_table(&tenant, db_name, table_name).await?;
     let database = catalog.get_database(&tenant, db_name).await?;
-    let table_path = Path::new(storage_root)
-        .join(database.get_db_info().database_id.db_id.to_string())
-        .join(table.get_id().to_string());
+    let table_path = format!(
+        "{}/{}/",
+        database.get_db_info().database_id.db_id,
+        table.get_id()
+    );
 
-    Ok(walkdir::WalkDir::new(table_path)
-        .into_iter()
-        .map(|entry| entry.unwrap())
-        .filter(|entry| entry.file_type().is_file())
-        .map(|entry| entry.into_path())
-        .collect())
+    let operator = DataOperator::instance().operator();
+    let mut lister = operator.lister_with(&table_path).recursive(true).await?;
+    let mut files = Vec::new();
+    while let Some(entry) = lister.try_next().await? {
+        if entry.metadata().is_file() {
+            files.push(entry.path().to_string());
+        }
+    }
+    Ok(files)
 }
 
 async fn assert_only_current_snapshot_files(
     ctx: &QueryContext,
-    storage_root: &str,
     db_name: &str,
     table_name: &str,
 ) -> Result<()> {
-    let files = table_storage_files(ctx, storage_root, db_name, table_name).await?;
+    let files = table_storage_files(ctx, db_name, table_name).await?;
 
     // Vacuum keeps the current snapshot and its location hint.
     assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|path| path.contains("/_ss/")));
     assert!(
         files
             .iter()
-            .any(|path| path.to_string_lossy().contains("/_ss/"))
+            .any(|path| path.contains("last_snapshot_location_hint_v2"))
     );
-    assert!(files.iter().any(|path| {
-        path.to_string_lossy()
-            .contains("last_snapshot_location_hint_v2")
-    }));
     Ok(())
 }
 
@@ -228,18 +228,12 @@ async fn test_vacuum_table_command() -> anyhow::Result<()> {
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
-    assert!(
-        table_storage_files(&ctx, storage_root, database, table)
-            .await?
-            .len()
-            > 2
-    );
+    assert!(table_storage_files(&ctx, database, table).await?.len() > 2);
 
     fixture
         .execute_command(&format!("vacuum table {database}.{table}"))
         .await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, database, table).await?;
+    assert_only_current_snapshot_files(&ctx, database, table).await?;
 
     Ok(())
 }
@@ -341,8 +335,7 @@ async fn test_vacuum_table_reports_a_failed_delete() -> anyhow::Result<()> {
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
-    let files_before = table_storage_files(&ctx, storage_root, database, table).await?;
+    let files_before = table_storage_files(&ctx, database, table).await?;
 
     // Scope the fault to this table so other tests in the process are unaffected.
     let tenant = ctx.get_tenant();
@@ -368,17 +361,15 @@ async fn test_vacuum_table_reports_a_failed_delete() -> anyhow::Result<()> {
     assert_ne!(err.code(), ErrorCode::UNWIND_ERROR, "must not panic: {err}");
 
     // The segments it could not delete are still there, and a later vacuum finishes the job.
-    let files_after = table_storage_files(&ctx, storage_root, database, table).await?;
+    let files_after = table_storage_files(&ctx, database, table).await?;
     assert!(
-        files_after
-            .iter()
-            .any(|f| f.to_string_lossy().contains("_sg/")),
+        files_after.iter().any(|f| f.contains("_sg/")),
         "a failed delete must leave the object in place: before {files_before:?}, after {files_after:?}"
     );
     fixture
         .execute_command(&format!("vacuum table {database}.{table}"))
         .await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, database, table).await?;
+    assert_only_current_snapshot_files(&ctx, database, table).await?;
 
     Ok(())
 }
@@ -403,18 +394,12 @@ async fn test_optimize_table_purge_uses_vacuum2() -> anyhow::Result<()> {
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
-    assert!(
-        table_storage_files(&ctx, storage_root, database, table)
-            .await?
-            .len()
-            > 2
-    );
+    assert!(table_storage_files(&ctx, database, table).await?.len() > 2);
 
     fixture
         .execute_command(&format!("optimize table {database}.{table} purge"))
         .await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, database, table).await?;
+    assert_only_current_snapshot_files(&ctx, database, table).await?;
 
     Ok(())
 }
@@ -448,33 +433,17 @@ async fn test_vacuum_tables_commands() -> anyhow::Result<()> {
         fixture.execute_command(statement).await?;
     }
 
-    let storage_root = fixture.storage_root();
-    assert!(
-        table_storage_files(&ctx, storage_root, "db1", "t1")
-            .await?
-            .len()
-            > 2
-    );
-    assert!(
-        table_storage_files(&ctx, storage_root, "default", "t1")
-            .await?
-            .len()
-            > 2
-    );
+    assert!(table_storage_files(&ctx, "db1", "t1").await?.len() > 2);
+    assert!(table_storage_files(&ctx, "default", "t1").await?.len() > 2);
 
     // A scoped command vacuums only the selected database and skips non-Fuse tables.
     fixture.execute_command("vacuum tables from db1").await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, "db1", "t1").await?;
-    assert!(
-        table_storage_files(&ctx, storage_root, "default", "t1")
-            .await?
-            .len()
-            > 2
-    );
+    assert_only_current_snapshot_files(&ctx, "db1", "t1").await?;
+    assert!(table_storage_files(&ctx, "default", "t1").await?.len() > 2);
 
     // The unscoped command processes all non-system databases.
     fixture.execute_command("vacuum tables").await?;
-    assert_only_current_snapshot_files(&ctx, storage_root, "default", "t1").await?;
+    assert_only_current_snapshot_files(&ctx, "default", "t1").await?;
 
     Ok(())
 }
@@ -501,14 +470,8 @@ async fn test_vacuum_tables_propagates_query_abort() -> anyhow::Result<()> {
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
     for table in ["t1", "t2"] {
-        assert!(
-            table_storage_files(&ctx, storage_root, database, table)
-                .await?
-                .len()
-                > 2
-        );
+        assert!(table_storage_files(&ctx, database, table).await?.len() > 2);
     }
 
     ctx.get_current_session()
@@ -526,10 +489,7 @@ async fn test_vacuum_tables_propagates_query_abort() -> anyhow::Result<()> {
     }
     for table in ["t1", "t2"] {
         assert!(
-            table_storage_files(&ctx, storage_root, database, table)
-                .await?
-                .len()
-                > 2,
+            table_storage_files(&ctx, database, table).await?.len() > 2,
             "batch vacuum must stop without processing remaining tables after cancellation"
         );
     }
@@ -628,11 +588,10 @@ async fn test_vacuum_table_keeps_referenced_segment_zone_map() -> anyhow::Result
     }
 
     let ctx = fixture.new_query_ctx().await?;
-    let storage_root = fixture.storage_root();
-    let segment_zone_map_files = |files: Vec<std::path::PathBuf>| {
+    let segment_zone_map_files = |files: Vec<String>| {
         files
             .into_iter()
-            .filter(|path| path.to_string_lossy().contains("/_zm/"))
+            .filter(|path| path.contains("/_zm/"))
             .collect::<Vec<_>>()
     };
     let current_zone_map = || async {
@@ -648,7 +607,7 @@ async fn test_vacuum_table_keeps_referenced_segment_zone_map() -> anyhow::Result
     };
 
     // One zone map per recluster round.
-    let files = table_storage_files(&ctx, storage_root, database, table).await?;
+    let files = table_storage_files(&ctx, database, table).await?;
     assert_eq!(segment_zone_map_files(files).len(), 3);
     let head_zone_map = current_zone_map()
         .await?
@@ -658,14 +617,9 @@ async fn test_vacuum_table_keeps_referenced_segment_zone_map() -> anyhow::Result
         .execute_command(&format!("vacuum table {database}.{table}"))
         .await?;
     // The head's and the tagged snapshot's zone maps survive.
-    let files =
-        segment_zone_map_files(table_storage_files(&ctx, storage_root, database, table).await?);
+    let files = segment_zone_map_files(table_storage_files(&ctx, database, table).await?);
     assert_eq!(files.len(), 2);
-    assert!(
-        files
-            .iter()
-            .any(|path| path.to_string_lossy().ends_with(&head_zone_map))
-    );
+    assert!(files.iter().any(|path| path.ends_with(&head_zone_map)));
     assert_eq!(
         current_zone_map().await?.as_deref(),
         Some(head_zone_map.as_str())
@@ -696,7 +650,7 @@ async fn test_vacuum_table_keeps_referenced_segment_zone_map() -> anyhow::Result
         fixture.execute_command(&statement).await?;
     }
     assert_eq!(current_zone_map().await?, None);
-    let files = table_storage_files(&ctx, storage_root, database, table).await?;
+    let files = table_storage_files(&ctx, database, table).await?;
     assert!(segment_zone_map_files(files).is_empty());
 
     Ok(())
@@ -755,7 +709,7 @@ async fn test_vacuum_all_command() -> anyhow::Result<()> {
         .await?;
     fixture.execute_command("vacuum all").await?;
 
-    assert_only_current_snapshot_files(&ctx, fixture.storage_root(), database, "active").await?;
+    assert_only_current_snapshot_files(&ctx, database, "active").await?;
     assert!(
         dropped_operator
             .list_with(&dropped_prefix)
@@ -1256,7 +1210,7 @@ async fn test_vacuum2_rejects_published_clone_non_local_head() -> anyhow::Result
     let observed_lvts = catalog.mget_table_lvts(&tenant, &ids).await?;
     let mut files = Vec::new();
     for name in ["source", "owner", "leaf"] {
-        files.extend(table_storage_files(&ctx, fixture.storage_root(), &db, name).await?);
+        files.extend(table_storage_files(&ctx, &db, name).await?);
     }
     let operator = FuseTable::try_from_table(source.as_ref())?.get_operator();
     assert!(operator.exists(&source_location).await?);
@@ -1306,8 +1260,9 @@ async fn test_vacuum2_rejects_published_clone_non_local_head() -> anyhow::Result
         }
         // Even a missing non-local head must fail before object IO, LVT publication or sweep.
         assert_eq!(catalog.mget_table_lvts(&tenant, &ids).await?, observed_lvts);
+        let operator = DataOperator::instance().operator();
         for path in &files {
-            assert!(path.exists(), "VACUUM removed {}", path.display());
+            assert!(operator.exists(path).await?, "VACUUM removed {path}");
         }
     }
     Ok(())
@@ -2026,13 +1981,12 @@ async fn assert_vacuum2_keeps_column_group_files(dual_write: bool) -> anyhow::Re
     assert_eq!(bloom_files.len(), 2);
 
     let file_name = |path: &str| path.rsplit('/').next().unwrap().to_string();
-    let files = table_storage_files(&ctx, fixture.storage_root(), &db_name, tbl_name).await?;
+    let files = table_storage_files(&ctx, &db_name, tbl_name).await?;
     let stored = |dir: &str| {
         files
             .iter()
-            .map(|path| path.to_string_lossy().to_string())
             .filter(|path| path.contains(dir))
-            .map(|path| file_name(&path))
+            .map(|path| file_name(path))
             .collect::<HashSet<_>>()
     };
     let names = |paths: &HashSet<String>| {

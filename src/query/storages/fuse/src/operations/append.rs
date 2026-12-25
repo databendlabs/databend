@@ -45,9 +45,11 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::FuseTable;
 use crate::io::FuseBlockWriteOptions;
+use crate::operations::CompactIndexMerger;
 use crate::operations::SharedVectorLayout;
 use crate::operations::TransformBlockBuilder;
 use crate::operations::TransformBlockWriter;
+use crate::operations::TransformCompactAssembly;
 use crate::operations::TransformPartitionBy;
 use crate::operations::TransformSerializeBlock;
 use crate::operations::TransformVectorCluster;
@@ -148,7 +150,13 @@ impl FuseTable {
         block_thresholds: BlockThresholds,
         modified_schema: Option<Arc<DataSchema>>,
     ) -> Result<ClusterStatsGenerator> {
-        self.cluster_gen_for_append_impl(ctx, pipeline, block_thresholds, modified_schema, false)
+        self.cluster_gen_for_append_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            modified_schema,
+            ClusterGenTarget::Append,
+        )
     }
 
     pub fn cluster_gen_for_update(
@@ -158,7 +166,32 @@ impl FuseTable {
         block_thresholds: BlockThresholds,
         modified_schema: Option<Arc<DataSchema>>,
     ) -> Result<ClusterStatsGenerator> {
-        self.cluster_gen_for_append_impl(ctx, pipeline, block_thresholds, modified_schema, true)
+        self.cluster_gen_for_append_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            modified_schema,
+            ClusterGenTarget::Update,
+        )
+    }
+
+    /// The layout of compaction output, ending with [`TransformCompactAssembly`], which
+    /// puts the rows of each task in layout order and cuts them into the blocks the task
+    /// writes. A task holds one partition, so no partition split is needed.
+    pub fn cluster_gen_for_compact(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        pipeline: &mut Pipeline,
+        block_thresholds: BlockThresholds,
+        index_merger: Option<Arc<CompactIndexMerger>>,
+    ) -> Result<ClusterStatsGenerator> {
+        self.cluster_gen_for_append_impl(
+            ctx,
+            pipeline,
+            block_thresholds,
+            None,
+            ClusterGenTarget::Compact(index_merger),
+        )
     }
 
     fn cluster_gen_for_append_impl(
@@ -167,7 +200,7 @@ impl FuseTable {
         pipeline: &mut Pipeline,
         block_thresholds: BlockThresholds,
         modified_schema: Option<Arc<DataSchema>>,
-        rewrite_replaced_block: bool,
+        target: ClusterGenTarget,
     ) -> Result<ClusterStatsGenerator> {
         let input_schema = modified_schema.unwrap_or_else(|| {
             DataSchema::from(&self.schema_with_stream().remove_virtual_computed_fields()).into()
@@ -190,7 +223,7 @@ impl FuseTable {
         }
 
         let partition_key_indices: Arc<[_]> = cluster_stats_gen.partition_key_index.clone().into();
-        if !rewrite_replaced_block && !partition_key_indices.is_empty() {
+        if matches!(target, ClusterGenTarget::Append) && !partition_key_indices.is_empty() {
             pipeline.add_accumulating_transformer({
                 let partition_key_indices = partition_key_indices.clone();
                 move || TransformPartitionBy::new(partition_key_indices.clone())
@@ -209,12 +242,24 @@ impl FuseTable {
         }
 
         let sort_desc: Arc<[_]> = cluster_stats_gen.sort_descs().into();
+        if let ClusterGenTarget::Compact(index_merger) = target {
+            let extra_key_num = cluster_stats_gen.extra_key_num;
+            pipeline.add_accumulating_transformer(move || {
+                TransformCompactAssembly::new(
+                    sort_desc.clone(),
+                    block_thresholds,
+                    extra_key_num,
+                    index_merger.clone(),
+                )
+            });
+            return Ok(cluster_stats_gen);
+        }
         if !sort_desc.is_empty() {
             pipeline.add_transformer(move || {
                 TransformSortPartial::new(LimitType::None, sort_desc.clone())
             });
         }
-        if rewrite_replaced_block && !partition_key_indices.is_empty() {
+        if matches!(target, ClusterGenTarget::Update) && !partition_key_indices.is_empty() {
             pipeline.add_accumulating_transformer(move || {
                 TransformPartitionBy::new_for_update(partition_key_indices.clone())
             });
@@ -399,4 +444,16 @@ impl FuseTable {
     pub fn get_option<T: FromStr>(&self, opt_key: &str, default: T) -> T {
         self.table_info.get_option(opt_key, default)
     }
+}
+
+/// What a write with the table layout rewrites, which decides how its rows are split and
+/// sorted after the layout keys are evaluated.
+enum ClusterGenTarget {
+    /// New rows: split by partition, then each block sorted.
+    Append,
+    /// Rows written again in place of a block: each block sorted, then split by partition.
+    Update,
+    /// The rows of a compaction task, of one partition: assembled and cut by
+    /// [`TransformCompactAssembly`].
+    Compact(Option<Arc<CompactIndexMerger>>),
 }

@@ -34,7 +34,6 @@ use databend_common_pipeline::core::InputPort;
 use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::PipeItem;
-use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
@@ -45,7 +44,6 @@ use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::plans::Join;
 use databend_common_sql::plans::JoinKeyType;
 use databend_common_sql::plans::JoinType;
-use tokio::sync::Barrier;
 
 use super::PhysicalPlanCast;
 use super::runtime_filter::PhysicalRuntimeFilters;
@@ -60,16 +58,11 @@ use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::physical_plans::runtime_filter::build_runtime_filter;
 use crate::pipelines::HashJoinStateRef;
 use crate::pipelines::PipelineBuilder;
-use crate::pipelines::processors::HashJoinBuildState;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::HashJoinState;
 use crate::pipelines::processors::transforms::BroadcastRightSyncDesc;
 use crate::pipelines::processors::transforms::HashJoinFactory;
-use crate::pipelines::processors::transforms::HashJoinProbeState;
 use crate::pipelines::processors::transforms::RuntimeFiltersDesc;
 use crate::pipelines::processors::transforms::TransformHashJoin;
-use crate::pipelines::processors::transforms::TransformHashJoinBuild;
-use crate::pipelines::processors::transforms::TransformHashJoinProbe;
 use crate::pipelines::processors::transforms::probes_all_pairs;
 use crate::sessions::QueryContext;
 
@@ -113,7 +106,7 @@ pub struct HashJoin {
     pub non_equi_conditions: Vec<RemoteExpr>,
     pub join_type: JoinType,
     pub marker_index: Option<Symbol>,
-    pub from_correlated_subquery: bool,
+    pub mark_nulls_from_key: bool,
     // Use the column of probe side to construct build side column.
     // (probe index, (is probe column nullable, is build column nullable))
     pub probe_to_build: Vec<(usize, (bool, bool))>,
@@ -153,7 +146,7 @@ impl HashJoin {
             non_equi_conditions: self.non_equi_conditions.clone(),
             join_type: self.join_type,
             marker_index: self.marker_index,
-            from_correlated_subquery: self.from_correlated_subquery,
+            mark_nulls_from_key: self.mark_nulls_from_key,
             probe_to_build: self.probe_to_build.clone(),
             output_schema: self.output_schema.clone(),
             stat_info: self.stat_info.clone(),
@@ -271,162 +264,6 @@ impl IPhysicalPlan for HashJoin {
         }
 
         let desc = Arc::new(HashJoinDesc::create(self)?);
-        let experimental_new_join = builder.settings.get_enable_experimental_new_join()?;
-
-        // Joins without anything to hash stream all pairs on this executor.
-        if !desc.probes_all_pairs()
-            && matches!(
-                self.join_type,
-                JoinType::Inner
-                    | JoinType::Left
-                    | JoinType::LeftSingle
-                    | JoinType::LeftSemi
-                    | JoinType::LeftAnti
-                    | JoinType::Right
-                    | JoinType::RightSingle
-                    | JoinType::RightSemi
-                    | JoinType::RightAnti
-                    | JoinType::Full
-            )
-            && experimental_new_join
-        {
-            return self.build_new_join_pipeline(builder, desc);
-        }
-
-        if self.broadcast_right_sync_id.is_some() {
-            return Err(ErrorCode::Internal(
-                "Broadcast RIGHT join requires experimental new hash join pipeline",
-            ));
-        }
-
-        // Create the join state with optimization flags
-        let state = self.build_state(builder)?;
-
-        if let Some((build_cache_index, _)) = &self.build_side_cache_info {
-            builder.hash_join_states.insert(
-                *build_cache_index,
-                HashJoinStateRef::OldHashJoinState(state.clone()),
-            );
-        }
-
-        // Build both phases of the Hash Join
-        self.build_right(builder, state.clone())?;
-        self.build_left(builder, state)?;
-
-        // In the case of spilling, we need to share state among multiple threads
-        // Quickly fetch all data from this round to quickly start the next round
-        builder
-            .main_pipeline
-            .resize(builder.main_pipeline.output_len(), true)
-    }
-}
-
-impl HashJoin {
-    /// When the probe streams all pairs, a side without required columns
-    /// contributes only its row count, which the build side keeps without
-    /// retaining or spilling any block. Build it from that side. The
-    /// zero-column side occupies no projected positions, so join conditions
-    /// and the output keep the same column offsets.
-    fn build_zero_column_side(&mut self) {
-        // Build-side caches consume the build state of the side the planner chose.
-        if !probes_all_pairs(
-            self.join_type,
-            !self.build_keys.is_empty(),
-            self.single_to_inner,
-        ) || !self.probe_projections.is_empty()
-            || self.build_projections.is_empty()
-            || self.build_side_cache_info.is_some()
-        {
-            return;
-        }
-        debug_assert!(self.build_keys.is_empty() && self.probe_to_build.is_empty());
-        std::mem::swap(&mut self.probe, &mut self.build);
-        std::mem::swap(&mut self.probe_projections, &mut self.build_projections);
-    }
-
-    fn build_state(&self, builder: &mut PipelineBuilder) -> Result<Arc<HashJoinState>> {
-        HashJoinState::try_create(
-            builder.ctx.clone(),
-            self.build.output_schema()?,
-            &self.build_projections,
-            HashJoinDesc::create(self)?,
-            &self.probe_to_build,
-            self.build_side_cache_info.clone(),
-        )
-    }
-
-    fn build_left(&self, builder: &mut PipelineBuilder, state: Arc<HashJoinState>) -> Result<()> {
-        self.probe.build_pipeline(builder)?;
-
-        let max_block_size = builder.settings.get_max_block_size()? as usize;
-        let barrier = Barrier::new(builder.main_pipeline.output_len());
-        let probe_state = Arc::new(HashJoinProbeState::create(
-            builder.ctx.clone(),
-            builder.func_ctx.clone(),
-            state,
-            &self.probe_projections,
-            &self.build_projections,
-            &self.probe_keys,
-            self.probe.output_schema()?,
-            &self.join_type,
-            builder.main_pipeline.output_len(),
-            barrier,
-        )?);
-
-        builder.main_pipeline.add_transform(|input, output| {
-            Ok(ProcessorPtr::create(TransformHashJoinProbe::create(
-                input,
-                output,
-                self.projections.clone(),
-                probe_state.clone(),
-                max_block_size,
-                builder.func_ctx.clone(),
-                &self.join_type,
-                !self.non_equi_conditions.is_empty(),
-            )?))
-        })?;
-
-        Ok(())
-    }
-
-    fn build_right(&self, builder: &mut PipelineBuilder, state: Arc<HashJoinState>) -> Result<()> {
-        let right_builder = builder.create_sub_pipeline_builder();
-        let mut build_res = right_builder.finalize(&self.build)?;
-
-        assert!(build_res.main_pipeline.is_pulling_pipeline()?);
-        let output_len = build_res.main_pipeline.output_len();
-        let build_state = HashJoinBuildState::try_create(
-            builder.ctx.clone(),
-            builder.func_ctx.clone(),
-            &self.build_keys,
-            &self.build_projections,
-            state,
-            output_len,
-            self.broadcast_id,
-        )?;
-        build_state.add_runtime_filter_ready()?;
-
-        let create_sink_processor = |input| {
-            Ok(ProcessorPtr::create(TransformHashJoinBuild::try_create(
-                input,
-                build_state.clone(),
-            )?))
-        };
-
-        build_res.main_pipeline.add_sink(create_sink_processor)?;
-
-        builder
-            .pipelines
-            .push(build_res.main_pipeline.finalize(None));
-        builder.pipelines.extend(build_res.sources_pipelines);
-        Ok(())
-    }
-
-    fn build_new_join_pipeline(
-        &self,
-        builder: &mut PipelineBuilder,
-        desc: Arc<HashJoinDesc>,
-    ) -> Result<()> {
         let factory = self.join_factory(builder, desc.clone())?;
 
         // States shared by all join processors at spill level 0.
@@ -434,14 +271,18 @@ impl HashJoin {
 
         // We must build the runtime filter before constructing the child nodes,
         // as we will inject some runtime filter information into the context for the child nodes to use.
-        let rf_desc = RuntimeFiltersDesc::create(&builder.ctx, self, desc, level_states.clone())?;
+        let rf_desc =
+            RuntimeFiltersDesc::create(&builder.ctx, self, desc.clone(), level_states.clone())?;
 
         // After common subexpression elimination is completed, we can delete this type of code.
         if let Some((build_cache_index, column_map)) = &self.build_side_cache_info {
-            builder.hash_join_states.insert(
-                *build_cache_index,
-                HashJoinStateRef::NewHashJoinState(level_states.basic.clone(), column_map.clone()),
-            );
+            builder
+                .hash_join_states
+                .insert(*build_cache_index, HashJoinStateRef {
+                    states: level_states.clone(),
+                    desc: desc.clone(),
+                    column_map: column_map.clone(),
+                });
         }
 
         let mut sub_query_ctx = QueryContext::create_from(&builder.ctx);
@@ -512,6 +353,30 @@ impl HashJoin {
         builder
             .main_pipeline
             .resize(builder.main_pipeline.output_len(), true)
+    }
+}
+
+impl HashJoin {
+    /// When the probe streams all pairs, a side without required columns
+    /// contributes only its row count, which the build side keeps without
+    /// retaining or spilling any block. Build it from that side. The
+    /// zero-column side occupies no projected positions, so join conditions
+    /// and the output keep the same column offsets.
+    fn build_zero_column_side(&mut self) {
+        // Build-side caches consume the build state of the side the planner chose.
+        if !probes_all_pairs(
+            self.join_type,
+            !self.build_keys.is_empty(),
+            self.single_to_inner,
+        ) || !self.probe_projections.is_empty()
+            || self.build_projections.is_empty()
+            || self.build_side_cache_info.is_some()
+        {
+            return;
+        }
+        debug_assert!(self.build_keys.is_empty() && self.probe_to_build.is_empty());
+        std::mem::swap(&mut self.probe, &mut self.build);
+        std::mem::swap(&mut self.probe_projections, &mut self.build_projections);
     }
 
     fn join_factory(
@@ -1190,7 +1055,7 @@ impl PhysicalPlanBuilder {
             non_equi_conditions,
             marker_index: join.marker_index,
             meta: PhysicalPlanMeta::new("HashJoin"),
-            from_correlated_subquery: join.from_correlated_subquery,
+            mark_nulls_from_key: join.mark_nulls_from_key,
             probe_to_build,
             output_schema,
             stat_info: Some(stat_info),
@@ -1245,7 +1110,7 @@ mod tests {
             non_equi_conditions: vec![],
             join_type: JoinType::Cross,
             marker_index: None,
-            from_correlated_subquery: false,
+            mark_nulls_from_key: false,
             probe_to_build: vec![],
             output_schema: DataSchemaRefExt::create(vec![DataField::new("build", int64_type())]),
             stat_info: None,

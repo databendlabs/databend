@@ -63,7 +63,7 @@ use databend_common_storages_fuse::io::read_segment_stats;
 use databend_common_storages_fuse::operations::count_unmaterialized_blocks;
 use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_data_mask_feature::get_datamask_handler;
+use databend_enterprise_features::data_mask::get_datamask_handler;
 use databend_meta_client::types::MatchSeq;
 use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::RangeIndex;
@@ -198,6 +198,28 @@ impl ModifyTableColumnInterpreter {
             })?
             .1
             .column_id;
+        // A masked column is no argument of another masking policy, whichever
+        // is attached first: that policy would read it unmasked, see the
+        // check of the USING columns below.
+        if let Some(other) = table_info
+            .meta
+            .column_mask_policy_columns_ids
+            .iter()
+            .find_map(|(masked, policy)| {
+                (*masked != target_column_id && policy.columns_ids.contains(&target_column_id))
+                    .then_some(*masked)
+            })
+        {
+            let other = schema
+                .fields()
+                .iter()
+                .find(|field| field.column_id == other)
+                .map_or_else(|| other.to_string(), |field| field.name.clone());
+            return Err(ErrorCode::AlterTableError(format!(
+                "Column '{}' is an argument of the masking policy of column '{other}'. A column cannot be attached to multiple security policies",
+                using_columns[0],
+            )));
+        }
         let mut columns_ids = Vec::with_capacity(using_columns.len());
         for (column, policy_data_type) in using_columns.iter().zip(policy_data_types) {
             let (_, data_field) = schema.column_with_name(column).ok_or_else(|| {

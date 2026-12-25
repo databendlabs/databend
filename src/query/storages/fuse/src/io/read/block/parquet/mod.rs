@@ -19,7 +19,6 @@ use std::sync::Arc;
 use arrow_array::Array;
 use arrow_array::ArrayRef;
 use arrow_array::RecordBatch;
-use arrow_array::StructArray;
 use databend_common_catalog::plan::Projection;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::BlockEntry;
@@ -29,6 +28,7 @@ use databend_common_expression::FilterVisitor;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::Value;
+use databend_common_expression::arrow::nested_struct_field;
 use databend_common_expression::types::DataType;
 use databend_common_expression::visitor::ValueVisitor;
 use databend_storages_common_cache::CachedColumnArray;
@@ -716,15 +716,14 @@ fn table_data_type_contains_string(ty: &TableDataType) -> bool {
     }
 }
 
+/// The column at the path `names`, a field of a tuple NULL where the tuple is: the field of a
+/// NULL tuple stores anything, and `TableSchema::inner_project` types it nullable.
 pub(super) fn column_by_name(record_batch: &RecordBatch, names: &[String]) -> ArrayRef {
-    let mut array = record_batch.column_by_name(&names[0]).unwrap().clone();
-    if names.len() > 1 {
-        for name in &names[1..] {
-            let struct_array = array.as_any().downcast_ref::<StructArray>().unwrap();
-            array = struct_array.column_by_name(name).unwrap().clone();
-        }
-    }
-    array
+    let array = record_batch.column_by_name(&names[0]).unwrap();
+    nested_struct_field(array, &names[1..], |parent, name| {
+        parent.column_by_name(name).cloned()
+    })
+    .unwrap()
 }
 
 // This function assumes that projection is valid, isn't responsible for checking it.
@@ -760,5 +759,54 @@ pub(crate) fn column_name_paths(projection: &Projection, schema: &TableSchema) -
             }
             name_paths
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::Array;
+    use arrow_array::Int32Array;
+    use arrow_array::RecordBatch;
+    use arrow_array::StructArray;
+    use arrow_buffer::NullBuffer;
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Fields;
+    use arrow_schema::Schema;
+
+    use super::column_by_name;
+
+    /// A field of a tuple is NULL where any enclosing tuple is, whatever it stores there.
+    #[test]
+    fn test_column_by_name_keeps_enclosing_nulls() {
+        let b = Field::new("b", DataType::Int32, false);
+        let a = StructArray::new(
+            Fields::from(vec![b.clone()]),
+            vec![Arc::new(Int32Array::from(vec![1, 0, 0]))],
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+        let a_field = Field::new("a", a.data_type().clone(), true);
+        let v = StructArray::new(
+            Fields::from(vec![a_field]),
+            vec![Arc::new(a)],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let v_field = Field::new("v", v.data_type().clone(), true);
+        let batch =
+            RecordBatch::try_new(Arc::new(Schema::new(vec![v_field])), vec![Arc::new(v)]).unwrap();
+
+        let names = ["v", "a", "b"].map(String::from);
+        let b = column_by_name(&batch, &names);
+        assert_eq!(
+            b.logical_nulls(),
+            Some(NullBuffer::from(vec![true, false, false]))
+        );
+        let a = column_by_name(&batch, &names[..2]);
+        assert_eq!(
+            a.logical_nulls(),
+            Some(NullBuffer::from(vec![true, false, false]))
+        );
     }
 }

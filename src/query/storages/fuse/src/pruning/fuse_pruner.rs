@@ -44,7 +44,6 @@ use databend_common_metrics::storage::metrics_inc_bytes_block_topn_pruning_befor
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::DefaultExprBinder;
 use databend_storages_common_index::NgramArgs;
-use databend_storages_common_index::RangeIndex;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::InternalColumnPruner;
@@ -52,7 +51,6 @@ use databend_storages_common_pruner::Limiter;
 use databend_storages_common_pruner::LimiterPrunerCreator;
 use databend_storages_common_pruner::ProjectedVirtualPath;
 use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
-use databend_storages_common_pruner::RangeIndexInput;
 use databend_storages_common_pruner::RangePruner;
 use databend_storages_common_pruner::RangePrunerCreator;
 use databend_storages_common_pruner::TopNPruner;
@@ -80,6 +78,7 @@ use crate::operations::DeletedSegmentInfo;
 use crate::pruning::BlockPruner;
 use crate::pruning::BloomPruner;
 use crate::pruning::BloomPrunerCreator;
+use crate::pruning::FullDeletionMatcher;
 use crate::pruning::FusePruningStatistics;
 use crate::pruning::InvertedIndexPruner;
 use crate::pruning::PartitionPruner;
@@ -529,7 +528,8 @@ pub struct FusePruner {
     pub table_schema: TableSchemaRef,
     pub pruning_ctx: Arc<PruningContext>,
     pub push_down: Option<PushDownInfo>,
-    pub inverse_range_index: Option<RangeIndex>,
+    /// Detects the segments and blocks the deletion pruning deletes as a whole.
+    pub full_deletion_matcher: FullDeletionMatcher,
     pub deleted_segments: Vec<DeletedSegmentInfo>,
     /// The vector cluster key column and the cluster key id: its vector TopN may use
     /// a centroid budget.
@@ -659,7 +659,7 @@ impl FusePruner {
             table_schema,
             push_down: push_down.clone(),
             pruning_ctx,
-            inverse_range_index: None,
+            full_deletion_matcher: FullDeletionMatcher::default(),
             deleted_segments: vec![],
             vector_cluster_column: None,
             block_thresholds: BlockThresholds::default(),
@@ -709,7 +709,7 @@ impl FusePruner {
             remain -= gap_size;
 
             let mut batch = segment_locs.drain(0..batch_size).collect::<Vec<_>>();
-            let inverse_range_index = self.get_inverse_range_index();
+            let full_deletion_matcher = self.full_deletion_matcher.clone();
             works.push(pruning_runtime.spawn({
                 let block_pruner = block_pruner.clone();
                 let segment_pruner = segment_pruner.clone();
@@ -736,19 +736,15 @@ impl FusePruner {
                     if delete_pruning {
                         for (segment_location, compact_segment_info) in &pruned_segments {
                             pruning_ctx.check_aborting()?;
-                            if let Some(range_index) = &inverse_range_index {
-                                let range_input = RangeIndexInput::new(
-                                    &compact_segment_info.summary.col_stats,
-                                    compact_segment_info.summary.row_count,
-                                    compact_segment_info.summary.spatial_stats.as_ref(),
-                                );
-                                if !range_index.should_keep(&range_input, None) {
-                                    deleted_segments.push(DeletedSegmentInfo {
-                                        index: segment_location.segment_idx,
-                                        summary: compact_segment_info.summary.clone(),
-                                    });
-                                    continue;
-                                };
+                            if full_deletion_matcher.matches_segment(
+                                &segment_location.location.0,
+                                &compact_segment_info.summary,
+                            ) {
+                                deleted_segments.push(DeletedSegmentInfo {
+                                    index: segment_location.segment_idx,
+                                    summary: compact_segment_info.summary.clone(),
+                                });
+                                continue;
                             }
                             // do not populate the block meta cache for deletion operations,
                             // since block metas touched by deletion are not likely to
@@ -1086,14 +1082,6 @@ impl FusePruner {
             blocks_topn_pruning_after,
             blocks_topn_pruning_cost,
         }
-    }
-
-    pub fn set_inverse_range_index(&mut self, index: RangeIndex) {
-        self.inverse_range_index = Some(index)
-    }
-
-    pub fn get_inverse_range_index(&self) -> Option<RangeIndex> {
-        self.inverse_range_index.clone()
     }
 }
 

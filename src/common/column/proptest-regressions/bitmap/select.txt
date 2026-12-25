@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e5dfe1127192af654d76739ca20b41947f293b51682586b54ac64528fd82b0c8 # shrinks to (outer, inner, rows) = ([0b10______, 0b11001011, 0b11100100, 0b01000000, 0b10101110, 0b01010101, 0b01110100, 0b01011010, 0b00101110, 0b10110101, 0b__000000], [0b0_______, 0b00000000, 0b00010000, 0b00000000, 0b00000000, 0b____0000], [0b100_____, 0b00000000, 0b11010010, 0b00010101, 0b00011010, 0b10001011, 0b01010000, 0b01111010, 0b01001100, 0b00011010, 0b___00100])

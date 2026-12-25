@@ -69,20 +69,20 @@ id INT 0 0
 t TUPLE(A INT32, B STRING) 0 1
 
 statement ok
-drop stage if exists infer_schema_uri_fs
+drop stage if exists infer_schema_uri
 
 statement ok
-create stage infer_schema_uri_fs url='fs:///tmp/infer_schema_uri/' file_format = (type = parquet)
+create stage infer_schema_uri url='s3://testbucket/infer_schema_uri/' connection = (connection_name = 'my_conn') file_format = (type = parquet)
 
 statement ok
-remove @infer_schema_uri_fs
+remove @infer_schema_uri
 
 statement ok
-copy into @infer_schema_uri_fs from (select 1::int as id, 'alice'::string as name) file_format = (type = parquet)
+copy into @infer_schema_uri from (select 1::int as id, 'alice'::string as name) file_format = (type = parquet)
 
 query TTBI
 select column_name, type, nullable, order_id
-from infer_schema(location => 'fs:///tmp/infer_schema_uri/', file_format => 'PARQUET');
+from infer_schema(location => 's3://testbucket/infer_schema_uri/', connection_name => 'my_conn', file_format => 'PARQUET');
 ----
 id INT 0 0
 name VARCHAR 0 1

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -166,13 +167,12 @@ impl Binder {
         s_expr: SExpr,
         mut from_context: BindContext,
         clauses: &'a SelectClauseExprs<'a>,
+        aggregates: SelectAggregates,
     ) -> Result<SelectPreparation<'a>> {
-        // Whether the SELECT is grouped depends on all of its clauses, which are
-        // bound later, so it is decided from their lowered forms.
         let SelectAggregates {
             udaf_names,
             contains_aggregate,
-        } = self.analyze_select_aggregates(&from_context, clauses)?;
+        } = aggregates;
         let (mut select_list, grouped) = if clauses.group_by().is_some() || contains_aggregate {
             let (select_list, grouped) =
                 self.bind_grouped_select_list(&mut from_context, clauses, &udaf_names)?;
@@ -227,7 +227,7 @@ impl Binder {
         clauses: &'a SelectClauseExprs<'a>,
         udaf_names: &HashSet<String>,
     ) -> Result<(SelectList<'a>, GroupedSelect<'a>)> {
-        let group_by = self.expand_group_by(clauses, udaf_names, from_context);
+        let group_by = self.expand_group_by(clauses, udaf_names);
         Self::open_grouping_scope(from_context);
         let mut items = GroupedSelectItems::new(clauses);
         if let Some(group_by) = &group_by {
@@ -393,7 +393,8 @@ impl Binder {
 
         let (s_expr, from_context) = self.bind_select_from(bind_context, stmt)?;
         // The clauses after FROM are lowered once, and bound from these nodes.
-        let clauses = self.lower_select_clauses(&from_context, SelectClauses {
+        let ast_pool = self.ast_pool.share();
+        let mut clauses = self.lower_select_clauses(&ast_pool, &from_context, SelectClauses {
             select_list: &stmt.select_list,
             selection: stmt.selection.as_ref(),
             group_by: stmt.group_by.as_ref(),
@@ -401,7 +402,14 @@ impl Binder {
             qualify: stmt.qualify.as_ref(),
             order_by,
         })?;
-        let preparation = self.prepare_select_binding(s_expr, from_context, &clauses)?;
+        // Whether the SELECT is grouped depends on all of its clauses, which are
+        // bound later, so it is decided from their lowered forms. Their names
+        // are resolved before they are bound.
+        let aggregates = self.analyze_select_aggregates(&from_context, &clauses)?;
+        let grouped = clauses.group_by().is_some() || aggregates.contains_aggregate;
+        self.resolve_select_names(&from_context, &mut clauses, &aggregates.udaf_names, grouped)?;
+        let preparation =
+            self.prepare_select_binding(s_expr, from_context, &clauses, aggregates)?;
         let AnalyzedSelect {
             mut s_expr,
             mut from_context,

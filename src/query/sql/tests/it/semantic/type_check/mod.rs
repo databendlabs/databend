@@ -46,16 +46,12 @@ use databend_common_sql::NamespaceFunction;
 use databend_common_sql::SessionFunction;
 use databend_common_sql::Symbol;
 use databend_common_sql::TypeCheckAdapter;
-use databend_common_sql::TypeCheckDictionary;
 use databend_common_sql::TypeChecker;
 use databend_common_sql::UdfAdapter;
 use databend_common_sql::UdfValidationConfig;
 use databend_common_sql::Visibility;
 use databend_common_sql::binder::ExprContext;
 use databend_common_sql::format_scalar;
-use databend_common_sql::plans::DictGetFunctionArgument;
-use databend_common_sql::plans::DictionarySource;
-use databend_common_sql::plans::RedisSource;
 use databend_common_sql::plans::ScalarExpr;
 use parking_lot::RwLock;
 
@@ -249,40 +245,7 @@ impl TypeCheckAdapter for TestTypeCheckAdapter {
         }
     }
 
-    fn resolve_dictionary(
-        &self,
-        db_name: Option<&str>,
-        dict_name: &str,
-        attr_name: &str,
-    ) -> Result<TypeCheckDictionary> {
-        if dict_name != "dict" {
-            return Err(ErrorCode::SemanticError(format!(
-                "unknown mock dictionary {dict_name}"
-            )));
-        }
-        if attr_name != "field" {
-            return Err(ErrorCode::SemanticError(format!(
-                "unknown mock dictionary attribute {attr_name}"
-            )));
-        }
-        Ok(TypeCheckDictionary {
-            db_name: db_name.unwrap_or("default").to_string(),
-            attr_type: DataType::String,
-            primary_type: DataType::Number(NumberDataType::Int64),
-            func_arg: DictGetFunctionArgument {
-                dict_source: DictionarySource::Redis(RedisSource {
-                    host: "127.0.0.1".to_string(),
-                    port: 6379,
-                    username: None,
-                    password: None,
-                    db_index: None,
-                }),
-                default_value: Scalar::String(String::new()),
-            },
-        })
-    }
-
-    fn resolve_read_file_stage_info(&self, _span: Span, stage_name: &str) -> Result<StageInfo> {
+    fn resolve_stage_file_info(&self, _span: Span, stage_name: &str) -> Result<StageInfo> {
         Ok(StageInfo::new_user_stage(stage_name))
     }
 

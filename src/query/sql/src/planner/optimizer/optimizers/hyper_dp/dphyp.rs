@@ -72,28 +72,30 @@ struct DPhypNodeState {
     /// join plans (e.g. TPC-H / TPC-DS) identical while scaling wide VARIANT / wide-schema relations.
     wide_excess_bytes: f64,
     base_rows: Option<f64>,
-    precise_cardinality: Option<u64>,
+    stat_info: Arc<StatInfo>,
 }
 
 struct BaseRelationCostMeta {
     wide_excess_bytes: f64,
     base_rows: Option<f64>,
-    precise_cardinality: Option<u64>,
+    stat_info: Arc<StatInfo>,
 }
 
 struct DPhypJoinOrderModel<'a> {
     join_relations: &'a [JoinRelation],
     relation_meta: Vec<BaseRelationCostMeta>,
     join_conditions: &'a [JoinEquiCondition],
+    join_key_columns: ColumnSet,
     stat_context: &'a StatContext,
 }
 
 impl DPhypJoinOrderModel<'_> {
     fn effective_node_rows(node: &JoinNode<DPhypNodeState>) -> f64 {
         let est = node.cardinality().max(0.0);
+        let state = node.state();
         if est == 0.0
-            && node.state().precise_cardinality.is_none()
-            && let Some(b) = node.state().base_rows.filter(|&v| v > 0.0)
+            && state.stat_info.statistics.precise_cardinality.is_none()
+            && let Some(b) = state.base_rows.filter(|&v| v > 0.0)
         {
             return (b * 0.01).max(1.0);
         }
@@ -113,14 +115,7 @@ impl DPhypJoinOrderModel<'_> {
         Self::effective_node_rows(node) * Self::node_width_factor(node.state().wide_excess_bytes)
     }
 
-    fn join_s_expr(
-        &self,
-        left: &JoinNode<DPhypNodeState>,
-        right: &JoinNode<DPhypNodeState>,
-        edge_refs: &[JoinEdgeRef],
-    ) -> SExpr {
-        let left_expr = left.state().s_expr.clone();
-        let right_expr = right.state().s_expr.clone();
+    fn join_operator(&self, edge_refs: &[JoinEdgeRef]) -> Join {
         let mut conditions = Vec::with_capacity(edge_refs.len());
 
         for edge_ref in edge_refs {
@@ -136,26 +131,19 @@ impl DPhypJoinOrderModel<'_> {
         } else {
             JoinType::Inner
         };
-        let rel_op = RelOperator::Join(Join {
+        Join {
             equi_conditions: conditions,
             non_equi_conditions: vec![],
             join_type,
             marker_index: None,
             from_correlated_subquery: false,
+            mark_nulls_from_key: false,
             is_lateral: false,
             single_to_inner: None,
             build_side_cache_info: None,
             spatial_join: None,
             runtime_filters: vec![],
-        });
-
-        SExpr::create(
-            Arc::new(rel_op),
-            vec![Arc::new(left_expr), Arc::new(right_expr)],
-            None,
-            None,
-            None,
-        )
+        }
     }
 }
 
@@ -164,15 +152,12 @@ impl JoinOrderModel for DPhypJoinOrderModel<'_> {
 
     fn base_node(&self, relation: RelationId) -> Result<(f64, Self::NodeState)> {
         let meta = &self.relation_meta[relation];
-        Ok((
-            self.join_relations[relation].cardinality(self.stat_context)?,
-            DPhypNodeState {
-                s_expr: self.join_relations[relation].s_expr(),
-                wide_excess_bytes: meta.wide_excess_bytes,
-                base_rows: meta.base_rows,
-                precise_cardinality: meta.precise_cardinality,
-            },
-        ))
+        Ok((meta.stat_info.cardinality, DPhypNodeState {
+            s_expr: self.join_relations[relation].s_expr(),
+            wide_excess_bytes: meta.wide_excess_bytes,
+            base_rows: meta.base_rows,
+            stat_info: meta.stat_info.clone(),
+        }))
     }
 
     fn join_node(
@@ -181,22 +166,28 @@ impl JoinOrderModel for DPhypJoinOrderModel<'_> {
         right: &JoinNode<Self::NodeState>,
         edge_refs: &[JoinEdgeRef],
     ) -> Result<(f64, Self::NodeState)> {
-        let s_expr = self.join_s_expr(left, right, edge_refs);
-        let stat = RelExpr::with_s_expr(&s_expr).derive_cardinality(self.stat_context)?;
-        let join_type = if edge_refs.is_empty() {
-            JoinType::Cross
-        } else {
-            JoinType::Inner
-        };
-        Ok((stat.cardinality, DPhypNodeState {
+        let join = self.join_operator(edge_refs);
+        let stat_info = join.derive_join_stats(
+            left.state().stat_info.clone(),
+            right.state().stat_info.clone(),
+            self.stat_context,
+            Some(&self.join_key_columns),
+        )?;
+        let base_rows = combine_join_rows(
+            join.join_type,
+            left.state().base_rows,
+            right.state().base_rows,
+        );
+        let s_expr = SExpr::create_binary(
+            RelOperator::Join(join),
+            Arc::new(left.state().s_expr.clone()),
+            Arc::new(right.state().s_expr.clone()),
+        );
+        Ok((stat_info.cardinality, DPhypNodeState {
             s_expr,
             wide_excess_bytes: left.state().wide_excess_bytes + right.state().wide_excess_bytes,
-            base_rows: combine_join_rows(
-                join_type,
-                left.state().base_rows,
-                right.state().base_rows,
-            ),
-            precise_cardinality: stat.statistics.precise_cardinality,
+            base_rows,
+            stat_info,
         }))
     }
 
@@ -849,14 +840,20 @@ impl DPhpyOptimizer {
             relation_meta.push(BaseRelationCostMeta {
                 wide_excess_bytes: (width.row_bytes - BASE_ROW_BYTES).max(0.0),
                 base_rows: sum.base_rows,
-                precise_cardinality: stat.statistics.precise_cardinality,
+                stat_info: stat,
             });
         }
 
+        let mut join_key_columns = ColumnSet::new();
+        for condition in &join_conditions {
+            condition.left.collect_used_columns(&mut join_key_columns);
+            condition.right.collect_used_columns(&mut join_key_columns);
+        }
         let model = DPhypJoinOrderModel {
             join_relations: &self.join_relations,
             relation_meta,
             join_conditions: &join_conditions,
+            join_key_columns,
             stat_context,
         };
         let mut hyper_dp = HyperDp::new(self.join_relations.len(), &model);

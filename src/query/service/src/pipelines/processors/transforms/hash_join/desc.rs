@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::Result;
-use databend_common_expression::BlockEntry;
 use databend_common_expression::Constant;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchemaRef;
@@ -29,23 +29,11 @@ use databend_common_expression::arrow::and_validities;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
 use databend_common_sql::executor::cast_expr_to_non_null_boolean;
-use parking_lot::RwLock;
 
 use crate::physical_plans::HashJoin;
 use crate::physical_plans::PhysicalRuntimeFilter;
-use crate::physical_plans::PhysicalRuntimeFilters;
-use crate::pipelines::processors::transforms::wrap_true_validity;
+use crate::pipelines::processors::transforms::hash_join::common::wrap_nullable_block;
 use crate::sql::plans::JoinType;
-
-pub const MARKER_KIND_TRUE: u8 = 0;
-pub const MARKER_KIND_FALSE: u8 = 1;
-pub const MARKER_KIND_NULL: u8 = 2;
-
-#[derive(Debug)]
-pub struct MarkJoinDesc {
-    // pub(crate) marker_index: Option<IndexType>,
-    pub(crate) has_null: RwLock<bool>,
-}
 
 #[derive(Debug)]
 pub struct HashJoinDesc {
@@ -58,10 +46,11 @@ pub struct HashJoinDesc {
     /// for example `a = b and c = d and e > f`, we will use `and_filters`
     /// to wrap `e > f` as a other_predicate to do next step's check.
     pub(crate) other_predicate: Option<Expr>,
-    pub(crate) marker_join_desc: MarkJoinDesc,
-    /// Whether the Join are derived from correlated subquery.
-    pub(crate) from_correlated_subquery: bool,
-    pub(crate) runtime_filter: RuntimeFiltersDesc,
+    /// Whether NULL keys make the marks of this mark join NULL: an uncorrelated `x IN (subquery)`.
+    pub(crate) mark_nulls_from_key: bool,
+    /// The condition of a mark join, three-valued: a pair whose condition is NULL makes the
+    /// mark NULL unless another pair makes it true.
+    pub(crate) mark_condition: Option<Expr>,
 
     pub(crate) build_projection: BTreeSet<usize>,
     pub(crate) probe_projection: BTreeSet<usize>,
@@ -70,6 +59,8 @@ pub struct HashJoinDesc {
     pub(crate) probe_schema: DataSchemaRef,
     pub(crate) broadcast_row_id_offset: Option<usize>,
     pub(crate) broadcast_right_sync_id: Option<u32>,
+    /// Whether a cache scan also reads the build side.
+    pub(crate) build_side_cached: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,19 +76,6 @@ pub struct RuntimeFilterDesc {
     pub enable_bloom_runtime_filter: bool,
     pub enable_inlist_runtime_filter: bool,
     pub enable_min_max_runtime_filter: bool,
-}
-
-#[derive(Debug)]
-pub(crate) struct RuntimeFiltersDesc {
-    pub filters: Vec<RuntimeFilterDesc>,
-}
-
-impl From<&PhysicalRuntimeFilters> for RuntimeFiltersDesc {
-    fn from(runtime_filter: &PhysicalRuntimeFilters) -> Self {
-        Self {
-            filters: runtime_filter.filters.iter().map(|rf| rf.into()).collect(),
-        }
-    }
 }
 
 impl From<&PhysicalRuntimeFilter> for RuntimeFilterDesc {
@@ -148,6 +126,10 @@ impl HashJoinDesc {
     }
 
     pub fn create(join: &HashJoin) -> Result<HashJoinDesc> {
+        debug_assert!(
+            !join.mark_nulls_from_key
+                || (join.build_keys.len() == 1 && join.non_equi_conditions.is_empty())
+        );
         let other_predicate = Self::join_predicate(&join.join_type, &join.non_equi_conditions)?;
 
         let build_keys: Vec<Expr> = join
@@ -167,13 +149,12 @@ impl HashJoinDesc {
             probe_keys,
             is_null_equal: join.is_null_equal.clone(),
             other_predicate,
-            marker_join_desc: MarkJoinDesc {
-                has_null: RwLock::new(false),
-                // marker_index: join.marker_index,
+            mark_nulls_from_key: join.mark_nulls_from_key,
+            mark_condition: match join.join_type.is_mark_join() {
+                true => Self::join_predicate(&JoinType::RightMark, &join.non_equi_conditions)?,
+                false => None,
             },
-            from_correlated_subquery: join.from_correlated_subquery,
             single_to_inner: join.single_to_inner,
-            runtime_filter: (&join.runtime_filter).into(),
             probe_to_build: join.probe_to_build.clone(),
             build_projection: join.build_projections.clone(),
             probe_projection: join.probe_projections.clone(),
@@ -181,6 +162,7 @@ impl HashJoinDesc {
             probe_schema: join.probe.output_schema()?,
             broadcast_row_id_offset: join.broadcast_row_id_offset,
             broadcast_right_sync_id: join.broadcast_right_sync_id,
+            build_side_cached: join.build_side_cache_info.is_some(),
         })
     }
 
@@ -212,40 +194,42 @@ impl HashJoinDesc {
         }
     }
 
-    pub fn build_key(&self, block: &DataBlock, ctx: &FunctionContext) -> Result<Vec<BlockEntry>> {
-        let build_keys = &self.build_keys;
-        let mut _nullable_chunk = None;
-        let evaluator = match self.join_type {
-            JoinType::Left | JoinType::LeftSingle | JoinType::Full => {
-                let validity = Bitmap::new_constant(true, block.num_rows());
-                let nullable_columns = block
-                    .columns()
-                    .iter()
-                    .map(|c| wrap_true_validity(c, block.num_rows(), &validity))
-                    .collect::<Vec<_>>();
-                _nullable_chunk = Some(DataBlock::new(nullable_columns, block.num_rows()));
-                Evaluator::new(_nullable_chunk.as_ref().unwrap(), ctx, &BUILTIN_FUNCTIONS)
-            }
-            _ => Evaluator::new(block, ctx, &BUILTIN_FUNCTIONS),
-        };
-        build_keys
-            .iter()
-            .map(|expr| {
-                Ok(evaluator
-                    .run(expr)?
-                    .convert_to_full_column(expr.data_type(), block.num_rows())
-                    .into())
-            })
-            .collect::<Result<_>>()
+    /// The join keys of a block of build rows.
+    pub fn build_keys(&self, block: &DataBlock, ctx: &FunctionContext) -> Result<DataBlock> {
+        let wrap_nullable = matches!(
+            self.join_type,
+            JoinType::Left | JoinType::LeftSingle | JoinType::Full
+        );
+        Self::evaluate_keys(&self.build_keys, block, wrap_nullable, false, ctx)
     }
 
-    pub fn probe_key(&self, block: &DataBlock, ctx: &FunctionContext) -> Result<Vec<BlockEntry>> {
-        let build_keys = &self.probe_keys;
-        let evaluator = Evaluator::new(block, ctx, &BUILTIN_FUNCTIONS);
+    /// The join keys of a block of probe rows.
+    pub fn probe_keys(&self, block: &DataBlock, ctx: &FunctionContext) -> Result<DataBlock> {
+        let wrap_nullable = matches!(
+            self.join_type,
+            JoinType::Right | JoinType::RightSingle | JoinType::Full
+        );
         // A single string key is serialized by `HashMethodSerializer`, which probes a dictionary
         // encoded key once per dictionary value (see `SerializerHashJoinHashTable::probe`).
-        let keep_encoded = matches!(build_keys.as_slice(), [expr] if expr.data_type().remove_nullable().is_string());
-        build_keys
+        let keep_encoded = matches!(self.probe_keys.as_slice(), [expr] if expr.data_type().remove_nullable().is_string());
+        Self::evaluate_keys(&self.probe_keys, block, wrap_nullable, keep_encoded, ctx)
+    }
+
+    /// `wrap_nullable` is set for the side an outer join fills with NULLs: its keys are typed
+    /// against the nullable columns of the join output.
+    fn evaluate_keys(
+        keys: &[Expr],
+        block: &DataBlock,
+        wrap_nullable: bool,
+        keep_encoded: bool,
+        ctx: &FunctionContext,
+    ) -> Result<DataBlock> {
+        let block = match wrap_nullable {
+            true => Cow::Owned(wrap_nullable_block(block)),
+            false => Cow::Borrowed(block),
+        };
+        let evaluator = Evaluator::new(&block, ctx, &BUILTIN_FUNCTIONS);
+        let entries = keys
             .iter()
             .map(|expr| {
                 Ok(evaluator
@@ -254,7 +238,8 @@ impl HashJoinDesc {
                     .convert_to_full_column(expr.data_type(), block.num_rows())
                     .into())
             })
-            .collect::<Result<_>>()
+            .collect::<Result<Vec<_>>>()?;
+        Ok(DataBlock::new(entries, block.num_rows()))
     }
 
     pub fn build_valids_by_keys(&self, keys: &DataBlock) -> Result<Option<Bitmap>> {

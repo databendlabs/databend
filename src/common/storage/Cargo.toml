@@ -6,9 +6,6 @@ license = { workspace = true }
 publish = { workspace = true }
 edition = { workspace = true }
 
-[features]
-storage-hdfs = ["databend-common-meta-app/storage-hdfs"]
-
 [dependencies]
 
 databend-common-ast = { workspace = true }
@@ -17,12 +14,12 @@ databend-common-exception = { workspace = true }
 databend-common-expression = { workspace = true }
 databend-common-meta-app = { workspace = true }
 databend-common-metrics = { workspace = true }
-databend-enterprise-storage-encryption = { workspace = true }
 
 ahash = { workspace = true }
 anyhow = { workspace = true }
 arrow-schema = { workspace = true }
 async-backtrace = { workspace = true }
+async-trait = { workspace = true }
 base64 = { workspace = true }
 borsh = { workspace = true }
 chrono = { workspace = true }

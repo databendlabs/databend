@@ -44,7 +44,6 @@ extend-exclude = [
     "benchmark/",
     "tests/sqllogictests",
     "tests/compat_fuse/compat-logictest",
-    "tests/nox/java_client/testng.xml",
     "tests/data/ddl",
 ]
 

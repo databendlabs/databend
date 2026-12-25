@@ -110,6 +110,7 @@ pub use inverted_index::streaming_chunk_size;
 pub use inverted_index::with_search_scope;
 pub use range_index::RangeIndex;
 pub use range_index::statistics_to_domain;
+pub use range_index::stored_column_domain;
 pub use row_mapping::RowMapping;
 pub use row_mapping::SourceRows;
 pub use spatial_index::SpatialIndexFile;

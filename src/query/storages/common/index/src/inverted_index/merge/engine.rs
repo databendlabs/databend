@@ -43,6 +43,7 @@ use super::output::MergeInterruptCheck;
 use super::output::OutputWriteContext;
 use super::output::OutputWriter;
 use super::plan::FieldCostTable;
+use super::plan::SourceFieldSpans;
 use super::plan::TERM_COST_CHECKPOINT_BYTES;
 use super::plan::TERM_WINDOW_BYTES;
 use super::plan::plan_field_windows;
@@ -61,19 +62,32 @@ use crate::inverted_index::bundle_builder::BundleSizes;
 use crate::inverted_index::output_directory::INVERTED_INDEX_STREAM_THRESHOLD;
 
 /// Upper-bound live-writer memory estimate across `estimated_outputs` simultaneous `OutputWriter`s.
+///
+/// Small/medium per-output bundles (`<= 16 MiB`) hold up to their full size in memory before
+/// flushing; large per-output bundles (`> 16 MiB`) stream `.idx`/`.pos` out in `8 MiB` chunks while
+/// retaining `.fast` + `.term` + active buffers (~25% of excess bytes, capped at `256 MiB`/output).
 pub fn estimate_index_merge_writer_bytes(
     estimated_outputs: usize,
     total_index_bytes: u64,
 ) -> usize {
+    if total_index_bytes == 0 {
+        return 0;
+    }
     let outputs = estimated_outputs.max(1);
     outputs.saturating_mul(per_output_writer_bytes(outputs, total_index_bytes))
 }
 
 #[inline]
 fn per_output_writer_bytes(num_outputs: usize, total_index_bytes: u64) -> usize {
-    (total_index_bytes as usize)
-        .div_ceil(num_outputs.max(1))
-        .clamp(64 << 10, 16 << 20)
+    let avg = usize::try_from(total_index_bytes)
+        .unwrap_or(usize::MAX)
+        .div_ceil(num_outputs.max(1));
+    let base = 16 << 20;
+    if avg <= base {
+        avg.max(64 << 10)
+    } else {
+        (base + (avg - base) / 4).min(256 << 20)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +102,9 @@ pub struct MergeOptions {
     pub stream_threshold: usize,
     pub threads: usize,
     pub max_live_writer_bytes: usize,
+    /// Source rows that no output keeps, such as rows a TTL deleted. Every other source row
+    /// must land in exactly one output.
+    pub removed_rows: u64,
 }
 
 impl Default for MergeOptions {
@@ -97,6 +114,7 @@ impl Default for MergeOptions {
             stream_threshold: INVERTED_INDEX_STREAM_THRESHOLD,
             threads: 1,
             max_live_writer_bytes: usize::MAX,
+            removed_rows: 0,
         }
     }
 }
@@ -189,7 +207,11 @@ fn merge_sources_parallel_with_limits(
         locations.push(out.location);
         lineage.push(out.rows);
     }
-    let mapping = Arc::new(RowMapping::build(&source_rows, lineage)?);
+    let mapping = Arc::new(RowMapping::build_with_removed(
+        &source_rows,
+        lineage,
+        options.removed_rows,
+    )?);
 
     // 1. Pre-open per-(field, source) inverted index readers, scan term costs, and cut windows.
     let t_costs = Instant::now();
@@ -211,6 +233,10 @@ fn merge_sources_parallel_with_limits(
         })
         .collect::<tantivy::Result<_>>()?;
     let tables = parallel_map(num_sources, threads, &check_interrupt, |s| {
+        // A source whose rows were all removed, as by a TTL, has no term to merge.
+        if mapping.kept_rows(s) == 0 {
+            return Ok(BTreeMap::new());
+        }
         fields
             .iter()
             .enumerate()
@@ -258,6 +284,10 @@ fn merge_sources_parallel_with_limits(
         &check_interrupt,
         |job| {
             let (fi, si) = (job / num_sources, job % num_sources);
+            // No span, so no window reads the postings of a source without kept rows.
+            if mapping.kept_rows(si) == 0 {
+                return Ok(SourceFieldSpans::default());
+            }
             let (_, ref range) = field_ranges[fi];
             scan_source_field_spans(&field_readers[fi][si], &windows[range.clone()])
         },
@@ -1136,6 +1166,55 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_leaves_out_removed_rows() {
+        let op = setup();
+        let s = make_schema(IndexRecordOption::WithFreqsAndPositions, true);
+        let (a, b, c): (Vec<u32>, Vec<u32>, Vec<u32>) = (
+            (0..300).collect(),
+            (300..500).collect(),
+            (500..700).collect(),
+        );
+        let sources = vec![
+            write_src(&op, &s, "s/r0.index", &a, 2048),
+            write_src(&op, &s, "s/r1.index", &b, usize::MAX),
+            write_src(&op, &s, "s/r2.index", &c, 2048),
+        ];
+        // Source 0 loses its first 60 rows, which hold every `early` JSON key, and a middle
+        // range; source 1 loses its last rows; source 2 loses every row.
+        let outs = vec![
+            out("o/r0.index", vec![(0, 60..100), (1, 0..150), (0, 120..200)]),
+            out("o/r1.index", vec![(0, 200..300)]),
+        ];
+        let removed_rows = 60 + 20 + 50 + 200;
+        let mut e0 = a[60..100].to_vec();
+        e0.extend_from_slice(&b[0..150]);
+        e0.extend_from_slice(&a[120..200]);
+        let e1 = a[200..300].to_vec();
+        // Each output matches an index built from its kept rows alone, in one batch and in
+        // one batch per output.
+        for max_mem in [usize::MAX, 1] {
+            let sizes = merge_in_process(
+                op.clone(),
+                &sources,
+                outs.clone(),
+                &s,
+                settings(),
+                MergeOptions {
+                    window_bytes: 2048,
+                    threads: 4,
+                    max_live_writer_bytes: max_mem,
+                    removed_rows,
+                    ..Default::default()
+                },
+                Arc::new(|| Ok(())),
+            )
+            .unwrap();
+            assert_matches(&op, "o/r0.index", sizes[0].bundle, &s, &e0, false);
+            assert_matches(&op, "o/r1.index", sizes[1].bundle, &s, &e1, false);
+        }
+    }
+
+    #[test]
     fn test_cancel_invalid_inputs_and_writer_budget() {
         let op = setup();
         let s = make_schema(IndexRecordOption::WithFreqsAndPositions, false);
@@ -1217,19 +1296,25 @@ mod tests {
             .is_err()
         );
 
-        // Writer budget estimator bounds.
+        // Writer and working-set budget estimator bounds across tiny, medium, and giant bundles.
+        assert_eq!(estimate_index_merge_writer_bytes(4, 0), 0);
         assert_eq!(
             estimate_index_merge_writer_bytes(512, 8 << 30),
             512 * (16 << 20)
         );
+        let medium_avg = (851usize << 20).div_ceil(34);
         assert_eq!(
             estimate_index_merge_writer_bytes(34, 851 << 20),
-            34 * (16 << 20)
+            34 * ((16 << 20) + (medium_avg - (16 << 20)) / 4)
         );
         assert_eq!(
             estimate_index_merge_writer_bytes(240, 2 << 20),
             240 * (64 << 10)
         );
+        // Giant 680 MiB per-output bundles (.fast + .term > 16 MiB) must scale above 16 MiB/output
+        // while capping at 256 MiB/output.
+        let giant_writer = estimate_index_merge_writer_bytes(6, 4080 << 20);
+        assert!(giant_writer > 6 * (150 << 20) && giant_writer <= 6 * (256 << 20));
 
         // Worker panic unwind must abort MergeScheduler and wake sibling waiters without hanging.
         let sched = Arc::new(MergeScheduler::new(10, 2, 2));

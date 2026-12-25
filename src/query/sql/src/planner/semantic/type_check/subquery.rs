@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::clone::Share;
 use std::collections::HashSet;
 
 use databend_common_ast::Span;
@@ -31,12 +32,14 @@ use derive_visitor::Drive;
 use derive_visitor::Visitor;
 use smallvec::smallvec;
 
+use super::AstPool;
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
 use super::FullTypeCheckAdapter;
 use super::TypeCheckSubqueryPlan;
 use super::TypeChecker;
+use super::definition::ScopeKind;
 use crate::BindContext;
 use crate::ColumnSet;
 use crate::MetadataRef;
@@ -148,6 +151,7 @@ impl<'a> CoreExprArena<'a> {
 impl FullTypeCheckAdapter {
     pub(super) fn bind_subquery(
         &self,
+        ast_pool: &AstPool,
         parent_context: &BindContext,
         name_resolution_ctx: &NameResolutionContext,
         metadata: MetadataRef,
@@ -159,6 +163,7 @@ impl FullTypeCheckAdapter {
             name_resolution_ctx.clone(),
             metadata,
         )
+        .with_ast_pool(ast_pool.share())
         .with_definition_scope(parent_context.definition_scope.clone());
 
         // Use the current bind context as the parent so the subquery can resolve outer columns.
@@ -174,8 +179,11 @@ impl FullTypeCheckAdapter {
 impl<'a, A> TypeChecker<'a, A>
 where A: super::TypeCheckAdapter
 {
+    /// Bind `subquery`, whose ASTs built while binding are moved into
+    /// `ast_pool`, the pool of the arena that the subquery is a node of.
     pub fn resolve_subquery(
         &mut self,
+        ast_pool: &AstPool,
         span: databend_common_ast::Span,
         typ: SubqueryType,
         subquery: &Query,
@@ -372,12 +380,22 @@ where A: super::TypeCheckAdapter
         let TypeCheckSubqueryPlan {
             s_expr,
             output_context,
-        } = self.adapter.bind_subquery(
-            self.bind_context,
-            self.name_resolution_ctx,
-            self.metadata.clone(),
-            subquery,
-        )?;
+        } = match &self.scope.kind {
+            ScopeKind::Query => self.adapter.bind_subquery(
+                ast_pool,
+                self.bind_context,
+                self.column_names(),
+                self.metadata.clone(),
+                subquery,
+            )?,
+            // A definition with a subquery does not lower, see
+            // `CoreDefinition::lower`.
+            ScopeKind::Definition(_) => {
+                return Err(ErrorCode::Internal(
+                    "a subquery is bound in the body of a definition",
+                ));
+            }
+        };
         self.bind_context
             .cte_context
             .set_cte_context_and_name(output_context.cte_context);

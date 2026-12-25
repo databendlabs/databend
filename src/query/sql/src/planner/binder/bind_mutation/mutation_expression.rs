@@ -25,8 +25,10 @@ use databend_common_catalog::plan::InternalColumnType;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BLOCK_NAME_COLUMN_ID;
 use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::ROW_ID_COLUMN_ID;
+use databend_common_expression::SEGMENT_NAME_COLUMN_ID;
 use databend_common_expression::Symbol;
 use databend_common_expression::TableSchema;
 use log::error;
@@ -302,13 +304,21 @@ impl MutationExpression {
         let source = result.source.take();
         let predicates = std::mem::take(&mut result.predicates);
 
-        if source.is_some()
-            || result
-                .bind_context
-                .bound_internal_columns
-                .keys()
-                .any(|(table_index, _)| *table_index == result.target_table_index)
-        {
+        // A DELETE reading only `_block_name` and `_segment_name` of the target stays direct:
+        // its pruning deletes the segments and blocks they fully match, and its source
+        // evaluates them on the other blocks. Other internal columns need the scan-based path.
+        let target_internal_columns = result
+            .bind_context
+            .bound_internal_columns
+            .iter()
+            .filter(|((table_index, _), _)| *table_index == result.target_table_index)
+            .map(|((_, column_id), symbol)| (*column_id, *symbol))
+            .collect::<Vec<_>>();
+        let is_delete = result.mutation_type == MutationType::Delete;
+        let needs_scan = target_internal_columns.iter().any(|(column_id, _)| {
+            !is_delete || !matches!(*column_id, BLOCK_NAME_COLUMN_ID | SEGMENT_NAME_COLUMN_ID)
+        });
+        if source.is_some() || needs_scan {
             result.mutation_strategy = MutationStrategy::MatchedOnly;
         }
 
@@ -316,9 +326,11 @@ impl MutationExpression {
             let table_schema = target_table
                 .schema_with_stream()
                 .remove_virtual_computed_fields();
+            let mut columns = result.target_columns.clone();
+            columns.extend(target_internal_columns.iter().map(|(_, symbol)| *symbol));
             let mutation_source = MutationSource {
                 schema: table_schema,
-                columns: result.target_columns.clone(),
+                columns,
                 table_index: result.target_table_index,
                 mutation_type: result.mutation_type.clone(),
                 secure_predicates: vec![],
@@ -357,6 +369,7 @@ impl MutationExpression {
                 join_type: JoinType::Cross,
                 marker_index: None,
                 from_correlated_subquery: true,
+                mark_nulls_from_key: false,
                 is_lateral: false,
                 single_to_inner: None,
                 build_side_cache_info: None,

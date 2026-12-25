@@ -7,6 +7,10 @@ name = "databend-enterprise-query"
 publish = { workspace = true }
 version = { workspace = true }
 
+[features]
+default = []
+test-util = ["databend-query/test-util"]
+
 [dependencies]
 async-backtrace = { workspace = true }
 async-trait = { workspace = true }
@@ -31,23 +35,11 @@ databend-common-storages-stream = { workspace = true }
 databend-common-tracing = { workspace = true }
 databend-common-users = { workspace = true }
 databend-common-version = { workspace = true }
-databend-enterprise-attach-table = { workspace = true }
-databend-enterprise-data-mask-feature = { workspace = true }
-databend-enterprise-data-sharing = { workspace = true }
-databend-enterprise-fail-safe = { workspace = true }
-databend-enterprise-materialized-view = { workspace = true }
-databend-enterprise-resources-management = { workspace = true }
-databend-enterprise-row-access-policy-feature = { workspace = true }
-databend-enterprise-storage-encryption = { workspace = true }
-databend-enterprise-stream-handler = { workspace = true }
-databend-enterprise-table-ref-handler = { workspace = true }
-databend-enterprise-vacuum-handler = { workspace = true }
+databend-enterprise-features = { workspace = true }
 databend-meta-client = { workspace = true }
-databend-meta-runtime = { workspace = true }
 databend-query = { workspace = true }
 databend-storages-common-cache = { workspace = true }
 databend-storages-common-index = { workspace = true }
-databend-storages-common-io = { workspace = true }
 databend-storages-common-table-meta = { workspace = true }
 fastrace = { workspace = true }
 futures = { workspace = true }
@@ -62,13 +54,16 @@ tempfile = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 databend-common-settings = { workspace = true }
+databend-enterprise-query = { workspace = true, features = ["test-util"] }
+databend-meta-runtime = { workspace = true }
+databend-query = { workspace = true, features = ["test-util", "mock-s3"] }
+databend-storages-common-io = { workspace = true }
 http = { workspace = true }
 parking_lot = { workspace = true }
 reqsign = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-walkdir = { workspace = true }
 
 [lints]
 workspace = true

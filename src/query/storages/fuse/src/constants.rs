@@ -68,7 +68,6 @@ pub const FUSE_TBL_BLOCK_PREFIX: &str = "_b";
 /// do not list it, so their vacuum never removes a group file, which they cannot see in a
 /// segment.
 pub const FUSE_TBL_COLUMN_GROUP_PREFIX: &str = "_cg";
-pub const FUSE_TBL_BLOCK_INDEX_PREFIX: &str = "_i";
 pub const FUSE_TBL_XOR_BLOOM_INDEX_PREFIX: &str = "_i_b_v2";
 pub const FUSE_TBL_SEGMENT_PREFIX: &str = "_sg";
 pub const FUSE_TBL_SNAPSHOT_PREFIX: &str = "_ss";
@@ -96,7 +95,6 @@ pub const FUSE_TBL_GRANULE_INDEX_PREFIX: &str = "_i_p";
 pub const FUSE_TBL_GRANULE_BLOOM_INDEX_PREFIX: &str = "_i_gb";
 
 pub const DEFAULT_ROW_PER_PAGE: usize = 8192;
-pub const DEFAULT_ROW_PER_INDEX: usize = 100000;
 
 pub const MIN_RECLUSTER_DEPTH: u64 = 1;
 pub const MAX_RECLUSTER_DEPTH: u64 = 32;

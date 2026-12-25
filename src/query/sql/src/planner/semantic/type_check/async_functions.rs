@@ -19,8 +19,10 @@ use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::FunctionCall as ASTFunctionCall;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
 use databend_common_functions::ASYNC_FUNCTIONS;
 use unicase::Ascii;
 
@@ -36,18 +38,12 @@ use crate::planner::semantic::normalize_identifier;
 use crate::plans::AsyncFunctionArgument;
 use crate::plans::AsyncFunctionCall;
 use crate::plans::ConstantExpr;
-use crate::plans::ReadFileFunctionArgument;
 use crate::plans::ScalarExpr;
+use crate::plans::StageFileFunctionArgument;
 
 pub(super) struct CoreAsyncFunctionArg {
     expr: CoreExprId,
     display: String,
-}
-
-pub(super) struct CoreDictGetFunction<'a> {
-    pub(super) dictionary: &'a ColumnRef,
-    field: CoreAsyncFunctionArg,
-    key: CoreAsyncFunctionArg,
 }
 
 pub(super) struct CoreReadFileFunction {
@@ -55,10 +51,16 @@ pub(super) struct CoreReadFileFunction {
     location: CoreAsyncFunctionArg,
 }
 
+pub(super) struct CoreGetPresignedUrlFunction {
+    stage: CoreAsyncFunctionArg,
+    path: CoreAsyncFunctionArg,
+    pub(super) expire: Option<CoreAsyncFunctionArg>,
+}
+
 pub(super) enum CoreAsyncFunction<'a> {
     NextVal { sequence: &'a ColumnRef },
-    DictGet(CoreDictGetFunction<'a>),
     ReadFile(CoreReadFileFunction),
+    GetPresignedUrl(CoreGetPresignedUrlFunction),
     Sleep(CoreAsyncFunctionArg),
 }
 
@@ -67,13 +69,19 @@ impl CoreAsyncFunction<'_> {
     pub(super) fn args(&self) -> Vec<CoreExprId> {
         match self {
             CoreAsyncFunction::NextVal { .. } => vec![],
-            CoreAsyncFunction::DictGet(function) => vec![function.field.expr, function.key.expr],
             CoreAsyncFunction::ReadFile(function) => function
                 .stage
                 .iter()
                 .chain(std::iter::once(&function.location))
                 .map(|arg| arg.expr)
                 .collect(),
+            CoreAsyncFunction::GetPresignedUrl(function) => {
+                let mut args = vec![function.stage.expr, function.path.expr];
+                if let Some(expire) = &function.expire {
+                    args.push(expire.expr);
+                }
+                args
+            }
             CoreAsyncFunction::Sleep(arg) => vec![arg.expr],
         }
     }
@@ -121,19 +129,6 @@ impl<'a> CoreExprArena<'a> {
                 };
                 CoreAsyncFunction::NextVal { sequence: column }
             }
-            "dict_get" => {
-                let [Expr::ColumnRef { column, .. }, field, key] = func.args.as_slice() else {
-                    return Err(ErrorCode::SemanticError(
-                        "async function can only used as column".to_string(),
-                    )
-                    .set_span(span));
-                };
-                CoreAsyncFunction::DictGet(CoreDictGetFunction {
-                    dictionary: column,
-                    field: self.lower_async_function_arg(field)?,
-                    key: self.lower_async_function_arg(key)?,
-                })
-            }
             "read_file" => match func.args.as_slice() {
                 [location] => CoreAsyncFunction::ReadFile(CoreReadFileFunction {
                     stage: None,
@@ -146,6 +141,27 @@ impl<'a> CoreExprArena<'a> {
                 _ => {
                     return Err(ErrorCode::SemanticError(format!(
                         "read_file function need one or two arguments but got {}",
+                        func.args.len()
+                    ))
+                    .set_span(span));
+                }
+            },
+            "get_presigned_url" => match func.args.as_slice() {
+                [stage, path] => CoreAsyncFunction::GetPresignedUrl(CoreGetPresignedUrlFunction {
+                    stage: self.lower_async_function_arg(stage)?,
+                    path: self.lower_async_function_arg(path)?,
+                    expire: None,
+                }),
+                [stage, path, expire] => {
+                    CoreAsyncFunction::GetPresignedUrl(CoreGetPresignedUrlFunction {
+                        stage: self.lower_async_function_arg(stage)?,
+                        path: self.lower_async_function_arg(path)?,
+                        expire: Some(self.lower_async_function_arg(expire)?),
+                    })
+                }
+                _ => {
+                    return Err(ErrorCode::SemanticError(format!(
+                        "get_presigned_url function need two or three arguments but got {}",
                         func.args.len()
                     ))
                     .set_span(span));
@@ -170,19 +186,15 @@ where A: TypeCheckAdapter
         span: Span,
         function: &CoreAsyncFunction<'_>,
     ) -> Result<Box<(ScalarExpr, DataType)>> {
-        if matches!(
-            self.bind_context.expr_context,
-            ExprContext::InAsyncFunction { .. }
-        ) {
+        if matches!(self.bind_context.expr_context, ExprContext::InAsyncFunction) {
             return Err(
                 ErrorCode::SemanticError("async functions cannot be nested".to_string())
                     .set_span(span),
             );
         }
-        let alias_first = self.bind_context.expr_context.prefer_resolve_alias();
         let original_context = self
             .bind_context
-            .replace_expr_context(ExprContext::InAsyncFunction { alias_first });
+            .replace_expr_context(ExprContext::InAsyncFunction);
         let result = match function {
             CoreAsyncFunction::Sleep(argument) => {
                 let (scalar, _) = *self.resolve_core(arena, argument.expr)?;
@@ -203,19 +215,19 @@ where A: TypeCheckAdapter
                     return_type,
                 ))
             }
-            // A sequence gives new values, and a dictionary or a stage file may change, so the
+            // A sequence gives new values, and a stage file may change, so the
             // result of a query calling them is not cached.
             CoreAsyncFunction::NextVal { sequence } => {
                 self.adapter.set_result_cache_uncacheable();
                 self.resolve_nextval_async_function(span, sequence)?
             }
-            CoreAsyncFunction::DictGet(function) => {
-                self.adapter.set_result_cache_uncacheable();
-                self.resolve_dict_get_async_function(arena, span, function)?
-            }
             CoreAsyncFunction::ReadFile(function) => {
                 self.adapter.set_result_cache_uncacheable();
                 self.resolve_read_file_async_function(arena, span, function)?
+            }
+            CoreAsyncFunction::GetPresignedUrl(function) => {
+                self.adapter.set_result_cache_uncacheable();
+                self.resolve_get_presigned_url_async_function(arena, span, function)?
             }
         };
         // Restore the original context
@@ -238,7 +250,7 @@ where A: TypeCheckAdapter
             }
             match &sequence.column {
                 ColumnID::Name(ident) => {
-                    let ident = normalize_identifier(ident, self.name_resolution_ctx);
+                    let ident = normalize_identifier(ident, self.object_names());
                     (ident.name.to_string(), format!("nextval({ident})"))
                 }
                 ColumnID::Position(pos) => {
@@ -265,82 +277,45 @@ where A: TypeCheckAdapter
         Ok(Box::new((async_func.into(), return_type)))
     }
 
-    fn resolve_dict_get_async_function(
+    fn resolve_stage_arg(
         &mut self,
         arena: &CoreExprArena<'_>,
-        span: Span,
-        function: &CoreDictGetFunction<'_>,
-    ) -> Result<Box<(ScalarExpr, DataType)>> {
-        // Get dict_name and dict_meta.
-        let (db_name, dict_name) = {
-            if function.dictionary.database.is_some() {
-                return Err(ErrorCode::SemanticError(
-                    "dict_get function argument identifier should contain one or two parts"
-                        .to_string(),
-                )
-                .set_span(span));
-            }
-            let db_name = function
-                .dictionary
-                .table
-                .as_ref()
-                .map(|ident| normalize_identifier(ident, self.name_resolution_ctx).name);
-            let dict_name = match &function.dictionary.column {
-                ColumnID::Name(ident) => normalize_identifier(ident, self.name_resolution_ctx).name,
-                ColumnID::Position(pos) => {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "dict_get function argument don't support identifier {pos}"
-                    ))
-                    .set_span(span));
+        arg: &CoreAsyncFunctionArg,
+    ) -> Result<(ScalarExpr, DataType)> {
+        if let CoreExpr::StageLocation { span, location } = arena.get(arg.expr) {
+            return Ok((
+                ConstantExpr {
+                    span: *span,
+                    value: Scalar::String(format!("@{location}")),
                 }
-            };
-            (db_name, dict_name)
-        };
-
-        // Get attr_name, attr_type and return_type.
-        let deref!((field_scalar, _field_data_type)) =
-            self.resolve_core(arena, function.field.expr)?;
-        let Ok(field_expr) = ConstantExpr::try_from(field_scalar.clone()) else {
-            return Err(ErrorCode::SemanticError(format!(
-                "invalid arguments for dict_get function, attr_name must be a constant string, but got {}",
-                function.field.display
-            ))
-            .set_span(field_scalar.span()));
-        };
-        let Some(attr_name) = field_expr.value.as_string() else {
-            return Err(ErrorCode::SemanticError(format!(
-                "invalid arguments for dict_get function, attr_name must be a constant string, but got {}",
-                function.field.display
-            ))
-            .set_span(field_scalar.span()));
-        };
-        let dictionary =
-            self.adapter
-                .resolve_dictionary(db_name.as_deref(), &dict_name, attr_name)?;
-
-        let mut args = Vec::with_capacity(1);
-        let deref!((key_scalar, key_type)) = self.resolve_core(arena, function.key.expr)?;
-
-        if dictionary.primary_type != key_type.remove_nullable() {
-            args.push(wrap_cast(&key_scalar, &dictionary.primary_type));
-        } else {
-            args.push(key_scalar);
+                .into(),
+                DataType::String,
+            ));
         }
-        let display_name = format!(
-            "dict_get({}.{dict_name}, {}, {})",
-            dictionary.db_name, function.field.display, function.key.display,
-        );
-        Ok(Box::new((
-            ScalarExpr::AsyncFunctionCall(AsyncFunctionCall {
-                span,
-                func_name: "dict_get".to_string(),
-                display_name,
-                return_type: Box::new(dictionary.attr_type.clone()),
-                arguments: args,
-                func_arg: AsyncFunctionArgument::DictGetFunction(dictionary.func_arg),
-            }),
-            dictionary.attr_type,
-        )))
+        let deref!((scalar, data_type)) = self.resolve_core(arena, arg.expr)?;
+        let scalar = cast_preserving_nullability(scalar, &data_type, DataType::String);
+        Ok((scalar, data_type))
+    }
+
+    fn resolve_constant_stage_file_arg(
+        &self,
+        span: Span,
+        stage_scalar: &ScalarExpr,
+    ) -> Result<StageFileFunctionArgument> {
+        let mut stage_arg = StageFileFunctionArgument {
+            stage_name: None,
+            stage_info: None,
+        };
+        if let ScalarExpr::ConstantExpr(constant) = stage_scalar
+            && let Some(stage) = constant.value.as_string()
+        {
+            let stage_name = parse_stage_name(stage)
+                .map_err(|err| ErrorCode::SemanticError(err.message()).set_span(span))?;
+            let stage_info = self.adapter.resolve_stage_file_info(span, &stage_name)?;
+            stage_arg.stage_name = Some(stage_name);
+            stage_arg.stage_info = Some(Box::new(stage_info));
+        }
+        Ok(stage_arg)
     }
 
     fn resolve_read_file_async_function(
@@ -354,32 +329,24 @@ where A: TypeCheckAdapter
         let mut has_nullable_arg = false;
 
         if let Some(stage) = function.stage.as_ref() {
-            let deref!((stage_scalar, stage_type)) = self.resolve_core(arena, stage.expr)?;
+            let (stage_scalar, stage_type) = self.resolve_stage_arg(arena, stage)?;
             has_nullable_arg |= stage_type.is_nullable_or_null();
-            let stage_scalar = if stage_type.remove_nullable() != DataType::String {
-                wrap_cast(&stage_scalar, &DataType::String)
-            } else {
-                stage_scalar
-            };
             resolved_args.push(stage_scalar);
         }
 
-        let deref!((location_scalar, location_type)) =
-            self.resolve_core(arena, function.location.expr)?;
-        has_nullable_arg |= location_type.is_nullable_or_null();
-        let location_scalar = if location_type.remove_nullable() != DataType::String {
-            wrap_cast(&location_scalar, &DataType::String)
+        let (location_scalar, location_type) = if function.stage.is_none() {
+            self.resolve_stage_arg(arena, &function.location)?
         } else {
-            location_scalar
+            let deref!((scalar, data_type)) = self.resolve_core(arena, function.location.expr)?;
+            (
+                cast_preserving_nullability(scalar, &data_type, DataType::String),
+                data_type,
+            )
         };
+        has_nullable_arg |= location_type.is_nullable_or_null();
         resolved_args.push(location_scalar);
 
-        let mut read_file_arg = ReadFileFunctionArgument {
-            stage_name: None,
-            stage_info: None,
-        };
-
-        if function.stage.is_none() {
+        let read_file_arg = if function.stage.is_none() {
             if let ScalarExpr::ConstantExpr(constant) = &resolved_args[0]
                 && let Some(location) = constant.value.as_string()
                 && !location.starts_with('@')
@@ -389,17 +356,13 @@ where A: TypeCheckAdapter
                 ))
                 .set_span(span));
             }
-        } else if let ScalarExpr::ConstantExpr(constant) = &resolved_args[0] {
-            if let Some(stage) = constant.value.as_string() {
-                let stage_name = parse_stage_name(stage)
-                    .map_err(|err| ErrorCode::SemanticError(err.message()).set_span(span))?;
-                let stage_info = self
-                    .adapter
-                    .resolve_read_file_stage_info(span, &stage_name)?;
-                read_file_arg.stage_name = Some(stage_name);
-                read_file_arg.stage_info = Some(Box::new(stage_info));
+            StageFileFunctionArgument {
+                stage_name: None,
+                stage_info: None,
             }
-        }
+        } else {
+            self.resolve_constant_stage_file_arg(span, &resolved_args[0])?
+        };
 
         let return_type = if has_nullable_arg {
             DataType::Nullable(Box::new(DataType::Binary))
@@ -426,5 +389,92 @@ where A: TypeCheckAdapter
             }),
             return_type,
         )))
+    }
+
+    fn resolve_get_presigned_url_async_function(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        span: Span,
+        function: &CoreGetPresignedUrlFunction,
+    ) -> Result<Box<(ScalarExpr, DataType)>> {
+        let mut resolved_args = Vec::with_capacity(if function.expire.is_some() { 3 } else { 2 });
+        let mut has_nullable_arg = false;
+
+        let (stage_scalar, stage_type) = self.resolve_stage_arg(arena, &function.stage)?;
+        has_nullable_arg |= stage_type.is_nullable_or_null();
+        resolved_args.push(stage_scalar);
+
+        let deref!((path_scalar, path_type)) = self.resolve_core(arena, function.path.expr)?;
+        has_nullable_arg |= path_type.is_nullable_or_null();
+        resolved_args.push(cast_preserving_nullability(
+            path_scalar,
+            &path_type,
+            DataType::String,
+        ));
+
+        if let Some(expire) = function.expire.as_ref() {
+            let deref!((expire_scalar, expire_type)) = self.resolve_core(arena, expire.expr)?;
+            has_nullable_arg |= expire_type.is_nullable_or_null();
+            let expire_scalar = cast_preserving_nullability(
+                expire_scalar,
+                &expire_type,
+                DataType::Number(NumberDataType::Int64),
+            );
+            if let Some((Scalar::Number(NumberScalar::Int64(secs)), _)) =
+                expire_scalar.constant_value(&self.func_ctx)
+                && secs <= 0
+            {
+                return Err(ErrorCode::SemanticError(format!(
+                    "get_presigned_url expiration time must be positive, got {secs}"
+                ))
+                .set_span(span));
+            }
+            resolved_args.push(expire_scalar);
+        }
+
+        let stage_arg = self.resolve_constant_stage_file_arg(span, &resolved_args[0])?;
+
+        let return_type = if has_nullable_arg {
+            DataType::Nullable(Box::new(DataType::String))
+        } else {
+            DataType::String
+        };
+
+        let display_name = if let Some(expire) = function.expire.as_ref() {
+            format!(
+                "get_presigned_url({}, {}, {})",
+                function.stage.display, function.path.display, expire.display
+            )
+        } else {
+            format!(
+                "get_presigned_url({}, {})",
+                function.stage.display, function.path.display
+            )
+        };
+        Ok(Box::new((
+            ScalarExpr::AsyncFunctionCall(AsyncFunctionCall {
+                span,
+                func_name: "get_presigned_url".to_string(),
+                display_name,
+                return_type: Box::new(return_type.clone()),
+                arguments: resolved_args,
+                func_arg: AsyncFunctionArgument::GetPresignedUrl(stage_arg),
+            }),
+            return_type,
+        )))
+    }
+}
+
+fn cast_preserving_nullability(
+    scalar: ScalarExpr,
+    data_type: &DataType,
+    target_base: DataType,
+) -> ScalarExpr {
+    if data_type == &DataType::Null || data_type.remove_nullable() == target_base {
+        scalar
+    } else if data_type.is_nullable() {
+        wrap_cast(&scalar, &target_base.wrap_nullable())
+    } else {
+        wrap_cast(&scalar, &target_base)
     }
 }

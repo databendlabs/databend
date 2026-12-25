@@ -293,7 +293,7 @@ mod tests {
             non_equi_conditions: vec![],
             join_type,
             marker_index: None,
-            from_correlated_subquery: false,
+            mark_nulls_from_key: false,
             probe_to_build: vec![],
             output_schema: DataSchemaRefExt::create(vec![DataField::new("k", int64_type())]),
             stat_info: None,

@@ -104,20 +104,6 @@ impl ParquetBlockWriter {
         }
     }
 
-    /// Align a virtual column file to its block without creating a separate marks file.
-    pub(super) fn with_page_rows(mut self, rows: Option<usize>) -> Result<Self> {
-        if rows == Some(0) || self.granule.is_some() || self.total_rows != 0 {
-            return Err(ErrorCode::BadArguments(
-                "virtual column page alignment requires a fresh writer and positive granule rows",
-            ));
-        }
-        if rows.is_some() {
-            self.inner.enable_page_layout();
-        }
-        self.page_rows = rows;
-        Ok(self)
-    }
-
     pub(super) fn write(&mut self, block: DataBlock) -> Result<()> {
         let Some(rows) = self.page_rows else {
             self.inner.write_block(block)?;
@@ -132,9 +118,8 @@ impl ParquetBlockWriter {
             let range = offset..offset + take;
 
             self.inner.write_block(block.slice(range.clone())).map_err(|err| {
-                let role = if self.granule.is_some() { "data" } else { "virtual_column" };
                 let err = err.add_message_back(format!(
-                    "Parquet {role} file: parent_rows={num_rows}, slice={range:?}, granule_rows={rows}"
+                    "Parquet data file: parent_rows={num_rows}, slice={range:?}, granule_rows={rows}"
                 ));
                 log::warn!("{err}");
                 err

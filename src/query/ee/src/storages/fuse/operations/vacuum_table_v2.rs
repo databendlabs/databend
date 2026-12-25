@@ -756,7 +756,6 @@ async fn purge_spatial_index_objects(
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
     let until = FuseTable::vacuum2_until_prefix(prefix, gc_root_timestamp);
     let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
-    let is_fs = operator.info().scheme() == opendal::Scheme::Fs.into_static();
     let mut lister = match operator.lister(prefix).await {
         Ok(lister) => lister,
         Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(0),
@@ -776,9 +775,6 @@ async fn purge_spatial_index_objects(
         }
         let path = entry.path();
         if path >= until.as_str() {
-            if is_fs {
-                continue;
-            }
             break;
         }
         if protected_locations.contains(path) {
@@ -839,7 +835,6 @@ async fn purge_virtual_column_objects(
     let file_remover = TableFiles::create(Arc::clone(ctx), operator.clone());
     let until = FuseTable::vacuum2_until_prefix(prefix, gc_root_timestamp);
     let uuid_cutoff = uuid_v7_cutoff(gc_root_timestamp);
-    let is_fs = operator.info().scheme() == opendal::Scheme::Fs.into_static();
     let mut lister = match operator.lister(prefix).await {
         Ok(lister) => lister,
         Err(err) if err.kind() == opendal::ErrorKind::NotFound => return Ok(0),
@@ -859,9 +854,6 @@ async fn purge_virtual_column_objects(
         }
         let path = entry.path();
         if path >= until.as_str() {
-            if is_fs {
-                continue;
-            }
             break;
         }
         if protected_locations.contains(path) {
@@ -985,56 +977,7 @@ fn block_path_hash(path: &str) -> u128 {
 async fn purge_blocks_before_gc_root(block_gc: &BlockGcContext<'_>) -> Result<BlockGcStats> {
     info!("Listing block files until prefix: {}", block_gc.until);
 
-    match block_gc.dal.info().scheme() {
-        scheme if scheme == opendal::Scheme::Fs.into_static() => {
-            purge_blocks_before_gc_root_fs(block_gc).await
-        }
-        _ => purge_blocks_before_gc_root_object_store_streaming(block_gc).await,
-    }
-}
-
-async fn purge_blocks_before_gc_root_fs(block_gc: &BlockGcContext<'_>) -> Result<BlockGcStats> {
-    let file_remover = TableFiles::create(Arc::clone(block_gc.ctx), block_gc.dal.clone());
-    let blocks_before_gc_root = list_gc_candidate_paths_until_prefix_fs(
-        block_gc.dal,
-        block_gc.block_location_prefix,
-        &block_gc.until,
-        block_gc.gc_root_meta_ts,
-    )
-    .await?;
-    let scanned_blocks = blocks_before_gc_root.len();
-    block_gc.ctx.set_status_info(&format!(
-        "Listed block paths before gc_root for table {}, elapsed: {:?}, block_location_prefix: {:?}, gc_root_timestamp: {:?}, blocks: {:?}",
-        block_gc.table_desc,
-        block_gc.start.elapsed(),
-        block_gc.block_location_prefix,
-        block_gc.gc_root_timestamp,
-        slice_summary(&blocks_before_gc_root)
-    ));
-
-    let mut stats = BlockGcStats {
-        scanned_blocks,
-        removed_blocks: 0,
-        removed_files: 0,
-    };
-    let mut block_chunk = Vec::with_capacity(VACUUM2_BLOCK_DELETE_CHUNK_SIZE);
-    for block_path in blocks_before_gc_root {
-        if !block_gc
-            .gc_root_blocks
-            .contains(&block_path_hash(&block_path))
-        {
-            block_chunk.push(block_path);
-            if block_chunk.len() == VACUUM2_BLOCK_DELETE_CHUNK_SIZE {
-                purge_block_chunk(&file_remover, block_gc, &block_chunk, &mut stats).await?;
-                block_chunk.clear();
-            }
-        }
-    }
-    if !block_chunk.is_empty() {
-        purge_block_chunk(&file_remover, block_gc, &block_chunk, &mut stats).await?;
-    }
-
-    Ok(stats)
+    purge_blocks_before_gc_root_object_store_streaming(block_gc).await
 }
 
 async fn purge_blocks_before_gc_root_object_store_streaming(
@@ -1086,34 +1029,6 @@ async fn purge_blocks_before_gc_root_object_store_streaming(
     }
 
     Ok(stats)
-}
-
-async fn list_gc_candidate_paths_until_prefix_fs(
-    dal: &Operator,
-    path: &str,
-    until: &str,
-    gc_root_meta_ts: DateTime<Utc>,
-) -> Result<Vec<String>> {
-    let mut lister = dal.lister(path).await?;
-    let mut entries = Vec::new();
-    while let Some(item) = lister.try_next().await? {
-        if item.metadata().is_file() {
-            entries.push(item);
-        }
-    }
-    entries.sort_by(|l, r| l.path().cmp(r.path()));
-
-    let mut res = Vec::new();
-    for entry in entries {
-        if entry.path() >= until {
-            info!("entry path: {} >= until: {}", entry.path(), until);
-            break;
-        }
-        if is_gc_candidate_segment_block(&entry, dal, gc_root_meta_ts).await? {
-            res.push(entry.path().to_owned());
-        }
-    }
-    Ok(res)
 }
 
 async fn purge_block_chunk(
@@ -1367,8 +1282,6 @@ mod tests {
     }
 
     mod memory {
-        use opendal::Scheme;
-
         use super::*;
 
         #[tokio::test(flavor = "multi_thread")]
@@ -1922,7 +1835,6 @@ mod tests {
                 granule_index_specs: &[],
                 start: std::time::Instant::now(),
             };
-            assert_ne!(dal.info().scheme(), Scheme::Fs.into_static());
 
             let stats = purge_blocks_before_gc_root(&block_gc).await?;
 

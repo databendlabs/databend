@@ -1,4 +1,4 @@
->>>> create or replace stage streaming_load_parquet url='fs:///tmp/streaming_load_parquet/';
+>>>> create or replace stage streaming_load_parquet url='s3://testbucket/streaming_load_parquet/' connection=(access_key_id='minioadmin' secret_access_key='minioadmin' endpoint_url='http://127.0.0.1:9900');
 >>>> CREATE or replace TABLE streaming_load_parquet (c1 string default 'ok', c2 int, c3 date);
 --'2021-01-01' as c3, '1' as c2
 >>>> copy into @streaming_load_parquet/q1.parquet from (select '2021-01-01' as c3, '1' as c2)  single=true include_query_id=false use_raw_path=true detailed_output=true overwrite=true;

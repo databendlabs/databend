@@ -132,6 +132,7 @@ impl FuseTable {
             table_meta_timestamps,
             serialize_hll,
             column_group_file: false,
+            demote_partial_level: true,
         })
     }
 

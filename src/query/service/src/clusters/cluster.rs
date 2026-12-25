@@ -52,11 +52,9 @@ use databend_common_meta_store::MetaStoreProvider;
 use databend_common_metrics::cluster::*;
 use databend_common_settings::FlightKeepAliveParams;
 use databend_common_settings::Settings;
-use databend_common_telemetry::report_node_telemetry;
 use databend_common_version::DATABEND_TELEMETRY_API_KEY;
 use databend_common_version::DATABEND_TELEMETRY_ENDPOINT;
 use databend_common_version::DATABEND_TELEMETRY_SOURCE;
-use databend_enterprise_resources_management::ResourcesManagement;
 use databend_meta_client::types::NodeInfo;
 use databend_meta_client::types::SeqV;
 use databend_storages_common_cache::CacheManager;
@@ -78,6 +76,8 @@ use tokio::time::sleep as tokio_async_sleep;
 use tokio::time::sleep;
 
 use super::control_channel::ControlChannel;
+use super::telemetry::report_node_telemetry;
+use crate::ee_features::ResourcesManagement;
 use crate::servers::flight::FlightClient;
 use crate::servers::flight::FlightOperation;
 use crate::servers::flight::add_flight_error_context;
@@ -855,15 +855,11 @@ impl ClusterDiscovery {
                 "enable_table_meta_cache": cfg.cache.enable_table_meta_cache,
                 "table_meta_snapshot_count": cfg.cache.table_meta_snapshot_count,
                 "table_meta_segment_bytes": cfg.cache.table_meta_segment_bytes,
-                "block_meta_count": cfg.cache.block_meta_count,
                 "segment_block_metas_count": cfg.cache.segment_block_metas_count,
                 "table_meta_statistic_count": cfg.cache.table_meta_statistic_count,
                 "segment_statistics_bytes": cfg.cache.segment_statistics_bytes,
-                "enable_table_index_bloom": cfg.cache.enable_table_index_bloom,
                 "table_bloom_index_meta_count": cfg.cache.table_bloom_index_meta_count,
-                "table_bloom_index_filter_count": cfg.cache.table_bloom_index_filter_count,
                 "table_bloom_index_filter_size": cfg.cache.table_bloom_index_filter_size,
-                "granule_index_marks_bytes": cfg.cache.granule_index_marks_bytes,
                 "table_prune_partitions_count": cfg.cache.table_prune_partitions_count,
                 "inverted_index_meta_count": cfg.cache.inverted_index_meta_count,
                 "inverted_index_lookup_size": cfg.cache.inverted_index_lookup_size,
@@ -871,8 +867,6 @@ impl ClusterDiscovery {
                 "vector_index_meta_count": cfg.cache.vector_index_meta_count,
                 "vector_index_filter_size": cfg.cache.vector_index_filter_size,
                 "vector_index_refine_size": cfg.cache.vector_index_refine_size,
-                "data_cache_in_memory_bytes": cfg.cache.data_cache_in_memory_bytes,
-                "table_data_cache_population_queue_size": cfg.cache.table_data_cache_population_queue_size,
                 "table_data_deserialized_data_bytes": cfg.cache.table_data_deserialized_data_bytes,
                 "disk_cache_max_bytes": CacheManager::instance().disk().map_or(0, |disk| disk.max_bytes()),
                 "disk_cache_sync_data": cfg.cache.disk_cache_config.sync_data
@@ -893,7 +887,6 @@ impl ClusterDiscovery {
                 "storage_allow_insecure": cfg.storage.allow_insecure
             },
             "meta_config": {
-                "meta_embedded": cfg.meta.embedded_dir.is_empty(),
                 "meta_client_timeout": cfg.meta.client_timeout_in_second,
                 "rpc_client_timeout_secs": cfg.query.common.rpc_client_timeout_secs,
                 "endpoints": cfg.meta.endpoints,

@@ -23,7 +23,6 @@ mod serializer;
 mod view;
 
 pub use serializer::GraphLinksSerializer;
-use view::CompressionInfo;
 use view::GraphLinksView;
 pub use view::LinksIterator;
 
@@ -95,25 +94,8 @@ impl GraphLinks {
         self.borrow_dependent()
     }
 
-    pub fn format(&self) -> GraphLinksFormat {
-        match self.view().compression {
-            CompressionInfo::Uncompressed { .. } => GraphLinksFormat::Plain,
-            CompressionInfo::Compressed { .. } => GraphLinksFormat::Compressed,
-        }
-    }
-
     pub fn num_points(&self) -> usize {
         self.view().reindex.len()
-    }
-
-    #[allow(dead_code)]
-    pub fn for_each_link(
-        &self,
-        point_id: PointOffsetType,
-        level: usize,
-        f: impl FnMut(PointOffsetType),
-    ) {
-        self.links(point_id, level).for_each(f);
     }
 
     #[inline]
@@ -123,20 +105,5 @@ impl GraphLinks {
 
     pub fn point_level(&self, point_id: PointOffsetType) -> usize {
         self.view().point_level(point_id)
-    }
-
-    /// Convert the graph links to a vector of edges, suitable for passing into
-    /// [`GraphLinksSerializer::new`] or using in tests.
-    pub fn into_edges(self) -> Vec<Vec<Vec<PointOffsetType>>> {
-        let mut edges = Vec::with_capacity(self.num_points());
-        for point_id in 0..self.num_points() {
-            let num_levels = self.point_level(point_id as PointOffsetType) + 1;
-            let mut levels = Vec::with_capacity(num_levels);
-            for level in 0..num_levels {
-                levels.push(self.links(point_id as PointOffsetType, level).collect());
-            }
-            edges.push(levels);
-        }
-        edges
     }
 }

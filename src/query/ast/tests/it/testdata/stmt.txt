@@ -16209,9 +16209,9 @@ AlterStage(
 
 
 ---------- Input ----------
-ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 'fs:///tmp/'
+ALTER STAGE IF EXISTS my_stage SET COMMENT = 'updated', URL = 's3://bucket/tmp/'
 ---------- Output ---------
-ALTER STAGE IF EXISTS my_stage SET URL = 'fs:///tmp/', COMMENT = 'updated'
+ALTER STAGE IF EXISTS my_stage SET URL = 's3://bucket/tmp/', COMMENT = 'updated'
 ---------- AST ------------
 AlterStage(
     AlterStageStmt {
@@ -16221,8 +16221,8 @@ AlterStage(
             AlterStageSetOptions {
                 location: Some(
                     UriLocation {
-                        protocol: "fs",
-                        name: "",
+                        protocol: "s3",
+                        name: "bucket",
                         path: "/tmp/",
                         connection: Connection {
                             visited_keys: {},
@@ -20493,205 +20493,6 @@ AttachTable(
 
 
 ---------- Input ----------
-CREATE DICTIONARY IF NOT EXISTS db.dict1 (id int, name string) PRIMARY KEY id SOURCE(mysql(host='127.0.0.1' port='3306')) COMMENT 'test dictionary';
----------- Output ---------
-CREATE DICTIONARY IF NOT EXISTS db.dict1(id Int32, name STRING)PRIMARY KEY id SOURCE(mysql( host = '127.0.0.1' port = '3306'))COMMENT 'test dictionary' 
----------- AST ------------
-CreateDictionary(
-    CreateDictionaryStmt {
-        create_option: CreateIfNotExists,
-        catalog: None,
-        database: Some(
-            Identifier {
-                span: Some(
-                    32..34,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary_name: Identifier {
-            span: Some(
-                35..40,
-            ),
-            name: "dict1",
-            quote: None,
-            ident_type: None,
-        },
-        columns: [
-            ColumnDefinition {
-                name: Identifier {
-                    span: Some(
-                        42..44,
-                    ),
-                    name: "id",
-                    quote: None,
-                    ident_type: None,
-                },
-                data_type: Int32,
-                expr: None,
-                check: None,
-                comment: None,
-                stats_truncate_len: None,
-            },
-            ColumnDefinition {
-                name: Identifier {
-                    span: Some(
-                        50..54,
-                    ),
-                    name: "name",
-                    quote: None,
-                    ident_type: None,
-                },
-                data_type: String,
-                expr: None,
-                check: None,
-                comment: None,
-                stats_truncate_len: None,
-            },
-        ],
-        primary_keys: [
-            Identifier {
-                span: Some(
-                    75..77,
-                ),
-                name: "id",
-                quote: None,
-                ident_type: None,
-            },
-        ],
-        source_name: Identifier {
-            span: Some(
-                85..90,
-            ),
-            name: "mysql",
-            quote: None,
-            ident_type: None,
-        },
-        source_options: {
-            "host": "127.0.0.1",
-            "port": "3306",
-        },
-        comment: Some(
-            "test dictionary",
-        ),
-    },
-)
-
-
----------- Input ----------
-SHOW CREATE DICTIONARY db.dict1;
----------- Output ---------
-SHOW CREATE DICTIONARY db.dict1
----------- AST ------------
-ShowCreateDictionary(
-    ShowCreateDictionaryStmt {
-        catalog: None,
-        database: Some(
-            Identifier {
-                span: Some(
-                    23..25,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary_name: Identifier {
-            span: Some(
-                26..31,
-            ),
-            name: "dict1",
-            quote: None,
-            ident_type: None,
-        },
-    },
-)
-
-
----------- Input ----------
-DROP DICTIONARY IF EXISTS db.dict1;
----------- Output ---------
-DROP DICTIONARY IF EXISTS db.dict1
----------- AST ------------
-DropDictionary(
-    DropDictionaryStmt {
-        if_exists: true,
-        catalog: None,
-        database: Some(
-            Identifier {
-                span: Some(
-                    26..28,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary_name: Identifier {
-            span: Some(
-                29..34,
-            ),
-            name: "dict1",
-            quote: None,
-            ident_type: None,
-        },
-    },
-)
-
-
----------- Input ----------
-RENAME DICTIONARY IF EXISTS db.dict1 TO db.dict2;
----------- Output ---------
-RENAME DICTIONARY IF EXISTS db.dict1 TO db.dict2
----------- AST ------------
-RenameDictionary(
-    RenameDictionaryStmt {
-        if_exists: true,
-        catalog: None,
-        database: Some(
-            Identifier {
-                span: Some(
-                    28..30,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary: Identifier {
-            span: Some(
-                31..36,
-            ),
-            name: "dict1",
-            quote: None,
-            ident_type: None,
-        },
-        new_catalog: None,
-        new_database: Some(
-            Identifier {
-                span: Some(
-                    40..42,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        new_dictionary: Identifier {
-            span: Some(
-                43..48,
-            ),
-            name: "dict2",
-            quote: None,
-            ident_type: None,
-        },
-    },
-)
-
-
----------- Input ----------
 REFRESH INVERTED INDEX idx2 ON db.t LIMIT 5;
 ---------- Output ---------
 REFRESH INVERTED INDEX idx2 ON db.t LIMIT 5
@@ -24809,7 +24610,7 @@ CopyIntoTable(
 
 ---------- Input ----------
 COPY INTO mytable
-    FROM 'fs:///path/to/data.csv'
+    FROM 's3://bucket/path/to/data.csv'
     FILE_FORMAT = (
         type = CSV
         field_delimiter = ','
@@ -24819,7 +24620,7 @@ COPY INTO mytable
     size_limit=10
     disable_variant_check=true;
 ---------- Output ---------
-COPY INTO mytable FROM 'fs:///path/to/data.csv' FILE_FORMAT = (field_delimiter = ',', record_delimiter = '\n', skip_header = 1, type = CSV)  SIZE_LIMIT = 10 PURGE = false FORCE = false DISABLE_VARIANT_CHECK = true ON_ERROR = abort RETURN_FAILED_ONLY = false
+COPY INTO mytable FROM 's3://bucket/path/to/data.csv' FILE_FORMAT = (field_delimiter = ',', record_delimiter = '\n', skip_header = 1, type = CSV)  SIZE_LIMIT = 10 PURGE = false FORCE = false DISABLE_VARIANT_CHECK = true ON_ERROR = abort RETURN_FAILED_ONLY = false
 ---------- AST ------------
 CopyIntoTable(
     CopyIntoTableStmt {
@@ -24827,8 +24628,8 @@ CopyIntoTable(
         src: Location(
             Uri(
                 UriLocation {
-                    protocol: "fs",
-                    name: "",
+                    protocol: "s3",
+                    name: "bucket",
                     path: "/path/to/data.csv",
                     connection: Connection {
                         visited_keys: {},
@@ -32415,32 +32216,6 @@ ShowStatistics(
 
 
 ---------- Input ----------
-SHOW DICTIONARIES FROM db LIKE 'dict%'
----------- Output ---------
-SHOW DICTIONARIES FROM db LIKE 'dict%'
----------- AST ------------
-ShowDictionaries(
-    ShowDictionariesStmt {
-        database: Some(
-            Identifier {
-                span: Some(
-                    23..25,
-                ),
-                name: "db",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        limit: Some(
-            Like {
-                pattern: "dict%",
-            },
-        ),
-    },
-)
-
-
----------- Input ----------
 DROP INVERTED INDEX IF EXISTS idx2 ON test_db.test
 ---------- Output ---------
 DROP INVERTED INDEX IF EXISTS idx2 ON test_db.test
@@ -36170,111 +35945,6 @@ Query(
         limit: [],
         offset: None,
         ignore_result: false,
-    },
-)
-
-
----------- Input ----------
-CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary
-(
-    user_name String,
-    age Int16
-)
-PRIMARY KEY username
-SOURCE (mysql(host='localhost' username='root' password='1234'))
-COMMENT 'This is a comment';
----------- Output ---------
-CREATE OR REPLACE DICTIONARY my_catalog.my_database.my_dictionary(user_name STRING, age Int16)PRIMARY KEY username SOURCE(mysql( host = 'localhost' password = '1234' username = 'root'))COMMENT 'This is a comment' 
----------- AST ------------
-CreateDictionary(
-    CreateDictionaryStmt {
-        create_option: CreateOrReplace,
-        catalog: Some(
-            Identifier {
-                span: Some(
-                    29..39,
-                ),
-                name: "my_catalog",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        database: Some(
-            Identifier {
-                span: Some(
-                    40..51,
-                ),
-                name: "my_database",
-                quote: None,
-                ident_type: None,
-            },
-        ),
-        dictionary_name: Identifier {
-            span: Some(
-                52..65,
-            ),
-            name: "my_dictionary",
-            quote: None,
-            ident_type: None,
-        },
-        columns: [
-            ColumnDefinition {
-                name: Identifier {
-                    span: Some(
-                        72..81,
-                    ),
-                    name: "user_name",
-                    quote: None,
-                    ident_type: None,
-                },
-                data_type: String,
-                expr: None,
-                check: None,
-                comment: None,
-                stats_truncate_len: None,
-            },
-            ColumnDefinition {
-                name: Identifier {
-                    span: Some(
-                        94..97,
-                    ),
-                    name: "age",
-                    quote: None,
-                    ident_type: None,
-                },
-                data_type: Int16,
-                expr: None,
-                check: None,
-                comment: None,
-                stats_truncate_len: None,
-            },
-        ],
-        primary_keys: [
-            Identifier {
-                span: Some(
-                    118..126,
-                ),
-                name: "username",
-                quote: None,
-                ident_type: None,
-            },
-        ],
-        source_name: Identifier {
-            span: Some(
-                135..140,
-            ),
-            name: "mysql",
-            quote: None,
-            ident_type: None,
-        },
-        source_options: {
-            "host": "localhost",
-            "password": "1234",
-            "username": "root",
-        },
-        comment: Some(
-            "This is a comment",
-        ),
     },
 )
 

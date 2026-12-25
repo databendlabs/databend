@@ -179,12 +179,15 @@ pub use databend_storages_common_index::SourceRows as BlockIndexSourceRows;
 
 pub type BlockIndexMergeCheck = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
-/// The caller verifies complete lineage; each output batch preserves source row order.
+/// The caller verifies that the lineage and `removed_rows` cover every source row; each output
+/// batch preserves source row order.
 pub struct BlockIndexMergeContext {
     pub operator: Operator,
     pub locations: TableMetaLocationGenerator,
     pub table_meta_timestamps: TableMetaTimestamps,
     pub outputs: Arc<Vec<Arc<Vec<BlockIndexSourceRows>>>>,
+    /// Source rows that no output keeps, such as rows a TTL deleted.
+    pub removed_rows: u64,
     pub threads: usize,
     pub max_live_writer_bytes: usize,
     pub check_interrupt: BlockIndexMergeCheck,
@@ -201,6 +204,17 @@ pub trait BlockIndexMerge: Send + Sync {
 
     /// Optional upfront source open / prefetch step overlapped with the data branch.
     fn prepare(
+        &self,
+        _operator: &Operator,
+        _threads: usize,
+        _check_interrupt: &BlockIndexMergeCheck,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Checks that the sources can be merged, as opening them for the merge would, without
+    /// keeping anything open.
+    fn validate(
         &self,
         _operator: &Operator,
         _threads: usize,

@@ -76,3 +76,6 @@ SELECT * FROM vector ORDER BY id;
 3 [0.010190959,0.01149214,0.023494562,0.008591366]
 4 [0.024801085,0.012556179,0.025798246,0.018770922]
 
+# A file cannot name OPAQUE, a type internal to Databend.
+statement error 1010
+select * from @data/arrow/ (files=>('opaque.arrow'), file_format=>'arrow')

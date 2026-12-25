@@ -32,8 +32,6 @@ use super::settings_getter_setter::SpillFileFormat;
 static DEFAULT_SETTINGS: OnceLock<Arc<DefaultSettings>> = OnceLock::new();
 
 // Default value of cost factor settings
-#[allow(dead_code)]
-static COST_FACTOR_COMPUTE_PER_ROW: u64 = 1;
 static COST_FACTOR_HASH_TABLE_PER_ROW: u64 = 10;
 static COST_FACTOR_AGGREGATE_PER_ROW: u64 = 5;
 static COST_FACTOR_NETWORK_PER_ROW: u64 = 50;
@@ -281,13 +279,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=500)),
                 }),
-                ("enable_backpressure_spiller", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Use new backpressure spiller.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("grouping_sets_channel_size", DefaultSettingValue {
                     value: UserSettingValue::UInt64(2),
                     desc: "Sets the channel size for grouping sets to union transformation.",
@@ -376,26 +367,12 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
-                ("storage_read_buffer_size", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1024 * 1024),
-                    desc: "Sets the byte size of the buffer used for reading data into memory.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
                 ("input_read_buffer_size", DefaultSettingValue {
                     value: UserSettingValue::UInt64(4 * 1024 * 1024),
                     desc: "Sets the memory size in bytes allocated to the buffer used by the buffered reader to read data from storage.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
-                ("enable_new_copy_for_text_formats", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Use new implementation for loading CSV files.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("purge_duplicated_files_in_copy", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
@@ -587,20 +564,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
                 }),
-                ("join_spilling_partition_bits", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(4),
-                    desc: "Set the number of partitions for join spilling. Default value is 4, it means 2^4 partitions.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=16)),
-                }),
-                ("join_spilling_buffer_threshold_per_proc_mb", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(512),
-                    desc: "Set the spilling buffer threshold (MB) for each join processor.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
                 ("spill_writer_memory_pool_size_mb", DefaultSettingValue {
                     value: UserSettingValue::UInt64(20),
                     desc: "Set the memory pool size (MB) for each spill writer.",
@@ -650,33 +613,12 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
-                ("enable_materialized_cte", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enable materialized common table expression.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("inlist_to_join_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1024),
                     desc: "Set the threshold for converting IN list to JOIN.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
-                ("nested_loop_join_threshold", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(10000),
-                    desc: "Deprecated; retained for compatibility and has no effect.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
-                ("enable_bloom_runtime_filter", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enables bloom runtime filter optimization for JOIN.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("enable_join_runtime_filter", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
@@ -719,13 +661,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
-                ("collation", DefaultSettingValue {
-                    value: UserSettingValue::String("utf8".to_owned()),
-                    desc: "Sets the character collation. Available values include \"utf8\".",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::String(vec!["utf8".into()])),
                 }),
                 ("max_result_rows", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
@@ -846,20 +781,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("enable_hive_parquet_predict_pushdown", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enables hive parquet predict pushdown  by setting this variable to 1, default value: 1",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("hive_parquet_chunk_size", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(16384),
-                    desc: "The max number of rows each read from parquet to databend processor",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("aggregate_spilling_memory_ratio", DefaultSettingValue {
                     value: UserSettingValue::UInt64(60),
@@ -1010,23 +931,9 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("enable_distributed_merge_into", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enables distributed execution for 'MERGE INTO'.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("enable_distributed_replace_into", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Enables distributed execution of 'REPLACE INTO'.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("enable_distributed_compact", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Deprecated; retained for compatibility and has no effect.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1063,13 +970,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
-                ("enable_aggregating_index_scan", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enables scanning aggregating index data while querying.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("enable_materialized_view_rewrite", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables rewriting queries to scan matching materialized views.",
@@ -1080,6 +980,13 @@ impl DefaultSettings {
                 ("enable_partial_update_dual_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Makes an UPDATE of a table with enable_partial_update also rewrite each changed block whole, so that binaries before v1.2.964, which do not know column groups, can still read the table after a rollback. Turn off once rolling back is no longer needed.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_maintenance_ttl", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Apply the table TTL during manual and automatic COMPACT and RECLUSTER. Does not affect MATERIALIZE TTL.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1112,13 +1019,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(2..=128)),
                 }),
-                ("use_parquet2", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "This setting is deprecated",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("enable_replace_into_partitioning", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables partitioning for replace-into statement (if table has cluster keys).",
@@ -1142,7 +1042,7 @@ impl DefaultSettings {
                 }),
                 ("enable_recluster_inverted_index_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Reuse compatible inverted indexes during recluster.",
+                    desc: "Reuse compatible inverted indexes during recluster and compaction.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1150,13 +1050,6 @@ impl DefaultSettings {
                 ("enable_recluster_multiway_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Enable streaming multiway merge for horizontal recluster MergeBlocks tasks.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("enable_recluster_lineage_gather", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Enable recluster MergeBlocks tasks to merge only the cluster keys into a row lineage, then read and decode the other columns page by page while the output blocks are gathered and written.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1215,17 +1108,17 @@ impl DefaultSettings {
                 }),
                 ("compact_max_block_selection", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1000),
-                    desc: "Limits the maximum number of imperfect blocks that can be selected during a compact operation.",
+                    desc: "Sets the imperfect block budget for compaction. Each segment dropped by TTL costs at least one block.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(2..=u64::MAX)),
                 }),
-                ("enable_distributed_recluster", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Deprecated; retained for compatibility and has no effect.",
+                ("compact_newest_data_wait_secs", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(3600),
+                    desc: "Seconds after its last write during which the newest small blocks of a partition only merge among themselves in compaction, rather than into a full block. 0 disables the wait.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("enable_parquet_page_index", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
@@ -1322,6 +1215,13 @@ impl DefaultSettings {
                 ("enable_table_schema_refresh", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Refresh table schemas from storage when listing system.tables, system.columns, or system.statistics, and refresh system.tables statistics. This reflects changes invisible to the meta server (currently only read-only ATTACH tables). Disabled by default; refreshing an ATTACH table may require multiple storage requests.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_compatible_masking_policy", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Creates masking policies with the compatible syntax, checked as before: the body may name columns that are not its parameters. Disabled by default: the body must read only its parameters.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1424,23 +1324,9 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=u32::MAX as u64)),
                 }),
-                ("enable_refresh_aggregating_index_after_write", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Deprecated: aggregating index refresh is disabled",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("parse_datetime_ignore_remainder", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Ignore trailing chars when parse string to datetime",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("enable_dst_hour_fix", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Time conversion handles invalid DST by adding an hour. Accuracy not guaranteed.(disable by default)",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1500,14 +1386,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
-                // This setting has been deprecated, retained to prevent set errors.
-                ("enable_geo_create_table", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Create and alter table with geometry/geography type",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("idle_transaction_timeout_secs", DefaultSettingValue {
                     value: UserSettingValue::UInt64(4 * 60 * 60),
@@ -1672,13 +1550,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
-                }),
-                ("dynamic_sample_time_budget_ms", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Time budget for dynamic sample in milliseconds",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("short_sql_max_length", DefaultSettingValue {
                     value: UserSettingValue::UInt64(2048),
@@ -1947,13 +1818,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
-                ("enable_experimental_new_join", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enables the experimental new join implement",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
-                }),
                 ("experimental_s3_storage_class", DefaultSettingValue {
                     value: {
                         let storage_class = Self::extract_s3_storage_class_config(&global_conf).unwrap_or_default();
@@ -2007,11 +1871,8 @@ impl DefaultSettings {
     fn storage_io_requests(num_cpus: u64) -> u64 {
         match GlobalConfig::try_get_instance() {
             None => std::cmp::min(num_cpus, 64),
-            Some(conf) => match conf.storage.params.is_fs() {
-                true => 48,
-                // This value is chosen based on the performance test of pruning phase on cloud platform.
-                false => 64,
-            },
+            // This value is chosen based on the performance test of pruning phase on cloud platform.
+            Some(_) => 64,
         }
     }
 
@@ -2030,21 +1891,6 @@ impl DefaultSettings {
             None => num_cpus::get() as u64,
             Some(conf) => {
                 let mut num_cpus = num_cpus::get() as u64;
-
-                if conf.storage.params.is_fs()
-                    && let Ok(n) = std::thread::available_parallelism()
-                {
-                    num_cpus = n.get() as u64;
-
-                    // Most of x86_64 CPUs have 2-way Hyper-Threading
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        if num_cpus >= 32 {
-                            num_cpus /= 2;
-                        }
-                    }
-                    // Detect CGROUPS ?
-                }
 
                 if conf.query.common.num_cpus != 0 {
                     num_cpus = conf.query.common.num_cpus;

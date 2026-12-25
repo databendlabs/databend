@@ -30,6 +30,9 @@ impl CacheDef for Marks {
     const POOL: Pool = Pool::Index;
 }
 
+/// The limit of the legacy backend; the shared one bounds the kind by its pool.
+pub const GRANULE_INDEX_MARKS_BYTES: usize = 256 * 1024 * 1024;
+
 /// One decoded mark column, one value per granule.
 #[derive(Clone, Debug)]
 pub struct GranuleMarkArray(pub ArrayRef);

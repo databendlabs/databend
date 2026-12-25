@@ -68,9 +68,6 @@ SELECT t.a, t.c FROM t_17581 t where a % 2 = 1 ORDER BY t.a offset 4996;
 9997 NULL
 9999 NULL
 
-statement ok
-set join_spilling_buffer_threshold_per_proc_mb = 0;
-
 query II
 SELECT t.a, t.c FROM t_17581 t join t_17581 tt on t.a = tt.a where t.a > 9990 order by a;
 ----
@@ -137,9 +134,6 @@ DROP DATABASE test_17581;
 
 statement ok
 unset force_window_data_spill;
-
-statement ok
-unset join_spilling_buffer_threshold_per_proc_mb;
 
 statement ok
 unset force_sort_data_spill;

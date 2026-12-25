@@ -17,6 +17,8 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 
+use databend_common_base::runtime::GlobalPruningRuntime;
+use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_catalog::plan::InternalColumnType;
@@ -82,7 +84,7 @@ pub struct ReadDataTransform {
     remaining_parts: VecDeque<PartInfoPtr>,
     async_output: Option<DataBlock>,
     phase: TwoPhaseStage,
-    expr_runtime_pruner: Option<ExprRuntimePruner>,
+    expr_runtime_pruner: Option<Arc<ExprRuntimePruner>>,
     two_phase_rf_gate: Arc<TwoPhaseRfGate>,
     two_phase_rf: Option<TwoPhaseRfPlan>,
     two_phase_rf_initialized: bool,
@@ -173,7 +175,7 @@ impl ReadDataTransform {
         Ok(())
     }
 
-    fn create_runtime_pruners(&self) -> Result<ExprRuntimePruner> {
+    fn create_runtime_pruners(&self) -> Result<Arc<ExprRuntimePruner>> {
         let read_settings = self.read_block_context.read_settings();
         let settings = self.context.get_settings();
         let threshold = settings.get_inlist_runtime_bloom_prune_threshold()? as usize;
@@ -183,7 +185,7 @@ impl ReadDataTransform {
             filter_exprs.extend(RuntimeFilterExpr::from_entry(filter));
         }
 
-        Ok(ExprRuntimePruner::new(
+        Ok(Arc::new(ExprRuntimePruner::new(
             self.func_ctx.clone(),
             self.table_schema.clone(),
             self.block_reader.operator(),
@@ -191,7 +193,7 @@ impl ReadDataTransform {
             self.block_reader.policy,
             threshold,
             filter_exprs,
-        ))
+        )))
     }
 
     /// Runtime scan statistics of a partition, including typed virtual column statistics.
@@ -233,6 +235,18 @@ impl ReadDataTransform {
                 _ = futures::future::select_all(rechecks) => {}
             }
         }
+    }
+
+    async fn prune_by_runtime_filters(&self, part: &PartInfoPtr) -> Result<bool> {
+        let pruner = self.expr_runtime_pruner.clone().unwrap();
+        if pruner.is_empty() {
+            return pruner.prune(part).await;
+        }
+        let runtime = GlobalPruningRuntime::try_instance()
+            .ok_or_else(|| ErrorCode::Internal("the global pruning runtime is not set up"))?;
+        let part = part.clone();
+        let task = runtime.spawn(async move { pruner.prune(&part).await });
+        Runtime::try_join_all([task]).await?.pop().unwrap()
     }
 
     fn classify_parts(&mut self, parts: Vec<PartInfoPtr>) -> Result<()> {
@@ -349,12 +363,7 @@ impl ReadDataTransform {
             let part_info = FuseBlockPartInfo::from_part(&part)?;
             let stats = Self::scan_statistics(part_info);
             if self.runtime_scan_filters.should_prune(stats)
-                || self
-                    .expr_runtime_pruner
-                    .as_ref()
-                    .unwrap()
-                    .prune(&part)
-                    .await?
+                || self.prune_by_runtime_filters(&part).await?
             {
                 continue;
             }

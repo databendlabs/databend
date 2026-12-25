@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -33,7 +34,6 @@ use databend_common_expression::ContextDeps;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::aggregate_function::AggregateRegistry;
-use databend_common_expression::types::DataType;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::UDFScript;
@@ -45,16 +45,19 @@ use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
 use smallvec::SmallVec;
 use tokio::runtime::Handle;
 
+use super::AstPool;
 use super::name_resolution::NameResolutionContext;
 use crate::BindContext;
 use crate::ColumnBinding;
 use crate::MetadataRef;
 use crate::binder::AliasLookup;
+use crate::binder::ItemValues;
+use crate::binder::ResolvedRef;
+use crate::binder::SelectItemId;
 use crate::binder::SelectItems;
 use crate::optimizer::ir::SExpr;
 use crate::planner::expression::UDFValidator;
 use crate::planner::expression::UdfValidationConfig;
-use crate::plans::DictGetFunctionArgument;
 
 const DEFAULT_DECIMAL_PRECISION: u8 = 38;
 const DEFAULT_DECIMAL_SCALE: u8 = 0;
@@ -69,19 +72,27 @@ mod async_functions;
 mod column;
 mod core_expr;
 mod date;
+mod definition;
 pub(crate) use date::AdjacentDayFunction;
 pub(crate) use date::adjacent_day_function;
 pub(crate) use date::extract_function;
 pub(crate) use date::last_day_function;
+pub(crate) use definition::CoreDefinition;
 mod grouping_key;
 mod in_list;
 mod lambda;
 mod literal;
+mod masking;
+pub(crate) use masking::column_masking_policy;
+pub(crate) use masking::masking_policy_signature;
 mod persisted;
 mod pre_aggregate;
 pub use grouping_key::GroupingKeyIdentities;
 pub use persisted::PersistedTypeCheckAdapter;
 mod resolve;
+mod resolve_names;
+pub(crate) use resolve_names::ClauseScope;
+use resolve_names::NameEnv;
 mod rewrite_function;
 mod scalar_constant;
 mod scalar_fold;
@@ -113,8 +124,17 @@ type CoreDisplayExprArg = (String, CoreExprId);
 type CoreDisplayExprArgs = SmallVec<[CoreDisplayExprArg; 4]>;
 type CoreUdfCallArgs = SmallVec<[(String, CoreExprId); 4]>;
 
+/// The lowered expressions of a query block, or of a definition bound on its
+/// own, such as the body of a SQL UDF.
 pub struct CoreExprArena<'a> {
+    /// The pool of the statement, which the binders of the subqueries in the
+    /// nodes move the ASTs they build into.
+    ast_pool: &'a AstPool,
     nodes: Vec<CoreExpr<'a>>,
+    /// Where the nodes that bind expressions built while binding them are
+    /// written, see `resolve_names::NameEnv`, by node.
+    name_envs: Vec<Arc<NameEnv>>,
+    node_envs: HashMap<CoreExprId, usize>,
     week_start: u64,
     /// Whether lowering read the session, such as `week_start` for `date_trunc(week, ...)`.
     reads_session_context: bool,
@@ -123,12 +143,20 @@ pub struct CoreExprArena<'a> {
     pub(super) aggregate_function_registry: &'static AggregateRegistry,
     /// How identifiers are normalized, for the parameters of lambdas.
     name_resolution_ctx: NameResolutionContext,
+    /// LIKE and bracket access calls on script variable references, see
+    /// `CoreExprArena::lower_script_values`.
+    script_var_ref_calls: Vec<CoreExprId>,
+    // Keyed by the original AST column's address, not its span.
+    script_var_values: HashMap<usize, Result<&'a Expr>>,
 }
 
 enum CoreExpr<'a> {
     ColumnRef {
         span: Span,
         column: &'a ColumnRef,
+        /// What the name refers to, once the names of the arena are resolved
+        /// before it is bound, see `resolve_names.rs`.
+        resolved: Option<Box<Result<ResolvedRef>>>,
     },
     Literal {
         span: Span,
@@ -267,13 +295,6 @@ struct CoreOrderByExpr {
     pub(super) nulls_first: Option<bool>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct StageLocationParam {
-    pub param_name: String,
-    pub relative_path: String,
-    pub stage_info: StageInfo,
-}
-
 #[derive(Clone, Copy)]
 pub enum NamespaceFunction {
     CurrentCatalog,
@@ -369,13 +390,6 @@ impl AuthFunction {
 pub struct TypeCheckSubqueryPlan {
     pub s_expr: SExpr,
     pub output_context: BindContext,
-}
-
-pub struct TypeCheckDictionary {
-    pub db_name: String,
-    pub attr_type: DataType,
-    pub primary_type: DataType,
-    pub func_arg: DictGetFunctionArgument,
 }
 
 #[derive(Clone)]
@@ -519,21 +533,15 @@ pub trait TypeCheckAdapter: Clone + Sized {
         Err(missing_type_check_adapter_dependency("sequence resolver"))
     }
 
-    fn resolve_dictionary(
-        &self,
-        _db_name: Option<&str>,
-        _dict_name: &str,
-        _attr_name: &str,
-    ) -> Result<TypeCheckDictionary> {
-        Err(missing_type_check_adapter_dependency("dictionary resolver"))
-    }
-
-    fn resolve_read_file_stage_info(&self, _span: Span, _stage_name: &str) -> Result<StageInfo> {
+    fn resolve_stage_file_info(&self, _span: Span, _stage_name: &str) -> Result<StageInfo> {
         Err(missing_type_check_adapter_dependency("stage resolver"))
     }
 
+    /// Bind `subquery`, whose ASTs built while binding are moved into
+    /// `ast_pool`, the pool of the query that contains it.
     fn bind_subquery(
         &self,
+        _ast_pool: &AstPool,
         _parent_context: &BindContext,
         _name_resolution_ctx: &NameResolutionContext,
         _metadata: MetadataRef,
@@ -582,10 +590,17 @@ pub struct TypeChecker<'a, A> {
     adapter: A,
     dialect: Dialect,
     func_ctx: FunctionContext,
-    name_resolution_ctx: &'a NameResolutionContext,
+    /// How the session normalizes names, which those of a query follow, see
+    /// `names`.
+    session_names: &'a NameResolutionContext,
     metadata: MetadataRef,
 
+    /// The SELECT aliases that a name not resolved before binding may resolve
+    /// to, with their values, see `column_target`.
     aliases: AliasLookup<'a>,
+    /// The values of the SELECT items that a name resolved before binding
+    /// refers to, by item, see `resolve_names.rs`. Never looked up by name.
+    item_values: ItemValues<'a>,
     // The SELECT items of a grouped query whose pre-aggregate forms the
     // aliases may resolve to, see `type_check/pre_aggregate.rs`.
     select_items: Option<SelectItems<'a>>,
@@ -598,14 +613,11 @@ pub struct TypeChecker<'a, A> {
     // This is used to allow aggregation function in window's aggregate function.
     in_window_function: bool,
 
-    // true if currently resolving a masking policy expression.
-    // This prevents infinite recursion when a masking policy references the masked column itself.
-    in_masking_policy: bool,
     apply_masking_policy: bool,
     /// Only the ScalarBinder for a SELECT WHERE enables this. New binders used by
     /// subqueries, JOIN, HAVING, and policy expressions do not inherit it.
-    masking_where_aliases: Option<(&'a CoreExprArena<'a>, &'a [(String, CoreExprId)])>,
-    resolving_masking_where_aliases: Vec<String>,
+    masking_where_aliases: Option<(&'a CoreExprArena<'a>, &'a [(SelectItemId, CoreExprId)])>,
+    resolving_masking_where_aliases: Vec<SelectItemId>,
     forbid_virtual_computed_column: bool,
 
     // Grouping-key matching state, see `grouping_key.rs`.
@@ -624,6 +636,9 @@ pub struct TypeChecker<'a, A> {
     binding_table_key: bool,
     // Whether the body of a SQL UDF is being bound, see `resolve_udf_definition`.
     binding_udf_body: bool,
+    /// What is being bound, a query or the body of a definition, see
+    /// `definition::BindingScope`.
+    scope: definition::BindingScope,
     allow_stored_column_rewrite: bool,
     stored_rewrite_depth: usize,
 }

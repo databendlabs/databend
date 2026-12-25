@@ -19,6 +19,8 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_catalog::cache_policy::CachePolicy;
@@ -67,6 +69,7 @@ use databend_common_storages_fuse::io::FuseLowLevelBlockReader;
 use databend_common_storages_fuse::io::FuseLowLevelFullRowReader;
 use databend_common_storages_fuse::operations::ReclusterIndexInput;
 use databend_common_storages_fuse::operations::ReclusterIndexRowRange;
+use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -96,6 +99,24 @@ struct ReclusterMergeConfig {
     minimum_batch: bool,
     lineage: bool,
     emit_order: bool,
+    ttl: Option<ReclusterMergeTtl>,
+}
+
+/// Removes expired rows as the inputs are read, so they are neither merged nor spilled.
+#[derive(Clone)]
+struct ReclusterMergeTtl {
+    filter: TransformTtlFilter,
+    /// The rows removed from the inputs of one group merge.
+    removed: Arc<AtomicUsize>,
+}
+
+impl ReclusterMergeTtl {
+    fn new(filter: TransformTtlFilter) -> Self {
+        Self {
+            filter,
+            removed: Arc::new(AtomicUsize::new(0)),
+        }
+    }
 }
 
 /// Source ordinals refer to the task inputs.
@@ -160,6 +181,7 @@ impl Transform for TransformPrepareReclusterIndex {
             rows,
             output_row,
             merged_names: self.merged_names.clone(),
+            compact: None,
         })))
     }
 }
@@ -268,7 +290,7 @@ where R::Converter: Send
 {
     fn next(&mut self) -> Result<(Option<(DataBlock, Column)>, bool)> {
         self.merge_config.abort_checker.try_check_aborting()?;
-        let mut block = {
+        let mut block = loop {
             let Some(ReclusterMergeInput {
                 input_block,
                 reader,
@@ -325,7 +347,17 @@ where R::Converter: Send
                 // Release reader buffers before the final batch is consumed.
                 reader.take().expect("initialized reader").finish()?;
             }
-            block
+            // The lineage columns above number the source rows, so filter after them.
+            let Some(ttl) = &self.merge_config.ttl else {
+                break block;
+            };
+            let block = ttl.filter.filter(block)?;
+            ttl.removed
+                .fetch_add(rows - block.num_rows(), Ordering::Relaxed);
+            if !block.is_empty() {
+                break block;
+            }
+            self.merge_config.abort_checker.try_check_aborting()?;
         };
         let rows = self.converter.convert(&block)?;
         let keys = rows.to_column();
@@ -353,6 +385,18 @@ struct ReclusterMultiwayMerge<R: Rows> {
     expected_rows: usize,
 }
 
+impl<R: Rows> ReclusterMultiwayMerge<R> {
+    /// Whether the output and the expired rows add up to the inputs.
+    fn rows_match(&self) -> bool {
+        let removed = self
+            .merge_config
+            .ttl
+            .as_ref()
+            .map_or(0, |ttl| ttl.removed.load(Ordering::Relaxed));
+        self.output_rows + removed == self.expected_rows
+    }
+}
+
 impl<R: Rows + 'static> ReclusterMergeExecution for ReclusterMultiwayMerge<R>
 where R::Converter: Send
 {
@@ -377,7 +421,7 @@ where R::Converter: Send
             self.output_rows += block.num_rows();
         }
         if self.merger.is_none() {
-            if self.output_rows != self.expected_rows {
+            if !self.rows_match() {
                 return Err(ErrorCode::Internal(
                     "recluster merge output row count mismatch",
                 ));
@@ -452,6 +496,8 @@ pub struct HorizontalReclusterSource {
 
 impl HorizontalReclusterSource {
     /// Build parallel group mergers followed by a second-stage merge of their outputs.
+    /// `ttl` removes the expired rows as the inputs are read.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_pipeline(
         ctx: Arc<QueryContext>,
         pipeline: &mut Pipeline,
@@ -460,8 +506,9 @@ impl HorizontalReclusterSource {
         stats: &ClusterStatsGenerator,
         lineage: bool,
         max_groups: usize,
+        ttl: Option<TransformTtlFilter>,
     ) -> Result<()> {
-        let merge_factory = ReclusterMergeFactory::prepare(ctx, table, task, stats, lineage)?;
+        let merge_factory = ReclusterMergeFactory::prepare(ctx, table, task, stats, lineage, ttl)?;
         let settings = merge_factory.merge_config.ctx.get_settings();
         let fixed = settings.get_enable_fixed_rows_sort()?;
         let groups = max_groups.min(merge_factory.input_blocks.len()).max(1);
@@ -528,6 +575,7 @@ impl ReclusterMergeFactory {
         task: &ReclusterTask,
         stats: &ClusterStatsGenerator,
         lineage: bool,
+        ttl: Option<TransformTtlFilter>,
     ) -> Result<Self> {
         let settings = ctx.get_settings();
         let schema = table.schema_with_stream();
@@ -644,6 +692,7 @@ impl ReclusterMergeFactory {
             minimum_batch,
             lineage,
             emit_order: false,
+            ttl: ttl.map(ReclusterMergeTtl::new),
         };
         Ok(Self {
             merge_config,
@@ -681,6 +730,8 @@ impl ReclusterMergeFactory {
         for (input_blocks, rows) in partitions.into_iter().zip(group_rows) {
             let mut config = self.merge_config.clone();
             config.emit_order = true;
+            // Each group checks its own rows.
+            config.ttl = config.ttl.map(|ttl| ReclusterMergeTtl::new(ttl.filter));
             factories.push(Self {
                 merge_config: config,
                 input_blocks,
@@ -859,6 +910,7 @@ mod tests {
             minimum_batch,
             lineage,
             emit_order: false,
+            ttl: None,
         };
         // A stream without an input has no rows.
         let mut probe = ReclusterMergeStream::<R>::new(None, &merge_config)?;
@@ -1321,6 +1373,7 @@ mod tests {
             kind: ReclusterTaskKind::MergeBlocks,
             overlap_depth: blocks.len(),
             virtual_column_layout: None,
+            ttl_filter: false,
             inverted_index_sources: blocks
                 .iter()
                 .map(|(_, block)| block.inverted_index_metas.clone().unwrap_or_default())
@@ -1368,6 +1421,7 @@ mod tests {
                     meta: output,
                     rows,
                     output_row: u64::from(source_row) * 2,
+                    compact: None,
                 })));
             }
             written
@@ -1405,7 +1459,7 @@ mod tests {
                         })
                         .collect(),
                 );
-                state.set_lineage(lineage);
+                state.set_lineage(lineage, 0);
             }
             pipeline.add_accumulating_transformer(move || {
                 TransformReclusterIndexMerge::new(state.clone())

@@ -34,6 +34,7 @@ use databend_common_expression::BlockMetaInfoPtr;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_pipeline_transforms::processors::AsyncAccumulatingTransform;
@@ -64,7 +65,6 @@ use databend_storages_common_table_meta::meta::merge_column_top_n_mut;
 use itertools::Itertools;
 use log::debug;
 use log::info;
-use log::warn;
 use opendal::Operator;
 
 use crate::FuseTable;
@@ -380,6 +380,9 @@ impl TableMutationAggregator {
             .transpose()
             .expect("table cluster keys should be valid")
             .unwrap_or_default();
+        let func_ctx = ctx
+            .get_function_context()
+            .expect("the query context should provide a function context");
         let write_segment_ctx = WriteSegmentCtx {
             dal: table.get_operator(),
             location_gen: table.meta_location_generator().clone(),
@@ -388,6 +391,7 @@ impl TableMutationAggregator {
             partition_key_count: table.partition_key_count(),
             partition_key_id: table.partition_key_id(),
             cluster_key_exprs: Arc::from(cluster_key_exprs),
+            func_ctx,
             schema: table.schema(),
             file_owner: table.file_owner(),
             kind,
@@ -438,6 +442,12 @@ impl TableMutationAggregator {
             self.accumulate_log_entry(entry)?;
         }
         Ok(self)
+    }
+
+    /// Rows the plan deleted without reading them: no mutation log reports them.
+    pub fn with_deleted_rows(mut self, rows: u64) -> Self {
+        self.logical_deleted_rows += rows;
+        self
     }
 
     fn accumulate_top_n(&mut self, top_n: Option<BlockTopN>) -> Result<()> {
@@ -654,21 +664,12 @@ impl TableMutationAggregator {
                     new_top_ns.push(block.top_n.unwrap_or_default());
                     virtual_inputs.push(block.virtual_input);
                 }
-                // Only compaction/reclustering output may be force-marked perfect to keep
-                // those operations at a fixed point. REPLACE/MERGE append after-images
-                // must retain the physical perfect-block count from reduce_block_metas.
-                let force_all_blocks_perfect = matches!(
-                    self.write_segment_ctx.kind,
-                    MutationKind::Compact | MutationKind::Recluster
-                ) && new_blocks.len() > 1;
-
                 let ctx = self.write_segment_ctx.clone();
                 tasks.push(async move {
                     // SegmentStatistics encoding and Zstd compression are CPU-heavy. Perform them
                     // in the bounded worker pool rather than serially before the first write.
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
-                    ctx.write_segment(new_blocks, stats, force_all_blocks_perfect, virtual_inputs)
-                        .await
+                    ctx.write_segment(new_blocks, stats, virtual_inputs).await
                 });
             }
         }
@@ -809,7 +810,6 @@ impl TableMutationAggregator {
             let write_segment_ctx = self.write_segment_ctx.clone();
 
             tasks.push(async move {
-                let mut force_all_blocks_perfect = false;
                 if let Some(loc) = location {
                     // read the old segment
                     let compact_segment_info = SegmentsIO::read_compact_segment(
@@ -925,7 +925,7 @@ impl TableMutationAggregator {
                     }
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, force_all_blocks_perfect, virtual_inputs)
+                        .write_segment(new_blocks, stats, virtual_inputs)
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -944,9 +944,15 @@ impl TableMutationAggregator {
                         )));
                     }
                     assert!(segment_mutation.deleted_blocks.is_empty());
-                    // There are more than 1 blocks, means that the blocks can no longer be compacted.
-                    // They can be marked as perfect blocks.
-                    force_all_blocks_perfect = segment_mutation.replaced_blocks.len() > 1;
+                    // A segment laid out again may end up empty: its tasks wrote fewer
+                    // blocks than planned, or the TTL removed all its rows.
+                    if segment_mutation.replaced_blocks.is_empty() {
+                        return Ok(SegmentLite {
+                            index,
+                            new_segment_info: None,
+                            origin_summary: None,
+                        });
+                    }
                     let mut new_blocks = Vec::new();
                     let mut new_hlls = Vec::new();
                     let mut new_top_ns = Vec::new();
@@ -963,7 +969,7 @@ impl TableMutationAggregator {
                     }
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, force_all_blocks_perfect, virtual_inputs)
+                        .write_segment(new_blocks, stats, virtual_inputs)
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -1161,6 +1167,8 @@ struct WriteSegmentCtx {
     partition_key_count: usize,
     partition_key_id: Option<u32>,
     cluster_key_exprs: Arc<[Expr<usize>]>,
+    /// Evaluates the cluster keys when a summary's cluster stats are rebuilt, like the writes.
+    func_ctx: FunctionContext,
     schema: TableSchemaRef,
     file_owner: Arc<TableFileOwner>,
     kind: MutationKind,
@@ -1176,7 +1184,6 @@ impl WriteSegmentCtx {
         &self,
         mut blocks: Vec<Arc<BlockMeta>>,
         stats: Option<Vec<u8>>,
-        force_all_blocks_perfect: bool,
         mut virtual_inputs: Vec<VirtualBlockInput>,
     ) -> Result<(Location, Statistics)> {
         let location = self
@@ -1191,16 +1198,6 @@ impl WriteSegmentCtx {
             new_summary = summary;
         }
         new_summary.virtual_segment_schema = virtual_schema;
-        if force_all_blocks_perfect {
-            // To fix issue #13217.
-            if new_summary.block_count > new_summary.perfect_block_count {
-                warn!(
-                    "{}: generate new segment: {}, perfect_block_count: {}, block_count: {}",
-                    self.kind, location, new_summary.perfect_block_count, new_summary.block_count,
-                );
-                new_summary.perfect_block_count = new_summary.block_count;
-            }
-        }
         if new_summary.cluster_stats.is_none()
             && let Some(cluster_key_info) = self.cluster_key_info.as_ref()
             && !self.cluster_key_exprs.is_empty()
@@ -1208,6 +1205,7 @@ impl WriteSegmentCtx {
             let prepared_exprs =
                 prepare_cluster_key_exprs(&self.cluster_key_exprs, self.schema.as_ref());
             new_summary.cluster_stats = Some(cluster_stats_from_col_stats(
+                &self.func_ctx,
                 &prepared_exprs,
                 &new_summary.col_stats,
                 new_summary.row_count,

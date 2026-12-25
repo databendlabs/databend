@@ -24,7 +24,6 @@ use databend_storages_common_pruner::VirtualReadSlotId;
 use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::SingleColumnMeta;
 
-use super::block_format::FuseParquetBlockFormat;
 use super::granule_group::build_granule_groups;
 use super::parquet_data_source::ParquetDataSource;
 use crate::FuseBlockPartInfo;
@@ -39,7 +38,6 @@ pub struct ReadBlockContext {
     read_settings: ReadSettings,
     storage_format: FuseStorageFormat,
     block_read_ctx: BlockReadContext,
-    block_format: FuseParquetBlockFormat,
     virtual_reader: Arc<Option<VirtualColumnReader>>,
     max_block_size: usize,
 }
@@ -49,14 +47,12 @@ impl ReadBlockContext {
         ctx: Arc<dyn TableContext>,
         storage_format: FuseStorageFormat,
         block_read_ctx: BlockReadContext,
-        block_format: FuseParquetBlockFormat,
         virtual_reader: Arc<Option<VirtualColumnReader>>,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             read_settings: ReadSettings::from_ctx(&ctx)?,
             storage_format,
             block_read_ctx,
-            block_format,
             virtual_reader,
             max_block_size: ctx.get_settings().get_max_block_size()? as usize,
         }))
@@ -87,13 +83,8 @@ impl ReadBlockContext {
         &self,
         fuse_part: &FuseBlockPartInfo,
     ) -> Result<crate::io::BlockReadResult> {
-        self.block_format
-            .read_data_by_merge_io(
-                &self.block_read_ctx,
-                &self.read_settings,
-                &fuse_part.data_files(),
-                &None,
-            )
+        self.block_read_ctx
+            .read_files_by_merge_io(&self.read_settings, &fuse_part.data_files(), &None)
             .await
     }
 
@@ -104,13 +95,8 @@ impl ReadBlockContext {
 
         let Some(virtual_reader) = self.virtual_reader.as_ref().as_ref() else {
             let data = self
-                .block_format
-                .read_data_by_merge_io(
-                    &self.block_read_ctx,
-                    &self.read_settings,
-                    &data_files,
-                    &None,
-                )
+                .block_read_ctx
+                .read_files_by_merge_io(&self.read_settings, &data_files, &None)
                 .await?;
             return Ok(ParquetDataSource {
                 data,
@@ -132,8 +118,7 @@ impl ReadBlockContext {
 
         let (virtual_source, base_res) = tokio::join!(
             self.read_virtual_data(fuse_part),
-            self.block_format.read_data_by_merge_io(
-                &self.block_read_ctx,
+            self.block_read_ctx.read_files_by_merge_io(
                 &self.read_settings,
                 &data_files,
                 &planned_ignore,
@@ -143,13 +128,8 @@ impl ReadBlockContext {
         let data = if virtual_source.is_none() && planned_ignore.is_some() {
             // Virtual sidecar read failed after skipping ignored source columns;
             // re-read the base block with all projected source columns intact.
-            self.block_format
-                .read_data_by_merge_io(
-                    &self.block_read_ctx,
-                    &self.read_settings,
-                    &data_files,
-                    &None,
-                )
+            self.block_read_ctx
+                .read_files_by_merge_io(&self.read_settings, &data_files, &None)
                 .await?
         } else {
             base_res?

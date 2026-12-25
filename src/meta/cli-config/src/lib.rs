@@ -872,11 +872,6 @@ pub struct FileLogConfig {
     #[clap(long = "log-file-max-size", default_value = "4294967296")]
     #[serde(rename = "max_size")]
     pub file_max_size: usize,
-
-    /// Deprecated fields, used for catching error, will be removed later.
-    #[clap(skip)]
-    #[serde(rename = "prefix_filter")]
-    pub file_prefix_filter: Option<String>,
 }
 
 impl Default for FileLogConfig {
@@ -914,9 +909,6 @@ impl From<InnerFileLogConfig> for FileLogConfig {
             file_format: inner.format.to_string(),
             file_limit: inner.limit,
             file_max_size: inner.max_size,
-
-            // Deprecated Fields
-            file_prefix_filter: None,
         }
     }
 }

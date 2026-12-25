@@ -33,6 +33,7 @@ use crate::FUSE_OPT_KEY_BLOCK_PER_SEGMENT;
 use crate::FuseTable;
 use crate::Table;
 use crate::TableContext;
+use crate::operations::TtlDrop;
 use crate::operations::common::CommitMeta;
 use crate::operations::common::CommitSink;
 use crate::operations::common::ConflictResolveContext;
@@ -146,15 +147,28 @@ impl FuseTable {
         })
     }
 
+    /// Compact blocks, also dropping what `ttl` proves expired.
     #[async_backtrace::framed]
-    pub(crate) async fn do_compact_blocks(
+    pub async fn compact_blocks(
         &self,
         ctx: Arc<dyn TableContext>,
         limits: CompactionLimits,
         push_downs: Option<PushDownInfo>,
+        ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
+        self.check_format_supported()?;
+        if limits.segment_limit == Some(0) {
+            return Ok(None);
+        }
+        // A single block needs no compaction, but may still have expired.
+        let min_blocks = if ttl.is_some() { 1 } else { 2 };
         let compact_options = if let Some(v) = self
-            .compact_options(limits.segment_limit, limits.block_limit, ctx.cache_policy())
+            .compact_options(
+                limits.segment_limit,
+                limits.block_limit,
+                ctx.cache_policy(),
+                min_blocks,
+            )
             .await?
         {
             v
@@ -187,6 +201,7 @@ impl FuseTable {
                 &push_downs,
             )?);
         }
+        mutator.ttl = ttl;
 
         let partitions = mutator.target_select().await?;
         if partitions.is_empty() {
@@ -204,7 +219,8 @@ impl FuseTable {
         num_segment_limit: Option<usize>,
         policy: CachePolicy,
     ) -> Result<Option<CompactOptions>> {
-        self.compact_options(num_segment_limit, None, policy).await
+        self.compact_options(num_segment_limit, None, policy, 2)
+            .await
     }
 
     #[async_backtrace::framed]
@@ -213,6 +229,7 @@ impl FuseTable {
         num_segment_limit: Option<usize>,
         num_block_limit: Option<usize>,
         policy: CachePolicy,
+        min_blocks: u64,
     ) -> Result<Option<CompactOptions>> {
         let snapshot_opt = self.read_table_snapshot_with_policy(policy).await?;
         let base_snapshot = if let Some(val) = snapshot_opt {
@@ -222,7 +239,7 @@ impl FuseTable {
             return Ok(None);
         };
 
-        if base_snapshot.summary.block_count <= 1 {
+        if base_snapshot.summary.block_count < min_blocks {
             return Ok(None);
         }
 

@@ -13,8 +13,19 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use databend_common_ast::ast::ColumnID;
+use databend_common_ast::ast::ColumnRef;
+use databend_common_ast::ast::Expr;
+use databend_common_ast::ast::Identifier;
+use databend_common_ast::ast::Pivot;
+use databend_common_ast::ast::PivotValues;
+use databend_common_ast::ast::Query;
+use databend_common_ast::ast::Statement;
 use databend_storages_common_table_meta::table::stored_query_namespace;
+use derive_visitor::DriveMut;
+use derive_visitor::VisitorMut;
 
 /// How a table name is matched against the CTEs in scope.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,12 +52,37 @@ impl CteResolution {
 /// independently of the session that reads it.
 ///
 /// Constructors only produce the valid combinations: a stored namespace always
-/// comes with [`CteResolution::UnqualifiedOnly`].
+/// comes with [`CteResolution::UnqualifiedOnly`], and only a statement of a
+/// script has script variable references.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefinitionScope {
     namespace: Option<(String, String)>,
     cte_resolution: CteResolution,
+    script_var_refs: Option<ScriptVarRefs>,
 }
+
+/// A bare name `x` or `r.col` that a script marks as a script variable reference.
+/// It reads as `value` if SQL resolves nothing by it, and as ambiguous otherwise.
+#[derive(Clone, Debug)]
+pub struct ScriptVarRef {
+    /// The row variable of `r.col`, or `None` for a bare name.
+    pub table: Option<String>,
+    pub column: String,
+    /// The value, as the script writes it for `:var`.
+    pub value: Expr,
+}
+
+/// Compared by identity: equal only for clones of one statement's scope.
+#[derive(Clone, Debug)]
+struct ScriptVarRefs(Arc<[ScriptVarRef]>);
+
+impl PartialEq for ScriptVarRefs {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ScriptVarRefs {}
 
 impl DefinitionScope {
     /// Ordinary SQL: unqualified tables resolve in the session's catalog and database.
@@ -54,11 +90,20 @@ impl DefinitionScope {
         Self::default()
     }
 
+    /// A statement of a script. Its tables resolve as in the session.
+    pub fn script(names: Vec<ScriptVarRef>) -> Self {
+        DefinitionScope {
+            script_var_refs: (!names.is_empty()).then(|| ScriptVarRefs(names.into())),
+            ..Self::session()
+        }
+    }
+
     /// SQL written in `catalog.database`, e.g. a definition being created.
     pub fn in_namespace(catalog: String, database: String) -> Self {
         DefinitionScope {
             namespace: Some((catalog, database)),
             cte_resolution: CteResolution::UnqualifiedOnly,
+            script_var_refs: None,
         }
     }
 
@@ -74,6 +119,7 @@ impl DefinitionScope {
             None => DefinitionScope {
                 namespace: None,
                 cte_resolution: CteResolution::IgnoreQualifier,
+                script_var_refs: None,
             },
         }
     }
@@ -87,10 +133,85 @@ impl DefinitionScope {
         self.cte_resolution
     }
 
+    /// The value of the marked column reference `table.column`. Names compare as
+    /// the script wrote them.
+    pub(crate) fn script_var_ref(
+        &self,
+        table: Option<&Identifier>,
+        column: &Identifier,
+    ) -> Option<&Expr> {
+        if !column.is_script_var_ref() {
+            return None;
+        }
+        self.script_var_refs
+            .as_ref()?
+            .0
+            .iter()
+            .find(|name| {
+                name.table.as_deref() == table.map(|table| table.name.as_str())
+                    && name.column == column.name
+            })
+            .map(|name| &name.value)
+    }
+
+    pub(crate) fn has_script_var_refs(&self) -> bool {
+        self.script_var_refs.is_some()
+    }
+
+    /// Replace script variable references with their values where SQL expects a literal.
+    pub(crate) fn read_literal_script_var_refs(&self, stmt: &mut Statement) {
+        if self.script_var_refs.is_some() {
+            stmt.drive_mut(&mut LiteralScriptVarRefs { scope: self });
+        }
+    }
+
     /// Whether identical SQL text binds as it would in the session. Caches keyed by
     /// SQL text and session state are only valid in that case.
     pub fn is_session(&self) -> bool {
         *self == Self::session()
+    }
+
+    /// Whether the SQL being bound is a stored definition.
+    pub fn is_stored_definition(&self) -> bool {
+        self.namespace.is_some() || self.cte_resolution != CteResolution::default()
+    }
+}
+
+#[derive(VisitorMut)]
+#[visitor(Query(enter), Pivot(enter))]
+struct LiteralScriptVarRefs<'a> {
+    scope: &'a DefinitionScope,
+}
+
+impl LiteralScriptVarRefs<'_> {
+    /// LIMIT and OFFSET read no column.
+    fn enter_query(&mut self, query: &mut Query) {
+        for expr in query.limit.iter_mut().chain(query.offset.iter_mut()) {
+            self.read_value(expr);
+        }
+    }
+
+    /// PIVOT values are literals.
+    fn enter_pivot(&mut self, pivot: &mut Pivot) {
+        if let PivotValues::ColumnValues(values) = &mut pivot.values {
+            values.iter_mut().for_each(|value| self.read_value(value));
+        }
+    }
+
+    fn read_value(&self, expr: &mut Expr) {
+        if let Expr::ColumnRef {
+            column:
+                ColumnRef {
+                    database: None,
+                    table,
+                    column: ColumnID::Name(ident),
+                },
+            ..
+        } = expr
+            && let Some(value) = self.scope.script_var_ref(table.as_ref(), ident)
+        {
+            *expr = value.clone();
+        }
     }
 }
 
@@ -126,7 +247,21 @@ mod tests {
         assert!(!stored.is_session());
         assert!(!stored.cte_resolution().may_reference_cte(true));
         assert!(stored.cte_resolution().may_reference_cte(false));
+        assert!(legacy.is_stored_definition());
+        assert!(stored.is_stored_definition());
 
         assert!(DefinitionScope::session().is_session());
+        assert!(!DefinitionScope::session().is_stored_definition());
+        // A script statement binds in the session but must not share caches.
+        let script = DefinitionScope::script(vec![ScriptVarRef {
+            table: None,
+            column: "n".to_string(),
+            value: Expr::Literal {
+                span: None,
+                value: databend_common_ast::ast::Literal::UInt64(1),
+            },
+        }]);
+        assert!(!script.is_session());
+        assert!(!script.is_stored_definition());
     }
 }

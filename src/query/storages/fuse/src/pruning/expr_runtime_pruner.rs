@@ -31,7 +31,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::TableSchemaRef;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_index::statistics_to_domain;
+use databend_storages_common_index::stored_column_domain;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use log::info;
@@ -227,6 +227,10 @@ impl ExprRuntimePruner {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.exprs.is_empty()
+    }
+
     /// Prune a partition based on expressions.
     /// Returns true if the partition should be pruned.
     pub async fn prune(&self, part: &PartInfoPtr) -> Result<bool> {
@@ -331,12 +335,16 @@ fn prune_by_statistics(
     let name = column_refs.keys().last().unwrap();
 
     if let Some(stats) = column_stats {
-        let column_ids = table_schema.leaf_columns_of(name);
+        let column = table_schema.inner_column(name);
+        let column_ids = column
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.leaf_column_ids());
         if column_ids.len() == 1
             && let Some(stat) = stats.get(&column_ids[0])
         {
-            let stats = vec![stat];
-            let domain = statistics_to_domain(stats, ty, Some(row_count));
+            let has_nullable_ancestor = column.is_some_and(|c| c.has_nullable_ancestor());
+            let domain =
+                stored_column_domain(vec![stat], ty, Some(row_count), has_nullable_ancestor);
 
             let mut input_domains = HashMap::new();
             input_domains.insert(name.to_string(), domain);
@@ -550,6 +558,61 @@ mod tests {
         );
 
         assert!(!pruner.prune(&part).await?);
+        Ok(())
+    }
+
+    /// Blocks written before a field of a nullable tuple read as NULL where the tuple is NULL
+    /// counted no NULL for those rows, so a probe expression on its NULLs cannot prune by a
+    /// null count of 0.
+    #[test]
+    fn test_runtime_stats_pruner_keeps_null_tuple_fields() -> Result<()> {
+        let int = TableDataType::Number(NumberDataType::Int32);
+        let tuple = |nullable: bool| {
+            let tuple = TableDataType::Tuple {
+                fields_name: vec!["x".to_string()],
+                fields_type: vec![int.clone()],
+            };
+            if nullable {
+                tuple.wrap_nullable()
+            } else {
+                tuple
+            }
+        };
+        let schema = Arc::new(TableSchema::new(vec![
+            TableField::new("v", tuple(true)),
+            TableField::new("w", tuple(false)),
+        ]));
+        // The fields store 0 in every row, counted as no NULL.
+        let zero = Scalar::Number(NumberScalar::Int32(0));
+        let stats: StatisticsOfColumns = ["v:x", "w:x"]
+            .into_iter()
+            .map(|name| {
+                let stat = ColumnStatistics::new(zero.clone(), zero.clone(), 0, 0, None);
+                (schema.leaf_columns_of(&name.to_string())[0], stat)
+            })
+            .collect();
+        for (name, pruned) in [("v:x", false), ("w:x", true)] {
+            let column = Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: name.to_string(),
+                data_type: DataType::Number(NumberDataType::Int32).wrap_nullable(),
+                display_name: name.to_string(),
+            });
+            let is_not_null =
+                check_function(None, "is_not_null", &[], vec![column], &BUILTIN_FUNCTIONS)?;
+            let is_null = check_function(None, "not", &[], vec![is_not_null], &BUILTIN_FUNCTIONS)?;
+            assert_eq!(
+                prune_by_statistics(
+                    &FunctionContext::default(),
+                    &schema,
+                    &is_null,
+                    Some(&stats),
+                    3
+                ),
+                pruned,
+                "{name}"
+            );
+        }
         Ok(())
     }
 

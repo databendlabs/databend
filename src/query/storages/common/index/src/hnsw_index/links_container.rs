@@ -65,10 +65,6 @@ impl LinksContainer {
         }
     }
 
-    pub fn push(&mut self, link: PointOffsetType) {
-        self.links.push(link);
-    }
-
     pub fn links(&self) -> &[PointOffsetType] {
         &self.links
     }
@@ -82,6 +78,7 @@ impl LinksContainer {
     }
 
     /// Put points into the container.
+    #[cfg(test)]
     pub fn fill_from(&mut self, points: impl Iterator<Item = PointOffsetType>) {
         self.links.clear();
         self.links.extend(points);

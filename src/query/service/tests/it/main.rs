@@ -23,7 +23,6 @@ mod clusters;
 mod configs;
 mod databases;
 mod distributed;
-mod frame;
 mod indexes;
 mod local_functions;
 mod metrics;

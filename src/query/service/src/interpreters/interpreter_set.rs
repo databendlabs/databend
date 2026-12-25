@@ -25,6 +25,7 @@ use databend_common_expression::cast_scalar;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_settings::is_retired_setting;
 use databend_common_sql::plans::Plan;
 use databend_common_sql::plans::SetPlan;
 use databend_common_sql::plans::SetScalarsOrQuery;
@@ -82,6 +83,10 @@ impl SetInterpreter {
             let ok = match var.to_lowercase().as_str() {
                 // To be compatible with some drivers
                 "sql_mode" | "autocommit" => false,
+                s if is_retired_setting(s) => {
+                    log::warn!("Ignoring retired setting: {}", var);
+                    false
+                }
                 "timezone" => {
                     // check if the timezone is valid
                     let tz = scalar.trim_matches(|c| c == '\'' || c == '\"');

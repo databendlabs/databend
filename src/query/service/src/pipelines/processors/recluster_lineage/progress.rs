@@ -46,8 +46,6 @@ impl ProgressTimer {
 pub(super) struct ReadCounters {
     pub(super) reads: u64,
     pub(super) read_bytes: u64,
-    /// Reads held back because the bytes waiting for decoding exceeded the budget.
-    pub(super) budget_holds: u64,
     pub(super) peak_in_flight: usize,
 }
 

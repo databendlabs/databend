@@ -217,9 +217,13 @@ pub enum TokenKind {
     #[regex(r#"\$[0-9]+"#)]
     ColumnPosition,
 
-    #[regex(r#"`([^`]|``)*`"#)]
-    #[regex(r#""([^"\\]|\\.|"")*""#)]
-    #[regex(r#"'([^'\\]|\\.|'')*'"#)]
+    // `(a|b)*` written as `a*(ba*)*`: logos lexes each repetition of `(a|b)*` with a call, which
+    // overflows the stack of a debug build on a literal of a few hundred KiB. Only the plain
+    // `[^']*` runs are lexed in a loop: each escape or doubled quote still takes a call, and so
+    // does each character of `$$ ... $$` below. Release builds turn the calls into a loop.
+    #[regex(r#"`[^`]*(``[^`]*)*`"#)]
+    #[regex(r#""[^"\\]*((\\.|"")[^"\\]*)*""#)]
+    #[regex(r#"'[^'\\]*((\\.|'')[^'\\]*)*'"#)]
     LiteralString,
 
     #[regex(r#"\$\$([^\$]|(\$[^\$]))*\$\$"#)]
@@ -484,6 +488,8 @@ pub enum TokenKind {
     BOTH,
     #[token("BY", ignore(ascii_case))]
     BY,
+    #[token("BYTEINT", ignore(ascii_case))]
+    BYTEINT,
     #[token("BROTLI", ignore(ascii_case))]
     BROTLI,
     #[token("BZ2", ignore(ascii_case))]
@@ -614,6 +620,8 @@ pub enum TokenKind {
     DAY,
     #[token("DECADE", ignore(ascii_case))]
     DECADE,
+    #[token("DEC", ignore(ascii_case))]
+    DEC,
     #[token("DECIMAL", ignore(ascii_case))]
     DECIMAL,
     #[token("DECLARE", ignore(ascii_case))]
@@ -672,6 +680,8 @@ pub enum TokenKind {
     ELSE,
     #[token("EMPTY_FIELD_AS", ignore(ascii_case))]
     EMPTY_FIELD_AS,
+    #[token("EMPTY_FIELD_AS_NULL", ignore(ascii_case))]
+    EMPTY_FIELD_AS_NULL,
     #[token("ENABLE", ignore(ascii_case))]
     ENABLE,
     #[token("ENABLE_VIRTUAL_HOST_STYLE", ignore(ascii_case))]
@@ -721,6 +731,8 @@ pub enum TokenKind {
     FIELDS,
     #[token("FIELD_DELIMITER", ignore(ascii_case))]
     FIELD_DELIMITER,
+    #[token("FIELD_OPTIONALLY_ENCLOSED_BY", ignore(ascii_case))]
+    FIELD_OPTIONALLY_ENCLOSED_BY,
     #[token("NAN_DISPLAY", ignore(ascii_case))]
     NAN_DISPLAY,
     #[token("NULL_DISPLAY", ignore(ascii_case))]
@@ -745,8 +757,12 @@ pub enum TokenKind {
     FLOAT,
     #[token("FLOAT32", ignore(ascii_case))]
     FLOAT32,
+    #[token("FLOAT4", ignore(ascii_case))]
+    FLOAT4,
     #[token("FLOAT64", ignore(ascii_case))]
     FLOAT64,
+    #[token("FLOAT8", ignore(ascii_case))]
+    FLOAT8,
     #[token("FOR", ignore(ascii_case))]
     FOR,
     #[token("FORCE", ignore(ascii_case))]
@@ -797,6 +813,8 @@ pub enum TokenKind {
     GZIP,
     #[token("HAVING", ignore(ascii_case))]
     HAVING,
+    #[token("HEADER", ignore(ascii_case))]
+    HEADER,
     #[token("HIGH", ignore(ascii_case))]
     HIGH,
     #[token("HILBERT", ignore(ascii_case))]
@@ -980,6 +998,8 @@ pub enum TokenKind {
     NON_DISPLAY,
     #[token("NATURAL", ignore(ascii_case))]
     NATURAL,
+    #[token("NCHAR", ignore(ascii_case))]
+    NCHAR,
     #[token("NETWORK", ignore(ascii_case))]
     NETWORK,
     #[token("DISABLED", ignore(ascii_case))]
@@ -1008,8 +1028,14 @@ pub enum TokenKind {
     NULL,
     #[token("NULLABLE", ignore(ascii_case))]
     NULLABLE,
+    #[token("NUMBER", ignore(ascii_case))]
+    NUMBER,
     #[token("NUMERIC", ignore(ascii_case))]
     NUMERIC,
+    #[token("NVARCHAR", ignore(ascii_case))]
+    NVARCHAR,
+    #[token("NVARCHAR2", ignore(ascii_case))]
+    NVARCHAR2,
     #[token("OBJECT", ignore(ascii_case))]
     OBJECT,
     #[token("OF", ignore(ascii_case))]
@@ -1146,6 +1172,8 @@ pub enum TokenKind {
     MERGE,
     #[token("MATCHED", ignore(ascii_case))]
     MATCHED,
+    #[token("MATCH_BY_COLUMN_NAME", ignore(ascii_case))]
+    MATCH_BY_COLUMN_NAME,
     #[token("MISSING_FIELD_AS", ignore(ascii_case))]
     MISSING_FIELD_AS,
     #[token("NULL_FIELD_AS", ignore(ascii_case))]
@@ -1274,8 +1302,6 @@ pub enum TokenKind {
     SPLIT_SIZE,
     #[token("STAGE", ignore(ascii_case))]
     STAGE,
-    #[token("STAGE_LOCATION", ignore(ascii_case))]
-    STAGE_LOCATION,
     #[token("SYNTAX", ignore(ascii_case))]
     SYNTAX,
     #[token("USAGE", ignore(ascii_case))]
@@ -1364,6 +1390,8 @@ pub enum TokenKind {
     TIME,
     #[token("TIMESTAMP", ignore(ascii_case))]
     TIMESTAMP,
+    #[token("TIMESTAMP_LTZ", ignore(ascii_case))]
+    TIMESTAMP_LTZ,
     #[token("TIMESTAMP_NTZ", ignore(ascii_case))]
     TIMESTAMP_NTZ,
     #[token("TIMESTAMP_TZ", ignore(ascii_case))]
@@ -1444,6 +1472,8 @@ pub enum TokenKind {
     VARCHAR,
     #[token("VARIANT", ignore(ascii_case))]
     VARIANT,
+    #[token("VARYING", ignore(ascii_case))]
+    VARYING,
     #[token("VARIABLE", ignore(ascii_case))]
     VARIABLE,
     #[token("VECTOR", ignore(ascii_case))]
@@ -1610,10 +1640,6 @@ pub enum TokenKind {
     SECONDS,
     #[token("DAYS", ignore(ascii_case))]
     DAYS,
-    #[token("DICTIONARY", ignore(ascii_case))]
-    DICTIONARY,
-    #[token("DICTIONARIES", ignore(ascii_case))]
-    DICTIONARIES,
     #[token("PRIMARY", ignore(ascii_case))]
     PRIMARY,
     #[token("SOURCE", ignore(ascii_case))]
@@ -2116,7 +2142,27 @@ pub fn all_reserved_keywords() -> impl Iterator<Item = String> {
 
 #[cfg(test)]
 mod tests {
+    use logos::Logos;
+
+    use super::TokenKind;
     use super::all_reserved_keywords;
+
+    #[test]
+    fn test_long_quoted_string() {
+        let source = format!("SELECT '{}'", "a".repeat(1_000_000));
+        let tokens = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                TokenKind::lexer(&source)
+                    .spanned()
+                    .map(|(token, span)| (token, span.len()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(tokens[1..], [(TokenKind::LiteralString, 1_000_002)]);
+    }
 
     #[test]
     fn test_is_ident_or_keyword_token() {

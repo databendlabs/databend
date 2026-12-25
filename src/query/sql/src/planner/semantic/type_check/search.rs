@@ -199,7 +199,15 @@ where A: super::TypeCheckAdapter
             None
         };
 
-        let deref!((field_scalar, _)) = self.resolve_core(arena, *field_arg)?;
+        let deref!((mut field_scalar, _)) = self.resolve_core(arena, *field_arg)?;
+        let was_col_cast = is_column_nullability_cast(&field_scalar);
+        self.try_rewrite_stored_columns(&mut field_scalar, true)?;
+        if !was_col_cast && is_column_nullability_cast(&field_scalar) {
+            let ScalarExpr::CastExpr(cast) = field_scalar else {
+                unreachable!();
+            };
+            field_scalar = *cast.argument;
+        }
         let column_refs = match field_scalar {
             // single field without boost
             ScalarExpr::BoundColumnRef(column_ref) => {
@@ -227,25 +235,10 @@ where A: super::TypeCheckAdapter
                         ))
                         .set_span(constant_expr.span));
                     }
-                    let column_expr = Expr::ColumnRef {
-                        span: constant_expr.span,
-                        column: ColumnRef {
-                            database: None,
-                            table: None,
-                            column: ColumnID::Name(Identifier::from_name(
-                                constant_expr.span,
-                                field_boosts[0].trim(),
-                            )),
-                        },
-                    };
-                    let deref!((field_scalar, _)) = self.resolve(&column_expr)?;
-                    let Ok(column_ref) = BoundColumnRef::try_from(field_scalar) else {
-                        return Err(ErrorCode::SemanticError(
-                            "invalid arguments for search function, field must be a column"
-                                .to_string(),
-                        )
-                        .set_span(constant_expr.span));
-                    };
+                    let column_ref = self.resolve_search_column_by_name(
+                        constant_expr.span,
+                        field_boosts[0].trim(),
+                    )?;
                     let boost = if field_boosts.len() == 2 {
                         match f32::from_str(field_boosts[1].trim()) {
                             Ok(boost) => Some(F32::from(boost)),
@@ -272,25 +265,10 @@ where A: super::TypeCheckAdapter
             }
         };
 
-        let deref!((query_scalar, _)) = self.resolve_core(arena, *query_arg)?;
-        let Ok(query_expr) = ConstantExpr::try_from(query_scalar.clone()) else {
-            return Err(ErrorCode::SemanticError(format!(
-                "invalid arguments for search function, query text must be a constant string, but got {}",
-                query_display
-            ))
-            .set_span(query_scalar.span()));
-        };
-        let Some(query_text) = query_expr.value.as_string() else {
-            return Err(ErrorCode::SemanticError(format!(
-                "invalid arguments for search function, query text must be a constant string, but got {}",
-                query_display
-            ))
-            .set_span(query_scalar.span()));
-        };
-
+        let (query_text, _) = self.resolve_search_query_text(arena, query_display, *query_arg)?;
         let inverted_index_option = self.resolve_core_search_option(option_arg)?;
 
-        self.resolve_search_function(span, column_refs, query_text, inverted_index_option)
+        self.resolve_search_function(span, column_refs, &query_text, inverted_index_option)
     }
 
     /// Resolve query search function.
@@ -332,29 +310,8 @@ where A: super::TypeCheckAdapter
             None
         };
 
-        let deref!((query_scalar, _)) = self.resolve_core(arena, *query_arg)?;
-        let Ok(query_expr) = ConstantExpr::try_from(query_scalar.clone()) else {
-            return Err(ErrorCode::SemanticError(format!(
-                "invalid arguments for search function, query text must be a constant string, but got {}",
-                query_display
-            ))
-            .set_span(query_scalar.span()));
-        };
-        let Some(query_text) = query_expr.value.as_string() else {
-            return Err(ErrorCode::SemanticError(format!(
-                "invalid arguments for search function, query text must be a constant string, but got {}",
-                query_display
-            ))
-            .set_span(query_scalar.span()));
-        };
-
-        // Extract the first subfield from the query field as the field name,
-        // as queries may contain dot separators when the field is JSON type.
-        // For example: The value of the `info` field is: `{“tags”:{“id”:10,“env”:“prod”,‘name’:“test”}}`
-        // The query statement can be written as `info.tags.env:prod`, the field `info` can be extracted.
-        fn extract_first_subfield(field: &str) -> String {
-            field.split('.').next().unwrap_or(field).to_string()
-        }
+        let (query_text, query_span) =
+            self.resolve_search_query_text(arena, query_display, *query_arg)?;
 
         fn collect_fields(ast: &UserInputAst, fields: &mut HashSet<String>) {
             match ast {
@@ -363,47 +320,31 @@ where A: super::TypeCheckAdapter
                         collect_fields(sub_ast, fields);
                     }
                 }
-                UserInputAst::Boost(inner_ast, _) => {
-                    collect_fields(inner_ast, fields);
+                UserInputAst::Boost(inner_ast, _) => collect_fields(inner_ast, fields),
+                UserInputAst::Leaf(leaf) => {
+                    let field = match &**leaf {
+                        UserInputLeaf::Literal(lit) => lit.field_name.as_deref(),
+                        UserInputLeaf::Range { field, .. }
+                        | UserInputLeaf::Set { field, .. }
+                        | UserInputLeaf::Regex { field, .. } => field.as_deref(),
+                        UserInputLeaf::Exists { field } => Some(field.as_str()),
+                        UserInputLeaf::All => None,
+                    };
+                    if let Some(f) = field {
+                        fields.insert(f.split('.').next().unwrap_or(f).to_string());
+                    }
                 }
-                UserInputAst::Leaf(leaf) => match &**leaf {
-                    UserInputLeaf::Literal(literal) => {
-                        if let Some(field) = &literal.field_name {
-                            fields.insert(extract_first_subfield(field));
-                        }
-                    }
-                    UserInputLeaf::Range { field, .. } => {
-                        if let Some(field) = field {
-                            fields.insert(extract_first_subfield(field));
-                        }
-                    }
-                    UserInputLeaf::Set { field, .. } => {
-                        if let Some(field) = field {
-                            fields.insert(extract_first_subfield(field));
-                        }
-                    }
-                    UserInputLeaf::Exists { field } => {
-                        fields.insert(extract_first_subfield(field));
-                    }
-                    UserInputLeaf::Regex { field, .. } => {
-                        if let Some(field) = field {
-                            fields.insert(extract_first_subfield(field));
-                        }
-                    }
-                    UserInputLeaf::All => {}
-                },
             }
         }
 
-        let (query_ast, errs) = parse_query_lenient(query_text);
+        let (query_ast, errs) = parse_query_lenient(&query_text);
         if !errs.is_empty() {
             let err_msg = errs
                 .into_iter()
                 .map(|err| format!("{} pos {}", err.message, err.pos))
                 .join(", ");
             return Err(
-                ErrorCode::SemanticError(format!("invalid query: {err_msg}",))
-                    .set_span(query_scalar.span()),
+                ErrorCode::SemanticError(format!("invalid query: {err_msg}",)).set_span(query_span),
             );
         }
         let mut fields = HashSet::new();
@@ -411,26 +352,11 @@ where A: super::TypeCheckAdapter
 
         let mut column_refs = Vec::with_capacity(fields.len());
         for field in fields {
-            let column_expr = Expr::ColumnRef {
-                span: query_scalar.span(),
-                column: ColumnRef {
-                    database: None,
-                    table: None,
-                    column: ColumnID::Name(Identifier::from_name(query_scalar.span(), field)),
-                },
-            };
-            let deref!((field_scalar, _)) = self.resolve(&column_expr)?;
-            let Ok(column_ref) = BoundColumnRef::try_from(field_scalar) else {
-                return Err(ErrorCode::SemanticError(
-                    "invalid arguments for search function, field must be a column".to_string(),
-                )
-                .set_span(query_scalar.span()));
-            };
-            column_refs.push((column_ref, None));
+            column_refs.push((self.resolve_search_column_by_name(query_span, field)?, None));
         }
         let inverted_index_option = self.resolve_core_search_option(option_arg)?;
 
-        self.resolve_search_function(span, column_refs, query_text, inverted_index_option)
+        self.resolve_search_function(span, column_refs, &query_text, inverted_index_option)
     }
 
     fn resolve_core_search_option(
@@ -471,46 +397,20 @@ where A: super::TypeCheckAdapter
                 }
                 let option_key = option_vals[0].trim().to_lowercase();
                 let option_val = option_vals[1].trim().to_lowercase();
-                match option_key.as_str() {
-                    "fuzziness" => {
-                        // fuzziness is only support 1 and 2 currently.
-                        if fuzziness.is_none() {
-                            if option_val == "1" {
-                                fuzziness = Some(1);
-                                continue;
-                            } else if option_val == "2" {
-                                fuzziness = Some(2);
-                                continue;
-                            }
-                        }
+                match (option_key.as_str(), option_val.as_str()) {
+                    ("fuzziness", "1") if fuzziness.is_none() => fuzziness = Some(1),
+                    ("fuzziness", "2") if fuzziness.is_none() => fuzziness = Some(2),
+                    ("operator", "or") if operator.is_none() => operator = Some(false),
+                    ("operator", "and") if operator.is_none() => operator = Some(true),
+                    ("lenient", "false") if lenient.is_none() => lenient = Some(false),
+                    ("lenient", "true") if lenient.is_none() => lenient = Some(true),
+                    _ => {
+                        return Err(ErrorCode::SemanticError(format!(
+                            "invalid arguments for search function, unsupported option: {option_display}"
+                        ))
+                        .set_span(option_scalar.span()));
                     }
-                    "operator" => {
-                        if operator.is_none() {
-                            if option_val == "or" {
-                                operator = Some(false);
-                                continue;
-                            } else if option_val == "and" {
-                                operator = Some(true);
-                                continue;
-                            }
-                        }
-                    }
-                    "lenient" if lenient.is_none() => {
-                        if option_val == "false" {
-                            lenient = Some(false);
-                            continue;
-                        } else if option_val == "true" {
-                            lenient = Some(true);
-                            continue;
-                        }
-                    }
-                    _ => {}
                 }
-                return Err(ErrorCode::SemanticError(format!(
-                    "invalid arguments for search function, unsupported option: {}",
-                    option_display
-                ))
-                .set_span(option_scalar.span()));
             }
 
             let inverted_index_option = InvertedIndexOption {
@@ -522,6 +422,57 @@ where A: super::TypeCheckAdapter
             return Ok(Some(inverted_index_option));
         }
         Ok(None)
+    }
+
+    fn resolve_search_query_text(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        display: &str,
+        arg: CoreExprId,
+    ) -> Result<(String, Span)> {
+        let deref!((query_scalar, _)) = self.resolve_core(arena, arg)?;
+        let span = query_scalar.span();
+        let text = ConstantExpr::try_from(query_scalar)
+            .ok()
+            .and_then(|c| c.value.as_string().cloned())
+            .ok_or_else(|| {
+                ErrorCode::SemanticError(format!(
+                    "invalid arguments for search function, query text must be a constant string, but got {display}"
+                ))
+                .set_span(span)
+            })?;
+        // Counted wherever they are: an upper bound of the depth the parser recurses to.
+        let groups = text.matches('(').count();
+        let nots = text.matches("NOT").count();
+        if groups > MAX_SEARCH_QUERY_RECURSIONS || nots > MAX_SEARCH_QUERY_RECURSIONS {
+            return Err(ErrorCode::SemanticError(format!(
+                "invalid query: more than {MAX_SEARCH_QUERY_RECURSIONS} `(` or `NOT`"
+            ))
+            .set_span(span));
+        }
+        Ok((text, span))
+    }
+
+    fn resolve_search_column_by_name(
+        &mut self,
+        span: Span,
+        name: impl Into<String>,
+    ) -> Result<BoundColumnRef> {
+        let column_expr = Expr::ColumnRef {
+            span,
+            column: ColumnRef {
+                database: None,
+                table: None,
+                column: ColumnID::Name(Identifier::from_name(span, name)),
+            },
+        };
+        let deref!((field_scalar, _)) = self.resolve(&column_expr)?;
+        BoundColumnRef::try_from(field_scalar).map_err(|_| {
+            ErrorCode::SemanticError(
+                "invalid arguments for search function, field must be a column".to_string(),
+            )
+            .set_span(span)
+        })
     }
 
     fn resolve_search_function(
@@ -646,3 +597,19 @@ where A: super::TypeCheckAdapter
         Ok(Box::new((scalar_expr, data_type)))
     }
 }
+
+fn is_column_nullability_cast(scalar: &ScalarExpr) -> bool {
+    matches!(
+        scalar,
+        ScalarExpr::CastExpr(cast)
+            if !cast.is_try
+                && matches!(cast.argument.as_ref(), ScalarExpr::BoundColumnRef(_))
+                && cast.target_type.remove_nullable()
+                    == cast.argument.data_type().remove_nullable()
+    )
+}
+
+/// Max number of `(` and of `NOT` in a search query text. The tantivy parser recurses on
+/// each without a limit. They are counted, not their nesting: 257 groups side by side are
+/// rejected too.
+const MAX_SEARCH_QUERY_RECURSIONS: usize = 256;

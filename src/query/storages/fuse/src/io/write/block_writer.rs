@@ -397,6 +397,9 @@ pub struct BlockBuilder {
     pub serialize_hll: bool,
     /// Writes column group files, under the column group prefix, instead of block files.
     pub column_group_file: bool,
+    /// Reset partial blocks to level 0 so they remain compactable. Recluster preserves
+    /// the level because it tracks passes over the data.
+    pub demote_partial_level: bool,
 }
 
 impl BlockBuilder {
@@ -441,6 +444,7 @@ impl BlockBuilder {
             self.serialize_hll,
             self.column_group_file,
             cluster_stats,
+            self.demote_partial_level,
             partition_stats,
         )?;
         let mut writer = FuseBlockWriter::create(options)?;

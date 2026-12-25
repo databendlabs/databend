@@ -157,7 +157,18 @@ impl Display for ColumnAccess {
 
 impl Display for StatementTemplate {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.stmt)
+        write!(f, "{}", self.stmt)?;
+        if !self.script_var_refs.is_empty() {
+            write!(f, " NAMES [")?;
+            for (i, name) in self.script_var_refs.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{name}")?;
+            }
+            write!(f, "]")?;
+        }
+        Ok(())
     }
 }
 
@@ -165,11 +176,50 @@ impl Display for StatementTemplate {
 pub struct StatementTemplate {
     pub span: Span,
     pub stmt: Statement,
+    pub script_var_refs: Vec<ScriptVarRef>,
+}
+
+/// A bare name `x` or `r.col` in nested SQL. The planner reads it as the script
+/// variable if SQL resolves nothing by it, and as ambiguous if SQL resolves it too.
+#[derive(Debug, Clone)]
+pub struct ScriptVarRef {
+    /// The row variable of `r.col`, or `None` for a bare name.
+    pub table: Option<String>,
+    pub column: String,
+    pub value: ScriptVarSource,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScriptVarSource {
+    Var(VarRef),
+    Column { iter: IterRef, column: ColumnAccess },
+}
+
+impl Display for ScriptVarRef {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some(table) = &self.table {
+            write!(f, "{table}.")?;
+        }
+        write!(f, "{} = ", self.column)?;
+        match &self.value {
+            ScriptVarSource::Var(var) => write!(f, "{var}"),
+            ScriptVarSource::Column { iter, column } => write!(f, "{iter}.{column}"),
+        }
+    }
 }
 
 impl StatementTemplate {
     pub fn new(span: Span, stmt: Statement) -> Self {
-        StatementTemplate { span, stmt }
+        StatementTemplate {
+            span,
+            stmt,
+            script_var_refs: vec![],
+        }
+    }
+
+    pub fn with_script_var_refs(mut self, names: Vec<ScriptVarRef>) -> Self {
+        self.script_var_refs = names;
+        self
     }
 
     /// The statement with the values of its variables in place. `unquoted_ident_case_sensitive`

@@ -33,11 +33,11 @@ pub fn merge_join_runtime_filter_packets(
     );
     let total_build_rows: usize = packets.iter().map(|packet| packet.build_rows).sum();
 
-    // If any packet is incomplete (disable_all_due_to_spill), the merged result is also incomplete
-    if packets.iter().any(|packet| packet.disable_all_due_to_spill) {
+    // One disabled packet disables the merged result
+    if packets.iter().any(|packet| packet.disabled) {
         let result = JoinRuntimeFilterPacket::disable_all(total_build_rows);
         log::info!(
-            "RUNTIME-FILTER: merge_join_runtime_filter_packets output: build_rows={}, disable_all_due_to_spill=true",
+            "RUNTIME-FILTER: merge_join_runtime_filter_packets output: build_rows={}, disabled=true",
             total_build_rows
         );
         return Ok(result);
@@ -208,7 +208,7 @@ mod tests {
         assert!(packet.inlist.is_none());
         assert!(packet.min_max.is_none());
         assert!(packet.bloom.is_none());
-        assert!(!merged.disable_all_due_to_spill);
+        assert!(!merged.disabled);
         Ok(())
     }
 
@@ -272,7 +272,7 @@ mod tests {
             usize::MAX,
             usize::MAX,
         )?;
-        assert!(merged.disable_all_due_to_spill);
+        assert!(merged.disabled);
         assert_eq!(merged.build_rows, 15);
         Ok(())
     }

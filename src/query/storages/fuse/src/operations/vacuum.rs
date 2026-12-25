@@ -38,7 +38,7 @@ use databend_common_meta_app::schema::LeastVisibleTime;
 use databend_common_meta_app::schema::ListTableTagsReq;
 use databend_common_meta_app::schema::LvtUpdate;
 use databend_common_meta_app::schema::TableInfo;
-use databend_enterprise_vacuum_handler::VacuumHandlerWrapper;
+use databend_enterprise_features::vacuum::VacuumHandler;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Table;
 use databend_storages_common_cache::TableSnapshot;
@@ -165,45 +165,6 @@ async fn general_list_until_prefix(
         }
     }
     Ok(paths)
-}
-
-/// If storage is backed by FS, we prioritize thoroughness over efficiency (though efficiency loss
-/// is usually not significant). All entries are fetched and sorted before extracting the prefix entries.
-async fn fs_list_until_prefix(
-    dal: &Operator,
-    path: &str,
-    until: &str,
-    need_one_more: bool,
-    gc_root_meta_ts: Option<DateTime<Utc>>,
-) -> Result<Vec<Entry>> {
-    // Fetch ALL entries from the path and sort them by path in lexicographical order.
-    let mut lister = dal.lister(path).await?;
-    let mut entries = Vec::new();
-    while let Some(item) = lister.try_next().await? {
-        if item.metadata().is_file() {
-            entries.push(item);
-        }
-    }
-    entries.sort_by(|l, r| l.path().cmp(r.path()));
-
-    // Extract entries up to the `until` path, respecting lexicographical order.
-    let mut res = Vec::new();
-    for entry in entries {
-        if entry.path() >= until {
-            info!("entry path: {} >= until: {}", entry.path(), until);
-            if need_one_more {
-                res.push(entry);
-            }
-            break;
-        }
-        if gc_root_meta_ts.is_none()
-            || is_gc_candidate_segment_block(&entry, dal, gc_root_meta_ts.unwrap()).await?
-        {
-            res.push(entry);
-        }
-    }
-
-    Ok(res)
 }
 
 /// Check if an entry is a candidate for garbage collection
@@ -400,7 +361,7 @@ impl FuseTable {
     pub async fn vacuum_table(
         &self,
         ctx: Arc<dyn TableContext>,
-        vacuum_handler: &VacuumHandlerWrapper,
+        vacuum_handler: &dyn VacuumHandler,
         respect_flash_back: bool,
     ) {
         warn!(
@@ -449,8 +410,7 @@ impl FuseTable {
 
     /// List files until a specific location/prefix
     ///
-    /// This implementation handles different storage schemes (FS vs object storage) and
-    /// includes gc_root_meta_ts checking for safe vacuum operations.
+    /// This implementation includes gc_root_meta_ts checking for safe vacuum operations.
     pub async fn list_files_until_prefix(
         &self,
         path: &str,
@@ -461,10 +421,7 @@ impl FuseTable {
         info!("Listing files until prefix: {}", until);
         let dal = self.get_operator_ref();
 
-        match dal.info().scheme() {
-            "fs" => fs_list_until_prefix(dal, path, until, need_one_more, gc_root_meta_ts).await,
-            _ => general_list_until_prefix(dal, path, until, need_one_more, gc_root_meta_ts).await,
-        }
+        general_list_until_prefix(dal, path, until, need_one_more, gc_root_meta_ts).await
     }
 
     /// Visit committed history to a time boundary (or the anchor if no boundary exists).
@@ -993,9 +950,8 @@ impl FuseTable {
 
         // Process snapshots in chunks
         for chunk in snapshot_files.chunks(max_threads) {
-            // Since we want to get all the snapshot referenced files, so set `ignore_timestamp` true
             let snapshot_lite_extends = snapshots_io
-                .read_snapshot_lite_extends(chunk, root_snapshot_lite.clone(), true)
+                .read_snapshot_lite_extends(chunk, root_snapshot_lite.clone())
                 .await?;
             for snapshot_lite_extend in snapshot_lite_extends.into_iter().flatten() {
                 segments.extend(snapshot_lite_extend.segments);
@@ -1043,13 +999,8 @@ impl FuseTable {
             return Ok(None);
         };
 
-        let ver = TableMetaLocationGenerator::snapshot_version(root_snapshot_location.as_str());
         let root_snapshot_lite = Arc::new(SnapshotLiteExtended {
-            format_version: ver,
-            snapshot_id: root_snapshot.snapshot_id,
-            timestamp: root_snapshot.timestamp,
             segments: HashSet::from_iter(root_snapshot.segments.clone()),
-            table_statistics_location: root_snapshot.table_statistics_location(),
         });
 
         let snapshots_io = SnapshotsIO::create(ctx.clone(), self.get_operator());
@@ -1412,7 +1363,7 @@ impl FuseTable {
 pub async fn vacuum_tables_from_info(
     table_infos: Vec<TableInfo>,
     ctx: Arc<dyn TableContext>,
-    vacuum_handler: Arc<VacuumHandlerWrapper>,
+    vacuum_handler: Arc<dyn VacuumHandler>,
 ) -> Result<()> {
     for table_info in table_infos {
         let table = FuseTable::create_without_refresh_table_info(
@@ -1423,7 +1374,7 @@ pub async fn vacuum_tables_from_info(
         .await?;
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
         fuse_table
-            .vacuum_table(ctx.clone(), &vacuum_handler, true)
+            .vacuum_table(ctx.clone(), vacuum_handler.as_ref(), true)
             .await;
     }
 
@@ -1520,7 +1471,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_table_statistics_list_until_timestamp_handles_new_and_legacy_formats() {
-        use opendal::services::Fs;
         use opendal::services::Memory;
 
         const PREFIX: &str = "1/2/_ts/";
@@ -1552,39 +1502,5 @@ mod tests {
                 .map(|e| e.path().to_owned())
                 .collect();
         assert_eq!(mem_paths, vec![old_h.clone()]);
-
-        // FS path (`fs_list_until_prefix`): verify both new-format `h` and legacy non-`h`
-        // `_ts/` files follow `is_gc_candidate_segment_block` with `ASSUMPTION_MAX_TXN_DURATION`.
-        let dir = tempfile::tempdir().unwrap();
-        let fs = Operator::new(Fs::default().root(dir.path().to_str().unwrap()))
-            .unwrap()
-            .finish();
-        let legacy = format!("{PREFIX}0123456789abcdef41238123456789ab_ts_v4.json");
-        for path in [&legacy, &old_h, &same_ms_h, &newer_h] {
-            fs.write(path, b"{}".as_slice()).await.unwrap();
-        }
-
-        // Legacy file written recently (`last_modified + ASSUMPTION_MAX_TXN_DURATION >= gc_root_meta_ts`)
-        // must be preserved while expired `h`-prefixed `_ts/` is returned.
-        let recent_paths: Vec<String> =
-            fs_list_until_prefix(&fs, PREFIX, &until, false, Some(Utc::now()))
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|e| e.path().to_owned())
-                .collect();
-        assert_eq!(recent_paths, vec![old_h.clone()]);
-
-        // Once `gc_root_meta_ts` is more than `ASSUMPTION_MAX_TXN_DURATION` ahead of `last_modified`,
-        // legacy non-`h` `_ts/` becomes a GC candidate alongside expired `h`-prefixed `_ts/`.
-        let expired_meta_ts = Utc::now() + ASSUMPTION_MAX_TXN_DURATION + TimeDelta::days(1);
-        let expired_paths: Vec<String> =
-            fs_list_until_prefix(&fs, PREFIX, &until, false, Some(expired_meta_ts))
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|e| e.path().to_owned())
-                .collect();
-        assert_eq!(expired_paths, vec![legacy, old_h]);
     }
 }

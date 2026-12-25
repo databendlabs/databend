@@ -16,24 +16,27 @@
 //!
 //! Built on the low-level `parquet` API (exposed by the datafuse-extras arrow-rs fork) so the
 //! serialized payload is a list of `Bytes` ([`SerializedParquet::payload`]) that the fuse write
-//! path forwards straight to opendal with no consolidation copy. Two writers are provided:
+//! path forwards straight to opendal with no consolidation copy. Three writers are provided:
 //!
 //! - [`BulkParquetFileWriter`] (leaf-oriented, low-level — see the `bulk` module): drive it
 //!   leaf by leaf; each `write` encodes an `ArrowLeafColumn` straight into the open leaf's page
 //!   writer, flushing pages to the sink as they fill — no per-column chunk buffer. The
 //!   vertical-merge path drives this directly, leaf-for-leaf against the reader.
+//! - [`ColumnarParquetWriter`] (column-oriented, see the `columnar` module): receives one
+//!   top-level column at a time for a fixed row count and encodes it into its leaves.
 //! - [`ParquetFileWriter`] (row-oriented, high-level — see the `block` module): receives
 //!   `DataBlock`s and encodes+compresses each immediately into one column writer per leaf, so
 //!   buffered memory is the compressed pages rather than the raw blocks; at `finish` it
 //!   assembles the file from the closed column chunks with no data copy.
 //!
-//! Both are restricted to a single row group.
+//! All are restricted to a single row group.
 //!
 //! NOTE: the leaf-value dispatch and the `ArrowColumnChunk::into_parts` accessor are reused from
 //! arrow-rs via the fork's public API. Keep in sync with the pinned fork rev.
 
 mod block;
 mod bulk;
+mod columnar;
 mod passthrough;
 
 use bytes::Bytes;
@@ -45,6 +48,8 @@ pub use self::bulk::BulkParquetFileWriter;
 pub use self::bulk::BulkParquetLeafWriter;
 pub use self::bulk::DEFAULT_CHUNK_SIZE;
 pub use self::bulk::MemoryBlockingWrite;
+pub use self::columnar::ColumnarParquetOptions;
+pub use self::columnar::ColumnarParquetWriter;
 pub use self::passthrough::ParquetAssemblePlan;
 pub use self::passthrough::PreEncodedColumnChunk;
 pub use self::passthrough::SingleLeafEncoder;
@@ -102,7 +107,7 @@ impl SerializedParquet {
     }
 }
 
-/// Shared test fixtures for both writers' unit tests.
+/// Shared test fixtures for writer unit tests.
 #[cfg(test)]
 pub(crate) mod test_util {
     use std::sync::Arc;

@@ -81,6 +81,10 @@ pub struct VirtualColumnField {
     pub data_type: Box<TableDataType>,
     /// Whether the cast follows `try_cast` semantics (NULL on failure).
     pub is_try: bool,
+    /// When `true`, every consumer reads only this field's SQL NULL validity (`is_not_null` /
+    /// `is_null`), so the sidecar reader can omit JSONB `Variant` re-encoding.
+    #[serde(default)]
+    pub null_only: bool,
 }
 
 /// Query-time identity of a virtual column referenced by a pushed-down filter

@@ -17,6 +17,7 @@ mod assign_ops;
 mod bitmap_ops;
 mod immutable;
 mod mutable;
+mod select;
 mod utils;
 
 use databend_common_column::bitmap::Bitmap;

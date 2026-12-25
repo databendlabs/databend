@@ -26,6 +26,7 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::F64;
 use databend_common_expression::types::NumberScalar;
@@ -34,7 +35,7 @@ use databend_common_statistics::Histogram;
 use databend_common_storages_basic::view_table::QUERY;
 use databend_common_storages_basic::view_table::VIEW_ENGINE;
 use databend_common_users::UserApiProvider;
-use databend_enterprise_row_access_policy_feature::get_row_access_policy_handler;
+use databend_enterprise_features::row_access_policy::get_row_access_policy_handler;
 use databend_storages_common_table_meta::meta::LegacyHistogram;
 use educe::Educe;
 use serde::Serialize;
@@ -73,6 +74,8 @@ struct StatisticsColumn {
     spacing_unit: f64,
     /// Whether the column is a field of the table, not one nested in a Tuple.
     top_level: bool,
+    /// See [`has_nullable_ancestor`].
+    null_count_lower_bound: bool,
 }
 
 /// Persisted column statistics are collected per *leaf* column, keyed by the leaf's
@@ -86,6 +89,16 @@ fn has_field_level_statistics(data_type: &TableDataType) -> bool {
         data_type.remove_nullable(),
         TableDataType::Array(_) | TableDataType::Map(_) | TableDataType::Tuple { .. }
     )
+}
+
+/// Whether the column is a field of a nullable tuple. Blocks written before such a field read
+/// as NULL where the tuple is NULL counted no NULL for those rows, so its null count is only a
+/// lower bound, not one to fold `count(t:x)` by. Its other statistics hold: the values those
+/// rows store only widen its range.
+fn has_nullable_ancestor(schema: &TableSchema, column_name: &String) -> bool {
+    schema
+        .inner_column(column_name)
+        .is_some_and(|column| column.has_nullable_ancestor())
 }
 
 impl StatisticsTraceCollector {
@@ -211,6 +224,10 @@ impl CollectStatisticsOptimizer {
                     let mut column_data_types = HashMap::new();
                     let mut virtual_columns = ColumnSet::new();
                     let mut total_table_columns = 0usize;
+                    let table_schema = metadata
+                        .table(scan.table_index)
+                        .table()
+                        .schema_with_stream();
                     let columns = metadata
                         .columns_by_table_index(scan.table_index)
                         .filter_map(|column| match column {
@@ -235,6 +252,10 @@ impl CollectStatisticsOptimizer {
                                             &logical_type,
                                         ),
                                         top_level: path_indices.is_none(),
+                                        null_count_lower_bound: has_nullable_ancestor(
+                                            &table_schema,
+                                            column_name,
+                                        ),
                                     })
                                 } else {
                                     None
@@ -298,6 +319,7 @@ impl CollectStatisticsOptimizer {
                                 .top_level
                                 .then(|| column_statistics_provider.column_sum(column.id))
                                 .flatten(),
+                            null_count_lower_bound: column.null_count_lower_bound,
                         }),
                     );
                     let histogram = column_statistics_provider.histogram(column.id);

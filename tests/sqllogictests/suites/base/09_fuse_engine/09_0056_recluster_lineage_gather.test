@@ -15,9 +15,6 @@ statement ok
 set max_threads = 4
 
 statement ok
-set enable_recluster_lineage_gather = 1
-
-statement ok
 CREATE TABLE t(k int not null, payload string not null) CLUSTER BY(k) row_per_block=1000
 
 statement ok
@@ -291,9 +288,6 @@ query I
 SELECT count() FROM partial WHERE match(other,'gamma')
 ----
 2
-
-statement ok
-unset enable_recluster_lineage_gather
 
 statement ok
 unset max_threads

@@ -104,6 +104,10 @@ impl Drop for CachedStat {
 /// `record_memory` and `CachedStat::drop` always run without an active `&mut` borrow.
 type FlushWork = (i64, Option<CachedStat>, &'static MemStat);
 type UsageWork = (i64, Option<Arc<MemStat>>, &'static MemStat);
+pub(crate) struct ParkedPositiveStat {
+    usage: i64,
+    cached: Option<CachedStat>,
+}
 
 enum DeallocSwitch {
     Ready,
@@ -233,25 +237,17 @@ impl MemStatBuffer {
         unsafe { (*Self::current_ptr()).acquire_raw_ref(mem_stat) }
     }
 
-    /// Records deallocation and takes ownership of one raw `Arc<MemStat>` reference
-    /// previously produced by `acquire_raw_ref` / `Arc::into_raw`.
+    /// Records deallocation on the current thread's `MemStatBuffer` and takes ownership
+    /// of one raw `Arc<MemStat>` reference previously produced by `acquire_raw_ref` /
+    /// `Arc::into_raw`.
     ///
     /// On the common same-thread path, caches the reference instead of performing
-    /// an atomic `Arc::drop`.
+    /// an atomic `Arc::drop`. Reentrancy-safe: ends its short mutable borrow before any
+    /// `record_memory` or `CachedStat::drop` callback runs.
     ///
     /// # Safety
     /// `mem_stat_address` must be a non-null raw pointer produced by `Arc::into_raw`
     /// (or `acquire_raw_ref`) whose strong reference ownership is transferred here.
-    #[inline(always)]
-    pub unsafe fn dealloc_raw(&mut self, mem_stat_address: usize, memory_usage: i64) {
-        unsafe { Self::dealloc_raw_ptr(self as *mut Self, mem_stat_address, memory_usage) }
-    }
-
-    /// Reentrancy-safe TLS entry point for `dealloc_raw` that ends its short mutable
-    /// borrow before any `record_memory` or `CachedStat::drop` callback runs.
-    ///
-    /// # Safety
-    /// Same as `dealloc_raw`.
     #[inline(always)]
     pub unsafe fn dealloc_raw_current(mem_stat_address: usize, memory_usage: i64) {
         unsafe { Self::dealloc_raw_ptr(Self::current_ptr(), mem_stat_address, memory_usage) }
@@ -295,6 +291,36 @@ impl MemStatBuffer {
 
     pub fn flush_current<const FALLBACK: bool>(alloc: i64) -> Result<(), OutOfLimit> {
         Self::flush_ptr::<FALLBACK>(Self::current_ptr(), alloc)
+    }
+
+    pub(crate) fn pending_positive_current() -> usize {
+        let usage = unsafe { (*Self::current_ptr()).memory_usage };
+        usage.max(0) as usize
+    }
+
+    /// Parks pending positive buffered usage before an unlimited cache-reclaim scope so flushing
+    /// cache deallocations never consumes unvalidated positive query/workload-group allocations.
+    pub(crate) fn take_positive_current() -> Option<ParkedPositiveStat> {
+        unsafe {
+            let b = &mut *Self::current_ptr();
+            if b.memory_usage <= 0 {
+                return None;
+            }
+            Some(ParkedPositiveStat {
+                usage: std::mem::take(&mut b.memory_usage),
+                cached: b.cached.take(),
+            })
+        }
+    }
+
+    pub(crate) fn restore_positive_current(parked: ParkedPositiveStat) {
+        Self::flush_and_detach_current();
+        unsafe {
+            let b = &mut *Self::current_ptr();
+            debug_assert!(b.cached.is_none() && b.memory_usage == 0);
+            b.memory_usage = parked.usage;
+            b.cached = parked.cached;
+        }
     }
 
     fn flush_ptr<const FALLBACK: bool>(
@@ -828,8 +854,8 @@ mod tests {
         let raw1 = buffer.acquire_raw_ref(&mem_stat);
         assert_eq!(Arc::strong_count(&mem_stat), 3);
 
-        // Same-thread dealloc_raw recycles the ref without dropping Arc.
-        unsafe { buffer.dealloc_raw(raw1, 1024) };
+        // Same-thread raw dealloc recycles the ref without dropping Arc.
+        unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw1, 1024) };
         assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
         assert_eq!(Arc::strong_count(&mem_stat), 3);
 
@@ -841,7 +867,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&mem_stat), 3);
 
         // Recycle again, then flush_and_detach releases both cached ref and owner.
-        unsafe { buffer.dealloc_raw(raw2, 1024) };
+        unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw2, 1024) };
         assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
         buffer.flush_and_detach();
         assert!(buffer.cached.is_none());
@@ -871,7 +897,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&mem_stat), 2 + total);
 
         for raw in raws {
-            unsafe { buffer.dealloc_raw(raw, 512) };
+            unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw, 512) };
         }
         assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, MAX_CACHED_REFS);
         assert_eq!(Arc::strong_count(&mem_stat), 2 + MAX_CACHED_REFS);
@@ -904,7 +930,7 @@ mod tests {
         let raw_a1 = buffer.acquire_raw_ref(&stat_a);
         buffer.alloc(&stat_a, 1024)?;
         let raw_a2 = buffer.acquire_raw_ref(&stat_a);
-        unsafe { buffer.dealloc_raw(raw_a1, 2048) };
+        unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw_a1, 2048) };
         assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
 
         // Switching to stat_b must drain stat_a's cached refs and flush its remaining 1024B.
@@ -915,9 +941,9 @@ mod tests {
         assert_eq!(Arc::strong_count(&stat_a), 2);
 
         // Freeing raw_a2 switches back to stat_a, flushing stat_b's 512B.
-        unsafe { buffer.dealloc_raw(raw_a2, 1024) };
+        unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw_a2, 1024) };
         assert_eq!(stat_b.used.load(Ordering::Relaxed), 512);
-        unsafe { buffer.dealloc_raw(raw_b, 512) };
+        unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw_b, 512) };
 
         buffer.flush_and_detach();
         assert_eq!(stat_a.used.load(Ordering::Relaxed), 0);
@@ -946,8 +972,8 @@ mod tests {
         buffer.alloc(&mem_stat, 1024)?;
         let r2 = buffer.acquire_raw_ref(&mem_stat);
         unsafe {
-            buffer.dealloc_raw(r1, 1024);
-            buffer.dealloc_raw(r2, 1024);
+            MemStatBuffer::dealloc_raw_ptr(&mut buffer, r1, 1024);
+            MemStatBuffer::dealloc_raw_ptr(&mut buffer, r2, 1024);
         }
         assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 2);
 
@@ -962,7 +988,7 @@ mod tests {
         assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
 
         // Crossing -MEM_STAT_BUFFER_SIZE flushes negative delta while keeping cached_refs intact.
-        unsafe { buffer.dealloc_raw(big, MEM_STAT_BUFFER_SIZE) };
+        unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, big, MEM_STAT_BUFFER_SIZE) };
         assert_eq!(mem_stat.used.load(Ordering::Relaxed), 0);
         assert_eq!(TEST_GLOBAL.used.load(Ordering::Relaxed), 0);
         assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 2);
@@ -988,7 +1014,7 @@ mod tests {
             let mut buffer = MemStatBuffer::empty(&TEST_GLOBAL);
             buffer.alloc(&mem_stat, 1024)?;
             let raw = buffer.acquire_raw_ref(&mem_stat);
-            unsafe { buffer.dealloc_raw(raw, 1024) };
+            unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw, 1024) };
             assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
             assert_eq!(Arc::strong_count(&mem_stat), 3);
         }
@@ -1000,7 +1026,7 @@ mod tests {
         let raw = buffer.acquire_raw_ref(&mem_stat);
         buffer.alloc(&mem_stat, 512)?;
         let raw_live = buffer.acquire_raw_ref(&mem_stat);
-        unsafe { buffer.dealloc_raw(raw, 1024) };
+        unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw, 1024) };
         assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
 
         buffer.mark_destroyed();
@@ -1009,7 +1035,7 @@ mod tests {
         // Only caller + raw_live remain.
         assert_eq!(Arc::strong_count(&mem_stat), 2);
 
-        unsafe { buffer.dealloc_raw(raw_live, 512) };
+        unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw_live, 512) };
         assert!(buffer.cached.is_none());
         assert_eq!(mem_stat.used.load(Ordering::Relaxed), 0);
         assert_eq!(Arc::strong_count(&mem_stat), 1);
@@ -1035,7 +1061,7 @@ mod tests {
         // Seed 1 cached ref.
         buffer.alloc(&mem_stat, 1024)?;
         let raw = buffer.acquire_raw_ref(&mem_stat);
-        unsafe { buffer.dealloc_raw(raw, 1024) };
+        unsafe { MemStatBuffer::dealloc_raw_ptr(&mut buffer, raw, 1024) };
         assert_eq!(buffer.cached.as_ref().unwrap().cached_refs, 1);
 
         // Exceeding the limit must fail without leaking cached refs.

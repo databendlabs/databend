@@ -29,6 +29,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::BlockSize;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::Expr;
 use databend_common_expression::TableSchemaRef;
@@ -62,6 +63,8 @@ use crate::io::FuseCaches;
 use crate::io::SegmentStatsReader;
 use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
+use crate::operations::DeletedSegmentInfo;
+use crate::operations::TtlDrop;
 use crate::operations::common::BlockMetaIndex as BlockIndex;
 use crate::operations::recluster::CandidateScore;
 use crate::operations::recluster::LinearReclusterStrategy;
@@ -414,6 +417,8 @@ impl ReclusterFinalCarry {
     }
 }
 
+type ProbedSegment = (SegmentLocation, Arc<CompactSegmentInfo>);
+
 /// Builds recluster candidate windows and materializes selected tasks.
 #[derive(Clone)]
 pub struct ReclusterMutator {
@@ -433,6 +438,7 @@ pub struct ReclusterMutator {
     // groups the repacked blocks by partition after sorting them by the cluster key, so
     // the blocks of several partitions could make more segments, not fewer.
     pub(super) compact_window_segments: bool,
+    ttl: Option<Arc<TtlDrop>>,
 }
 
 /// Whether `block_count` blocks in `segment_count` segments fit in fewer segments of
@@ -543,6 +549,7 @@ impl ReclusterMutator {
             block_thresholds,
             cluster_key_info,
             memory_threshold,
+            ctx.get_function_context()?,
         )?;
 
         let task_budget = if properties.cluster_key_info.cluster_type == ClusterType::Linear
@@ -575,6 +582,7 @@ impl ReclusterMutator {
             virtual_column_layout_policy: table.virtual_column_layout_policy(),
             compact_window_segments,
             column_defaults,
+            ttl: None,
         })
     }
 
@@ -640,6 +648,110 @@ impl ReclusterMutator {
         }))
     }
 
+    pub fn with_ttl(mut self, ttl: Option<Arc<TtlDrop>>) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    #[async_backtrace::framed]
+    pub(super) async fn split_expired_segments(
+        &self,
+        segments: Vec<ProbedSegment>,
+        carry: &mut ReclusterFinalCarry,
+        max_threads: usize,
+    ) -> Result<(Vec<ProbedSegment>, Vec<DeletedSegmentInfo>)> {
+        let Some(ttl) = &self.ttl else {
+            return Ok((segments, Vec::new()));
+        };
+        let mut keep: Vec<bool> = segments
+            .iter()
+            .map(|(_, segment)| !ttl.segment_expiry_candidate(&segment.summary))
+            .collect();
+        let candidates: Vec<usize> = (0..keep.len()).filter(|&pos| !keep[pos]).collect();
+        let mut expired = Vec::new();
+        let mut checked = 0;
+        // Only confirmed deletions count. FINAL revisits this range after a
+        // nonempty round; keep scanning for ordinary tasks behind the backlog.
+        while checked < candidates.len() && expired.len() < MAX_SEGMENT_LOCATIONS_PER_CLAIM {
+            let end = candidates
+                .len()
+                .min(checked + MAX_SEGMENT_LOCATIONS_PER_CLAIM - expired.len());
+            let batch = &candidates[checked..end];
+            checked = end;
+            let tasks = batch
+                .iter()
+                .map(|&pos| {
+                    let segment = segments[pos].1.clone();
+                    let ttl = ttl.clone();
+                    let defaults = self.column_defaults.clone();
+                    move |permit| {
+                        async move {
+                            let _permit = permit;
+                            ttl.verify_expired_segment(&segment, &defaults)
+                        }
+                        .in_span(Span::enter_with_local_parent(func_path!()))
+                    }
+                })
+                .collect::<Vec<_>>();
+            let joint = carry
+                .decode_runtime(max_threads)?
+                .try_spawn_batch_with_owned_semaphore(
+                    Arc::new(Semaphore::new(max_threads * 2)),
+                    tasks,
+                )
+                .await?;
+            for (&pos, summary) in batch
+                .iter()
+                .zip(futures::future::try_join_all(joint).await?)
+            {
+                match summary? {
+                    Some(summary) => expired.push(DeletedSegmentInfo {
+                        index: segments[pos].0.segment_idx,
+                        summary,
+                    }),
+                    None => keep[pos] = true,
+                }
+            }
+        }
+        let live = segments
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(segment, keep)| keep.then_some(segment))
+            .collect();
+        Ok((live, expired))
+    }
+
+    fn block_expired(&self, block: &BlockMeta) -> bool {
+        self.ttl
+            .as_ref()
+            .is_some_and(|ttl| ttl.block_expired(block))
+    }
+
+    /// Filter the candidate view, not the segment: block indexes still refer to the
+    /// original metadata when we collect the blocks the rewrite leaves in place.
+    pub(super) fn candidate_blocks<'a>(
+        &self,
+        segments: &'a [Vec<ReclusterBlock>],
+    ) -> Vec<&'a ReclusterBlock> {
+        let mut blocks = Vec::with_capacity(segments.iter().map(Vec::len).sum());
+        blocks.extend(
+            segments
+                .iter()
+                .flatten()
+                .filter(|b| !self.block_expired(&b.meta)),
+        );
+        blocks
+    }
+
+    pub(super) fn needs_ttl_filter<'a>(
+        &self,
+        mut blocks: impl Iterator<Item = &'a Arc<BlockMeta>>,
+    ) -> bool {
+        self.ttl
+            .as_ref()
+            .is_some_and(|ttl| blocks.any(|block| ttl.block_may_have_expired_rows(block)))
+    }
+
     /// Build a recluster mutator directly for tests.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -687,6 +799,7 @@ impl ReclusterMutator {
             virtual_column_layout_policy: Default::default(),
             compact_window_segments,
             column_defaults: Default::default(),
+            ttl: None,
         }
     }
 
@@ -704,11 +817,8 @@ impl ReclusterMutator {
         let mut blocks_by_segment = self
             .gather_blocks(&compact_segments, decode_runtime, decode_semaphore)
             .await?;
-        let total_block_count = blocks_by_segment.iter().map(Vec::len).sum();
-        let mut blocks = Vec::with_capacity(total_block_count);
-        for segment_blocks in &blocks_by_segment {
-            blocks.extend(segment_blocks.iter());
-        }
+        let blocks = self.candidate_blocks(&blocks_by_segment);
+        let live_block_count = blocks.len();
         let mut candidate_window = ReclusterCandidateWindow {
             segments: compact_segments
                 .iter()
@@ -750,7 +860,7 @@ impl ReclusterMutator {
 
         let selected_segment_count = compact_segments.len();
         let compactable = fits_in_fewer_segments(
-            total_block_count,
+            live_block_count,
             selected_segment_count,
             self.properties.block_thresholds.block_per_segment,
         );
@@ -862,6 +972,26 @@ impl ReclusterMutator {
         groups
     }
 
+    /// Whether recluster rewrites `indices`, blocks of one group, together only because they
+    /// are small: two or more blocks that fit one block and the memory budget. A level-0
+    /// group must also add up to a full block: compaction merges level-0 blocks that do not,
+    /// and recluster writing a block that is still not full would only rewrite it again.
+    fn merges_small_blocks(
+        &self,
+        group: ReclusterGroup,
+        indices: &[usize],
+        blocks: &[&ReclusterBlock],
+    ) -> bool {
+        if indices.len() < 2 {
+            return false;
+        }
+        let size: BlockSize = indices.iter().map(|&idx| blocks[idx].meta.size()).sum();
+        let thresholds = &self.properties.block_thresholds;
+        thresholds.fits(size)
+            && size.bytes <= self.properties.memory_threshold
+            && (group != ReclusterGroup::Level(0) || thresholds.is_full(size))
+    }
+
     /// Select a bounded joint-gain winner that can be placed on the executors.
     /// Resource-aware batches compete with singleton tasks under shared budgets.
     /// `None` requests compact/sort preparation, not an alternative overlap selector.
@@ -879,7 +1009,7 @@ impl ReclusterMutator {
         }
 
         let groups = self.bin_blocks_into_groups(blocks);
-        if groups.values().any(|indices| {
+        if groups.iter().any(|((group, _), indices)| {
             if indices.len() == 2
                 && indices
                     .iter()
@@ -887,18 +1017,7 @@ impl ReclusterMutator {
             {
                 return false;
             }
-            let (rows, bytes) = indices.iter().fold((0usize, 0usize), |acc, idx| {
-                (
-                    acc.0.saturating_add(blocks[*idx].meta.row_count as usize),
-                    acc.1.saturating_add(blocks[*idx].meta.block_size as usize),
-                )
-            });
-            indices.len() >= 2
-                && self
-                    .properties
-                    .block_thresholds
-                    .check_for_compact(rows, bytes)
-                && bytes <= self.properties.memory_threshold
+            self.merges_small_blocks(*group, indices, blocks)
         }) {
             return Ok(None);
         }
@@ -1454,6 +1573,8 @@ impl ReclusterMutator {
                     );
                 }
                 let virtual_column_layout = planner.build();
+                // Filter only the tasks whose blocks may hold expired rows.
+                let ttl_filter = self.needs_ttl_filter(block_metas.iter().map(|(_, block)| block));
                 tasks.push(ReclusterTask {
                     parts,
                     stats,
@@ -1465,6 +1586,7 @@ impl ReclusterMutator {
                     kind: candidate.task_kind,
                     overlap_depth,
                     virtual_column_layout,
+                    ttl_filter,
                     inverted_index_sources: match self
                         .ctx
                         .get_settings()
@@ -1516,10 +1638,13 @@ impl ReclusterMutator {
 
         let mut virtual_schemas = Vec::new();
         let mut retained = Vec::new();
+        let mut deleted_rows = 0;
         for (segment_idx, segment) in removed_segment_infos {
-            let indices = (0..segment.blocks.len())
-                .filter(|block_idx| !selected_block_keys.contains(&(segment_idx, *block_idx)))
-                .collect::<Vec<_>>();
+            let indices = self.retained_block_indices(
+                &segment,
+                |idx| selected_block_keys.contains(&(segment_idx, idx)),
+                &mut deleted_rows,
+            );
             if indices.is_empty() {
                 continue;
             }
@@ -1551,7 +1676,53 @@ impl ReclusterMutator {
             virtual_schemas,
             removed_segment_indexes,
             removed_segment_summary,
+            deleted_rows,
         }))
+    }
+
+    /// The segment is replaced: its expired blocks go away with it. Selected blocks
+    /// report their own row deletions at execution time.
+    pub(super) fn retained_block_indices(
+        &self,
+        segment: &SegmentInfo,
+        selected: impl Fn(usize) -> bool,
+        deleted_rows: &mut u64,
+    ) -> Vec<usize> {
+        let mut indices = Vec::with_capacity(segment.blocks.len());
+        for (idx, block) in segment.blocks.iter().enumerate() {
+            if selected(idx) {
+                continue;
+            }
+            if self.block_expired(block) {
+                *deleted_rows += block.row_count;
+            } else {
+                indices.push(idx);
+            }
+        }
+        indices
+    }
+
+    /// Drop whole expired segments within the claim capacity the selected tasks leave.
+    pub(super) fn drop_expired_segments(
+        &self,
+        expired: Vec<DeletedSegmentInfo>,
+        removed_indexes: &mut Vec<usize>,
+        removed_summary: &mut Statistics,
+    ) -> u64 {
+        let capacity = MAX_SEGMENT_LOCATIONS_PER_CLAIM.saturating_sub(removed_indexes.len());
+        if expired.is_empty() || capacity == 0 {
+            return 0;
+        }
+        let mut deleted_rows = 0;
+        let cluster_key_info = Some(&self.properties.cluster_key_info);
+        for DeletedSegmentInfo { index, summary } in expired.into_iter().take(capacity) {
+            debug_assert!(!removed_indexes.contains(&index));
+            removed_indexes.push(index);
+            deleted_rows += summary.row_count;
+            merge_statistics_mut(removed_summary, &summary, cluster_key_info);
+        }
+        removed_indexes.sort_unstable_by(|a, b| b.cmp(a));
+        deleted_rows
     }
 
     // Capture group selection time in tracing without duplicating strategy summaries.
@@ -1588,22 +1759,11 @@ impl ReclusterMutator {
             return Ok(Vec::new());
         }
 
-        let mut total_rows = 0u64;
-        let mut total_bytes = 0u64;
-        for &idx in &indices {
-            total_rows += blocks[idx].meta.row_count;
-            total_bytes += blocks[idx].meta.block_size;
-        }
         // Physical small-block compaction intentionally takes precedence over strategy-specific
         // overlap depth gates. A compactable group is rewritten even when its strategy depth
         // is below the recluster threshold, so RECLUSTER also converges fragmented layouts.
-        if block_count >= 2
-            && self
-                .properties
-                .block_thresholds
-                .check_for_compact(total_rows as usize, total_bytes as usize)
-            && total_bytes as usize <= self.properties.memory_threshold
-        {
+        if self.merges_small_blocks(group, &indices, blocks) {
+            let total_bytes: u64 = indices.iter().map(|&idx| blocks[idx].meta.block_size).sum();
             let score = CandidateScore {
                 selected_total_bytes: total_bytes as usize,
                 max_depth: block_count,
@@ -1711,7 +1871,7 @@ impl ReclusterMutator {
     /// windows evenly to bound the metadata decoded by each candidate probe.
     pub fn select_segments(
         &self,
-        compact_segments: &[(SegmentLocation, Arc<CompactSegmentInfo>)],
+        compact_segments: &[ProbedSegment],
         window_len: usize,
     ) -> Result<Vec<Vec<SelectedReclusterSegment>>> {
         let windows = if self.properties.partition_key_count == 0 {

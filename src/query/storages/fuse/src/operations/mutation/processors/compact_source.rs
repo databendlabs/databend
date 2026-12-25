@@ -30,11 +30,11 @@ use databend_storages_common_io::ReadSettings;
 
 use crate::FuseStorageFormat;
 use crate::io::BlockReader;
-use crate::operations::ClusterStatsGenType;
+use crate::operations::CompactAssemblyMeta;
 use crate::operations::CompactBlockPartInfo;
 use crate::operations::CompactSourceMeta;
-use crate::operations::SerializeBlock;
 use crate::operations::SerializeDataMeta;
+use crate::operations::TransformTtlFilter;
 
 pub struct CompactSource {
     ctx: Arc<dyn TableContext>,
@@ -108,7 +108,7 @@ impl PrefetchAsyncSource for CompactSource {
                 Box::new(CompactSourceMeta::Concat {
                     read_res,
                     metas: task.blocks.clone(),
-                    index: task.index.clone(),
+                    outputs: task.outputs.clone(),
                     virtual_column_layout: task.virtual_column_layout.clone(),
                 })
             }
@@ -125,6 +125,7 @@ pub struct CompactTransform {
     block_reader: Arc<BlockReader>,
     storage_format: FuseStorageFormat,
     stream_ctx: Option<StreamContext>,
+    ttl: Option<TransformTtlFilter>,
 }
 
 impl CompactTransform {
@@ -133,12 +134,14 @@ impl CompactTransform {
         block_reader: Arc<BlockReader>,
         storage_format: FuseStorageFormat,
         stream_ctx: Option<StreamContext>,
+        ttl: Option<TransformTtlFilter>,
     ) -> Self {
         Self {
             scan_progress: ctx.get_scan_progress(),
             block_reader,
             storage_format,
             stream_ctx,
+            ttl,
         }
     }
 }
@@ -153,12 +156,12 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
             CompactSourceMeta::Concat {
                 read_res,
                 metas,
-                index,
+                outputs,
                 virtual_column_layout,
             } => {
                 let blocks = read_res
                     .into_iter()
-                    .zip(metas)
+                    .zip(&metas)
                     .map(|(data, meta)| {
                         let mut block = self.block_reader.deserialize_files(
                             meta.row_count as usize,
@@ -179,20 +182,26 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                // concat blocks.
-                let block = DataBlock::concat(&blocks)?;
-
-                let meta = Box::new(SerializeDataMeta::SerializeBlock(
-                    SerializeBlock::create_with_virtual_layout(
-                        index,
-                        ClusterStatsGenType::Generally,
-                        0,
-                        0,
-                        virtual_column_layout,
-                    ),
-                ));
-                let new_block = block.add_meta(Some(meta))?;
-                Ok(vec![new_block])
+                // The sources in order; the assembly puts them in layout order and cuts them.
+                let mut block = DataBlock::concat(&blocks)?;
+                // Not held while the TTL filter copies the surviving rows.
+                drop(blocks);
+                let mut sources = metas;
+                if let Some(ttl) = &self.ttl {
+                    let rows = block.num_rows();
+                    // Statistics do not prove every expiry (TIMESTAMP_TZ, an added column's
+                    // default), so every row may go: the task then writes nothing.
+                    block = ttl.filter(block)?;
+                    if block.num_rows() < rows {
+                        sources.clear();
+                    }
+                }
+                let meta = Box::new(CompactAssemblyMeta {
+                    outputs,
+                    virtual_column_layout,
+                    sources,
+                });
+                Ok(vec![block.add_meta(Some(meta))?])
             }
             CompactSourceMeta::Extras(extra) => {
                 let meta = Box::new(SerializeDataMeta::CompactExtras(extra));

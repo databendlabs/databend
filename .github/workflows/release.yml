@@ -201,6 +201,11 @@ jobs:
           sha: ${{ github.sha }}
           target: ${{ matrix.arch.target }}
           artifacts: ${{ matrix.group.artifacts }}
+      # The test deployments keep their data on this S3 server, see
+      # scripts/ci/deploy/config.
+      - name: Setup Minio
+        if: matrix.group.test
+        uses: ./.github/actions/setup_minio
       - name: Basic Sqllogic Test
         if: matrix.group.test
         shell: bash
@@ -681,7 +686,7 @@ jobs:
       - aws
     needs:
       - create_release
-      - notify
+      - build_default
     steps:
       - uses: actions/checkout@v6
         with:
@@ -717,8 +722,8 @@ jobs:
   benchmark:
     needs:
       - create_release
+      - build_docker
       - docker_service
-      - notify
     uses: ./.github/workflows/reuse.benchmark.yml
     secrets: inherit
     with:

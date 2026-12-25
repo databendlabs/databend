@@ -29,6 +29,7 @@ use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Expr;
+use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -74,7 +75,7 @@ use crate::statistics::sort_endpoints;
 use crate::statistics::with_request_pool;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
-use crate::table_functions::check_shared_table_select;
+use crate::table_functions::check_table_select;
 use crate::table_functions::parse_db_tb_opt_args;
 use crate::table_functions::string_literal;
 
@@ -169,7 +170,7 @@ impl SimpleArgFunc for ClusteringInformation {
                 args.table_name.as_str(),
             )
             .await?;
-        check_shared_table_select(
+        check_table_select(
             ctx.as_ref(),
             &current_catalog,
             &args.database_name,
@@ -350,6 +351,7 @@ impl ClusteringInformationImpl<'_> {
             &key.stats_exprs,
             self.table.schema().as_ref(),
         ));
+        let func_ctx = Arc::new(self.ctx.get_function_context()?);
         let threads = self.ctx.get_settings().get_max_threads()?.max(1) as usize;
         // One request-scoped runtime; no per-batch startup or batch-wide completion barrier.
         let runtime = Runtime::with_worker_threads(threads, Some("clustering-metadata".into()))?;
@@ -371,6 +373,7 @@ impl ClusteringInformationImpl<'_> {
                 let schema = self.table.schema();
                 let types = key_types.clone();
                 let exprs = prepared_exprs.clone();
+                let func_ctx = func_ctx.clone();
                 tasks.pending.push(runtime.spawn(async move {
                     let segment = SegmentsIO::read_compact_segment(
                         operator,
@@ -379,7 +382,14 @@ impl ClusteringInformationImpl<'_> {
                         CachePolicy::DEFAULT,
                     )
                     .await?;
-                    collect_segment_endpoints(&segment, &types, &exprs, cluster_key_id, is_hilbert)
+                    collect_segment_endpoints(
+                        &func_ctx,
+                        &segment,
+                        &types,
+                        &exprs,
+                        cluster_key_id,
+                        is_hilbert,
+                    )
                 }));
             }
             let Some(result) = tasks.pending.next().await else {
@@ -555,6 +565,7 @@ impl Drop for MetadataTasks {
 }
 
 fn collect_segment_endpoints(
+    func_ctx: &FunctionContext,
     segment: &CompactSegmentInfo,
     key_types: &[DataType],
     prepared_exprs: &[PreparedClusterKeyExpr],
@@ -595,6 +606,7 @@ fn collect_segment_endpoints(
         for block in segment.blocks {
             if let (true, Some(id)) = (is_hilbert, cluster_key_id) {
                 let bounds = hilbert_bounds_for_diagnostics(
+                    func_ctx,
                     prepared_exprs,
                     &block.col_stats,
                     block.row_count,
@@ -608,6 +620,7 @@ fn collect_segment_endpoints(
                 builders[1].push(bounds[3].as_ref());
             } else {
                 let (min, max) = get_min_max_stats(
+                    func_ctx,
                     prepared_exprs,
                     &block.col_stats,
                     block.row_count,

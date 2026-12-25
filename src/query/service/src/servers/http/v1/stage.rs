@@ -95,6 +95,15 @@ pub async fn upload_to_stage(
     req: &Request,
     mut multipart: Multipart,
 ) -> PoemResult<Json<UploadToStageResponse>> {
+    if databend_common_config::GlobalConfig::instance()
+        .query
+        .common
+        .management_mode
+    {
+        return Err(Forbidden(ErrorCode::ManagementModePermissionDenied(
+            "Management Mode Error: Access denied for operation: upload_to_stage in management-mode",
+        )));
+    }
     let session = ctx.upgrade_session(SessionType::HTTPAPI("UploadToStage".to_string()))?;
     let context = session
         .create_query_context(ctx.version)

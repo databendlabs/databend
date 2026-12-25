@@ -5,7 +5,7 @@ statement ok
 use db_09_0017
 
 statement ok
-create table t5(a int) cluster by(a) row_per_block=4;
+create table t5(a int) cluster by(a) row_per_block=2;
 
 query I
 insert into t5 values(1);

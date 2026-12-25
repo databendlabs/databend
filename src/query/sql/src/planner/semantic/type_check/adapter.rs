@@ -29,50 +29,42 @@ use databend_common_exception::Result;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::aggregate_function::AggregateRegistry;
-use databend_common_expression::types::DataType;
 use databend_common_functions::aggregates::AGGR_REGISTRY;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::StageType;
-use databend_common_meta_app::schema::DictionaryIdentity;
 use databend_common_meta_app::schema::GetSequenceReq;
 use databend_common_meta_app::schema::SequenceIdent;
-use databend_common_meta_app::schema::dictionary_name_ident::DictionaryNameIdent;
 use databend_common_users::Object;
 use databend_common_users::UserApiProvider;
 use databend_common_users::security_policy_cache::CachedSecurityPolicy;
 use databend_common_users::security_policy_cache::PolicyType;
 use databend_common_users::security_policy_cache::RawPolicyDef;
 use databend_common_users::security_policy_cache::SecurityPolicyCacheManager;
-use databend_enterprise_data_mask_feature::get_datamask_handler;
+use databend_enterprise_features::data_mask::get_datamask_handler;
 use itertools::Itertools;
 use serde_json::json;
 use serde_json::to_string;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::AstPool;
 use super::AuthFunction;
 use super::FullTypeCheckAdapter;
 use super::FullTypeCheckAdapterDependencies;
 use super::NamespaceFunction;
 use super::SessionFunction;
 use super::TypeCheckAdapter;
-use super::TypeCheckDictionary;
 use super::TypeCheckSubqueryPlan;
 use super::TypeChecker;
 use crate::BindContext;
-use crate::DefaultExprBinder;
 use crate::MetadataRef;
 use crate::NameResolutionContext;
 use crate::binder::AliasLookup;
 use crate::binder::StagePathAccess;
 use crate::binder::StageResolver;
-use crate::plans::DictGetFunctionArgument;
-use crate::plans::DictionarySource;
-use crate::plans::RedisSource;
 use crate::plans::ScalarExpr;
-use crate::plans::SqlSource;
 
 /// Labels a value added to the result cache key by the function that produced it.
 #[derive(Clone, Copy)]
@@ -244,101 +236,7 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
         Ok(())
     }
 
-    fn resolve_dictionary(
-        &self,
-        db_name: Option<&str>,
-        dict_name: &str,
-        attr_name: &str,
-    ) -> Result<TypeCheckDictionary> {
-        let tenant = self.ctx.get_tenant();
-        let catalog = self.ctx.get_default_catalog()?;
-        let db_name = db_name
-            .map(ToString::to_string)
-            .unwrap_or_else(|| self.ctx.get_current_database());
-
-        let db = self.block_on(catalog.get_database(&tenant, db_name.as_str()))?;
-        let db_id = db.get_db_info().database_id.db_id;
-        let req = DictionaryNameIdent::new(
-            tenant.clone(),
-            DictionaryIdentity::new(db_id, dict_name.to_string()),
-        );
-        let reply = self.block_on(catalog.get_dictionary(req))?;
-        let dictionary = if let Some(r) = reply {
-            r.dictionary_meta
-        } else {
-            return Err(ErrorCode::UnknownDictionary(format!(
-                "Unknown dictionary {dict_name}"
-            )));
-        };
-
-        let attr_field = dictionary.schema.field_with_name(attr_name)?;
-        let attr_type: DataType = (&attr_field.data_type).into();
-        let default_value = DefaultExprBinder::try_new(self.ctx.clone())?.get_scalar(attr_field)?;
-
-        let primary_column_id = dictionary.primary_column_ids[0];
-        let primary_field = dictionary.schema.field_of_column_id(primary_column_id)?;
-        let primary_type: DataType = (&primary_field.data_type).into();
-
-        let dict_source = match dictionary.source.as_str() {
-            "mysql" => {
-                let connection_url = dictionary.build_sql_connection_url()?;
-                let table = dictionary
-                    .options
-                    .get("table")
-                    .ok_or_else(|| ErrorCode::BadArguments("Miss option `table`"))?;
-                DictionarySource::Mysql(SqlSource {
-                    connection_url,
-                    table: table.to_string(),
-                    key_field: primary_field.name.clone(),
-                    value_field: attr_field.name.clone(),
-                })
-            }
-            "redis" => {
-                let host = dictionary
-                    .options
-                    .get("host")
-                    .ok_or_else(|| ErrorCode::BadArguments("Miss option `host`"))?;
-                let port_str = dictionary
-                    .options
-                    .get("port")
-                    .ok_or_else(|| ErrorCode::BadArguments("Miss option `port`"))?;
-                let port = port_str
-                    .parse()
-                    .expect("Failed to parse String port to u16");
-                let username = dictionary.options.get("username").cloned();
-                let password = dictionary.options.get("password").cloned();
-                let db_index = dictionary
-                    .options
-                    .get("db_index")
-                    .map(|i| i.parse::<i64>().unwrap());
-                DictionarySource::Redis(RedisSource {
-                    host: host.to_string(),
-                    port,
-                    username,
-                    password,
-                    db_index,
-                })
-            }
-            _ => {
-                return Err(ErrorCode::Unimplemented(format!(
-                    "Unsupported source {}",
-                    dictionary.source
-                )));
-            }
-        };
-
-        Ok(TypeCheckDictionary {
-            db_name,
-            attr_type,
-            primary_type,
-            func_arg: DictGetFunctionArgument {
-                dict_source,
-                default_value,
-            },
-        })
-    }
-
-    fn resolve_read_file_stage_info(&self, span: Span, stage_name: &str) -> Result<StageInfo> {
+    fn resolve_stage_file_info(&self, span: Span, stage_name: &str) -> Result<StageInfo> {
         self.block_on(async move {
             let (stage_info, _) = StageResolver::from_table_context(
                 self.ctx.clone(),
@@ -374,12 +272,19 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
 
     fn bind_subquery(
         &self,
+        ast_pool: &AstPool,
         parent_context: &BindContext,
         name_resolution_ctx: &NameResolutionContext,
         metadata: MetadataRef,
         subquery: &Query,
     ) -> Result<TypeCheckSubqueryPlan> {
-        self.bind_subquery(parent_context, name_resolution_ctx, metadata, subquery)
+        self.bind_subquery(
+            ast_pool,
+            parent_context,
+            name_resolution_ctx,
+            metadata,
+            subquery,
+        )
     }
 
     fn resolve_namespace_function(&self, function: NamespaceFunction) -> Result<Scalar> {
@@ -533,6 +438,7 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
                 Ok(RawPolicyDef {
                     body: meta.body,
                     args: meta.args,
+                    strict: meta.strict,
                 })
             },
         ))?;

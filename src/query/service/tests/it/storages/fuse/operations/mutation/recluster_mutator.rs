@@ -511,6 +511,7 @@ async fn test_recluster_limit_skips_empty_range() -> anyhow::Result<()> {
             ReclusterMode::Conservative,
             &mut carry,
             &claimed_segments,
+            None,
         )
         .await?
         .expect("recluster should read the later matching scan range");
@@ -658,6 +659,7 @@ async fn test_compact_window_segments_repacks_every_window_of_the_range() -> any
                 ReclusterMode::Aggressive,
                 &mut ReclusterFinalCarry::default(),
                 &HashSet::new(),
+                None,
             )
             .await?
             .expect("the table has a snapshot");
@@ -687,11 +689,13 @@ async fn test_compact_window_segments_scans_when_carry_reaches_early_accept() ->
         fixture.default_db_name(),
         fixture.default_table_name()
     );
-    // Blocks this small are compacted: the 32 blocks of each window make one task as
-    // deep as its blocks, an early accept once the task bytes reach 3/4 of the memory.
+    // The 32 blocks of 2 rows of each window add up to one full block, which recluster
+    // merges into one task as deep as its blocks, an early accept once the task bytes
+    // reach 3/4 of the memory. Level-0 blocks that do not add up to a full block are left
+    // to compaction.
     fixture
         .execute_command(&format!(
-            "alter table {table} set options(row_per_block = 100000)"
+            "alter table {table} set options(row_per_block = 64)"
         ))
         .await?;
     let table = fixture.latest_default_table().await?;
@@ -730,6 +734,7 @@ async fn test_compact_window_segments_scans_when_carry_reaches_early_accept() ->
             ReclusterMode::Aggressive,
             &mut carry,
             &HashSet::new(),
+            None,
         )
         .await?
         .expect("the table has a snapshot");
@@ -746,6 +751,7 @@ async fn test_compact_window_segments_scans_when_carry_reaches_early_accept() ->
             ReclusterMode::Aggressive,
             &mut carry,
             &HashSet::new(),
+            None,
         )
         .await?
         .expect("the table has a snapshot");
@@ -796,7 +802,9 @@ async fn test_compact_window_segments_final_claims_more_than_one_claim() -> anyh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_compacts_small_overlaps() -> anyhow::Result<()> {
     let fixture = ReclusterFixture::setup(1000).await?;
-    let thresholds = BlockThresholds::default();
+    // Three one-row blocks add up to a full block (3 rows), which recluster writes from
+    // small level-0 blocks; fewer rows are left to compaction.
+    let thresholds = BlockThresholds::new(3, 1 << 30, 1 << 30, 1000);
     let blocks = [(1, 3), (2, 4), (4, 5)]
         .map(|(min, max)| vec![make_recluster_block(0, min, max, 0, 1, 1, 1)]);
     let segments = fixture
@@ -1050,6 +1058,7 @@ async fn test_sort_blocks_single_round_and_final() -> anyhow::Result<()> {
             ReclusterMode::Conservative,
             &mut ReclusterFinalCarry::default(),
             &HashSet::new(),
+            None,
         )
         .await?
         .expect("the obsolete cluster key requires one sort task");

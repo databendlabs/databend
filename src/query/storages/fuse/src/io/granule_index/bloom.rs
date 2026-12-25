@@ -516,7 +516,7 @@ impl BloomGranuleIndexPruner {
                     .cloned()
             })
             .collect::<Vec<_>>();
-        let result = BloomIndex::filter_index_field(expr, candidate_fields, vec![])?;
+        let result = BloomIndex::filter_index_field(&func_ctx, expr, candidate_fields, vec![])?;
         if result.bloom_fields.is_empty() {
             return Ok(None);
         }

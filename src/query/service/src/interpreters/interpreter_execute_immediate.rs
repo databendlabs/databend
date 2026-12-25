@@ -128,11 +128,13 @@ impl Interpreter for ExecuteImmediateInterpreter {
                 let span = self.plan.script_block.span;
                 let compiled = compile_block(self.plan.script_block.clone())?;
 
+                let settings = self.ctx.get_settings();
                 let client = ScriptClient {
                     ctx: self.ctx.clone(),
+                    log_statements: false,
+                    dialect: settings.get_sql_dialect()?,
                 };
                 let mut executor = Executor::load(span, client, compiled);
-                let settings = self.ctx.get_settings();
                 let script_max_steps = settings.get_script_max_steps()?;
                 let result = executor.run(script_max_steps as usize).await?;
 
