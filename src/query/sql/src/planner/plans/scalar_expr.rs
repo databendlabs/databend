@@ -1352,17 +1352,17 @@ impl ResolvedOverload {
 }
 
 struct ScalarArg<'a> {
-    scalar: &'a ScalarExpr,
     data_type: Cow<'a, DataType>,
     constant: Option<Cow<'a, Scalar>>,
+    contains_column: bool,
     is_cast: bool,
 }
 
 impl<'a> ScalarArg<'a> {
     fn new(scalar: &'a ScalarExpr) -> Result<Self> {
-        let arg = |data_type, constant| ScalarArg {
-            scalar,
+        let arg = |data_type, constant: Option<_>| ScalarArg {
             data_type,
+            contains_column: constant.is_none() && !scalar.is_column_free(),
             constant,
             is_cast: false,
         };
@@ -1385,8 +1385,10 @@ impl<'a> ScalarArg<'a> {
                     &BUILTIN_FUNCTIONS,
                 )? {
                     Some(data_type) => ScalarArg {
+                        data_type: Cow::Owned(data_type),
+                        constant: None,
+                        contains_column: argument.contains_column,
                         is_cast: true,
-                        ..arg(Cow::Owned(data_type), None)
                     },
                     None => argument,
                 }
@@ -1407,7 +1409,7 @@ impl CallArg for ScalarArg<'_> {
     }
 
     fn contains_column(&self) -> bool {
-        !self.scalar.is_column_free()
+        self.contains_column
     }
 
     fn is_cast(&self) -> bool {
