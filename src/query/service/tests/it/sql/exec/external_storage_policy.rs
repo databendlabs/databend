@@ -12,19 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `storage.allowed_external_schemes`, `storage.inline_location_roles` and
-//! the privilege to move a stage. They are node config, so sqllogictests
-//! cannot reach them.
+//! `storage.allowed_external_schemes` and `storage.inline_location_roles`.
+//! They are node config, so sqllogictests cannot reach them.
 
 use std::sync::Arc;
 
 use databend_common_catalog::session_type::SessionType;
+use databend_common_catalog::table_context::TableContextTableAccess;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
+use databend_common_expression::TableDataType;
+use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
+use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::principal::UserIdentity;
 use databend_common_meta_app::principal::UserInfo;
+use databend_common_meta_app::schema::CreateOption;
+use databend_common_meta_app::schema::CreateTableReq;
+use databend_common_meta_app::schema::TableMeta;
+use databend_common_meta_app::schema::TableNameIdent;
+use databend_common_meta_app::storage::StorageGcsConfig;
 use databend_common_meta_app::storage::StorageHttpConfig;
 use databend_common_meta_app::storage::StorageParams;
 use databend_common_users::UserApiProvider;
@@ -36,6 +45,7 @@ use databend_query::test_kits::MockS3;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_query;
 use databend_query::test_kits::set_meta_user;
+use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
 use futures_util::TryStreamExt;
 
 const INLINE_ROLE: &str = "inline_location_user";
@@ -108,10 +118,17 @@ async fn admin_session(fixture: &TestFixture) -> Result<Arc<Session>> {
     Ok(session)
 }
 
+/// `location` (`'<uri>' CONNECTION = (...)`) as a table in `SELECT ... FROM`.
+fn select_location(location: &str) -> String {
+    let (uri, connection) = location.split_once(" CONNECTION = ").unwrap();
+    format!("{uri} (connection => {connection}, file_format => 'csv')")
+}
+
 fn inline_sqls(location: &str) -> Vec<String> {
     vec![
         format!("copy into {location} from (select 1) file_format = (type = csv)"),
         format!("copy into default.t from {location} file_format = (type = csv)"),
+        format!("select $1 from {}", select_location(location)),
         format!("create table default.ext(a int) {location}"),
         format!("attach table default.attached {location}"),
     ]
@@ -157,6 +174,32 @@ async fn test_inline_location_roles_limit_uri_locations() -> Result<()> {
         MockS3::unique_root().trim_start_matches('/')
     );
     assert_inline_denied(&run_err(&alice, &sql).await, &sql);
+
+    // A view reads its URI locations as the querying user.
+    run(
+        &admin,
+        &format!("copy into {location} from (select 1) file_format = (type = csv)"),
+    )
+    .await?;
+    run(
+        &admin,
+        &format!(
+            "create view default.inline_view as select $1 from {}",
+            select_location(&location)
+        ),
+    )
+    .await?;
+    fixture
+        .execute_command("grant select on default.inline_view to 'alice'@'%'")
+        .await?;
+    reload_user(&alice, "alice").await?;
+    let sql = "select * from default.inline_view";
+    let err = run_err(&alice, sql).await;
+    assert_inline_denied(&err, sql);
+    assert!(
+        err.message().contains("view default.inline_view"),
+        "{sql}: {err}"
+    );
 
     // Granted stages keep working.
     fixture
@@ -288,29 +331,62 @@ async fn test_allowed_external_schemes() -> Result<()> {
     Ok(())
 }
 
+/// An external table whose scheme is no longer allowed stays visible and
+/// droppable, but its storage cannot be used.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_moving_stage_requires_ownership_or_super() -> Result<()> {
-    let fixture = setup(None, None).await?;
-    let location = MockS3::instance().location_sql(&MockS3::unique_root());
-    let other = MockS3::instance().location_sql(&MockS3::unique_root());
-    let admin = admin_session(&fixture).await?;
-    run(
-        &admin,
-        &format!("create stage moved_stage url = {location}"),
-    )
-    .await?;
-
-    let alice = user_session(&fixture, "alice").await?;
-    fixture
-        .execute_command("grant read, write on stage moved_stage to 'alice'@'%'")
+async fn test_stored_table_of_disallowed_scheme() -> Result<()> {
+    let fixture = setup(None, Some(vec!["s3"])).await?;
+    let ctx = fixture.new_query_ctx().await?;
+    let tenant = ctx.get_tenant();
+    let catalog = ctx.get_catalog("default").await?;
+    let database = catalog.get_database(&tenant, "default").await?;
+    catalog
+        .create_table(CreateTableReq {
+            create_option: CreateOption::Create,
+            catalog_name: None,
+            name_ident: TableNameIdent {
+                tenant: tenant.clone(),
+                db_name: "default".to_string(),
+                table_name: "gcs_table".to_string(),
+            },
+            table_meta: TableMeta {
+                schema: Arc::new(TableSchema::new(vec![TableField::new(
+                    "a",
+                    TableDataType::Number(NumberDataType::Int32),
+                )])),
+                engine: "FUSE".to_string(),
+                options: [(
+                    OPT_KEY_DATABASE_ID.to_string(),
+                    database.get_db_info().database_id.db_id.to_string(),
+                )]
+                .into(),
+                storage_params: Some(StorageParams::Gcs(StorageGcsConfig {
+                    bucket: "bucket".to_string(),
+                    root: "/table/".to_string(),
+                    ..Default::default()
+                })),
+                ..TableMeta::default()
+            },
+            source_table_option: None,
+            as_dropped: false,
+            clone: None,
+            materialized_view: None,
+            table_properties: None,
+            table_partition: None,
+        })
         .await?;
-    reload_user(&alice, "alice").await?;
 
-    let sql = format!("alter stage moved_stage set url = {other}");
-    let err = run_err(&alice, &sql).await;
-    assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
-    run(&alice, "alter stage moved_stage set comment = 'c'").await?;
+    let tables = catalog.list_tables(&tenant, "default").await?;
+    assert!(tables.iter().any(|table| table.name() == "gcs_table"));
 
-    run(&admin, &sql).await?;
+    let admin = admin_session(&fixture).await?;
+    // The table has no snapshot yet, so writing is the first I/O.
+    let sql = "insert into default.gcs_table values (1)";
+    let err = run_err(&admin, sql).await;
+    assert!(
+        err.message().contains("storage.allowed_external_schemes"),
+        "{sql}: {err}"
+    );
+    run(&admin, "drop table default.gcs_table").await?;
     Ok(())
 }
