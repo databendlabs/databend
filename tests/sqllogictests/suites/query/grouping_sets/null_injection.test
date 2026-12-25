@@ -5,6 +5,8 @@
 # run-with-settings: enable_cascading_grouping_sets=0
 # run-with-settings: optimizer_skip_list=HierarchicalGroupingSetsToUnion
 # run-with-settings: grouping_sets_to_union=0
+#
+# Checklist `null_injection`, see README.md.
 
 statement ok
 CREATE OR REPLACE DATABASE grouping_sets_null_injection
@@ -24,7 +26,7 @@ CREATE TABLE v(b INT NULL, s STRING NOT NULL, arr ARRAY(INT) NOT NULL)
 statement ok
 INSERT INTO v VALUES (NULL, 'x', [1]), (20, 'y', [2, 3])
 
-## Kinds of grouping sets
+## Forms of grouping sets
 
 query II rowsort
 SELECT a, coalesce(a, 100) FROM t GROUP BY CUBE(a)
@@ -53,6 +55,26 @@ GROUP BY ROLLUP(a, b)
 2 NULL 1 1 2 102
 NULL NULL 3 2 3 200
 
+# A plain key next to ROLLUP or CUBE is in every set, so it is never NULL,
+# and an input NULL of the other key differs from an injected one.
+query IIIIIII rowsort
+SELECT a, b, grouping(a, b), count(*), sum(a), coalesce(a, 100), coalesce(b, 100)
+FROM (SELECT a, a % 2 AS b FROM t) t
+GROUP BY a, ROLLUP(b)
+----
+1 1 0 1 1 1 1
+1 NULL 1 1 1 1 100
+2 0 0 1 2 2 0
+2 NULL 1 1 2 2 100
+
+query TIII rowsort
+SELECT s, b, grouping(s, b), count(*) FROM v GROUP BY s, CUBE(b)
+----
+x NULL 0 1
+x NULL 1 1
+y 20 0 1
+y NULL 1 1
+
 ## Key types
 
 # An input NULL and an injected NULL differ in grouping().
@@ -72,7 +94,7 @@ x [1] 0 1 1
 y NULL 1 NULL 1
 y [2,3] 0 2 1
 
-## Constant keys
+## Keys without columns
 
 # An expression without columns that is a key is NULL in the sets without it,
 # like any key, and expressions over it see that NULL. Keys are compared as
@@ -96,12 +118,14 @@ SELECT 1 + 1 AS k, count(*) FROM t GROUP BY CUBE(k) HAVING coalesce(k, 100) = 10
 ----
 NULL 2
 
+# key_reference: constant-key, subquery
 query II rowsort
 SELECT 1 + 1, (SELECT 1 + 1) FROM t GROUP BY ROLLUP(1 + 1)
 ----
 2 2
 NULL 2
 
+# key_reference: constant-key, lambda-body
 query T rowsort
 SELECT array_transform([1], x -> x + (1 + 1)) FROM t GROUP BY ROLLUP(1 + 1)
 ----
@@ -145,7 +169,7 @@ SELECT coalesce(CAST(a IS NULL AS INT), 100) FROM t GROUP BY ROLLUP(a IS NULL)
 0
 100
 
-## Aggregates read the input
+## Aggregates read the input; windows, set-returning functions and SQL UDFs read the key outputs
 
 query IIIII rowsort
 SELECT a + 1 AS k, grouping(k), sum(a + 1), count(a + 1), min(a + 1) FROM t GROUP BY ROLLUP(1)
@@ -168,8 +192,6 @@ SELECT a + 1 AS k, string_agg(to_string(a), ',') WITHIN GROUP (ORDER BY a + 1) F
 2 1
 3 2
 NULL 1,2
-
-## Windows and set-returning functions over keys
 
 # The total row contributes NULL to the first sum and 100 to the second.
 query IIII rowsort
@@ -287,6 +309,8 @@ SELECT count(*) FROM (
 statement error 1065.*at most 32 distinct grouping expressions, got 33
 SELECT count(*) FROM t
 GROUP BY GROUPING SETS (a, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7, a + 8, a + 9, a + 10, a + 11, a + 12, a + 13, a + 14, a + 15, a + 16, a + 17, a + 18, a + 19, a + 20, a + 21, a + 22, a + 23, a + 24, a + 25, a + 26, a + 27, a + 28, a + 29, a + 30, a + 31, a + 32)
+
+## Cleanup
 
 statement ok
 USE default

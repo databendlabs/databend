@@ -920,9 +920,9 @@ async fn test_binder_named_window_paths() -> Result<()> {
 /// aggregate is computed, which side of the Aggregate a set-returning
 /// function or a subquery is on, and whether an expression reads a key output
 /// or is computed again. Results and errors are in sqllogictests, see
-/// `query/grouping_sets` (`ordinary`, `key_binding`, `null_injection` and
-/// `correlated`), `03_0003_select_group_by` and `03_0047_select_udaf`; name
-/// resolution is in the `group_by_alias` alias-resolution matrix.
+/// `query/grouping_sets/README.md`, `03_0003_select_group_by` and
+/// `03_0047_select_udaf`; name resolution is in the `group_by_alias`
+/// alias-resolution matrix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_binder_grouping_and_srf_paths() -> Result<()> {
     const T: &[&str] = &["CREATE TABLE t(a Int32 NOT NULL, b Int32 NOT NULL)"];
