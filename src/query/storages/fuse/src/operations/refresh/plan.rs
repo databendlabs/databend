@@ -612,11 +612,6 @@ pub async fn plan_unified_refresh(
             storage_format: table.get_write_settings().storage_format,
             source_column_ids,
             overwrite: ov || has_stored_variant,
-            enable_stored_fallback: has_stored_variant
-                || table_schema
-                    .fields()
-                    .iter()
-                    .any(|f| stored_sql(f).is_some()),
             sample_budget: SampleBudget::for_query(
                 ctx.get_settings().get_max_query_memory_usage()?,
             ),

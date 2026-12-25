@@ -733,7 +733,6 @@ pub(crate) struct SegmentPlanner {
     /// Column ids of the VARIANT sources, to estimate a sample's bytes.
     pub(crate) source_column_ids: Vec<ColumnId>,
     pub(crate) overwrite: bool,
-    pub(crate) enable_stored_fallback: bool,
     pub(crate) sample_budget: SampleBudget,
     pub(crate) presample: Mutex<PresampleCache>,
 }
@@ -765,14 +764,13 @@ impl SegmentPlanner {
         if let Some(reader) = reader.as_ref() {
             return Ok(reader.clone());
         }
-        let created = BlockReader::create_with_stored_fallback(
+        let created = BlockReader::create(
             self.ctx.clone(),
             self.file_owner.clone(),
             self.operator.clone(),
             self.reader_schema.clone(),
             Projection::Columns(self.field_indices.clone()),
             CachePolicy::READ_ONLY,
-            self.enable_stored_fallback,
         )?;
         Ok(reader.insert(created).clone())
     }
@@ -922,7 +920,6 @@ pub async fn plan_refresh_virtual_column(
         storage_format: fuse_table.get_write_settings().storage_format,
         source_column_ids,
         overwrite,
-        enable_stored_fallback: false,
         sample_budget: SampleBudget::for_query(ctx.get_settings().get_max_query_memory_usage()?),
         presample: Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES)),
     });

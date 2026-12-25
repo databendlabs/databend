@@ -219,6 +219,51 @@ REFRESH INVERTED INDEX idx_lim_kw ON t_lim_stored LIMIT 1;
 ----
 1
 
+## 4. Legacy `REFRESH VIRTUAL COLUMN ... OVERWRITE` evaluates stored fallback on unmaterialized STORED VARIANT.
+statement ok
+CREATE TABLE t_vc_stored_fb (id INT NOT NULL) ENABLE_VIRTUAL_COLUMN = TRUE;
+
+statement ok
+INSERT INTO t_vc_stored_fb VALUES (1);
+
+statement ok
+ALTER TABLE t_vc_stored_fb ADD COLUMN v VARIANT AS (parse_json(concat('{"k":', id::STRING, '}'))) STORED;
+
+query I
+REFRESH VIRTUAL COLUMN FOR t_vc_stored_fb OVERWRITE;
+----
+1
+
+query I
+SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_unified_refresh_ee', 't_vc_stored_fb');
+----
+1
+
+## 5. `REFRESH <mv> LIMIT 0` performs zero MV data refresh even when source has pending rows.
+query I
+SELECT count(*) FROM fuse_block('test_unified_refresh_ee', 'mv_filtered');
+----
+2
+
+statement ok
+INSERT INTO t_events VALUES (5, 'epsilon_cat', 50);
+
+statement ok
+REFRESH mv_filtered LIMIT 0;
+
+query I
+SELECT count(*) FROM fuse_block('test_unified_refresh_ee', 'mv_filtered');
+----
+2
+
+statement ok
+REFRESH mv_filtered;
+
+query I
+SELECT count(*) FROM fuse_block('test_unified_refresh_ee', 'mv_filtered');
+----
+3
+
 statement ok
 UNSET vector_index_build_threshold;
 

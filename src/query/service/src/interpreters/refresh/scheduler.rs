@@ -672,6 +672,20 @@ async fn refresh_materialized_view_object(
         )));
     }
     check_refresh_mv_source_access(ctx.clone(), mv_table.as_ref()).await?;
+    if limit == Some(0) {
+        return Ok((false, RefreshRowSummary {
+            database: database.to_string(),
+            object: view_name.to_string(),
+            kind: "MATERIALIZED VIEW",
+            components: "-".to_string(),
+            refreshed_blocks: 0,
+            read_bytes: 0,
+            written_bytes: 0,
+            status: "CLEAN",
+            duration_ms: mv_start.elapsed().as_millis() as u64,
+            error: None,
+        }));
+    }
 
     let before_seq = mv_table.get_table_info().ident.seq;
     let scan_before = ctx.get_scan_progress().get_values().bytes as u64;
