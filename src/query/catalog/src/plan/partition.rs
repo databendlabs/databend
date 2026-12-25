@@ -674,6 +674,8 @@ pub struct ReclusterTask {
     #[serde(default)]
     pub overlap_depth: usize,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
+    /// Whether the task filters TTL-expired rows; a task without it filters none.
+    #[serde(default)]
     pub ttl_filter: bool,
     /// Index metadata in original input-block order; absent when reuse is disabled.
     #[serde(default)]
@@ -746,6 +748,7 @@ mod tests {
 
         assert!(decoded.input_level_stats.is_empty());
         assert!(decoded.virtual_column_layout.is_none());
+        assert!(!decoded.ttl_filter);
         assert!(decoded.inverted_index_sources.is_empty());
     }
 }
