@@ -55,6 +55,20 @@ fn external_storage_scheme(params: &StorageParams) -> &'static str {
     }
 }
 
+/// The scheme of `storage.allowed_external_schemes` for a location scheme of
+/// an external catalog, e.g. `gcs` for Iceberg's `gs` and `azblob` for
+/// `abfss`.
+fn catalog_location_scheme(scheme: &str) -> String {
+    let scheme = scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "s3a" | "s3n" => "s3".to_string(),
+        "gs" => "gcs".to_string(),
+        "abfs" | "abfss" | "wasb" | "wasbs" | "az" => "azblob".to_string(),
+        "file" => "fs".to_string(),
+        _ => scheme,
+    }
+}
+
 /// Validates `storage.allowed_external_schemes`, returning the lowercase
 /// schemes sorted and deduplicated.
 pub fn normalize_external_schemes(schemes: &[String]) -> Result<Vec<String>> {
@@ -126,12 +140,20 @@ impl StorageSecurityRegistry {
         let Some(allowed) = Self::policy().and_then(|v| v.allowed_schemes) else {
             return Ok(());
         };
-        ensure_scheme_in(params, &allowed)
+        ensure_scheme_in(external_storage_scheme(params), &allowed)
+    }
+
+    /// [`Self::ensure_scheme_allowed`] for the location scheme of an external
+    /// catalog warehouse or table, such as `s3a` or `abfss`.
+    pub fn ensure_catalog_scheme_allowed(scheme: &str) -> Result<()> {
+        let Some(allowed) = Self::policy().and_then(|v| v.allowed_schemes) else {
+            return Ok(());
+        };
+        ensure_scheme_in(&catalog_location_scheme(scheme), &allowed)
     }
 }
 
-fn ensure_scheme_in(params: &StorageParams, allowed: &[String]) -> Result<()> {
-    let scheme = external_storage_scheme(params);
+fn ensure_scheme_in(scheme: &str, allowed: &[String]) -> Result<()> {
     if allowed.iter().any(|v| v == scheme) {
         return Ok(());
     }
@@ -149,6 +171,7 @@ mod tests {
     use databend_common_meta_app::storage::StorageParams;
     use databend_common_meta_app::storage::StorageS3Config;
 
+    use super::catalog_location_scheme;
     use super::ensure_scheme_in;
     use super::external_storage_scheme;
     use super::normalize_external_schemes;
@@ -192,15 +215,32 @@ mod tests {
     #[test]
     fn test_ensure_scheme_in() {
         let allowed = vec!["s3".to_string()];
+        let scheme = |params: &StorageParams| external_storage_scheme(params);
         let s3 = StorageParams::S3(StorageS3Config::default());
-        assert!(ensure_scheme_in(&s3, &allowed).is_ok());
+        assert!(ensure_scheme_in(scheme(&s3), &allowed).is_ok());
         for params in [http("https://a"), http("http://a")] {
-            let err = ensure_scheme_in(&params, &allowed).unwrap_err();
+            let err = ensure_scheme_in(scheme(&params), &allowed).unwrap_err();
             assert_eq!(err.code(), ErrorCode::STORAGE_UNSUPPORTED, "{params:?}");
         }
         // An empty list allows nothing.
-        assert!(ensure_scheme_in(&s3, &[]).is_err());
+        assert!(ensure_scheme_in(scheme(&s3), &[]).is_err());
         // `http` does not allow `https`, and the other way around.
-        assert!(ensure_scheme_in(&http("https://a"), &["http".to_string()]).is_err());
+        assert!(ensure_scheme_in(scheme(&http("https://a")), &["http".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_catalog_location_scheme() {
+        for (location, scheme) in [
+            ("s3", "s3"),
+            ("S3A", "s3"),
+            ("gs", "gcs"),
+            ("abfss", "azblob"),
+            ("wasbs", "azblob"),
+            ("oss", "oss"),
+            ("file", "fs"),
+            ("hdfs", "hdfs"),
+        ] {
+            assert_eq!(catalog_location_scheme(location), scheme, "{location}");
+        }
     }
 }

@@ -43,7 +43,7 @@ where A: TableContextAuthorization + ?Sized {
     }
     if !allowed.is_empty() {
         let roles = authorization.get_all_effective_roles().await?;
-        if roles.iter().any(|role| allowed.contains(&role.name)) {
+        if has_allowed_role(&allowed, roles.iter().map(|role| role.name.as_str())) {
             return Ok(());
         }
     }
@@ -53,4 +53,22 @@ where A: TableContextAuthorization + ?Sized {
         authorization.get_current_user()?.identity().display(),
         allowed.join(", "),
     )))
+}
+
+/// Whether one of `roles` is in `allowed`. An empty list allows no role.
+fn has_allowed_role<'a>(allowed: &[String], mut roles: impl Iterator<Item = &'a str>) -> bool {
+    roles.any(|role| allowed.iter().any(|v| v == role))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_allowed_role;
+
+    #[test]
+    fn test_has_allowed_role() {
+        let allowed = ["account_admin".to_string(), "etl".to_string()];
+        assert!(has_allowed_role(&allowed, ["public", "etl"].into_iter()));
+        assert!(!has_allowed_role(&allowed, ["public"].into_iter()));
+        assert!(!has_allowed_role(&[], ["account_admin"].into_iter()));
+    }
 }

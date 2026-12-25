@@ -337,6 +337,23 @@ fn catalog_props(
 
 /// The file IO scheme of an HMS or Glue warehouse, which build their file IO
 /// with `FileIO::from_path`.
+/// Applies `storage.allowed_external_schemes` to the warehouse of a catalog.
+/// A REST warehouse may be a name; the tables are then checked when loaded.
+fn ensure_catalog_scheme_allowed(opt: &IcebergCatalogOption) -> Result<()> {
+    let scheme = match opt {
+        IcebergCatalogOption::Hms(hms) => Some(warehouse_scheme(&hms.warehouse)),
+        IcebergCatalogOption::Glue(glue) => Some(warehouse_scheme(&glue.warehouse)),
+        IcebergCatalogOption::Rest(rest) => rest_warehouse_scheme(&rest.warehouse),
+        IcebergCatalogOption::Storage(_) => Some("s3".to_string()),
+    };
+    match scheme {
+        Some(scheme) if !scheme.is_empty() => {
+            StorageSecurityRegistry::ensure_catalog_scheme_allowed(&scheme)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn warehouse_scheme(warehouse: &str) -> String {
     iceberg::io::FileIO::from_path(warehouse)
         .map(|builder| builder.into_parts().0)
@@ -389,17 +406,23 @@ impl IcebergMutableCatalog {
             ),
         };
 
-        let ctl = match ensure_secure_catalog_option(opt, allow_insecure) {
-            Ok(()) => {
-                let ctl = Self::build_catalog(&info, opt, allow_insecure)?;
-                Ok(Arc::new(StoragePolicyCatalog::new(ctl, allow_insecure))
-                    as Arc<dyn iceberg::Catalog>)
-            }
-            Err(err) => Err(ErrorCode::StorageInsecure(format!(
-                "iceberg catalog `{}`: {}",
-                info.name_ident.catalog_name,
-                err.message()
+        let ctl = match ensure_catalog_scheme_allowed(opt) {
+            Err(err) => Err(err.add_message(format!(
+                "iceberg catalog `{}`:",
+                info.name_ident.catalog_name
             ))),
+            Ok(()) => match ensure_secure_catalog_option(opt, allow_insecure) {
+                Ok(()) => {
+                    let ctl = Self::build_catalog(&info, opt, allow_insecure)?;
+                    Ok(Arc::new(StoragePolicyCatalog::new(ctl, allow_insecure))
+                        as Arc<dyn iceberg::Catalog>)
+                }
+                Err(err) => Err(ErrorCode::StorageInsecure(format!(
+                    "iceberg catalog `{}`: {}",
+                    info.name_ident.catalog_name,
+                    err.message()
+                ))),
+            },
         };
         Ok(Self { info, ctl })
     }
