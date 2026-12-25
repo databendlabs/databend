@@ -30,6 +30,7 @@ pub use common::fixed_length_priority_queue::FixedLengthPriorityQueue;
 pub use common::types::ScoredPointOffset;
 pub use graph_layers::DEFAULT_SWEEPING_REJECTED_PER_PASSING;
 pub use hnsw::HNSWIndex;
+pub use hnsw::VectorSearchStats;
 pub use hnsw::default_search_ef;
 pub use hnsw::hnsw_component_names;
 pub use quantization::DistanceType;

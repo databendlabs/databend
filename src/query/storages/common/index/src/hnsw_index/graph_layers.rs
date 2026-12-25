@@ -568,7 +568,7 @@ impl GraphLayers {
         filtered_points: Option<&FilteredPoints<'_>>,
         seeds_num: usize,
         is_stopped: &AtomicBool,
-    ) -> Result<Vec<ScoredPointOffset>> {
+    ) -> Result<(Vec<ScoredPointOffset>, bool)> {
         let (swept, spent) = self.search_on_level_sweeping(
             entries,
             0,
@@ -579,7 +579,7 @@ impl GraphLayers {
         )?;
         let swept = swept.into_iter_sorted().collect_vec();
         if !spent {
-            return Ok(swept.into_iter().take(top).collect_vec());
+            return Ok((swept.into_iter().take(top).collect_vec(), false));
         }
         #[cfg(test)]
         SWEEPING_FALLBACKS.with(|count| count.set(count.get() + 1));
@@ -596,11 +596,12 @@ impl GraphLayers {
                 .collect_vec(),
             None => Vec::new(),
         };
-        Ok(merge_nearest(swept, plain, top))
+        Ok((merge_nearest(swept, plain, top), true))
     }
 
     /// `rejected_per_passing` bounds a sweeping search: see
-    /// [`DEFAULT_SWEEPING_REJECTED_PER_PASSING`].
+    /// [`DEFAULT_SWEEPING_REJECTED_PER_PASSING`]. Also returns whether a sweeping
+    /// search spent its budget and fell back to the plain filtered search.
     pub fn search(
         &self,
         top: usize,
@@ -611,7 +612,7 @@ impl GraphLayers {
         custom_entry_points: Option<&[PointOffsetType]>,
         filtered_points: Option<&FilteredPoints<'_>>,
         is_stopped: &AtomicBool,
-    ) -> Result<Vec<ScoredPointOffset>> {
+    ) -> Result<(Vec<ScoredPointOffset>, bool)> {
         let ef = max(ef, top);
         let seeds_num = SEEDS_PER_EF * ef;
         // Sweeping descends through rejected points too, so it starts from the top
@@ -630,19 +631,23 @@ impl GraphLayers {
             is_stopped,
         )?
         else {
-            return Ok(Vec::default());
+            return Ok((Vec::default(), false));
         };
         let nearest = match algorithm {
-            SearchAlgorithm::Hnsw => self
-                .search_on_level(&entries, 0, ef, &mut points_scorer, is_stopped)?
-                .into_iter_sorted()
-                .take(top)
-                .collect_vec(),
-            SearchAlgorithm::Acorn => self
-                .search_on_level_acorn(&entries, 0, ef, &mut points_scorer, is_stopped)?
-                .into_iter_sorted()
-                .take(top)
-                .collect_vec(),
+            SearchAlgorithm::Hnsw => (
+                self.search_on_level(&entries, 0, ef, &mut points_scorer, is_stopped)?
+                    .into_iter_sorted()
+                    .take(top)
+                    .collect_vec(),
+                false,
+            ),
+            SearchAlgorithm::Acorn => (
+                self.search_on_level_acorn(&entries, 0, ef, &mut points_scorer, is_stopped)?
+                    .into_iter_sorted()
+                    .take(top)
+                    .collect_vec(),
+                false,
+            ),
             SearchAlgorithm::Sweeping => self.search_sweeping(
                 &entries,
                 top,

@@ -146,6 +146,17 @@ pub struct HNSWIndex {
 /// Above it, sweeping crosses the rejected points at less cost.
 pub const ACORN_MAX_SELECTIVITY: f64 = 0.4;
 
+/// The cost of one graph search of a block: a diagnostic (temporary).
+#[derive(Clone, Copy, Debug)]
+pub struct VectorSearchStats {
+    pub algorithm: &'static str,
+    pub ef: usize,
+    /// Points scored against the query.
+    pub scored: usize,
+    /// A sweeping search spent its budget and ran the plain filtered search too.
+    pub sweeping_fallback: bool,
+}
+
 /// Fewest candidates the HNSW search keeps without `vector_search_ef`: a small
 /// LIMIT needs many more than a multiple of it.
 pub const MIN_DEFAULT_SEARCH_EF: usize = 800;
@@ -267,10 +278,11 @@ impl HNSWIndex {
             keep_ties,
             filter,
         )
+        .map(|(found, _)| found)
     }
 
     /// [`Self::search_with_ef`] with the budget of a sweeping search, see
-    /// [`DEFAULT_SWEEPING_REJECTED_PER_PASSING`].
+    /// [`DEFAULT_SWEEPING_REJECTED_PER_PASSING`], and the cost of the search.
     pub fn search_with_options(
         &self,
         limit: usize,
@@ -279,7 +291,7 @@ impl HNSWIndex {
         query_values: &[f32],
         keep_ties: bool,
         filter: Option<&Bitmap>,
-    ) -> Result<Vec<ScoredPointOffset>> {
+    ) -> Result<(Vec<ScoredPointOffset>, VectorSearchStats)> {
         let rows = self.valid_rows(filter);
         // Only a row filter crosses rejected points: NULL rows are not linked in
         // the graph, so leaving them out makes no hole to cross.
@@ -327,6 +339,7 @@ impl HNSWIndex {
             rows.as_deref(),
             algorithm,
         )
+        .map(|(found, _)| found)
     }
 
     /// The rows that hold a vector among the rows of `filter`, or among every
@@ -355,12 +368,13 @@ impl HNSWIndex {
         keep_ties: bool,
         rows: Option<&Bitmap>,
         algorithm: SearchAlgorithm,
-    ) -> Result<Vec<ScoredPointOffset>> {
+    ) -> Result<(Vec<ScoredPointOffset>, VectorSearchStats)> {
         let query_encode = self.encoded_vectors.encode_query(query_values);
 
         let raw_scorer = RawScorer::Quantized(QuantizedRawScorer {
             query: query_encode,
             vector: &self.encoded_vectors,
+            scored: Default::default(),
         });
 
         // ef is the size of the candidate set of the search: larger finds more of the
@@ -387,7 +401,7 @@ impl HNSWIndex {
         let filtered_points = filtered_points
             .as_ref()
             .map(|reader| reader as &FilteredPoints<'_>);
-        let values = self.graph_layers.search(
+        let (values, sweeping_fallback) = self.graph_layers.search(
             top,
             ef,
             algorithm,
@@ -397,9 +411,22 @@ impl HNSWIndex {
             filtered_points,
             &is_stopped,
         )?;
+        let RawScorer::Quantized(quantized) = &raw_scorer else {
+            unreachable!("the search scores with SQ8");
+        };
+        let stats = VectorSearchStats {
+            algorithm: match algorithm {
+                SearchAlgorithm::Hnsw => "hnsw",
+                SearchAlgorithm::Acorn => "acorn",
+                SearchAlgorithm::Sweeping => "sweeping",
+            },
+            ef,
+            scored: quantized.scored.get(),
+            sweeping_fallback,
+        };
 
         let values = Self::postprocess_score(self.distance_type, values);
-        Ok(truncate_with_ties(values, limit))
+        Ok((truncate_with_ties(values, limit), stats))
     }
 
     /// The SQ8 scores of the valid rows of `filter` (one bit per row of the block),
@@ -416,6 +443,7 @@ impl HNSWIndex {
         let raw_scorer = RawScorer::Quantized(QuantizedRawScorer {
             query: query_encode,
             vector: &self.encoded_vectors,
+            scored: Default::default(),
         });
 
         let score = |idx: u32| ScoredPointOffset {

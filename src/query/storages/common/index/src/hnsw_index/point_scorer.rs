@@ -46,6 +46,9 @@ pub struct OriginalRawScorer<'a> {
 pub struct QuantizedRawScorer<'a> {
     pub query: EncodedQueryU8,
     pub vector: &'a EncodedVectorsU8<HugePageBytes>,
+    /// Points scored against the query, by every scorer of this search: a
+    /// diagnostic of the search cost (temporary).
+    pub scored: std::cell::Cell<usize>,
 }
 
 impl RawScorer<'_> {
@@ -57,6 +60,7 @@ impl RawScorer<'_> {
                 calculate_score(original.distance_type, self_val, point_val)
             }
             RawScorer::Quantized(quantized) => {
+                quantized.scored.set(quantized.scored.get() + 1);
                 quantized.vector.score_point(&quantized.query, point_id)
             }
         }
@@ -292,6 +296,7 @@ mod tests {
         let raw_scorer = RawScorer::Quantized(QuantizedRawScorer {
             query: vectors.encode_query(&query),
             vector: &vectors,
+            scored: Default::default(),
         });
         let mut scorer = FilteredScorer::new(&raw_scorer, None);
         for (len, limit) in [(0, 0), (2, 0), (40, 0), (40, 16), (10, 32)] {
