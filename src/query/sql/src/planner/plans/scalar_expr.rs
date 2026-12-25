@@ -1330,39 +1330,33 @@ pub struct FunctionCall {
 }
 
 pub struct ResolvedOverload {
-    key: Vec<OverloadArgument>,
+    arg_types: Vec<DataType>,
     selected: (FunctionID, Arc<Function>),
-}
-
-struct OverloadArgument {
-    data_type: DataType,
-    contains_column: bool,
-    is_cast: bool,
 }
 
 impl ResolvedOverload {
     fn matches(&self, args: &[impl CallArg]) -> bool {
-        self.key.len() == args.len()
-            && self.key.iter().zip(args).all(|(key, arg)| {
-                &key.data_type == arg.data_type()
-                    && key.contains_column == arg.contains_column()
-                    && key.is_cast == arg.is_cast()
-            })
+        self.arg_types.len() == args.len()
+            && self
+                .arg_types
+                .iter()
+                .zip(args)
+                .all(|(arg_type, arg)| arg_type == arg.data_type())
     }
 }
 
 struct ScalarArg<'a> {
+    scalar: &'a ScalarExpr,
     data_type: Cow<'a, DataType>,
     constant: Option<Cow<'a, Scalar>>,
-    contains_column: bool,
     is_cast: bool,
 }
 
 impl<'a> ScalarArg<'a> {
     fn new(scalar: &'a ScalarExpr) -> Result<Self> {
-        let arg = |data_type, constant: Option<_>| ScalarArg {
+        let arg = |data_type, constant| ScalarArg {
+            scalar,
             data_type,
-            contains_column: constant.is_none() && !scalar.is_column_free(),
             constant,
             is_cast: false,
         };
@@ -1385,10 +1379,8 @@ impl<'a> ScalarArg<'a> {
                     &BUILTIN_FUNCTIONS,
                 )? {
                     Some(data_type) => ScalarArg {
-                        data_type: Cow::Owned(data_type),
-                        constant: None,
-                        contains_column: argument.contains_column,
                         is_cast: true,
+                        ..arg(Cow::Owned(data_type), None)
                     },
                     None => argument,
                 }
@@ -1409,7 +1401,7 @@ impl CallArg for ScalarArg<'_> {
     }
 
     fn contains_column(&self) -> bool {
-        self.contains_column
+        !self.scalar.is_column_free()
     }
 
     fn is_cast(&self) -> bool {
@@ -1486,14 +1478,6 @@ fn resolve_return_type(
         .return_type)
 }
 
-fn overload_key(args: &[impl CallArg]) -> impl Iterator<Item = OverloadArgument> + '_ {
-    args.iter().map(|arg| OverloadArgument {
-        data_type: arg.data_type().clone(),
-        contains_column: arg.contains_column(),
-        is_cast: arg.is_cast(),
-    })
-}
-
 pub(crate) fn resolve_call<'a>(
     span: Span,
     func_name: &str,
@@ -1526,7 +1510,7 @@ pub(crate) fn resolve_call<'a>(
     }
     let function = type_check::resolve_function(span, func_name, params, args, &BUILTIN_FUNCTIONS)?;
     let _ = resolved.set(ResolvedOverload {
-        key: overload_key(args).collect(),
+        arg_types: args.iter().map(|arg| arg.data_type().clone()).collect(),
         selected: function.selected.as_ref().clone(),
     });
     Ok(function)
@@ -2268,13 +2252,13 @@ mod tests {
         DataType::Number(NumberDataType::UInt8).wrap_nullable()
     }
 
-    fn nullable_column(data_type: DataType) -> ScalarExpr {
+    fn typed_column(index: usize, data_type: DataType) -> ScalarExpr {
         ScalarExpr::BoundColumnRef(BoundColumnRef {
             span: None,
             column: ColumnBindingBuilder::new(
-                "c".to_string(),
-                Symbol::new(0),
-                Box::new(data_type.wrap_nullable()),
+                format!("c{index}"),
+                Symbol::new(index),
+                Box::new(data_type),
                 Visibility::Visible,
             )
             .build(),
@@ -2402,32 +2386,27 @@ mod tests {
     }
 
     #[test]
-    fn test_function_call_refresh_after_argument_shape_change() {
-        let column_free = column_free_nullable_uint8();
-        let column = nullable_column(DataType::Number(NumberDataType::UInt8));
-        let cast_column: ScalarExpr = CastExpr {
-            span: None,
-            is_try: false,
-            argument: Box::new(nullable_column(DataType::Number(NumberDataType::UInt16))),
-            target_type: Box::new(nullable_uint8()),
-        }
-        .into();
-
-        let mut function = call("minus", vec![variant_constant(), column_free.clone()]);
-        let mut return_types = vec![];
-        for argument in [column, cast_column, column_free] {
-            let previous = function.resolved.clone();
-            function.arguments[1] = argument;
+    fn test_function_call_keeps_overload_after_argument_shape_change() {
+        let variant_column = typed_column(0, DataType::Variant);
+        let uint8_column = typed_column(1, nullable_uint8());
+        for (bound, rewritten, return_type) in [
+            (variant_column, variant_constant(), DataType::Variant),
+            (
+                variant_constant(),
+                typed_column(0, DataType::Variant),
+                DataType::Number(NumberDataType::Int16),
+            ),
+        ] {
+            let return_type = return_type.wrap_nullable();
+            let mut function = call("minus", vec![bound, uint8_column.clone()]);
+            assert_eq!(*function.return_type, return_type);
+            let bound = function.resolved.clone();
+            function.arguments[0] = rewritten;
             function.refresh_return_type().unwrap();
-            assert!(!Arc::ptr_eq(&function.resolved, &previous));
-            assert_stored_type_matches_inferred(&function.clone().into());
-            return_types.push((*function.return_type).clone());
+            assert!(Arc::ptr_eq(&function.resolved, &bound));
+            assert_eq!(*function.return_type, return_type);
+            assert_stored_type_matches_inferred(&function.into());
         }
-        assert_eq!(return_types, vec![
-            DataType::Number(NumberDataType::Int16).wrap_nullable(),
-            DataType::Variant.wrap_nullable(),
-            DataType::Variant.wrap_nullable(),
-        ]);
     }
 
     #[test]

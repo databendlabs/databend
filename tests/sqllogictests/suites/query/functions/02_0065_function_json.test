@@ -934,6 +934,25 @@ select parse_json('[1,2,3]') - if(rand() >= 0, 1::UInt8, NULL);
 ----
 [1,3]
 
+statement ok
+create or replace table t_variant_minus(u tinyint unsigned)
+
+statement ok
+insert into t_variant_minus values (1)
+
+query T
+select x - u from (select parse_json('[1,2,3]') x, u from t_variant_minus)
+----
+[1,3]
+
+query B
+select (x - u) is null from (select parse_json('[1,2,3]') x, u from t_variant_minus)
+----
+0
+
+statement ok
+drop table t_variant_minus
+
 
 query ?
 select parse_json('[1,2,3]') #- NULL
