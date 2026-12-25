@@ -28,7 +28,6 @@ use databend_common_expression::types::VectorColumn;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_metrics::storage::metrics_inc_block_vector_index_generate_milliseconds;
-use databend_storages_common_index::DEFAULT_SWEEPING_REJECTED_PER_PASSING;
 use databend_storages_common_index::DistanceType;
 use databend_storages_common_index::HNSWIndex;
 use databend_storages_common_index::VectorBundleBuilder;
@@ -115,23 +114,11 @@ impl VectorIndexOptions {
 
 /// Query-time search parameters, from the `vector_refine_factor` and
 /// `vector_search_ef` settings (0 disables / uses the default).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VectorIndexSearchOptions {
     /// Candidate multiplier; set only when the index stores FP16 data.
     pub refine_factor: Option<f64>,
     pub search_ef: Option<usize>,
-    /// The budget of a sweeping search, see `DEFAULT_SWEEPING_REJECTED_PER_PASSING`.
-    pub sweeping_rejected_per_passing: f64,
-}
-
-impl Default for VectorIndexSearchOptions {
-    fn default() -> Self {
-        Self {
-            refine_factor: None,
-            search_ef: None,
-            sweeping_rejected_per_passing: DEFAULT_SWEEPING_REJECTED_PER_PASSING,
-        }
-    }
 }
 
 impl VectorIndexSearchOptions {
@@ -144,7 +131,6 @@ impl VectorIndexSearchOptions {
         Ok(Self {
             refine_factor: refine.then_some(refine_factor),
             search_ef: (search_ef > 0).then_some(search_ef as usize),
-            sweeping_rejected_per_passing: DEFAULT_SWEEPING_REJECTED_PER_PASSING,
         })
     }
 

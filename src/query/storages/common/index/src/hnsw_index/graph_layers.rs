@@ -46,11 +46,15 @@ pub type FilteredPoints<'a> = dyn Fn(usize) -> Vec<PointOffsetType> + 'a;
 const SEEDS_PER_EF: usize = 2;
 
 /// Sweeping scores at most `ef` plus this many rejected points per passing point it
-/// scores. A filter unrelated to the vectors that passes more than
-/// `ACORN_MAX_SELECTIVITY` of the rows scores at most 1.5 rejected points per passing
-/// one, within this budget; a filter that rejects the query's region would have it
-/// score that whole region. Past the budget, the plain filtered search completes it.
-pub const DEFAULT_SWEEPING_REJECTED_PER_PASSING: f64 = 2.0;
+/// scores; past that, the plain filtered search completes it.
+///
+/// A filter unrelated to the vectors that passes more than `ACORN_MAX_SELECTIVITY`
+/// of the rows scores about 1.5 rejected points per passing one, so it never spends
+/// the budget. A filter that rejects the region around the query would have sweeping
+/// score that whole region: the budget bounds it. On Cohere with such a filter, 8
+/// keeps most of the recall of an unbounded sweep (0.915 vs 0.924, 0.902 at 2) for
+/// 1.5 times the scores of the plain search (2.1 unbounded).
+const SWEEPING_REJECTED_PER_PASSING: f64 = 8.0;
 
 #[cfg(test)]
 thread_local! {
@@ -301,14 +305,13 @@ pub trait GraphLayersBase {
     /// only passing points are kept and count toward `ef`. Stops, as hnswlib
     /// does, once it holds `ef` of them and no candidate is nearer than the
     /// farthest. Also returns whether it stopped early instead, once it scored more
-    /// than `ef` plus `rejected_per_passing` rejected points per passing one (see
-    /// [`DEFAULT_SWEEPING_REJECTED_PER_PASSING`]).
+    /// than `ef` plus [`SWEEPING_REJECTED_PER_PASSING`] rejected points per passing
+    /// one.
     fn search_on_level_sweeping(
         &self,
         level_entries: &[ScoredPointOffset],
         level: usize,
         ef: usize,
-        rejected_per_passing: f64,
         points_scorer: &mut FilteredScorer,
         is_stopped: &AtomicBool,
     ) -> Result<(FixedLengthPriorityQueue<ScoredPointOffset>, bool)> {
@@ -370,7 +373,7 @@ pub trait GraphLayersBase {
                     }
                 }
             }
-            let budget = ef as f64 + rejected_per_passing * passing_scored as f64;
+            let budget = ef as f64 + SWEEPING_REJECTED_PER_PASSING * passing_scored as f64;
             if rejected_scored as f64 > budget {
                 return Ok((nearest, true));
             }
@@ -562,24 +565,17 @@ impl GraphLayers {
         entries: &[ScoredPointOffset],
         top: usize,
         ef: usize,
-        rejected_per_passing: f64,
         points_scorer: &mut FilteredScorer,
         custom_entry_points: Option<&[PointOffsetType]>,
         filtered_points: Option<&FilteredPoints<'_>>,
         seeds_num: usize,
         is_stopped: &AtomicBool,
-    ) -> Result<(Vec<ScoredPointOffset>, bool)> {
-        let (swept, spent) = self.search_on_level_sweeping(
-            entries,
-            0,
-            ef,
-            rejected_per_passing,
-            points_scorer,
-            is_stopped,
-        )?;
+    ) -> Result<Vec<ScoredPointOffset>> {
+        let (swept, spent) =
+            self.search_on_level_sweeping(entries, 0, ef, points_scorer, is_stopped)?;
         let swept = swept.into_iter_sorted().collect_vec();
         if !spent {
-            return Ok((swept.into_iter().take(top).collect_vec(), false));
+            return Ok(swept.into_iter().take(top).collect_vec());
         }
         #[cfg(test)]
         SWEEPING_FALLBACKS.with(|count| count.set(count.get() + 1));
@@ -596,23 +592,19 @@ impl GraphLayers {
                 .collect_vec(),
             None => Vec::new(),
         };
-        Ok((merge_nearest(swept, plain, top), true))
+        Ok(merge_nearest(swept, plain, top))
     }
 
-    /// `rejected_per_passing` bounds a sweeping search: see
-    /// [`DEFAULT_SWEEPING_REJECTED_PER_PASSING`]. Also returns whether a sweeping
-    /// search spent its budget and fell back to the plain filtered search.
     pub fn search(
         &self,
         top: usize,
         ef: usize,
         algorithm: SearchAlgorithm,
-        rejected_per_passing: f64,
         mut points_scorer: FilteredScorer,
         custom_entry_points: Option<&[PointOffsetType]>,
         filtered_points: Option<&FilteredPoints<'_>>,
         is_stopped: &AtomicBool,
-    ) -> Result<(Vec<ScoredPointOffset>, bool)> {
+    ) -> Result<Vec<ScoredPointOffset>> {
         let ef = max(ef, top);
         let seeds_num = SEEDS_PER_EF * ef;
         // Sweeping descends through rejected points too, so it starts from the top
@@ -631,28 +623,23 @@ impl GraphLayers {
             is_stopped,
         )?
         else {
-            return Ok((Vec::default(), false));
+            return Ok(Vec::default());
         };
         let nearest = match algorithm {
-            SearchAlgorithm::Hnsw => (
-                self.search_on_level(&entries, 0, ef, &mut points_scorer, is_stopped)?
-                    .into_iter_sorted()
-                    .take(top)
-                    .collect_vec(),
-                false,
-            ),
-            SearchAlgorithm::Acorn => (
-                self.search_on_level_acorn(&entries, 0, ef, &mut points_scorer, is_stopped)?
-                    .into_iter_sorted()
-                    .take(top)
-                    .collect_vec(),
-                false,
-            ),
+            SearchAlgorithm::Hnsw => self
+                .search_on_level(&entries, 0, ef, &mut points_scorer, is_stopped)?
+                .into_iter_sorted()
+                .take(top)
+                .collect_vec(),
+            SearchAlgorithm::Acorn => self
+                .search_on_level_acorn(&entries, 0, ef, &mut points_scorer, is_stopped)?
+                .into_iter_sorted()
+                .take(top)
+                .collect_vec(),
             SearchAlgorithm::Sweeping => self.search_sweeping(
                 &entries,
                 top,
                 ef,
-                rejected_per_passing,
                 &mut points_scorer,
                 custom_entry_points,
                 filtered_points,

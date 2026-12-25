@@ -21,7 +21,6 @@ use databend_common_column::bitmap::TrueIdxIter;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::types::Bitmap;
-use databend_common_metrics::storage::metrics_inc_vector_index_graph_search;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_index::DistanceType;
 use databend_storages_common_index::Fp16QueryScorer;
@@ -30,7 +29,6 @@ use databend_storages_common_index::ScoredPointOffset;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::IndexFileLocation;
 use log::debug;
-use log::info;
 use opendal::Operator;
 
 use super::VectorIndexIdentity;
@@ -111,28 +109,15 @@ impl VectorIndexReader {
             return Ok(Vec::new());
         }
         let index = self.loader.load(row_count, location).await?;
-        let (found, stats) = index.index().search_with_options(
+        index.index().search_with_ef(
             limit.min(row_count),
             search_ef
                 .or(self.options.search_ef)
                 .map(|ef| ef.min(row_count)),
-            self.options.sweeping_rejected_per_passing,
             &self.query_values,
             keep_ties,
             filter,
-        )?;
-        // Temporary: the cost of each graph search, to tune the sweeping budget.
-        metrics_inc_vector_index_graph_search(stats.scored as u64, stats.sweeping_fallback);
-        info!(
-            "Vector graph search: rows={row_count}, passing={}, algorithm={}, ef={}, rejected_per_passing={}, scored={}, sweeping_fallback={}",
-            filter.map_or(row_count, |filter| filter.true_count()),
-            stats.algorithm,
-            stats.ef,
-            self.options.sweeping_rejected_per_passing,
-            stats.scored,
-            stats.sweeping_fallback,
-        );
-        Ok(found)
+        )
     }
 
     /// SQ8 scores of the valid rows of `filter` (one bit per row of the block), or

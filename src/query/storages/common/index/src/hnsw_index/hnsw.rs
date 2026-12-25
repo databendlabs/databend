@@ -45,7 +45,6 @@ use crate::hnsw_index::common::hugepage::HugePageBytes;
 use crate::hnsw_index::common::types::PointOffsetType;
 use crate::hnsw_index::common::types::ScoredPointOffset;
 use crate::hnsw_index::common::utils::check_process_stopped;
-use crate::hnsw_index::graph_layers::DEFAULT_SWEEPING_REJECTED_PER_PASSING;
 use crate::hnsw_index::graph_layers::FilteredPoints;
 use crate::hnsw_index::graph_layers::GraphLayers;
 use crate::hnsw_index::graph_layers::SearchAlgorithm;
@@ -145,17 +144,6 @@ pub struct HNSWIndex {
 /// Maximum fraction of non-NULL rows that may pass the filter for ACORN to run.
 /// Above it, sweeping crosses the rejected points at less cost.
 pub const ACORN_MAX_SELECTIVITY: f64 = 0.4;
-
-/// The cost of one graph search of a block: a diagnostic (temporary).
-#[derive(Clone, Copy, Debug)]
-pub struct VectorSearchStats {
-    pub algorithm: &'static str,
-    pub ef: usize,
-    /// Points scored against the query.
-    pub scored: usize,
-    /// A sweeping search spent its budget and ran the plain filtered search too.
-    pub sweeping_fallback: bool,
-}
 
 /// Fewest candidates the HNSW search keeps without `vector_search_ef`: a small
 /// LIMIT needs many more than a multiple of it.
@@ -270,28 +258,6 @@ impl HNSWIndex {
         keep_ties: bool,
         filter: Option<&Bitmap>,
     ) -> Result<Vec<ScoredPointOffset>> {
-        self.search_with_options(
-            limit,
-            search_ef,
-            DEFAULT_SWEEPING_REJECTED_PER_PASSING,
-            query_values,
-            keep_ties,
-            filter,
-        )
-        .map(|(found, _)| found)
-    }
-
-    /// [`Self::search_with_ef`] with the budget of a sweeping search, see
-    /// [`DEFAULT_SWEEPING_REJECTED_PER_PASSING`], and the cost of the search.
-    pub fn search_with_options(
-        &self,
-        limit: usize,
-        search_ef: Option<usize>,
-        rejected_per_passing: f64,
-        query_values: &[f32],
-        keep_ties: bool,
-        filter: Option<&Bitmap>,
-    ) -> Result<(Vec<ScoredPointOffset>, VectorSearchStats)> {
         let rows = self.valid_rows(filter);
         // Only a row filter crosses rejected points: NULL rows are not linked in
         // the graph, so leaving them out makes no hole to cross.
@@ -309,7 +275,6 @@ impl HNSWIndex {
         self.search_valid_rows(
             limit,
             search_ef,
-            rejected_per_passing,
             query_values,
             keep_ties,
             rows.as_deref(),
@@ -333,13 +298,11 @@ impl HNSWIndex {
         self.search_valid_rows(
             limit,
             search_ef,
-            DEFAULT_SWEEPING_REJECTED_PER_PASSING,
             query_values,
             keep_ties,
             rows.as_deref(),
             algorithm,
         )
-        .map(|(found, _)| found)
     }
 
     /// The rows that hold a vector among the rows of `filter`, or among every
@@ -363,18 +326,16 @@ impl HNSWIndex {
         &self,
         limit: usize,
         search_ef: Option<usize>,
-        rejected_per_passing: f64,
         query_values: &[f32],
         keep_ties: bool,
         rows: Option<&Bitmap>,
         algorithm: SearchAlgorithm,
-    ) -> Result<(Vec<ScoredPointOffset>, VectorSearchStats)> {
+    ) -> Result<Vec<ScoredPointOffset>> {
         let query_encode = self.encoded_vectors.encode_query(query_values);
 
         let raw_scorer = RawScorer::Quantized(QuantizedRawScorer {
             query: query_encode,
             vector: &self.encoded_vectors,
-            scored: Default::default(),
         });
 
         // ef is the size of the candidate set of the search: larger finds more of the
@@ -401,32 +362,17 @@ impl HNSWIndex {
         let filtered_points = filtered_points
             .as_ref()
             .map(|reader| reader as &FilteredPoints<'_>);
-        let (values, sweeping_fallback) = self.graph_layers.search(
+        let values = self.graph_layers.search(
             top,
             ef,
             algorithm,
-            rejected_per_passing,
             query_filter_scorer,
             None,
             filtered_points,
             &is_stopped,
         )?;
-        let RawScorer::Quantized(quantized) = &raw_scorer else {
-            unreachable!("the search scores with SQ8");
-        };
-        let stats = VectorSearchStats {
-            algorithm: match algorithm {
-                SearchAlgorithm::Hnsw => "hnsw",
-                SearchAlgorithm::Acorn => "acorn",
-                SearchAlgorithm::Sweeping => "sweeping",
-            },
-            ef,
-            scored: quantized.scored.get(),
-            sweeping_fallback,
-        };
-
         let values = Self::postprocess_score(self.distance_type, values);
-        Ok((truncate_with_ties(values, limit), stats))
+        Ok(truncate_with_ties(values, limit))
     }
 
     /// The SQ8 scores of the valid rows of `filter` (one bit per row of the block),
@@ -443,7 +389,6 @@ impl HNSWIndex {
         let raw_scorer = RawScorer::Quantized(QuantizedRawScorer {
             query: query_encode,
             vector: &self.encoded_vectors,
-            scored: Default::default(),
         });
 
         let score = |idx: u32| ScoredPointOffset {
@@ -1327,73 +1272,6 @@ mod tests {
             };
             sweeping_hits += hits(found.as_slice());
             plain_hits += hits(search(SearchAlgorithm::Hnsw)?.as_slice());
-        }
-        assert!(
-            sweeping_hits >= plain_hits,
-            "sweeping found {sweeping_hits} < plain filtered {plain_hits}"
-        );
-        Ok(())
-    }
-
-    /// A filter that rejects the rows nearest the query and passes the other 60%, so
-    /// sweeping crosses a region of rejected rows, and may stop at its budget, which
-    /// the plain filtered search then completes: it finds only rows that pass, and at
-    /// least what the plain search finds.
-    #[test]
-    fn test_sweeping_with_a_filter_correlated_to_the_query() -> Result<()> {
-        use rand::Rng as _;
-        use rand::SeedableRng as _;
-        use rand::rngs::StdRng;
-
-        let (dim, num_points, num_queries, limit, ef) = (16, 4000, 20, 10, 16);
-        let mut rng = StdRng::seed_from_u64(17);
-        let mut vector = || -> Vec<f32> { (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect() };
-        let queries: Vec<Vec<f32>> = (0..num_queries).map(|_| vector()).collect();
-        let rows: Vec<Vec<f32>> = (0..num_points).map(|_| vector()).collect();
-        let values: Vec<F32> = rows.iter().flatten().map(|&v| F32::from(v)).collect();
-        let column = Column::Vector(VectorColumn::Float32((values.into(), dim)));
-        let (_, entries) = HNSWIndex::build(8, 64, 0, column, DistanceType::L2)?;
-        let columns: Vec<_> = entries.iter().map(|entry| entry.to_column()).collect();
-        let components: Vec<_> = columns
-            .iter()
-            .map(|column| column.as_binary().unwrap().index(0).unwrap())
-            .collect();
-        let index = HNSWIndex::open(DistanceType::L2, dim, num_points, &components, None)?;
-        let l2 =
-            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
-
-        let (mut sweeping_hits, mut plain_hits) = (0, 0);
-        for query in &queries {
-            let mut by_distance: Vec<usize> = (0..num_points).collect();
-            by_distance.sort_by(|&a, &b| l2(query, &rows[a]).total_cmp(&l2(query, &rows[b])));
-            let rejected = num_points * 2 / 5;
-            let mut passes = vec![true; num_points];
-            for &row in &by_distance[..rejected] {
-                passes[row] = false;
-            }
-            let filter: Bitmap = passes.iter().copied().collect();
-            assert_eq!(
-                filtered_graph_algorithm(filter.true_count(), num_points, ACORN_MAX_SELECTIVITY),
-                SearchAlgorithm::Sweeping
-            );
-            let exact = &by_distance[rejected..rejected + limit];
-            let hits = |algorithm| -> Result<usize> {
-                let found = index.search_with_algorithm(
-                    limit,
-                    Some(ef),
-                    query,
-                    false,
-                    Some(&filter),
-                    algorithm,
-                )?;
-                assert!(found.iter().all(|point| passes[point.idx as usize]));
-                Ok(found
-                    .iter()
-                    .filter(|point| exact.contains(&(point.idx as usize)))
-                    .count())
-            };
-            sweeping_hits += hits(SearchAlgorithm::Sweeping)?;
-            plain_hits += hits(SearchAlgorithm::Hnsw)?;
         }
         assert!(
             sweeping_hits >= plain_hits,

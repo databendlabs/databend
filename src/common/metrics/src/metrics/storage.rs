@@ -295,14 +295,6 @@ static BYTES_BLOCK_VECTOR_INDEX_PRUNING_BEFORE: LazyLock<Counter> =
     LazyLock::new(|| register_counter("fuse_bytes_block_vector_index_pruning_before"));
 static BYTES_BLOCK_VECTOR_INDEX_PRUNING_AFTER: LazyLock<Counter> =
     LazyLock::new(|| register_counter("fuse_bytes_block_vector_index_pruning_after"));
-// Temporary diagnostics of the sweeping budget: graph searches of blocks, the points
-// they scored, and the sweeping searches that fell back to the plain one.
-static VECTOR_INDEX_GRAPH_SEARCHES: LazyLock<Counter> =
-    LazyLock::new(|| register_counter("fuse_vector_index_graph_searches"));
-static VECTOR_INDEX_SCORED_POINTS: LazyLock<Counter> =
-    LazyLock::new(|| register_counter("fuse_vector_index_scored_points"));
-static VECTOR_INDEX_SWEEPING_FALLBACKS: LazyLock<Counter> =
-    LazyLock::new(|| register_counter("fuse_vector_index_sweeping_fallbacks"));
 static BLOCKS_SPATIAL_INDEX_PRUNING_BEFORE: LazyLock<Counter> =
     LazyLock::new(|| register_counter("fuse_blocks_spatial_index_pruning_before"));
 static BLOCKS_SPATIAL_INDEX_PRUNING_AFTER: LazyLock<Counter> =
@@ -828,14 +820,6 @@ pub fn metrics_inc_bytes_block_vector_index_pruning_before(c: u64) {
 
 pub fn metrics_inc_bytes_block_vector_index_pruning_after(c: u64) {
     BYTES_BLOCK_VECTOR_INDEX_PRUNING_AFTER.inc_by(c);
-}
-
-pub fn metrics_inc_vector_index_graph_search(scored: u64, sweeping_fallback: bool) {
-    VECTOR_INDEX_GRAPH_SEARCHES.inc();
-    VECTOR_INDEX_SCORED_POINTS.inc_by(scored);
-    if sweeping_fallback {
-        VECTOR_INDEX_SWEEPING_FALLBACKS.inc();
-    }
 }
 
 pub fn metrics_inc_blocks_spatial_index_pruning_before(c: u64) {

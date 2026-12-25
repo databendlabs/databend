@@ -212,7 +212,6 @@ fn same_segment_locations(left: &[SegmentLocation], right: &[SegmentLocation]) -
 struct VectorPruneSettings {
     refine_factor: f64,
     search_ef: u64,
-    sweeping_rejected_percent: u64,
 }
 
 fn vector_prune_settings(
@@ -226,7 +225,6 @@ fn vector_prune_settings(
     Ok(Some(VectorPruneSettings {
         refine_factor: settings.get_vector_refine_factor()?,
         search_ef: settings.get_vector_search_ef()?,
-        sweeping_rejected_percent: settings.get_vector_sweeping_rejected_percent()?,
     }))
 }
 
@@ -271,8 +269,7 @@ fn deterministic_prune_cache_key(
         Some(VectorPruneSettings {
             refine_factor,
             search_ef,
-            sweeping_rejected_percent,
-        }) => format!("{refine_factor:?}:{search_ef}:{sweeping_rejected_percent}"),
+        }) => format!("{refine_factor:?}:{search_ef}"),
         None => String::new(),
     };
 

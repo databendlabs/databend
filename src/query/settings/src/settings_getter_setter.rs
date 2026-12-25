@@ -1100,10 +1100,6 @@ impl Settings {
         self.try_get_u64("vector_search_ef")
     }
 
-    pub fn get_vector_sweeping_rejected_percent(&self) -> Result<u64> {
-        self.try_get_u64("vector_sweeping_rejected_percent")
-    }
-
     pub fn get_vector_index_build_threshold(&self) -> Result<u64> {
         self.try_get_u64("vector_index_build_threshold")
     }

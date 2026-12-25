@@ -1675,13 +1675,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
-                ("vector_sweeping_rejected_percent", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(200),
-                    desc: "Temporary, to tune the budget of the sweeping filtered vector search: it scores at most ef plus this percent of rejected rows per passing row it scores, then falls back to the plain filtered search.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=100_000)),
-                }),
                 ("vector_index_build_threshold", DefaultSettingValue {
                     value: UserSettingValue::UInt64(10000),
                     desc: "Build vector indexes at this row count or when the block is full for compaction, whichever comes first. Set to 0 to index all blocks.",
