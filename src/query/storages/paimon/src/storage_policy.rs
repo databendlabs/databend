@@ -205,7 +205,7 @@ fn ensure_secure_dlf_token_loader<'a>(get: &impl Fn(&str) -> Option<&'a str>) ->
 /// Applies `storage.allowed_external_schemes` to the warehouse of a catalog.
 /// The warehouse of a REST catalog is a name; its tables are checked when
 /// they are loaded.
-fn ensure_warehouse_scheme_allowed(options: &HashMap<String, String>) -> Result<()> {
+pub(crate) fn ensure_warehouse_scheme_allowed(options: &HashMap<String, String>) -> Result<()> {
     let options = trim_keys(options);
     if options.get(CatalogOptions::METASTORE).copied() == Some("rest") {
         return Ok(());
