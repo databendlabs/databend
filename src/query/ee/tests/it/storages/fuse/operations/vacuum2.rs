@@ -56,6 +56,7 @@ use databend_query::interpreters::VacuumTablesInterpreter;
 use databend_query::sessions::QueryContext;
 use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextTableAccess;
+use databend_query::test_kits::MockS3;
 use databend_query::test_kits::TestFixture;
 use databend_query::test_kits::execute_command;
 use databend_query::test_kits::query_count;
@@ -173,10 +174,11 @@ async fn test_vacuum_orphan_granule_payloads_preserves_safety_boundaries() -> an
         &invalid_payload,
     ]) {
         op.write(path, vec![1]).await?;
-        std::fs::File::options()
-            .write(true)
-            .open(Path::new(fixture.storage_root()).join(path))?
-            .set_modified(old.into())?;
+        let key = format!("{}{path}", op.info().root().trim_start_matches('/'));
+        assert!(
+            MockS3::instance().set_last_modified(&key, old.into()),
+            "missing object {key}"
+        );
     }
     op.write(&recent_payload, vec![1]).await?;
     let protected = HashSet::from([protected_block_id(&protected_block)?]);
