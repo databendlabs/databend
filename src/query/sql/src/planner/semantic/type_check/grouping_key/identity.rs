@@ -270,7 +270,9 @@ impl GroupingKeyIdentities {
         self.item_keys.entry(position).or_insert(key);
     }
 
-    fn item_key(&self, position: usize) -> Option<usize> {
+    /// The key that GROUP BY names the SELECT item at `position` as, by
+    /// position or alias.
+    pub(crate) fn item_key(&self, position: usize) -> Option<usize> {
         self.item_keys.get(&position).copied()
     }
 
