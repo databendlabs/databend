@@ -40,14 +40,12 @@ use databend_common_ast::Span;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use smallvec::SmallVec;
-use smallvec::smallvec;
 
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
-use super::resolve_names::is_lambda_param;
 use super::scalar_fold::BoundScalar;
 use crate::BindContext;
 use crate::ColumnBinding;
@@ -68,6 +66,9 @@ use identity::IdentityContext;
 use identity::KeyMatch;
 pub(crate) use identity::KeyRegistry;
 pub(crate) use identity::WrittenKey;
+use identity::domain_children;
+use identity::is_lambda_body;
+use identity::is_param_in_subtree;
 use identity::node_span;
 
 #[derive(Clone, Debug, Default)]
@@ -101,10 +102,10 @@ pub(super) struct PhaseEffects {
 
 impl CoreExprArena<'_> {
     /// What the column references under `id` refer to, under the nodes that
-    /// `grouping_key_children` walks, as they are walked, so that a caller
-    /// may stop at the first it needs. The SELECT items that aggregate
-    /// facts walk differ, see `CoreExprArena::depends_on_aggregate`: they
-    /// include lambda bodies and window functions.
+    /// `eligibility_children` walks but lambda bodies, as they are walked, so
+    /// that a caller may stop at the first it needs. The SELECT items that
+    /// aggregate facts walk differ, see `CoreExprArena::depends_on_aggregate`:
+    /// they include lambda bodies and window functions.
     pub(super) fn grouping_key_references(
         &self,
         id: CoreExprId,
@@ -112,7 +113,8 @@ impl CoreExprArena<'_> {
         let mut pending = vec![id];
         std::iter::from_fn(move || {
             while let Some(id) = pending.pop() {
-                pending.extend(grouping_key_children(self.get(id)).into_iter().flatten());
+                let children = eligibility_children(self.get(id)).into_iter().flatten();
+                pending.extend(children.filter(|child| !is_lambda_body(self, id, *child)));
                 if let Some(reference) = self.resolved_ref(id) {
                     return Some(reference);
                 }
@@ -123,46 +125,13 @@ impl CoreExprArena<'_> {
 }
 
 /// The children of a node that binds without phase-sensitive effects if its
-/// children do, or `None`.
-fn grouping_key_children(expr: &CoreExpr<'_>) -> Option<SmallVec<[CoreExprId; 4]>> {
-    Some(match expr {
-        CoreExpr::ColumnRef { .. } | CoreExpr::Literal { .. } => smallvec![],
-        CoreExpr::Array { exprs, .. } | CoreExpr::Tuple { exprs, .. } => exprs.clone(),
-        CoreExpr::Map { kvs, .. } => kvs.iter().map(|(_, value)| *value).collect(),
-        CoreExpr::MapAccess { expr, .. } | CoreExpr::Cast { expr, .. } => smallvec![*expr],
-        CoreExpr::Call {
-            func_name, args, ..
-        } => {
-            if func_name.eq_ignore_ascii_case("grouping") {
-                return None;
-            }
-            args.clone()
-        }
-        CoreExpr::ScalarFunction { params, args, .. } => params
-            .iter()
-            .map(|(_, param)| *param)
-            .chain(args.iter().copied())
-            .collect(),
-        CoreExpr::InList { expr, list, .. } => {
-            std::iter::once(*expr).chain(list.iter().copied()).collect()
-        }
-        CoreExpr::SpecialFunction { function, .. } => function.args().into_iter().collect(),
-        CoreExpr::AsyncFunction { function, .. } => function.args().into_iter().collect(),
-        CoreExpr::UdfCall {
-            args, filter: None, ..
-        } => args.iter().map(|(_, arg)| *arg).collect(),
-        // The body of a lambda is not a child, see `is_lambda_body_eligible`.
-        CoreExpr::LambdaFunction { args, .. } => args.clone(),
-        CoreExpr::UdfCall { .. }
-        | CoreExpr::SearchFunction { .. }
-        | CoreExpr::SetReturningFunction { .. }
-        | CoreExpr::Subquery { .. }
-        | CoreExpr::AggregateFunction { .. }
-        | CoreExpr::AggregateWindowFunction { .. }
-        | CoreExpr::CountAllWindowFunction { .. }
-        | CoreExpr::GeneralWindowFunction { .. }
-        | CoreExpr::StageLocation { .. } => return None,
-    })
+/// children do, or `None`: the nodes of the domain of `identity.rs` but
+/// set-returning functions, which binding registers.
+fn eligibility_children(expr: &CoreExpr<'_>) -> Option<SmallVec<[CoreExprId; 4]>> {
+    match expr {
+        CoreExpr::SetReturningFunction { .. } => None,
+        expr => domain_children(expr),
+    }
 }
 
 fn active_scope(bind_context: &BindContext) -> bool {
@@ -191,66 +160,49 @@ where A: TypeCheckAdapter
     /// Whether the subtree binds without phase-sensitive effects: it has no
     /// subquery, search, window, aggregate or set-returning function, nor
     /// `grouping()`, nor a parameter of a lambda being bound.
-    #[recursive::recursive]
     pub(super) fn is_grouping_key_eligible(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
     ) -> bool {
-        if let Some(eligible) = self.grouping_key_memo.eligibility.get(&id.index) {
-            return *eligible;
-        }
-        let eligible = match arena.get(id) {
-            _ if is_lambda_param(arena, id) => false,
-            CoreExpr::LambdaFunction {
-                args, lambda_expr, ..
-            } => {
-                args.iter()
-                    .all(|arg| self.is_grouping_key_eligible(arena, *arg))
-                    && self.is_lambda_body_eligible(arena, *lambda_expr, 1)
-            }
-            expr => grouping_key_children(expr).is_some_and(|children| {
-                children
-                    .iter()
-                    .all(|child| self.is_grouping_key_eligible(arena, *child))
-            }),
-        };
-        self.grouping_key_memo
-            .eligibility
-            .insert(id.index, eligible);
-        eligible
+        self.is_eligible_under_lambdas(arena, id, 0)
     }
 
-    /// The parameters of the `depth` lambdas of the subtree around the node
-    /// are allowed in it. Not memoized: in the body, eligibility differs from
-    /// that of the same nodes tried alone.
+    /// The parameters of the `lambda_depth` lambdas of the subtree around the
+    /// node are allowed in it, as in its identity, see `is_param_in_subtree`.
+    /// Memoized outside lambda bodies only: in a body, eligibility differs
+    /// from that of the same nodes tried alone.
     #[recursive::recursive]
-    fn is_lambda_body_eligible(
+    fn is_eligible_under_lambdas(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
-        depth: usize,
+        lambda_depth: usize,
     ) -> bool {
-        match arena.get(id) {
+        let memo = lambda_depth == 0;
+        if memo && let Some(eligible) = self.grouping_key_memo.eligibility.get(&id.index) {
+            return *eligible;
+        }
+        let eligible = match arena.get(id) {
             CoreExpr::ColumnRef { .. } => match arena.resolved_ref(id) {
-                // A parameter of a lambda in the subtree, not of one being
-                // bound.
-                Some(Ok(ResolvedRef::LambdaParam(param))) => param.depth < depth,
+                Some(Ok(ResolvedRef::LambdaParam(param))) => {
+                    is_param_in_subtree(*param, lambda_depth)
+                }
                 _ => true,
             },
-            CoreExpr::LambdaFunction {
-                args, lambda_expr, ..
-            } => {
-                args.iter()
-                    .all(|arg| self.is_lambda_body_eligible(arena, *arg, depth))
-                    && self.is_lambda_body_eligible(arena, *lambda_expr, depth + 1)
-            }
-            expr => grouping_key_children(expr).is_some_and(|children| {
-                children
-                    .iter()
-                    .all(|child| self.is_lambda_body_eligible(arena, *child, depth))
+            expr => eligibility_children(expr).is_some_and(|children| {
+                children.into_iter().all(|child| {
+                    let depth = lambda_depth + usize::from(is_lambda_body(arena, id, child));
+                    self.is_eligible_under_lambdas(arena, child, depth)
+                })
             }),
+        };
+        if memo {
+            self.grouping_key_memo
+                .eligibility
+                .insert(id.index, eligible);
         }
+        eligible
     }
 
     pub(super) fn binding_item_form(&self) -> bool {
