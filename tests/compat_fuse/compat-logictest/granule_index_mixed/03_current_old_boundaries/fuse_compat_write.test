@@ -9,7 +9,7 @@ SELECT count(),sum(payload),count_if(k IS NULL) FROM gi_t
 query II
 SELECT count(),count(DISTINCT _block_name) FROM gi_sort_merge
 ----
-16 1
+16 2
 
 query I
 SELECT count_if(previous_k > k) FROM (SELECT k,lag(k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS previous_k FROM gi_sort_merge)

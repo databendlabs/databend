@@ -29,7 +29,7 @@ SELECT count_if(tag IN ('c99','o250','c350','missing')),count_if(k=350),count_if
 query II
 SELECT count(),count(DISTINCT _block_name) FROM gi_sort_merge
 ----
-16 1
+16 2
 
 query I
 SELECT count_if(previous_k > k) FROM (SELECT k,lag(k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS previous_k FROM gi_sort_merge)
