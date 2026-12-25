@@ -1,10 +1,18 @@
 use std::io::Write;
 
 use databend_common_exception::Result;
+use databend_common_expression::BlockEntry;
+use databend_common_expression::ColumnBuilder;
 use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
+use databend_common_expression::ScalarRef;
+use databend_common_expression::StateSerdeItem;
+use databend_common_expression::aggregate_function::AggregateStateOwner;
+use databend_common_expression::aggregate_function::RawAggregateCall;
 use databend_common_expression::types::*;
+use databend_common_functions::aggregates::AGGR_REGISTRY;
 use goldenfile::Mint;
+use simple_hll::HyperLogLog;
 
 use super::support::AggregationSimulator;
 use super::support::eval_aggregate;
@@ -168,4 +176,57 @@ fn test_state_baselines() {
             state: "Tuple(Binary)",
         },
     ]);
+}
+
+fn approx_count_distinct_state_bytes(entry: BlockEntry) -> Result<Vec<u8>> {
+    let function = AGGR_REGISTRY.resolve(RawAggregateCall {
+        name: "approx_count_distinct",
+        params: &[],
+        args_type: &[entry.data_type()],
+        distinct: false,
+        order_by: &[],
+    })?;
+    let owner = AggregateStateOwner::new(vec![function.clone()])?;
+    let columns = [entry];
+    function.accumulate(owner.state(0), columns.as_slice().into())?;
+
+    let [StateSerdeItem::Binary(_)] = function.state().serde_items() else {
+        unreachable!("approx_count_distinct state is a single binary item")
+    };
+    let mut builders = vec![ColumnBuilder::with_capacity(&DataType::Binary, 1)];
+    function.serialize(owner.state_set(0), &mut builders)?;
+    let column = builders.remove(0).build();
+    let ScalarRef::Binary(bytes) = column.index(0).unwrap() else {
+        unreachable!()
+    };
+    Ok(bytes.to_vec())
+}
+
+fn simple_hll_bytes<T: std::hash::Hash>(values: impl IntoIterator<Item = T>) -> Vec<u8> {
+    let mut hll = HyperLogLog::<14>::default();
+    values.into_iter().for_each(|v| hll.add_object(&v));
+    borsh::to_vec(&hll).unwrap()
+}
+
+// `approx_count_distinct` states are persisted (`AggregateState` columns), so the update
+// hash must stay the hash of the owned scalar (`String`, `Scalar`) even though rows are
+// hashed borrowed.
+#[test]
+fn test_approx_count_distinct_state_hashes_owned_scalars() -> Result<()> {
+    let strings = ["a", "bb", "", "a", "ccc"];
+    assert_eq!(
+        approx_count_distinct_state_bytes(StringType::from_data(strings.to_vec()).into())?,
+        simple_hll_bytes(strings.iter().map(|s| s.to_string()))
+    );
+
+    // Variant takes the generic `AnyType` path.
+    let variants: Vec<Vec<u8>> = [r#"{"k":1}"#, "[1,2]", r#""s""#, r#"{"k":1}"#]
+        .iter()
+        .map(|s| jsonb::parse_value(s.as_bytes()).unwrap().to_vec().unwrap())
+        .collect();
+    assert_eq!(
+        approx_count_distinct_state_bytes(VariantType::from_data(variants.clone()).into())?,
+        simple_hll_bytes(variants.into_iter().map(Scalar::Variant))
+    );
+    Ok(())
 }

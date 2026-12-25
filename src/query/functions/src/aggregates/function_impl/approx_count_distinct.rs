@@ -16,7 +16,6 @@ use std::alloc::Layout;
 use std::hash::Hash;
 use std::marker::PhantomData;
 
-use borsh::BorshDeserialize;
 use borsh::BorshSerialize;
 use databend_common_exception::Result;
 use databend_common_expression::AggrStateType;
@@ -102,7 +101,7 @@ where T: ValueType
 impl<const P: usize, T> ApproxCountDistinctState<P, T>
 where
     T: ValueType,
-    T::Scalar: Hash,
+    for<'a> T::ScalarRef<'a>: Hash,
 {
     pub fn state_description() -> AggregateStateDescription {
         AggregateStateDescription::new(vec![AggrStateType::Custom(Layout::new::<Self>())], vec![
@@ -111,8 +110,11 @@ where
         .with_manual_drop(true)
     }
 
+    /// Hashes the borrowed value. Its `Hash` matches the owned scalar's (`&str` vs `String`,
+    /// `ScalarRef` vs `Scalar`), so persisted states stay compatible without a per-row
+    /// allocation.
     fn add(&mut self, value: T::ScalarRef<'_>) {
-        self.hll.add_object(&T::to_owned_scalar(value));
+        self.hll.add_object(&value);
     }
 
     fn merge_state(&mut self, rhs: &Self) {
@@ -123,7 +125,7 @@ where
 impl<const P: usize, T> UnaryState<T, UInt64Type> for ApproxCountDistinctState<P, T>
 where
     T: ValueType,
-    T::Scalar: Hash,
+    for<'a> T::ScalarRef<'a>: Hash,
 {
     type FunctionInfo = ();
 
@@ -169,8 +171,7 @@ where
         let ScalarRef::Binary(mut data) = value else {
             unreachable!()
         };
-        let rhs = HyperLogLog::<P>::deserialize_reader(&mut data)?;
-        self.hll.merge(&rhs);
+        self.hll.merge_borsh_reader(&mut data)?;
         Ok(())
     }
 }
@@ -221,7 +222,7 @@ impl ApproxCountDistinctBuilder {
     ) -> Result<AggregateCallRef>
     where
         T: ValueType,
-        T::Scalar: Hash,
+        for<'a> T::ScalarRef<'a>: Hash,
     {
         build.create_unary::<ApproxCountDistinctState<P, T>, T, UInt64Type>(
             UInt64Type::data_type(),
