@@ -84,14 +84,6 @@ impl CoreExprArena<'_> {
     }
 }
 
-/// Whether the column reference at `id` is a parameter of a lambda around it.
-pub(super) fn is_lambda_param(arena: &CoreExprArena<'_>, id: CoreExprId) -> bool {
-    matches!(
-        arena.resolved_ref(id),
-        Some(Ok(ResolvedRef::LambdaParam(_)))
-    )
-}
-
 /// Where the names of a clause of a query block are resolved before it is
 /// bound.
 pub(crate) struct ClauseScope<'s> {
