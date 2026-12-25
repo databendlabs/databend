@@ -75,10 +75,7 @@ impl Binder {
         let mut rewriter = WindowRewriter::new(right_context, self.metadata.clone());
         let window_func = rewriter.replace_window_function(&window_func)?;
 
-        let window_info = right_context
-            .windows
-            .get_window_info(&window_func.display_name)
-            .unwrap();
+        let window_info = right_context.windows.get_window_info(&window_func).unwrap();
 
         for condition in join.equi_conditions.iter_mut() {
             std::mem::swap(&mut condition.left, &mut condition.right)

@@ -198,9 +198,6 @@ fn cast_type(
         dest_type.clone()
     };
 
-    if src_type == &DataType::String && dest_type.remove_nullable() == DataType::StageLocation {
-        return Ok(None);
-    }
     let source_aggregate_state = match src_type.remove_nullable() {
         DataType::AggregateState(state) => Some(state),
         _ => None,

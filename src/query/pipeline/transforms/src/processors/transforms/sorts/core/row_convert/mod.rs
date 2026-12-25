@@ -112,6 +112,19 @@ impl SortKeyDescription {
         }
     }
 
+    /// Whether spilled blocks can leave out the order column and recompute it on
+    /// restore. Variant keys are too expensive to encode twice.
+    pub fn can_drop_order_col_on_spill(&self) -> bool {
+        !self.uses_source_sort_col()
+            && !self.column_desc.iter().any(|d| {
+                self.schema
+                    .field(d.offset)
+                    .data_type()
+                    .remove_nullable()
+                    .is_variant()
+            })
+    }
+
     pub fn sort_row_offset(&self) -> usize {
         if self.uses_source_sort_col() {
             debug_assert_eq!(self.column_desc.len(), 1);

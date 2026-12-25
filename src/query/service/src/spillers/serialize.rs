@@ -21,8 +21,6 @@ use arrow_schema::Schema;
 use buf_list::BufList;
 use buf_list::Cursor;
 use bytes::Buf;
-use databend_common_base::base::Alignment;
-use databend_common_base::base::DmaWriteBuf;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -48,36 +46,6 @@ pub enum Layout {
     ArrowIpc(Box<[usize]>),
     Parquet,
     Aggregate,
-}
-
-pub(super) struct BlocksEncoder {
-    pub(super) use_parquet: bool,
-    pub(super) buf: DmaWriteBuf,
-    pub(super) offsets: Vec<usize>,
-    pub(super) columns_layout: Vec<Layout>,
-}
-
-impl BlocksEncoder {
-    pub(super) fn new(use_parquet: bool, align: Alignment, chunk: usize) -> Self {
-        Self {
-            use_parquet,
-            buf: DmaWriteBuf::new(align, chunk),
-            offsets: vec![0],
-            columns_layout: Vec::new(),
-        }
-    }
-
-    pub(super) fn add_blocks(&mut self, blocks: Vec<DataBlock>) -> Result<()> {
-        let (layout, _) = serialize_blocks(blocks, self.use_parquet, &mut self.buf)?;
-
-        self.columns_layout.push(layout);
-        self.offsets.push(self.size());
-        Ok(())
-    }
-
-    pub(super) fn size(&self) -> usize {
-        self.buf.size()
-    }
 }
 
 pub(super) fn serialize_blocks(

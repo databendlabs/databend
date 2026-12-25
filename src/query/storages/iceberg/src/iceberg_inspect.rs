@@ -209,7 +209,7 @@ impl AsyncSource for IcebergInspectSource {
         let schema = self.inspect_type.schema();
         let schema = DataSchema::from(schema);
         while let Some(Ok(d)) = stream.next().await {
-            let block = DataBlock::from_record_batch(&schema, &d)?;
+            let block = DataBlock::from_foreign_record_batch(&schema, &d)?;
             blocks.push(block);
         }
 
@@ -253,14 +253,19 @@ enum InspectType {
 }
 
 impl InspectType {
+    /// The schema of the table iceberg-rust scans (`inspect/snapshots.rs`,
+    /// `inspect/manifests.rs`): a field it declares optional is nullable.
     pub fn schema(&self) -> TableSchemaRef {
         match self {
             InspectType::Snapshot => TableSchemaRefExt::create(vec![
                 TableField::new("committed_at", TableDataType::Timestamp),
                 TableField::new("snapshot_id", TableDataType::Number(NumberDataType::Int64)),
-                TableField::new("parent_id", TableDataType::Number(NumberDataType::Int64)),
-                TableField::new("operation", TableDataType::String),
-                TableField::new("manifest_list", TableDataType::String),
+                TableField::new(
+                    "parent_id",
+                    TableDataType::Number(NumberDataType::Int64).wrap_nullable(),
+                ),
+                TableField::new("operation", TableDataType::String.wrap_nullable()),
+                TableField::new("manifest_list", TableDataType::String.wrap_nullable()),
                 TableField::new(
                     "summary",
                     TableDataType::Map(Box::new(TableDataType::Tuple {
@@ -269,7 +274,8 @@ impl InspectType {
                             TableDataType::String,
                             TableDataType::String.wrap_nullable(),
                         ],
-                    })),
+                    }))
+                    .wrap_nullable(),
                 ),
             ]),
             InspectType::Manifest => {
@@ -322,8 +328,8 @@ impl InspectType {
                                 fields_type: vec![
                                     TableDataType::Boolean.wrap_nullable(),
                                     TableDataType::Boolean.wrap_nullable(),
-                                    TableDataType::String,
-                                    TableDataType::String,
+                                    TableDataType::String.wrap_nullable(),
+                                    TableDataType::String.wrap_nullable(),
                                 ],
                             }
                             .wrap_nullable(),

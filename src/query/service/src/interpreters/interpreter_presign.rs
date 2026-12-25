@@ -23,16 +23,13 @@ use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::VariantType;
-use databend_common_storage::AzblobPresignOp;
-use databend_common_storage::azblob_user_delegation_presign;
-use databend_common_storage::azblob_user_delegation_presign_config;
+use databend_common_storage::StagePresignOp;
 use databend_common_storage::init_stage_operator;
-use databend_common_storage::internal_stage_storage_params;
+use databend_common_storage::presign_stage_object;
+use databend_common_storage::resolve_presign_expire;
 use jsonb::Value as JsonbValue;
 use log::debug;
 use log::info;
-use opendal::Operator;
-use opendal::raw::PresignedRequest;
 
 use crate::interpreters::Interpreter;
 use crate::pipelines::PipelineBuildResult;
@@ -53,19 +50,6 @@ impl PresignInterpreter {
         let expire = checked_expire(&GlobalConfig::instance().query, &plan.action, plan.expire)?;
         Ok(PresignInterpreter { ctx, plan, expire })
     }
-
-    async fn presign_with_operator(&self, op: &Operator) -> Result<PresignedRequest> {
-        Ok(match self.plan.action {
-            PresignAction::Download => op.presign_read(&self.plan.path, self.expire).await?,
-            PresignAction::Upload => {
-                let mut fut = op.presign_write_with(&self.plan.path, self.expire);
-                if let Some(content_type) = &self.plan.content_type {
-                    fut = fut.content_type(content_type);
-                }
-                fut.await?
-            }
-        })
-    }
 }
 
 fn checked_expire(
@@ -73,26 +57,17 @@ fn checked_expire(
     action: &PresignAction,
     requested: Option<Duration>,
 ) -> Result<Duration> {
-    let (enabled, max_expire_secs) = match action {
+    let (enabled, max_expire_secs, label) = match action {
         PresignAction::Upload => {
             let policy = &config.common.presign_upload;
-            (policy.enabled, policy.max_expire_secs)
+            (policy.enabled, policy.max_expire_secs, "Upload")
         }
         PresignAction::Download => {
             let policy = &config.common.presign_download;
-            (policy.enabled, policy.max_expire_secs)
+            (policy.enabled, policy.max_expire_secs, "Download")
         }
     };
-    if !enabled {
-        return Err(ErrorCode::PermissionDenied(format!(
-            "PRESIGN {action:?} is disabled by server configuration"
-        )));
-    }
-    if max_expire_secs == 0 {
-        return Ok(requested.unwrap_or(Duration::from_secs(3600)));
-    }
-    let max = Duration::from_secs(max_expire_secs);
-    Ok(requested.unwrap_or(max).min(max))
+    resolve_presign_expire(enabled, max_expire_secs, label, requested)
 }
 
 #[async_trait::async_trait]
@@ -113,25 +88,20 @@ impl Interpreter for PresignInterpreter {
 
             let op = init_stage_operator(&self.plan.stage)?;
             let start_time = std::time::Instant::now();
-            let presigned_req = if op.info().full_capability().presign {
-                self.presign_with_operator(&op).await?
-            } else if let Some(cfg) = azblob_user_delegation_presign_config(
-                internal_stage_storage_params(&self.plan.stage)?,
-            ) {
-                // Workload Identity deployments have no static credential to
-                // presign with; mint a short-lived user delegation SAS.
-                let op = match self.plan.action {
-                    PresignAction::Download => AzblobPresignOp::Read,
-                    PresignAction::Upload => AzblobPresignOp::Write {
-                        content_type: self.plan.content_type.as_deref(),
-                    },
-                };
-                azblob_user_delegation_presign(&cfg, &self.plan.path, op, self.expire).await?
-            } else {
-                return Err(ErrorCode::StorageUnsupported(
-                    "storage doesn't support presign operation",
-                ));
+            let presign_op = match self.plan.action {
+                PresignAction::Download => StagePresignOp::Download,
+                PresignAction::Upload => StagePresignOp::Upload {
+                    content_type: self.plan.content_type.clone(),
+                },
             };
+            let presigned_req = presign_stage_object(
+                &self.plan.stage,
+                &op,
+                &self.plan.path,
+                presign_op,
+                self.expire,
+            )
+            .await?;
             info!(
                 "query_id" = self.ctx.get_id();
                 "presign {:?} {} success in {}ms", self.plan.action, self.plan.path, start_time.elapsed().as_millis()

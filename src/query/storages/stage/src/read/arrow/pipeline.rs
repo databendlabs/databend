@@ -169,16 +169,12 @@ pub async fn infer_arrow_schema_from_file(
         ArrowIpcMode::File => FileReaderBuilder::new()
             .build(Cursor::new(data))
             .map_err(|e| ErrorCode::from(e).add_detail_back(format!("file path: {}", file.path)))?
-            .schema()
-            .as_ref()
-            .try_into()?,
+            .schema(),
         ArrowIpcMode::Stream => StreamReader::try_new(Cursor::new(data), None)
             .map_err(|e| ErrorCode::from(e).add_detail_back(format!("file path: {}", file.path)))?
-            .schema()
-            .as_ref()
-            .try_into()?,
+            .schema(),
     };
-    Ok(Arc::new(schema))
+    Ok(Arc::new(TableSchema::from_foreign_arrow(&schema)?))
 }
 
 pub(crate) struct ArrowBlockBuilder {
@@ -264,7 +260,7 @@ impl ArrowBlockBuilder {
     }
 
     fn project_batch(&mut self, path: &str, batch: &RecordBatch) -> Result<DataBlock> {
-        let source_schema = Arc::new(TableSchema::try_from(batch.schema().as_ref())?);
+        let source_schema = Arc::new(TableSchema::from_foreign_arrow(batch.schema().as_ref())?);
         let rebuild_projection = self
             .source_schema
             .as_ref()
@@ -283,7 +279,7 @@ impl ArrowBlockBuilder {
         }
 
         let source_data_schema = DataSchema::from(source_schema.as_ref());
-        let block = DataBlock::from_record_batch(&source_data_schema, batch)?;
+        let block = DataBlock::from_foreign_record_batch(&source_data_schema, batch)?;
         self.copy_projection_evaluator
             .project(&block, self.projection.as_deref().unwrap())
     }

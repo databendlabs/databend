@@ -1,9 +1,6 @@
 # Filters, join conditions and DELETE/UPDATE/MERGE predicates go through `FilterExecutor`, which uses the
-# selector or the evaluator by `enable_selector_executor`. Both must give the same rows, also
-# in the old hash join, which reads the selected rows to update its outer join row states.
+# selector or the evaluator by `enable_selector_executor`. Both must give the same rows.
 # run-with-settings: enable_selector_executor=0
-# run-with-settings: enable_experimental_new_join=0
-# run-with-settings: enable_selector_executor=0, enable_experimental_new_join=0
 
 statement ok
 CREATE OR REPLACE TABLE fes_t1(a INT, b INT)

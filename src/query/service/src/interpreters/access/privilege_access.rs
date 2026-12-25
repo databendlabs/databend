@@ -273,13 +273,23 @@ async fn load_ownership_checks(
 }
 
 // table functions that need `Super` privilege
-const SYSTEM_TABLE_FUNCTIONS: [&str; 5] = [
+const SYSTEM_TABLE_FUNCTIONS: &[&str] = &[
     "fuse_amend",
     "set_cache_capacity",
     "send_notification",
     "fuse_vacuum_drop_aggregating_index",
     "fuse_vacuum_drop_inverted_index",
+    "fuse_vacuum2",
+    "fuse_vacuum_temporary_table",
+    "fuse_virtual_column_build",
+    "fuse_time_travel_size",
 ];
+
+fn is_system_table_function(table_func_name: &str) -> bool {
+    SYSTEM_TABLE_FUNCTIONS
+        .iter()
+        .any(|x| x.eq_ignore_ascii_case(table_func_name))
+}
 
 pub(crate) async fn validate_stage_write_access(
     ctx: Arc<QueryContext>,
@@ -2154,7 +2164,7 @@ impl PrivilegeAccess {
     }
 
     async fn validate_table_function_access(&self, table_func_name: &str) -> Result<()> {
-        if SYSTEM_TABLE_FUNCTIONS.iter().any(|x| x == &table_func_name) {
+        if is_system_table_function(table_func_name) {
             // need Super privilege to invoke system table functions
             let privilege = UserPrivilegeType::Super;
             let session = self.ctx.get_current_session();
@@ -3545,6 +3555,7 @@ mod tests {
 
     use super::OwnershipLookup;
     use super::QueryAccessCache;
+    use super::is_system_table_function;
     use super::load_ownership_checks;
 
     fn database(db_id: u64) -> OwnershipObject {
@@ -3842,5 +3853,22 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::META_SERVICE_ERROR);
         assert_eq!(api.batch_sizes.lock().len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn test_privileged_fuse_table_functions_require_super() {
+        for func in [
+            "fuse_vacuum2",
+            "FUSE_VACUUM2",
+            "fuse_vacuum_temporary_table",
+            "fuse_virtual_column_build",
+            "fuse_time_travel_size",
+        ] {
+            assert!(
+                is_system_table_function(func),
+                "expected `{func}` to require SUPER privilege"
+            );
+        }
+        assert!(!is_system_table_function("numbers"));
     }
 }

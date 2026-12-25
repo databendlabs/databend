@@ -40,10 +40,7 @@ use databend_common_pipeline_transforms::AsyncAccumulatingTransformer;
 use databend_common_pipeline_transforms::processors::BlockMetaAccumulatingTransform;
 use databend_common_pipeline_transforms::processors::BlockMetaAccumulatingTransformer;
 use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_index::RangeIndex;
 use databend_storages_common_pruner::BlockMetaIndex;
-use databend_storages_common_pruner::RangeIndexInput;
-use databend_storages_common_pruner::RangePruner;
 use databend_storages_common_table_meta::meta::BlockMeta;
 
 use crate::FuseTable;
@@ -51,6 +48,7 @@ use crate::operations::DeletedSegmentInfo;
 use crate::operations::Mutation;
 use crate::operations::MutationPartInfo;
 use crate::pruning::BlockPruner;
+use crate::pruning::FullDeletionMatcher;
 use crate::pruning::PruningContext;
 use crate::pruning_pipeline::ExtractSegmentTransform;
 use crate::pruning_pipeline::PrunedCompactSegmentMeta;
@@ -90,14 +88,14 @@ impl BlockMetaInfo for MutationPartsMeta {}
 
 /// The first step of turning a pruned segment into deletion tasks, mirroring the delete
 /// branch of `FusePruner::pruning`:
-/// - a segment that the inverted filter rejects entirely is deleted as a whole, and is
-///   passed through the following steps as a [`MutationPartsMeta`];
+/// - a segment that [`FullDeletionMatcher`] matches is deleted as a whole, and is passed
+///   through the following steps as a [`MutationPartsMeta`];
 /// - otherwise its block metas are extracted for block pruning.
 ///
 /// Decompressing the block metas is CPU bound, so this runs as a sync processor.
 pub struct MutationSegmentTransform {
     pruning_ctx: Arc<PruningContext>,
-    inverse_range_index: Option<RangeIndex>,
+    full_deletion_matcher: FullDeletionMatcher,
     stats: Arc<MutationPruneStats>,
 }
 
@@ -106,13 +104,13 @@ impl MutationSegmentTransform {
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
         pruning_ctx: Arc<PruningContext>,
-        inverse_range_index: Option<RangeIndex>,
+        full_deletion_matcher: FullDeletionMatcher,
         stats: Arc<MutationPruneStats>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(
             BlockMetaAccumulatingTransformer::create(input, output, MutationSegmentTransform {
                 pruning_ctx,
-                inverse_range_index,
+                full_deletion_matcher,
                 stats,
             }),
         ))
@@ -125,29 +123,25 @@ impl BlockMetaAccumulatingTransform<PrunedCompactSegmentMeta> for MutationSegmen
     fn transform(&mut self, data: PrunedCompactSegmentMeta) -> Result<Option<DataBlock>> {
         let (segment_location, info) = data.segments;
 
-        if let Some(range_index) = &self.inverse_range_index {
-            let range_input = RangeIndexInput::new(
-                &info.summary.col_stats,
-                info.summary.row_count,
-                info.summary.spatial_stats.as_ref(),
-            );
-            if !range_index.should_keep(&range_input, None) {
-                self.stats
-                    .num_whole_segment_mutation
-                    .fetch_add(1, Ordering::Relaxed);
-                self.stats
-                    .num_whole_block_mutation
-                    .fetch_add(info.summary.block_count as usize, Ordering::Relaxed);
-                let part: PartInfoPtr = Arc::new(Box::new(Mutation::MutationDeletedSegment(
-                    DeletedSegmentInfo {
-                        index: segment_location.segment_idx,
-                        summary: info.summary.clone(),
-                    },
-                )));
-                return Ok(Some(DataBlock::empty_with_meta(MutationPartsMeta::create(
-                    vec![part],
-                ))));
-            }
+        if self
+            .full_deletion_matcher
+            .matches_segment(&segment_location.location.0, &info.summary)
+        {
+            self.stats
+                .num_whole_segment_mutation
+                .fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .num_whole_block_mutation
+                .fetch_add(info.summary.block_count as usize, Ordering::Relaxed);
+            let part: PartInfoPtr = Arc::new(Box::new(Mutation::MutationDeletedSegment(
+                DeletedSegmentInfo {
+                    index: segment_location.segment_idx,
+                    summary: info.summary.clone(),
+                },
+            )));
+            return Ok(Some(DataBlock::empty_with_meta(MutationPartsMeta::create(
+                vec![part],
+            ))));
         }
 
         // Do not populate the block meta cache for deletion operations, since block metas
@@ -229,14 +223,14 @@ impl AsyncAccumulatingTransform for AsyncMutationBlockPruneTransform {
     }
 }
 
-/// Turns the pruned blocks into deletion tasks, marking the blocks that the inverted
-/// filter rejects as whole block deletions. If no [`AsyncMutationBlockPruneTransform`]
+/// Turns the pruned blocks into deletion tasks, marking the blocks that
+/// [`FullDeletionMatcher`] matches as whole block deletions. If no [`AsyncMutationBlockPruneTransform`]
 /// runs before it, it also prunes the blocks with the range index.
 ///
 /// Everything here is CPU bound, so this runs as a sync processor.
 pub struct MutationBlockPruneTransform {
     block_pruner: Arc<BlockPruner>,
-    inverse_range_index: Option<RangeIndex>,
+    full_deletion_matcher: FullDeletionMatcher,
     schema: TableSchemaRef,
     stats: Arc<MutationPruneStats>,
 }
@@ -246,7 +240,7 @@ impl MutationBlockPruneTransform {
         input: Arc<InputPort>,
         output: Arc<OutputPort>,
         block_pruner: Arc<BlockPruner>,
-        inverse_range_index: Option<RangeIndex>,
+        full_deletion_matcher: FullDeletionMatcher,
         schema: TableSchemaRef,
         stats: Arc<MutationPruneStats>,
     ) -> Result<ProcessorPtr> {
@@ -255,7 +249,7 @@ impl MutationBlockPruneTransform {
             output,
             MutationBlockPruneTransform {
                 block_pruner,
-                inverse_range_index,
+                full_deletion_matcher,
                 schema,
                 stats,
             },
@@ -269,10 +263,9 @@ impl MutationBlockPruneTransform {
 
         let mut parts = Vec::with_capacity(block_metas.len());
         for (index, block_meta) in block_metas {
-            let whole_block_mutation = self.inverse_range_index.as_ref().is_some_and(|index| {
-                let range_input = RangeIndexInput::from_block_meta(block_meta.as_ref(), None, None);
-                !index.should_keep(&range_input, None)
-            });
+            let whole_block_mutation = self
+                .full_deletion_matcher
+                .matches_block(&index, &block_meta);
             if whole_block_mutation {
                 self.stats
                     .num_whole_block_mutation

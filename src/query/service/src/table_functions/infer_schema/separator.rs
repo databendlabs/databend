@@ -225,7 +225,9 @@ impl AccumulatingTransform for InferSchemaSeparator {
                         Some(err) => InferError::Arrow(err),
                         None => InferError::Incomplete,
                     })
-                    .and_then(|schema| TableSchema::try_from(&schema).map_err(InferError::Error))
+                    .and_then(|schema| {
+                        TableSchema::from_foreign_arrow(&schema).map_err(InferError::Error)
+                    })
                     .map(InferResult::Table)
             }
             FileFormatParams::Text(params) => {
@@ -234,7 +236,9 @@ impl AccumulatingTransform for InferSchemaSeparator {
                         Some(err) => InferError::Arrow(err),
                         None => InferError::Incomplete,
                     })
-                    .and_then(|schema| TableSchema::try_from(&schema).map_err(InferError::Error))
+                    .and_then(|schema| {
+                        TableSchema::from_foreign_arrow(&schema).map_err(InferError::Error)
+                    })
                     .map(InferResult::Table)
             }
             FileFormatParams::NdJson(_) => {

@@ -50,7 +50,6 @@ use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::StreamColumn;
 use databend_common_catalog::query_kind::QueryKind;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReport;
@@ -72,13 +71,14 @@ use databend_common_expression::BLOCK_NAME_COLUMN_ID;
 use databend_common_expression::CHANGE_ROW_ID_COLUMN_ID;
 use databend_common_expression::ColumnId;
 use databend_common_expression::ComputedExpr;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::ORIGIN_BLOCK_ID_COL_NAME;
 use databend_common_expression::ORIGIN_BLOCK_ROW_NUM_COL_NAME;
 use databend_common_expression::ORIGIN_VERSION_COL_NAME;
 use databend_common_expression::QuerySpecificValues;
 use databend_common_expression::ROW_ID_COLUMN_ID;
+use databend_common_expression::SEGMENT_NAME_COLUMN_ID;
+use databend_common_expression::SNAPSHOT_NAME_COLUMN_ID;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
@@ -392,13 +392,18 @@ impl Table for FakeTable {
         }
     }
 
-    // for test MERGE INTO, DELETE with `_block_name`, and Fuse search/vector internal columns
+    // for test MERGE INTO, DELETE with `_block_name`, `_segment_name` or `_snapshot_name`,
+    // and Fuse search/vector internal columns
     fn supported_internal_column(&self, column_id: ColumnId) -> bool {
-        column_id == ROW_ID_COLUMN_ID
-            || column_id == BLOCK_NAME_COLUMN_ID
-            || (self.support_index()
-                && column_id >= VECTOR_SCORE_COLUMN_ID
-                && column_id != CHANGE_ROW_ID_COLUMN_ID)
+        matches!(
+            column_id,
+            ROW_ID_COLUMN_ID
+                | BLOCK_NAME_COLUMN_ID
+                | SEGMENT_NAME_COLUMN_ID
+                | SNAPSHOT_NAME_COLUMN_ID
+        ) || (self.support_index()
+            && column_id >= VECTOR_SCORE_COLUMN_ID
+            && column_id != CHANGE_ROW_ID_COLUMN_ID)
     }
 
     fn support_index(&self) -> bool {
@@ -2167,21 +2172,6 @@ impl TableContextRuntimeFilter for LiteTableContext {
     }
 
     fn get_runtime_filters(&self, _id: usize) -> Vec<RuntimeFilterEntry> {
-        vec![]
-    }
-
-    fn get_bloom_runtime_filter_with_id(
-        &self,
-        _id: usize,
-    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
-        vec![]
-    }
-
-    fn get_inlist_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        vec![]
-    }
-
-    fn get_min_max_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
         vec![]
     }
 

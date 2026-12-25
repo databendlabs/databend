@@ -505,7 +505,7 @@ fn collect_equality_delete_rows(
                     ))
                 }
             })?;
-        let delete_field = TableField::try_from(schema.field(field_idx))?;
+        let delete_field = TableField::from_foreign_arrow(schema.field(field_idx))?;
         let (field_index, table_field) = table_schema
             .column_with_name(delete_field.name())
             .ok_or_else(|| {
@@ -514,7 +514,8 @@ fn collect_equality_delete_rows(
         related_columns.push(field_index);
 
         let value_type = DataType::from(delete_field.data_type());
-        let values = Column::from_arrow_rs(record_batch.column(field_idx).clone(), &value_type)?;
+        let values =
+            Column::from_foreign_arrow(record_batch.column(field_idx).clone(), &value_type)?;
         let column_name = table_field.name().to_string();
         let column_expr = Expr::ColumnRef(ColumnRef {
             span: None,

@@ -99,3 +99,21 @@ fn from_arrow() {
     let back = NullBuffer::from(bitmap);
     assert_eq!(nulls, back);
 }
+
+#[test]
+fn append_after_into_mut_and_make_mut_of_prefix() {
+    // A prefix of a longer bitmap keeps the whole buffer; appends must land right after it.
+    let prefix = || Bitmap::new_zeroed(64).sliced(0, 10);
+
+    let mut owned = prefix().into_mut().right().unwrap();
+    owned.push(true);
+    owned.extend_constant(20, true);
+    assert_eq!(owned.len(), 31);
+    assert!((10..31).all(|i| owned.get(i)));
+
+    let shared = prefix();
+    let mut copied = shared.clone().make_mut();
+    copied.push(true);
+    assert!(copied.get(10));
+    assert_eq!(shared.len(), 10);
+}

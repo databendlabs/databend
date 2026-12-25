@@ -24,9 +24,12 @@
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
+use databend_common_ast::Span;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::Identifier;
+use databend_common_expression::Scalar;
+use databend_common_expression::types::NumberScalar;
 use smallvec::SmallVec;
 
 use super::CoreExpr;
@@ -140,6 +143,17 @@ impl<'a> CoreExprArena<'a> {
                     },
                 ..
             } => Some(ident),
+            _ => None,
+        }
+    }
+
+    /// The span and value of the node if it is an unsigned integer literal.
+    pub(crate) fn position_literal(&self, id: CoreExprId) -> Option<(Span, u64)> {
+        match self.get(id) {
+            CoreExpr::Literal {
+                span,
+                value: Scalar::Number(NumberScalar::UInt64(value)),
+            } => Some((*span, *value)),
             _ => None,
         }
     }

@@ -56,6 +56,7 @@ use crate::io::VirtualColumnLayoutPolicy;
 use crate::operations::column_parquet_metas;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
+use crate::table_functions::authorization::check_raw_table_access;
 use crate::table_functions::fuse_virtual_column_parquet_meta::build_source_column_name_map;
 use crate::table_functions::fuse_virtual_column_parquet_meta::virtual_column_file_variants;
 use crate::table_functions::string_literal;
@@ -151,7 +152,15 @@ impl SimpleArgFunc for FuseVirtualColumnBuild {
                 "fuse_virtual_column_build is not supported on shared tables",
             ));
         }
+        check_raw_table_access(
+            ctx.as_ref(),
+            CATALOG_DEFAULT,
+            &args.database_name,
+            table.as_ref(),
+        )
+        .await?;
         let table = FuseTable::try_from_table(table.as_ref())?;
+        validate_table_location_prefix(table.meta_location_generator().prefix(), &args.location)?;
         let (source_schema, projection) = variant_projection(table)?;
         let policy = args.max_direct_columns.map_or_else(
             || table.virtual_column_layout_policy(),
@@ -207,6 +216,10 @@ async fn build_segment_virtual_columns(
     let mut path_counts =
         std::collections::HashMap::<u32, std::collections::HashMap<String, u64>>::new();
     for block_meta in &segment.blocks {
+        validate_table_location_prefix(
+            table.meta_location_generator().prefix(),
+            &block_meta.location.0,
+        )?;
         crate::operations::ensure_legacy_block(block_meta, "fuse_virtual_column_build")?;
         let block = block_reader
             .read_by_meta(&settings, block_meta, &storage_format)
@@ -367,4 +380,78 @@ async fn read_block_location(
         block_size: 0,
     };
     reader.deserialize_chunks_with_meta(&meta, &table.storage_format, data)
+}
+
+fn validate_storage_location_path(location: &str) -> Result<()> {
+    if location.is_empty()
+        || location.starts_with('/')
+        || location.contains('\\')
+        || location.contains('\0')
+        || location
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(ErrorCode::BadArguments(format!(
+            "invalid storage location path: {location}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_table_location_prefix(table_prefix: &str, location: &str) -> Result<()> {
+    let normalized_prefix = table_prefix.trim_matches('/');
+    if normalized_prefix.is_empty() {
+        return Err(ErrorCode::BadArguments(
+            "table storage prefix must not be empty",
+        ));
+    }
+    validate_storage_location_path(location)?;
+    let required_prefix = format!("{normalized_prefix}/");
+    if !location.starts_with(&required_prefix) {
+        return Err(ErrorCode::PermissionDenied(format!(
+            "location `{location}` is outside target table storage prefix `{normalized_prefix}`"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fuse_virtual_column_build_rejects_path_traversal() {
+        for bad_location in [
+            "1/100/../200/_b/block.parquet",
+            "../other/_b/block.parquet",
+            "/1/100/_b/block.parquet",
+            "1/100//_b/block.parquet",
+            r"1/100\_b\block.parquet",
+        ] {
+            assert!(
+                validate_table_location_prefix("1/100", bad_location).is_err(),
+                "expected traversal/malformed location `{bad_location}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_table_location_prefix() {
+        assert!(validate_table_location_prefix("1/100", "1/100/_b/block.parquet").is_ok());
+        assert!(validate_table_location_prefix("/1/100/", "1/100/_sg/segment.mpk").is_ok());
+
+        for disallowed in [
+            "1/200/_b/block.parquet",
+            "1/1000/_b/block.parquet",
+            "1/100/../200/_b/block.parquet",
+            "/1/100/_b/block.parquet",
+            "other_tenant/1/100/_b/block.parquet",
+        ] {
+            assert!(
+                validate_table_location_prefix("1/100", disallowed).is_err(),
+                "expected foreign or traversal location `{disallowed}` to be rejected"
+            );
+        }
+        assert!(validate_table_location_prefix("", "_b/block.parquet").is_err());
+    }
 }

@@ -189,10 +189,6 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashTable<K, UNIQUE> {
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn insert(&self, key: K, entry_ptr: *mut RawEntry<K>) {
-        unsafe { self.insert_hashed(key.hash(), entry_ptr) };
-    }
-
     pub(crate) fn bucket_prefetcher<I: Iterator<Item = u64>>(
         &self,
         ahead: I,
@@ -402,61 +398,6 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashtableLike
             ptr = raw_entry.next;
         }
         false
-    }
-
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    fn next_probe(
-        &self,
-        key: &Self::Key,
-        mut ptr: u64,
-        vec_ptr: *mut RowPtr,
-        mut occupied: usize,
-        capacity: usize,
-    ) -> (usize, u64) {
-        let origin = occupied;
-        loop {
-            if ptr == 0 || occupied >= capacity {
-                break;
-            }
-            let raw_entry = unsafe { &*(ptr as *mut RawEntry<K>) };
-            if key == &raw_entry.key {
-                // # Safety
-                // occupied is less than the capacity of vec_ptr.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        &raw_entry.row_ptr as *const RowPtr,
-                        vec_ptr.add(occupied),
-                        1,
-                    )
-                };
-                occupied += 1;
-
-                if UNIQUE {
-                    ptr = 0;
-                    break;
-                }
-            }
-            ptr = raw_entry.next;
-        }
-        if occupied > origin {
-            (occupied - origin, ptr)
-        } else {
-            (0, 0)
-        }
-    }
-
-    fn next_matched_ptr(&self, key: &Self::Key, mut ptr: u64) -> u64 {
-        loop {
-            if ptr == 0 {
-                break;
-            }
-            let raw_entry = unsafe { &*(ptr as *mut RawEntry<K>) };
-            if key == &raw_entry.key {
-                return ptr;
-            }
-            ptr = raw_entry.next;
-        }
-        0
     }
 }
 

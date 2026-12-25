@@ -464,14 +464,6 @@ impl Settings {
         Ok(self.try_get_u64("materialized_cte_spilling_memory_ratio")? as usize)
     }
 
-    pub fn get_join_spilling_partition_bits(&self) -> Result<usize> {
-        Ok(self.try_get_u64("join_spilling_partition_bits")? as usize)
-    }
-
-    pub fn get_join_spilling_buffer_threshold_per_proc(&self) -> Result<usize> {
-        Ok(self.try_get_u64("join_spilling_buffer_threshold_per_proc_mb")? as usize)
-    }
-
     pub fn get_spill_writer_memory_pool_size_mb(&self) -> Result<usize> {
         Ok(self.try_get_u64("spill_writer_memory_pool_size_mb")? as usize)
     }
@@ -1311,10 +1303,6 @@ impl Settings {
 
     pub fn get_queries_queue_retry_timeout(&self) -> Result<u64> {
         self.try_get_u64("queries_queue_retry_timeout")
-    }
-
-    pub fn get_enable_experimental_new_join(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_experimental_new_join")? == 1)
     }
 
     pub fn get_s3_storage_class(&self) -> Result<S3StorageClass> {
