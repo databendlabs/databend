@@ -4,6 +4,8 @@
 # expansion and both UNION rewrites.
 # run-with-settings: grouping_sets_to_union=1
 # run-with-settings: grouping_sets_to_union=1,enable_cascading_grouping_sets=1
+#
+# Checklist `correlated`, see README.md.
 
 statement ok
 CREATE OR REPLACE DATABASE grouping_sets_correlated
@@ -235,6 +237,8 @@ SELECT a, (SELECT max(x) FROM (SELECT t.b + 1 AS x GROUP BY ROLLUP(x)) d) FROM (
 
 statement error (?s)1065.*column "b" must appear in the GROUP BY clause
 SELECT a, (SELECT max(x) FROM (SELECT t.b + 1 AS x WHERE x > 0 GROUP BY ROLLUP(1)) d) FROM (SELECT a, a * 10 AS b FROM t) t GROUP BY ROLLUP(a)
+
+## Cleanup
 
 statement ok
 USE default

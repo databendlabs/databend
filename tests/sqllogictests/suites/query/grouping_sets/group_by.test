@@ -1,0 +1,453 @@
+# Checklist `group_by`: how GROUP BY writes keys and which keys it makes. See
+# README.md.
+
+statement ok
+CREATE OR REPLACE DATABASE grouping_sets_group_by
+
+statement ok
+USE grouping_sets_group_by
+
+statement ok
+CREATE TABLE t(a INT NOT NULL)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+CREATE TABLE ab(a INT NOT NULL, b INT NOT NULL)
+
+statement ok
+INSERT INTO ab VALUES (1, 3), (1, 4), (2, 5)
+
+## Naming a key
+
+# A column, a qualified column and an alias of the key all read the key
+# output, so predicates on it are not folded as if it were NOT NULL.
+query IIIII rowsort
+SELECT t.a AS k, coalesce(k, 100), coalesce(t.a, 100), if(k IS NULL, 100, k), if(t.a IS NOT NULL, t.a, 100)
+FROM t GROUP BY ROLLUP(k)
+----
+1 1 1 1 1
+2 2 2 2 2
+NULL 100 100 100 100
+
+# An alias names its item case-insensitively, like a column.
+query I rowsort
+SELECT a + 1 AS K FROM t GROUP BY ROLLUP(k)
+----
+2
+3
+NULL
+
+# An alias of several items with the same expression names all of them, and
+# each reads the key.
+query III rowsort
+SELECT a + 1 AS x, a + 1 AS x, count(*) FROM t GROUP BY ROLLUP(x)
+----
+2 2 1
+3 3 1
+NULL NULL 2
+
+# Positions name SELECT items; `a + 1` depends on the key `a`.
+query III rowsort
+SELECT a, a + 1 AS k, sum(b) FROM (VALUES (1, 3), (1, 4), (2, 5)) t(a, b) GROUP BY 1, 2
+----
+1 2 7
+2 3 5
+
+# A position names a SELECT item, which is the key, and expressions over it
+# read the key output.
+query II rowsort
+SELECT coalesce(a, 100) AS k, grouping(k) FROM t GROUP BY ROLLUP(1)
+----
+1 0
+2 0
+NULL 1
+
+query IIIII rowsort
+SELECT a + 1 AS k, grouping(k), sum(a), coalesce(k, 100), coalesce(k + 1, 100)
+FROM t GROUP BY ROLLUP(1)
+----
+2 0 1 2 3
+3 0 2 3 4
+NULL 1 3 100 100
+
+query II rowsort
+SELECT a, a + 1 FROM t GROUP BY GROUPING SETS ((1), (2))
+----
+1 NULL
+2 NULL
+NULL 2
+NULL 3
+
+# A column expanded from `*` is the key that is the column.
+query I rowsort
+SELECT * FROM t GROUP BY ROLLUP(a)
+----
+1
+2
+NULL
+
+query II rowsort
+SELECT *, coalesce(a, 100) FROM t GROUP BY ROLLUP(1)
+----
+1 1
+2 2
+NULL 100
+
+# The same for an ordinary key that GROUP BY names by position.
+query II rowsort
+SELECT * FROM ab GROUP BY 1, 2
+----
+1 3
+1 4
+2 5
+
+# It is no key written otherwise, as an explicit `a` is not.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT * FROM t GROUP BY ROLLUP(to_int32(a))
+
+# Every column that `*` expands to must be a key.
+statement error (?s)1065.*column "b" must appear in the GROUP BY clause
+SELECT * FROM ab GROUP BY a
+
+# The column of the other side of a join is another column, however the
+# join condition relates them.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT y.a FROM t x JOIN t y ON x.a = y.a GROUP BY ROLLUP(x.a)
+
+# The alias of an item that is a key reads the key, whether GROUP BY names the
+# item or writes the key out.
+query II rowsort
+SELECT a + 1 AS k, coalesce(k, 0) + coalesce(a, 0) * 10 FROM t GROUP BY GROUPING SETS ((a), (k))
+----
+2 2
+3 3
+NULL 10
+NULL 20
+
+query II rowsort
+SELECT a + 1 AS k, coalesce(k, 100) FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+2 2
+3 3
+NULL 100
+NULL 100
+
+query III rowsort
+SELECT a, a + 1 AS b, coalesce(b, 100) FROM t GROUP BY a, ROLLUP(a + 1)
+----
+1 2 2
+1 NULL 100
+2 3 3
+2 NULL 100
+
+# The alias of an item that is an ordinary key reads the key, also beside
+# a window over an aggregate.
+query II rowsort
+SELECT a % 2 AS k, row_number() OVER (ORDER BY sum(b)) FROM (VALUES (1, 3), (1, 4), (2, 5)) t(a, b) GROUP BY k
+----
+0 1
+1 2
+
+query II rowsort
+SELECT a % 2 AS k, row_number() OVER (PARTITION BY k ORDER BY sum(b)) FROM ab GROUP BY k
+----
+0 1
+1 1
+
+## Keys written over aliases
+
+# The key is the same whether it or the item is written over the alias or
+# over its expression.
+query II rowsort
+SELECT a AS k, a + 1 AS j FROM t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+1 NULL
+2 NULL
+NULL 2
+NULL 3
+
+query II rowsort
+SELECT a AS k, k + 1 AS j FROM t GROUP BY GROUPING SETS ((k), (k + 1))
+----
+1 NULL
+2 NULL
+NULL 2
+NULL 3
+
+query II rowsort
+SELECT a AS k, a + 1 AS j FROM t GROUP BY GROUPING SETS ((k), (k + 1))
+----
+1 NULL
+2 NULL
+NULL 2
+NULL 3
+
+# A key may refer to an alias, by GROUP BY or through the item that GROUP BY
+# names, which stands for the expression of its item.
+query III rowsort
+SELECT a + 1 AS x, x * 2 AS y, count(*) FROM (VALUES (1), (2)) t(a) GROUP BY x, y
+----
+2 4 1
+3 6 1
+
+query III rowsort
+SELECT a + 1 AS x, x * 2 AS j, count(*) FROM t GROUP BY ROLLUP(x, x * 2)
+----
+2 4 1
+2 NULL 1
+3 6 1
+3 NULL 1
+NULL NULL 2
+
+query III rowsort
+SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t GROUP BY ROLLUP(x, y)
+----
+2 4 1
+2 NULL 1
+3 6 1
+3 NULL 1
+NULL NULL 2
+
+query III rowsort
+SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t GROUP BY ROLLUP(1, 2)
+----
+2 4 1
+2 NULL 1
+3 6 1
+3 NULL 1
+NULL NULL 2
+
+query III rowsort
+SELECT 10 AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
+----
+10 11 1
+10 12 1
+10 NULL 2
+
+# Whether the item is written over the alias or over its expression.
+query III rowsort
+SELECT a + 1 AS x, (a + 1) * 2 AS y, count(*) FROM t GROUP BY ROLLUP(x, y)
+----
+2 4 1
+2 NULL 1
+3 6 1
+3 NULL 1
+NULL NULL 2
+
+query III rowsort
+SELECT a + 1 AS x, (a + 1) * 2 AS j, count(*) FROM t GROUP BY ROLLUP(x, (a + 1) * 2)
+----
+2 4 1
+2 NULL 1
+3 6 1
+3 NULL 1
+NULL NULL 2
+
+query III rowsort
+SELECT 10 AS x, a + 10 AS y, count(*) FROM t GROUP BY ROLLUP(y)
+----
+10 11 1
+10 12 1
+10 NULL 2
+
+# In GROUP BY and the SELECT list a name is a column first, so `a` in the item
+# `a * 10` is the column, not the alias of the item `a`.
+query III rowsort
+SELECT a, a * 10 AS u, count(*) FROM t GROUP BY ROLLUP(a, u)
+----
+1 10 1
+1 NULL 1
+2 20 1
+2 NULL 1
+NULL NULL 2
+
+# The item of the alias is no key unless it is one itself.
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a AS k, count(*) FROM t GROUP BY ROLLUP(k + 1)
+
+statement error (?s)1065.*column "a" must appear in the GROUP BY clause
+SELECT a + 1 AS x, x * 2 AS y, count(*) FROM t WHERE y > 0 GROUP BY ROLLUP(y)
+
+## Names in GROUP BY
+
+# `a` in GROUP BY is the column, not the alias of the aggregate item.
+query II rowsort
+SELECT sum(a) AS a, count(*) FROM t GROUP BY ROLLUP(a)
+----
+1 1
+2 1
+3 2
+
+# An alias of several items with different expressions is ambiguous, also
+# inside a key.
+statement error (?s)1065.*column x reference or alias is ambiguous
+SELECT a AS x, a + 1 AS x, count(*) FROM t GROUP BY ROLLUP(x + 1)
+
+# `b` is the input column, not the alias of the aggregate item.
+query II rowsort
+SELECT sum(a) AS b, b FROM ab GROUP BY ALL
+----
+1 3
+1 4
+2 5
+
+# A name is an input column as name resolution finds it: with quoted
+# identifiers case sensitive, `"a"` is the alias of the aggregate, not the
+# column `"A"`, and otherwise the column.
+query II
+SETTINGS (sql_dialect = 'PostgreSQL', quoted_ident_case_sensitive = 1) SELECT sum("A") AS "a", "a" + 1 FROM (VALUES (1), (2)) t("A") GROUP BY ALL
+----
+3 4
+
+query II rowsort
+SETTINGS (sql_dialect = 'PostgreSQL', quoted_ident_case_sensitive = 0) SELECT sum("A") AS "a", "a" + 1 FROM (VALUES (1), (2)) t("A") GROUP BY ALL
+----
+1 2
+2 3
+
+# A name is a column of its query block, then a SELECT alias of it, and only
+# then a column of an enclosing block. `k` is the alias of `x % 2`, which
+# makes the groups {1, 3} and {2}, not the outer `o.k`, which would make one.
+statement ok
+CREATE TABLE names_inner(x INT NOT NULL)
+
+statement ok
+INSERT INTO names_inner VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE names_outer(k INT NOT NULL)
+
+statement ok
+INSERT INTO names_outer VALUES (100)
+
+query I
+SELECT (SELECT max(c) FROM (SELECT x % 2 AS k, count(*) AS c FROM names_inner GROUP BY k) d) FROM names_outer o
+----
+2
+
+# GROUP BY ALL resolves `k` the same way: it is the alias of the aggregate,
+# so `k + 1` is not a key, and not the outer `o.k` plus one.
+query I
+SELECT (SELECT max(v) FROM (SELECT sum(x) AS k, k + 1 AS v FROM names_inner GROUP BY ALL) d) FROM names_outer o
+----
+7
+
+# Without an alias of that name, `k` is the outer column.
+query I
+SELECT (SELECT max(v) FROM (SELECT k + x AS v FROM names_inner) d) FROM names_outer o
+----
+103
+
+statement ok
+DROP TABLE names_inner
+
+statement ok
+DROP TABLE names_outer
+
+## GROUP BY ALL
+
+# The keys are the items without aggregates, over aliases of earlier items.
+query IIII rowsort
+SELECT a + 1 AS k, k + 1, sum(b) AS s, s + 1 FROM (VALUES (1, 3), (1, 4), (2, 5)) t(a, b) GROUP BY ALL
+----
+2 3 7 8
+3 4 5 6
+
+# An aggregate in the window of a window function makes its item no key,
+# whether the window is written in place or named.
+query II
+SELECT a, row_number() OVER (ORDER BY sum(b)) FROM (VALUES (1, 10), (1, 20), (2, 5)) t(a, b) GROUP BY ALL ORDER BY a
+----
+1 2
+2 1
+
+query II
+SELECT a, row_number() OVER w FROM (VALUES (1, 10), (1, 20), (2, 5)) t(a, b) GROUP BY ALL WINDOW w AS (ORDER BY sum(b)) ORDER BY a
+----
+1 2
+2 1
+
+# A window function without an aggregate is a key, which cannot be.
+statement error (?s)1065.*GROUP BY items can't contain aggregate functions or window functions
+SELECT a, row_number() OVER w FROM (VALUES (1, 10), (1, 20), (2, 5)) t(a, b) GROUP BY ALL WINDOW w AS (ORDER BY a)
+
+# A name in a lambda body is a parameter or a column, never an alias, so `x`
+# is the parameter and the lambda item is a key.
+query IT rowsort
+SELECT sum(a) AS x, array_transform([a], x -> x + 1) FROM (VALUES (1), (2)) t(a) GROUP BY ALL
+----
+1 [2]
+2 [3]
+
+# `*` expands to the keys.
+query III rowsort
+SELECT *, count(*) FROM ab GROUP BY ALL
+----
+1 3 1
+1 4 1
+2 5 1
+
+## Keys computed from other keys
+
+# An ordinary key computed from other keys is dropped from the group items
+# and computed after the aggregate, unless it reads them only once folded:
+# then the nodes written as it could not read them, and it keeps its group
+# item.
+query II rowsort
+SELECT a + 2, (a + (1 + 1)) * 3 FROM ab GROUP BY a + 2, (a + (1 + 1)) * 3
+----
+3 9
+4 12
+
+query I rowsort
+SELECT (a + (1 + 1)) * 3 FROM ab GROUP BY (a + (1 + 1)) * 3, a + 2
+----
+12
+9
+
+# A key named by alias whose item folds to an expression over another key,
+# but is not written over it, keeps its own group item, by alias or by
+# position.
+query II rowsort
+SELECT a + 2 AS x, (a + (1 + 1)) * 3 AS y FROM ab GROUP BY x, y
+----
+3 9
+4 12
+
+query II rowsort
+SELECT a + 2 AS x, (a + (1 + 1)) * 3 AS y FROM ab GROUP BY 1, 2
+----
+3 9
+4 12
+
+# A key written over other keys is computed from them, also through an
+# alias.
+query I rowsort
+SELECT (a + 2) * 3 FROM ab GROUP BY a + 2, (a + 2) * 3
+----
+12
+9
+
+# An item written over the alias of another key is computed from that key.
+query II rowsort
+SELECT a + 2 AS x, x * 3 AS y FROM ab GROUP BY x, y
+----
+3 9
+4 12
+
+## Keys hold no aggregate
+
+# A set-returning function in a key is evaluated before the aggregate, so it
+# cannot hold one.
+statement error (?s)1065.*set-returning functions evaluated before the aggregate can't contain aggregate functions
+SELECT unnest([sum(a)]) AS s FROM ab GROUP BY s
+
+## Cleanup
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE grouping_sets_group_by

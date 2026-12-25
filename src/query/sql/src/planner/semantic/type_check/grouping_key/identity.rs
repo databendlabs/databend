@@ -119,7 +119,7 @@ enum NodeTag {
 }
 
 impl NodeTag {
-    /// The keys of grouping sets reject these nodes, see `key_binding.test`.
+    /// The keys of grouping sets reject these nodes, see `key_domain.test`.
     fn is_ordinary_only(&self) -> bool {
         matches!(
             self,
