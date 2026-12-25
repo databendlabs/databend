@@ -316,10 +316,6 @@ pub struct AggregateInfo {
 
     /// Information of grouping sets
     grouping_sets: Option<GroupingSetsInfo>,
-
-    /// SELECT items that GROUP BY refers to by position or alias.
-    /// Such an item is the key itself.
-    select_item_keys: Vec<usize>,
 }
 
 impl AggregateInfo {
@@ -343,11 +339,6 @@ impl AggregateInfo {
 
     pub fn has_group_item_index(&self, index: Symbol) -> bool {
         self.group_items.iter().any(|item| item.index == index)
-    }
-
-    /// The output binding of the key whose input expression is exactly `expr`.
-    pub fn lookup_grouping_key_output(&self, expr: &ScalarExpr) -> Option<ColumnBinding> {
-        self.grouping_key_output(*self.group_items_map.get(expr)?)
     }
 
     /// The output binding of the key at `position` in the group items.
@@ -386,11 +377,6 @@ impl AggregateInfo {
                 .grouping_sets
                 .as_ref()
                 .is_none_or(|sets| index != sets.grouping_id_column.index)
-    }
-
-    /// SELECT items that GROUP BY refers to by position or alias.
-    pub fn select_item_keys(&self) -> &[usize] {
-        &self.select_item_keys
     }
 
     /// Register `scalar` as a key unless it is one, and return its position
@@ -1579,7 +1565,7 @@ impl Binder {
                     .collect(),
                 Err((root, _)) => vec![WrittenKey::Expr(*root)],
             };
-            let (scalar, name, select_item_positions) = match positions {
+            let (scalar, name) = match positions {
                 Ok((span, positions)) => {
                     let scalar = self.resolve_select_item_key(
                         bind_context,
@@ -1588,7 +1574,7 @@ impl Binder {
                         &positions,
                     )?;
                     let alias = select_items.exprs().alias(positions[0]).to_string();
-                    (scalar, alias, positions)
+                    (scalar, alias)
                 }
                 Err((root, name)) => {
                     let (mut scalar, _) = {
@@ -1606,16 +1592,11 @@ impl Binder {
                     let mut analyzer =
                         SetReturningAnalyzer::new(bind_context, self.metadata.clone());
                     analyzer.visit(&mut scalar)?;
-                    (scalar, name.clone(), vec![])
+                    (scalar, name.clone())
                 }
             };
 
             let agg_info = &mut bind_context.aggregate_info;
-            for position in select_item_positions {
-                if !agg_info.select_item_keys.contains(&position) {
-                    agg_info.select_item_keys.push(position);
-                }
-            }
             let key =
                 agg_info.register_group_item(&self.metadata, scalar, name, collect_grouping_sets);
             let Some(build) = grouping_sets.as_deref_mut() else {
