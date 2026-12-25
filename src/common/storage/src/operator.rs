@@ -409,7 +409,14 @@ fn init_azblob_operator(
     cfg: &StorageAzblobConfig,
     endpoint_policy_scope: EndpointPolicyScope,
 ) -> Result<impl Builder> {
-    let ambient_only = cfg.account_key.is_empty() && external_credential_chain_enabled();
+    // OpenDAL cannot turn off single Azure credential loaders, so the global
+    // limits on the credential chain disable it for external Azure storage.
+    let ambient_only = cfg.account_key.is_empty()
+        && CredentialChainConfig::try_get().is_some_and(|global| {
+            global.external_credential_chain
+                && !global.disable_config_load
+                && !global.disable_instance_profile
+        });
     if !allow_credential_chain(cfg.allow_credential_chain, endpoint_policy_scope) && !ambient_only {
         check_external_azblob_credential(cfg)?;
     }
@@ -2213,6 +2220,29 @@ mod tests {
     #[test]
     fn external_credential_chain_enables_ambient_credentials() {
         check_external_credential_chain(true);
+    }
+
+    /// The global limits on the credential chain also apply to it.
+    #[test]
+    fn external_credential_chain_follows_global_limits() {
+        use super::CredentialChainConfig;
+
+        init_test_runtime();
+        CredentialChainConfig::init(CredentialChainConfig {
+            external_credential_chain: true,
+            disable_config_load: true,
+            ..Default::default()
+        })
+        .unwrap();
+        // OpenDAL cannot limit Azure credential loaders, so the location must
+        // carry a key.
+        let no_credentials = azblob("https://account.blob.core.windows.net", "account", "");
+        assert_rejected(
+            &no_credentials,
+            EndpointPolicyScope::External,
+            "account_key",
+        );
+        assert_accepted(&gcs(""), EndpointPolicyScope::External);
     }
 
     #[test]
