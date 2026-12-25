@@ -6,6 +6,8 @@
 # scripts/ci/deploy/config. Every test job starts it through `setup_test`,
 # and some jobs call it again for versioning or test data, so each step is
 # safe to repeat.
+#
+# TEMPORARY: this line only makes dev.yml run the Linux test jobs; revert before merge.
 
 set -ex
 
