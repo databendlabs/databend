@@ -497,7 +497,15 @@ fn init_gcs_operator(
         builder = builder.credential(&cfg.credential);
     } else if cfg.credential.is_empty() && external_credential_chain_enabled() {
         // `storage.external_credential_chain`: no credential in the location,
-        // so the node's default credentials are used.
+        // so the node's default credentials are used, within the global limits.
+        if let Some(global) = CredentialChainConfig::try_get() {
+            if global.disable_config_load {
+                builder = builder.disable_config_load();
+            }
+            if global.disable_instance_profile {
+                builder = builder.disable_vm_metadata();
+            }
+        }
     } else {
         builder = builder.disable_config_load().disable_vm_metadata();
         if cfg.credential.is_empty() {
