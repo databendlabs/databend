@@ -17,7 +17,7 @@ runs:
     - uses: actions/setup-java@v5
       if: ${{ inputs.nox_session == 'java_client' }}
       with:
-        distribution: temurin
+        distribution: "corretto"
         java-version: "17"
 
     - name: Set up Maven
