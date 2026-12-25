@@ -26,7 +26,6 @@ use crate::binder::aggregate::AggregateRewriter;
 use crate::binder::into_conjunctions;
 use crate::binder::window::WindowInputColumns;
 use crate::binder::window::WindowRewriter;
-use crate::binder::window::find_replaced_window_function;
 use crate::optimizer::ir::SExpr;
 use crate::planner::semantic::CoreExprArena;
 use crate::planner::semantic::CoreExprId;
@@ -108,11 +107,11 @@ impl<'a> QualifyChecker<'a> {
 impl VisitorMut<'_> for QualifyChecker<'_> {
     fn visit(&mut self, expr: &mut ScalarExpr) -> Result<()> {
         if let ScalarExpr::WindowFunction(window) = expr {
-            if let Some(column_binding) = find_replaced_window_function(
-                &self.bind_context.windows,
-                window,
-                &window.display_name,
-            ) {
+            if let Some(column_binding) = self
+                .bind_context
+                .windows
+                .lookup_window_column(window, &window.display_name)
+            {
                 *expr = BoundColumnRef {
                     span: None,
                     column: column_binding,

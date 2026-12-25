@@ -68,3 +68,27 @@ fn test_extract_bbox_point_z() {
     let bbox = ewkb_to_bbox(ewkb).unwrap().bbox.unwrap();
     assert_eq!(bbox, Bbox::from_corners(1.0, 2.0, 1.0, 2.0));
 }
+
+#[test]
+fn test_wkt_nesting_depth() {
+    let nested = |depth: usize| {
+        format!(
+            "{}POINT(1 1){}",
+            "GEOMETRYCOLLECTION(".repeat(depth),
+            ")".repeat(depth)
+        )
+    };
+    // The point is a level too.
+    assert!(geometry_from_str(&nested(127), None).is_ok());
+    for input in [nested(128), nested(100_000), "(".repeat(100_000)] {
+        let err = geometry_from_str(&input, None).unwrap_err();
+        assert!(err.message().contains("maximum depth of 128"), "{err}");
+        let err = geometry_from_str(&format!("SRID=4326;{input}"), None).unwrap_err();
+        assert!(err.message().contains("maximum depth of 128"), "{err}");
+    }
+    let flat = format!(
+        "GEOMETRYCOLLECTION({}POINT(1 1))",
+        "POINT(1 1),".repeat(1000)
+    );
+    assert!(geometry_from_str(&flat, None).is_ok());
+}

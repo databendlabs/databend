@@ -34,6 +34,7 @@ use crate::operations::CompactAssemblyMeta;
 use crate::operations::CompactBlockPartInfo;
 use crate::operations::CompactSourceMeta;
 use crate::operations::SerializeDataMeta;
+use crate::operations::TransformTtlFilter;
 
 pub struct CompactSource {
     ctx: Arc<dyn TableContext>,
@@ -124,6 +125,7 @@ pub struct CompactTransform {
     block_reader: Arc<BlockReader>,
     storage_format: FuseStorageFormat,
     stream_ctx: Option<StreamContext>,
+    ttl: Option<TransformTtlFilter>,
 }
 
 impl CompactTransform {
@@ -132,12 +134,14 @@ impl CompactTransform {
         block_reader: Arc<BlockReader>,
         storage_format: FuseStorageFormat,
         stream_ctx: Option<StreamContext>,
+        ttl: Option<TransformTtlFilter>,
     ) -> Self {
         Self {
             scan_progress: ctx.get_scan_progress(),
             block_reader,
             storage_format,
             stream_ctx,
+            ttl,
         }
     }
 }
@@ -179,11 +183,23 @@ impl BlockMetaTransform<CompactSourceMeta> for CompactTransform {
                     .collect::<Result<Vec<_>>>()?;
 
                 // The sources in order; the assembly puts them in layout order and cuts them.
-                let block = DataBlock::concat(&blocks)?;
+                let mut block = DataBlock::concat(&blocks)?;
+                // Not held while the TTL filter copies the surviving rows.
+                drop(blocks);
+                let mut sources = metas;
+                if let Some(ttl) = &self.ttl {
+                    let rows = block.num_rows();
+                    // Statistics do not prove every expiry (TIMESTAMP_TZ, an added column's
+                    // default), so every row may go: the task then writes nothing.
+                    block = ttl.filter(block)?;
+                    if block.num_rows() < rows {
+                        sources.clear();
+                    }
+                }
                 let meta = Box::new(CompactAssemblyMeta {
                     outputs,
                     virtual_column_layout,
-                    sources: metas,
+                    sources,
                 });
                 Ok(vec![block.add_meta(Some(meta))?])
             }

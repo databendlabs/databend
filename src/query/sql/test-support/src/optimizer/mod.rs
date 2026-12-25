@@ -636,6 +636,7 @@ impl StatsApplier<'_> {
                                 &column.data_type(),
                             ),
                             sum: None,
+                            null_count_lower_bound: false,
                         }),
                     );
                 }

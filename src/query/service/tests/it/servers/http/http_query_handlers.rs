@@ -35,8 +35,11 @@ use databend_common_config::UserAuthConfig;
 use databend_common_config::UserConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::PasswordHashMethod;
 use databend_common_meta_app::principal::StageInfo;
+use databend_common_meta_app::principal::UserInfo;
+use databend_common_meta_app::schema::CreateOption;
 use databend_common_storages_basic::gen_result_cache_meta_key;
 use databend_common_storages_basic::gen_result_cache_prefix;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
@@ -1339,7 +1342,7 @@ async fn test_catalog_apis() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_user_apis() -> anyhow::Result<()> {
-    let _fixture = TestFixture::setup().await?;
+    let fixture = TestFixture::setup().await?;
     let ep = create_endpoint()?;
 
     let req = CreateUserRequest {
@@ -1370,6 +1373,251 @@ async fn test_user_apis() -> anyhow::Result<()> {
     assert_eq!(body.users[0].hostname, "%");
     assert_eq!(body.users[0].auth_type, "double_sha1_password");
     assert_eq!(body.users[0].disabled, false);
+
+    // Like `system.users`, the list is limited to the caller unless it
+    // holds a global GRANT privilege.
+    let req = CreateUserRequest {
+        name: "plain_user".to_string(),
+        hostname: Some("%".to_string()),
+        auth_type: Some("double_sha1_password".to_string()),
+        auth_string: Some("plain_password".to_string()),
+        default_role: None,
+        default_warehouse: None,
+        roles: None,
+        grant_all: None,
+    };
+    let response = post_uri(
+        &ep,
+        "/v1/users",
+        &serde_json::to_value(req).unwrap(),
+        HeaderMap::default(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // A user with the same name on another host is a different user. SQL can
+    // not create one any more, but meta may still hold legacy hostnames.
+    UserApiProvider::instance()
+        .create_user(
+            &fixture.default_tenant(),
+            UserInfo::new("plain_user", "other-host", AuthInfo::None),
+            &CreateOption::Create,
+        )
+        .await?;
+
+    for (user, password, visible) in [
+        ("plain_user", "plain_password", "plain_user"),
+        (
+            "test_user",
+            "test_password",
+            "plain_user,plain_user,test_user",
+        ),
+    ] {
+        let response = ep
+            .call(
+                Request::builder()
+                    .uri("/v1/users".parse().unwrap())
+                    .method(Method::GET)
+                    .typed_header(headers::Authorization::basic(user, password))
+                    .finish(),
+            )
+            .await
+            .unwrap_or_else(|err| err.into_response());
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().into_string().await.unwrap();
+        let body: ListUsersResponse = serde_json::from_str(&body).unwrap();
+        let mut names: Vec<_> = body.users.iter().map(|user| user.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names.join(","), visible, "as {user}");
+    }
+    Ok(())
+}
+
+async fn post_create_user(
+    ep: &EndpointType,
+    req: &CreateUserRequest,
+    auth: impl Header,
+) -> Result<StatusCode> {
+    let response = ep
+        .call(
+            Request::builder()
+                .uri("/v1/users".parse().unwrap())
+                .method(Method::POST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .typed_header(auth)
+                .body(serde_json::to_vec(req)?),
+        )
+        .await
+        .unwrap_or_else(|err| err.into_response());
+    Ok(response.status())
+}
+
+// POST /v1/users must check the session like `CREATE USER` does, not only the roles granted
+// to the authenticated user.
+#[tokio::test(flavor = "current_thread")]
+async fn test_create_user_api_checks_session() -> anyhow::Result<()> {
+    let kid = "test_kid";
+    let key_pair = RS256KeyPair::generate(2048)?.with_key_id(kid);
+    let rsa_components = key_pair.public_key().to_components();
+    let e = general_purpose::URL_SAFE_NO_PAD.encode(rsa_components.e);
+    let n = general_purpose::URL_SAFE_NO_PAD.encode(rsa_components.n);
+    let j =
+        serde_json::json!({"keys": [ {"kty": "RSA", "kid": kid, "e": e, "n": n, } ] }).to_string();
+
+    let server = MockServer::start().await;
+    let json_path = "/jwks.json";
+    let template = ResponseTemplate::new(200).set_body_raw(j, "application/json");
+    Mock::given(method("GET"))
+        .and(path(json_path))
+        .respond_with(template)
+        .expect(1..)
+        .mount(&server)
+        .await;
+
+    let config = ConfigBuilder::create()
+        .jwt_key_file(format!("http://{}{}", server.address(), json_path))
+        .build();
+    let _fixture = TestFixture::setup_with_config(&config).await?;
+
+    let ep = create_endpoint()?;
+
+    // jwt_admin is granted account_admin. The cases that need no JWT are in
+    // tests/suites/0_stateless/18_rbac/18_0036_http_users_api.sh.
+    for sql in [
+        "create role reporting",
+        "create user jwt_admin identified with jwt",
+        "grant role account_admin to user jwt_admin",
+        "grant role reporting to user jwt_admin",
+    ] {
+        let (status, result) = post_sql_to_endpoint(&ep, sql, 1).await?;
+        assert_eq!(status, StatusCode::OK, "{sql}: {result:?}");
+        assert!(result.error.is_none(), "{sql}: {result:?}");
+    }
+
+    let sign = |role: Option<&str>| -> anyhow::Result<String> {
+        let now = Clock::now_since_epoch();
+        let claims = JWTClaims {
+            issued_at: Some(now),
+            expires_at: Some(now + jwt_simple::prelude::Duration::from_secs(10)),
+            invalid_before: Some(now),
+            audiences: None,
+            issuer: None,
+            jwt_id: None,
+            subject: Some("jwt_admin".to_string()),
+            nonce: None,
+            custom: CustomClaims {
+                tenant_id: None,
+                role: role.map(|role| role.to_string()),
+                ensure_user: None,
+            },
+        };
+        let token = key_pair.sign(claims)?;
+        Ok(token)
+    };
+    let new_admin = |name: &str| CreateUserRequest {
+        name: name.to_string(),
+        hostname: None,
+        auth_type: Some("sha256_password".to_string()),
+        auth_string: Some("test_password".to_string()),
+        default_role: Some(BUILTIN_ROLE_ACCOUNT_ADMIN.to_string()),
+        default_warehouse: None,
+        roles: Some(vec![BUILTIN_ROLE_ACCOUNT_ADMIN.to_string()]),
+        grant_all: None,
+    };
+
+    // The `role` claim of a JWT restricts the session to that role.
+    let bearer = headers::Authorization::bearer(&sign(Some("reporting"))?).unwrap();
+    let status = post_create_user(&ep, &new_admin("by_restricted_jwt"), bearer).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Without the `role` claim the granted account_admin is in effect.
+    let bearer = headers::Authorization::bearer(&sign(None)?).unwrap();
+    let status = post_create_user(&ep, &new_admin("by_admin_jwt"), bearer).await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let response = get_uri(&ep, "/v1/users").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().into_string().await.unwrap();
+    let body: ListUsersResponse = serde_json::from_str(&body).unwrap();
+    let mut names = body
+        .users
+        .iter()
+        .map(|user| user.name.as_str())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, vec!["by_admin_jwt", "jwt_admin"]);
+
+    // Databend Cloud console tokens carry no `role` claim. `ensure_user` grants
+    // the member's role and makes it the default role on every login.
+    let sign_console = |name: &str, role: &str| -> anyhow::Result<String> {
+        let now = Clock::now_since_epoch();
+        let claims = JWTClaims {
+            issued_at: Some(now),
+            expires_at: Some(now + jwt_simple::prelude::Duration::from_secs(10)),
+            invalid_before: Some(now),
+            audiences: None,
+            issuer: None,
+            jwt_id: None,
+            subject: Some(name.to_string()),
+            nonce: None,
+            custom: CustomClaims {
+                tenant_id: None,
+                role: None,
+                ensure_user: Some(EnsureUser {
+                    default_role: Some(role.to_string()),
+                    roles: Some(vec![role.to_string()]),
+                }),
+            },
+        };
+        key_pair.sign(claims)
+    };
+    let list_users = async |token: String| -> anyhow::Result<Vec<String>> {
+        let response = ep
+            .call(
+                Request::builder()
+                    .uri("/v1/users".parse()?)
+                    .method(Method::GET)
+                    .typed_header(headers::Authorization::bearer(&token)?)
+                    .finish(),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: ListUsersResponse = response.into_body().into_json().await?;
+        let mut names: Vec<_> = body.users.into_iter().map(|user| user.name).collect();
+        names.sort();
+        Ok(names)
+    };
+
+    let member = sign_console("console_member", BUILTIN_ROLE_PUBLIC)?;
+    assert_eq!(list_users(member.clone()).await?, vec!["console_member"]);
+    let bearer = headers::Authorization::bearer(&member).unwrap();
+    let status = post_create_user(&ep, &new_admin("by_console_member"), bearer).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The console creates or resets its default SQL user like this.
+    let admin = sign_console("console_admin", BUILTIN_ROLE_ACCOUNT_ADMIN)?;
+    let cloudapp = CreateUserRequest {
+        name: "cloudapp".to_string(),
+        hostname: None,
+        auth_type: Some("double_sha1_password".to_string()),
+        auth_string: Some("test_password".to_string()),
+        default_role: None,
+        default_warehouse: None,
+        roles: None,
+        grant_all: Some(true),
+    };
+    let bearer = headers::Authorization::bearer(&admin).unwrap();
+    assert_eq!(
+        post_create_user(&ep, &cloudapp, bearer).await?,
+        StatusCode::OK
+    );
+    assert_eq!(list_users(admin).await?, vec![
+        "by_admin_jwt",
+        "cloudapp",
+        "console_admin",
+        "console_member",
+        "jwt_admin",
+    ]);
     Ok(())
 }
 

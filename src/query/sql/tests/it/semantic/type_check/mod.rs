@@ -245,7 +245,7 @@ impl TypeCheckAdapter for TestTypeCheckAdapter {
         }
     }
 
-    fn resolve_read_file_stage_info(&self, _span: Span, stage_name: &str) -> Result<StageInfo> {
+    fn resolve_stage_file_info(&self, _span: Span, stage_name: &str) -> Result<StageInfo> {
         Ok(StageInfo::new_user_stage(stage_name))
     }
 

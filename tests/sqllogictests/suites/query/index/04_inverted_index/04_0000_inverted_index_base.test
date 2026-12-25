@@ -941,6 +941,54 @@ SELECT id, score() > 0 FROM t_unmatched WHERE match(title, 'apple') OR id = 5 OR
 2 1
 5 0
 
+# a search query with more than 256 `(` or `NOT` is an error
+statement error (?s)1065.*more than 256
+SELECT 1 FROM numbers(1) WHERE query(repeat('(', 1000))
+
+statement error (?s)1065.*more than 256
+SELECT id FROM t_unmatched WHERE match(title, concat(repeat('NOT ', 1000), 'a'))
+
+# also after a quote that a regex or a range reads as text
+statement error (?s)1065.*more than 256
+SELECT 1 FROM numbers(1) WHERE query(concat('/ "/ ', repeat('(', 200000), 'a'))
+
+statement error (?s)1065.*more than 256
+SELECT 1 FROM numbers(1) WHERE query(concat('title:[a TO "] ', repeat('(', 200000), 'a'))
+
+query I
+SELECT id FROM t_unmatched WHERE match(title, concat(repeat('(', 32), 'apple', repeat(')', 32))) ORDER BY id
+----
+1
+2
+
+# the limit counts them, nested or not: 256 groups side by side pass, 257 do not
+query I
+SELECT id FROM t_unmatched WHERE match(title, repeat('(apple) ', 256)) ORDER BY id
+----
+1
+2
+
+statement error (?s)1065.*more than 256
+SELECT id FROM t_unmatched WHERE match(title, repeat('(apple) ', 257))
+
+# the deepest text that passes: 256 NOTs and 256 groups, nested in each other
+query B
+SELECT count() >= 0 FROM t_unmatched WHERE match(title, concat(repeat('NOT (', 256), 'apple', repeat(')', 256)))
+----
+1
+
+# the query text is parsed with the lenient grammar, also when lenient is false: a tab after
+# NOT is an error, and OR before a line break is a term
+statement error 1903
+SELECT id FROM t_unmatched WHERE match(title, concat('NOT', char(9), 'apple'))
+
+query I
+SELECT id FROM t_unmatched WHERE match(title, concat('apple OR', char(10), 'banana')) ORDER BY id
+----
+1
+2
+3
+
 statement ok
 use default
 

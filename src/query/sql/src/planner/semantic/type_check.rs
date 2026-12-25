@@ -143,6 +143,11 @@ pub struct CoreExprArena<'a> {
     pub(super) aggregate_function_registry: &'static AggregateRegistry,
     /// How identifiers are normalized, for the parameters of lambdas.
     name_resolution_ctx: NameResolutionContext,
+    /// LIKE and bracket access calls on script variable references, see
+    /// `CoreExprArena::lower_script_values`.
+    script_var_ref_calls: Vec<CoreExprId>,
+    // Keyed by the original AST column's address, not its span.
+    script_var_values: HashMap<usize, Result<&'a Expr>>,
 }
 
 enum CoreExpr<'a> {
@@ -288,13 +293,6 @@ struct CoreOrderByExpr {
     pub(super) expr: CoreExprId,
     pub(super) asc: Option<bool>,
     pub(super) nulls_first: Option<bool>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct StageLocationParam {
-    pub param_name: String,
-    pub relative_path: String,
-    pub stage_info: StageInfo,
 }
 
 #[derive(Clone, Copy)]
@@ -535,7 +533,7 @@ pub trait TypeCheckAdapter: Clone + Sized {
         Err(missing_type_check_adapter_dependency("sequence resolver"))
     }
 
-    fn resolve_read_file_stage_info(&self, _span: Span, _stage_name: &str) -> Result<StageInfo> {
+    fn resolve_stage_file_info(&self, _span: Span, _stage_name: &str) -> Result<StageInfo> {
         Err(missing_type_check_adapter_dependency("stage resolver"))
     }
 

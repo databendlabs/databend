@@ -1,0 +1,63 @@
+## Copyright 2023 Databend Cloud
+##
+## Licensed under the Elastic License, Version 2.0 (the "License");
+## you may not use this file except in compliance with the License.
+## You may obtain a copy of the License at
+##
+##     https://www.elastic.co/licensing/elastic-license
+##
+## Unless required by applicable law or agreed to in writing, software
+## distributed under the License is distributed on an "AS IS" BASIS,
+## WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+## See the License for the specific language governing permissions and
+## limitations under the License.
+
+# A materialized view definition is no script text.
+
+statement ok
+CREATE OR REPLACE DATABASE test_mv_script_names
+
+statement ok
+USE test_mv_script_names
+
+statement ok
+CREATE TABLE source(id INT, amount INT)
+
+statement ok
+CREATE MATERIALIZED VIEW mv (item_id, amount) AS SELECT id, amount FROM source WHERE id > 0
+
+statement ok
+INSERT INTO source VALUES (1, 10), (2, 20), (3, 30)
+
+# Before the first refresh the view is computed from its definition.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT sum(amount) FROM mv) + (SELECT id);
+    RETURN y;
+END;
+$$;
+----
+160
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+statement ok
+INSERT INTO source VALUES (4, 40)
+
+# After the refresh, new source rows are merged with the stored ones.
+query I
+EXECUTE IMMEDIATE $$
+BEGIN
+    LET id := 100;
+    LET y := (SELECT sum(amount) FROM mv) + (SELECT id);
+    RETURN y;
+END;
+$$;
+----
+200
+
+statement ok
+DROP DATABASE test_mv_script_names

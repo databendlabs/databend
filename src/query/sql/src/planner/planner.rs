@@ -164,6 +164,16 @@ impl Planner {
         self.parse_sql_inner(sql, None)
     }
 
+    /// Like `parse_sql`, for a statement built rather than parsed.
+    pub fn prepare_stmt(&self, mut stmt: Statement) -> Result<PlanExtras> {
+        self.ctx.attach_query_kind(get_query_kind(&stmt));
+        self.replace_stmt(&mut stmt)?;
+        Ok(PlanExtras {
+            format: None,
+            statement: stmt,
+        })
+    }
+
     fn parse_sql_inner(&self, sql: &str, params: Option<&serde_json::Value>) -> Result<PlanExtras> {
         let settings = self.ctx.get_settings();
         let sql_dialect = settings.get_sql_dialect()?;
@@ -515,6 +525,7 @@ impl Planner {
         let name_resolution_ctx =
             NameResolutionContext::try_from(self.ctx.get_settings().as_ref())?;
 
+        self.definition_scope.read_literal_script_var_refs(stmt);
         let mut variable_normalizer =
             VariableNormalizer::new(&name_resolution_ctx, self.ctx.clone());
 

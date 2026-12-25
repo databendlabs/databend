@@ -1,13 +1,11 @@
 # Exact results for distributed MERGE, mostly the left-outer shape where the source is the probe
 # side and the target is the build side. Expected values were computed by hand-written semantics,
-# not copied from engine output. Passes cover the join implementations and distributions:
-# enforce_broadcast_join=1 goes through the broadcast to shuffle rewrite, and
-# enable_experimental_new_join=0 keeps the legacy hash join as a differential check.
+# not copied from engine output. Passes cover the join distributions:
+# enforce_broadcast_join=1 goes through the broadcast to shuffle rewrite.
 # run-with-settings: enforce_broadcast_join=1
 # run-with-settings: enforce_shuffle_join=1
 # run-with-settings: enforce_broadcast_join=1, force_join_data_spill=1
 # run-with-settings: enforce_shuffle_join=1, force_join_data_spill=1
-# run-with-settings: enforce_broadcast_join=1, enable_experimental_new_join=0
 
 statement ok
 create or replace database merge_left_join;

@@ -1256,3 +1256,16 @@ DROP TABLE ring_batch;
 
 statement ok
 DROP TABLE pair_batch;
+
+
+# a WKT text nested deeper than 128 is an error
+statement error (?s)1090.*maximum depth of 128
+SELECT st_geomfromtext(concat(repeat('GEOMETRYCOLLECTION(', 10000), 'POINT(1 1)', repeat(')', 10000)))
+
+statement error (?s)1090.*maximum depth of 128
+SELECT to_geometry(concat('SRID=4326;', repeat('GEOMETRYCOLLECTION(', 128), 'POINT(1 1)', repeat(')', 128)))
+
+query T
+SELECT st_astext(st_geomfromtext(concat(repeat('GEOMETRYCOLLECTION(', 3), 'POINT(1 1)', repeat(')', 3))))
+----
+GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(1 1))))

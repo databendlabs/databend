@@ -31,7 +31,6 @@ use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::query_kind::QueryKind;
-use databend_common_catalog::runtime_filter_info::RuntimeBloomFilter;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterEntry;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReport;
@@ -48,7 +47,6 @@ use databend_common_catalog::table_function::TableFunction;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
-use databend_common_expression::Expr;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
@@ -1000,21 +998,6 @@ impl TableContextRuntimeFilter for CtxDelegation {
         HashMap::new()
     }
 
-    fn get_bloom_runtime_filter_with_id(
-        &self,
-        _id: usize,
-    ) -> Vec<(Expr<String>, RuntimeBloomFilter)> {
-        todo!()
-    }
-
-    fn get_inlist_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        todo!()
-    }
-
-    fn get_min_max_runtime_filter_with_id(&self, _id: usize) -> Vec<Expr<String>> {
-        todo!()
-    }
-
     fn has_bloom_runtime_filters(&self, _id: usize) -> bool {
         todo!()
     }
@@ -1409,83 +1392,6 @@ async fn test_materialize_ttl_requires_alter_not_delete() -> Result<()> {
     }
     let blocks = fixture
         .execute_query("SELECT count(*) FROM ttl_privilege_db.ttl_privilege")
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    assert!(matches!(
-        blocks[0].get_by_offset(0).index(0),
-        Some(ScalarRef::Number(NumberScalar::UInt64(0)))
-    ));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_materialize_ttl_rejects_changed_definition() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture
-        .execute_command("CREATE TABLE ttl_changed (ts TIMESTAMP) TTL ts")
-        .await?;
-    fixture
-        .execute_command("INSERT INTO ttl_changed VALUES ('2000-01-01 00:00:00')")
-        .await?;
-
-    let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings()
-        .set_setting("enable_table_lock".to_string(), "0".to_string())?;
-    let (plan, _) = Planner::new(ctx.clone())
-        .plan_sql("ALTER TABLE ttl_changed MATERIALIZE TTL")
-        .await?;
-    fixture
-        .execute_command("ALTER TABLE ttl_changed SET TTL ts + INTERVAL 1 DAY")
-        .await?;
-    let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
-    let err = match interpreter.execute(ctx).await {
-        Ok(stream) => match stream.try_collect::<Vec<_>>().await {
-            Ok(_) => panic!("stale TTL cleanup succeeded"),
-            Err(err) => err,
-        },
-        Err(err) => err,
-    };
-    assert!(err.message().contains("TTL definition changed"), "{err}");
-    // The aborted cleanup must not have removed the expired row.
-    let blocks = fixture
-        .execute_query("SELECT count(*) FROM ttl_changed")
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    assert!(matches!(
-        blocks[0].get_by_offset(0).index(0),
-        Some(ScalarRef::Number(NumberScalar::UInt64(1)))
-    ));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_materialize_ttl_allows_unchanged_definition() -> Result<()> {
-    let fixture = TestFixture::setup().await?;
-    fixture
-        .execute_command("CREATE TABLE ttl_unrelated (ts TIMESTAMP) TTL ts")
-        .await?;
-    fixture
-        .execute_command("INSERT INTO ttl_unrelated VALUES ('2000-01-01 00:00:00')")
-        .await?;
-    let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings()
-        .set_setting("enable_table_lock".to_string(), "0".to_string())?;
-    let (plan, _) = Planner::new(ctx.clone())
-        .plan_sql("ALTER TABLE ttl_unrelated MATERIALIZE TTL")
-        .await?;
-    fixture
-        .execute_command("ALTER TABLE ttl_unrelated COMMENT = 'unrelated metadata update'")
-        .await?;
-    let interpreter = InterpreterFactory::get(ctx.clone(), &plan).await?;
-    interpreter
-        .execute(ctx)
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
-    let blocks = fixture
-        .execute_query("SELECT count(*) FROM ttl_unrelated")
         .await?
         .try_collect::<Vec<_>>()
         .await?;

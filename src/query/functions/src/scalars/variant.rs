@@ -22,7 +22,6 @@ use bstr::ByteSlice;
 use chrono_tz::Tz;
 use databend_common_column::types::months_days_micros;
 use databend_common_column::types::timestamp_tz;
-use databend_common_exception::ErrorCode;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnBuilder;
 use databend_common_expression::Domain;
@@ -66,7 +65,6 @@ use databend_common_expression::types::NumberType;
 use databend_common_expression::types::StringType;
 use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::VariantType;
-use databend_common_expression::types::binary::BinaryColumn;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_expression::types::date::clamp_date;
 use databend_common_expression::types::interval::string_to_interval;
@@ -79,6 +77,7 @@ use databend_common_expression::types::timestamp::check_timestamp;
 use databend_common_expression::types::timestamp::clamp_timestamp;
 use databend_common_expression::types::timestamp_tz::TimestampTzType;
 use databend_common_expression::types::variant::JSONB_NULL;
+use databend_common_expression::types::variant::try_cast_column_to_variants;
 use databend_common_expression::types::variant::try_cast_nested_column_to_variants;
 use databend_common_expression::types::variant::try_cast_scalar_to_variant;
 use databend_common_expression::utils::auto_detect_datetime::parse_date_with_auto;
@@ -2680,16 +2679,6 @@ fn variant_encode_may_fail(domain: &Domain) -> bool {
         | Domain::Tuple(_)
         | Domain::Undefined => true,
     }
-}
-
-/// Encodes each row of `col` as JSONB. A row whose value exceeds the JSONB
-/// limits holds JSON null and is passed to `on_error`.
-fn try_cast_column_to_variants(
-    col: &Column,
-    tz: &Tz,
-    on_error: impl FnMut(usize, ErrorCode),
-) -> BinaryColumn {
-    databend_common_expression::types::variant::try_cast_column_to_variants(col, tz, on_error)
 }
 
 /// The name and parameters of the function casting a nested value of `table_data_type` to

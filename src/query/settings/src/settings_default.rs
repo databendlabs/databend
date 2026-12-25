@@ -555,20 +555,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
                 }),
-                ("join_spilling_partition_bits", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(4),
-                    desc: "Set the number of partitions for join spilling. Default value is 4, it means 2^4 partitions.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=16)),
-                }),
-                ("join_spilling_buffer_threshold_per_proc_mb", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(512),
-                    desc: "Set the spilling buffer threshold (MB) for each join processor.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
                 ("spill_writer_memory_pool_size_mb", DefaultSettingValue {
                     value: UserSettingValue::UInt64(20),
                     desc: "Set the memory pool size (MB) for each spill writer.",
@@ -989,6 +975,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_maintenance_ttl", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Apply the table TTL during manual and automatic COMPACT and RECLUSTER. Does not affect MATERIALIZE TTL.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",
@@ -1099,7 +1092,7 @@ impl DefaultSettings {
                 }),
                 ("compact_max_block_selection", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1000),
-                    desc: "Limits the maximum number of imperfect blocks that can be selected during a compact operation.",
+                    desc: "Sets the imperfect block budget for compaction. Each segment dropped by TTL costs at least one block.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(2..=u64::MAX)),
@@ -1808,13 +1801,6 @@ impl DefaultSettings {
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
-                }),
-                ("enable_experimental_new_join", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(1),
-                    desc: "Enables the experimental new join implement",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 ("experimental_s3_storage_class", DefaultSettingValue {
                     value: {

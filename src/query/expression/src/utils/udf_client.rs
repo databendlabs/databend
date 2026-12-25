@@ -227,20 +227,6 @@ impl UDFFlightClient {
         arg_types: &[DataType],
         return_type: &DataType,
     ) -> Result<()> {
-        // DataType::StageLocation is only used to pass the stage location parameter to the external UDF.
-        // It will be passed to the Python server in the UDF headers and skipped when passing this parameter to the UDF server.
-        // That is why it is skipped.
-        fn eq_skip_stage(remote_args: &[DataType], input_args: &[DataType]) -> bool {
-            remote_args
-                .iter()
-                .zip(
-                    input_args
-                        .iter()
-                        .filter(|ty| ty.remove_nullable() != DataType::StageLocation),
-                )
-                .all(|(x, y)| x == y)
-        }
-
         let descriptor = FlightDescriptor::new_path(vec![func_name.to_string()]);
         let request = self.make_request(descriptor);
         let flight_info = self.inner.get_flight_info(request).await?.into_inner();
@@ -251,7 +237,7 @@ impl UDFFlightClient {
                     "Decode UDF schema failed on UDF function {func_name}: {err}"
                 ))
             })
-            .and_then(|schema| DataSchema::try_from(&schema))?;
+            .and_then(|schema| DataSchema::from_foreign_arrow(&schema))?;
 
         let fields_num = schema.fields().len();
         if fields_num == 0 {
@@ -269,7 +255,7 @@ impl UDFFlightClient {
             .iter()
             .map(|f| f.data_type())
             .collect::<Vec<_>>();
-        if !eq_skip_stage(&remote_arg_types, arg_types) {
+        if remote_arg_types != arg_types {
             return Err(ErrorCode::UDFSchemaMismatch(format!(
                 "UDF arg types mismatch on UDF function {}, remote arg types: ({:?}), defined arg types: ({:?})",
                 func_name,
@@ -344,57 +330,32 @@ impl UDFFlightClient {
         record_request_external_duration(func_name, request_duration);
 
         let result_batch = result_batch?;
-        let schema = DataSchema::try_from(&(*result_batch.schema()))?;
-        let mut result_block =
-            DataBlock::from_record_batch(&schema, &result_batch).map_err(|err| {
-                ErrorCode::UDFDataError(format!(
-                    "Cannot convert arrow record batch to data block: {err}"
-                ))
-            })?;
-
+        let schema = DataSchema::from_foreign_arrow(&result_batch.schema())?;
         let result_fields = schema.fields();
-        if result_fields.is_empty() || result_block.is_empty() {
+        let result_rows = result_batch.num_rows();
+        if result_fields.is_empty() || result_rows == 0 {
             return Err(ErrorCode::EmptyDataFromServer(
                 "Get empty data from UDF Server",
             ));
         }
-
         if let Some(expected_rows) = num_rows {
-            if result_block.num_rows() != expected_rows {
+            if result_rows != expected_rows {
                 return Err(ErrorCode::UDFDataError(format!(
-                    "UDF server should return {} rows, but it returned {} rows",
-                    expected_rows,
-                    result_block.num_rows()
+                    "UDF server should return {expected_rows} rows, but it returned {result_rows} rows"
                 )));
             }
         }
-        record_request_external_batch_rows(func_name, result_block.num_rows());
+        record_request_external_batch_rows(func_name, result_rows);
+        // Only a table function is called without knowing the number of rows.
+        check_result_types(return_type, num_rows.is_none(), result_fields)?;
 
-        if return_type.remove_nullable().is_tuple() && result_fields.len() > 1 {
-            if let DataType::Tuple(tys) = return_type.remove_nullable() {
-                if tys
-                    .iter()
-                    .zip(result_fields.iter().map(|f| f.data_type()))
-                    .any(|(ty_a, ty_b)| ty_a != ty_b)
-                {
-                    return Err(ErrorCode::UDFSchemaMismatch(format!(
-                        "UDF server return incorrect type, expected: {}, but got: {}",
-                        tys.iter().map(|ty| ty.to_string()).join(","),
-                        result_fields
-                            .iter()
-                            .map(|f| f.data_type())
-                            .map(|ty| ty.to_string())
-                            .join(", ")
-                    )));
-                }
-            }
-        } else if result_fields[0].data_type() != return_type {
-            return Err(ErrorCode::UDFSchemaMismatch(format!(
-                "UDF server return incorrect type, expected: {}, but got: {}",
-                return_type,
-                result_fields[0].data_type()
-            )));
-        }
+        let mut result_block =
+            // A UDF server declares its own Arrow types: only their Databend types are checked.
+            DataBlock::from_foreign_record_batch(&schema, &result_batch).map_err(|err| {
+                ErrorCode::UDFDataError(format!(
+                    "Cannot convert arrow record batch to data block: {err}"
+                ))
+            })?;
         for (entry, field) in result_block
             .columns_mut()
             .iter_mut()
@@ -444,6 +405,37 @@ impl UDFFlightClient {
         concat_batches(&schema, batches.iter())
             .map_err(|err| ErrorCode::UDFDataError(err.to_string()))
     }
+}
+
+/// Checks the columns returned by the UDF server against the declared return type.
+///
+/// A scalar function returns exactly one column of the return type, a table function
+/// returns one column for each field of its tuple return type. The callers use the
+/// returned columns as the declared types, so every column must match, not only the first.
+fn check_result_types(
+    return_type: &DataType,
+    is_table_function: bool,
+    result_fields: &[DataField],
+) -> Result<()> {
+    let expected_types = match return_type {
+        DataType::Tuple(tys) if is_table_function => tys.as_slice(),
+        _ => std::slice::from_ref(return_type),
+    };
+    if !expected_types
+        .iter()
+        .eq(result_fields.iter().map(|f| f.data_type()))
+    {
+        return Err(ErrorCode::UDFSchemaMismatch(format!(
+            "UDF server return incorrect type, expected: {}, but got: {}",
+            expected_types.iter().map(|ty| ty.to_string()).join(", "),
+            result_fields
+                .iter()
+                .map(|f| f.data_type())
+                .map(|ty| ty.to_string())
+                .join(", ")
+        )));
+    }
+    Ok(())
 }
 
 fn handle_flight_decode_error(func_name: &str, err: FlightError) -> ErrorCode {
@@ -600,6 +592,7 @@ mod tests {
     use tonic::Code;
 
     use super::*;
+    use crate::types::NumberDataType;
 
     /// A status tonic builds from a local hyper/h2/io failure, keeping it as the source.
     fn local_status(message: &str, source: std::io::Error) -> Status {
@@ -785,5 +778,63 @@ mod tests {
         ] {
             assert_eq!(error_kind(message), kind, "{message}");
         }
+    }
+
+    fn check_columns(
+        return_type: &DataType,
+        is_table_function: bool,
+        columns: &[DataType],
+    ) -> Result<()> {
+        let fields = columns
+            .iter()
+            .enumerate()
+            .map(|(idx, ty)| DataField::new(&format!("col{idx}"), ty.clone()))
+            .collect::<Vec<_>>();
+        check_result_types(return_type, is_table_function, &fields)
+    }
+
+    fn assert_schema_mismatch(result: Result<()>) {
+        let err = result.expect_err("expected schema mismatch");
+        assert_eq!(err.code(), ErrorCode::U_D_F_SCHEMA_MISMATCH, "{err}");
+    }
+
+    #[test]
+    fn scalar_result_must_be_single_column_of_return_type() {
+        let int = DataType::Number(NumberDataType::Int64);
+        let tuple = DataType::Tuple(vec![int.clone(), DataType::String]);
+
+        assert!(check_columns(&int, false, &[int.clone()]).is_ok());
+        assert!(check_columns(&tuple, false, &[tuple.clone()]).is_ok());
+
+        assert_schema_mismatch(check_columns(&int, false, &[DataType::String]));
+        // A column after the declared one must not be accepted unchecked.
+        assert_schema_mismatch(check_columns(&int, false, &[int.clone(), DataType::String]));
+        // A scalar tuple is one column, not one column per field.
+        assert_schema_mismatch(check_columns(&tuple, false, &[
+            int.clone(),
+            DataType::String,
+        ]));
+    }
+
+    #[test]
+    fn table_result_must_match_every_declared_column() {
+        let int = DataType::Number(NumberDataType::Int64);
+        let row = DataType::Tuple(vec![int.clone(), DataType::String]);
+        let single = DataType::Tuple(vec![int.clone()]);
+
+        assert!(check_columns(&row, true, &[int.clone(), DataType::String]).is_ok());
+        assert!(check_columns(&single, true, &[int.clone()]).is_ok());
+
+        // Fewer, more and other columns than declared.
+        assert_schema_mismatch(check_columns(&row, true, &[int.clone()]));
+        assert_schema_mismatch(check_columns(&row, true, &[
+            int.clone(),
+            DataType::String,
+            DataType::String,
+        ]));
+        assert_schema_mismatch(check_columns(&row, true, &[int.clone(), DataType::Boolean]));
+        // A tuple column does not stand for the declared columns.
+        assert_schema_mismatch(check_columns(&row, true, &[row.clone()]));
+        assert_schema_mismatch(check_columns(&single, true, &[single.clone()]));
     }
 }

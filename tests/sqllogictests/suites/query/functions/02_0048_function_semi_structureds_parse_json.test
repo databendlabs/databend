@@ -104,6 +104,11 @@ select parse_json('{key:"val"}'), parse_json('{_中文_$key123:"val"}')
 ----
 {"key":"val"} {"_中文_$key123":"val"}
 
+query TTT
+select parse_json('undefined'), parse_json('inf'), parse_json('{"a":1,}')
+----
+null null {"a":1}
+
 statement error 1006
 select parse_json('[1,')
 
@@ -148,6 +153,24 @@ query T
 select try_parse_json('null')
 ----
 null
+
+# Extended syntax: `undefined`, `inf` and a comma after the last member of an object are
+# values, so they are no longer NULL.
+query TTT
+select try_parse_json('undefined'), try_parse_json('inf'), try_parse_json('{"a":1,}')
+----
+null null {"a":1}
+
+query BBB
+select try_parse_json('undefined') is null, try_parse_json('inf') is null, try_parse_json('{"a":1,}') is null
+----
+0 0 0
+
+# A literal that is cut short is still not a value.
+query BB
+select try_parse_json('undefine') is null, try_parse_json('in') is null
+----
+1 1
 
 query T
 select try_parse_json('true')
@@ -408,6 +431,23 @@ select parse_json(to_json(v)) = v from (select parse_json(s, 'd') as v from t5)
 ----
 1
 1
+
+# A VARIANT column loads the same extended syntax as parse_json.
+statement ok
+CREATE TABLE t7(id INT, v VARIANT)
+
+statement ok
+INSERT INTO t7 VALUES (1, 'undefined'), (2, 'inf'), (3, '{"a":1,}')
+
+query IT
+select id, v from t7 order by id
+----
+1 null
+2 null
+3 {"a":1}
+
+statement error 1006
+INSERT INTO t7 VALUES (4, 'undefine')
 
 statement ok
 DROP DATABASE db1

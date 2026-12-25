@@ -56,7 +56,6 @@ use crate::binder::Visibility;
 use crate::binder::select::SelectItem;
 use crate::binder::select::SelectList;
 use crate::binder::window::WindowInfo;
-use crate::binder::window::find_replaced_window_function;
 use crate::optimizer::ir::SExpr;
 use crate::planner::binder::BindContext;
 use crate::planner::binder::Binder;
@@ -287,7 +286,7 @@ impl Binder {
                 agg_info.lookup_udaf_call_column(udaf, &item.alias).unwrap()
             }
             ScalarExpr::WindowFunction(win) => {
-                find_replaced_window_function(window_info, win, &item.alias).unwrap()
+                window_info.lookup_window_column(win, &item.alias).unwrap()
             }
             _ => self.create_derived_column_binding(
                 item.alias.clone(),
@@ -371,7 +370,7 @@ impl Binder {
             select_list,
             ..Default::default()
         })?;
-        self.resolve_select_names(input_context, &mut clauses, &HashSet::new(), false);
+        self.resolve_select_names(input_context, &mut clauses, &HashSet::new(), false)?;
         let mut forms = SelectItemForms::new(&clauses);
         self.bind_select_list(input_context, &clauses, &mut forms)
     }
@@ -472,8 +471,12 @@ impl Binder {
                 let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
                 let expr = parse_expr(&sql_tokens, self.dialect)?;
 
-                let (scalar, _) = scalar_binder.bind(&expr)?;
-                scalar
+                let resolved = scalar_binder.bind(&expr)?;
+                crate::binder::widen_virtual_expr_to_declared_type(
+                    resolved,
+                    &column_binding.data_type,
+                )
+                .0
             }
             None => {
                 let policy = {
@@ -668,6 +671,8 @@ impl Binder {
             };
 
             let mut temp_ctx = BindContext::new();
+            // The lambda is statement text, so it may hold script variable references.
+            temp_ctx.definition_scope = input_context.definition_scope.clone();
             let mut type_checker = TypeChecker::try_create(
                 &mut temp_ctx,
                 self.ctx.clone(),

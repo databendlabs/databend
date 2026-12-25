@@ -46,12 +46,12 @@ pub(crate) struct UdfRewriter {
     udf_arguments: VecDeque<Vec<ScalarItem>>,
     /// Udf functions
     udf_functions: VecDeque<Vec<ScalarItem>>,
-    /// Mapping: (udf function display name) -> (derived column ref)
+    /// Mapping: (udf call, before and after its arguments are rewritten) -> (derived column ref)
     /// This is used to replace udf with a derived column.
-    udf_functions_map: HashMap<String, BoundColumnRef>,
-    /// Mapping: (udf function display name) -> (derived index)
+    udf_functions_map: HashMap<UDFCall, BoundColumnRef>,
+    /// Mapping: (udf call) -> (derived index)
     /// This is used to reuse already generated derived columns
-    udf_functions_index_map: HashMap<String, Symbol>,
+    udf_functions_index_map: HashMap<UDFCall, Symbol>,
     script_udf: bool,
 }
 
@@ -84,8 +84,7 @@ impl UdfRewriter {
                 for item in &plan.items {
                     // The index of Udf item can be reused.
                     if let ScalarExpr::UDFCall(udf) = &item.scalar {
-                        self.udf_functions_index_map
-                            .insert(udf.display_name.clone(), item.index);
+                        self.udf_functions_index_map.insert(udf.clone(), item.index);
                     }
                 }
                 for item in &mut plan.items {
@@ -163,7 +162,7 @@ impl<'a> VisitorMut<'a> for UdfRewriter {
         walk_expr_mut(self, expr)?;
         // replace udf with derived column
         if let ScalarExpr::UDFCall(udf) = expr {
-            if let Some(column_ref) = self.udf_functions_map.get(&udf.display_name) {
+            if let Some(column_ref) = self.udf_functions_map.get(udf) {
                 *expr = ScalarExpr::BoundColumnRef(column_ref.clone());
             } else if udf.udf_type.match_type(self.script_udf) {
                 return Err(ErrorCode::Internal("Rewrite udf function failed"));
@@ -176,9 +175,10 @@ impl<'a> VisitorMut<'a> for UdfRewriter {
         if !udf.udf_type.match_type(self.script_udf) {
             return Ok(());
         }
-        if self.udf_functions_map.contains_key(&udf.display_name) {
+        if self.udf_functions_map.contains_key(udf) {
             return Ok(());
         }
+        let call = udf.clone();
 
         let mut udf_arguments = Vec::with_capacity(udf.arguments.len());
 
@@ -219,7 +219,7 @@ impl<'a> VisitorMut<'a> for UdfRewriter {
 
         self.udf_arguments.push_back(udf_arguments);
 
-        let index = match self.udf_functions_index_map.get(&udf.display_name) {
+        let index = match self.udf_functions_index_map.get(&call) {
             Some(index) => *index,
             None => self
                 .metadata
@@ -241,8 +241,8 @@ impl<'a> VisitorMut<'a> for UdfRewriter {
             column,
         };
 
-        self.udf_functions_map
-            .insert(udf.display_name.clone(), replaced_column);
+        self.udf_functions_map.insert(call, replaced_column.clone());
+        self.udf_functions_map.insert(udf.clone(), replaced_column);
         self.udf_functions.push_back(vec![ScalarItem {
             index,
             scalar: udf.clone().into(),

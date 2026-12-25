@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 
@@ -21,13 +22,18 @@ use chrono::Utc;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 
+/// Returns a header map view with every value masked as `"***"` for safe Debug formatting.
+pub fn masked_headers_for_debug(headers: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
+    headers.keys().map(|k| (k.as_str(), "***")).collect()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LambdaUDF {
     pub parameters: Vec<String>,
     pub definition: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct UDFServer {
     pub external_access_integrations: Vec<String>,
     pub address: String,
@@ -38,6 +44,25 @@ pub struct UDFServer {
     pub arg_types: Vec<TableDataType>,
     pub return_type: TableDataType,
     pub immutable: Option<bool>,
+}
+
+impl Debug for UDFServer {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UDFServer")
+            .field(
+                "external_access_integrations",
+                &self.external_access_integrations,
+            )
+            .field("address", &self.address)
+            .field("handler", &self.handler)
+            .field("headers", &masked_headers_for_debug(&self.headers))
+            .field("language", &self.language)
+            .field("arg_names", &self.arg_names)
+            .field("arg_types", &self.arg_types)
+            .field("return_type", &self.return_type)
+            .field("immutable", &self.immutable)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,7 +79,7 @@ pub struct UDFScript {
     pub immutable: Option<bool>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct UDTFServer {
     pub address: String,
     pub handler: String,
@@ -64,6 +89,21 @@ pub struct UDTFServer {
     pub arg_types: Vec<TableDataType>,
     pub return_types: Vec<(String, TableDataType)>,
     pub immutable: Option<bool>,
+}
+
+impl Debug for UDTFServer {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UDTFServer")
+            .field("address", &self.address)
+            .field("handler", &self.handler)
+            .field("headers", &masked_headers_for_debug(&self.headers))
+            .field("language", &self.language)
+            .field("arg_names", &self.arg_names)
+            .field("arg_types", &self.arg_types)
+            .field("return_types", &self.return_types)
+            .field("immutable", &self.immutable)
+            .finish()
+    }
 }
 
 /// User Defined Table Function (UDTF)
@@ -483,5 +523,45 @@ impl Display for UDFDefinition {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_debug_masks_headers() {
+        let headers = BTreeMap::from([(
+            "Authorization".to_string(),
+            "Bearer super-secret".to_string(),
+        )]);
+        let udf = UDFServer {
+            external_access_integrations: vec![],
+            address: "https://udf.example.com".to_string(),
+            handler: "h".to_string(),
+            headers: headers.clone(),
+            language: "python".to_string(),
+            arg_names: vec![],
+            arg_types: vec![],
+            return_type: TableDataType::String,
+            immutable: None,
+        };
+        let udtf = UDTFServer {
+            address: "https://udf.example.com".to_string(),
+            handler: "h".to_string(),
+            headers,
+            language: "python".to_string(),
+            arg_names: vec![],
+            arg_types: vec![],
+            return_types: vec![],
+            immutable: None,
+        };
+
+        for dbg in [format!("{udf:?}"), format!("{udtf:?}")] {
+            assert!(dbg.contains("Authorization"), "{dbg}");
+            assert!(dbg.contains("***"), "{dbg}");
+            assert!(!dbg.contains("super-secret"), "{dbg}");
+        }
     }
 }

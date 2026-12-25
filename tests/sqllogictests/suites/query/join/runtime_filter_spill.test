@@ -30,9 +30,6 @@ select if(number % 97 = 0, null, number % 1000), number from numbers(5000);
 statement ok
 set force_join_data_spill = 1;
 
-statement ok
-set join_spilling_buffer_threshold_per_proc_mb = 1;
-
 query TII rowsort
 select 'inner', count(*), sum(p.v + b.v) from rf_spill_probe p join rf_spill_build b on p.k = b.k
 union all
@@ -80,9 +77,6 @@ select count(*) from rf_spill_probe p join (select * from rf_spill_build where v
 
 statement ok
 unset force_join_data_spill;
-
-statement ok
-unset join_spilling_buffer_threshold_per_proc_mb;
 
 statement ok
 unset max_threads;

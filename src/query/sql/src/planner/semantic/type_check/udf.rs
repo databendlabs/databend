@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,7 +49,6 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
-use databend_common_expression::FunctionContext;
 use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::types::DataType;
@@ -58,14 +58,14 @@ use databend_common_functions::is_builtin_function;
 use databend_common_meta_app::principal::LambdaUDF;
 use databend_common_meta_app::principal::ScalarUDF;
 use databend_common_meta_app::principal::StageInfo;
-use databend_common_meta_app::principal::StageType;
 use databend_common_meta_app::principal::UDAFScript;
 use databend_common_meta_app::principal::UDFDefinition;
 use databend_common_meta_app::principal::UDFScript;
 use databend_common_meta_app::principal::UDFServer;
 use databend_common_meta_app::principal::UserDefinedFunction;
-use databend_common_meta_app::storage::StorageParams;
+use databend_common_storage::StagePresignOp;
 use databend_common_storage::init_stage_operator;
+use databend_common_storage::presign_stage_object;
 use databend_common_users::UserApiProvider;
 use itertools::Itertools;
 use parking_lot::RwLock;
@@ -79,7 +79,6 @@ use super::CoreExprArena;
 use super::CoreExprId;
 use super::CoreUdfCallArgs;
 use super::FullTypeCheckAdapter;
-use super::StageLocationParam;
 use super::TypeChecker;
 use super::UdafNames;
 use super::UdfAdapter;
@@ -87,6 +86,7 @@ use super::definition::aggregate_in_definition;
 use super::rewrite_function::rewrite_function_name;
 use crate::BindContext;
 use crate::ColumnBindingBuilder;
+use crate::DefinitionScope;
 use crate::Metadata;
 use crate::NameResolutionContext;
 use crate::Symbol;
@@ -381,23 +381,21 @@ impl FullTypeCheckAdapter {
                         location, err
                     ))
                 })?;
-                if !op.info().full_capability().presign {
-                    return Err(ErrorCode::StorageUnsupported(
-                        "storage doesn't support presign operation",
-                    ));
-                }
                 op.stat(&path).await.map_err(|err| {
                     ErrorCode::SemanticError(format!(
                         "Failed to stat UDF import '{}': {}",
                         location, err
                     ))
                 })?;
-                let presigned = op.presign_read(&path, expire).await.map_err(|err| {
-                    ErrorCode::SemanticError(format!(
-                        "Failed to presign UDF import '{}': {}",
-                        location, err
-                    ))
-                })?;
+                let presigned =
+                    presign_stage_object(&stage_info, &op, &path, StagePresignOp::Download, expire)
+                        .await
+                        .map_err(|err| {
+                            ErrorCode::SemanticError(format!(
+                                "Failed to presign UDF import '{}': {}",
+                                location, err
+                            ))
+                        })?;
                 let headers = presigned
                     .header()
                     .into_iter()
@@ -564,12 +562,7 @@ impl UdfAdapter for FullTypeCheckAdapter {
         udf_definition: UDFServer,
     ) -> Result<Scalar> {
         let block_entries = args
-            .zip(
-                udf_definition
-                    .arg_types
-                    .iter()
-                    .filter(|ty| ty.remove_nullable() != TableDataType::StageLocation),
-            )
+            .zip(udf_definition.arg_types.iter())
             .map(|(arg, dest_type)| {
                 BlockEntry::new_const_column(table_type_to_data_type(dest_type), arg, 1)
             })
@@ -689,7 +682,6 @@ impl UdfAdapter for FullTypeCheckAdapter {
 
 struct UdfCallResolver<A: UdfAdapter> {
     udf_adapter: A,
-    func_ctx: FunctionContext,
 }
 
 struct UdfArgument {
@@ -801,7 +793,7 @@ where A: super::TypeCheckAdapter
             return Err(aggregate_in_definition(kind).set_span(span));
         }
         if let Some(body) = aggregating_body {
-            return self.resolve_aggregating_sql_udf(span, udf, body, ast_args);
+            return self.resolve_aggregating_sql_udf(span, udf, body, arena, ast_args);
         }
 
         let is_udaf = matches!(&udf.definition, UDFDefinition::UDAFScript(_));
@@ -826,7 +818,6 @@ where A: super::TypeCheckAdapter
         let udf = {
             let mut udf_resolver = UdfCallResolver {
                 udf_adapter: self.adapter.udf_adapter()?,
-                func_ctx: self.func_ctx.clone(),
             };
             udf_resolver.resolve_udf(span, udf, &arguments)?
         };
@@ -893,6 +884,7 @@ where A: super::TypeCheckAdapter
         span: Span,
         udf: UserDefinedFunction,
         body: Expr,
+        arena: &CoreExprArena<'_>,
         args: &[Expr],
     ) -> Result<Box<(ScalarExpr, DataType)>> {
         let (parameters, return_type): (Vec<(String, Option<TypeName>)>, _) = match &udf.definition
@@ -929,18 +921,19 @@ where A: super::TypeCheckAdapter
             .into_iter()
             .zip(args)
             .map(|((name, target_type), arg)| {
+                let arg = arena.substitute_script_var_refs(arg)?;
                 let arg = match target_type {
                     Some(target_type) => Expr::Cast {
                         span: arg.span(),
-                        expr: Box::new(arg.clone()),
+                        expr: Box::new(arg),
                         target_type,
                         pg_style: false,
                     },
-                    None => arg.clone(),
+                    None => arg,
                 };
-                (name, arg)
+                Ok((name, arg))
             })
-            .collect::<HashMap<_, _>>();
+            .collect::<Result<HashMap<_, _>>>()?;
         let mut expr = body;
         expr.walk_mut(&mut SqlUdfParameterSubstitution {
             arguments: &arguments,
@@ -1176,11 +1169,19 @@ where A: UdfAdapter
         span: Span,
         name: String,
         arguments: &[UdfArgument],
-        mut udf_definition: UDFServer,
+        udf_definition: UDFServer,
         validate_address: bool,
     ) -> Result<UdfResolveResult> {
         if validate_address {
             self.udf_adapter.validate_udf_server(&udf_definition)?;
+        }
+        for dest_type in &udf_definition.arg_types {
+            if dest_type.remove_nullable() == TableDataType::StageLocation {
+                return Err(ErrorCode::InvalidArgument(
+                    "Unsupported UDF argument type: STAGE_LOCATION",
+                )
+                .set_span(span));
+            }
         }
         if arguments.len() != udf_definition.arg_types.len() {
             return Err(ErrorCode::InvalidArgument(format!(
@@ -1193,75 +1194,18 @@ where A: UdfAdapter
 
         let mut all_args_const = true;
         let mut args = Vec::with_capacity(arguments.len());
-        let mut stage_locations = Vec::new();
-        for (i, (argument, dest_type)) in arguments
-            .iter()
-            .zip(udf_definition.arg_types.iter())
-            .enumerate()
-        {
+        for (argument, dest_type) in arguments.iter().zip(udf_definition.arg_types.iter()) {
             let dest_type_no_nullable = dest_type.remove_nullable();
-            let is_stage_location = dest_type_no_nullable == TableDataType::StageLocation;
             let dest_type_data = table_type_to_data_type(dest_type);
             let dest_type_no_nullable_data = table_type_to_data_type(&dest_type_no_nullable);
 
             // TODO: support cast constant
             if !matches!(argument.scalar, ScalarExpr::ConstantExpr(_))
-                || (argument.data_type != dest_type_no_nullable_data && !is_stage_location)
+                || argument.data_type != dest_type_no_nullable_data
             {
                 all_args_const = false;
             }
-            if is_stage_location {
-                if udf_definition.arg_names.is_empty() {
-                    return Err(ErrorCode::InvalidArgument(
-                        "StageLocation must have a corresponding variable name",
-                    ));
-                }
-                let Some(Scalar::String(location)) = argument
-                    .scalar
-                    .constant_value(&self.func_ctx)
-                    .map(|(value, _)| value)
-                else {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "invalid parameter {argument} for udf function, expected constant string",
-                        argument = argument.display_name
-                    ))
-                    .set_span(span));
-                };
-                let mut resolved = self
-                    .udf_adapter
-                    .load_stage_locations(std::slice::from_ref(&location))?;
-                let (stage_info, relative_path) = resolved.pop().unwrap();
-
-                if !matches!(stage_info.stage_type, StageType::External) {
-                    return Err(ErrorCode::SemanticError(format!(
-                        "stage {} type is {}, UDF only support External Stage",
-                        stage_info.stage_name, stage_info.stage_type,
-                    ))
-                    .set_span(span));
-                }
-                if let StorageParams::S3(config) = &stage_info.stage_params.storage {
-                    if !config.security_token.is_empty() || !config.role_arn.is_empty() {
-                        return Err(ErrorCode::SemanticError(format!(
-                            "StageLocation: @{} must use a separate credential",
-                            location
-                        )));
-                    }
-                }
-
-                stage_locations.push(StageLocationParam {
-                    param_name: udf_definition.arg_names[i].clone(),
-                    relative_path,
-                    stage_info,
-                });
-                continue;
-            }
             args.push(argument.cast_to(&dest_type_data));
-        }
-        if !stage_locations.is_empty() {
-            let stage_location_value = serde_json::to_string(&stage_locations)?;
-            udf_definition
-                .headers
-                .insert("databend-stage-mapping".to_string(), stage_location_value);
         }
         let immutable = udf_definition.immutable.unwrap_or_default();
         // Keep policy-controlled calls in the execution plan so a cached plan
@@ -1655,6 +1599,99 @@ impl SqlUdfParameterSubstitution<'_> {
         }
         func.lambda = lambda;
         result
+    }
+}
+
+impl CoreExprArena<'_> {
+    fn substitute_script_var_refs(&self, arg: &Expr) -> Result<Expr> {
+        if self.script_var_values.is_empty() {
+            return Ok(arg.clone());
+        }
+        substitute_column_refs(arg, &|column| {
+            let value = self
+                .script_var_values
+                .get(&std::ptr::from_ref(column).addr());
+            value.cloned().transpose()
+        })
+    }
+
+    /// `expr` with the script variable references it lowers to column references
+    /// read as their values, as `:var` is written, if it has any. An object name,
+    /// e.g. of a sequence, is no reference.
+    pub(crate) fn with_script_values(
+        &self,
+        expr: &Expr,
+        scope: &DefinitionScope,
+    ) -> Result<Option<Expr>> {
+        if !scope.has_script_var_refs() {
+            return Ok(None);
+        }
+        let value = |column: &ColumnRef| match column {
+            ColumnRef {
+                database: None,
+                table,
+                column: ColumnID::Name(ident),
+            } => Ok(scope
+                .script_var_ref(table.as_ref(), ident)
+                .filter(|_| self.lowers_column_ref(column))),
+            _ => Ok(None),
+        };
+        substitute_column_refs(expr, &value).map(Some)
+    }
+
+    fn lowers_column_ref(&self, column: &ColumnRef) -> bool {
+        self.nodes.iter().any(|node| {
+            matches!(node, CoreExpr::ColumnRef { column: lowered, .. } if std::ptr::eq(*lowered, column))
+        })
+    }
+}
+
+/// `expr` with each column reference replaced by its value from `value`, if any.
+fn substitute_column_refs<'a>(
+    expr: &Expr,
+    value: &dyn Fn(&ColumnRef) -> Result<Option<&'a Expr>>,
+) -> Result<Expr> {
+    let mut result = expr.clone();
+    let mut substitutions = ScriptVarSubstitutions {
+        value,
+        replacements: VecDeque::new(),
+    };
+    expr.walk(&mut substitutions)?;
+    result.walk_mut(&mut substitutions)?;
+    debug_assert!(substitutions.replacements.is_empty());
+    Ok(result)
+}
+
+// Collect by AST identity before cloning; apply in the same traversal order.
+struct ScriptVarSubstitutions<'a, 'v> {
+    value: &'v dyn Fn(&ColumnRef) -> Result<Option<&'a Expr>>,
+    replacements: VecDeque<Option<&'a Expr>>,
+}
+
+impl AstVisitor for ScriptVarSubstitutions<'_, '_> {
+    type Error = ErrorCode;
+    type Break = ();
+
+    fn visit_expr(&mut self, expr: &Expr) -> Result<VisitControl> {
+        if let Expr::ColumnRef { column, .. } = expr {
+            self.replacements.push_back((self.value)(column)?);
+        }
+        Ok(VisitControl::Continue)
+    }
+}
+
+impl AstVisitorMut for ScriptVarSubstitutions<'_, '_> {
+    type Error = ErrorCode;
+    type Break = ();
+
+    fn visit_expr(&mut self, expr: &mut Expr) -> Result<VisitControl> {
+        if matches!(expr, Expr::ColumnRef { .. }) {
+            if let Some(value) = self.replacements.pop_front().unwrap() {
+                *expr = value.clone();
+            }
+            return Ok(VisitControl::SkipChildren);
+        }
+        Ok(VisitControl::Continue)
     }
 }
 

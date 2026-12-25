@@ -242,12 +242,16 @@ where A: TypeCheckAdapter
                     ColumnEntry::BaseTableColumn(column)
                         if column.column_id == column_id && column.path_indices.is_none() =>
                     {
-                        Some((column.column_name.clone(), column.virtual_expr.clone()?))
+                        Some((
+                            column.column_name.clone(),
+                            DataType::from(&column.data_type),
+                            column.virtual_expr.clone()?,
+                        ))
                     }
                     _ => None,
                 })
         };
-        let Some((name, expr)) = virtual_expr else {
+        let Some((name, declared_type, expr)) = virtual_expr else {
             return self
                 .resolve_input_column(table_index, column_id)
                 .map(DefinitionArgument::Column);
@@ -279,7 +283,11 @@ where A: TypeCheckAdapter
         }
         expanding.pop();
         self.apply_definition(&definition, arguments)
-            .map(DefinitionArgument::Expr)
+            .map(|resolved| {
+                DefinitionArgument::Expr(Box::new(
+                    crate::binder::widen_virtual_expr_to_declared_type(*resolved, &declared_type),
+                ))
+            })
     }
 
     /// The column of the masked table `table_index` that `param`, an implicit

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,7 +52,6 @@ fn function(name: &str, code: &str) -> ScriptUdfFunctionDesc {
         arg_indices: vec![0],
         arg_exprs: vec!["x".into()],
         data_type: Box::new(DataType::Number(NumberDataType::Int64)),
-        headers: BTreeMap::new(),
         udf_type: UDFType::Script(Box::new(UDFScriptCode {
             external_access_integrations: vec![],
             language: UDFLanguage::Python,
