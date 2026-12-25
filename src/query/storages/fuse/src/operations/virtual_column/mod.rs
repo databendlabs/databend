@@ -12,25 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Virtual column sidecar maintenance operations, mirroring `operations/table_index`:
-//! - `plan`: metadata-first layout planning, legacy equidistant block sampling, and
-//!   block-level `VirtualColumnRefreshPartInfo` generation.
-//! - `processors`: 3-stage distributed pipeline processors (`VirtualColumnRefreshSource`
-//!   -> `BuildVirtualColumnTransform` -> `WriteVirtualColumnTransform`) and shared
-//!   build/upload helpers.
-//! - `vacuum`: legacy virtual column metadata cleanup and unreferenced sidecar GC.
+//! Virtual column sidecar maintenance helpers (`plan`, `processors`, and `vacuum`).
 
 mod plan;
 mod processors;
 mod vacuum;
 
-pub use plan::PlannedVirtualColumnRefresh;
-pub use plan::VirtualColumnRefreshPartInfo;
-pub use plan::plan_refresh_virtual_column;
+pub(crate) use plan::MAX_PRESAMPLED_BYTES;
+pub(crate) use plan::PlannedVirtualColumnRefresh;
+pub(crate) use plan::PresampleCache;
+pub(crate) use plan::SampleBudget;
+pub(crate) use plan::SegmentPlanner;
+pub(crate) use plan::VirtualColumnRefreshPartInfo;
+pub(crate) use plan::catch_unwind;
+pub(crate) use plan::empty_virtual_paths_mutation;
+pub(crate) use plan::needs_sidecar_refresh;
+pub(crate) use plan::plan_refresh_virtual_column;
+pub(crate) use plan::planning_runtime;
 pub use plan::virtual_column_source_fields;
-pub use processors::BuildVirtualColumnTransform;
-pub use processors::VirtualColumnRefreshSource;
-pub use processors::WriteVirtualColumnTransform;
+pub(crate) use processors::build_virtual_column_state;
+pub(crate) use processors::write_virtual_column_sidecar;
 pub use vacuum::VirtualColumnVacuumResult;
 pub use vacuum::cleanup_vacuum_virtual_column_files;
 pub use vacuum::do_vacuum_virtual_column;

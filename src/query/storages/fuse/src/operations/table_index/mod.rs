@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Table-index refresh entry points, parallel planning, and 3-stage pipeline execution.
+//! Table-index refresh entry points, dirty-state helpers, and artifact builders.
 
 use std::sync::Arc;
 
@@ -34,10 +34,16 @@ mod plan;
 mod processors;
 mod refresh;
 
-pub use meta::IndexRefreshPartInfo;
-pub use meta::PlannedTableIndexRefresh;
-pub use plan::plan_refresh_table_index;
-pub use processors::IndexRefreshPartSource;
+pub(crate) use meta::IndexArtifact;
+pub(crate) use meta::IndexSpec;
+pub(crate) use plan::IndexPresence;
+pub(crate) use plan::build_index_specs;
+pub(crate) use plan::load_existing_bloom_meta;
+pub(crate) use plan::load_existing_spatial_meta;
+pub(crate) use plan::needs_ngram_refresh;
+pub(crate) use plan::needs_spatial_refresh;
+pub(crate) use processors::IndexArtifactAssembler;
+pub(crate) use processors::build_index_artifacts_for_block;
 
 pub async fn do_refresh_table_index(
     table: &FuseTable,
@@ -68,7 +74,10 @@ pub async fn do_refresh_table_index(
         .await
 }
 
-fn get_refresh_index<'a>(table: &'a FuseTable, index_name: &str) -> Result<&'a TableIndex> {
+pub(crate) fn get_refresh_index<'a>(
+    table: &'a FuseTable,
+    index_name: &str,
+) -> Result<&'a TableIndex> {
     table
         .get_table_info()
         .meta

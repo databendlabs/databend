@@ -161,6 +161,7 @@ impl SnapshotGenerator for MutationGenerator {
                 }
                 let skipped = replaced.len() - surviving.len();
                 if snapshot_changed || skipped > 0 {
+                    metrics_inc_refresh_occ_rebased_segments(surviving.len() as u64);
                     info!(
                         event = "commit.refresh_segments_rebased",
                         table_id = table_info.ident.table_id,

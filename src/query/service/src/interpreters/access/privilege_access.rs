@@ -2549,15 +2549,44 @@ impl AccessChecker for PrivilegeAccess {
             }
 
             // Virtual Column.
-            Plan::RefreshVirtualColumn(plan) => {
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
-            }
             Plan::VacuumVirtualColumn(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
             }
-            // Stored Column.
-            Plan::RefreshStoredColumn(plan) => {
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Alter, false, false).await?
+            // Unified Refresh.
+            Plan::Refresh(plan) => {
+                use databend_common_sql::plans::RefreshComponentFilter;
+                use databend_common_sql::plans::RefreshScope;
+                match &plan.scope {
+                    RefreshScope::All { .. }
+                    | RefreshScope::Database { database: None, .. } => {
+                        self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, false, false).await?
+                    }
+                    RefreshScope::Database { catalog, database: Some(db) } => {
+                        self.validate_db_access(catalog, db, UserPrivilegeType::Alter, false).await?
+                    }
+                    RefreshScope::Object { catalog, database, object, component } => {
+                        match component {
+                            RefreshComponentFilter::VirtualColumns { .. } if plan.legacy_scalar_output => {
+                                self.validate_table_access(catalog, database, object, UserPrivilegeType::Super, false, false).await?
+                            }
+                            RefreshComponentFilter::StoredColumns { .. } => {
+                                self.validate_table_access(catalog, database, object, UserPrivilegeType::Alter, false, false).await?
+                            }
+                            RefreshComponentFilter::Indexes { .. } => {
+                                self.validate_table_index_access(catalog, database, object).await?
+                            }
+                            RefreshComponentFilter::All | RefreshComponentFilter::VirtualColumns { .. } => {
+                                self.access_system_history(Some(catalog), Some(database), None, UserPrivilegeType::Alter)?;
+                                let table = self.ctx.get_table(catalog, database, object).await?;
+                                if is_materialized_view_engine(table.engine()) {
+                                    self.validate_mv_source_access(table.as_ref()).await?
+                                } else if databend_common_storages_fuse::FuseTable::try_from_table(table.as_ref()).is_ok() {
+                                    self.validate_table_index_alter_or_super_access(catalog, database, object).await?
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Table.
@@ -3123,10 +3152,6 @@ impl AccessChecker for PrivilegeAccess {
             | Plan::AlterRole(_)
             | Plan::AlterUser(_) => {
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::Alter, false, false)
-                    .await?;
-            }
-            Plan::RefreshTableIndex(plan) => {
-                self.validate_table_index_access(&plan.catalog, &plan.database, &plan.table)
                     .await?;
             }
             Plan::CopyIntoTable(plan) => {

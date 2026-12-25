@@ -1,0 +1,230 @@
+statement ok
+DROP DATABASE IF EXISTS test_unified_refresh_oss_a;
+
+statement ok
+DROP DATABASE IF EXISTS test_unified_refresh_oss_b;
+
+statement ok
+CREATE DATABASE test_unified_refresh_oss_a;
+
+statement ok
+CREATE DATABASE test_unified_refresh_oss_b;
+
+statement ok
+USE test_unified_refresh_oss_a;
+
+statement ok
+SET enable_compact_after_write = 0;
+
+statement ok
+SET vector_index_build_threshold = 0;
+
+# 1. Single-pass block fusion across ALL 4 table index types + virtual column sidecars.
+statement ok
+CREATE TABLE t_all_accel (
+    id INT,
+    body STRING,
+    vec VECTOR(3),
+    geom GEOMETRY,
+    payload VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE;
+
+statement ok
+INSERT INTO t_all_accel VALUES
+    (1, 'alpha unified storage refresh', [1, 0, 0], to_geometry('POINT(0 0)'), '{"k": 10, "tag": "hot"}');
+
+statement ok
+INSERT INTO t_all_accel VALUES
+    (2, 'beta single pass fusion', [0, 1, 0], to_geometry('POINT(1 1)'), '{"k": 20, "tag": "warm"}');
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_idx ON t_all_accel(body);
+
+statement ok
+CREATE ASYNC NGRAM INDEX ngram_idx ON t_all_accel(body);
+
+statement ok
+CREATE ASYNC VECTOR INDEX vec_idx ON t_all_accel(vec) distance='l2';
+
+statement ok
+CREATE ASYNC SPATIAL INDEX geo_idx ON t_all_accel(geom);
+
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_oss_a', 't_all_accel');
+----
+2
+
+# One REFRESH command builds Inverted + Ngram + Vector + Spatial + Virtual Column in 1 snapshot commit!
+statement ok
+REFRESH t_all_accel;
+
+# Snapshot count grew by ONLY 1 (2 -> 3), proving all 5 physical artifacts committed in a single pass!
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_oss_a', 't_all_accel');
+----
+3
+
+# Re-running REFRESH immediately is a zero-commit CLEAN no-op (snapshot count stays 3).
+statement ok
+REFRESH TABLE t_all_accel;
+
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_oss_a', 't_all_accel');
+----
+3
+
+query I
+SELECT count(*) FROM t_all_accel WHERE match(body, 'fusion');
+----
+1
+
+query I
+SELECT count(*) FROM t_all_accel WHERE body LIKE '%unified%';
+----
+1
+
+query I
+SELECT id FROM t_all_accel ORDER BY l2_distance(vec, [0, 1, 0]::VECTOR(3)) LIMIT 1;
+----
+2
+
+query I
+SELECT count(*) FROM t_all_accel WHERE ST_INTERSECTS(geom, to_geometry('POINT(1 1)'));
+----
+1
+
+query IT
+SELECT id, payload['tag']::STRING FROM t_all_accel WHERE payload['k']::INT = 20;
+----
+2 warm
+
+query I
+SELECT count_if(virtual_column_size > 0 AND spatial_index_size > 0 AND inverted_index_size > 0 AND vector_index_size > 0 AND ngram_index_size > 0)
+FROM fuse_block('test_unified_refresh_oss_a', 't_all_accel');
+----
+2
+
+# 2. Selective component clauses, WHERE pruning, and LIMIT convergence.
+statement ok
+CREATE TABLE t_selective (
+    id INT,
+    body STRING,
+    payload VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE;
+
+statement ok
+INSERT INTO t_selective VALUES (1, 'row one cold', '{"p": 1}');
+
+statement ok
+INSERT INTO t_selective VALUES (2, 'row two cold', '{"p": 2}');
+
+statement ok
+INSERT INTO t_selective VALUES (3, 'row three hot', '{"p": 3}');
+
+statement ok
+CREATE ASYNC INVERTED INDEX idx_sel_body ON t_selective(body);
+
+# Prune with WHERE id >= 3: only block 3 is refreshed for both index and virtual column!
+statement ok
+REFRESH TABLE t_selective WHERE id >= 3;
+
+query II
+SELECT
+    count_if(inverted_index_size > 0),
+    count_if(virtual_column_size > 0)
+FROM fuse_block('test_unified_refresh_oss_a', 't_selective');
+----
+1 1
+
+# Refresh only INDEXES with LIMIT 1 on the remaining 2 blocks, then finish everything.
+statement ok
+REFRESH TABLE t_selective INDEXES (idx_sel_body) LIMIT 1;
+
+query II
+SELECT
+    count_if(inverted_index_size > 0),
+    count_if(virtual_column_size > 0)
+FROM fuse_block('test_unified_refresh_oss_a', 't_selective');
+----
+2 1
+
+statement ok
+REFRESH t_selective;
+
+query II
+SELECT
+    count_if(inverted_index_size > 0),
+    count_if(virtual_column_size > 0)
+FROM fuse_block('test_unified_refresh_oss_a', 't_selective');
+----
+3 3
+
+# 3. Multi-table & multi-database REFRESH DATABASE / REFRESH TABLES / REFRESH ALL + Clean Ledger fast-skip.
+statement ok
+CREATE TABLE test_unified_refresh_oss_a.t_plain_clean (id INT);
+
+statement ok
+INSERT INTO test_unified_refresh_oss_a.t_plain_clean VALUES (1);
+
+statement ok
+CREATE VIEW test_unified_refresh_oss_a.v_plain AS SELECT * FROM test_unified_refresh_oss_a.t_plain_clean;
+
+statement ok
+CREATE TABLE test_unified_refresh_oss_b.t_other_db (
+    id INT,
+    note STRING,
+    meta VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE;
+
+statement ok
+INSERT INTO test_unified_refresh_oss_b.t_other_db VALUES (10, 'cross database refresh all', '{"ok": true}');
+
+statement ok
+CREATE ASYNC INVERTED INDEX idx_note ON test_unified_refresh_oss_b.t_other_db(note);
+
+# REFRESH DATABASE on oss_a finds 0 dirty objects (t_all_accel & t_selective already converged; t_plain_clean has no accel).
+query TTTTIIITIT
+REFRESH DATABASE test_unified_refresh_oss_a;
+----
+
+# REFRESH ALL discovers test_unified_refresh_oss_b.t_other_db and converges it in 1 pass!
+statement ok
+REFRESH ALL;
+
+query II
+SELECT
+    count_if(inverted_index_size > 0),
+    count_if(virtual_column_size > 0)
+FROM fuse_block('test_unified_refresh_oss_b', 't_other_db');
+----
+1 1
+
+# Immediate second REFRESH TABLES FROM oss_b hits RefreshCleanLedger with 0 dirty rows and 0 new snapshots!
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_oss_b', 't_other_db');
+----
+2
+
+query TTTTIIITIT
+REFRESH TABLES FROM test_unified_refresh_oss_b;
+----
+
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_oss_b', 't_other_db');
+----
+2
+
+statement ok
+UNSET vector_index_build_threshold;
+
+statement ok
+UNSET enable_compact_after_write;
+
+statement ok
+USE default;
+
+statement ok
+DROP DATABASE test_unified_refresh_oss_a;
+
+statement ok
+DROP DATABASE test_unified_refresh_oss_b;

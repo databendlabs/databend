@@ -27,25 +27,6 @@ pub enum RefreshSelection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RefreshVirtualColumnPlan {
-    pub catalog: String,
-    pub database: String,
-    pub table: String,
-    pub limit: Option<u64>,
-    pub overwrite: bool,
-    pub selection: Option<RefreshSelection>,
-}
-
-impl RefreshVirtualColumnPlan {
-    pub fn schema(&self) -> DataSchemaRef {
-        Arc::new(DataSchema::new(vec![DataField::new(
-            "refreshed_blocks",
-            DataType::Number(NumberDataType::UInt64),
-        )]))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VacuumVirtualColumnPlan {
     pub catalog: String,
     pub database: String,

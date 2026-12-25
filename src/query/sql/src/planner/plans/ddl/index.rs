@@ -13,22 +13,15 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use databend_common_ast::ast::TableIndexType;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
-use databend_common_expression::DataField;
-use databend_common_expression::DataSchema;
-use databend_common_expression::DataSchemaRef;
-use databend_common_expression::types::DataType;
-use databend_common_expression::types::NumberDataType;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_storage::init_stage_operator;
 use databend_meta_client::types::MetaId;
-use databend_storages_common_table_meta::meta::Location;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateTableIndexPlan {
@@ -94,24 +87,4 @@ pub struct DropTableIndexPlan {
     pub table: String,
     pub index_name: String,
     pub table_id: MetaId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RefreshTableIndexPlan {
-    pub index_type: TableIndexType,
-    pub catalog: String,
-    pub database: String,
-    pub table: String,
-    pub index_name: String,
-    pub segment_locs: Option<Vec<Location>>,
-    pub limit: Option<u64>,
-}
-
-impl RefreshTableIndexPlan {
-    pub fn schema(&self) -> DataSchemaRef {
-        Arc::new(DataSchema::new(vec![DataField::new(
-            "refreshed_blocks",
-            DataType::Number(NumberDataType::UInt64),
-        )]))
-    }
 }

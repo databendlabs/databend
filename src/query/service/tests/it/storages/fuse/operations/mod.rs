@@ -39,6 +39,7 @@ mod scan_progress;
 mod snapshot_hint;
 mod table_analyze;
 mod truncate;
+mod unified_refresh;
 mod virtual_column_pruner_reader;
 mod virtual_columns;
 mod virtual_columns_builder;

@@ -1,0 +1,207 @@
+statement ok
+DROP DATABASE IF EXISTS test_unified_refresh_ee;
+
+statement ok
+CREATE DATABASE test_unified_refresh_ee;
+
+statement ok
+USE test_unified_refresh_ee;
+
+statement ok
+SET enable_compact_after_write = 0;
+
+statement ok
+SET enable_stored_column_rewrite = 0;
+
+statement ok
+SET vector_index_build_threshold = 0;
+
+## 1. Single-pass fusion of:
+##    (a) unmaterialized STORED STRING column -> `_cg/`
+##    (b) unmaterialized STORED VARIANT column on an S1 (0-path) block -> `_cg/` + `_vb_v2/`
+##    (c) INVERTED INDEX defined ON the unmaterialized STORED column -> `_i_i_v2/`
+##    (d) VECTOR INDEX on base column -> `_i_v_v2/`
+##    All materialized in ONE `REFRESH t_fused` command and ONE snapshot commit!
+statement ok
+CREATE TABLE t_fused (
+    id INT NOT NULL,
+    vec VECTOR(3),
+    base_v VARIANT
+) ENABLE_VIRTUAL_COLUMN = TRUE;
+
+statement ok
+INSERT INTO t_fused VALUES
+    (1, [1, 0, 0], '[1, 2]'),
+    (2, [0, 1, 0], '{}');
+
+# First refresh marks base_v as S1 (authoritative 0-path) with 0 sidecars.
+statement ok
+REFRESH t_fused;
+
+# Now add TWO unmaterialized STORED columns (including a VARIANT stored column!)
+# AND an INVERTED INDEX directly on the unmaterialized STORED column!
+statement ok
+ALTER TABLE t_fused ADD COLUMN s_tag STRING NOT NULL AS (concat('item_', id::STRING, '_ searchable')) STORED;
+
+statement ok
+ALTER TABLE t_fused ADD COLUMN s_var VARIANT NOT NULL AS (object_construct('score', id * 100, 'tier', 'gold')) STORED;
+
+statement ok
+CREATE ASYNC INVERTED INDEX idx_inv_s_tag ON t_fused(s_tag);
+
+statement ok
+CREATE ASYNC VECTOR INDEX idx_vec ON t_fused(vec) distance='l2';
+
+# Legacy index-only refresh still guards against unmaterialized STORED column when called alone.
+statement error unmaterialized STORED column
+REFRESH INVERTED INDEX idx_inv_s_tag ON t_fused;
+
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_ee', 't_fused');
+----
+3
+
+# Unified `REFRESH t_fused` co-schedules Stored -> Index -> Virtual in ONE single pass!
+statement ok
+REFRESH t_fused;
+
+# Snapshot count grew by ONLY 1 (3 -> 4), and V5 snapshot was reconciled directly to V4!
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_ee', 't_fused');
+----
+4
+
+query TB
+SELECT column_name, block_location LIKE '%/_cg/%'
+FROM fuse_column('test_unified_refresh_ee', 't_fused')
+WHERE column_name IN ('s_tag', 's_var')
+ORDER BY column_name;
+----
+s_tag 1
+s_var 1
+
+query II
+SELECT
+    count_if(inverted_index_size > 0 AND vector_index_size > 0),
+    count_if(virtual_column_size > 0)
+FROM fuse_block('test_unified_refresh_ee', 't_fused');
+----
+1 1
+
+query ITI
+SELECT id, s_tag, s_var['score']::INT
+FROM t_fused
+WHERE match(s_tag, 'item_2_')
+ORDER BY id;
+----
+2 item_2_ searchable 200
+
+# Idempotency: immediate re-run commits 0 snapshots.
+statement ok
+REFRESH t_fused;
+
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_ee', 't_fused');
+----
+4
+
+## 2. DAG Tier Ordering (`Base Fuse Table` -> `Materialized View` + `Index on MV`)
+##    and explicit exclusion of `DYNAMIC TABLE` from `REFRESH DATABASE` / `REFRESH ALL`.
+statement ok
+CREATE TABLE t_events (
+    id INT NOT NULL,
+    category STRING NOT NULL,
+    amount INT NOT NULL
+) CHANGE_TRACKING = TRUE;
+
+statement ok
+INSERT INTO t_events VALUES (1, 'alpha_cat', 10), (2, 'beta_cat', 20);
+
+statement ok
+CREATE MATERIALIZED VIEW mv_cat_totals AS
+SELECT category, sum(amount) AS total_amt
+FROM t_events
+GROUP BY category;
+
+statement ok
+CREATE MATERIALIZED VIEW mv_filtered AS
+SELECT id, category, amount
+FROM t_events
+WHERE amount >= 20;
+
+statement ok
+CREATE INVERTED INDEX idx_mv_cat ON mv_filtered(category);
+
+# Pre-existing MV block has no inverted index until REFRESH backfills it.
+query I
+SELECT count_if(inverted_index_size > 0)
+FROM fuse_block('test_unified_refresh_ee', 'mv_filtered');
+----
+0
+
+statement ok
+CREATE DYNAMIC TABLE dt_manual AS
+SELECT id, amount FROM t_events;
+
+# Direct `REFRESH dt_manual` must reject DYNAMIC TABLE with a clear message pointing to REFRESH DYNAMIC TABLE.
+statement error REFRESH DYNAMIC TABLE
+REFRESH dt_manual;
+
+# Insert new rows + add an unmaterialized STORED column on t_events, then run ONE `REFRESH DATABASE`!
+statement ok
+INSERT INTO t_events VALUES (3, 'alpha_cat', 30), (4, 'gamma_cat', 40);
+
+statement ok
+ALTER TABLE t_events ADD COLUMN label STRING NOT NULL AS (concat(category, '_', id::STRING)) STORED;
+
+# `REFRESH DATABASE` refreshes Tier 1 (`t_events` stored column) -> Tier 2 (`mv_cat_totals` data + inverted index),
+# while safely skipping `dt_manual`!
+statement ok
+REFRESH DATABASE test_unified_refresh_ee;
+
+# Verify Tier-1 stored column materialization into `_cg/` AND Tier-2 MV data + MV inverted index!
+query TB
+SELECT column_name, block_location LIKE '%/_cg/%'
+FROM fuse_column('test_unified_refresh_ee', 't_events')
+WHERE column_name = 'label';
+----
+label 1
+label 1
+
+query I
+SELECT count_if(inverted_index_size > 0)
+FROM fuse_block('test_unified_refresh_ee', 'mv_filtered');
+----
+2
+
+query ITI
+SELECT id, category, amount FROM mv_filtered WHERE category = 'gamma_cat' ORDER BY id;
+----
+4 gamma_cat 40
+
+query TI
+SELECT category, total_amt FROM mv_cat_totals ORDER BY category;
+----
+alpha_cat 40
+beta_cat 20
+gamma_cat 40
+
+# Second `REFRESH DATABASE` sees both `t_events` (RefreshCleanLedger) and `mv_cat_totals` (checkpoint + ledger) clean -> 0 rows!
+query TTTTIIITIT
+REFRESH DATABASE test_unified_refresh_ee;
+----
+
+statement ok
+UNSET vector_index_build_threshold;
+
+statement ok
+UNSET enable_stored_column_rewrite;
+
+statement ok
+UNSET enable_compact_after_write;
+
+statement ok
+USE default;
+
+statement ok
+DROP DATABASE test_unified_refresh_ee;

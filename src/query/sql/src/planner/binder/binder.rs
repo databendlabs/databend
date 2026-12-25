@@ -477,19 +477,22 @@ impl Binder {
             Statement::DropTableIndex(stmt) => {
                 self.bind_drop_table_index(bind_context, stmt).await?
             }
-            Statement::RefreshTableIndex(stmt) => {
-                self.bind_refresh_table_index(bind_context, stmt).await?
-            }
+            Statement::RefreshTableIndex(stmt) => self.bind_legacy_refresh_table_index(stmt),
 
             // Virtual Columns
-            Statement::RefreshVirtualColumn(stmt) => self.bind_refresh_virtual_column(stmt).await?,
+            Statement::RefreshVirtualColumn(stmt) => {
+                self.bind_legacy_refresh_virtual_column(stmt)?
+            }
             Statement::VacuumVirtualColumn(stmt) => self.bind_vacuum_virtual_column(stmt).await?,
             Statement::ShowVirtualColumns(stmt) => {
                 self.bind_show_virtual_columns(bind_context, stmt).await?
             }
 
             // Stored Columns
-            Statement::RefreshStoredColumn(stmt) => self.bind_refresh_stored_column(stmt).await?,
+            Statement::RefreshStoredColumn(stmt) => self.bind_legacy_refresh_stored_column(stmt)?,
+
+            // Unified Refresh
+            Statement::Refresh(stmt) => self.bind_refresh(stmt).await?,
 
             // Users
             Statement::CreateUser(stmt) => self.bind_create_user(stmt).await?,

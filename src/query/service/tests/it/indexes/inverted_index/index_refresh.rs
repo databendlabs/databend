@@ -37,7 +37,7 @@ use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline::core::Pipeline;
-use databend_common_sql::plans::RefreshTableIndexPlan;
+use databend_common_sql::plans::RefreshPlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::read::InvertedIndexReader;
@@ -49,7 +49,7 @@ use databend_common_storages_fuse::io::read::read_segment_stats;
 use databend_common_storages_fuse::operations::do_refresh_table_index;
 use databend_common_storages_fuse::pruning::create_inverted_index_query;
 use databend_query::interpreters::Interpreter;
-use databend_query::interpreters::RefreshTableIndexInterpreter;
+use databend_query::interpreters::RefreshInterpreter;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelineCompleteExecutor;
 use databend_query::sessions::TableContext;
@@ -123,16 +123,16 @@ async fn test_fuse_do_refresh_inverted_index() -> anyhow::Result<()> {
     let res = catalog.create_table_index(req).await;
     assert!(res.is_ok());
 
-    let refresh_index_plan = RefreshTableIndexPlan {
-        index_type: AstTableIndexType::Inverted,
-        catalog: fixture.default_catalog_name(),
-        database: fixture.default_db_name(),
-        table: fixture.default_table_name(),
-        index_name: index_name.clone(),
-        segment_locs: None,
-        limit: None,
-    };
-    let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
+    let refresh_index_plan = RefreshPlan::legacy_table_index(
+        AstTableIndexType::Inverted,
+        fixture.default_catalog_name(),
+        fixture.default_db_name(),
+        fixture.default_table_name(),
+        index_name.clone(),
+        None,
+        None,
+    );
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?

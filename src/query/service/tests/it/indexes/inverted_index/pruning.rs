@@ -45,13 +45,13 @@ use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_sql::BloomIndexColumns;
 use databend_common_sql::plans::CreateTablePlan;
-use databend_common_sql::plans::RefreshTableIndexPlan;
+use databend_common_sql::plans::RefreshPlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::pruning::FusePruner;
 use databend_common_storages_fuse::pruning::create_segment_location_vector;
 use databend_query::interpreters::CreateTableInterpreter;
 use databend_query::interpreters::Interpreter;
-use databend_query::interpreters::RefreshTableIndexInterpreter;
+use databend_query::interpreters::RefreshInterpreter;
 use databend_query::sessions::QueryContext;
 use databend_query::sessions::TableContext;
 use databend_query::sessions::TableContextSettings;
@@ -550,16 +550,16 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         TableField::new("extras", TableDataType::Variant),
     ]);
 
-    let refresh_index_plan = RefreshTableIndexPlan {
-        index_type: databend_common_ast::ast::TableIndexType::Inverted,
-        catalog: fixture.default_catalog_name(),
-        database: fixture.default_db_name(),
-        table: test_tbl_name.to_string(),
-        index_name: index_name.clone(),
-        segment_locs: None,
-        limit: None,
-    };
-    let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
+    let refresh_index_plan = RefreshPlan::legacy_table_index(
+        databend_common_ast::ast::TableIndexType::Inverted,
+        fixture.default_catalog_name(),
+        fixture.default_db_name(),
+        test_tbl_name.to_string(),
+        index_name.clone(),
+        None,
+        None,
+    );
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?

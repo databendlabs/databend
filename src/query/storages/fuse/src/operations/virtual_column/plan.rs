@@ -88,7 +88,7 @@ use crate::operations::MutationLogEntry;
 /// Retained in memory (up to `MAX_PRESAMPLED_BYTES`) so local workers build
 /// `_vb_v2` without re-reading S3.
 const LEGACY_LAYOUT_SAMPLE_BLOCKS: usize = 8;
-const MAX_PRESAMPLED_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_PRESAMPLED_BYTES: usize = 512 * 1024 * 1024;
 /// Sample bytes all planning tasks may hold at once; see `SampleBudget`.
 const MAX_SAMPLE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
@@ -263,7 +263,7 @@ fn exceeds_segment_limit(
 }
 
 #[inline]
-fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
+pub(crate) fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
     match block_meta.virtual_state() {
         BlockVirtualState::Uninspected | BlockVirtualState::PathStatsOnly(_) => true,
         BlockVirtualState::EmptyPaths => overwrite,
@@ -272,7 +272,7 @@ fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
 }
 
 #[inline]
-fn empty_virtual_paths_mutation(
+pub(crate) fn empty_virtual_paths_mutation(
     index: BlockMetaIndex,
     block_meta: Arc<BlockMeta>,
 ) -> Option<MutationLogEntry> {
@@ -298,14 +298,14 @@ fn sample_workers_per_segment(max_threads: usize, window: usize) -> usize {
 
 /// Decoded sample blocks kept so the local workers do not read them from S3 again.
 /// All segment planning tasks share one byte budget.
-struct PresampleCache {
-    blocks: HashMap<String, DataBlock>,
+pub(crate) struct PresampleCache {
+    pub(crate) blocks: HashMap<String, DataBlock>,
     bytes: usize,
     max_bytes: usize,
 }
 
 impl PresampleCache {
-    fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             blocks: HashMap::new(),
             bytes: 0,
@@ -332,7 +332,7 @@ impl PresampleCache {
 /// all of it and proceeds alone. Permits are granted in request order, and each
 /// task requests its samples in the order it consumes them, so holders always
 /// make progress.
-struct SampleBudget {
+pub(crate) struct SampleBudget {
     permits: Semaphore,
     max_mib: usize,
 }
@@ -347,7 +347,7 @@ impl SampleBudget {
     }
 
     /// At most `MAX_SAMPLE_BYTES`, and a quarter of the query's memory limit.
-    fn for_query(max_query_memory_usage: u64) -> Self {
+    pub(crate) fn for_query(max_query_memory_usage: u64) -> Self {
         let limit = match max_query_memory_usage as usize {
             0 => MAX_SAMPLE_BYTES,
             limit => MAX_SAMPLE_BYTES.min(limit / 4),
@@ -619,7 +619,10 @@ impl<T> Drop for OrderedTasks<T> {
 /// Turns a panic in `fut` into an error, on the thread that panicked, so a memory
 /// limit panic stays `MemoryExceedsLimit` as it is when planning runs on the query
 /// task itself.
-async fn catch_unwind<T>(fut: impl Future<Output = Result<T>>, context: &'static str) -> Result<T> {
+pub(crate) async fn catch_unwind<T>(
+    fut: impl Future<Output = Result<T>>,
+    context: &'static str,
+) -> Result<T> {
     match CatchUnwindFuture::create(fut).await {
         Ok(res) => res,
         Err(cause) => Err(cause.with_context(context)),
@@ -660,7 +663,7 @@ fn create_planning_runtime(workers: usize, name: &str) -> Result<Runtime> {
 /// starting threads, and each refresh still keeps at most its window of tasks in
 /// flight. Nothing is shut down per refresh, so a killed refresh returns at once
 /// while an aborted decode finishes its current poll in the background.
-fn planning_runtime() -> Result<&'static Runtime> {
+pub(crate) fn planning_runtime() -> Result<&'static Runtime> {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     if let Some(runtime) = RUNTIME.get() {
         return Ok(runtime);
@@ -688,26 +691,27 @@ fn candidate_segments<'a>(
 }
 
 /// State shared by the segment planning tasks.
-struct SegmentPlanner {
-    operator: Operator,
-    table_schema: TableSchemaRef,
-    file_owner: Arc<TableFileOwner>,
-    cache_policy: CachePolicy,
-    source_schema: TableSchemaRef,
-    layout_policy: VirtualColumnLayoutPolicy,
+pub(crate) struct SegmentPlanner {
+    pub(crate) operator: Operator,
+    pub(crate) table_schema: TableSchemaRef,
+    pub(crate) file_owner: Arc<TableFileOwner>,
+    pub(crate) cache_policy: CachePolicy,
+    pub(crate) source_schema: TableSchemaRef,
+    pub(crate) layout_policy: VirtualColumnLayoutPolicy,
     /// Created when a segment is first sampled: it binds every column's default,
     /// which a refresh that samples nothing must not depend on.
-    reader: Mutex<Option<Arc<BlockReader>>>,
-    ctx: Arc<dyn TableContext>,
-    reader_schema: TableSchemaRef,
-    field_indices: Vec<usize>,
-    read_settings: ReadSettings,
-    storage_format: FuseStorageFormat,
+    pub(crate) reader: Mutex<Option<Arc<BlockReader>>>,
+    pub(crate) ctx: Arc<dyn TableContext>,
+    pub(crate) reader_schema: TableSchemaRef,
+    pub(crate) field_indices: Vec<usize>,
+    pub(crate) read_settings: ReadSettings,
+    pub(crate) storage_format: FuseStorageFormat,
     /// Column ids of the VARIANT sources, to estimate a sample's bytes.
-    source_column_ids: Vec<ColumnId>,
-    overwrite: bool,
-    sample_budget: SampleBudget,
-    presample: Mutex<PresampleCache>,
+    pub(crate) source_column_ids: Vec<ColumnId>,
+    pub(crate) overwrite: bool,
+    pub(crate) enable_stored_fallback: bool,
+    pub(crate) sample_budget: SampleBudget,
+    pub(crate) presample: Mutex<PresampleCache>,
 }
 
 /// A segment's metadata, read ahead of the decision about it. It stays compact
@@ -737,13 +741,14 @@ impl SegmentPlanner {
         if let Some(reader) = reader.as_ref() {
             return Ok(reader.clone());
         }
-        let created = BlockReader::create(
+        let created = BlockReader::create_with_stored_fallback(
             self.ctx.clone(),
             self.file_owner.clone(),
             self.operator.clone(),
             self.reader_schema.clone(),
             Projection::Columns(self.field_indices.clone()),
             CachePolicy::READ_ONLY,
+            self.enable_stored_fallback,
         )?;
         Ok(reader.insert(created).clone())
     }
@@ -771,7 +776,7 @@ impl SegmentPlanner {
         })
     }
 
-    async fn build_layout(
+    pub(crate) async fn build_layout(
         &self,
         segment_idx: usize,
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
@@ -893,6 +898,7 @@ pub async fn plan_refresh_virtual_column(
         storage_format: fuse_table.get_write_settings().storage_format,
         source_column_ids,
         overwrite,
+        enable_stored_fallback: false,
         sample_budget: SampleBudget::for_query(ctx.get_settings().get_max_query_memory_usage()?),
         presample: Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES)),
     });

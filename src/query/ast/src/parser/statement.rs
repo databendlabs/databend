@@ -1762,7 +1762,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     );
     let refresh_materialized_view = map(
         rule! {
-            REFRESH ~ MATERIALIZED ~ ^VIEW ~ #dot_separated_idents_1_to_3 ~ ( LIMIT ~ #literal_u64 )?
+            REFRESH ~ MATERIALIZED ~ VIEW ~ ^#dot_separated_idents_1_to_3 ~ ( LIMIT ~ ^#literal_u64 )?
         },
         |(_, _, _, (catalog, database, view), limit)| {
             Statement::RefreshMaterializedView(RefreshMaterializedViewStmt {
@@ -1775,7 +1775,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     );
     let refresh_dynamic_table = map(
         rule! {
-            REFRESH ~ DYNAMIC ~ TABLE ~ #dot_separated_idents_1_to_3
+            REFRESH ~ DYNAMIC ~ TABLE ~ ^#dot_separated_idents_1_to_3
         },
         |(_, _, _, (catalog, database, table))| {
             Statement::RefreshDynamicTable(RefreshDynamicTableStmt {
@@ -1787,7 +1787,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     );
     let refresh_lineage = map(
         rule! {
-            REFRESH ~ LINEAGE ~ ^FOR ~ ^ALL ~ ^VIEWS ~ ( DRY ~ ^RUN )?
+            REFRESH ~ LINEAGE ~ FOR ~ ^ALL ~ ^VIEWS ~ ( DRY ~ ^RUN )?
         },
         |(_, _, _, _, _, dry_run)| {
             Statement::RefreshLineage(RefreshLineageStmt {
@@ -1887,7 +1887,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
 
     let refresh_table_index = map(
         rule! {
-            REFRESH ~ #index_type ~ ^INDEX ~ #ident ~ ON ~ #dot_separated_idents_1_to_3 ~ ( LIMIT ~ #literal_u64 )?
+            REFRESH ~ #index_type ~ INDEX ~ ^#ident ~ ^ON ~ ^#dot_separated_idents_1_to_3 ~ ( LIMIT ~ ^#literal_u64 )?
         },
         |(_, index_type, _, index_name, _, (catalog, database, table), opt_limit)| {
             Statement::RefreshTableIndex(RefreshTableIndexStmt {
@@ -1903,7 +1903,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
 
     let refresh_virtual_column = map(
         rule! {
-            REFRESH ~ VIRTUAL ~ ^COLUMN ~ ^( FOR | ON ) ~ ^#dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? ~ OVERWRITE?
+            REFRESH ~ VIRTUAL ~ COLUMN ~ ^( FOR | ON ) ~ ^#dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? ~ OVERWRITE?
         },
         |(_, _, _, _, (catalog, database, table), opt_selection, opt_limit, opt_overwrite)| {
             Statement::RefreshVirtualColumn(RefreshVirtualColumnStmt {
@@ -1929,7 +1929,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     ));
     let refresh_stored_column = map(
         rule! {
-            REFRESH ~ STORED ~ ^( COLUMN | COLUMNS ) ~ #refresh_stored_target ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
+            REFRESH ~ STORED ~ ( COLUMN | COLUMNS ) ~ ^#refresh_stored_target ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
         },
         |(_, _, _, (columns, (catalog, database, table)), sel, lim)| {
             Statement::RefreshStoredColumn(RefreshStoredColumnStmt {
@@ -1939,6 +1939,124 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 columns,
                 selection: sel.map(|(_, s)| Box::new(s)),
                 limit: lim.map(|(_, l)| l),
+            })
+        },
+    );
+
+    fn refresh_target_list(i: Input) -> IResult<Vec<Identifier>> {
+        let refresh_target_ident = map(
+            rule! { #not(rule! { WHERE | LIMIT }) ~ #ident },
+            |(_, id)| id,
+        );
+        alt((
+            map(
+                rule! { "(" ~ #comma_separated_list1(ident) ~ ")" },
+                |(_, list, _)| list,
+            ),
+            comma_separated_list1(refresh_target_ident),
+        ))
+        .parse(i)
+    }
+
+    fn refresh_component_clause(i: Input) -> IResult<RefreshComponentClause> {
+        alt((
+            map(
+                rule! { STORED ~ ^( COLUMN | COLUMNS ) ~ #refresh_target_list? },
+                |(_, _, cols)| RefreshComponentClause::StoredColumns {
+                    columns: cols.unwrap_or_default(),
+                },
+            ),
+            map(
+                rule! { ( INDEX | INDEXES ) ~ #refresh_target_list? },
+                |(_, names)| RefreshComponentClause::Indexes {
+                    names: names.unwrap_or_default(),
+                },
+            ),
+            map(
+                rule! { VIRTUAL ~ ^( COLUMN | COLUMNS ) ~ OVERWRITE? },
+                |(_, _, overwrite)| RefreshComponentClause::VirtualColumns {
+                    overwrite: overwrite.is_some(),
+                },
+            ),
+        ))
+        .parse(i)
+    }
+
+    let refresh_all = map(
+        rule! {
+            REFRESH ~ ALL ~ ( LIMIT ~ ^#literal_u64 )?
+        },
+        |(_, _, opt_limit)| {
+            Statement::Refresh(RefreshStmt {
+                target: RefreshTarget::All,
+                selection: None,
+                limit: opt_limit.map(|(_, l)| l),
+            })
+        },
+    );
+
+    let refresh_database = map(
+        rule! {
+            REFRESH ~ DATABASE ~ #dot_separated_idents_1_to_2 ~ ( LIMIT ~ ^#literal_u64 )?
+        },
+        |(_, _, (catalog, database), opt_limit)| {
+            Statement::Refresh(RefreshStmt {
+                target: RefreshTarget::Database { catalog, database },
+                selection: None,
+                limit: opt_limit.map(|(_, l)| l),
+            })
+        },
+    );
+
+    let refresh_tables = map(
+        rule! {
+            REFRESH ~ TABLES ~ ( ( FROM | IN ) ~ ^#dot_separated_idents_1_to_2 )? ~ ( LIMIT ~ ^#literal_u64 )?
+        },
+        |(_, _, opt_db, opt_limit)| {
+            let (catalog, database) = match opt_db {
+                Some((_, (c, d))) => (c, Some(d)),
+                None => (None, None),
+            };
+            Statement::Refresh(RefreshStmt {
+                target: RefreshTarget::Tables { catalog, database },
+                selection: None,
+                limit: opt_limit.map(|(_, l)| l),
+            })
+        },
+    );
+
+    let refresh_table = map(
+        rule! {
+            REFRESH ~ TABLE ~ ^#dot_separated_idents_1_to_3 ~ #refresh_component_clause? ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
+        },
+        |(_, _, (catalog, database, name), opt_comp, opt_sel, opt_limit)| {
+            Statement::Refresh(RefreshStmt {
+                target: RefreshTarget::Object {
+                    catalog,
+                    database,
+                    name,
+                    component: opt_comp.unwrap_or(RefreshComponentClause::All),
+                },
+                selection: opt_sel.map(|(_, s)| Box::new(s)),
+                limit: opt_limit.map(|(_, l)| l),
+            })
+        },
+    );
+
+    let refresh_object_shorthand = map(
+        rule! {
+            REFRESH ~ #dot_separated_idents_1_to_3 ~ #refresh_component_clause? ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
+        },
+        |(_, (catalog, database, name), opt_comp, opt_sel, opt_limit)| {
+            Statement::Refresh(RefreshStmt {
+                target: RefreshTarget::Object {
+                    catalog,
+                    database,
+                    name,
+                    component: opt_comp.unwrap_or(RefreshComponentClause::All),
+                },
+                selection: opt_sel.map(|(_, s)| Box::new(s)),
+                limit: opt_limit.map(|(_, l)| l),
             })
         },
     );
@@ -3260,12 +3378,17 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ATTACH => rule!(#attach_table : "`ATTACH TABLE [<database>.]<table> <uri>`"
             ).parse(i),
         REFRESH => rule!(
-            #refresh_lineage: "`REFRESH LINEAGE FOR ALL VIEWS [DRY RUN]`"
+            #refresh_all: "`REFRESH ALL [LIMIT <n>]`"
+            | #refresh_lineage: "`REFRESH LINEAGE FOR ALL VIEWS [DRY RUN]`"
             | #refresh_materialized_view: "`REFRESH MATERIALIZED VIEW [<database>.]<view> [LIMIT <rows>]`"
             | #refresh_dynamic_table: "`REFRESH DYNAMIC TABLE [<database>.]<table>`"
             | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [LIMIT <limit>]`"
             | #refresh_virtual_column: "`REFRESH VIRTUAL COLUMN FOR [<database>.]<table>`"
             | #refresh_stored_column: "`REFRESH STORED COLUMN [<col>, ...] ON [<database>.]<table> [WHERE <expr>] [LIMIT <n>]`"
+            | #refresh_database: "`REFRESH DATABASE [<catalog>.]<database> [LIMIT <n>]`"
+            | #refresh_tables: "`REFRESH TABLES [FROM [<catalog>.]<database>] [LIMIT <n>]`"
+            | #refresh_table: "`REFRESH [TABLE] [<database>.]<table> [WHERE <expr>] [LIMIT <n>]`"
+            | #refresh_object_shorthand: "`REFRESH [<database>.]<object> [WHERE <expr>] [LIMIT <n>]`"
         ).parse(i),
         LIST => rule!(#list_stage: "`LIST @<stage_name> [pattern = '<pattern>']`"
             ).parse(i),

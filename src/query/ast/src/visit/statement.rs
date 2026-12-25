@@ -189,6 +189,7 @@ impl Walk for Statement {
             Statement::RefreshTableIndex(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::RefreshVirtualColumn(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::RefreshStoredColumn(stmt) => try_walk!(stmt.walk(visitor)),
+            Statement::Refresh(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::ShowVirtualColumns(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::DescribeUser { .. }
             | Statement::DropUser { .. }
@@ -416,6 +417,7 @@ impl WalkMut for Statement {
             Statement::RefreshTableIndex(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::RefreshVirtualColumn(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::RefreshStoredColumn(stmt) => try_walk!(stmt.walk_mut(visitor)),
+            Statement::Refresh(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::ShowVirtualColumns(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::DescribeUser { .. }
             | Statement::DropUser { .. }

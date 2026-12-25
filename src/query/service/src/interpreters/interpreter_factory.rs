@@ -28,7 +28,6 @@ use super::interpreter_catalog_show_create::ShowCreateCatalogInterpreter;
 use super::interpreter_mutation::MutationInterpreter;
 use super::interpreter_table_index_create::CreateTableIndexInterpreter;
 use super::interpreter_table_index_drop::DropTableIndexInterpreter;
-use super::interpreter_table_index_refresh::RefreshTableIndexInterpreter;
 use super::interpreter_table_modify_connection::ModifyTableConnectionInterpreter;
 use super::interpreter_table_set_options::SetOptionsInterpreter;
 use super::interpreter_user_stage_drop::DropUserStageInterpreter;
@@ -607,20 +606,15 @@ impl InterpreterFactory {
                 ctx,
                 *index.clone(),
             )?)),
-            Plan::RefreshTableIndex(index) => Ok(Arc::new(
-                RefreshTableIndexInterpreter::try_create(ctx, *index.clone())?,
-            )),
             // Virtual columns
-            Plan::RefreshVirtualColumn(refresh_virtual_column) => Ok(Arc::new(
-                RefreshVirtualColumnInterpreter::try_create(ctx, *refresh_virtual_column.clone())?,
-            )),
             Plan::VacuumVirtualColumn(vacuum_virtual_column) => Ok(Arc::new(
                 VacuumVirtualColumnInterpreter::try_create(ctx, *vacuum_virtual_column.clone())?,
             )),
-            // Stored columns
-            Plan::RefreshStoredColumn(refresh_stored_column) => Ok(Arc::new(
-                RefreshStoredColumnInterpreter::try_create(ctx, *refresh_stored_column.clone())?,
-            )),
+            // Unified Refresh
+            Plan::Refresh(refresh) => Ok(Arc::new(RefreshInterpreter::try_create(
+                ctx,
+                *refresh.clone(),
+            )?)),
             // Users
             Plan::CreateUser(create_user) => Ok(Arc::new(CreateUserInterpreter::try_create(
                 ctx,

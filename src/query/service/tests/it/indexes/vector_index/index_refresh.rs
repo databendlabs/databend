@@ -22,11 +22,11 @@ use databend_common_exception::Result;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_meta_app::schema::CreateTableIndexReq;
 use databend_common_meta_app::schema::TableIndexType;
-use databend_common_sql::plans::RefreshTableIndexPlan;
+use databend_common_sql::plans::RefreshPlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_query::interpreters::Interpreter;
-use databend_query::interpreters::RefreshTableIndexInterpreter;
+use databend_query::interpreters::RefreshInterpreter;
 use databend_query::sessions::QueryContext;
 use databend_query::sessions::TableContextSettings;
 use databend_query::sessions::TableContextTableAccess;
@@ -128,17 +128,17 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     assert!(res.is_ok());
 
     // Refresh the first vector index
-    let refresh_index_plan1 = RefreshTableIndexPlan {
-        index_type: databend_common_ast::ast::TableIndexType::Vector,
-        catalog: fixture.default_catalog_name(),
-        database: fixture.default_db_name(),
-        table: fixture.default_table_name(),
-        index_name: index_name1.clone(),
-        segment_locs: None,
-        limit: None,
-    };
+    let refresh_index_plan1 = RefreshPlan::legacy_table_index(
+        databend_common_ast::ast::TableIndexType::Vector,
+        fixture.default_catalog_name(),
+        fixture.default_db_name(),
+        fixture.default_table_name(),
+        index_name1.clone(),
+        None,
+        None,
+    );
 
-    let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan1)?;
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan1)?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?
@@ -149,17 +149,17 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     check_index_data(ctx.clone(), table.clone(), index_names).await?;
 
     let ctx = fixture.new_query_ctx().await?;
-    let refresh_index_plan2 = RefreshTableIndexPlan {
-        index_type: databend_common_ast::ast::TableIndexType::Vector,
-        catalog: fixture.default_catalog_name(),
-        database: fixture.default_db_name(),
-        table: fixture.default_table_name(),
-        index_name: index_name2.clone(),
-        segment_locs: None,
-        limit: None,
-    };
+    let refresh_index_plan2 = RefreshPlan::legacy_table_index(
+        databend_common_ast::ast::TableIndexType::Vector,
+        fixture.default_catalog_name(),
+        fixture.default_db_name(),
+        fixture.default_table_name(),
+        index_name2.clone(),
+        None,
+        None,
+    );
 
-    let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan2)?;
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan2)?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?
@@ -191,17 +191,17 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     // Refresh the first vector index again
     let ctx = fixture.new_query_ctx().await?;
     let table = table.refresh(ctx.as_ref()).await?;
-    let refresh_index_plan3 = RefreshTableIndexPlan {
-        index_type: databend_common_ast::ast::TableIndexType::Vector,
-        catalog: fixture.default_catalog_name(),
-        database: fixture.default_db_name(),
-        table: fixture.default_table_name(),
-        index_name: index_name1.clone(),
-        segment_locs: None,
-        limit: None,
-    };
+    let refresh_index_plan3 = RefreshPlan::legacy_table_index(
+        databend_common_ast::ast::TableIndexType::Vector,
+        fixture.default_catalog_name(),
+        fixture.default_db_name(),
+        fixture.default_table_name(),
+        index_name1.clone(),
+        None,
+        None,
+    );
 
-    let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan3)?;
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan3)?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?

@@ -19,7 +19,6 @@ use databend_common_ast::ast::CreateOption;
 use databend_common_ast::ast::CreateTableIndexStmt;
 use databend_common_ast::ast::DropTableIndexStmt;
 use databend_common_ast::ast::Identifier;
-use databend_common_ast::ast::RefreshTableIndexStmt;
 use databend_common_ast::ast::TableIndexDefinition;
 use databend_common_ast::ast::TableIndexType as AstTableIndexType;
 use databend_common_catalog::table::Table;
@@ -49,7 +48,6 @@ use crate::plans::CreateTableIndexPlan;
 use crate::plans::DropTableIndexPlan;
 use crate::plans::IndexUserDictionary;
 use crate::plans::Plan;
-use crate::plans::RefreshTableIndexPlan;
 
 impl Binder {
     fn ensure_table_supports_index_ddl(
@@ -304,25 +302,6 @@ impl Binder {
             table: table.name().to_string(),
             index_name: self.normalize_object_identifier(index_name),
             table_id: table.get_id(),
-        })))
-    }
-
-    #[async_backtrace::framed]
-    pub(in crate::planner::binder) async fn bind_refresh_table_index(
-        &mut self,
-        _bind_context: &mut BindContext,
-        stmt: &RefreshTableIndexStmt,
-    ) -> Result<Plan> {
-        let (catalog, database, table) =
-            self.normalize_object_identifier_triple(&stmt.catalog, &stmt.database, &stmt.table);
-        Ok(Plan::RefreshTableIndex(Box::new(RefreshTableIndexPlan {
-            index_type: stmt.index_type,
-            catalog,
-            database,
-            table,
-            index_name: self.normalize_object_identifier(&stmt.index_name),
-            segment_locs: None,
-            limit: stmt.limit,
         })))
     }
 }
