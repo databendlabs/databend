@@ -42,15 +42,18 @@ use databend_common_sql::plans::RefreshScope;
 use databend_common_sql::plans::RefreshSelection;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::ComponentBlockCounts;
+use databend_common_storages_fuse::operations::MutationLogEntry;
 use databend_common_storages_fuse::operations::PlannedUnifiedRefresh;
 use databend_common_storages_fuse::operations::RefreshCleanLedger;
 use databend_common_storages_fuse::operations::RefreshPlanBudget;
 use databend_common_storages_fuse::operations::TableRefreshClaimGuard;
+use databend_common_storages_fuse::operations::UnifiedRefreshPartInfo;
 use databend_common_storages_fuse::operations::compute_refresh_digest;
 use databend_common_storages_fuse::operations::plan_unified_refresh;
 use databend_common_storages_fuse::operations::virtual_column_source_fields;
 use databend_enterprise_features::materialized_view::get_materialized_view_handler;
 use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 
 use super::filter::resolve_refresh_filter;
@@ -59,6 +62,8 @@ use super::telemetry::RefreshRowSummary;
 use super::telemetry::RefreshTelemetry;
 use super::telemetry::build_scalar_data_block;
 use super::telemetry::build_summary_data_block;
+use crate::interpreters::access::check_refresh_mv_source_access;
+use crate::interpreters::access::has_refresh_virtual_column_privilege;
 use crate::interpreters::common::check_expected_table_id;
 use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
 use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
@@ -218,6 +223,61 @@ pub(super) fn topological_sort_mvs<T>(nodes: Vec<MvNode<T>>) -> Vec<MvNode<T>> {
     ordered
 }
 
+/// Verifies that `post_snap` was committed directly on top of `base_snapshot_id` without any
+/// intervening concurrent commits or OCC-dropped replacement segments, returning the newly
+/// committed clean segment locations.
+pub(super) fn verify_direct_quantum_replacements(
+    base_snapshot_id: SnapshotId,
+    base_segments: &[Location],
+    post_snapshot_id: SnapshotId,
+    post_prev_snapshot_id: Option<SnapshotId>,
+    post_segments: &[Location],
+    dirty_seg_indices: &HashSet<usize>,
+) -> Vec<Location> {
+    if post_segments.len() != base_segments.len() {
+        return Vec::new();
+    }
+    if post_snapshot_id == base_snapshot_id && dirty_seg_indices.is_empty() {
+        return Vec::new();
+    }
+    // `post_prev_snapshot_id == Some(base_snapshot_id)` proves zero concurrent writers committed
+    // before or after our commit and zero planned replacement segments were dropped by OCC rebase.
+    if post_prev_snapshot_id != Some(base_snapshot_id) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(dirty_seg_indices.len());
+    for (idx, (base_loc, post_loc)) in base_segments.iter().zip(post_segments.iter()).enumerate() {
+        if dirty_seg_indices.contains(&idx) {
+            if post_loc == base_loc {
+                return Vec::new();
+            }
+            out.push(post_loc.clone());
+        } else if post_loc != base_loc {
+            return Vec::new();
+        }
+    }
+    out
+}
+
+/// Certifies `(snapshot_location, digest)` for [`RefreshCleanLedger`] only when:
+/// 1. The observed definition digest matches `expected_digest` (no concurrent index/stored/VC DDL), AND
+/// 2. Every single segment currently in `snapshot_segments` is in `proven_clean_segments`.
+pub(super) fn can_certify_snapshot_clean(
+    expected_digest: Option<u64>,
+    observed_digest: Option<u64>,
+    snapshot_segments: &[Location],
+    proven_clean_segments: &HashSet<Location>,
+) -> Option<u64> {
+    let digest = expected_digest?;
+    if observed_digest != Some(digest) {
+        return None;
+    }
+    snapshot_segments
+        .iter()
+        .all(|loc| proven_clean_segments.contains(loc))
+        .then_some(digest)
+}
+
 /// Executes a single `RefreshSource -> CommitSink` physical plan synchronously inside the
 /// interpreter while running the 5-second live `SHOW PROCESSLIST` telemetry ticker.
 async fn run_quantum_pipeline(
@@ -290,6 +350,7 @@ async fn run_quantum_pipeline(
 fn needs_virtual_column_table_lock(
     fuse_table: &FuseTable,
     component: &RefreshComponentFilter,
+    allow_virtual_in_all: bool,
 ) -> bool {
     if fuse_table.is_temp() {
         return false;
@@ -297,13 +358,20 @@ fn needs_virtual_column_table_lock(
     match component {
         RefreshComponentFilter::VirtualColumns { .. } => true,
         RefreshComponentFilter::All => {
-            fuse_table.enable_virtual_column()
+            allow_virtual_in_all
+                && fuse_table.enable_virtual_column()
                 && !virtual_column_source_fields(&fuse_table.schema())
                     .1
                     .is_empty()
         }
         _ => false,
     }
+}
+
+struct PinnedSnapshotCert {
+    snapshot_location: String,
+    digest: Option<u64>,
+    segments: Vec<Location>,
 }
 
 struct QuantumOutcome {
@@ -313,9 +381,22 @@ struct QuantumOutcome {
     written_bytes: u64,
     weighted_bytes: u64,
     duration_ms: u64,
+    planned_digest: Option<u64>,
     newly_clean_segments: Vec<Location>,
+    committed_clean_segments: Vec<Location>,
+    post_cert: Option<PinnedSnapshotCert>,
     exhausted_snapshot: bool,
     baseline_segments: Vec<Location>,
+}
+
+enum QuantumStep {
+    /// Zero dirty blocks remained in the planned snapshot; carries the exact pinned snapshot
+    /// metadata that was inspected (never a reloaded future snapshot).
+    NoDirtyWork {
+        planned_digest: Option<u64>,
+        pinned_cert: Option<PinnedSnapshotCert>,
+    },
+    Executed(Box<QuantumOutcome>),
 }
 
 /// Plans and executes ONE single-pass refresh quantum on `(catalog, database, table_name)`.
@@ -332,7 +413,7 @@ async fn execute_single_fuse_quantum(
     budget: RefreshPlanBudget<'_>,
     wave: usize,
     telemetry: &RefreshTelemetry,
-) -> Result<Option<QuantumOutcome>> {
+) -> Result<QuantumStep> {
     let quantum_start = Instant::now();
     ctx.clear_table_meta_timestamps_cache();
     ctx.clear_pending_round_error();
@@ -346,7 +427,7 @@ async fn execute_single_fuse_quantum(
     // Pin target by table ID and hold the table lock only when Virtual Column `_vb_v2` refresh
     // is active on this quantum (prevents concurrent VACUUM VIRTUAL COLUMN sweep races).
     let mut lock_guard = None;
-    if needs_virtual_column_table_lock(probe_fuse, component) {
+    if needs_virtual_column_table_lock(probe_fuse, component, budget.allow_virtual_in_all) {
         drop(table);
         lock_guard = ctx
             .clone()
@@ -358,6 +439,19 @@ async fn execute_single_fuse_quantum(
         table.check_mutable_for_maintenance()?;
     }
     let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+    let vector_threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
+    let planned_digest = compute_refresh_digest(
+        fuse_table,
+        vector_threshold,
+        budget.allow_stored_in_all,
+        budget.allow_virtual_in_all,
+    );
+    let pinned_snap_loc = table
+        .get_table_info()
+        .meta
+        .options
+        .get(OPT_KEY_SNAPSHOT_LOCATION)
+        .cloned();
 
     let scan_before = ctx.get_scan_progress().get_values().bytes as u64;
     let write_before = ctx.get_write_progress().get_values().bytes as u64;
@@ -380,16 +474,51 @@ async fn execute_single_fuse_quantum(
         ctx.clone(),
         fuse_table,
         component,
-        push_down,
-        location_selection,
+        push_down.clone(),
+        location_selection.clone(),
         budget,
     )
     .await?
     else {
-        return Ok(None);
+        let pinned_cert = if matches!(component, RefreshComponentFilter::All)
+            && budget.user_block_limit != Some(0)
+            && push_down.is_none()
+            && location_selection.is_none()
+            && let Some(loc) = pinned_snap_loc
+            && let Ok(Some(pinned_snap)) = fuse_table.read_table_snapshot().await
+        {
+            Some(PinnedSnapshotCert {
+                snapshot_location: loc,
+                digest: planned_digest,
+                segments: pinned_snap.segments.clone(),
+            })
+        } else {
+            None
+        };
+        return Ok(QuantumStep::NoDirtyWork {
+            planned_digest,
+            pinned_cert,
+        });
     };
 
+    let base_snapshot_id = snapshot.snapshot_id;
     let baseline_segments = snapshot.segments.clone();
+    let mut dirty_seg_indices = HashSet::new();
+    for p in &parts.partitions {
+        if let Ok(info) = UnifiedRefreshPartInfo::from_part(p) {
+            dirty_seg_indices.insert(info.index.segment_idx);
+        }
+    }
+    for entry in &pre_resolved_mutations {
+        match entry {
+            MutationLogEntry::ReplacedBlock { index, .. }
+            | MutationLogEntry::AppendColumnGroup { index, .. } => {
+                dirty_seg_indices.insert(index.segment_idx);
+            }
+            _ => {}
+        }
+    }
+
     let index_names: Vec<String> = active_indexes.iter().map(|i| i.name.clone()).collect();
     let physical_plan = build_refresh_physical_plan(
         ctx,
@@ -420,6 +549,47 @@ async fn execute_single_fuse_quantum(
     )
     .await?;
 
+    // Inspect post-commit snapshot strictly to verify direct replacement segments for CleanLedger.
+    let mut committed_clean_segments = Vec::new();
+    let mut post_cert = None;
+    if matches!(component, RefreshComponentFilter::All)
+        && push_down.is_none()
+        && location_selection.is_none()
+    {
+        let _ = ctx.evict_table_from_cache(catalog, database, table_name);
+        if let Ok(post_table) = ctx.get_table(catalog, database, table_name).await
+            && post_table.get_id() == expected_table_id
+            && let Ok(post_fuse) = FuseTable::try_from_table(post_table.as_ref())
+            && let Some(post_loc) = post_table
+                .get_table_info()
+                .meta
+                .options
+                .get(OPT_KEY_SNAPSHOT_LOCATION)
+                .cloned()
+            && let Ok(Some(post_snap)) = post_fuse.read_table_snapshot().await
+        {
+            let post_digest = compute_refresh_digest(
+                post_fuse,
+                vector_threshold,
+                budget.allow_stored_in_all,
+                budget.allow_virtual_in_all,
+            );
+            committed_clean_segments = verify_direct_quantum_replacements(
+                base_snapshot_id,
+                &baseline_segments,
+                post_snap.snapshot_id,
+                post_snap.prev_snapshot_id.map(|(id, _)| id),
+                &post_snap.segments,
+                &dirty_seg_indices,
+            );
+            post_cert = Some(PinnedSnapshotCert {
+                snapshot_location: post_loc,
+                digest: post_digest,
+                segments: post_snap.segments.clone(),
+            });
+        }
+    }
+
     let read_delta =
         (ctx.get_scan_progress().get_values().bytes as u64).saturating_sub(scan_before);
     let write_delta =
@@ -439,77 +609,70 @@ async fn execute_single_fuse_quantum(
         duration_ms,
     );
 
-    Ok(Some(QuantumOutcome {
+    Ok(QuantumStep::Executed(Box::new(QuantumOutcome {
         refreshed_blocks,
         counts,
         read_bytes: read_delta,
         written_bytes: write_delta,
         weighted_bytes: planned_weighted_bytes,
         duration_ms,
+        planned_digest,
         newly_clean_segments,
+        committed_clean_segments,
+        post_cert,
         exhausted_snapshot,
         baseline_segments,
-    }))
+    })))
 }
 
-async fn try_stamp_clean_ledger_after_convergence(
-    ctx: &Arc<QueryContext>,
+fn try_certify_and_mark_clean(
+    tenant: &str,
     catalog: &str,
-    database: &str,
-    table_name: &str,
-    expected_table_id: u64,
-    baseline_segments: Option<&HashSet<Location>>,
+    table_id: u64,
+    expected_digest: Option<u64>,
+    cert: Option<&PinnedSnapshotCert>,
+    proven_clean_segments: &HashSet<Location>,
 ) {
-    let Ok(vector_threshold) = ctx.get_settings().get_vector_index_build_threshold() else {
+    let Some(cert) = cert else {
         return;
     };
-    let _ = ctx.evict_table_from_cache(catalog, database, table_name);
-    let Ok(table) = ctx.get_table(catalog, database, table_name).await else {
-        return;
-    };
-    if table.get_id() != expected_table_id {
-        return;
+    if let Some(digest) = can_certify_snapshot_clean(
+        expected_digest,
+        cert.digest,
+        &cert.segments,
+        proven_clean_segments,
+    ) {
+        RefreshCleanLedger::instance().mark_clean(
+            tenant,
+            catalog,
+            table_id,
+            cert.snapshot_location.clone(),
+            digest,
+        );
     }
-    let Ok(fuse) = FuseTable::try_from_table(table.as_ref()) else {
-        return;
-    };
-    let Some(digest) = compute_refresh_digest(fuse, vector_threshold as usize) else {
-        return;
-    };
-    let Some(snap_loc) = table
-        .get_table_info()
-        .meta
-        .options
-        .get(OPT_KEY_SNAPSHOT_LOCATION)
-        .cloned()
-    else {
-        return;
-    };
-    if let Some(base) = baseline_segments {
-        let Ok(Some(latest_snap)) = fuse.read_table_snapshot().await else {
-            return;
-        };
-        if latest_snap.segments.len() > base.len() {
-            return;
-        }
-    }
-    RefreshCleanLedger::instance().mark_clean(catalog, expected_table_id, snap_loc, digest);
 }
 
-/// Shared Materialized View refresh (incremental MV data + any physical Fuse indexes on the MV).
-///
-/// Returns `(did_work, summary_row)` so single-object `REFRESH mv` can report `"CLEAN"` while
-/// batch `REFRESH DATABASE / ALL` can fast-skip zero-work MVs cleanly.
+/// Shared Materialized View refresh (source-table `SELECT` authorization + identity pin +
+/// incremental MV data refresh + any physical Fuse indexes on the MV).
 async fn refresh_materialized_view_object(
     ctx: &Arc<QueryContext>,
     catalog: &str,
     database: &str,
     view_name: &str,
+    expected_mv_id: u64,
     mv_table: Arc<dyn Table>,
     limit: Option<u64>,
     telemetry: &RefreshTelemetry,
 ) -> Result<(bool, RefreshRowSummary)> {
     let mv_start = Instant::now();
+    check_expected_table_id(mv_table.get_id(), Some(expected_mv_id))?;
+    if !is_materialized_view_engine(mv_table.engine()) {
+        return Err(ErrorCode::InvalidOperation(format!(
+            "Materialized view maintenance target changed: '{database}.{view_name}' is no longer a MATERIALIZED VIEW"
+        )));
+    }
+    check_refresh_mv_source_access(ctx.clone(), mv_table.as_ref()).await?;
+
     let before_seq = mv_table.get_table_info().ident.seq;
     let scan_before = ctx.get_scan_progress().get_values().bytes as u64;
     let write_before = ctx.get_write_progress().get_values().bytes as u64;
@@ -520,14 +683,22 @@ async fn refresh_materialized_view_object(
 
     ctx.evict_table_from_cache(catalog, database, view_name)?;
     let refreshed_mv = ctx.get_table(catalog, database, view_name).await?;
+    check_expected_table_id(refreshed_mv.get_id(), Some(expected_mv_id))?;
+    if !is_materialized_view_engine(refreshed_mv.engine()) {
+        return Err(ErrorCode::InvalidOperation(format!(
+            "Materialized view maintenance target changed: '{database}.{view_name}' was replaced after data refresh"
+        )));
+    }
     let mv_data_changed = refreshed_mv.get_table_info().ident.seq != before_seq;
 
     let mut idx_blocks = 0u64;
     let mut idx_counts = ComponentBlockCounts::default();
     let mut hit_limit = false;
     let vector_threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
+    let allow_vc =
+        has_refresh_virtual_column_privilege(ctx.clone(), catalog, database, view_name).await;
     if let Ok(fuse_mv) = FuseTable::try_from_table(refreshed_mv.as_ref())
-        && let Some(digest) = compute_refresh_digest(fuse_mv, vector_threshold)
+        && let Some(digest) = compute_refresh_digest(fuse_mv, vector_threshold, false, allow_vc)
     {
         let snap_loc = refreshed_mv
             .get_table_info()
@@ -537,8 +708,9 @@ async fn refresh_materialized_view_object(
             .cloned();
         let known_clean = snap_loc.as_deref().is_some_and(|loc| {
             RefreshCleanLedger::instance().is_known_clean(
+                &ctx.get_tenant().tenant,
                 catalog,
-                refreshed_mv.get_id(),
+                expected_mv_id,
                 loc,
                 digest,
             )
@@ -549,12 +721,13 @@ async fn refresh_materialized_view_object(
                 catalog,
                 database,
                 view_name,
-                refreshed_mv.get_id(),
+                expected_mv_id,
                 &RefreshComponentFilter::All,
                 None,
                 None,
                 limit,
                 false,
+                allow_vc,
                 true,
                 telemetry,
             )
@@ -718,8 +891,9 @@ async fn execute_single_object_refresh(
         }
         LicenseManagerSwitch::instance()
             .check_enterprise_enabled(ctx.get_license_key(), Feature::MaterializedView)?;
+        let mv_id = table.get_id();
         let (_, row) = refresh_materialized_view_object(
-            ctx, catalog, database, object, table, plan.limit, telemetry,
+            ctx, catalog, database, object, mv_id, table, plan.limit, telemetry,
         )
         .await?;
         return Ok(row);
@@ -741,6 +915,13 @@ async fn execute_single_object_refresh(
     let allow_stored_in_all = LicenseManagerSwitch::instance()
         .check_enterprise_enabled(ctx.get_license_key(), Feature::ComputedColumn)
         .is_ok();
+    let allow_virtual_in_all = match component {
+        RefreshComponentFilter::All => {
+            has_refresh_virtual_column_privilege(ctx.clone(), catalog, database, object).await
+        }
+        RefreshComponentFilter::VirtualColumns { .. } => true,
+        _ => false,
+    };
     let (loc_sel, push_down) =
         resolve_refresh_filter(ctx, &table, &plan.location_selection, &plan.selection)?;
 
@@ -765,6 +946,7 @@ async fn execute_single_object_refresh(
         push_down,
         plan.limit,
         allow_stored_in_all,
+        allow_virtual_in_all,
         !plan.legacy_scalar_output,
         telemetry,
     )
@@ -807,6 +989,7 @@ async fn run_full_fuse_table_refresh(
     push_down: Option<PushDownInfo>,
     user_limit: Option<u64>,
     allow_stored_in_all: bool,
+    allow_virtual_in_all: bool,
     enable_quantum_budget: bool,
     telemetry: &RefreshTelemetry,
 ) -> Result<(u64, ComponentBlockCounts, bool)> {
@@ -823,6 +1006,7 @@ async fn run_full_fuse_table_refresh(
             RefreshPlanBudget {
                 user_block_limit: Some(0),
                 allow_stored_in_all,
+                allow_virtual_in_all,
                 ..Default::default()
             },
             0,
@@ -838,6 +1022,9 @@ async fn run_full_fuse_table_refresh(
         && user_limit.is_none();
 
     let mut clean_segments: HashSet<Location> = HashSet::new();
+    let mut proven_clean_segments: HashSet<Location> = HashSet::new();
+    let mut expected_digest: Option<Option<u64>> = None;
+    let mut digest_drifted = false;
     let mut baseline_segments: Option<HashSet<Location>> = None;
     let mut quantum_cap = DEFAULT_QUANTUM_WEIGHTED_BYTES;
     let mut total_blocks = 0u64;
@@ -854,7 +1041,7 @@ async fn run_full_fuse_table_refresh(
             break;
         }
         telemetry.set_phase("table", wave, format!("{database}.{object}"));
-        let outcome = execute_single_fuse_quantum(
+        let step = execute_single_fuse_quantum(
             ctx,
             catalog,
             database,
@@ -870,29 +1057,54 @@ async fn run_full_fuse_table_refresh(
                 skip_segments: (!clean_segments.is_empty()).then_some(&clean_segments),
                 baseline_segments: baseline_segments.as_ref(),
                 allow_stored_in_all,
+                allow_virtual_in_all,
             },
             wave,
             telemetry,
         )
         .await?;
 
-        let Some(out) = outcome else {
-            if unfiltered_all {
-                try_stamp_clean_ledger_after_convergence(
-                    ctx,
-                    catalog,
-                    database,
-                    object,
-                    expected_table_id,
-                    baseline_segments.as_ref(),
-                )
-                .await;
+        let out = match step {
+            QuantumStep::NoDirtyWork {
+                planned_digest,
+                pinned_cert,
+            } => {
+                match expected_digest {
+                    None => expected_digest = Some(planned_digest),
+                    Some(prev) if prev != planned_digest => digest_drifted = true,
+                    _ => {}
+                }
+                if unfiltered_all && !digest_drifted {
+                    if wave == 0
+                        && let Some(cert) = &pinned_cert
+                    {
+                        // Every segment in the pinned snapshot had 0 dirty blocks.
+                        proven_clean_segments.extend(cert.segments.iter().cloned());
+                    }
+                    try_certify_and_mark_clean(
+                        &ctx.get_tenant().tenant,
+                        catalog,
+                        expected_table_id,
+                        expected_digest.flatten(),
+                        pinned_cert.as_ref(),
+                        &proven_clean_segments,
+                    );
+                }
+                break;
             }
-            break;
+            QuantumStep::Executed(out) => *out,
         };
+
+        match expected_digest {
+            None => expected_digest = Some(out.planned_digest),
+            Some(prev) if prev != out.planned_digest => digest_drifted = true,
+            _ => {}
+        }
 
         total_blocks += out.refreshed_blocks;
         total_counts.merge(out.counts);
+        proven_clean_segments.extend(out.newly_clean_segments.iter().cloned());
+        proven_clean_segments.extend(out.committed_clean_segments);
         clean_segments.extend(out.newly_clean_segments);
         if out.duration_ms > SOFT_QUANTUM_TARGET_MS {
             quantum_cap = (quantum_cap / 2).max(MIN_QUANTUM_WEIGHTED_BYTES);
@@ -903,16 +1115,15 @@ async fn run_full_fuse_table_refresh(
             break;
         }
         if out.exhausted_snapshot || !enable_quantum_budget || loc_sel.is_some() {
-            if unfiltered_all && out.exhausted_snapshot {
-                try_stamp_clean_ledger_after_convergence(
-                    ctx,
+            if unfiltered_all && out.exhausted_snapshot && !digest_drifted {
+                try_certify_and_mark_clean(
+                    &ctx.get_tenant().tenant,
                     catalog,
-                    database,
-                    object,
                     expected_table_id,
-                    baseline_segments.as_ref(),
-                )
-                .await;
+                    expected_digest.flatten(),
+                    out.post_cert.as_ref(),
+                    &proven_clean_segments,
+                );
             }
             break;
         }
@@ -929,8 +1140,12 @@ struct MultiTableState {
     database: String,
     table_name: String,
     table_id: u64,
+    allow_virtual: bool,
+    expected_digest: Option<u64>,
+    digest_drifted: bool,
     quantum_cap: u64,
     clean_segments: HashSet<Location>,
+    proven_clean_segments: HashSet<Location>,
     baseline_segments: HashSet<Location>,
     total_blocks: u64,
     total_counts: ComponentBlockCounts,
@@ -938,7 +1153,7 @@ struct MultiTableState {
     written_bytes: u64,
     duration_ms: u64,
     waves_executed: usize,
-    _claim: TableRefreshClaimGuard<'static>,
+    _claim: TableRefreshClaimGuard,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1046,7 +1261,7 @@ async fn execute_multi_object_refresh(
 
     let mut total_scanned = 0usize;
     let mut fast_skipped = 0usize;
-    let mut tier1_candidates: Vec<(u64, String, String, u64)> = Vec::new();
+    let mut tier1_candidates: Vec<(u64, String, String, u64, bool)> = Vec::new();
     let mut tier2_mv_nodes: Vec<MvNode<(String, String)>> = Vec::new();
     let mut tier3_external: Vec<(String, String)> = Vec::new();
     let mut summary_rows: Vec<RefreshRowSummary> = Vec::new();
@@ -1085,7 +1300,7 @@ async fn execute_multi_object_refresh(
             let tbl_name = info.name.clone();
             let engine = tbl.engine();
 
-            // Explicitly exclude DYNAMIC TABLEs, logical VIEWs, and STREAMs from batch REFRESH.
+            // Explicitly exclude DYNAMIC TABLE, logical VIEW, and STREAM objects from batch REFRESH.
             if is_dynamic_table_engine(engine)
                 || engine.eq_ignore_ascii_case("VIEW")
                 || tbl.is_stream()
@@ -1110,7 +1325,15 @@ async fn execute_multi_object_refresh(
                 if tbl.check_mutable_for_maintenance().is_err() {
                     continue;
                 }
-                let Some(digest) = compute_refresh_digest(fuse, vector_threshold) else {
+                let allow_vc = if fuse.enable_virtual_column() {
+                    has_refresh_virtual_column_privilege(ctx.clone(), catalog, &db_name, &tbl_name)
+                        .await
+                } else {
+                    false
+                };
+                let Some(digest) =
+                    compute_refresh_digest(fuse, vector_threshold, allow_stored, allow_vc)
+                else {
                     fast_skipped += 1;
                     continue;
                 };
@@ -1119,6 +1342,7 @@ async fn execute_multi_object_refresh(
                     continue;
                 };
                 if RefreshCleanLedger::instance().is_known_clean(
+                    &tenant.tenant,
                     catalog,
                     tbl.get_id(),
                     snap_loc,
@@ -1128,7 +1352,13 @@ async fn execute_multi_object_refresh(
                     continue;
                 }
                 let size_hint = info.meta.statistics.compressed_data_bytes;
-                tier1_candidates.push((size_hint, db_name.clone(), tbl_name, tbl.get_id()));
+                tier1_candidates.push((
+                    size_hint,
+                    db_name.clone(),
+                    tbl_name,
+                    tbl.get_id(),
+                    allow_vc,
+                ));
             } else if engine.eq_ignore_ascii_case("ICEBERG") {
                 tier3_external.push((db_name.clone(), tbl_name));
             }
@@ -1167,7 +1397,7 @@ async fn execute_multi_object_refresh(
     let mut drr_queue: CostDrrQueue<MultiTableState> =
         CostDrrQueue::new(DEFAULT_QUANTUM_WEIGHTED_BYTES);
 
-    for (_, db_name, tbl_name, table_id) in tier1_candidates {
+    for (_, db_name, tbl_name, table_id, allow_vc) in tier1_candidates {
         if remaining_global_blocks == Some(0) {
             dirty_gauge.dec_one();
             continue;
@@ -1175,7 +1405,9 @@ async fn execute_multi_object_refresh(
         ctx.check_aborting()
             .map_err(|e| e.with_context("executing Tier-1 Wave-0 refresh"))?;
 
-        let Some(claim) = RefreshCleanLedger::instance().try_claim_table(catalog, table_id) else {
+        let Some(claim) =
+            RefreshCleanLedger::instance().try_claim_table(&tenant.tenant, catalog, table_id)
+        else {
             dirty_gauge.dec_one();
             telemetry.inc_completed();
             summary_rows.push(RefreshRowSummary {
@@ -1209,6 +1441,7 @@ async fn execute_multi_object_refresh(
                 skip_segments: None,
                 baseline_segments: None,
                 allow_stored_in_all: allow_stored,
+                allow_virtual_in_all: allow_vc,
             },
             0,
             telemetry,
@@ -1216,17 +1449,31 @@ async fn execute_multi_object_refresh(
         .await;
 
         match res {
-            Ok(None) => {
-                try_stamp_clean_ledger_after_convergence(
-                    ctx, catalog, &db_name, &tbl_name, table_id, None,
-                )
-                .await;
+            Ok(QuantumStep::NoDirtyWork {
+                planned_digest,
+                pinned_cert,
+            }) => {
+                if let Some(cert) = &pinned_cert {
+                    let proven: HashSet<Location> = cert.segments.iter().cloned().collect();
+                    try_certify_and_mark_clean(
+                        &tenant.tenant,
+                        catalog,
+                        table_id,
+                        planned_digest,
+                        Some(cert),
+                        &proven,
+                    );
+                }
                 metrics_inc_refresh_fast_skipped_objects(1);
                 telemetry.inc_fast_skipped(1);
                 telemetry.inc_completed();
                 dirty_gauge.dec_one();
             }
-            Ok(Some(out)) => {
+            Ok(QuantumStep::Executed(out)) => {
+                let mut proven_clean_segments: HashSet<Location> =
+                    out.newly_clean_segments.iter().cloned().collect();
+                proven_clean_segments.extend(out.committed_clean_segments);
+
                 if let Some(rem) = &mut remaining_global_blocks {
                     *rem = rem.saturating_sub(out.refreshed_blocks);
                 }
@@ -1234,10 +1481,14 @@ async fn execute_multi_object_refresh(
                     remaining_global_blocks == Some(0) && !out.exhausted_snapshot;
                 if out.exhausted_snapshot || hit_global_limit {
                     if out.exhausted_snapshot {
-                        try_stamp_clean_ledger_after_convergence(
-                            ctx, catalog, &db_name, &tbl_name, table_id, None,
-                        )
-                        .await;
+                        try_certify_and_mark_clean(
+                            &tenant.tenant,
+                            catalog,
+                            table_id,
+                            out.planned_digest,
+                            out.post_cert.as_ref(),
+                            &proven_clean_segments,
+                        );
                     }
                     finalize_converged_table(
                         &mut summary_rows,
@@ -1270,8 +1521,12 @@ async fn execute_multi_object_refresh(
                             database: db_name,
                             table_name: tbl_name,
                             table_id,
+                            allow_virtual: allow_vc,
+                            expected_digest: out.planned_digest,
+                            digest_drifted: false,
                             quantum_cap,
                             clean_segments,
+                            proven_clean_segments,
                             baseline_segments,
                             total_blocks: out.refreshed_blocks,
                             total_counts: out.counts,
@@ -1349,6 +1604,7 @@ async fn execute_multi_object_refresh(
                 skip_segments: (!st.clean_segments.is_empty()).then_some(&st.clean_segments),
                 baseline_segments: Some(&st.baseline_segments),
                 allow_stored_in_all: allow_stored,
+                allow_virtual_in_all: st.allow_virtual,
             },
             wave,
             telemetry,
@@ -1356,16 +1612,23 @@ async fn execute_multi_object_refresh(
         .await;
 
         match res {
-            Ok(None) => {
-                try_stamp_clean_ledger_after_convergence(
-                    ctx,
-                    catalog,
-                    &st.database,
-                    &st.table_name,
-                    st.table_id,
-                    Some(&st.baseline_segments),
-                )
-                .await;
+            Ok(QuantumStep::NoDirtyWork {
+                planned_digest,
+                pinned_cert,
+            }) => {
+                if st.expected_digest != planned_digest {
+                    st.digest_drifted = true;
+                }
+                if !st.digest_drifted {
+                    try_certify_and_mark_clean(
+                        &tenant.tenant,
+                        catalog,
+                        st.table_id,
+                        st.expected_digest,
+                        pinned_cert.as_ref(),
+                        &st.proven_clean_segments,
+                    );
+                }
                 finalize_converged_table(
                     &mut summary_rows,
                     telemetry,
@@ -1380,12 +1643,19 @@ async fn execute_multi_object_refresh(
                     st.duration_ms,
                 );
             }
-            Ok(Some(out)) => {
+            Ok(QuantumStep::Executed(out)) => {
+                if st.expected_digest != out.planned_digest {
+                    st.digest_drifted = true;
+                }
                 st.total_blocks += out.refreshed_blocks;
                 st.total_counts.merge(out.counts);
                 st.read_bytes += out.read_bytes;
                 st.written_bytes += out.written_bytes;
                 st.duration_ms += out.duration_ms;
+                st.proven_clean_segments
+                    .extend(out.newly_clean_segments.iter().cloned());
+                st.proven_clean_segments
+                    .extend(out.committed_clean_segments);
                 st.clean_segments.extend(out.newly_clean_segments);
                 st.waves_executed += 1;
                 if out.duration_ms > SOFT_QUANTUM_TARGET_MS {
@@ -1397,16 +1667,15 @@ async fn execute_multi_object_refresh(
                 let hit_global_limit =
                     remaining_global_blocks == Some(0) && !out.exhausted_snapshot;
                 if out.exhausted_snapshot || hit_global_limit {
-                    if out.exhausted_snapshot {
-                        try_stamp_clean_ledger_after_convergence(
-                            ctx,
+                    if out.exhausted_snapshot && !st.digest_drifted {
+                        try_certify_and_mark_clean(
+                            &tenant.tenant,
                             catalog,
-                            &st.database,
-                            &st.table_name,
                             st.table_id,
-                            Some(&st.baseline_segments),
-                        )
-                        .await;
+                            st.expected_digest,
+                            out.post_cert.as_ref(),
+                            &st.proven_clean_segments,
+                        );
                     }
                     finalize_converged_table(
                         &mut summary_rows,
@@ -1454,6 +1723,7 @@ async fn execute_multi_object_refresh(
         }
         ctx.check_aborting()
             .map_err(|e| e.with_context("executing Tier-2 Materialized View refresh"))?;
+        let expected_mv_id = mv_node.table_id;
         let (db_name, view_name) = mv_node.payload;
         telemetry.set_phase("2/3(mvs)", 0, format!("{db_name}.{view_name}"));
         telemetry.emit_status(ctx);
@@ -1466,6 +1736,7 @@ async fn execute_multi_object_refresh(
                 catalog,
                 &db_name,
                 &view_name,
+                expected_mv_id,
                 mv_table,
                 remaining_global_blocks,
                 telemetry,
@@ -1546,7 +1817,13 @@ async fn execute_multi_object_refresh(
 
 #[cfg(test)]
 mod tests {
+    use uuid::Uuid;
+
     use super::*;
+
+    fn loc(s: &str) -> Location {
+        (s.to_string(), 4)
+    }
 
     #[test]
     fn test_topological_sort_mvs_orders_dependency_chains_and_breaks_ties() {
@@ -1609,5 +1886,68 @@ mod tests {
 
         assert_eq!(&turn_order[..3], &["huge", "med_a", "med_b"]);
         assert_eq!(turn_order.len(), 7);
+    }
+
+    #[test]
+    fn test_clean_snapshot_certification_rejects_concurrent_append_ddl_occ_and_replacement() {
+        let s0 = Uuid::from_u128(1);
+        let s1 = Uuid::from_u128(2);
+        let s_concurrent = Uuid::from_u128(3);
+        let base_segs = vec![loc("seg_a0"), loc("seg_b0")];
+        let dirty = HashSet::from([1usize]);
+
+        // 1. Direct child commit without concurrent changes certifies replacement `seg_b1`.
+        let post_segs = vec![loc("seg_a0"), loc("seg_b1")];
+        let committed =
+            verify_direct_quantum_replacements(s0, &base_segs, s1, Some(s0), &post_segs, &dirty);
+        assert_eq!(committed, vec![loc("seg_b1")]);
+        let mut proven: HashSet<Location> = HashSet::from([loc("seg_a0")]);
+        proven.extend(committed);
+        assert_eq!(
+            can_certify_snapshot_clean(Some(77), Some(77), &post_segs, &proven),
+            Some(77)
+        );
+
+        // 2. Concurrent DDL changed definition digest (77 -> 88): certification rejected.
+        assert_eq!(
+            can_certify_snapshot_clean(Some(77), Some(88), &post_segs, &proven),
+            None
+        );
+
+        // 3. Concurrent INSERT appended `seg_c_new` after commit (`prev_snapshot_id = s1 != s0`): rejected.
+        let appended_segs = vec![loc("seg_a0"), loc("seg_b1"), loc("seg_c_new")];
+        assert!(
+            verify_direct_quantum_replacements(
+                s0,
+                &base_segs,
+                s_concurrent,
+                Some(s1),
+                &appended_segs,
+                &dirty,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            can_certify_snapshot_clean(Some(77), Some(77), &appended_segs, &proven),
+            None
+        );
+
+        // 4. OCC rebase against concurrent `OPTIMIZE` (`prev_snapshot_id = s_concurrent != s0`)
+        //    that replaced `seg_b0` with `seg_b_opt` (dropping our planned replacement): rejected!
+        let occ_rebased_segs = vec![loc("seg_a0"), loc("seg_b_opt")];
+        let occ_committed = verify_direct_quantum_replacements(
+            s0,
+            &base_segs,
+            s1,
+            Some(s_concurrent),
+            &occ_rebased_segs,
+            &dirty,
+        );
+        assert!(occ_committed.is_empty());
+        let occ_proven = HashSet::from([loc("seg_a0")]);
+        assert_eq!(
+            can_certify_snapshot_clean(Some(77), Some(77), &occ_rebased_segs, &occ_proven),
+            None
+        );
     }
 }

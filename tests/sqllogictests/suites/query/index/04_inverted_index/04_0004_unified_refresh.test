@@ -214,6 +214,34 @@ SELECT count(*) FROM fuse_snapshot('test_unified_refresh_oss_b', 't_other_db');
 ----
 2
 
+## Legacy `REFRESH VIRTUAL COLUMN ... LIMIT 0` preserves unlimited sentinel, whereas unified `LIMIT 0` refreshes 0 blocks.
+statement ok
+CREATE TABLE test_unified_refresh_oss_b.t_vc_lim0 (id INT, v VARIANT) ENABLE_VIRTUAL_COLUMN = FALSE;
+
+statement ok
+INSERT INTO test_unified_refresh_oss_b.t_vc_lim0 VALUES (1, '{"x": 10}');
+
+statement ok
+ALTER TABLE test_unified_refresh_oss_b.t_vc_lim0 SET OPTIONS (ENABLE_VIRTUAL_COLUMN = TRUE);
+
+statement ok
+REFRESH test_unified_refresh_oss_b.t_vc_lim0 VIRTUAL COLUMNS LIMIT 0;
+
+query I
+SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_unified_refresh_oss_b', 't_vc_lim0');
+----
+0
+
+query I
+REFRESH VIRTUAL COLUMN FOR test_unified_refresh_oss_b.t_vc_lim0 LIMIT 0;
+----
+1
+
+query I
+SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_unified_refresh_oss_b', 't_vc_lim0');
+----
+1
+
 statement ok
 UNSET vector_index_build_threshold;
 

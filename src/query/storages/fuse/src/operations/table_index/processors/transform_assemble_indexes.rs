@@ -53,9 +53,16 @@ use crate::io::read::load_vector_index_meta;
 use crate::operations::table_index::inverted_index::write_pending_inverted_index;
 use crate::operations::table_index::meta::BuiltSpatialIndex;
 use crate::operations::table_index::meta::IndexArtifact;
+use crate::operations::table_index::meta::PreparedBloomIndex;
 use crate::operations::table_index::meta::WrittenVectorIndex;
 use crate::operations::table_index::plan::load_existing_bloom_meta;
 use crate::operations::table_index::plan::load_existing_spatial_meta;
+
+pub(crate) struct LoadedRetainedBloom {
+    path: String,
+    retained: Option<BlockFilter>,
+    old_filter_keys: Vec<String>,
+}
 
 #[derive(Clone)]
 pub(crate) struct IndexArtifactAssembler {
@@ -93,13 +100,18 @@ impl IndexArtifactAssembler {
     ) -> Result<u64> {
         let mut pending_inverted = Vec::new();
         let mut pending_vectors = Vec::new();
-        let mut blooms = Vec::new();
+        let mut prepared_blooms = Vec::new();
         let mut spatial = Vec::new();
         for artifact in artifacts {
             match artifact {
                 IndexArtifact::PendingInverted(index) => pending_inverted.push(index),
                 IndexArtifact::PendingVector(index) => pending_vectors.push(index),
-                IndexArtifact::Bloom(index) => blooms.push(index),
+                IndexArtifact::PreparedBloom(index) => prepared_blooms.push(index),
+                IndexArtifact::Bloom(_) => {
+                    return Err(ErrorCode::Internal(
+                        "Unencoded BloomIndex must be serialized on sync CPU thread before async upload",
+                    ));
+                }
                 IndexArtifact::Spatial(index) => spatial.push(index),
             }
         }
@@ -161,8 +173,8 @@ impl IndexArtifactAssembler {
         if !vectors.is_empty() {
             self.merge_vectors(updated, vectors).await?;
         }
-        if !blooms.is_empty() {
-            written_bytes += self.merge_blooms(updated, blooms).await?;
+        for prepared in prepared_blooms {
+            written_bytes += self.write_prepared_bloom(updated, prepared).await?;
         }
         if !spatial.is_empty() {
             written_bytes += self.merge_spatial(updated, spatial).await?;
@@ -224,19 +236,19 @@ impl IndexArtifactAssembler {
         Ok(())
     }
 
-    async fn merge_blooms(&self, block: &mut BlockMeta, results: Vec<BloomIndex>) -> Result<u64> {
-        // Preserve Ngram refresh's fixed path and read/modify/write semantics.
-        // Only combine contributions here: ordinary Bloom filters are reused,
-        // never rebuilt or migrated as part of refresh.
+    /// Async I/O stage: loads retained non-replaced Bloom columns from existing `_i_b/` file.
+    pub(crate) async fn load_retained_bloom(
+        &self,
+        block: &BlockMeta,
+        results: &[BloomIndex],
+    ) -> Result<LoadedRetainedBloom> {
         let path = TableMetaLocationGenerator::gen_bloom_index_location_from_block_location(
             &block.location.0,
         );
         let existing_bloom =
             load_existing_bloom_meta(&self.operator, block, self.ctx.cache_policy()).await?;
-        let mut fields = Vec::new();
-        let mut filters = Vec::new();
         let mut replaced_prefixes = HashSet::new();
-        for result in &results {
+        for result in results {
             for field in result.filter_schema.fields() {
                 let prefix = field
                     .name()
@@ -247,6 +259,7 @@ impl IndexArtifactAssembler {
             }
         }
         let mut old_ngram_names = Vec::new();
+        let mut retained = None;
         if let Some(meta) = &existing_bloom {
             let names = meta
                 .columns
@@ -264,18 +277,42 @@ impl IndexArtifactAssembler {
                 })
                 .collect::<Vec<_>>();
             if !names.is_empty() {
-                let old = load_bloom_filter_by_columns(
-                    self.operator.clone(),
-                    &ReadSettings::from_ctx(&self.ctx)?,
-                    &names,
-                    &path,
-                    block.bloom_filter_index_size,
-                    self.ctx.cache_policy(),
-                )
-                .await?;
-                fields.extend(old.filter_schema.fields().iter().cloned());
-                filters.extend(old.filters);
+                retained = Some(
+                    load_bloom_filter_by_columns(
+                        self.operator.clone(),
+                        &ReadSettings::from_ctx(&self.ctx)?,
+                        &names,
+                        &path,
+                        block.bloom_filter_index_size,
+                        self.ctx.cache_policy(),
+                    )
+                    .await?,
+                );
             }
+        }
+        let old_filter_keys = old_ngram_names
+            .iter()
+            .map(|name| BloomColumnFilterReader::cache_key(&path, name))
+            .collect();
+        Ok(LoadedRetainedBloom {
+            path,
+            retained,
+            old_filter_keys,
+        })
+    }
+
+    /// Sync CPU stage: combines retained and newly built Bloom columns and encodes Parquet bytes
+    /// (`blocks_to_parquet`) strictly off `GlobalIORuntime`.
+    pub(crate) fn encode_merged_bloom(
+        &self,
+        loaded: LoadedRetainedBloom,
+        results: Vec<BloomIndex>,
+    ) -> Result<PreparedBloomIndex> {
+        let mut fields = Vec::new();
+        let mut filters = Vec::new();
+        if let Some(old) = loaded.retained {
+            fields.extend(old.filter_schema.fields().iter().cloned());
+            filters.extend(old.filters);
         }
         for result in results {
             for (field, filter) in result
@@ -294,19 +331,31 @@ impl IndexArtifactAssembler {
             filters,
             BlockFilter::VERSION,
         )?;
-        let state =
-            BloomIndexState::from_bloom_index(&bloom, (path.clone(), BlockFilter::VERSION))?;
-        let written_size = state.size();
+        let state = BloomIndexState::from_bloom_index(&bloom, (loaded.path, BlockFilter::VERSION))?;
+        Ok(PreparedBloomIndex {
+            state,
+            old_filter_keys: loaded.old_filter_keys,
+        })
+    }
+
+    /// Async I/O stage: writes pre-encoded Ngram/Bloom Parquet bytes to storage.
+    async fn write_prepared_bloom(
+        &self,
+        block: &mut BlockMeta,
+        prepared: PreparedBloomIndex,
+    ) -> Result<u64> {
+        let written_size = prepared.state.size();
         if !block.is_split() && block.bloom_filter_index_location.is_none() {
-            block.bloom_filter_index_location = Some(state.location.clone());
+            block.bloom_filter_index_location = Some(prepared.state.location.clone());
         }
         block.bloom_filter_index_size = written_size;
-        block.ngram_filter_index_size = state.ngram_size();
-        let old_filter_keys = old_ngram_names
-            .iter()
-            .map(|name| BloomColumnFilterReader::cache_key(&path, name))
-            .collect();
-        BlockWriter::rewrite_bloom_index_state(&self.operator, state, old_filter_keys).await?;
+        block.ngram_filter_index_size = prepared.state.ngram_size();
+        BlockWriter::rewrite_bloom_index_state(
+            &self.operator,
+            prepared.state,
+            prepared.old_filter_keys,
+        )
+        .await?;
         Ok(written_size)
     }
 

@@ -309,6 +309,34 @@ pub(crate) async fn validate_share_management_for_connection(
         .await
 }
 
+pub(crate) async fn check_refresh_mv_source_access(
+    ctx: Arc<QueryContext>,
+    mv_table: &dyn Table,
+) -> Result<()> {
+    PrivilegeAccess::new(ctx)
+        .validate_mv_source_access(mv_table)
+        .await
+}
+
+pub(crate) async fn has_refresh_virtual_column_privilege(
+    ctx: Arc<QueryContext>,
+    catalog_name: &str,
+    db_name: &str,
+    table_name: &str,
+) -> bool {
+    PrivilegeAccess::new(ctx)
+        .validate_table_access(
+            catalog_name,
+            db_name,
+            table_name,
+            UserPrivilegeType::Super,
+            false,
+            false,
+        )
+        .await
+        .is_ok()
+}
+
 pub(crate) async fn validate_share_object_by_id(
     ctx: Arc<QueryContext>,
     database_id: u64,
@@ -2566,7 +2594,7 @@ impl AccessChecker for PrivilegeAccess {
                     }
                     RefreshScope::Object { catalog, database, object, component } => {
                         match component {
-                            RefreshComponentFilter::VirtualColumns { .. } if plan.legacy_scalar_output => {
+                            RefreshComponentFilter::VirtualColumns { .. } => {
                                 self.validate_table_access(catalog, database, object, UserPrivilegeType::Super, false, false).await?
                             }
                             RefreshComponentFilter::StoredColumns { .. } => {
@@ -2575,7 +2603,7 @@ impl AccessChecker for PrivilegeAccess {
                             RefreshComponentFilter::Indexes { .. } => {
                                 self.validate_table_index_access(catalog, database, object).await?
                             }
-                            RefreshComponentFilter::All | RefreshComponentFilter::VirtualColumns { .. } => {
+                            RefreshComponentFilter::All => {
                                 self.access_system_history(Some(catalog), Some(database), None, UserPrivilegeType::Alter)?;
                                 let table = self.ctx.get_table(catalog, database, object).await?;
                                 if is_materialized_view_engine(table.engine()) {

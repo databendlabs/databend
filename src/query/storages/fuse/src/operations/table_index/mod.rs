@@ -43,6 +43,7 @@ pub(crate) use plan::load_existing_spatial_meta;
 pub(crate) use plan::needs_ngram_refresh;
 pub(crate) use plan::needs_spatial_refresh;
 pub(crate) use processors::IndexArtifactAssembler;
+pub(crate) use processors::LoadedRetainedBloom;
 pub(crate) use processors::build_index_artifacts_for_block;
 
 pub async fn do_refresh_table_index(

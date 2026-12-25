@@ -36,6 +36,7 @@ use databend_common_metrics::storage::metrics_inc_refresh_write_bytes;
 use databend_common_pipeline::core as pipe;
 use databend_common_sql as sql;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_index::BloomIndex;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
@@ -64,6 +65,7 @@ use crate::operations::stored_column::stored_sql;
 use crate::operations::table_index::IndexArtifact;
 use crate::operations::table_index::IndexArtifactAssembler;
 use crate::operations::table_index::IndexSpec;
+use crate::operations::table_index::LoadedRetainedBloom;
 use crate::operations::table_index::build_index_artifacts_for_block;
 use crate::operations::table_index::build_index_specs;
 use crate::operations::virtual_column::build_virtual_column_state;
@@ -127,6 +129,8 @@ enum ProcessorState {
     Read(PreparedWork),
     BuildRaw(PreparedWork, BlockReadResult),
     BuildPreDecoded(PreparedWork, DataBlock),
+    LoadExistingBloom(BuiltPayload, Vec<BloomIndex>),
+    EncodeBloom(BuiltPayload, LoadedRetainedBloom, Vec<BloomIndex>),
     Write(BuiltPayload),
     Out(DataBlock),
 }
@@ -354,6 +358,23 @@ impl UnifiedRefreshProcessor {
             vc_state,
         })
     }
+
+    fn route_after_cpu_build(mut payload: BuiltPayload) -> ProcessorState {
+        let mut blooms = Vec::new();
+        let mut others = Vec::with_capacity(payload.index_artifacts.len());
+        for art in payload.index_artifacts {
+            match art {
+                IndexArtifact::Bloom(b) => blooms.push(b),
+                other => others.push(other),
+            }
+        }
+        payload.index_artifacts = others;
+        if blooms.is_empty() {
+            ProcessorState::Write(payload)
+        } else {
+            ProcessorState::LoadExistingBloom(payload, blooms)
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -402,11 +423,15 @@ impl pipe::Processor for UnifiedRefreshProcessor {
                     }
                 }
             }
-            s @ (ProcessorState::Read(_) | ProcessorState::Write(_)) => {
+            s @ (ProcessorState::Read(_)
+            | ProcessorState::LoadExistingBloom(..)
+            | ProcessorState::Write(_)) => {
                 self.state = s;
                 Ok(pipe::Event::Async)
             }
-            s @ (ProcessorState::BuildRaw(..) | ProcessorState::BuildPreDecoded(..)) => {
+            s @ (ProcessorState::BuildRaw(..)
+            | ProcessorState::BuildPreDecoded(..)
+            | ProcessorState::EncodeBloom(..)) => {
                 self.state = s;
                 Ok(pipe::Event::Sync)
             }
@@ -444,10 +469,20 @@ impl pipe::Processor for UnifiedRefreshProcessor {
                 } else {
                     decoded
                 };
-                self.state = ProcessorState::Write(self.build_from_decoded(w, raw_block)?);
+                self.state = Self::route_after_cpu_build(self.build_from_decoded(w, raw_block)?);
             }
             ProcessorState::BuildPreDecoded(w, pre_block) => {
-                self.state = ProcessorState::Write(self.build_from_decoded(w, pre_block)?);
+                self.state = Self::route_after_cpu_build(self.build_from_decoded(w, pre_block)?);
+            }
+            ProcessorState::EncodeBloom(mut payload, loaded, blooms) => {
+                let prepared = self
+                    .cfg
+                    .index_assembler
+                    .encode_merged_bloom(loaded, blooms)?;
+                payload
+                    .index_artifacts
+                    .push(IndexArtifact::PreparedBloom(prepared));
+                self.state = ProcessorState::Write(payload);
             }
             _ => {
                 return Err(ErrorCode::Internal(
@@ -481,6 +516,13 @@ impl pipe::Processor for UnifiedRefreshProcessor {
                     .sum();
                 metrics_inc_refresh_read_bytes(compressed_bytes);
                 self.state = ProcessorState::BuildRaw(w, res);
+            }
+            ProcessorState::LoadExistingBloom(payload, blooms) => {
+                let loaded = cfg
+                    .index_assembler
+                    .load_retained_bloom(&payload.part.block_meta, &blooms)
+                    .await?;
+                self.state = ProcessorState::EncodeBloom(payload, loaded, blooms);
             }
             ProcessorState::Write(payload) => {
                 let BuiltPayload {

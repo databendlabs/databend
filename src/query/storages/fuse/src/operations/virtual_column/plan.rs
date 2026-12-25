@@ -21,10 +21,12 @@ use std::hash::Hasher;
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
+use databend_common_base::base::GlobalInstance;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::CatchUnwindFuture;
@@ -658,24 +660,46 @@ fn create_planning_runtime(workers: usize, name: &str) -> Result<Runtime> {
     Runtime::with_worker_threads(workers, Some(name.to_owned()))
 }
 
+#[derive(Default)]
+struct PlanningRuntimeHolder {
+    runtime: OnceLock<Arc<Runtime>>,
+    init_lock: Mutex<()>,
+}
+
+impl PlanningRuntimeHolder {
+    fn get_or_try_init(&self) -> Result<Arc<Runtime>> {
+        if let Some(runtime) = self.runtime.get() {
+            return Ok(runtime.clone());
+        }
+        let _init = self.init_lock.lock();
+        if let Some(runtime) = self.runtime.get() {
+            return Ok(runtime.clone());
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let runtime = Arc::new(create_planning_runtime(
+            workers,
+            "refresh-virtual-column-plan",
+        )?);
+        Ok(self.runtime.get_or_init(|| runtime).clone())
+    }
+}
+
+pub(crate) fn init_planning_runtime_holder() {
+    GlobalInstance::set(Arc::new(PlanningRuntimeHolder::default()));
+}
+
 /// The runtime planning tasks of all refreshes share. Sampling is CPU bound, so it
 /// runs off the query task; a shared pool keeps concurrent refreshes from each
 /// starting threads, and each refresh still keeps at most its window of tasks in
-/// flight. Nothing is shut down per refresh, so a killed refresh returns at once
-/// while an aborted decode finishes its current poll in the background.
-pub(crate) fn planning_runtime() -> Result<&'static Runtime> {
-    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    if let Some(runtime) = RUNTIME.get() {
-        return Ok(runtime);
+/// flight. Scoped to `GlobalInstance` so `SingletonType::Testing` threads never
+/// cross-talk across `TestFixture`s.
+pub(crate) fn planning_runtime() -> Result<Arc<Runtime>> {
+    if let Some(holder) = GlobalInstance::try_get::<Arc<PlanningRuntimeHolder>>() {
+        return holder.get_or_try_init();
     }
-    static INIT: Mutex<()> = Mutex::new(());
-    let _init = INIT.lock();
-    if let Some(runtime) = RUNTIME.get() {
-        return Ok(runtime);
-    }
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let runtime = create_planning_runtime(workers, "refresh-virtual-column-plan")?;
-    Ok(RUNTIME.get_or_init(|| runtime))
+    static FALLBACK: LazyLock<Arc<PlanningRuntimeHolder>> =
+        LazyLock::new(|| Arc::new(PlanningRuntimeHolder::default()));
+    FALLBACK.get_or_try_init()
 }
 
 /// Segments to plan, in snapshot order. Locations are borrowed, and only copied
@@ -2238,7 +2262,7 @@ mod tests {
         use std::time::Duration;
 
         // All refreshes share one planning pool; nothing is started per refresh.
-        assert!(std::ptr::eq(planning_runtime()?, planning_runtime()?));
+        assert!(Arc::ptr_eq(&planning_runtime()?, &planning_runtime()?));
 
         let runtime = planning_runtime()?;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();

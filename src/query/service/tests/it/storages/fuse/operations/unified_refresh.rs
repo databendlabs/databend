@@ -13,9 +13,14 @@
 // limitations under the License.
 
 use databend_common_catalog::table::Table;
+use databend_common_exception::ErrorCode;
 use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::types::number::NumberScalar;
+use databend_common_meta_app::principal::AuthInfo;
+use databend_common_meta_app::principal::GrantObject;
+use databend_common_meta_app::principal::UserInfo;
+use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_query::sessions::TableContextProgress;
@@ -219,6 +224,174 @@ async fn test_refresh_all_isolates_corrupted_table_and_converges_healthy_sibling
     assert_eq!(healthy_row.refreshed_blocks, 1);
     assert!(healthy_row.written_bytes > 0);
     assert!(healthy_row.error.is_none());
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_virtual_column_overwrite_advances_past_noop_pathless_quantum() -> anyhow::Result<()> {
+    use databend_common_sql::plans::RefreshComponentFilter;
+    use databend_common_storages_fuse::operations::RefreshPlanBudget;
+    use databend_common_storages_fuse::operations::plan_unified_refresh;
+
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    fixture
+        .execute_command("SET enable_compact_after_write = 0")
+        .await?;
+    fixture
+        .execute_command(&format!(
+            "CREATE TABLE {db}.t_vc_ow (id INT, v VARIANT) ENABLE_VIRTUAL_COLUMN = TRUE"
+        ))
+        .await?;
+    // Older segment (index 1 in newest-first snapshot): object with sidecar paths.
+    fixture
+        .execute_command(&format!(
+            "INSERT INTO {db}.t_vc_ow VALUES (1, '{{\"k\": 100}}')"
+        ))
+        .await?;
+    // Newest segment (index 0 in newest-first snapshot): scalar array (`S1` authoritative 0-path).
+    fixture
+        .execute_command(&format!("INSERT INTO {db}.t_vc_ow VALUES (2, '[1, 2, 3]')"))
+        .await?;
+    fixture
+        .execute_command(&format!("REFRESH {db}.t_vc_ow"))
+        .await?;
+
+    let ctx = fixture.new_query_ctx().await?;
+    let tbl = ctx
+        .get_table(&fixture.default_catalog_name(), &db, "t_vc_ow")
+        .await?;
+    let fuse = FuseTable::try_from_table(tbl.as_ref())?;
+
+    // Force `quantum_weighted_bytes = Some(1)` so the leading `S1` pathless segment fills the
+    // initial quantum estimate on its own; planner must continue past the 0-mutation segment
+    // and schedule the trailing sidecar-bearing segment rather than returning `None`.
+    let planned = plan_unified_refresh(
+        ctx,
+        fuse,
+        &RefreshComponentFilter::VirtualColumns { overwrite: true },
+        None,
+        None,
+        RefreshPlanBudget {
+            quantum_weighted_bytes: Some(1),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let planned =
+        planned.expect("overwrite must advance past leading S1 no-op segment to trailing segment");
+    assert_eq!(planned.refreshed_blocks, 1);
+    assert_eq!(planned.newly_clean_segments.len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_virtual_column_super_privilege_and_role_scoped_clean_ledger() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    let session = fixture.default_session();
+    let mut admin = session.get_current_user()?;
+    admin.grants.grant_role("account_admin".to_string());
+    session.set_authed_user(admin.clone(), None).await?;
+    session.set_current_role_checked("account_admin").await?;
+
+    for sql in [
+        "SET enable_compact_after_write = 0",
+        "CREATE DATABASE vc_rbac_db",
+        "CREATE TABLE vc_rbac_db.t_vc (id INT, body STRING, v VARIANT) ENABLE_VIRTUAL_COLUMN = FALSE",
+        "INSERT INTO vc_rbac_db.t_vc VALUES (1, 'rbac check', '{\"secret_path\": 42}')",
+        "ALTER TABLE vc_rbac_db.t_vc SET OPTIONS (ENABLE_VIRTUAL_COLUMN = TRUE)",
+        "CREATE ASYNC INVERTED INDEX idx_rbac_body ON vc_rbac_db.t_vc(body)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+
+    let ctx = fixture.new_query_ctx().await?;
+    let catalog = ctx.get_default_catalog()?;
+    let tenant = ctx.get_tenant();
+    let db_id = catalog
+        .get_database(&tenant, "vc_rbac_db")
+        .await?
+        .get_db_info()
+        .database_id
+        .db_id;
+    let table_id = catalog
+        .get_table(&tenant, "vc_rbac_db", "t_vc")
+        .await?
+        .get_id();
+
+    // Switch to a restricted non-owner user with only database/table ALTER + SELECT (no SUPER).
+    session.set_current_role_checked("public").await?;
+    session.set_secondary_roles_checked(Some(vec![])).await?;
+    let mut alter_user = UserInfo::new("refresh_alter_only", "%", AuthInfo::None);
+    let db_grant = GrantObject::DatabaseById("default".into(), db_id);
+    alter_user
+        .grants
+        .grant_privileges(&db_grant, UserPrivilegeType::Usage.into());
+    alter_user
+        .grants
+        .grant_privileges(&db_grant, UserPrivilegeType::Alter.into());
+    let tbl_grant = GrantObject::TableById("default".into(), db_id, table_id);
+    alter_user
+        .grants
+        .grant_privileges(&tbl_grant, UserPrivilegeType::Select.into());
+    alter_user
+        .grants
+        .grant_privileges(&tbl_grant, UserPrivilegeType::Alter.into());
+    session.set_authed_user(alter_user, None).await?;
+
+    // 1. Both legacy and unified explicit virtual-column refresh spellings require SUPER.
+    for sql in [
+        "REFRESH VIRTUAL COLUMN FOR vc_rbac_db.t_vc",
+        "REFRESH TABLE vc_rbac_db.t_vc VIRTUAL COLUMNS",
+    ] {
+        let err = fixture.execute_command(sql).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
+    }
+
+    // 2. Database refresh under ALTER-only role refreshes the async inverted index while skipping `_vb_v2`.
+    let blocks_alter = fixture
+        .execute_query("REFRESH DATABASE vc_rbac_db")
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let rows_alter = decode_summary_rows(&blocks_alter);
+    assert_eq!(rows_alter.len(), 1);
+    assert_eq!(rows_alter[0].object, "t_vc");
+    assert_eq!(rows_alter[0].components, "index");
+    assert_eq!(rows_alter[0].refreshed_blocks, 1);
+    assert_eq!(rows_alter[0].status, "REFRESHED");
+
+    // Re-running as the same ALTER-only role hits its privilege-scoped CleanLedger digest with 0 I/O.
+    let ctx_alter_repeat = fixture.new_query_ctx().await?;
+    let blocks_alter_repeat = TestFixture::execute_query_with_ctx(
+        ctx_alter_repeat.clone(),
+        "REFRESH DATABASE vc_rbac_db",
+    )
+    .await?
+    .try_collect::<Vec<_>>()
+    .await?;
+    assert!(decode_summary_rows(&blocks_alter_repeat).is_empty());
+    assert_eq!(ctx_alter_repeat.get_io_stats().read_bytes, 0);
+
+    // 3. Subsequent SUPER (`account_admin`) REFRESH DATABASE must NOT hit the ALTER-only digest
+    //    and must materialize the pending `_vb_v2` virtual-column sidecar!
+    session.set_authed_user(admin, None).await?;
+    session.set_current_role_checked("account_admin").await?;
+    let blocks_admin = fixture
+        .execute_query("REFRESH DATABASE vc_rbac_db")
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let rows_admin = decode_summary_rows(&blocks_admin);
+    assert_eq!(rows_admin.len(), 1);
+    assert_eq!(rows_admin[0].object, "t_vc");
+    assert_eq!(rows_admin[0].components, "virtual");
+    assert_eq!(rows_admin[0].refreshed_blocks, 1);
+    assert_eq!(rows_admin[0].status, "REFRESHED");
 
     Ok(())
 }

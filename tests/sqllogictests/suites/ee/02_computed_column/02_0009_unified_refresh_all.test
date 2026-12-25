@@ -191,6 +191,34 @@ query TTTTIIITIT
 REFRESH DATABASE test_unified_refresh_ee;
 ----
 
+## 3. `REFRESH INVERTED INDEX ... LIMIT 1` succeeds when newest block has materialized STORED column
+##    even if an older block is still unmaterialized.
+statement ok
+CREATE TABLE t_lim_stored (id INT NOT NULL);
+
+statement ok
+INSERT INTO t_lim_stored VALUES (1);
+
+statement ok
+ALTER TABLE t_lim_stored ADD COLUMN s_kw STRING NOT NULL AS (concat('kw_', id::STRING)) STORED;
+
+statement ok
+SET enable_stored_column_rewrite = 1;
+
+statement ok
+INSERT INTO t_lim_stored VALUES (2);
+
+statement ok
+SET enable_stored_column_rewrite = 0;
+
+statement ok
+CREATE ASYNC INVERTED INDEX idx_lim_kw ON t_lim_stored(s_kw);
+
+query I
+REFRESH INVERTED INDEX idx_lim_kw ON t_lim_stored LIMIT 1;
+----
+1
+
 statement ok
 UNSET vector_index_build_threshold;
 

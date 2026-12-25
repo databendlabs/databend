@@ -96,4 +96,5 @@ pub use vacuum::vacuum_tables_from_info;
 pub use virtual_column::VirtualColumnVacuumResult;
 pub use virtual_column::cleanup_vacuum_virtual_column_files;
 pub use virtual_column::do_vacuum_virtual_column;
+pub(crate) use virtual_column::init_planning_runtime_holder;
 pub use virtual_column::virtual_column_source_fields;

@@ -84,6 +84,22 @@ use crate::operations::virtual_column::planning_runtime;
 use crate::operations::virtual_column::virtual_column_source_fields;
 use crate::pruning::SegmentLocation;
 
+struct AbortOnDropTask<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDropTask<T> {
+    async fn join(mut self) -> std::result::Result<T, tokio::task::JoinError> {
+        self.0.take().unwrap().await
+    }
+}
+
+impl<T> Drop for AbortOnDropTask<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Scheduling window and cursor constraints for one refresh quantum.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RefreshPlanBudget<'a> {
@@ -97,6 +113,8 @@ pub struct RefreshPlanBudget<'a> {
     pub baseline_segments: Option<&'a HashSet<Location>>,
     /// Whether stored computed columns are permitted in `RefreshComponentFilter::All`.
     pub allow_stored_in_all: bool,
+    /// Whether virtual columns are permitted in `RefreshComponentFilter::All` (`SUPER` / owner).
+    pub allow_virtual_in_all: bool,
 }
 
 /// Planned single-pass refresh quantum ready for `RefreshSource -> CommitSink`.
@@ -405,10 +423,10 @@ pub async fn plan_unified_refresh(
             }
             Some(*overwrite)
         }
-        RefreshComponentFilter::All => table
-            .enable_virtual_column()
-            .then_some(false)
-            .filter(|_| table.storage_format_as_parquet() && !table.is_column_oriented()),
+        RefreshComponentFilter::All => (budget.allow_virtual_in_all
+            && table.enable_virtual_column())
+        .then_some(false)
+        .filter(|_| table.storage_format_as_parquet() && !table.is_column_oriented()),
         _ => None,
     };
 
@@ -639,6 +657,7 @@ pub async fn plan_unified_refresh(
             exhausted_snapshot = false;
             break;
         }
+        let batch_start = offset;
         let end = (offset + seg_batch_size).min(candidate_segments.len());
         let batch = &candidate_segments[offset..end];
         offset = end;
@@ -692,6 +711,7 @@ pub async fn plan_unified_refresh(
             need_origin: bool,
             missing_indexes: Vec<u16>,
             needs_vc: bool,
+            deferred_strict_err: Option<ErrorCode>,
         }
 
         let mut cands: Vec<BlockCand> = Vec::new();
@@ -787,6 +807,7 @@ pub async fn plan_unified_refresh(
                     need_origin,
                     missing_indexes,
                     needs_vc,
+                    deferred_strict_err: None,
                 });
             }
         }
@@ -881,8 +902,8 @@ pub async fn plan_unified_refresh(
                         }
                     }
                     if let Some(col_name) = unmat_not_scheduled {
-                        if is_strict_index_only {
-                            return Err(ErrorCode::BadArguments(format!(
+                        if is_strict_index_only && cand.deferred_strict_err.is_none() {
+                            cand.deferred_strict_err = Some(ErrorCode::BadArguments(format!(
                                 "Cannot refresh index '{}' on unmaterialized STORED column '{}'; run `REFRESH STORED COLUMN {} ON {}` first",
                                 spec.index.name,
                                 col_name,
@@ -890,7 +911,7 @@ pub async fn plan_unified_refresh(
                                 table.name()
                             )));
                         }
-                        // Under partial component filter without stored col, skip.
+                        // Defer strict failure until emission so candidates past `LIMIT` never fail early.
                         continue;
                     }
                     if spec.index.index_type == TableIndexType::Ngram
@@ -910,6 +931,7 @@ pub async fn plan_unified_refresh(
             if cand.stored_target_ids.is_empty()
                 && cand.missing_indexes.is_empty()
                 && !cand.needs_vc
+                && cand.deferred_strict_err.is_none()
             {
                 continue;
             }
@@ -949,10 +971,11 @@ pub async fn plan_unified_refresh(
             {
                 exhausted_snapshot = false;
                 hit_quantum_cap = true;
+                offset = batch_start + seg_pos;
                 break;
             }
             est_running_weight = est_running_weight.saturating_add(seg_est_weight);
-            accepted_segments.push((seg_idx, seg_info, all_seg_bms, seg_cands));
+            accepted_segments.push((seg_idx, seg_loc, seg_info, all_seg_bms, seg_cands));
         }
 
         // Plan VirtualColumn layouts concurrently across all accepted VC-dirty segments in this batch.
@@ -961,8 +984,8 @@ pub async fn plan_unified_refresh(
             let runtime = planning_runtime()?;
             let vc_jobs: Vec<_> = accepted_segments
                 .iter()
-                .filter(|(_, _, _, seg_cands)| seg_cands.iter().any(|c| c.needs_vc))
-                .map(|(seg_idx, seg_info, all_seg_bms, _)| {
+                .filter(|(_, _, _, _, seg_cands)| seg_cands.iter().any(|c| c.needs_vc))
+                .map(|(seg_idx, _, seg_info, all_seg_bms, _)| {
                     (
                         *seg_idx,
                         seg_info.summary.virtual_segment_schema.clone(),
@@ -976,21 +999,24 @@ pub async fn plan_unified_refresh(
                 let results = iter(vc_jobs)
                     .map(|(seg_idx, virtual_schema, all_seg_bms)| {
                         let planner = planner.clone();
-                        let handle = runtime.spawn(catch_unwind(
-                            async move {
-                                let res = planner
-                                    .build_layout(
-                                        seg_idx,
-                                        virtual_schema.as_ref(),
-                                        &all_seg_bms,
-                                        sample_workers,
-                                    )
-                                    .await?;
-                                Ok::<_, ErrorCode>((seg_idx, res))
-                            },
-                            "unified refresh virtual column segment planning panicked",
-                        ));
-                        async move { handle.await.map_err(ErrorCode::from)? }
+                        let runtime = runtime.clone();
+                        async move {
+                            let task = AbortOnDropTask(Some(runtime.spawn(catch_unwind(
+                                async move {
+                                    let res = planner
+                                        .build_layout(
+                                            seg_idx,
+                                            virtual_schema.as_ref(),
+                                            &all_seg_bms,
+                                            sample_workers,
+                                        )
+                                        .await?;
+                                    Ok::<_, ErrorCode>((seg_idx, res))
+                                },
+                                "unified refresh virtual column segment planning panicked",
+                            ))));
+                            task.join().await.map_err(ErrorCode::from)?
+                        }
                     })
                     .buffered(seg_conc)
                     .try_collect::<Vec<_>>()
@@ -1001,7 +1027,7 @@ pub async fn plan_unified_refresh(
             }
         }
 
-        for (seg_idx, _, _, seg_cands) in accepted_segments {
+        for (seg_idx, seg_loc, _, _, seg_cands) in accepted_segments {
             let (seg_layout, sampled_empty) = planned_vc_layouts
                 .remove(&seg_idx)
                 .unwrap_or_else(|| (None, HashMap::new()));
@@ -1010,7 +1036,11 @@ pub async fn plan_unified_refresh(
                 segment_layouts.insert(seg_idx, Arc::new(layout.clone()));
             }
 
+            let mut seg_emitted_work = false;
             for cand in seg_cands {
+                if let Some(err) = cand.deferred_strict_err {
+                    return Err(err);
+                }
                 let virtual_mode = if !cand.needs_vc {
                     VirtualRefreshMode::None
                 } else if seg_layout.is_none() || sampled_empty.contains_key(&cand.bm.location.0) {
@@ -1035,12 +1065,14 @@ pub async fn plan_unified_refresh(
                     if virtual_mode == VirtualRefreshMode::StampEmpty
                         && let Some(entry) = empty_virtual_paths_mutation(cand.index, cand.bm)
                     {
+                        seg_emitted_work = true;
                         counts.virtual_blocks += 1;
                         pre_resolved_mutations.push(entry);
                     }
                     continue;
                 }
 
+                seg_emitted_work = true;
                 counts.record(
                     has_stored,
                     has_index,
@@ -1068,8 +1100,15 @@ pub async fn plan_unified_refresh(
                     break 'seg_batches;
                 }
             }
+            if !seg_emitted_work && pruner.is_none() && blk_filter.is_none() {
+                newly_clean_segments.push(seg_loc);
+            }
         }
         if hit_quantum_cap {
+            if parts.is_empty() && pre_resolved_mutations.is_empty() {
+                exhausted_snapshot = true;
+                continue 'seg_batches;
+            }
             break 'seg_batches;
         }
     }

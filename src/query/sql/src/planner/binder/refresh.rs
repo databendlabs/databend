@@ -144,6 +144,8 @@ impl Binder {
             .map(|e| self.try_parse_refresh_location_selection(e))
             .transpose()?
             .flatten();
+        // Legacy `REFRESH VIRTUAL COLUMN ... LIMIT 0` treated `0` as the unlimited sentinel.
+        let limit = stmt.limit.filter(|&n| n > 0);
         Ok(Plan::Refresh(Box::new(RefreshPlan {
             scope: RefreshScope::Object {
                 catalog,
@@ -155,7 +157,7 @@ impl Binder {
             },
             location_selection,
             selection: stmt.selection.as_deref().cloned(),
-            limit: stmt.limit,
+            limit,
             legacy_scalar_output: true,
         })))
     }

@@ -26,6 +26,7 @@ pub(crate) use plan::SegmentPlanner;
 pub(crate) use plan::VirtualColumnRefreshPartInfo;
 pub(crate) use plan::catch_unwind;
 pub(crate) use plan::empty_virtual_paths_mutation;
+pub(crate) use plan::init_planning_runtime_holder;
 pub(crate) use plan::needs_sidecar_refresh;
 pub(crate) use plan::plan_refresh_virtual_column;
 pub(crate) use plan::planning_runtime;

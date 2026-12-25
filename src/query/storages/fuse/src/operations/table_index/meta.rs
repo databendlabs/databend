@@ -23,6 +23,7 @@ use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::StatisticsOfSpatialColumns;
 use databend_storages_common_table_meta::meta::StatisticsOfVectorColumns;
 
+use crate::io::BloomIndexState;
 use crate::io::SpatialIndexResult;
 use crate::io::block_index::PendingVectorIndex;
 use crate::operations::table_index::inverted_index::RefreshInvertedIndex;
@@ -56,9 +57,15 @@ pub(crate) struct WrittenVectorIndex {
     pub statistics: Option<StatisticsOfVectorColumns>,
 }
 
+pub(crate) struct PreparedBloomIndex {
+    pub state: BloomIndexState,
+    pub old_filter_keys: Vec<String>,
+}
+
 pub(crate) enum IndexArtifact {
     PendingInverted(PendingInvertedIndex),
     PendingVector(PendingVectorIndex),
     Bloom(BloomIndex),
+    PreparedBloom(PreparedBloomIndex),
     Spatial(BuiltSpatialIndex),
 }
