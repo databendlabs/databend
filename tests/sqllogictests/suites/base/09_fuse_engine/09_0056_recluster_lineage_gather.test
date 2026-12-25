@@ -181,10 +181,13 @@ SELECT count(), sum(k), sum(crc32(concat(k::string, s, ifnull(v::string, 'N'), i
 ----
 16000 31992000 34571034463714 8000
 
+# Every output block is sorted by the cluster key. The table depth is not checked: a task
+# is bounded by the memory of the node, and FINAL stops once no window has blocks to merge
+# within a level group, so the blocks it leaves can still overlap.
 query I
-SELECT (info:max_depth::INT <= 2)::INT FROM clustering_information('db_09_0056_lineage','w2')
+SELECT count_if(previous_k > k) FROM (SELECT k, lag(k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS previous_k FROM w2)
 ----
-1
+0
 
 # Change tracking falls back to the ordinary merge and keeps the origin identities.
 statement ok

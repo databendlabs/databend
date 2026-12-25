@@ -13,13 +13,13 @@ statement ok
 set enable_experimental_table_ref = 1
 
 statement ok
-create table t(k int, v int) 'fs:///tmp/vacuum_granule_indexes/' cluster by(k) index_granularity = 2
+create or replace table t(k int, v int) 's3://testbucket/vacuum_granule_indexes/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') cluster by(k) index_granularity = 2
 
 statement ok
 create bloom index idx on t(v)
 
 statement ok
-create or replace stage granule_gc_stage url = 'fs:///tmp/vacuum_granule_indexes/'
+create or replace stage granule_gc_stage url = 's3://testbucket/vacuum_granule_indexes/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
 
 statement ok
 insert into t values (1, 10), (2, 20), (3, 30)
