@@ -63,6 +63,7 @@ jobs:
           - { dirs: "tpcds", runner: "4c" }
           - { dirs: "tpch", runner: "2c" }
           - { dirs: "standalone", runner: "2c" }
+          - { dirs: "external_storage_policy", runner: "2c" }
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/test_sqllogic_standalone_linux

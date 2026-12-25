@@ -409,7 +409,8 @@ fn init_azblob_operator(
     cfg: &StorageAzblobConfig,
     endpoint_policy_scope: EndpointPolicyScope,
 ) -> Result<impl Builder> {
-    if !allow_credential_chain(cfg.allow_credential_chain, endpoint_policy_scope) {
+    let ambient_only = cfg.account_key.is_empty() && external_credential_chain_enabled();
+    if !allow_credential_chain(cfg.allow_credential_chain, endpoint_policy_scope) && !ambient_only {
         check_external_azblob_credential(cfg)?;
     }
 
@@ -494,6 +495,9 @@ fn init_gcs_operator(
 
     if allow_credential_chain(cfg.allow_credential_chain, endpoint_policy_scope) {
         builder = builder.credential(&cfg.credential);
+    } else if cfg.credential.is_empty() && external_credential_chain_enabled() {
+        // `storage.external_credential_chain`: no credential in the location,
+        // so the node's default credentials are used.
     } else {
         builder = builder.disable_config_load().disable_vm_metadata();
         if cfg.credential.is_empty() {
@@ -506,22 +510,25 @@ fn init_gcs_operator(
     Ok(builder)
 }
 
-/// An explicit setting wins; otherwise trusted storage may use the ambient
-/// credential chain, and external storage only with
-/// `storage.external_credential_chain`.
+/// An explicit setting wins; otherwise only trusted storage may use the
+/// ambient credential chain. External storage without credentials may also use
+/// it with `storage.external_credential_chain`, which each service checks, so
+/// credentials given in a location are still validated.
 fn allow_credential_chain(explicit: Option<bool>, scope: EndpointPolicyScope) -> bool {
-    explicit.unwrap_or_else(|| {
-        scope == EndpointPolicyScope::Trusted || external_credential_chain_enabled()
-    })
+    explicit.unwrap_or(scope == EndpointPolicyScope::Trusted)
 }
 
 /// When a role is configured we must allow the credential chain so AWS can
-/// assume it. Otherwise it is disabled for security unless
-/// `storage.external_credential_chain` enables it. Storage from server config
-/// sets `allow_credential_chain` explicitly.
+/// assume it. Otherwise it is disabled for security unless the location has no
+/// credentials and `storage.external_credential_chain` enables it. Storage
+/// from server config sets `allow_credential_chain` explicitly.
 fn s3_allow_credential_chain(cfg: &StorageS3Config) -> bool {
-    cfg.allow_credential_chain
-        .unwrap_or_else(|| !cfg.role_arn.is_empty() || external_credential_chain_enabled())
+    cfg.allow_credential_chain.unwrap_or_else(|| {
+        let no_credentials = cfg.access_key_id.is_empty()
+            && cfg.secret_access_key.is_empty()
+            && cfg.security_token.is_empty();
+        !cfg.role_arn.is_empty() || (no_credentials && external_credential_chain_enabled())
+    })
 }
 
 /// `storage.external_credential_chain`.
@@ -2154,6 +2161,13 @@ mod tests {
         )));
         assert!(s3_allow_credential_chain(&s3(Some(true), "")));
         assert!(!s3_allow_credential_chain(&s3(Some(false), "")));
+        // Keys given in the location are used alone.
+        let with_keys = StorageS3Config {
+            access_key_id: "ak".to_string(),
+            secret_access_key: "sk".to_string(),
+            ..s3(None, "")
+        };
+        assert!(!s3_allow_credential_chain(&with_keys));
 
         let no_credentials = azblob("https://account.blob.core.windows.net", "account", "");
         if external_credential_chain {
@@ -2166,6 +2180,21 @@ mod tests {
             );
         }
         assert_accepted(&no_credentials, EndpointPolicyScope::Trusted);
+
+        // Credentials given in a location are still checked.
+        let custom_endpoint_key = azblob("https://blob.example.com", "", &b64("key"));
+        assert_rejected(
+            &custom_endpoint_key,
+            EndpointPolicyScope::External,
+            "account_name",
+        );
+        let external_account = gcs(&b64(r#"{"type":"external_account"}"#));
+        assert_rejected(
+            &external_account,
+            EndpointPolicyScope::External,
+            "invalid gcs credential",
+        );
+        assert_accepted(&gcs(""), EndpointPolicyScope::External);
     }
 
     #[test]

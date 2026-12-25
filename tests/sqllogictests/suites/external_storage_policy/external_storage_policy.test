@@ -1,0 +1,90 @@
+# Runs with the node config set by `scripts/ci/ci-run-sqllogic-tests.sh external_storage_policy`:
+#
+#   [storage]
+#   allowed_external_schemes = ["s3"]
+#   inline_location_roles = ["inline_location_user"]
+
+statement ok
+drop role if exists inline_location_user
+
+statement ok
+create role inline_location_user
+
+## account_admin has every role, so it may use URI locations.
+
+statement ok
+copy into 's3://testbucket/external_storage_policy/a.csv' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') from (select 1) file_format = (type = csv) single = true use_raw_path = true include_query_id = false overwrite = true
+
+query T
+select $1 from 's3://testbucket/external_storage_policy/a.csv' (connection => (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin'), file_format => 'csv')
+----
+1
+
+statement ok
+create or replace view esp_inline_view as select $1 from 's3://testbucket/external_storage_policy/a.csv' (connection => (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin'), file_format => 'csv')
+
+## Without a listed role, URI locations are rejected. Stages are not.
+
+statement ok
+create or replace stage esp_stage url = 's3://testbucket/external_storage_policy/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
+
+statement ok
+set secondary roles none
+
+statement ok
+set role public
+
+statement error storage.inline_location_roles
+select $1 from 's3://testbucket/external_storage_policy/a.csv' (connection => (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin'), file_format => 'csv')
+
+statement error storage.inline_location_roles
+copy into 's3://testbucket/external_storage_policy/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') from (select 1) file_format = (type = csv)
+
+statement error storage.inline_location_roles
+create or replace table esp_external(a int) 's3://testbucket/external_storage_policy/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
+
+statement error storage.inline_location_roles
+attach table esp_attached 's3://testbucket/external_storage_policy/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin')
+
+## A view reads its URI locations as the querying user.
+
+statement error (?s)storage.inline_location_roles.*view .*esp_inline_view
+select * from esp_inline_view
+
+## A listed role allows URI locations.
+
+statement ok
+set role inline_location_user
+
+query T
+select $1 from 's3://testbucket/external_storage_policy/a.csv' (connection => (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin'), file_format => 'csv')
+----
+1
+
+statement ok
+set role account_admin
+
+statement ok
+set secondary roles all
+
+query T
+select $1 from @esp_stage/a.csv (file_format => 'csv')
+----
+1
+
+## Schemes that are not in allowed_external_schemes are rejected for everyone.
+
+statement error storage.allowed_external_schemes
+select $1 from 'https://example.com/a.csv' (file_format => 'csv')
+
+statement error storage.allowed_external_schemes
+create or replace stage esp_https_stage url = 'https://example.com/'
+
+statement ok
+drop view esp_inline_view
+
+statement ok
+drop stage esp_stage
+
+statement ok
+drop role if exists inline_location_user
