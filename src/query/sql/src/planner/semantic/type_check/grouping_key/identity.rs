@@ -405,6 +405,71 @@ pub(super) fn node_span(expr: &CoreExpr<'_>) -> Span {
     }
 }
 
+/// The children of a node in the domain, see the module documentation, or
+/// `None` for a node out of it. Whether a node is in the domain depends only
+/// on how it is written. The body of a lambda is its last child, see
+/// `is_lambda_body`.
+pub(super) fn domain_children(expr: &CoreExpr<'_>) -> Option<SmallVec<[CoreExprId; 4]>> {
+    Some(match expr {
+        CoreExpr::ColumnRef { .. } | CoreExpr::Literal { .. } => smallvec![],
+        CoreExpr::Call {
+            func_name, args, ..
+        } => {
+            if func_name.eq_ignore_ascii_case("grouping") {
+                return None;
+            }
+            args.clone()
+        }
+        CoreExpr::Cast { expr, .. } | CoreExpr::MapAccess { expr, .. } => smallvec![*expr],
+        CoreExpr::Tuple { exprs, .. } | CoreExpr::Array { exprs, .. } => exprs.clone(),
+        CoreExpr::Map { kvs, .. } => kvs.iter().map(|(_, value)| *value).collect(),
+        CoreExpr::InList { expr, list, .. } => {
+            std::iter::once(*expr).chain(list.iter().copied()).collect()
+        }
+        CoreExpr::SpecialFunction { function, .. } => function.args().into_iter().collect(),
+        CoreExpr::SetReturningFunction { args, .. } => args.clone(),
+        CoreExpr::LambdaFunction {
+            args, lambda_expr, ..
+        } => args.iter().copied().chain([*lambda_expr]).collect(),
+        CoreExpr::AsyncFunction { function, .. } => function.args().into_iter().collect(),
+        CoreExpr::UdfCall {
+            args,
+            filter: None,
+            has_window: false,
+            ..
+        } => args.iter().map(|(_, arg)| *arg).collect(),
+        CoreExpr::ScalarFunction { params, args, .. } => params
+            .iter()
+            .map(|(_, param)| *param)
+            .chain(args.iter().copied())
+            .collect(),
+        CoreExpr::UdfCall { .. }
+        | CoreExpr::SearchFunction { .. }
+        | CoreExpr::Subquery { .. }
+        | CoreExpr::StageLocation { .. }
+        | CoreExpr::AggregateFunction { .. }
+        | CoreExpr::AggregateWindowFunction { .. }
+        | CoreExpr::CountAllWindowFunction { .. }
+        | CoreExpr::GeneralWindowFunction { .. } => return None,
+    })
+}
+
+/// Whether `child` of the node `id` is the body of a lambda, which sees its
+/// parameters.
+pub(super) fn is_lambda_body(arena: &CoreExprArena<'_>, id: CoreExprId, child: CoreExprId) -> bool {
+    matches!(
+        arena.get(id),
+        CoreExpr::LambdaFunction { lambda_expr, .. } if *lambda_expr == child
+    )
+}
+
+/// Whether the lambda parameter `param`, referred to under `lambda_depth`
+/// lambdas of a subtree, is one of them, not one of a lambda around the
+/// subtree.
+pub(super) fn is_param_in_subtree(param: LambdaParamId, lambda_depth: usize) -> bool {
+    param.depth < lambda_depth
+}
+
 /// What the identity of a node depends on besides the node, see the module
 /// documentation: the SELECT items whose aliases expand, how the names of
 /// user-defined functions are normalized, and the lambdas entered so far.
@@ -445,102 +510,61 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         }
     }
 
-    /// `None` out of the domain.
+    /// `None` out of the domain, or for a node in it without an identity.
     fn identity_node(
         &self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
     ) -> Option<(NodeTag, SmallVec<[CoreExprId; 4]>)> {
+        let children = domain_children(arena.get(id))?;
+        Some((self.identity_tag(arena, id)?, children))
+    }
+
+    /// The tag of a node in the domain, see `domain_children`. A column has
+    /// none unless its name is resolved, see `identity_column`, and a cast
+    /// none unless its target type is.
+    fn identity_tag(&self, arena: &CoreExprArena<'_>, id: CoreExprId) -> Option<NodeTag> {
         Some(match arena.get(id) {
-            CoreExpr::ColumnRef { .. } => (self.identity_column(arena, id)?, smallvec![]),
-            CoreExpr::Literal { value, .. } => (NodeTag::Literal(value.clone()), smallvec![]),
-            CoreExpr::Call {
-                func_name, args, ..
-            } => {
-                if func_name.eq_ignore_ascii_case("grouping") {
-                    return None;
-                }
-                (NodeTag::Call(func_name), args.clone())
-            }
+            CoreExpr::ColumnRef { .. } => self.identity_column(arena, id)?,
+            CoreExpr::Literal { value, .. } => NodeTag::Literal(value.clone()),
+            CoreExpr::Call { func_name, .. } => NodeTag::Call(func_name),
             CoreExpr::Cast {
                 is_try,
-                expr,
                 target_type,
                 ..
-            } => (
-                NodeTag::Cast {
-                    is_try: *is_try,
-                    target_type: DataType::from(&resolve_type_name(target_type, true).ok()?),
-                },
-                smallvec![*expr],
-            ),
-            CoreExpr::Tuple { exprs, .. } => (NodeTag::Tuple, exprs.clone()),
-            CoreExpr::Array { exprs, .. } => (NodeTag::Array, exprs.clone()),
-            CoreExpr::Map { kvs, .. } => (
-                NodeTag::Map(kvs.iter().map(|(key, _)| key.to_string()).collect()),
-                kvs.iter().map(|(_, value)| *value).collect(),
-            ),
-            CoreExpr::MapAccess { expr, paths, .. } => {
-                (NodeTag::MapAccess(map_access_paths(paths)), smallvec![
-                    *expr
-                ])
+            } => NodeTag::Cast {
+                is_try: *is_try,
+                target_type: DataType::from(&resolve_type_name(target_type, true).ok()?),
+            },
+            CoreExpr::Tuple { .. } => NodeTag::Tuple,
+            CoreExpr::Array { .. } => NodeTag::Array,
+            CoreExpr::Map { kvs, .. } => {
+                NodeTag::Map(kvs.iter().map(|(key, _)| key.to_string()).collect())
             }
-            CoreExpr::InList {
-                expr, list, not, ..
-            } => (
-                NodeTag::InList { not: *not },
-                std::iter::once(*expr).chain(list.iter().copied()).collect(),
-            ),
-            CoreExpr::SpecialFunction { function, .. } => (
-                special_function_tag(function),
-                function.args().into_iter().collect(),
-            ),
-            CoreExpr::SetReturningFunction {
-                func_name, args, ..
-            } => (NodeTag::SetReturning(func_name), args.clone()),
+            CoreExpr::MapAccess { paths, .. } => NodeTag::MapAccess(map_access_paths(paths)),
+            CoreExpr::InList { not, .. } => NodeTag::InList { not: *not },
+            CoreExpr::SpecialFunction { function, .. } => special_function_tag(function),
+            CoreExpr::SetReturningFunction { func_name, .. } => NodeTag::SetReturning(func_name),
             CoreExpr::LambdaFunction {
                 func_name,
-                args,
                 lambda_params,
-                lambda_expr,
                 ..
-            } => (
-                NodeTag::Lambda {
-                    func_name,
-                    params: lambda_params.len(),
-                },
-                args.iter().copied().chain([*lambda_expr]).collect(),
-            ),
-            CoreExpr::AsyncFunction { function, .. } => (
-                NodeTag::Async(async_function_tag(function)),
-                function.args().into_iter().collect(),
-            ),
-            CoreExpr::UdfCall {
-                name,
-                args,
-                filter: None,
-                has_window: false,
-                ..
-            } => (
-                NodeTag::Udf(normalize_identifier(name, self.object_names).name),
-                args.iter().map(|(_, arg)| *arg).collect(),
-            ),
-            CoreExpr::ScalarFunction {
+            } => NodeTag::Lambda {
                 func_name,
-                params,
-                args,
-                ..
-            } => (
-                NodeTag::ScalarFunction {
-                    func_name,
-                    params: params.len(),
-                },
-                params
-                    .iter()
-                    .map(|(_, param)| *param)
-                    .chain(args.iter().copied())
-                    .collect(),
-            ),
+                params: lambda_params.len(),
+            },
+            CoreExpr::AsyncFunction { function, .. } => {
+                NodeTag::Async(async_function_tag(function))
+            }
+            CoreExpr::UdfCall { name, .. } => {
+                NodeTag::Udf(normalize_identifier(name, self.object_names).name)
+            }
+            CoreExpr::ScalarFunction {
+                func_name, params, ..
+            } => NodeTag::ScalarFunction {
+                func_name,
+                params: params.len(),
+            },
             _ => return None,
         })
     }
@@ -556,10 +580,7 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
         child: CoreExprId,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        if !matches!(
-            arena.get(id),
-            CoreExpr::LambdaFunction { lambda_expr, .. } if *lambda_expr == child
-        ) {
+        if !is_lambda_body(arena, id, child) {
             return f(self);
         }
         self.lambda_depth += 1;
@@ -571,7 +592,7 @@ impl<'s, 'e> IdentityContext<'s, 'e> {
     /// The parameter `param` of a lambda around the node whose identity is
     /// computed, `None` for one of a lambda outside it.
     fn identity_lambda_param(&self, param: LambdaParamId) -> Option<NodeTag> {
-        (param.depth < self.lambda_depth).then_some(NodeTag::LambdaParam {
+        is_param_in_subtree(param, self.lambda_depth).then_some(NodeTag::LambdaParam {
             depth: param.depth,
             index: param.index,
         })
