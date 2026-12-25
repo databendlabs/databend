@@ -211,7 +211,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
         with:
-          distribution: "temurin"
+          distribution: "corretto"
           java-version: "17"
       - uses: ./.github/actions/test_sqllogic_iceberg_tpch
         timeout-minutes: 15
@@ -235,7 +235,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
         with:
-          distribution: "temurin"
+          distribution: "corretto"
           java-version: "17"
       - uses: ./.github/actions/test_sqllogic_paimon
         timeout-minutes: 15
