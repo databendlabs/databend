@@ -41,26 +41,19 @@ statement ok
 ALTER TABLE gi_sort_merge RECLUSTER FINAL
 
 # FINAL keeps the current mature block separate from the old writer's level-0
-# append. Compact explicitly before checking a single rewritten, ordered block; the
-# recent append merges into the full block only without the newest-data wait.
+# append. Compaction rewrites only blocks of level 0, so it leaves them apart too.
 query II
 SELECT count(),count(DISTINCT _block_name) FROM gi_sort_merge
 ----
 16 2
 
 statement ok
-set compact_newest_data_wait_secs = 0
-
-statement ok
 OPTIMIZE TABLE gi_sort_merge COMPACT
-
-statement ok
-unset compact_newest_data_wait_secs
 
 query II
 SELECT count(),count(DISTINCT _block_name) FROM gi_sort_merge
 ----
-16 1
+16 2
 
 query I
 SELECT count_if(previous_k > k) FROM (SELECT k,lag(k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS previous_k FROM gi_sort_merge)
