@@ -27,6 +27,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::is_dynamic_table_engine;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_metrics::storage::metrics_add_refresh_dirty_objects;
@@ -54,7 +55,6 @@ use databend_common_storages_fuse::operations::virtual_column_source_fields;
 use databend_enterprise_features::materialized_view::get_materialized_view_handler;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SnapshotId;
-use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 
 use super::filter::resolve_refresh_filter;
 use super::telemetry::REFRESH_STATUS_TICK_INTERVAL;
@@ -446,12 +446,7 @@ async fn execute_single_fuse_quantum(
         budget.allow_stored_in_all,
         budget.allow_virtual_in_all,
     );
-    let pinned_snap_loc = table
-        .get_table_info()
-        .meta
-        .options
-        .get(OPT_KEY_SNAPSHOT_LOCATION)
-        .cloned();
+    let pinned_snap_loc = fuse_table.snapshot_loc();
 
     let scan_before = ctx.get_scan_progress().get_values().bytes as u64;
     let write_before = ctx.get_write_progress().get_values().bytes as u64;
@@ -503,10 +498,20 @@ async fn execute_single_fuse_quantum(
 
     let base_snapshot_id = snapshot.snapshot_id;
     let baseline_segments = snapshot.segments.clone();
+    let has_vector_idx = fuse_table
+        .get_table_info()
+        .meta
+        .indexes
+        .values()
+        .any(|idx| idx.index_type == TableIndexType::Vector);
     let mut dirty_seg_indices = HashSet::new();
+    let mut stored_resized_segs = HashSet::new();
     for p in &parts.partitions {
         if let Ok(info) = UnifiedRefreshPartInfo::from_part(p) {
             dirty_seg_indices.insert(info.index.segment_idx);
+            if has_vector_idx && !info.stored_target_column_ids.is_empty() {
+                stored_resized_segs.insert(info.index.segment_idx);
+            }
         }
     }
     for entry in &pre_resolved_mutations {
@@ -517,6 +522,12 @@ async fn execute_single_fuse_quantum(
             }
             _ => {}
         }
+    }
+    // Segments whose `block_size`/`file_size` grow via `_cg` stored-column materialization
+    // may newly satisfy `should_build_vector_index` after commit, so do not certify them
+    // clean until a subsequent pass checks post-materialization vector eligibility.
+    for seg_idx in stored_resized_segs {
+        dirty_seg_indices.remove(&seg_idx);
     }
 
     let index_names: Vec<String> = active_indexes.iter().map(|i| i.name.clone()).collect();
@@ -560,12 +571,7 @@ async fn execute_single_fuse_quantum(
         if let Ok(post_table) = ctx.get_table(catalog, database, table_name).await
             && post_table.get_id() == expected_table_id
             && let Ok(post_fuse) = FuseTable::try_from_table(post_table.as_ref())
-            && let Some(post_loc) = post_table
-                .get_table_info()
-                .meta
-                .options
-                .get(OPT_KEY_SNAPSHOT_LOCATION)
-                .cloned()
+            && let Some(post_loc) = post_fuse.snapshot_loc()
             && let Ok(Some(post_snap)) = post_fuse.read_table_snapshot().await
         {
             let post_digest = compute_refresh_digest(
@@ -714,12 +720,7 @@ async fn refresh_materialized_view_object(
     if let Ok(fuse_mv) = FuseTable::try_from_table(refreshed_mv.as_ref())
         && let Some(digest) = compute_refresh_digest(fuse_mv, vector_threshold, false, allow_vc)
     {
-        let snap_loc = refreshed_mv
-            .get_table_info()
-            .meta
-            .options
-            .get(OPT_KEY_SNAPSHOT_LOCATION)
-            .cloned();
+        let snap_loc = fuse_mv.snapshot_loc();
         let known_clean = snap_loc.as_deref().is_some_and(|loc| {
             RefreshCleanLedger::instance().is_known_clean(
                 &ctx.get_tenant().tenant,
@@ -1351,7 +1352,7 @@ async fn execute_multi_object_refresh(
                     fast_skipped += 1;
                     continue;
                 };
-                let Some(snap_loc) = info.meta.options.get(OPT_KEY_SNAPSHOT_LOCATION) else {
+                let Some(snap_loc) = fuse.snapshot_loc() else {
                     fast_skipped += 1;
                     continue;
                 };
@@ -1359,7 +1360,7 @@ async fn execute_multi_object_refresh(
                     &tenant.tenant,
                     catalog,
                     tbl.get_id(),
-                    snap_loc,
+                    &snap_loc,
                     digest,
                 ) {
                     fast_skipped += 1;

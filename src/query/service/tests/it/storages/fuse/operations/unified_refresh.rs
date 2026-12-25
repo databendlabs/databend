@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::DataBlock;
@@ -21,13 +23,17 @@ use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeType;
+use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentInfoReader;
+use databend_meta_client::types::MatchSeq;
 use databend_query::sessions::TableContextProgress;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
+use databend_storages_common_table_meta::table::OPT_KEY_LEGACY_SNAPSHOT_LOC;
+use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use futures_util::TryStreamExt;
 
 #[derive(Debug)]
@@ -392,6 +398,60 @@ async fn test_virtual_column_super_privilege_and_role_scoped_clean_ledger() -> a
     assert_eq!(rows_admin[0].components, "virtual");
     assert_eq!(rows_admin[0].refreshed_blocks, 1);
     assert_eq!(rows_admin[0].status, "REFRESHED");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_batch_refresh_discovers_legacy_snapshot_loc_table() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    for sql in [
+        format!("CREATE TABLE {db}.t_legacy (id INT, body STRING)"),
+        format!("INSERT INTO {db}.t_legacy VALUES (1, 'legacy snapshot_loc compatibility')"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    // Rewrite persisted metadata to use only the legacy `snapshot_loc` option key, then register
+    // an ASYNC index (which updates schema indexes without migrating `snapshot_loc`).
+    let ctx = fixture.new_query_ctx().await?;
+    let catalog = ctx.get_default_catalog()?;
+    let tenant = ctx.get_tenant();
+    let tbl = catalog.get_table(&tenant, &db, "t_legacy").await?;
+    let snap_loc = FuseTable::try_from_table(tbl.as_ref())?
+        .snapshot_loc()
+        .expect("snapshot_loc must exist");
+    catalog
+        .upsert_table_option(&tenant, &db, UpsertTableOptionReq {
+            table_id: tbl.get_id(),
+            seq: MatchSeq::Exact(tbl.get_table_info().ident.seq),
+            options: HashMap::from([
+                (OPT_KEY_SNAPSHOT_LOCATION.to_string(), None),
+                (OPT_KEY_LEGACY_SNAPSHOT_LOC.to_string(), Some(snap_loc)),
+            ]),
+        })
+        .await?;
+
+    fixture
+        .execute_command(&format!(
+            "CREATE ASYNC INVERTED INDEX idx_leg ON {db}.t_legacy(body)"
+        ))
+        .await?;
+
+    let blocks = fixture
+        .execute_query(&format!("REFRESH DATABASE {db}"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let rows = decode_summary_rows(&blocks);
+    assert_eq!(rows.len(), 1, "expected legacy table refresh, got {rows:?}");
+    assert_eq!(rows[0].object, "t_legacy");
+    assert_eq!(rows[0].components, "index");
+    assert_eq!(rows[0].refreshed_blocks, 1);
+    assert_eq!(rows[0].status, "REFRESHED");
 
     Ok(())
 }
