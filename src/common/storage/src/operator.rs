@@ -68,9 +68,9 @@ use crate::get_storage_encryption_handler;
 use crate::http_client::get_storage_http_client;
 use crate::metrics_layer::METRICS_LAYER;
 use crate::operator_cache::get_operator_cache;
+use crate::rejected_storage::FS_UNSUPPORTED;
 use crate::retry_stats::RetryStats;
 use crate::runtime_layer::RuntimeLayer;
-use crate::unsupported_fs::FS_UNSUPPORTED;
 
 static METRIC_OPENDAL_RETRIES_COUNT: LazyLock<FamilyCounter<Vec<(&'static str, String)>>> =
     LazyLock::new(|| register_counter_family("opendal_retries_count"));
