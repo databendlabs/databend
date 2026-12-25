@@ -131,8 +131,12 @@ fn test_approx_count_distinct_accepts_decimal_error_rate() -> Result<()> {
 #[test]
 fn test_state_baselines() {
     use super::support::Case;
+    use super::support::MergeResult;
+    use super::support::Sample;
+    use super::support::tuple;
+    use super::support::uint64;
 
-    super::support::check_state_baselines(vec![
+    let mut cases = vec![
         Case::Metadata {
             expression: "approx_count_distinct(x0)",
             arguments: vec!["Date"],
@@ -142,18 +146,6 @@ fn test_state_baselines() {
         Case::Metadata {
             expression: "approx_count_distinct(x0)",
             arguments: vec!["Float64"],
-            result: "UInt64",
-            state: "Tuple(Binary)",
-        },
-        Case::Metadata {
-            expression: "approx_count_distinct(x0)",
-            arguments: vec!["Int64"],
-            result: "UInt64",
-            state: "Tuple(Binary)",
-        },
-        Case::Metadata {
-            expression: "approx_count_distinct(x0)",
-            arguments: vec!["String"],
             result: "UInt64",
             state: "Tuple(Binary)",
         },
@@ -175,7 +167,54 @@ fn test_state_baselines() {
             result: "UInt64",
             state: "Tuple(Binary)",
         },
-    ]);
+    ];
+
+    // Captured from both official Linux v1.2.980-nightly packages (6274634f43,
+    // simple_hll 0.0.4), x86_64 native and aarch64 via QEMU. Each returned the
+    // same bytes in the single Binary field of its AggregateState tuple.
+    // SELECT approx_count_distinct_state(number),
+    //        approx_count_distinct_state(to_int64(number) - 3),
+    //        approx_count_distinct_state(if(number = 0, '', concat('a-', to_string(number))))
+    // FROM numbers(8);
+    let release_states = [
+        (
+            "UInt64",
+            UInt64Type::from_data((0u64..8).collect::<Vec<_>>()),
+            "AQgAAAAAAwEzCgJ0CgQLEgHHIAGZJwJjLQS8MAE=",
+        ),
+        (
+            "Int64",
+            Int64Type::from_data((-3i64..5).collect::<Vec<_>>()),
+            "AQgAAACTAQHLAwEzCgJ0CgQLEgHHIAGZJwLSMAM=",
+        ),
+        (
+            "String",
+            StringType::from_data(vec!["", "a-1", "a-2", "a-3", "a-4", "a-5", "a-6", "a-7"]),
+            "AQgAAAArAALnAQh+CAHDFAIPHgFyIQEnJwLINAY=",
+        ),
+    ];
+    for (argument, input, encoded) in release_states {
+        let old_bytes = super::support::bytes(encoded);
+        assert_eq!(
+            approx_count_distinct_state_bytes(input.clone().into()).unwrap(),
+            old_bytes,
+            "{argument}: differs from the official v1.2.980-nightly HLL state"
+        );
+        cases.push(Case::Samples {
+            expression: "approx_count_distinct(x0)",
+            arguments: vec![argument],
+            result: "UInt64",
+            state: "Tuple(Binary)",
+            samples: vec![Sample {
+                label: "v1.2.980-nightly (x86_64 and aarch64)",
+                inputs: vec![input],
+                state: tuple(vec![Scalar::Binary(old_bytes)]),
+                result: uint64(8),
+                merge_result: MergeResult::SameAsResult,
+            }],
+        });
+    }
+    super::support::check_state_baselines(cases);
 }
 
 fn approx_count_distinct_state_bytes(entry: BlockEntry) -> Result<Vec<u8>> {
