@@ -109,11 +109,12 @@ impl VectorIndexReader {
             return Ok(Vec::new());
         }
         let index = self.loader.load(row_count, location).await?;
-        index.index().search_with_ef(
+        index.index().search_with_options(
             limit.min(row_count),
             search_ef
                 .or(self.options.search_ef)
                 .map(|ef| ef.min(row_count)),
+            self.options.sweeping_rejected_per_passing,
             &self.query_values,
             keep_ties,
             filter,

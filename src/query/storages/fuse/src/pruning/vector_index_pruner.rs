@@ -378,11 +378,13 @@ impl VectorIndexPruner {
                 cluster_key_id,
             });
         let build_threshold = query_settings.get_vector_index_build_threshold()? as usize;
-        let refine_options = VectorIndexSearchOptions::new(
+        let mut refine_options = VectorIndexSearchOptions::new(
             &vector_index.index_options,
             query_settings.get_vector_refine_factor()?,
             query_settings.get_vector_search_ef()?,
         )?;
+        refine_options.sweeping_rejected_per_passing =
+            query_settings.get_vector_sweeping_rejected_percent()? as f64 / 100.0;
         let identity = VectorIndexIdentity {
             name: vector_index.index_name.clone(),
             version: vector_index.index_version.clone(),

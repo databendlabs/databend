@@ -45,6 +45,7 @@ use crate::hnsw_index::common::hugepage::HugePageBytes;
 use crate::hnsw_index::common::types::PointOffsetType;
 use crate::hnsw_index::common::types::ScoredPointOffset;
 use crate::hnsw_index::common::utils::check_process_stopped;
+use crate::hnsw_index::graph_layers::DEFAULT_SWEEPING_REJECTED_PER_PASSING;
 use crate::hnsw_index::graph_layers::FilteredPoints;
 use crate::hnsw_index::graph_layers::GraphLayers;
 use crate::hnsw_index::graph_layers::SearchAlgorithm;
@@ -258,6 +259,27 @@ impl HNSWIndex {
         keep_ties: bool,
         filter: Option<&Bitmap>,
     ) -> Result<Vec<ScoredPointOffset>> {
+        self.search_with_options(
+            limit,
+            search_ef,
+            DEFAULT_SWEEPING_REJECTED_PER_PASSING,
+            query_values,
+            keep_ties,
+            filter,
+        )
+    }
+
+    /// [`Self::search_with_ef`] with the budget of a sweeping search, see
+    /// [`DEFAULT_SWEEPING_REJECTED_PER_PASSING`].
+    pub fn search_with_options(
+        &self,
+        limit: usize,
+        search_ef: Option<usize>,
+        rejected_per_passing: f64,
+        query_values: &[f32],
+        keep_ties: bool,
+        filter: Option<&Bitmap>,
+    ) -> Result<Vec<ScoredPointOffset>> {
         let rows = self.valid_rows(filter);
         // Only a row filter crosses rejected points: NULL rows are not linked in
         // the graph, so leaving them out makes no hole to cross.
@@ -275,6 +297,7 @@ impl HNSWIndex {
         self.search_valid_rows(
             limit,
             search_ef,
+            rejected_per_passing,
             query_values,
             keep_ties,
             rows.as_deref(),
@@ -298,6 +321,7 @@ impl HNSWIndex {
         self.search_valid_rows(
             limit,
             search_ef,
+            DEFAULT_SWEEPING_REJECTED_PER_PASSING,
             query_values,
             keep_ties,
             rows.as_deref(),
@@ -326,6 +350,7 @@ impl HNSWIndex {
         &self,
         limit: usize,
         search_ef: Option<usize>,
+        rejected_per_passing: f64,
         query_values: &[f32],
         keep_ties: bool,
         rows: Option<&Bitmap>,
@@ -366,6 +391,7 @@ impl HNSWIndex {
             top,
             ef,
             algorithm,
+            rejected_per_passing,
             query_filter_scorer,
             None,
             filtered_points,
@@ -1201,6 +1227,83 @@ mod tests {
         );
         let chosen = recall(None, ef)?;
         assert_eq!(chosen, sweeping, "search_with_ef did not sweep");
+        Ok(())
+    }
+
+    /// The query sits in a tight ball of rejected rows, far from every passing row:
+    /// sweeping spends its budget before it finds a passing row, and the plain
+    /// filtered search completes it. The result holds passing rows only, each once,
+    /// at most `limit`, and finds at least what the plain search finds.
+    #[test]
+    fn test_sweeping_falls_back_when_its_budget_is_spent() -> Result<()> {
+        use rand::Rng as _;
+        use rand::SeedableRng as _;
+        use rand::rngs::StdRng;
+
+        use crate::hnsw_index::graph_layers::SWEEPING_FALLBACKS;
+
+        let (dim, rejected, passing, num_queries, limit, ef) = (8, 3000, 3000, 20, 10, 16);
+        let num_points = rejected + passing;
+        let mut rng = StdRng::seed_from_u64(23);
+        let mut rows: Vec<Vec<f32>> = Vec::with_capacity(num_points);
+        // Rejected rows: a ball of radius 0.01 around the origin.
+        for _ in 0..rejected {
+            rows.push((0..dim).map(|_| rng.gen_range(-0.01..0.01)).collect());
+        }
+        // Passing rows: at distance 2 to 3 from the origin.
+        for _ in 0..passing {
+            let point: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let norm = point.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+            let radius = rng.gen_range(2.0f32..3.0);
+            rows.push(point.iter().map(|v| v / norm * radius).collect());
+        }
+        let queries: Vec<Vec<f32>> = (0..num_queries)
+            .map(|_| (0..dim).map(|_| rng.gen_range(-0.005..0.005)).collect())
+            .collect();
+        let values: Vec<F32> = rows.iter().flatten().map(|&v| F32::from(v)).collect();
+        let column = Column::Vector(VectorColumn::Float32((values.into(), dim)));
+        let (_, entries) = HNSWIndex::build(8, 64, 0, column, DistanceType::L2)?;
+        let columns: Vec<_> = entries.iter().map(|entry| entry.to_column()).collect();
+        let components: Vec<_> = columns
+            .iter()
+            .map(|column| column.as_binary().unwrap().index(0).unwrap())
+            .collect();
+        let index = HNSWIndex::open(DistanceType::L2, dim, num_points, &components, None)?;
+        let filter: Bitmap = (0..num_points).map(|row| row >= rejected).collect();
+        let l2 =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
+
+        let (mut sweeping_hits, mut plain_hits) = (0, 0);
+        for query in &queries {
+            let mut exact: Vec<usize> = (rejected..num_points).collect();
+            exact.sort_by(|&a, &b| l2(query, &rows[a]).total_cmp(&l2(query, &rows[b])));
+            let exact = &exact[..limit];
+            let search = |algorithm| {
+                index.search_with_algorithm(limit, Some(ef), query, false, Some(&filter), algorithm)
+            };
+
+            let before = SWEEPING_FALLBACKS.with(|count| count.get());
+            let found = search(SearchAlgorithm::Sweeping)?;
+            assert_eq!(SWEEPING_FALLBACKS.with(|count| count.get()), before + 1);
+            assert!(!found.is_empty() && found.len() <= limit);
+            assert!(found.iter().all(|point| filter.get_bit(point.idx as usize)));
+            let mut ids: Vec<_> = found.iter().map(|point| point.idx).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), found.len(), "a row is returned twice");
+            let hits = |found: &[ScoredPointOffset]| {
+                found
+                    .iter()
+                    .filter(|point| exact.contains(&(point.idx as usize)))
+                    .count()
+            };
+            sweeping_hits += hits(found.as_slice());
+            plain_hits += hits(search(SearchAlgorithm::Hnsw)?.as_slice());
+        }
+        assert!(
+            sweeping_hits >= plain_hits,
+            "sweeping found {sweeping_hits} < plain filtered {plain_hits}"
+        );
         Ok(())
     }
 
