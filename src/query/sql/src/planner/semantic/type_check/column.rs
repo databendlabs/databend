@@ -164,6 +164,9 @@ where A: TypeCheckAdapter
                             "TTL expression must not reference a virtual computed column",
                         ));
                     }
+                    // TODO: Rebinding the stored expression at the reference site
+                    // lets a lambda parameter shadow a table column. Check
+                    // `array_transform(xs, a -> t.v)` where v is defined as a + 1.
                     let sql_tokens = tokenize_sql(virtual_expr.as_str())?;
                     let expr = parse_expr(&sql_tokens, self.dialect)?;
                     let resolved = self.resolve(&expr)?;
