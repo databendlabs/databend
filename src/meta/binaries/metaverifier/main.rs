@@ -244,6 +244,8 @@ async fn verifier(
     let start = Instant::now();
 
     for i in 0..number {
+        use databend_meta_client::kvapi::KvApiExt;
+
         let node_key = format!("{}-{}-{}", prefix, client_num, i);
 
         let seq = MatchSeq::Any;
