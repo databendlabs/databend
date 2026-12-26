@@ -125,6 +125,9 @@ impl UdfRewriter {
                 let new_expr = SExpr::create_unary(Arc::new(plan.into()), child_expr);
                 Ok(new_expr)
             }
+            // TODO: Unlike AsyncFunctionRewriter, this pass keeps columns hidden
+            // by Aggregate. In SELECT f(a), sum(f(a)) FROM t GROUP BY a, the
+            // upper call can reuse a column that only the aggregate input has.
             _ => Ok(s_expr),
         }
     }
@@ -173,6 +176,8 @@ impl<'a> VisitorMut<'a> for UdfRewriter {
 
     fn visit_udf_call(&mut self, udf: &'a mut UDFCall) -> Result<()> {
         if !udf.udf_type.match_type(self.script_udf) {
+            // TODO: In server_fn(script_fn(a)) the script pass skips the inner
+            // call here. The later server pass won't lift a script argument.
             return Ok(());
         }
         if self.udf_functions_map.contains_key(udf) {

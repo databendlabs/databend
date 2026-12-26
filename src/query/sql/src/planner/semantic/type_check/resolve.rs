@@ -55,7 +55,7 @@ where A: TypeCheckAdapter
     pub fn try_create_with_adapter(
         bind_context: &'a mut BindContext,
         adapter: A,
-        name_resolution_ctx: &'a NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
         aliases: &'a [(String, ScalarExpr)],
     ) -> Result<Self> {
@@ -71,7 +71,7 @@ where A: TypeCheckAdapter
     pub fn try_create_with_adapter_and_aliases(
         bind_context: &'a mut BindContext,
         adapter: A,
-        name_resolution_ctx: &'a NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
         aliases: AliasLookup<'a>,
     ) -> Result<Self> {
@@ -279,7 +279,7 @@ where A: TypeCheckAdapter
     /// what is being bound are normalized: as the session does for a query,
     /// as the definition does for its body, see `BindingScope`. A definition
     /// decides only the names in its own namespace, see `object_names`.
-    pub(super) fn column_names(&self) -> &'a NameResolutionContext {
+    pub(super) fn column_names(&self) -> NameResolutionContext {
         match &self.scope.kind {
             ScopeKind::Query => self.session_names,
             ScopeKind::Definition(binding) => binding.signature.names(),
@@ -291,7 +291,7 @@ where A: TypeCheckAdapter
     /// calls: as the session does, in the body of a definition too. These are
     /// names of the catalog, not of the namespace of the expression, see
     /// `column_names`.
-    pub(super) fn object_names(&self) -> &'a NameResolutionContext {
+    pub(super) fn object_names(&self) -> NameResolutionContext {
         self.session_names
     }
 

@@ -32,7 +32,7 @@ fn test_normalize_identifier_default() {
             None,
             "FooBar 这是一个标识符 これは識別子です Это ИДЕНТификатор Dies ist eine Kennung",
         );
-        let norm_name = normalize_identifier(&ident, &ctx).name;
+        let norm_name = normalize_identifier(&ident, ctx).name;
         assert_eq!(
             norm_name,
             "foobar 这是一个标识符 これは識別子です это идентификатор dies ist eine kennung"
@@ -46,7 +46,7 @@ fn test_normalize_identifier_default() {
             "FooBar 这是一个标识符 これは識別子です Это ИДЕНТификатор Dies ist eine Kennung",
             Some('"'),
         );
-        let norm_name = normalize_identifier(&ident, &ctx).name;
+        let norm_name = normalize_identifier(&ident, ctx).name;
         assert_eq!(
             norm_name,
             "FooBar 这是一个标识符 これは識別子です Это ИДЕНТификатор Dies ist eine Kennung"
@@ -69,7 +69,7 @@ fn test_normalize_identifier_quoted_case_insensitive() {
             "FooBar 这是一个标识符 これは識別子です Это ИДЕНТификатор Dies ist eine Kennung",
             Some('"'),
         );
-        let norm_name = normalize_identifier(&ident, &ctx).name;
+        let norm_name = normalize_identifier(&ident, ctx).name;
         assert_eq!(
             norm_name,
             "foobar 这是一个标识符 これは識別子です это идентификатор dies ist eine kennung"
@@ -91,7 +91,7 @@ fn test_normalize_identifier_unquoted_case_sensitive() {
             None,
             "FooBar 这是一个标识符 これは識別子です Это ИДЕНТификатор Dies ist eine Kennung",
         );
-        let norm_name = normalize_identifier(&ident, &ctx).name;
+        let norm_name = normalize_identifier(&ident, ctx).name;
         assert_eq!(
             norm_name,
             "FooBar 这是一个标识符 これは識別子です Это ИДЕНТификатор Dies ist eine Kennung"
@@ -106,7 +106,7 @@ fn test_normalize_identifiers_in_expr() {
     let mut expr = parse_expr(&tokens, Dialect::PostgreSQL).unwrap();
 
     let ctx = NameResolutionContext::default();
-    let mut normalizer = IdentifierNormalizer::new(&ctx);
+    let mut normalizer = IdentifierNormalizer::new(ctx);
 
     expr.drive_mut(&mut normalizer);
 

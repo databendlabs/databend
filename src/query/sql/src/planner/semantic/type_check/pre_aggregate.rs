@@ -131,7 +131,7 @@ where A: TypeCheckAdapter
     pub(crate) fn resolve_pre_aggregate_form(
         bind_context: &mut BindContext,
         adapter: &A,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: &MetadataRef,
         mut items: SelectItems<'_>,
         position: usize,
@@ -172,6 +172,9 @@ where A: TypeCheckAdapter
             if after_aggregate && !type_checker.binds_nothing(arena, root)? {
                 return Ok(None);
             }
+            // TODO: binds_nothing sees the arguments of a SQL UDF, not its body.
+            // A wrapper around unnest can register an SRF in the analyzer below,
+            // after the last phase_effects check, when an aggregate uses its alias.
             #[cfg(debug_assertions)]
             let effects = after_aggregate.then(|| type_checker.phase_effects());
             let deref!((mut scalar, _)) = type_checker

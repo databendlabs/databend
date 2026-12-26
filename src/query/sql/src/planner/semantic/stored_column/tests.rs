@@ -74,7 +74,7 @@ fn bind_sql_expr_with_validator(
     let mut checker = TypeChecker::try_create_with_adapter(
         &mut ctx,
         adapter,
-        &names,
+        names,
         RwLock::new(Metadata::default()).into(),
         &[],
     )?;

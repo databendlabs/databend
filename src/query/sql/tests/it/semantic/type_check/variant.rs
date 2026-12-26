@@ -87,7 +87,7 @@ async fn nested_get_virtual_column_rewrite_skips_intermediate_paths() -> Result<
     let mut type_checker = TypeChecker::try_create_with_adapter(
         &mut bind_context,
         adapter,
-        &name_resolution_ctx,
+        name_resolution_ctx,
         metadata.clone(),
         &[],
     )?;
@@ -156,7 +156,7 @@ async fn variant_cast_pushdown_and_non_column_fallback() -> Result<()> {
     let mut type_checker = TypeChecker::try_create_with_adapter(
         &mut bind_context,
         adapter,
-        &name_resolution_ctx,
+        name_resolution_ctx,
         metadata.clone(),
         &[],
     )?;

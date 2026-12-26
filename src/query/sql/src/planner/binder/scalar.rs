@@ -44,7 +44,7 @@ pub struct ScalarBinder<'a, A = FullTypeCheckAdapter> {
     // Preserve the infallible legacy constructor, reporting initialization errors
     // when binding. `with_adapter` always stores an already constructed adapter.
     adapter: Result<A>,
-    name_resolution_ctx: &'a NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
     metadata: MetadataRef,
     aliases: &'a [(String, ScalarExpr)],
     forbid_virtual_computed_column: bool,
@@ -58,7 +58,7 @@ impl<'a> ScalarBinder<'a, FullTypeCheckAdapter> {
     pub fn new(
         bind_context: &'a mut BindContext,
         ctx: Arc<dyn TableContext>,
-        name_resolution_ctx: &'a NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
         aliases: &'a [(String, ScalarExpr)],
     ) -> Self {
@@ -88,7 +88,7 @@ impl<'a, A: TypeCheckAdapter> ScalarBinder<'a, A> {
     pub fn with_adapter(
         bind_context: &'a mut BindContext,
         adapter: A,
-        name_resolution_ctx: &'a NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
         aliases: &'a [(String, ScalarExpr)],
     ) -> Self {

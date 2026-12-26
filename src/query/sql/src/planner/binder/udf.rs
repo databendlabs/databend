@@ -136,7 +136,7 @@ impl Binder {
         }
         *bindings = names
             .iter()
-            .map(|name| normalize_identifier(name, &self.name_resolution_ctx).name)
+            .map(|name| normalize_identifier(name, self.name_resolution_ctx).name)
             .collect();
         Ok(())
     }
@@ -147,7 +147,7 @@ impl Binder {
         udf_description: &Option<String>,
         udf_definition: &UDFDefinition,
     ) -> Result<UserDefinedFunction> {
-        let name = normalize_identifier(udf_name, &self.name_resolution_ctx).to_string();
+        let name = normalize_identifier(udf_name, self.name_resolution_ctx).to_string();
         let description = udf_description.clone().unwrap_or_default();
         match udf_definition {
             UDFDefinition::LambdaUDF {
@@ -183,7 +183,7 @@ impl Binder {
             } => {
                 let integrations: Vec<String> = external_access_integrations
                     .iter()
-                    .map(|name| normalize_identifier(name, &self.name_resolution_ctx).name)
+                    .map(|name| normalize_identifier(name, self.name_resolution_ctx).name)
                     .collect();
                 if integrations.is_empty() {
                     UDFValidator::is_udf_server_allowed(address.as_str())?;
@@ -205,7 +205,7 @@ impl Binder {
                     UDFArgs::NameWithTypes(name_with_types) => {
                         for (arg_name, arg_type) in name_with_types {
                             arg_names.push(
-                                normalize_identifier(arg_name, &self.name_resolution_ctx).name,
+                                normalize_identifier(arg_name, self.name_resolution_ctx).name,
                             );
                             arg_datatypes.push(resolve_type_name_udf(arg_type)?);
                         }
@@ -314,7 +314,7 @@ impl Binder {
                 let arg_types = arg_types
                     .iter()
                     .map(|(name, arg_type)| {
-                        let column = normalize_identifier(name, &self.name_resolution_ctx).name;
+                        let column = normalize_identifier(name, self.name_resolution_ctx).name;
                         let ty = resolve_type_name_udf(arg_type)?;
                         Ok((column, ty))
                     })
@@ -323,7 +323,7 @@ impl Binder {
                 let return_types = return_types
                     .iter()
                     .map(|(name, arg_type)| {
-                        let column = normalize_identifier(name, &self.name_resolution_ctx).name;
+                        let column = normalize_identifier(name, self.name_resolution_ctx).name;
                         let ty = resolve_type_name_udf(arg_type)?;
                         Ok((column, ty))
                     })
@@ -356,14 +356,14 @@ impl Binder {
                 let mut arg_names = Vec::with_capacity(arg_types.len());
 
                 for (arg_name, arg_type) in arg_types {
-                    arg_names.push(normalize_identifier(arg_name, &self.name_resolution_ctx).name);
+                    arg_names.push(normalize_identifier(arg_name, self.name_resolution_ctx).name);
                     arg_datatypes.push(resolve_type_name_udf(arg_type)?);
                 }
 
                 let return_types = return_types
                     .iter()
                     .map(|(name, arg_type)| {
-                        let column = normalize_identifier(name, &self.name_resolution_ctx).name;
+                        let column = normalize_identifier(name, self.name_resolution_ctx).name;
                         let ty = resolve_type_name_udf(arg_type)?;
                         Ok((column, ty))
                     })
@@ -394,7 +394,7 @@ impl Binder {
                 let arg_types = arg_types
                     .iter()
                     .map(|(name, arg_type)| {
-                        let column = normalize_identifier(name, &self.name_resolution_ctx).name;
+                        let column = normalize_identifier(name, self.name_resolution_ctx).name;
                         let ty = resolve_type_name_udf(arg_type)?;
                         Ok((column, ty))
                     })
@@ -434,7 +434,7 @@ impl Binder {
         stmt: &AlterUDFStmt,
     ) -> Result<Plan> {
         let tenant = self.ctx.get_tenant();
-        let udf_name = normalize_identifier(&stmt.udf_name, &self.name_resolution_ctx).to_string();
+        let udf_name = normalize_identifier(&stmt.udf_name, self.name_resolution_ctx).to_string();
         let existing_udf = match UserApiProvider::instance()
             .get_udf(&tenant, &udf_name)
             .await?
@@ -465,7 +465,7 @@ impl Binder {
         if_exists: bool,
         udf_name: &Identifier,
     ) -> Result<Plan> {
-        let name = normalize_identifier(udf_name, &self.name_resolution_ctx).to_string();
+        let name = normalize_identifier(udf_name, self.name_resolution_ctx).to_string();
         Ok(Plan::DropUDF(Box::new(DropUDFPlan {
             if_exists,
             udf: name,

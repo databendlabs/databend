@@ -392,7 +392,10 @@ impl Binder {
 
         let grouped = input_context.grouping_key_scope.is_some();
         let mut pre_group = SelectItems::new(clauses, forms);
-        let select_item_keys = input_context.aggregate_info.select_item_keys().to_vec();
+        let key_identities = input_context
+            .grouping_key_scope
+            .as_ref()
+            .and_then(|scope| scope.key_identities.clone());
         let mut output = SelectList::default();
         // The bound items before the current one by position, whose aliases
         // later expression items see, so that an alias resolves to the
@@ -402,21 +405,22 @@ impl Binder {
         for position in 0..clauses.len() {
             let item = clauses.item(position);
             // An item that GROUP BY refers to by position or alias is the key.
-            let is_key = select_item_keys.contains(&position);
+            let item_key = key_identities
+                .as_ref()
+                .and_then(|identities| identities.item_key(position));
             let scalar = match &item.source {
                 SelectItemSource::Star { scalar, column } if grouped => {
-                    bind_grouped_star_item(input_context, scalar, *column, is_key)?
+                    let key = item_key.or_else(|| {
+                        key_identities
+                            .as_ref()
+                            .and_then(|identities| identities.column_key(*column))
+                    });
+                    bind_grouped_star_item(input_context, scalar, key)?
                 }
                 SelectItemSource::Star { scalar, .. } => scalar.clone(),
                 SelectItemSource::Expr { expr, .. } => {
-                    let key = is_key
-                        .then(|| pre_group.bound_form(position))
-                        .flatten()
-                        .and_then(|form| {
-                            input_context
-                                .aggregate_info
-                                .lookup_grouping_key_output(&form)
-                        });
+                    let key = item_key
+                        .and_then(|key| input_context.aggregate_info.grouping_key_output(key));
                     if let Some(column) = key {
                         BoundColumnRef {
                             span: expr.span(),
@@ -427,7 +431,7 @@ impl Binder {
                         let mut type_checker = TypeChecker::try_create_with_aliases(
                             input_context,
                             self.ctx.clone(),
-                            &self.name_resolution_ctx,
+                            self.name_resolution_ctx,
                             self.metadata.clone(),
                             AliasLookup::new(
                                 AliasTable::Bound(&prev_items),
@@ -464,7 +468,7 @@ impl Binder {
                 let mut scalar_binder = ScalarBinder::new(
                     &mut input_context,
                     self.ctx.clone(),
-                    &self.name_resolution_ctx,
+                    self.name_resolution_ctx,
                     self.metadata.clone(),
                     &[],
                 );
@@ -494,7 +498,7 @@ impl Binder {
                     let mut type_checker = TypeChecker::try_create(
                         &mut input_context,
                         self.ctx.clone(),
-                        &self.name_resolution_ctx,
+                        self.name_resolution_ctx,
                         self.metadata.clone(),
                         &[],
                         false,
@@ -528,7 +532,7 @@ impl Binder {
         let mut to_exclude_columns = HashSet::new();
         if let Some(excludes) = excludes {
             for ex in excludes.iter() {
-                let exclude = normalize_identifier(ex, &self.name_resolution_ctx).name;
+                let exclude = normalize_identifier(ex, self.name_resolution_ctx).name;
                 if to_exclude_columns.contains(&exclude) {
                     return Err(ErrorCode::SemanticError(format!(
                         "Duplicate entry `{exclude}` in EXCLUDE list"
@@ -546,14 +550,14 @@ impl Binder {
         let mut table = None;
         if names.len() == 2 {
             if let Indirection::Identifier(ident) = &names[0] {
-                table = Some(normalize_identifier(ident, &self.name_resolution_ctx).name);
+                table = Some(normalize_identifier(ident, self.name_resolution_ctx).name);
             }
         } else if names.len() == 3 {
             if let Indirection::Identifier(ident) = &names[0] {
-                database = Some(normalize_identifier(ident, &self.name_resolution_ctx).name);
+                database = Some(normalize_identifier(ident, self.name_resolution_ctx).name);
             }
             if let Indirection::Identifier(ident) = &names[1] {
-                table = Some(normalize_identifier(ident, &self.name_resolution_ctx).name);
+                table = Some(normalize_identifier(ident, self.name_resolution_ctx).name);
             }
         }
 
@@ -581,7 +585,7 @@ impl Binder {
             match_database = true;
 
             match (&table, &column_binding.table_name) {
-                (Some(t1), Some(t2)) if !compare_table_name(t1, t2, &self.name_resolution_ctx) => {
+                (Some(t1), Some(t2)) if !compare_table_name(t1, t2, self.name_resolution_ctx) => {
                     continue;
                 }
                 (Some(_), None) => continue,
@@ -676,7 +680,7 @@ impl Binder {
             let mut type_checker = TypeChecker::try_create(
                 &mut temp_ctx,
                 self.ctx.clone(),
-                &self.name_resolution_ctx,
+                self.name_resolution_ctx,
                 self.metadata.clone(),
                 &[],
                 true,
@@ -727,7 +731,7 @@ impl Binder {
 pub(super) fn select_item_name(
     expr: &Expr,
     alias: &Option<Identifier>,
-    name_resolution_ctx: &NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
 ) -> String {
     match (expr, alias) {
         (
@@ -758,33 +762,19 @@ pub(super) fn select_item_name(
     }
 }
 
-/// Bind a column expanded from `*` in a grouped SELECT, the column `column`
-/// bound to `scalar`. It is built without the type checker, which matches the
-/// other items to keys: a key binds to the key output, as does a column that
-/// is a key of grouping sets, or whose expression is an ordinary key, and any
-/// other column must be a key output.
+/// Bind a column expanded from `*` in a grouped SELECT, bound to `scalar`,
+/// which reads the output of `key`: the key that GROUP BY names the item as,
+/// or the key that the column is. It is built without the type checker,
+/// which matches the other items to keys, and any other column must be a key
+/// output.
 fn bind_grouped_star_item(
     input_context: &BindContext,
     scalar: &ScalarExpr,
-    column: Symbol,
-    is_key: bool,
+    key: Option<usize>,
 ) -> Result<ScalarExpr> {
     let mut scalar = scalar.clone();
     let aggregate_info = &input_context.aggregate_info;
-    let key_identities = input_context
-        .grouping_key_scope
-        .as_ref()
-        .and_then(|scope| scope.key_identities.as_ref());
-    let output = if is_key {
-        aggregate_info.lookup_grouping_key_output(&scalar)
-    } else if let Some(identities) = key_identities {
-        identities
-            .column_key(column)
-            .and_then(|key| aggregate_info.grouping_key_output(key))
-    } else {
-        None
-    };
-    if let Some(column) = output {
+    if let Some(column) = key.and_then(|key| aggregate_info.grouping_key_output(key)) {
         scalar = BoundColumnRef {
             span: scalar.span(),
             column,

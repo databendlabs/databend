@@ -148,7 +148,7 @@ pub(crate) fn bind_ttl_definition<'a>(
     ctx: Arc<dyn TableContext>,
     schema: &TableSchemaRef,
     ast: &'a AstExpr,
-    names: &NameResolutionContext,
+    names: NameResolutionContext,
 ) -> Result<(&'a AstExpr, Option<Scalar>)> {
     let (column, interval) = ttl_parts(ast)?;
     let metadata = Arc::new(RwLock::new(Metadata::default()));
@@ -212,7 +212,7 @@ pub fn materialize_ttl_predicate(
         ctx.clone(),
         schema,
         &ast,
-        &NameResolutionContext::preserve_identifier_case(),
+        NameResolutionContext::preserve_identifier_case(),
     )?;
     let func_ctx = ctx.get_function_context()?;
     let cutoff = func_ctx.now.timestamp_micros();

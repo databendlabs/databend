@@ -54,7 +54,7 @@ impl Binder {
         };
 
         if let Some(alias) = alias {
-            result_bind_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+            result_bind_context.apply_table_alias(alias, self.name_resolution_ctx)?;
             // Reset column name as alias column name
             for column in &result_bind_context.columns[..alias.columns.len()] {
                 self.metadata

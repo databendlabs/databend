@@ -133,7 +133,7 @@ impl Binder {
 /// - Empty string identifiers are filtered out (treated as None)
 /// - If database is None but catalog is Some, catalog is promoted to database
 pub(crate) fn normalize_mysql_catalog_database_pair(
-    name_resolution_ctx: &NameResolutionContext,
+    name_resolution_ctx: NameResolutionContext,
     catalog: &Option<Identifier>,
     database: &Option<Identifier>,
 ) -> (Option<String>, Option<String>) {
@@ -198,7 +198,7 @@ impl TableIdentifier {
             .cloned()
             .unwrap_or_else(|| (ctx.get_current_catalog(), ctx.get_current_database()));
         Self::new_in_namespace(
-            name_resolution_ctx,
+            *name_resolution_ctx,
             *dialect,
             default_namespace,
             catalog,
@@ -211,7 +211,7 @@ impl TableIdentifier {
     /// Names the table as [`Self::new`] does, for a caller without a binder. An omitted catalog
     /// or database is the one of `default_namespace`.
     pub(crate) fn new_in_namespace(
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         dialect: Dialect,
         (default_catalog, default_database): (String, String),
         catalog: &Option<Identifier>,
@@ -268,25 +268,25 @@ impl TableIdentifier {
             table,
             table_alias: table_alias.clone(),
             dialect,
-            name_resolution_ctx: name_resolution_ctx.clone(),
+            name_resolution_ctx,
         }
     }
 
     pub fn catalog_name(&self) -> String {
-        normalize_identifier(&self.catalog, &self.name_resolution_ctx).name
+        normalize_identifier(&self.catalog, self.name_resolution_ctx).name
     }
 
     pub fn database_name(&self) -> String {
-        normalize_identifier(&self.database, &self.name_resolution_ctx).name
+        normalize_identifier(&self.database, self.name_resolution_ctx).name
     }
 
     pub fn table_name(&self) -> String {
-        normalize_identifier(&self.table, &self.name_resolution_ctx).name
+        normalize_identifier(&self.table, self.name_resolution_ctx).name
     }
 
     pub fn table_name_alias(&self) -> Option<String> {
         self.table_alias.as_ref().map(|table_alias| {
-            normalize_identifier(&table_alias.name, &self.name_resolution_ctx).name
+            normalize_identifier(&table_alias.name, self.name_resolution_ctx).name
         })
     }
 

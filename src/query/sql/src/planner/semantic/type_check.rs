@@ -88,6 +88,8 @@ pub(crate) use masking::masking_policy_signature;
 mod persisted;
 mod pre_aggregate;
 pub use grouping_key::GroupingKeyIdentities;
+pub(crate) use grouping_key::KeyRegistry;
+pub(crate) use grouping_key::WrittenKey;
 pub use persisted::PersistedTypeCheckAdapter;
 mod resolve;
 mod resolve_names;
@@ -543,7 +545,7 @@ pub trait TypeCheckAdapter: Clone + Sized {
         &self,
         _ast_pool: &AstPool,
         _parent_context: &BindContext,
-        _name_resolution_ctx: &NameResolutionContext,
+        _name_resolution_ctx: NameResolutionContext,
         _metadata: MetadataRef,
         _subquery: &Query,
     ) -> Result<TypeCheckSubqueryPlan> {
@@ -592,7 +594,7 @@ pub struct TypeChecker<'a, A> {
     func_ctx: FunctionContext,
     /// How the session normalizes names, which those of a query follow, see
     /// `names`.
-    session_names: &'a NameResolutionContext,
+    session_names: NameResolutionContext,
     metadata: MetadataRef,
 
     /// The SELECT aliases that a name not resolved before binding may resolve

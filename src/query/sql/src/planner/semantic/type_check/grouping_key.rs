@@ -40,14 +40,12 @@ use databend_common_ast::Span;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use smallvec::SmallVec;
-use smallvec::smallvec;
 
 use super::CoreExpr;
 use super::CoreExprArena;
 use super::CoreExprId;
 use super::TypeCheckAdapter;
 use super::TypeChecker;
-use super::resolve_names::is_lambda_param;
 use super::scalar_fold::BoundScalar;
 use crate::BindContext;
 use crate::ColumnBinding;
@@ -57,12 +55,21 @@ use crate::binder::GroupingScopeState;
 use crate::binder::ItemValues;
 use crate::binder::ResolvedRef;
 use crate::binder::SetReturningAnalyzer;
+use crate::plans::BoundColumnRef;
 use crate::plans::ScalarExpr;
 use crate::plans::VisitorMut;
 
 mod identity;
 
 pub use identity::GroupingKeyIdentities;
+use identity::IdentityContext;
+use identity::KeyMatch;
+pub(crate) use identity::KeyRegistry;
+pub(crate) use identity::WrittenKey;
+use identity::domain_children;
+use identity::is_lambda_body;
+use identity::is_param_in_subtree;
+use identity::node_span;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct GroupingKeyState {
@@ -72,20 +79,14 @@ pub(super) struct GroupingKeyState {
     /// Whether the pre-aggregate form of a SELECT item is being bound, which
     /// keeps a long IN list as a list, see `in_list.rs`.
     binding_item_form: bool,
-    /// The parameters of the lambdas around the node whose identity is
-    /// computed, innermost last, see `identity.rs`.
-    identity_lambda_params: Vec<Vec<String>>,
 }
 
 #[derive(Default)]
 pub(super) struct GroupingKeyMemo {
     /// Whether a subtree binds without phase-sensitive effects, by node.
     eligibility: HashMap<usize, bool>,
-    /// By node and scope, see `identity.rs`.
-    parts: HashMap<(usize, usize), Option<identity::PartId>>,
-    /// The SELECT items that aliases expand to, by position, see
-    /// `identity.rs`. An item is expanded once however often it is named.
-    items: identity::ItemMemo,
+    /// The identities of nodes, see `identity.rs`.
+    identity: identity::IdentityMemo,
 }
 
 /// Counts of what binding registers, which binding the pre-aggregate form of
@@ -101,10 +102,10 @@ pub(super) struct PhaseEffects {
 
 impl CoreExprArena<'_> {
     /// What the column references under `id` refer to, under the nodes that
-    /// `grouping_key_children` walks, as they are walked, so that a caller
-    /// may stop at the first it needs. The SELECT items that aggregate
-    /// facts walk differ, see `CoreExprArena::depends_on_aggregate`: they
-    /// include lambda bodies and window functions.
+    /// `eligibility_children` walks but lambda bodies, as they are walked, so
+    /// that a caller may stop at the first it needs. The SELECT items that
+    /// aggregate facts walk differ, see `CoreExprArena::depends_on_aggregate`:
+    /// they include lambda bodies and window functions.
     pub(super) fn grouping_key_references(
         &self,
         id: CoreExprId,
@@ -112,7 +113,8 @@ impl CoreExprArena<'_> {
         let mut pending = vec![id];
         std::iter::from_fn(move || {
             while let Some(id) = pending.pop() {
-                pending.extend(grouping_key_children(self.get(id)).into_iter().flatten());
+                let children = eligibility_children(self.get(id)).into_iter().flatten();
+                pending.extend(children.filter(|child| !is_lambda_body(self, id, *child)));
                 if let Some(reference) = self.resolved_ref(id) {
                     return Some(reference);
                 }
@@ -123,46 +125,13 @@ impl CoreExprArena<'_> {
 }
 
 /// The children of a node that binds without phase-sensitive effects if its
-/// children do, or `None`.
-fn grouping_key_children(expr: &CoreExpr<'_>) -> Option<SmallVec<[CoreExprId; 4]>> {
-    Some(match expr {
-        CoreExpr::ColumnRef { .. } | CoreExpr::Literal { .. } => smallvec![],
-        CoreExpr::Array { exprs, .. } | CoreExpr::Tuple { exprs, .. } => exprs.clone(),
-        CoreExpr::Map { kvs, .. } => kvs.iter().map(|(_, value)| *value).collect(),
-        CoreExpr::MapAccess { expr, .. } | CoreExpr::Cast { expr, .. } => smallvec![*expr],
-        CoreExpr::Call {
-            func_name, args, ..
-        } => {
-            if func_name.eq_ignore_ascii_case("grouping") {
-                return None;
-            }
-            args.clone()
-        }
-        CoreExpr::ScalarFunction { params, args, .. } => params
-            .iter()
-            .map(|(_, param)| *param)
-            .chain(args.iter().copied())
-            .collect(),
-        CoreExpr::InList { expr, list, .. } => {
-            std::iter::once(*expr).chain(list.iter().copied()).collect()
-        }
-        CoreExpr::SpecialFunction { function, .. } => function.args().into_iter().collect(),
-        CoreExpr::AsyncFunction { function, .. } => function.args().into_iter().collect(),
-        CoreExpr::UdfCall {
-            args, filter: None, ..
-        } => args.iter().map(|(_, arg)| *arg).collect(),
-        // The body of a lambda is not a child, see `is_lambda_body_eligible`.
-        CoreExpr::LambdaFunction { args, .. } => args.clone(),
-        CoreExpr::UdfCall { .. }
-        | CoreExpr::SearchFunction { .. }
-        | CoreExpr::SetReturningFunction { .. }
-        | CoreExpr::Subquery { .. }
-        | CoreExpr::AggregateFunction { .. }
-        | CoreExpr::AggregateWindowFunction { .. }
-        | CoreExpr::CountAllWindowFunction { .. }
-        | CoreExpr::GeneralWindowFunction { .. }
-        | CoreExpr::StageLocation { .. } => return None,
-    })
+/// children do, or `None`: the nodes of the domain of `identity.rs` but
+/// set-returning functions, which binding registers.
+fn eligibility_children(expr: &CoreExpr<'_>) -> Option<SmallVec<[CoreExprId; 4]>> {
+    match expr {
+        CoreExpr::SetReturningFunction { .. } => None,
+        expr => domain_children(expr),
+    }
 }
 
 fn active_scope(bind_context: &BindContext) -> bool {
@@ -191,82 +160,49 @@ where A: TypeCheckAdapter
     /// Whether the subtree binds without phase-sensitive effects: it has no
     /// subquery, search, window, aggregate or set-returning function, nor
     /// `grouping()`, nor a parameter of a lambda being bound.
-    #[recursive::recursive]
     pub(super) fn is_grouping_key_eligible(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
     ) -> bool {
-        if let Some(eligible) = self.grouping_key_memo.eligibility.get(&id.index) {
-            return *eligible;
-        }
-        let eligible = match arena.get(id) {
-            _ if is_lambda_param(arena, id) => false,
-            CoreExpr::LambdaFunction {
-                args,
-                lambda_params,
-                lambda_expr,
-                ..
-            } => {
-                args.iter()
-                    .all(|arg| self.is_grouping_key_eligible(arena, *arg))
-                    && self.is_lambda_body_eligible(arena, *lambda_expr, &mut vec![
-                        lambda_params.clone(),
-                    ])
-            }
-            expr => grouping_key_children(expr).is_some_and(|children| {
-                children
-                    .iter()
-                    .all(|child| self.is_grouping_key_eligible(arena, *child))
-            }),
-        };
-        self.grouping_key_memo
-            .eligibility
-            .insert(id.index, eligible);
-        eligible
+        self.is_eligible_under_lambdas(arena, id, 0)
     }
 
-    /// The parameters `params` are allowed in the body. Not memoized: in the
-    /// body, eligibility differs from that of the same nodes tried alone.
+    /// The parameters of the `lambda_depth` lambdas of the subtree around the
+    /// node are allowed in it, as in its identity, see `is_param_in_subtree`.
+    /// Memoized outside lambda bodies only: in a body, eligibility differs
+    /// from that of the same nodes tried alone.
     #[recursive::recursive]
-    fn is_lambda_body_eligible(
+    fn is_eligible_under_lambdas(
         &mut self,
         arena: &CoreExprArena<'_>,
         id: CoreExprId,
-        params: &mut Vec<Vec<String>>,
+        lambda_depth: usize,
     ) -> bool {
-        match arena.get(id) {
+        let memo = lambda_depth == 0;
+        if memo && let Some(eligible) = self.grouping_key_memo.eligibility.get(&id.index) {
+            return *eligible;
+        }
+        let eligible = match arena.get(id) {
             CoreExpr::ColumnRef { .. } => match arena.resolved_ref(id) {
-                // A parameter of a lambda in the subtree, not of one being
-                // bound.
-                Some(Ok(ResolvedRef::LambdaParam(name))) => {
-                    params.iter().flatten().any(|param| param == name)
+                Some(Ok(ResolvedRef::LambdaParam(param))) => {
+                    is_param_in_subtree(*param, lambda_depth)
                 }
                 _ => true,
             },
-            CoreExpr::LambdaFunction {
-                args,
-                lambda_params,
-                lambda_expr,
-                ..
-            } => {
-                if !args
-                    .iter()
-                    .all(|arg| self.is_lambda_body_eligible(arena, *arg, params))
-                {
-                    return false;
-                }
-                params.push(lambda_params.clone());
-                let body = self.is_lambda_body_eligible(arena, *lambda_expr, params);
-                params.pop();
-                body
-            }
-            expr => grouping_key_children(expr).is_some_and(|children| {
-                children
-                    .iter()
-                    .all(|child| self.is_lambda_body_eligible(arena, *child, params))
+            expr => eligibility_children(expr).is_some_and(|children| {
+                children.into_iter().all(|child| {
+                    let depth = lambda_depth + usize::from(is_lambda_body(arena, id, child));
+                    self.is_eligible_under_lambdas(arena, child, depth)
+                })
             }),
+        };
+        if memo {
+            self.grouping_key_memo
+                .eligibility
+                .insert(id.index, eligible);
         }
+        eligible
     }
 
     pub(super) fn binding_item_form(&self) -> bool {
@@ -522,6 +458,116 @@ where A: TypeCheckAdapter
     }
 }
 
+impl<'a, A> TypeChecker<'a, A>
+where A: TypeCheckAdapter
+{
+    /// The identities of the nodes of the arena being bound, see
+    /// `IdentityContext`.
+    fn identity(&mut self) -> IdentityContext<'_, 'a> {
+        IdentityContext::new(
+            self.select_items.as_ref().map(|items| items.exprs()),
+            self.session_names,
+            &mut self.grouping_key_memo.identity,
+        )
+    }
+
+    /// Only grouping sets have keys for `grouping()`; an argument that is no
+    /// key is an error.
+    pub(in super::super) fn grouping_key_positions(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        args: &[CoreExprId],
+    ) -> databend_common_exception::Result<Vec<usize>> {
+        let identities = self
+            .bind_context
+            .grouping_key_scope
+            .as_ref()
+            .and_then(|scope| scope.key_identities.clone())
+            .filter(|_| self.bind_context.aggregate_info.grouping_sets().is_some());
+        args.iter()
+            .map(|arg| {
+                let position = match &identities {
+                    Some(identities) => self
+                        .identity()
+                        .grouping_argument_key(arena, *arg, identities)?,
+                    None => None,
+                };
+                position.ok_or_else(|| {
+                    self.bind_context
+                        .aggregate_info
+                        .grouping_argument_error()
+                        .set_span(node_span(arena.get(*arg)))
+                })
+            })
+            .collect()
+    }
+
+    /// A set-returning function that is a part of a key but no key itself
+    /// cannot be evaluated again after the aggregate. Which key a node reads
+    /// is up to `IdentityContext::key_match`.
+    pub(super) fn grouping_key_output(
+        &mut self,
+        arena: &CoreExprArena<'_>,
+        id: CoreExprId,
+        scope: usize,
+        identities: &GroupingKeyIdentities,
+    ) -> Result<Option<BoundScalar>> {
+        let is_srf = matches!(arena.get(id), CoreExpr::SetReturningFunction { .. });
+        // Binding rejects a set-returning function in these clauses, key or
+        // not, and one of an enclosing SELECT is no key of it.
+        let srf_rejected = matches!(
+            self.bind_context.expr_context,
+            ExprContext::WhereClause | ExprContext::HavingClause | ExprContext::QualifyClause
+        );
+        if is_srf && (scope != 0 || srf_rejected) {
+            return Ok(None);
+        }
+        let (key, consumed) = match self.identity().key_match(arena, id, identities, scope) {
+            Some(KeyMatch::Exact(key)) => (key, None),
+            Some(KeyMatch::Prefix { key, consumed }) => (key, Some(consumed)),
+            Some(KeyMatch::Part) if is_srf => {
+                return Err(ErrorCode::SemanticError(
+                    "set-returning function is used inside a GROUP BY expression and cannot be evaluated again after aggregation; reference the group key by alias or position",
+                )
+                .set_span(node_span(arena.get(id))));
+            }
+            Some(KeyMatch::Part) | None => return Ok(None),
+        };
+        let Some(column) = context_chain(self.bind_context)
+            .nth(scope)
+            .and_then(|context| context.aggregate_info.grouping_key_output(key))
+        else {
+            return Ok(None);
+        };
+        let data_type = (*column.data_type).clone();
+        let Some(consumed) = consumed else {
+            let span = node_span(arena.get(id));
+            return Ok(Some(
+                self.bind_derived(BoundColumnRef { span, column }.into(), data_type),
+            ));
+        };
+        // An access over the key output, with the paths the key does not
+        // consume.
+        let CoreExpr::MapAccess {
+            span,
+            expr_span,
+            paths,
+            ..
+        } = arena.get(id)
+        else {
+            return Err(ErrorCode::Internal("only an access reads a prefix key"));
+        };
+        let output = BoundColumnRef {
+            span: *expr_span,
+            column,
+        };
+        let rest = paths.iter().skip(consumed).cloned().collect();
+        let scalar =
+            self.resolve_map_access_from_scalar(*span, *expr_span, output.into(), data_type, rest)?;
+        Ok(Some(self.bind_derived_pair(scalar)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use databend_common_ast::parser::Dialect;
@@ -572,7 +618,7 @@ mod tests {
         let mut checker = TypeChecker::try_create_with_adapter(
             &mut context,
             adapter,
-            &names,
+            names,
             RwLock::new(Metadata::default()).into(),
             &[],
         )?;

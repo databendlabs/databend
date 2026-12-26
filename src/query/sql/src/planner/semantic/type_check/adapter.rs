@@ -274,7 +274,7 @@ impl TypeCheckAdapter for FullTypeCheckAdapter {
         &self,
         ast_pool: &AstPool,
         parent_context: &BindContext,
-        name_resolution_ctx: &NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
         subquery: &Query,
     ) -> Result<TypeCheckSubqueryPlan> {
@@ -450,7 +450,7 @@ impl<'a> TypeChecker<'a, FullTypeCheckAdapter> {
     pub fn try_create(
         bind_context: &'a mut BindContext,
         ctx: Arc<dyn TableContext>,
-        name_resolution_ctx: &'a NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
         aliases: &'a [(String, ScalarExpr)],
         forbid_udf: bool,
@@ -467,7 +467,7 @@ impl<'a> TypeChecker<'a, FullTypeCheckAdapter> {
     pub fn try_create_with_aliases(
         bind_context: &'a mut BindContext,
         ctx: Arc<dyn TableContext>,
-        name_resolution_ctx: &'a NameResolutionContext,
+        name_resolution_ctx: NameResolutionContext,
         metadata: MetadataRef,
         aliases: AliasLookup<'a>,
         forbid_udf: bool,

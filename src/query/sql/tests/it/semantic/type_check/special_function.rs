@@ -344,7 +344,7 @@ async fn test_type_check_context_independent_policy() -> Result<()> {
         let mut checker = TypeChecker::try_create_with_adapter(
             &mut bind_context,
             adapter.clone(),
-            &names,
+            names,
             Arc::new(RwLock::new(Metadata::default())),
             &[],
         )?;

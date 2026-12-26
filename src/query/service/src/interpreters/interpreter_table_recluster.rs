@@ -1052,7 +1052,7 @@ impl ReclusterTableInterpreter {
                 let mut type_checker = TypeChecker::try_create(
                     &mut bind_context,
                     self.ctx.clone(),
-                    &name_resolution_ctx,
+                    name_resolution_ctx,
                     metadata,
                     &[],
                     true,

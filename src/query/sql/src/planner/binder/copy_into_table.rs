@@ -106,8 +106,7 @@ impl Binder {
                 from,
                 alias_name,
             } => {
-                let mut max_column_position =
-                    MaxColumnPosition::new(self.name_resolution_ctx.clone());
+                let mut max_column_position = MaxColumnPosition::new(self.name_resolution_ctx);
                 for target in select_list.iter() {
                     if let SelectTarget::AliasedExpr { expr, .. } = target {
                         expr.walk(&mut max_column_position)?;
@@ -736,7 +735,7 @@ impl Binder {
                 &exprs,
                 &const_schema,
                 self.ctx.clone(),
-                &name_resolution_ctx,
+                name_resolution_ctx,
                 metadata,
             )
             .await?;

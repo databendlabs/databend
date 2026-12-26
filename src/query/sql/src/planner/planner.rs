@@ -374,7 +374,7 @@ impl Planner {
             if enable_materialized_view_rewrite && self.definition_scope.is_session() {
                 let distributed =
                     self.enable_distributed_optimization(force_disable_distributed_optimization)?;
-                self.build_plan_cache_context(name_resolution_ctx.clone(), stmt, distributed)
+                self.build_plan_cache_context(name_resolution_ctx, stmt, distributed)
                     .await?
             } else {
                 None
@@ -527,7 +527,7 @@ impl Planner {
 
         self.definition_scope.read_literal_script_var_refs(stmt);
         let mut variable_normalizer =
-            VariableNormalizer::new(&name_resolution_ctx, self.ctx.clone());
+            VariableNormalizer::new(name_resolution_ctx, self.ctx.clone());
 
         stmt.drive_mut(&mut variable_normalizer);
         variable_normalizer.render_error()?;

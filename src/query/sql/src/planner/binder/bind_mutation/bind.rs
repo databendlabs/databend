@@ -204,11 +204,11 @@ impl Binder {
         let target_field_symbols =
             Self::build_target_field_symbols(&self.metadata.read(), target_table_index, &table)?;
 
-        let name_resolution_ctx = self.name_resolution_ctx.clone();
+        let name_resolution_ctx = self.name_resolution_ctx;
         let mut scalar_binder = ScalarBinder::new(
             &mut bind_result.bind_context,
             self.ctx.clone(),
-            &name_resolution_ctx,
+            name_resolution_ctx,
             self.metadata.clone(),
             &[],
         );
@@ -415,10 +415,10 @@ impl Binder {
                         .set_span(scalar_expr.span()));
                     }
                     let col_name =
-                        normalize_identifier(&update_expr.name, &self.name_resolution_ctx).name;
+                        normalize_identifier(&update_expr.name, self.name_resolution_ctx).name;
                     if let Some(tbl_identify) = &update_expr.table {
                         let update_table_name =
-                            normalize_identifier(tbl_identify, &self.name_resolution_ctx).name;
+                            normalize_identifier(tbl_identify, self.name_resolution_ctx).name;
                         if update_table_name != target_name {
                             return Err(ErrorCode::BadArguments(format!(
                                 "Update Identify's `{}` should be `{}`",

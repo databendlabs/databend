@@ -202,7 +202,7 @@ impl Binder {
             column.column_name = field.name().clone();
         }
         if let Some(alias) = alias {
-            logical_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+            logical_context.apply_table_alias(alias, self.name_resolution_ctx)?;
         } else {
             for column in logical_context.columns.iter_mut() {
                 column.database_name = Some(database.to_string());
@@ -382,7 +382,7 @@ impl Binder {
                 let mut scalar_binder = ScalarBinder::new(
                     &mut expression_context,
                     self.ctx.clone(),
-                    &self.name_resolution_ctx,
+                    self.name_resolution_ctx,
                     self.metadata.clone(),
                     &[],
                 );
@@ -669,7 +669,7 @@ impl Binder {
             union_expr,
         )?;
         if let Some(alias) = alias {
-            logical_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+            logical_context.apply_table_alias(alias, self.name_resolution_ctx)?;
         } else {
             for column in logical_context.columns.iter_mut() {
                 column.database_name = Some(database.to_string());
@@ -731,7 +731,7 @@ impl Binder {
         let mut definition_binder = Binder::new(
             self.ctx.clone(),
             self.catalogs.clone(),
-            self.name_resolution_ctx.clone(),
+            self.name_resolution_ctx,
             definition_metadata.clone(),
         )
         .with_subquery_executor(self.subquery_executor.clone())
@@ -937,7 +937,7 @@ impl Binder {
             s_expr,
         )?;
         if let Some(alias) = alias {
-            logical_context.apply_table_alias(alias, &self.name_resolution_ctx)?;
+            logical_context.apply_table_alias(alias, self.name_resolution_ctx)?;
         } else {
             for column in logical_context.columns.iter_mut() {
                 column.database_name = Some(database.to_string());

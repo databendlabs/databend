@@ -432,7 +432,7 @@ impl Binder {
             None => self.ctx.get_current_catalog(),
             Some(ident) => {
                 // check in check_database_exist
-                normalize_identifier(ident, &self.name_resolution_ctx).name
+                normalize_identifier(ident, self.name_resolution_ctx).name
             }
         };
         let database = self.check_database_exist(catalog, database).await?;
@@ -579,7 +579,7 @@ impl Binder {
         let catalog_name = match catalog {
             None => self.ctx.get_current_catalog(),
             Some(ident) => {
-                let catalog = normalize_identifier(ident, &self.name_resolution_ctx).name;
+                let catalog = normalize_identifier(ident, self.name_resolution_ctx).name;
                 self.ctx.get_catalog(&catalog).await?;
                 catalog
             }
@@ -593,7 +593,7 @@ impl Binder {
         let database = match database {
             None => self.ctx.get_current_database(),
             Some(ident) => {
-                let database = normalize_identifier(ident, &self.name_resolution_ctx).name;
+                let database = normalize_identifier(ident, self.name_resolution_ctx).name;
                 catalog
                     .get_database(&self.ctx.get_tenant(), &database)
                     .await?;
@@ -603,7 +603,7 @@ impl Binder {
         select_builder.with_filter(format!("database = {}", QuotedString(&database, '\'')));
 
         if let ShowStatsTarget::Table(table) = target {
-            let table_name = normalize_identifier(table, &self.name_resolution_ctx).name;
+            let table_name = normalize_identifier(table, self.name_resolution_ctx).name;
             catalog
                 .get_table(&self.ctx.get_tenant(), database.as_str(), &table_name)
                 .await?;
@@ -763,7 +763,7 @@ impl Binder {
         match database {
             None => Ok(self.ctx.get_current_database()),
             Some(ident) => {
-                let database = normalize_identifier(ident, &self.name_resolution_ctx).name;
+                let database = normalize_identifier(ident, self.name_resolution_ctx).name;
                 self.ctx
                     .get_catalog(&ctl_name)
                     .await?
@@ -1597,7 +1597,7 @@ impl Binder {
                     tenant,
                     if_exists: *if_exists,
                     new_database: database.clone(),
-                    new_table: normalize_identifier(new_table, &self.name_resolution_ctx).name,
+                    new_table: normalize_identifier(new_table, self.name_resolution_ctx).name,
                     catalog,
                     database,
                     table,
@@ -1610,8 +1610,7 @@ impl Binder {
                     catalog: catalog.clone(),
                     database: database.clone(),
                     table: table.clone(),
-                    target_table: normalize_identifier(target_table, &self.name_resolution_ctx)
-                        .name,
+                    target_table: normalize_identifier(target_table, self.name_resolution_ctx).name,
                 })))
             }
             AlterTableAction::ModifyTableComment { new_comment } => {
@@ -1669,7 +1668,7 @@ impl Binder {
                 let option = match ast_option {
                     AstAddColumnOption::First => AddColumnOption::First,
                     AstAddColumnOption::After(ident) => AddColumnOption::After(
-                        normalize_identifier(ident, &self.name_resolution_ctx).name,
+                        normalize_identifier(ident, self.name_resolution_ctx).name,
                     ),
                     AstAddColumnOption::End => AddColumnOption::End,
                 };
@@ -2336,9 +2335,9 @@ impl Binder {
         let database = stmt
             .database
             .as_ref()
-            .map(|database| normalize_identifier(database, &self.name_resolution_ctx).name)
+            .map(|database| normalize_identifier(database, self.name_resolution_ctx).name)
             .unwrap_or_else(|| self.ctx.get_current_database());
-        let table = normalize_identifier(&stmt.table, &self.name_resolution_ctx).name;
+        let table = normalize_identifier(&stmt.table, self.name_resolution_ctx).name;
 
         Ok(Plan::VacuumTable(Box::new(VacuumTablePlan {
             catalog: self.ctx.get_current_catalog(),
@@ -2356,7 +2355,7 @@ impl Binder {
         let database = stmt
             .database
             .as_ref()
-            .map(|database| normalize_identifier(database, &self.name_resolution_ctx).name);
+            .map(|database| normalize_identifier(database, self.name_resolution_ctx).name);
 
         Ok(Plan::VacuumTables(Box::new(VacuumTablesPlan {
             catalog: self.ctx.get_current_catalog(),
@@ -2384,7 +2383,7 @@ impl Binder {
         let database = stmt
             .database
             .as_ref()
-            .map(|database| normalize_identifier(database, &self.name_resolution_ctx).name)
+            .map(|database| normalize_identifier(database, self.name_resolution_ctx).name)
             .unwrap_or_default();
 
         Ok(Plan::VacuumDropTable(Box::new(VacuumDropTablePlan {
@@ -2466,8 +2465,8 @@ impl Binder {
         new_column: &Identifier,
         table_schema: TableSchemaRef,
     ) -> Result<(TableSchema, String, String)> {
-        let old_name = normalize_identifier(old_column, &self.name_resolution_ctx).name;
-        let new_name = normalize_identifier(new_column, &self.name_resolution_ctx).name;
+        let old_name = normalize_identifier(old_column, self.name_resolution_ctx).name;
+        let new_name = normalize_identifier(new_column, self.name_resolution_ctx).name;
 
         if old_name == new_name {
             return Err(ErrorCode::SemanticError(
@@ -2501,7 +2500,7 @@ impl Binder {
         column: &ColumnDefinition,
         table_schema: TableSchemaRef,
     ) -> Result<(TableField, String, Option<ScalarExpr>, bool, bool)> {
-        let name = normalize_identifier(&column.name, &self.name_resolution_ctx).name;
+        let name = normalize_identifier(&column.name, self.name_resolution_ctx).name;
         let not_null = self.is_column_not_null();
         check_timestamp_ntz_enabled(
             &column.data_type,
@@ -2600,7 +2599,7 @@ impl Binder {
         let mut default_expr_binder = DefaultExprBinder::try_new(self.ctx.clone())?;
         let enable_timestamp_ntz = self.ctx.get_settings().get_enable_timestamp_ntz()?;
         for column in columns.iter() {
-            let name = normalize_identifier(&column.name, &self.name_resolution_ctx).name;
+            let name = normalize_identifier(&column.name, self.name_resolution_ctx).name;
             check_timestamp_ntz_enabled(&column.data_type, enable_timestamp_ntz)?;
             let schema_data_type = resolve_type_name(&column.data_type, not_null)?;
             fields_comments.push(column.comment.clone().unwrap_or_default());
@@ -2910,12 +2909,12 @@ impl Binder {
             self.ctx.clone(),
             &schema,
             ttl_expr,
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
         )?;
 
         // Resolve names with the defining session, then store them canonically.
         let mut normalized = ttl_expr.clone();
-        normalized.drive_mut(&mut StoredKeyNormalizer::new(&self.name_resolution_ctx));
+        normalized.drive_mut(&mut StoredKeyNormalizer::new(self.name_resolution_ctx));
         Ok(format!("{normalized:#}"))
     }
 
@@ -2982,14 +2981,14 @@ impl Binder {
         let mut scalar_binder = ScalarBinder::with_adapter(
             &mut bind_context,
             adapter,
-            &self.name_resolution_ctx,
+            self.name_resolution_ctx,
             metadata,
             &[],
         );
         scalar_binder.set_binding_table_key(true);
 
         let timezone = self.ctx.get_settings().get_timezone()?;
-        let mut normalizer = StoredKeyNormalizer::new(&self.name_resolution_ctx);
+        let mut normalizer = StoredKeyNormalizer::new(self.name_resolution_ctx);
         let mut table_keys = Vec::with_capacity(expr_len);
         let mut vector_cluster_key_num = 0;
         for key_expr in key_exprs {

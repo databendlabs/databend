@@ -1,0 +1,330 @@
+# Matrix `key_domain`: which nodes a key of grouping sets may hold, by how
+# GROUP BY writes the key.
+#
+# A key of grouping sets is written with columns, literals, scalar function
+# calls, casts, tuples, arrays, maps, accesses with literal paths and IN
+# lists. Computed in a derived table, any other node is a column to group
+# by. What an ordinary key may hold is in ordinary_keys.test.
+#
+# Each case is labeled `# key_domain: <node>, <written>`. Nodes:
+# - subquery: it has no identity, but may be in a SELECT item that GROUP BY
+#   names, which reads the key output itself.
+# - ordinary-only: set-returning, lambda, user-defined and async functions,
+#   functions with parameters, and functions that depend on the session,
+#   which only ordinary keys may hold. The check does not depend on which.
+# - no-identity: a stage location.
+# Written:
+# - expression: the key written in GROUP BY.
+# - alias, position: the SELECT item that GROUP BY names.
+# - inside-key: a part of a larger key.
+# - next-to-subquery: in a named item that also holds a subquery, which lets
+#   in no other node; also the left operand of IN and the other subquery
+#   comparisons. A subquery next to a subquery does not occur.
+# - derived-column: computed in a derived table and grouped by its column.
+
+statement ok
+CREATE OR REPLACE DATABASE grouping_sets_key_domain
+
+statement ok
+USE grouping_sets_key_domain
+
+statement ok
+CREATE TABLE t(a INT NOT NULL)
+
+statement ok
+INSERT INTO t VALUES (1), (2)
+
+statement ok
+CREATE TABLE u(n INT NOT NULL)
+
+statement ok
+INSERT INTO u VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE v(d DECIMAL(10, 2) NOT NULL)
+
+statement ok
+INSERT INTO v VALUES (1.26), (2.54)
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_sets_inc AS (x) -> x + 1
+
+statement ok
+CREATE OR REPLACE FUNCTION grouping_sets_js_inc(INT) RETURNS INT LANGUAGE javascript HANDLER = 'f' AS $$
+export function f(x) { return x + 1 }
+$$
+
+statement ok
+CREATE OR REPLACE SEQUENCE grouping_sets_seq
+
+## A subquery
+
+# Subqueries. Written in GROUP BY, a subquery is rejected: the one in the
+# SELECT list would be evaluated again. A SELECT item that GROUP BY names is
+# the key, so its subquery is evaluated once, and the item is NULL in the
+# sets without it.
+# key_domain: subquery, expression
+statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
+SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP((SELECT max(n) FROM u), a)
+
+# key_domain: subquery, alias
+query II rowsort
+SELECT (SELECT max(n) FROM u) AS m, a FROM t GROUP BY ROLLUP(m, a)
+----
+3 1
+3 2
+3 NULL
+NULL NULL
+
+# An alias of the item has its value, so it is the key too.
+# key_domain: subquery, alias
+query IIIII rowsort
+SELECT (SELECT max(n) FROM u) AS m, m AS k, grouping(m), grouping(k), count(*) FROM t GROUP BY ROLLUP(m)
+----
+3 3 0 0 2
+NULL NULL 1 1 2
+
+# A key that GROUP BY names by alias is its item, which may hold a subquery
+# among other nodes.
+# key_domain: subquery, alias
+query III rowsort
+SELECT (SELECT 10) AS x, a + x AS y, count(*) FROM t GROUP BY ROLLUP(y)
+----
+10 11 1
+10 12 1
+10 NULL 2
+
+# By position too, and the item is NULL in the sets without it.
+# key_domain: subquery, position
+query IIIBI rowsort
+SELECT (SELECT max(n) FROM u) AS m, a, grouping(m), m IS NULL, count(*) FROM t GROUP BY ROLLUP(1, a)
+----
+3 1 0 0 1
+3 2 0 0 1
+3 NULL 0 0 2
+NULL NULL 1 1 2
+
+# The subquery written again is no key and is evaluated again.
+# key_domain: subquery, position
+query II rowsort
+SELECT (SELECT max(n) FROM u) AS m, (SELECT max(n) FROM u) + 0 FROM t GROUP BY ROLLUP(1)
+----
+3 3
+NULL 3
+
+# The item of an alias in a key written as an expression is part of the
+# key, so it must be in the domain of keys too.
+# key_domain: subquery, inside-key
+statement error (?s)1065.*a subquery cannot be part of a key of grouping sets
+SELECT (SELECT 10) AS x, a + 1 AS y, count(*) FROM t GROUP BY ROLLUP(a + x)
+
+# Computed in a derived table, it is a column to group by.
+# key_domain: subquery, derived-column
+query II rowsort
+SELECT m, a FROM (SELECT (SELECT max(n) FROM u) AS m, a FROM t) s GROUP BY ROLLUP(m, a)
+----
+3 1
+3 2
+3 NULL
+NULL NULL
+
+## Functions that only ordinary keys may hold
+
+# Set-returning functions.
+# key_domain: ordinary-only, expression
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a, a + 10]), count(*) FROM t GROUP BY ROLLUP(unnest([a, a + 10]))
+
+# Lambda functions.
+# key_domain: ordinary-only, expression
+statement error (?s)1065.*lambda function array_transform cannot be part of a key of grouping sets
+SELECT array_transform([a], x -> x + 1) AS k, count(*) FROM t GROUP BY ROLLUP(array_transform([a], x -> x + 1))
+
+# User-defined functions.
+# key_domain: ordinary-only, expression
+statement error (?s)1065.*user-defined function grouping_sets_inc cannot be part of a key of grouping sets
+SELECT grouping_sets_inc(a), count(*) FROM t GROUP BY ROLLUP(grouping_sets_inc(a))
+
+# key_domain: ordinary-only, expression
+statement error (?s)1065.*user-defined function grouping_sets_js_inc cannot be part of a key of grouping sets
+SELECT grouping_sets_js_inc(a), count(*) FROM t GROUP BY ROLLUP(grouping_sets_js_inc(a))
+
+# Async functions.
+# key_domain: ordinary-only, expression
+statement error (?s)1065.*async function nextval cannot be part of a key of grouping sets
+SELECT nextval(grouping_sets_seq) IS NULL, count(*) FROM t GROUP BY ROLLUP(nextval(grouping_sets_seq))
+
+# Functions with parameters.
+# key_domain: ordinary-only, expression
+statement error (?s)1065.*function round with parameters cannot be part of a key of grouping sets
+SELECT d, round(1)(d) FROM v GROUP BY ROLLUP(d, round(1)(d))
+
+# Functions that depend on the session.
+# key_domain: ordinary-only, expression
+statement error (?s)1065.*a function that depends on the session cannot be part of a key of grouping sets
+SELECT count(*) FROM t GROUP BY ROLLUP(getvariable(concat('grouping_sets_', 'unset')))
+
+# key_domain: ordinary-only, expression
+statement error (?s)1065.*a function that depends on the session cannot be part of a key of grouping sets
+SELECT count(*) FROM t GROUP BY ROLLUP(current_user())
+
+# Named by alias.
+# key_domain: ordinary-only, alias
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a, a + 10]) AS u, count(*) FROM t GROUP BY ROLLUP(u)
+
+# key_domain: ordinary-only, alias
+statement error (?s)1065.*lambda function array_transform cannot be part of a key of grouping sets
+SELECT array_transform([a], x -> x + 1) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# key_domain: ordinary-only, alias
+statement error (?s)1065.*user-defined function grouping_sets_js_inc cannot be part of a key of grouping sets
+SELECT grouping_sets_js_inc(a) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# key_domain: ordinary-only, alias
+statement error (?s)1065.*async function nextval cannot be part of a key of grouping sets
+SELECT nextval(grouping_sets_seq) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# Named by position.
+# key_domain: ordinary-only, position
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a, a + 10]) AS u, count(*) FROM t GROUP BY ROLLUP(1)
+
+# key_domain: ordinary-only, position
+statement error (?s)1065.*async function nextval cannot be part of a key of grouping sets
+SELECT nextval(grouping_sets_seq) IS NULL, count(*) FROM t GROUP BY ROLLUP(1)
+
+# Inside a key.
+# key_domain: ordinary-only, inside-key
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT a, count(*) FROM t GROUP BY GROUPING SETS ((a), (unnest([a, a + 10]) + 1))
+
+# An async function inside a key is rejected also where folding would drop
+# the call.
+# key_domain: ordinary-only, inside-key
+statement error (?s)1065.*async function sleep cannot be part of a key of grouping sets
+SELECT if(true, 42, sleep(0)) AS k, count(*) FROM t GROUP BY ROLLUP(if(true, 42, sleep(0)))
+
+# A subquery in an item that GROUP BY names lets in no other node.
+# key_domain: ordinary-only, next-to-subquery
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a, a + 10]) + (SELECT max(n) FROM u) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# key_domain: ordinary-only, next-to-subquery
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT (SELECT max(n) FROM u) + unnest([a, a + 10]) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# The left operand of `x IN (SELECT ..)` and of the other subquery
+# comparisons is written in this SELECT.
+# key_domain: ordinary-only, next-to-subquery
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a, a + 10]) IN (SELECT n FROM u) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# key_domain: ordinary-only, next-to-subquery
+statement error (?s)1065.*set-returning function unnest cannot be part of a key of grouping sets
+SELECT unnest([a]) = ANY (SELECT n FROM u) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# key_domain: ordinary-only, next-to-subquery
+statement error (?s)1065.*lambda function array_transform cannot be part of a key of grouping sets
+SELECT array_length(array_transform([a], x -> x + 1)) + (SELECT max(n) FROM u) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# key_domain: ordinary-only, next-to-subquery
+statement error (?s)1065.*lambda function array_transform cannot be part of a key of grouping sets
+SELECT array_length(array_transform([a], x -> x + 1)) IN (SELECT n FROM u) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# A subquery in an item that GROUP BY names lets in no user-defined
+# function, wherever it is in the item.
+# key_domain: ordinary-only, next-to-subquery
+statement error (?s)1065.*user-defined function grouping_sets_inc cannot be part of a key of grouping sets
+SELECT grouping_sets_inc(a) + (SELECT max(n) FROM u) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# key_domain: ordinary-only, next-to-subquery
+statement error (?s)1065.*user-defined function grouping_sets_inc cannot be part of a key of grouping sets
+SELECT (SELECT max(n) FROM u) + grouping_sets_inc(a) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# key_domain: ordinary-only, next-to-subquery
+statement error (?s)1065.*async function nextval cannot be part of a key of grouping sets
+SELECT nextval(grouping_sets_seq) + (SELECT max(n) FROM u) AS k, count(*) FROM t GROUP BY ROLLUP(k)
+
+# Computed in a derived table, each is a column to group by.
+# key_domain: ordinary-only, derived-column
+query II rowsort
+SELECT u, count(*) FROM (SELECT unnest([a, a + 10]) AS u FROM t) s GROUP BY ROLLUP(u)
+----
+1 1
+11 1
+12 1
+2 1
+NULL 4
+
+# key_domain: ordinary-only, derived-column
+query TI rowsort
+SELECT k, count(*) FROM (SELECT array_transform([a], x -> x + 1) AS k FROM t) s GROUP BY ROLLUP(k)
+----
+NULL 2
+[2] 1
+[3] 1
+
+# key_domain: ordinary-only, derived-column
+query II rowsort
+SELECT k, count(*) FROM (SELECT grouping_sets_inc(a) AS k FROM t) s GROUP BY ROLLUP(k)
+----
+2 1
+3 1
+NULL 2
+
+# key_domain: ordinary-only, derived-column
+query BI rowsort
+SELECT k IS NULL, count(*) FROM (SELECT nextval(grouping_sets_seq) AS k FROM t) s GROUP BY ROLLUP(k)
+----
+0 1
+0 1
+1 2
+
+## A node without identity: a stage location
+
+# Stage locations.
+# key_domain: no-identity, expression
+statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
+SELECT @foo AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(@foo)
+
+# key_domain: no-identity, alias
+statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
+SELECT @foo AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(k)
+
+# key_domain: no-identity, position
+statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
+SELECT @foo AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(1)
+
+# key_domain: no-identity, inside-key
+statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
+SELECT count(*) FROM numbers(1) GROUP BY ROLLUP(concat(@foo, 'x'))
+
+# A subquery in an item that GROUP BY names lets in no stage location.
+# key_domain: no-identity, next-to-subquery
+statement error (?s)1065.*a stage location cannot be part of a key of grouping sets
+SELECT concat(@foo, (SELECT 'y')) AS k, count(*) FROM numbers(1) GROUP BY ROLLUP(k)
+
+# key_domain: no-identity, derived-column
+query TI rowsort
+SELECT k, count(*) FROM (SELECT @foo AS k FROM numbers(1)) s GROUP BY ROLLUP(k)
+----
+NULL 1
+foo 1
+
+## Cleanup
+
+statement ok
+DROP SEQUENCE grouping_sets_seq
+
+statement ok
+DROP FUNCTION grouping_sets_js_inc
+
+statement ok
+DROP FUNCTION grouping_sets_inc
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE grouping_sets_key_domain

@@ -124,7 +124,7 @@ impl Binder {
             return self.bind_dummy_table(bind_context, &stmt.select_list);
         }
 
-        let mut max_column_position = MaxColumnPosition::new(self.name_resolution_ctx.clone());
+        let mut max_column_position = MaxColumnPosition::new(self.name_resolution_ctx);
         stmt.walk(&mut max_column_position)?;
         self.metadata.write().set_stage_column_references(
             max_column_position.max_pos,
