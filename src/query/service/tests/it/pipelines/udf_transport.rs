@@ -81,7 +81,7 @@ use tonic::transport::Server;
 #[derive(Clone)]
 enum MockMode {
     EchoString,
-    Transport,
+    ServerTransportText,
     ServerStatus(String),
     MalformedData,
     SchemaMismatch,
@@ -188,7 +188,8 @@ impl FlightService for MockFlightService {
         _request: Request<tonic::Streaming<FlightData>>,
     ) -> std::result::Result<Response<Self::DoExchangeStream>, Status> {
         let stream: FlightStream<FlightData> = match &self.mode {
-            MockMode::Transport => Box::pin(stream::once(async {
+            // Text that looks like a transport failure, sent by the server in the trailers.
+            MockMode::ServerTransportText => Box::pin(stream::once(async {
                 Err(Status::internal(
                     "h2 protocol error: error reading a body from connection",
                 ))
@@ -245,11 +246,11 @@ impl FlightService for MockFlightService {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transport_error_returns_friendly_hint() -> Result<()> {
-    let message = run_mock_exchange(MockMode::Transport).await?;
+async fn server_status_with_transport_text_is_server_error() -> Result<()> {
+    let message = run_mock_exchange(MockMode::ServerTransportText).await?;
     assert!(
-        message.contains("stopped responding before it finished"),
-        "unexpected transport message: {message}"
+        message.contains("reported an error: h2 protocol error"),
+        "unexpected server status message: {message}"
     );
     Ok(())
 }
