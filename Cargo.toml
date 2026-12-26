@@ -148,11 +148,11 @@ databend-storages-common-stage = { path = "src/query/storages/common/stage" }
 databend-storages-common-table-meta = { path = "src/query/storages/common/table_meta" }
 
 # External meta service
-databend-meta = "261129.0.0"
-databend-meta-test-harness = "261129.0.0"
+databend-meta = "261129.1.0"
+databend-meta-test-harness = "261129.1.0"
 
 # External meta client
-databend-meta-client = "260205.13.7"
+databend-meta-client = "261129.1.0"
 structkey = "0.1.1"
 
 # Crates.io dependencies
@@ -435,6 +435,7 @@ snap = "1"
 socket2 = "0.5.3"
 stacker = "0.1.21"
 state = "0.6.0"
+state-machine-api = "0.4.1"
 strength_reduce = "0.2.4"
 stringslice = "0.2.0"
 strum = "0.24.1"
@@ -645,9 +646,9 @@ async-recursion = { git = "https://github.com/datafuse-extras/async-recursion.gi
 backtrace = { git = "https://github.com/rust-lang/backtrace-rs.git", rev = "72265be" }
 csv-core = { git = "https://github.com/youngsofun/rust-csv.git", rev = "44a0b3c" }
 databend-base = { git = "https://github.com/databendlabs/databend-base", tag = "v0.4.0" }
-databend-meta = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v261129.0.0" }
-databend-meta-client = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v260205.13.7" }
-databend-meta-test-harness = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v261129.0.0" }
+databend-meta = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v261129.1.0" }
+databend-meta-client = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v261129.1.0" }
+databend-meta-test-harness = { git = "https://github.com/databendlabs/databend-meta.git", tag = "v261129.1.0" }
 jsonb = { git = "https://github.com/databendlabs/jsonb", rev = "d1bbf33" }
 map-api = { git = "https://github.com/databendlabs/map-api", tag = "v0.5.2" }
 # dev: v0.2.0 plus the reqwest rustls fix (datafuse-extras/paimon-rust#1).
@@ -658,7 +659,7 @@ reqwest-hickory-resolver = { git = "https://github.com/datafuse-extras/reqwest-h
 # Explicit unit return type in PromiseFuture::poll is required by never-type fallback.
 rquickjs-core = { git = "https://github.com/DelSkayn/rquickjs.git", rev = "526317e574e1b4ac5dd0b0eb17def3e9f9011381" }
 sled = { git = "https://github.com/datafuse-extras/sled", tag = "v0.34.7-datafuse.1" }
-state-machine-api = { git = "https://github.com/databendlabs/state-machine-api.git", tag = "v0.4.0" }
+state-machine-api = { git = "https://github.com/databendlabs/state-machine-api.git", tag = "v0.4.1" }
 sub-cache = { git = "https://github.com/databendlabs/sub-cache", tag = "v0.4.1" }
 watcher = { git = "https://github.com/databendlabs/watcher", tag = "v0.5.0" }
 xorfilter-rs = { git = "https://github.com/datafuse-extras/xorfilter", tag = "databend-alpha.4" }
