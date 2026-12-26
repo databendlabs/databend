@@ -12,6 +12,8 @@
 ## See the License for the specific language governing permissions and
 ## limitations under the License.
 
+# run-with-settings: enable_stream_batch_snapshot_forward_scan=1
+
 statement ok
 DROP DATABASE IF EXISTS db_stream_06;
 
@@ -222,12 +224,21 @@ select a from s with (consume = false, max_batch_size = 2) order by a;
 3
 4
 
-# expect 2 rows
+# A metadata-only change advances the table version without creating a snapshot.
+statement ok
+alter table t set options(data_retention_period_in_hours = 2);
+
 query I
 select a from s with (consume = true, max_batch_size = 2) order by a;
 ----
 3
 4
+
+# A batch that reaches the latest snapshot must also consume its current version.
+query B
+select has_data from system.streams where database = 'db_stream_06' and name = 's';
+----
+0
 
 #####################################
 # consume stream with hint in txn   #
@@ -272,6 +283,12 @@ select a from t1 order by a;
 2
 2
 
+# The transaction consumed a historical batch, not the latest table version.
+query B
+select * from stream_status('s');
+----
+1
+
 # expects {3,4} left in stream
 query I
 select a from s order by a;
@@ -282,6 +299,41 @@ select a from s order by a;
 statement error 2735
 select a from s with (xx = 2);
 
+# All writes in this transaction share the same source version. Compaction must
+# not make rows inserted after the first batch look already consumed.
+statement ok
+create or replace table t (a int);
+
+statement ok
+create or replace stream s on table t append_only = true;
+
+statement ok
+begin;
+
+statement ok
+insert into t values (1);
+
+statement ok
+insert into t1 select a from s with (max_batch_size = 1);
+
+statement ok
+insert into t values (2);
+
+statement ok
+insert into t values (3);
+
+statement ok
+optimize table t compact;
+
+statement ok
+commit;
+
+query I
+select a from s order by a;
+----
+2
+3
+
 #################################################
 # test setting `stream_consume_batch_size_hint` #
 #################################################
@@ -290,7 +342,10 @@ statement ok
 create table t_settings (c int);
 
 statement ok
-CREATE STREAM s_t_settings ON TABLE t_settings;
+CREATE STREAM s_t_settings ON TABLE t_settings APPEND_ONLY = true;
+
+statement ok
+CREATE STREAM s_standard ON TABLE t_settings APPEND_ONLY = false;
 
 statement ok
 INSERT INTO t_settings values(1);
@@ -356,6 +411,51 @@ select c from s_t_settings order by c;
 2
 3
 
+# A rewrite between batches must not hide unread rows in either stream mode (#21167).
+statement ok
+create table consumed (kind string, c int);
+
+statement ok
+insert into consumed
+select 'append', c from s_t_settings with (max_batch_size = 1)
+union all select 'standard', c from s_standard with (max_batch_size = 1);
+
+query TI
+select kind, c from consumed order by kind;
+----
+append 1
+standard 1
+
+statement ok
+optimize table t_settings compact;
+
+statement ok
+set stream_consume_batch_size_hint = 1;
+
+statement ok
+insert into consumed
+select 'append', c from s_t_settings union all select 'standard', c from s_standard;
+
+statement ok
+insert into consumed
+select 'append', c from s_t_settings union all select 'standard', c from s_standard;
+
+statement ok
+unset stream_consume_batch_size_hint;
+
+query TI
+select kind, c from consumed order by kind, c;
+----
+append 1
+append 2
+append 3
+standard 1
+standard 2
+standard 3
+
+query I
+select c from s_t_settings union all select c from s_standard;
+----
 
 statement ok
 DROP STREAM s;

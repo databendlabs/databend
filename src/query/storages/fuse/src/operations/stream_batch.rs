@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_storages_common_cache::CachePolicy;
@@ -174,6 +173,9 @@ impl FuseTable {
     /// The limit is a hint: a single commit larger than it is selected so the consumer can always
     /// make progress. Snapshot selection is shared by STREAM and materialized-view refresh.
     ///
+    /// `None` means the caller should reuse the source table. A batch table carries its
+    /// change-tracking offset in `ident.seq`, so caching `TableInfo` preserves both the
+    /// snapshot and its version.
     /// With `SnapshotSchema::Current`, the returned table reads the snapshot with the current schema
     /// and policies, so a stream returns the same columns with or without a batch. Otherwise it
     /// takes the schema recorded in the snapshot, as time travel does.
@@ -185,10 +187,20 @@ impl FuseTable {
         enable_snapshot_forward_scan: bool,
         s3_storage_class: S3StorageClass,
         schema: SnapshotSchema,
-    ) -> Result<Option<(Arc<FuseTable>, u64)>> {
+    ) -> Result<Option<Box<FuseTable>>> {
+        // With no new data, keep the source version: enabling change tracking can advance
+        // the metadata sequence without creating a snapshot.
+        let latest_location = self.snapshot_loc();
+        if base_location == latest_location.as_ref() {
+            return Ok(None);
+        }
         let base_snapshot = match base_location {
             Some(location) => Some(self.changes_read_offset_snapshot(location).await?),
             None => None,
+        };
+
+        let Some(latest_location) = latest_location else {
+            return Ok(None);
         };
 
         let selected = if enable_snapshot_forward_scan {
@@ -212,9 +224,6 @@ impl FuseTable {
         let selected = match selected {
             Some(selected) => Some(selected),
             None => {
-                let Some(latest_location) = self.snapshot_loc() else {
-                    return Ok(None);
-                };
                 let Some(_) = self.read_table_snapshot().await? else {
                     return Ok(None);
                 };
@@ -227,7 +236,7 @@ impl FuseTable {
                 let mut snapshot_stream = snapshot_history(
                     &caches.snapshots,
                     self.get_operator(),
-                    latest_location,
+                    latest_location.clone(),
                     snapshot_version,
                     self.meta_location_generator().clone(),
                 );
@@ -241,29 +250,32 @@ impl FuseTable {
                         snapshot_with_version.0.as_ref(),
                         mode,
                     )?;
-                    selected = Some((snapshot_with_version, change_rows));
+                    selected = Some(snapshot_with_version);
                     if change_rows <= batch_limit {
                         break;
                     }
                 }
-                selected.map(|((snapshot, format_version), _)| (snapshot, format_version))
+                selected
             }
         };
 
-        selected
-            .map(|(snapshot, format_version)| {
-                let source_seq = snapshot
-                    .prev_table_seq
-                    .map_or(self.get_table_info().ident.seq, |seq| seq + 1);
-                self.load_snapshot_table(
-                    snapshot.as_ref(),
-                    format_version,
-                    s3_storage_class,
-                    schema,
-                )
-                .map(|table| (table, source_seq))
-            })
-            .transpose()
+        let Some((snapshot, format_version)) = selected else {
+            return Ok(None);
+        };
+        let location = self
+            .meta_location_generator()
+            .gen_snapshot_location(&snapshot.snapshot_id, format_version)?;
+        // At the current snapshot a stream needs the source's actual seq: prev_table_seq + 1
+        // can lag metadata changes or exceed the transaction's seq.
+        if matches!(schema, SnapshotSchema::Current) && location == latest_location {
+            return Ok(None);
+        }
+
+        let mut table = self.load_snapshot_table(&snapshot, location, s3_storage_class, schema)?;
+        if let Some(prev_seq) = snapshot.prev_table_seq {
+            table.table_info.ident.seq = prev_seq + 1;
+        }
+        Ok(Some(table))
     }
 
     /// Find a committed V4 snapshot after `base_snapshot` by listing UUID-v7 snapshot keys in
