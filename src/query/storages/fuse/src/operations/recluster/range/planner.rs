@@ -108,6 +108,7 @@ use crate::operations::stored_leaf_column_ids;
 use crate::statistics::RangeMaxTree;
 
 const RANGE_WINDOW_MAX_BLOCKS: usize = 8_192;
+const MAX_VKR_OVERLAPPING_BLOCKS: usize = 64;
 const SAMPLE_MAX_BLOCKS: usize = 192;
 const SAMPLE_TARGET_ROWS: usize = 65_536;
 const MIN_BLOCKS_PER_RANGE_BUCKET: usize = 2;
@@ -133,11 +134,36 @@ pub struct NodeTightBlocks {
     pub key_range_hi: Option<Vec<u8>>,
 }
 
+/// Lineage-gather partitioning strategy selected by the `Range` wave planner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RangeLineageMode {
+    /// Single-node key-first Parquet page streaming lineage gather.
+    SingleNode,
+    /// Multi-node Mode 1: zero-overlap block-range components (1-round final, 0 sampling).
+    DisjointComponents,
+    /// Multi-node Mode 2: block-sharded pre-merge for >64 deeply overlapping blocks.
+    ShardedPreMerge,
+    /// Multi-node Mode 3: sampled Virtual Key-Range (`[lo, hi)`) slicing (1-round final, 0 shuffle).
+    VirtualKeyRange,
+}
+
+impl RangeLineageMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleNode => "lineage_single",
+            Self::DisjointComponents => "lineage_components",
+            Self::ShardedPreMerge => "lineage_sharded_premerge",
+            Self::VirtualKeyRange => "lineage_vkr",
+        }
+    }
+}
+
 /// Physical plan payload for one unified scalar `Range` recluster wave (or metadata-only commit).
 #[derive(Clone)]
 pub struct RangeReclusterPlan {
     pub parts: Partitions,
     pub stats: PartStatistics,
+    pub input_blocks: usize,
     pub total_rows: usize,
     pub total_bytes: usize,
     pub total_compressed: usize,
@@ -147,6 +173,8 @@ pub struct RangeReclusterPlan {
     pub buckets_per_node: usize,
     pub tight_blocks_by_node: Vec<NodeTightBlocks>,
     pub use_lineage_gather: bool,
+    pub lineage_mode: Option<RangeLineageMode>,
+    pub index_merge: bool,
     pub fallback_global_sort: bool,
     pub is_local: bool,
     pub ttl_filter: bool,
@@ -159,12 +187,7 @@ impl RangeReclusterPlan {
     }
 
     pub fn total_input_blocks(&self) -> usize {
-        self.parts.len()
-            + self
-                .tight_blocks_by_node
-                .iter()
-                .map(|t| t.parts.len())
-                .sum::<usize>()
+        self.input_blocks
     }
 }
 
@@ -2069,7 +2092,7 @@ pub async fn plan_range_round(
                 group_idxs.clone()
             };
 
-            let mut lineage_plan: Option<LineageWavePlan> = None;
+            let mut lineage_plan: Option<(LineageWavePlan, RangeLineageMode)> = None;
             if let Some(costs) = lineage_costs {
                 if wave_nodes == 1 {
                     let l_sel = select_lineage_wave_indices(
@@ -2086,7 +2109,10 @@ pub async fn plan_range_round(
                             .as_ref()
                             .is_none_or(|pc| l_sel.iter().filter(|i| pc.contains(i)).count() >= 2)
                     {
-                        lineage_plan = Some((l_sel.clone(), vec![(l_sel, None, None)]));
+                        lineage_plan = Some((
+                            (l_sel.clone(), vec![(l_sel, None, None)]),
+                            RangeLineageMode::SingleNode,
+                        ));
                     }
                 } else {
                     // 1. Mode 1 (disjoint block-range components, zero sampling, 1-round final).
@@ -2105,7 +2131,8 @@ pub async fn plan_range_round(
                         MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                         has_mergeable_index,
                         false,
-                    )?;
+                    )?
+                    .map(|p| (p, RangeLineageMode::DisjointComponents));
 
                     // Helper closure for Mode 3: Sampled Virtual Key-Range (`[lo, hi)`) partitioning.
                     let comp_idxs_ref = &comp_idxs;
@@ -2118,9 +2145,11 @@ pub async fn plan_range_round(
                         if comp_idxs_ref.len() < 2 {
                             return Ok::<Option<LineageWavePlan>, ErrorCode>(None);
                         }
+                        let vkr_cands =
+                            &comp_idxs_ref[..comp_idxs_ref.len().min(MAX_VKR_OVERLAPPING_BLOCKS)];
                         let k = wave_nodes.min(cand_est_outputs).max(2);
                         let l_sel = select_vkr_wave_indices(
-                            comp_idxs_ref,
+                            vkr_cands,
                             blocks_ref,
                             costs,
                             k,
@@ -2171,14 +2200,16 @@ pub async fn plan_range_round(
                     // 2. For `2..=64` globally overlapping blocks whose key-column overhead across
                     //    `wave_nodes` is smaller than a 2nd full-payload rewrite round, prefer
                     //    1-round Mode 3 VKR directly over 2-round Mode 2 pre-merge!
-                    let prefer_one_round_vkr = comp_idxs.len() <= 64
+                    let prefer_one_round_vkr = comp_idxs.len() <= MAX_VKR_OVERLAPPING_BLOCKS
                         && wave_nodes
                             .saturating_sub(1)
                             .saturating_mul(costs.avg_key)
                             .saturating_mul(2)
                             <= costs.avg_blk;
                     if lineage_plan.is_none() && prefer_one_round_vkr {
-                        lineage_plan = try_vkr(true).await?;
+                        lineage_plan = try_vkr(true)
+                            .await?
+                            .map(|p| (p, RangeLineageMode::VirtualKeyRange));
                     }
 
                     // 3. Mode 2 (block-sharded pre-merge for >64 deeply overlapping blocks).
@@ -2198,17 +2229,24 @@ pub async fn plan_range_round(
                             MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                             has_mergeable_index,
                             true,
-                        )?;
+                        )?
+                        .map(|p| (p, RangeLineageMode::ShardedPreMerge));
                     }
 
-                    // 4. Mode 3 VKR fallback for any remaining `2+` overlapping blocks.
-                    if lineage_plan.is_none() {
-                        lineage_plan = try_vkr(false).await?;
+                    // 4. Mode 3 VKR fallback for `<= 64` overlapping blocks or index-preserving waves;
+                    //    for `> 64` non-index blocks rejected by Mode 2, fall through to distributed
+                    //    `range_shuffle` so each block is read from S3 once instead of `N` times.
+                    if lineage_plan.is_none()
+                        && (comp_idxs.len() <= MAX_VKR_OVERLAPPING_BLOCKS || has_mergeable_index)
+                    {
+                        lineage_plan = try_vkr(false)
+                            .await?
+                            .map(|p| (p, RangeLineageMode::VirtualKeyRange));
                     }
 
                     // Single-node lineage fallback when multi-node VKR split keys collapse
                     // (e.g. 100% identical constant cluster key across all rows) and wave fits 1 node.
-                    if lineage_plan.is_none() {
+                    if lineage_plan.is_none() && comp_idxs.len() <= MAX_VKR_OVERLAPPING_BLOCKS {
                         let l_sel = select_lineage_wave_indices(
                             &comp_idxs,
                             &blocks,
@@ -2224,14 +2262,17 @@ pub async fn plan_range_round(
                                 l_sel.iter().filter(|i| pc.contains(i)).count() >= 2
                             })
                         {
-                            lineage_plan = Some((l_sel.clone(), vec![(l_sel, None, None)]));
+                            lineage_plan = Some((
+                                (l_sel.clone(), vec![(l_sel, None, None)]),
+                                RangeLineageMode::SingleNode,
+                            ));
                         }
                     }
                 }
             }
 
-            let (sel, lineage_slices) = match lineage_plan {
-                Some((l_sel, slices)) => (l_sel, Some(slices)),
+            let (sel, lineage_slices, lineage_mode) = match lineage_plan {
+                Some(((l_sel, slices), l_mode)) => (l_sel, Some(slices), Some(l_mode)),
                 None => {
                     let wave_budgets = if force_local {
                         RangeWaveBudgets {
@@ -2256,6 +2297,7 @@ pub async fn plan_range_round(
                             MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                             spill_enabled,
                         ),
+                        None,
                         None,
                     )
                 }
@@ -2465,6 +2507,7 @@ pub async fn plan_range_round(
             return Ok(Some(RangeReclusterPlan {
                 parts,
                 stats,
+                input_blocks: metas.len(),
                 total_rows,
                 total_bytes,
                 total_compressed,
@@ -2474,6 +2517,8 @@ pub async fn plan_range_round(
                 buckets_per_node,
                 tight_blocks_by_node,
                 use_lineage_gather,
+                lineage_mode,
+                index_merge: merge_lineage_wave,
                 fallback_global_sort,
                 is_local,
                 ttl_filter: scanner.needs_ttl_filter(metas.iter()),
@@ -2509,6 +2554,7 @@ pub async fn plan_range_round(
                 return Ok(Some(RangeReclusterPlan {
                     parts: Partitions::default(),
                     stats: PartStatistics::default(),
+                    input_blocks: 0,
                     total_rows: 0,
                     total_bytes: 0,
                     total_compressed: 0,
@@ -2518,6 +2564,8 @@ pub async fn plan_range_round(
                     buckets_per_node: 1,
                     tight_blocks_by_node: Vec::new(),
                     use_lineage_gather: false,
+                    lineage_mode: None,
+                    index_merge: false,
                     fallback_global_sort: false,
                     is_local: true,
                     ttl_filter: false,

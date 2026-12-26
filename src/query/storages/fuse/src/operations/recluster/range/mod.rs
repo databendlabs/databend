@@ -33,6 +33,7 @@ pub use lineage::lineage_key_fields;
 pub use lineage::mount_recluster_lineage_source;
 pub use lineage::resolve_lineage_key_fields;
 pub use planner::NodeTightBlocks;
+pub use planner::RangeLineageMode;
 pub use planner::RangeReclusterPlan;
 pub use planner::plan_range_round;
 pub use shuffle::NodeBucketSortState;

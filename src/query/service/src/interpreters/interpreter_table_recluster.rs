@@ -40,6 +40,7 @@ use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_metrics::storage::metrics_inc_segment_claim_conflicts;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::always_callback;
+use databend_common_sql::MetadataRef;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::TypeChecker;
 use databend_common_sql::bind_table;
@@ -93,6 +94,7 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextLicense;
+use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
@@ -187,29 +189,7 @@ impl Interpreter for ReclusterTableInterpreter {
             let is_final = self.plan.is_final;
             let ttl = self.maintenance_ttl().await;
 
-            let vector_plan =
-                if is_final && self.plan.limit != Some(0) && self.plan.selection.is_none() {
-                    match self.vector_recluster_blocks().await {
-                        Ok(Some(blocks)) => {
-                            let plan = vector_final_plan(&blocks);
-                            if plan == VectorFinalPlan::FullPass {
-                                let blocks: HashSet<String> =
-                                    blocks.into_iter().map(|block| block.location).collect();
-                                info!(
-                                    event = "recluster.vector_full_pass",
-                                    blocks = blocks.len();
-                                    "Recluster starts the vector full pass"
-                                );
-                                carry.start_vector_full_pass(blocks);
-                            }
-                            plan
-                        }
-                        Ok(None) => VectorFinalPlan::Rounds,
-                        Err(e) => return Err(e.with_context("failed to execute")),
-                    }
-                } else {
-                    VectorFinalPlan::Rounds
-                };
+            let vector_plan = self.init_vector_final_carry(&mut carry).await?;
             let mut committed_rounds = 0;
             let mut zone_map_rounds = 0;
             let mut progress = ReclusterProgress::new(
@@ -352,6 +332,93 @@ impl Interpreter for ReclusterTableInterpreter {
 }
 
 impl ReclusterTableInterpreter {
+    async fn init_vector_final_carry(&self, carry: &mut ReclusterCarry) -> Result<VectorFinalPlan> {
+        if self.plan.is_final && self.plan.limit != Some(0) && self.plan.selection.is_none() {
+            match self.vector_recluster_blocks().await {
+                Ok(Some(blocks)) => {
+                    let plan = vector_final_plan(&blocks);
+                    if plan == VectorFinalPlan::FullPass {
+                        let blocks: HashSet<String> =
+                            blocks.into_iter().map(|block| block.location).collect();
+                        info!(
+                            event = "recluster.vector_full_pass",
+                            blocks = blocks.len();
+                            "Recluster starts the vector full pass"
+                        );
+                        carry.start_vector_full_pass(blocks);
+                    }
+                    Ok(plan)
+                }
+                Ok(None) => Ok(VectorFinalPlan::Rounds),
+                Err(e) => Err(e.with_context("failed to execute")),
+            }
+        } else {
+            Ok(VectorFinalPlan::Rounds)
+        }
+    }
+
+    fn current_spill_policy(&self) -> Result<String> {
+        let settings = self.ctx.get_settings();
+        if !self.ctx.get_enable_sort_spill()
+            || !settings.get_query_out_of_memory_behavior()?.is_spilling()
+        {
+            Ok("disabled".to_string())
+        } else if settings.get_force_sort_data_spill()? {
+            Ok("forced".to_string())
+        } else {
+            Ok("enabled".to_string())
+        }
+    }
+
+    /// Plans round 1 without acquiring segment locks or mutating state, returning the
+    /// formatted physical plan and table metadata for `EXPLAIN`.
+    pub async fn explain_physical_plan(&self) -> Result<Option<(PhysicalPlan, MetadataRef)>> {
+        let ReclusterPlan {
+            catalog,
+            database,
+            table,
+            limit,
+            ..
+        } = &self.plan;
+        let mut carry = ReclusterCarry::default();
+        if self.init_vector_final_carry(&mut carry).await? == VectorFinalPlan::Skip {
+            return Ok(None);
+        }
+        let tbl = self.ctx.get_table(catalog, database, table).await?;
+        check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
+        check_maintenance_target(tbl.as_ref(), &self.plan.target)?;
+        if tbl.cluster_key_meta().is_none() {
+            return Err(ErrorCode::UnclusteredTable(format!(
+                "Unclustered table '{}.{}'",
+                database, table,
+            )));
+        }
+        let mut push_downs = None;
+        self.build_push_downs(&mut push_downs, &tbl)?;
+        let ttl = self.maintenance_ttl().await;
+        let round_ttl = ttl
+            .as_ref()
+            .filter(|ttl| ttl.binding.validate(tbl.get_table_info()).is_ok());
+        let Some((round_plan, _)) = self
+            .plan_round(
+                tbl.as_ref(),
+                &push_downs,
+                *limit,
+                &mut carry,
+                &HashSet::new(),
+                round_ttl.map(|ttl| ttl.drop.clone()),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut physical_plan =
+            self.build_physical_plan(tbl.as_ref(), round_plan, false, false, round_ttl)?;
+        physical_plan.adjust_plan_id(&mut 0);
+        let (_, metadata) = bind_table(tbl)?;
+        Ok(Some((physical_plan, metadata)))
+    }
+
     async fn vector_recluster_blocks(&self) -> Result<Option<Vec<VectorReclusterBlock>>> {
         let ReclusterPlan {
             catalog,
@@ -732,6 +799,11 @@ impl ReclusterTableInterpreter {
             .ctx
             .get_table_meta_timestamps(tbl, Some(snapshot.clone()))?;
         let table_info = tbl.get_table_info().clone();
+        let spill_policy = self.current_spill_policy()?;
+        let index_merge_setting = self
+            .ctx
+            .get_settings()
+            .get_enable_recluster_inverted_index_merge()?;
 
         let (mut input, is_distributed, commit) = match round_plan {
             ReclusterRoundPlan::Range(mut plan) => {
@@ -743,10 +815,13 @@ impl ReclusterTableInterpreter {
                 if plan.is_metadata_only() {
                     let empty = PhysicalPlan::new(Recluster {
                         meta: PhysicalPlanMeta::new("Recluster"),
-                        layout: ReclusterTaskLayout::Hilbert,
+                        layout: ReclusterTaskLayout::MetadataOnly,
                         tasks: Vec::new(),
                         table_info: table_info.clone(),
                         table_meta_timestamps,
+                        spill_policy,
+                        removed_segments: plan.commit.removed_segment_indexes.len(),
+                        retained_blocks: plan.commit.remained_blocks.len(),
                         ttl: None,
                     });
                     (empty, false, plan.commit)
@@ -759,6 +834,9 @@ impl ReclusterTableInterpreter {
                         fuse.get_block_thresholds(),
                         DataSchema::from(schema.clone()).into(),
                     )?;
+                    let total_phase_a_blocks = plan.parts.len();
+                    let total_phase_a_rows =
+                        ReclusterRangeSource::count_partition_rows(&plan.parts);
                     let src_plan = DataSourcePlan {
                         source_info: DataSourceInfo::TableSource(table_info.clone()),
                         output_schema: schema,
@@ -784,6 +862,8 @@ impl ReclusterTableInterpreter {
                         level: plan.level,
                         split_keys: plan.split_keys.clone(),
                         num_buckets: plan.num_buckets,
+                        total_phase_a_blocks,
+                        total_phase_a_rows,
                         output_schema: DataSchemaRefExt::create(stats_gen.out_fields),
                         fallback_global_sort: plan.fallback_global_sort,
                         ttl: ttl_filter.clone(),
@@ -812,12 +892,15 @@ impl ReclusterTableInterpreter {
                         Vec::new()
                     };
                     let commit = plan.commit;
+                    let effective_index_merge =
+                        plan.index_merge && !disable_index_merge && index_merge_setting;
                     let sink = PhysicalPlan::new(ReclusterRangeSink {
                         meta: PhysicalPlanMeta::new("ReclusterRangeSink"),
                         input: sink_input,
                         table_info: table_info.clone(),
                         table_meta_timestamps,
                         level: plan.level,
+                        input_blocks: plan.input_blocks,
                         total_rows: plan.total_rows,
                         total_bytes: plan.total_bytes,
                         total_compressed: plan.total_compressed,
@@ -826,9 +909,14 @@ impl ReclusterTableInterpreter {
                         node_ids,
                         tight_blocks_by_node: plan.tight_blocks_by_node,
                         use_lineage_gather: plan.use_lineage_gather,
+                        lineage_mode: plan.lineage_mode,
+                        index_merge: effective_index_merge,
                         fallback_global_sort: plan.fallback_global_sort,
                         virtual_column_layout: commit.virtual_column_layout.clone(),
                         is_local: !is_dist,
+                        spill_policy,
+                        removed_segments: commit.removed_segment_indexes.len(),
+                        retained_blocks: commit.remained_blocks.len(),
                         ttl: ttl_filter,
                     });
                     (sink, is_dist, commit)
@@ -836,24 +924,40 @@ impl ReclusterTableInterpreter {
             }
             ReclusterRoundPlan::Hilbert(plan) => {
                 let is_dist = !self.ctx.get_cluster().is_empty() && plan.tasks.len() > 1;
+                let layout = if plan.tasks.is_empty() {
+                    ReclusterTaskLayout::MetadataOnly
+                } else {
+                    ReclusterTaskLayout::Hilbert
+                };
                 let node = PhysicalPlan::new(Recluster {
                     meta: PhysicalPlanMeta::new("Recluster"),
-                    layout: ReclusterTaskLayout::Hilbert,
+                    layout,
                     tasks: plan.tasks,
                     table_info: table_info.clone(),
                     table_meta_timestamps,
+                    spill_policy,
+                    removed_segments: plan.commit.removed_segment_indexes.len(),
+                    retained_blocks: plan.commit.remained_blocks.len(),
                     ttl: ttl.map(|ttl| ttl.predicate.clone()),
                 });
                 (node, is_dist, plan.commit)
             }
             ReclusterRoundPlan::Vector(plan) => {
                 let is_dist = !self.ctx.get_cluster().is_empty() && plan.tasks.len() > 1;
+                let layout = if plan.tasks.is_empty() {
+                    ReclusterTaskLayout::MetadataOnly
+                } else {
+                    ReclusterTaskLayout::Vector
+                };
                 let node = PhysicalPlan::new(Recluster {
                     meta: PhysicalPlanMeta::new("Recluster"),
-                    layout: ReclusterTaskLayout::Vector,
+                    layout,
                     tasks: plan.tasks,
                     table_info: table_info.clone(),
                     table_meta_timestamps,
+                    spill_policy,
+                    removed_segments: plan.commit.removed_segment_indexes.len(),
+                    retained_blocks: plan.commit.remained_blocks.len(),
                     ttl: ttl.map(|ttl| ttl.predicate.clone()),
                 });
                 (node, is_dist, plan.commit)

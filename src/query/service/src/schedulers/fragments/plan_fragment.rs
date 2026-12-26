@@ -497,8 +497,8 @@ impl PlanFragment {
                 executors.len()
             )));
         }
-        let task_reshuffle = Self::reshuffle(executors, tasks)?;
-        for (executor, tasks) in task_reshuffle {
+        let partition_reshuffle = Self::reshuffle(executors, tasks)?;
+        for (executor, tasks) in partition_reshuffle {
             let mut handle = ReclusterDeriveHandle::create(tasks);
             let plan = self.plan.derive_with(&mut handle);
             fragment_actions.add_action(QueryFragmentAction::create(executor, plan));
@@ -510,7 +510,7 @@ impl PlanFragment {
     fn reshuffle<T: Clone>(
         executors: Vec<String>,
         partitions: Vec<T>,
-    ) -> Result<HashMap<String, Vec<T>>> {
+    ) -> Result<Vec<(String, Vec<T>)>> {
         let num_parts = partitions.len();
         let num_executors = executors.len();
         let mut executors_sorted = executors;
@@ -531,7 +531,7 @@ impl PlanFragment {
         // ------------------------------------------------------
         // num_executors - remain |   parts_per_executor
         //     remain             |   parts_per_executor + 1
-        let mut executor_part = HashMap::default();
+        let mut executor_part = Vec::with_capacity(num_executors);
         for (idx, executor) in executors_sorted.into_iter().enumerate() {
             let begin = num_parts * idx / num_executors;
             let end = num_parts * (idx + 1) / num_executors;
@@ -541,7 +541,7 @@ impl PlanFragment {
             } else {
                 partitions[begin..end].to_vec()
             };
-            executor_part.insert(executor, parts);
+            executor_part.push((executor, parts));
         }
 
         Ok(executor_part)
@@ -766,11 +766,7 @@ impl DeriveHandle for ReclusterDeriveHandle {
 
         Ok(PhysicalPlan::new(Recluster {
             tasks: self.tasks.clone(),
-            layout: recluster.layout,
-            meta: recluster.meta.clone(),
-            table_info: recluster.table_info.clone(),
-            table_meta_timestamps: recluster.table_meta_timestamps,
-            ttl: recluster.ttl.clone(),
+            ..recluster.clone()
         }))
     }
 }

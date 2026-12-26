@@ -26,7 +26,9 @@ use std::sync::Arc;
 use arrow_flight::FlightData;
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::Schema as ArrowSchema;
+use databend_common_ast::ast::FormatTreeNode;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
@@ -46,9 +48,11 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::sinks::EmptySink;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
+use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::NodeTaskPlan;
 use databend_common_storages_fuse::operations::NodeTightBlocks;
+use databend_common_storages_fuse::operations::RangeLineageMode;
 use databend_common_storages_fuse::operations::RangePartitionRouter;
 use databend_common_storages_fuse::operations::ReclusterSortRunner;
 use databend_common_storages_fuse::operations::ShuffleFrameCodec;
@@ -62,6 +66,8 @@ use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::clusters::ClusterHelper;
+use crate::physical_plans::format::FormatContext;
+use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
@@ -293,10 +299,20 @@ pub struct ReclusterRangeSource {
     pub level: i32,
     pub split_keys: Vec<Vec<u8>>,
     pub num_buckets: usize,
+    #[serde(default)]
+    pub total_phase_a_blocks: usize,
+    #[serde(default)]
+    pub total_phase_a_rows: usize,
     pub output_schema: DataSchemaRef,
     #[serde(default)]
     pub fallback_global_sort: bool,
     pub ttl: Option<RemoteExpr<String>>,
+}
+
+impl ReclusterRangeSource {
+    pub fn count_partition_rows(parts: &Partitions) -> usize {
+        count_partition_rows(parts)
+    }
 }
 
 #[typetag::serde]
@@ -329,6 +345,35 @@ impl IPhysicalPlan for ReclusterRangeSource {
     fn derive(&self, children: Vec<PhysicalPlan>) -> PhysicalPlan {
         assert!(children.is_empty());
         PhysicalPlan::new(self.clone())
+    }
+
+    fn formatter(&self) -> Result<Box<dyn PhysicalFormat + '_>> {
+        let nodes = if self.total_phase_a_blocks == 0 {
+            vec![FormatTreeNode::new(
+                "phase_a_blocks: 0 (bypassed)".to_string(),
+            )]
+        } else {
+            let mut stages = vec!["ParquetRead"];
+            if self.ttl.is_some() {
+                stages.push("TtlFilter");
+            }
+            stages.push("ClusterKeyEval");
+            if !self.fallback_global_sort {
+                stages.push("RangeScatter");
+            }
+            vec![
+                FormatTreeNode::new(format!(
+                    "phase_a_blocks: {}, read_rows: {}",
+                    self.total_phase_a_blocks, self.total_phase_a_rows
+                )),
+                FormatTreeNode::new(format!("pipeline: [{}]", stages.join(" -> "))),
+            ]
+        };
+        Ok(Box::new(ReclusterCustomFormatter {
+            meta: &self.meta,
+            nodes,
+            child: None,
+        }))
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
@@ -368,6 +413,8 @@ pub struct ReclusterRangeSink {
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
     pub level: i32,
+    #[serde(default)]
+    pub input_blocks: usize,
     pub total_rows: usize,
     pub total_bytes: usize,
     pub total_compressed: usize,
@@ -382,10 +429,20 @@ pub struct ReclusterRangeSink {
     #[serde(default)]
     pub use_lineage_gather: bool,
     #[serde(default)]
+    pub lineage_mode: Option<RangeLineageMode>,
+    #[serde(default)]
+    pub index_merge: bool,
+    #[serde(default)]
     pub fallback_global_sort: bool,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
     #[serde(default)]
     pub is_local: bool,
+    #[serde(default)]
+    pub spill_policy: String,
+    #[serde(default)]
+    pub removed_segments: usize,
+    #[serde(default)]
+    pub retained_blocks: usize,
     pub ttl: Option<RemoteExpr<String>>,
 }
 
@@ -421,6 +478,214 @@ impl IPhysicalPlan for ReclusterRangeSink {
         let mut cloned = self.clone();
         cloned.input = children.remove(0);
         PhysicalPlan::new(cloned)
+    }
+
+    fn formatter(&self) -> Result<Box<dyn PhysicalFormat + '_>> {
+        let (table_name, cluster_key) = format_table_header(&self.table_info);
+        let is_mv = is_materialized_view_engine(self.table_info.engine());
+        let has_vc = self.virtual_column_layout.is_some();
+        let has_ttl = self.ttl.is_some();
+        let spill = if self.spill_policy.is_empty() {
+            "enabled"
+        } else {
+            self.spill_policy.as_str()
+        };
+        let mode = if self.use_lineage_gather {
+            self.lineage_mode
+                .map_or("lineage_single", RangeLineageMode::as_str)
+        } else if self.fallback_global_sort {
+            "global_sort_fallback"
+        } else {
+            "range_shuffle"
+        };
+        let cluster_nodes = self
+            .node_ids
+            .len()
+            .max(self.tight_blocks_by_node.len())
+            .max(1);
+        let execution = if self.is_local {
+            "local (nodes: 1)".to_string()
+        } else if self.use_lineage_gather {
+            let active_nodes = self
+                .tight_blocks_by_node
+                .iter()
+                .filter(|t| !t.parts.is_empty())
+                .count();
+            let vkr_slices = self
+                .tight_blocks_by_node
+                .iter()
+                .filter(|t| {
+                    !t.parts.is_empty() && (t.key_range_lo.is_some() || t.key_range_hi.is_some())
+                })
+                .count();
+            format!(
+                "distributed (cluster_nodes: {cluster_nodes}, active_nodes: {active_nodes}, vkr_slices: {vkr_slices})"
+            )
+        } else {
+            format!(
+                "distributed (cluster_nodes: {}, buckets_per_node: {}, flight_pass_through: fast_zstd)",
+                cluster_nodes,
+                self.buckets_per_node.max(1)
+            )
+        };
+        let tight: usize = self
+            .tight_blocks_by_node
+            .iter()
+            .map(|t| t.parts.len())
+            .sum();
+        let phase_a = self.input_blocks.saturating_sub(tight);
+        let inputs = if self.use_lineage_gather {
+            format!(
+                "input_blocks: {}, rows: {}, commit: [removed_segments: {}, retained_blocks: {}]",
+                self.input_blocks, self.total_rows, self.removed_segments, self.retained_blocks
+            )
+        } else {
+            format!(
+                "input_blocks: {} (phase_a: {}, tight_bypass: {}), rows: {}, commit: [removed_segments: {}, retained_blocks: {}]",
+                self.input_blocks,
+                phase_a,
+                tight,
+                self.total_rows,
+                self.removed_segments,
+                self.retained_blocks
+            )
+        };
+        let mut stages = Vec::new();
+        if self.use_lineage_gather {
+            let has_vkr = self
+                .tight_blocks_by_node
+                .iter()
+                .any(|t| t.key_range_lo.is_some() || t.key_range_hi.is_some());
+            stages.push("KeyScan");
+            if has_vkr {
+                stages.push("VkrFilter");
+            }
+            if has_ttl {
+                stages.push("TtlFilter");
+            }
+            if has_vkr || has_ttl {
+                stages.push("DeadLeadingPageSkip");
+            }
+            stages.push("StreamingPageGather");
+            if is_mv {
+                stages.push("MvReaggregate");
+            }
+            if has_vc {
+                stages.push("VirtualColumnSidecar");
+            }
+            if self.index_merge {
+                stages.push("StreamingInvertedIndexMerge");
+            }
+            stages.push("BlockSerialize");
+        } else if self.fallback_global_sort {
+            stages.push("GlobalSort");
+            if is_mv {
+                stages.push("MvReaggregate");
+            }
+            if has_vc {
+                stages.push("VirtualColumnSidecar");
+            }
+            stages.push("BlockSerialize");
+        } else {
+            if !self.is_local {
+                stages.push("PhaseAChannelBuffer(FastZstd)");
+            } else if phase_a > 0 {
+                stages.push("LocalBucketRoute");
+            }
+            if tight > 0 {
+                stages.push("TightBlockPrefetch");
+            }
+            if spill == "disabled" {
+                stages.push("InMemBucketSort(WinnerTree)");
+            } else {
+                stages.push("SpillableBucketSort(WinnerTree)");
+            }
+            if is_mv {
+                stages.push("MvReaggregate");
+            }
+            if has_vc {
+                stages.push("VirtualColumnSidecar");
+            }
+            stages.push("BlockSerialize");
+        }
+        let features = if self.use_lineage_gather {
+            format!(
+                "features: [index_merge: {}, virtual_column: {}, ttl_filter: {}]",
+                self.index_merge, has_vc, has_ttl
+            )
+        } else {
+            format!(
+                "features: [spill: {}, virtual_column: {}, ttl_filter: {}]",
+                spill, has_vc, has_ttl
+            )
+        };
+        let mut nodes = vec![
+            FormatTreeNode::new(format!(
+                "table: {table_name}, cluster_key: {cluster_key}, target_level: {}",
+                self.level + 1
+            )),
+            FormatTreeNode::new(format!("mode: {mode}")),
+            FormatTreeNode::new(format!("execution: {execution}")),
+            FormatTreeNode::new(inputs),
+            FormatTreeNode::new(format!("pipeline: [{}]", stages.join(" -> "))),
+            FormatTreeNode::new(features),
+        ];
+        if !self.is_local {
+            let slice_children = if self.use_lineage_gather {
+                let key_ranges = format_vkr_key_ranges(&self.tight_blocks_by_node);
+                (0..cluster_nodes)
+                    .map(|idx| match self.tight_blocks_by_node.get(idx) {
+                        Some(t) if !t.parts.is_empty() => {
+                            let rows = count_partition_rows(&t.parts);
+                            let idx_suffix = if self.index_merge {
+                                let sources = t
+                                    .inverted_index_sources
+                                    .iter()
+                                    .filter(|m| !m.is_empty())
+                                    .count();
+                                format!(", index_sources: {sources}")
+                            } else {
+                                String::new()
+                            };
+                            FormatTreeNode::new(format!(
+                                "node[{idx}]: blocks: {}, source_rows: {rows}, key_range: {}{idx_suffix}",
+                                t.parts.len(),
+                                key_ranges[idx]
+                            ))
+                        }
+                        _ => FormatTreeNode::new(format!(
+                            "node[{idx}]: idle (blocks: 0, source_rows: 0)"
+                        )),
+                    })
+                    .collect()
+            } else {
+                let bpn = self.buckets_per_node.max(1);
+                (0..cluster_nodes)
+                    .map(|idx| {
+                        let lo = idx * bpn;
+                        let hi = lo + bpn - 1;
+                        let (blks, rows) =
+                            self.tight_blocks_by_node
+                                .get(idx)
+                                .map_or((0, 0), |t| {
+                                    (t.parts.len(), count_partition_rows(&t.parts))
+                                });
+                        FormatTreeNode::new(format!(
+                            "node[{idx}]: buckets: [{lo}..={hi}], tight_bypass_blocks: {blks}, tight_rows: {rows}"
+                        ))
+                    })
+                    .collect()
+            };
+            nodes.push(FormatTreeNode::with_children(
+                "node slices".to_string(),
+                slice_children,
+            ));
+        }
+        Ok(Box::new(ReclusterCustomFormatter {
+            meta: &self.meta,
+            nodes,
+            child: Some(self.input.formatter()?),
+        }))
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
@@ -545,6 +810,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReclusterTaskLayout {
+    MetadataOnly,
     Hilbert,
     Vector,
 }
@@ -556,6 +822,12 @@ pub struct Recluster {
     pub tasks: Vec<NodeTaskPlan>,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
+    #[serde(default)]
+    pub spill_policy: String,
+    #[serde(default)]
+    pub removed_segments: usize,
+    #[serde(default)]
+    pub retained_blocks: usize,
     pub ttl: Option<RemoteExpr<String>>,
 }
 
@@ -578,8 +850,112 @@ impl IPhysicalPlan for Recluster {
         PhysicalPlan::new(self.clone())
     }
 
+    fn formatter(&self) -> Result<Box<dyn PhysicalFormat + '_>> {
+        let (table_name, cluster_key) = format_table_header(&self.table_info);
+        let is_mv = is_materialized_view_engine(self.table_info.engine());
+        let has_vc = self.tasks.iter().any(|t| t.virtual_column_layout.is_some());
+        let has_ttl = self.ttl.is_some() && self.tasks.iter().any(|t| t.ttl_filter);
+        let spill = if self.spill_policy.is_empty() {
+            "enabled"
+        } else {
+            self.spill_policy.as_str()
+        };
+        let nodes = match self.layout {
+            ReclusterTaskLayout::MetadataOnly => vec![
+                FormatTreeNode::new(format!("table: {table_name}, cluster_key: {cluster_key}")),
+                FormatTreeNode::new("mode: metadata_only".to_string()),
+                FormatTreeNode::new("execution: local (nodes: 1)".to_string()),
+                FormatTreeNode::new(format!(
+                    "commit: [removed_segments: {}, retained_blocks: {}]",
+                    self.removed_segments, self.retained_blocks
+                )),
+            ],
+            ReclusterTaskLayout::Hilbert | ReclusterTaskLayout::Vector => {
+                let is_hilbert = self.layout == ReclusterTaskLayout::Hilbert;
+                let blocks: usize = self.tasks.iter().map(|t| t.parts.len()).sum();
+                let rows: usize = self.tasks.iter().map(|t| t.total_rows).sum();
+                let execution = if self.tasks.len() > 1 {
+                    format!("distributed (tasks: {})", self.tasks.len())
+                } else {
+                    format!("local (tasks: {})", self.tasks.len())
+                };
+                let mut stages = vec!["ParquetRead"];
+                if has_ttl {
+                    stages.push("TtlFilter");
+                }
+                if is_hilbert {
+                    stages.push("HilbertKeyEncode");
+                    stages.push(if spill == "disabled" {
+                        "InMemSort"
+                    } else {
+                        "SpillableSort"
+                    });
+                } else {
+                    stages.push("CentroidAssignSort");
+                }
+                if is_mv {
+                    stages.push("MvReaggregate");
+                }
+                if has_vc {
+                    stages.push("VirtualColumnSidecar");
+                }
+                stages.push("BlockSerialize");
+                let features = if is_hilbert {
+                    format!(
+                        "features: [spill: {}, virtual_column: {}, ttl_filter: {}]",
+                        spill, has_vc, has_ttl
+                    )
+                } else {
+                    format!(
+                        "features: [virtual_column: {}, ttl_filter: {}]",
+                        has_vc, has_ttl
+                    )
+                };
+                let mut out = vec![
+                    FormatTreeNode::new(format!("table: {table_name}, cluster_key: {cluster_key}")),
+                    FormatTreeNode::new(format!(
+                        "mode: {}",
+                        if is_hilbert { "hilbert" } else { "vector" }
+                    )),
+                    FormatTreeNode::new(format!("execution: {execution}")),
+                    FormatTreeNode::new(format!(
+                        "input_blocks: {}, rows: {}, commit: [removed_segments: {}, retained_blocks: {}]",
+                        blocks, rows, self.removed_segments, self.retained_blocks
+                    )),
+                    FormatTreeNode::new(format!("pipeline: [{}]", stages.join(" -> "))),
+                    FormatTreeNode::new(features),
+                ];
+                if self.tasks.len() > 1 {
+                    let task_children = self
+                        .tasks
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, t)| {
+                            FormatTreeNode::new(format!(
+                                "task[{idx}]: blocks: {}, rows: {}, target_level: {}",
+                                t.parts.len(),
+                                t.total_rows,
+                                t.level + 1
+                            ))
+                        })
+                        .collect();
+                    out.push(FormatTreeNode::with_children(
+                        "node tasks".to_string(),
+                        task_children,
+                    ));
+                }
+                out
+            }
+        };
+        Ok(Box::new(ReclusterCustomFormatter {
+            meta: &self.meta,
+            nodes,
+            child: None,
+        }))
+    }
+
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
-        if self.tasks.is_empty() {
+        if self.tasks.is_empty() || self.layout == ReclusterTaskLayout::MetadataOnly {
             return builder.main_pipeline.add_source(EmptySource::create, 1);
         }
         if self.tasks.len() > 1 {
@@ -600,6 +976,7 @@ impl IPhysicalPlan for Recluster {
             ctx: builder.ctx.clone(),
         };
         match self.layout {
+            ReclusterTaskLayout::MetadataOnly => unreachable!(),
             ReclusterTaskLayout::Hilbert => {
                 let spiller = ReclusterSpiller::create(builder.ctx.clone())?;
                 let memory_settings = spiller.memory_settings().clone();
@@ -629,5 +1006,115 @@ impl IPhysicalPlan for Recluster {
                 &sorter,
             ),
         }
+    }
+}
+
+fn format_table_header(table_info: &TableInfo) -> (String, String) {
+    let table_name = table_info.desc.replace('\'', "");
+    let raw_ck = table_info.meta.cluster_key_str().unwrap_or("none");
+    let is_hilbert = table_info
+        .meta
+        .options
+        .get("cluster_type")
+        .is_some_and(|t| t.eq_ignore_ascii_case("hilbert"));
+    let cluster_key = if is_hilbert && raw_ck != "none" {
+        format!("HILBERT{raw_ck}")
+    } else {
+        raw_ck.to_string()
+    };
+    (table_name, cluster_key)
+}
+
+fn count_partition_rows(parts: &Partitions) -> usize {
+    parts
+        .partitions
+        .iter()
+        .map(|p| {
+            p.as_any()
+                .downcast_ref::<FuseBlockPartInfo>()
+                .map_or(0, |fp| fp.nums_rows)
+        })
+        .sum()
+}
+
+fn label_vkr_bound<'a>(
+    split_bounds: &mut Vec<&'a [u8]>,
+    bound: Option<&'a [u8]>,
+    is_lo: bool,
+) -> String {
+    match bound {
+        None => {
+            if is_lo {
+                "-inf".to_string()
+            } else {
+                "+inf".to_string()
+            }
+        }
+        Some(bytes) => {
+            let idx = match split_bounds.iter().position(|&b| b == bytes) {
+                Some(pos) => pos,
+                None => {
+                    split_bounds.push(bytes);
+                    split_bounds.len() - 1
+                }
+            };
+            format!("split_{idx}")
+        }
+    }
+}
+
+fn format_vkr_key_ranges(slices: &[NodeTightBlocks]) -> Vec<String> {
+    let mut split_bounds: Vec<&[u8]> = Vec::new();
+    slices
+        .iter()
+        .map(|t| {
+            if t.key_range_lo.is_none() && t.key_range_hi.is_none() {
+                "full_blocks".to_string()
+            } else {
+                let lo = label_vkr_bound(&mut split_bounds, t.key_range_lo.as_deref(), true);
+                let hi = label_vkr_bound(&mut split_bounds, t.key_range_hi.as_deref(), false);
+                format!("[{lo}, {hi})")
+            }
+        })
+        .collect()
+}
+
+struct ReclusterCustomFormatter<'a> {
+    meta: &'a PhysicalPlanMeta,
+    nodes: Vec<FormatTreeNode<String>>,
+    child: Option<Box<dyn PhysicalFormat + 'a>>,
+}
+
+impl PhysicalFormat for ReclusterCustomFormatter<'_> {
+    fn get_meta(&self) -> &PhysicalPlanMeta {
+        self.meta
+    }
+
+    #[recursive::recursive]
+    fn format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        let mut children = self.nodes.clone();
+        if let Some(child) = &self.child {
+            children.push(child.dispatch(ctx)?);
+        }
+        Ok(FormatTreeNode::with_children(
+            self.meta.name.clone(),
+            children,
+        ))
+    }
+
+    #[recursive::recursive]
+    fn format_join(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        if let Some(child) = &self.child {
+            return child.format_join(ctx);
+        }
+        Ok(FormatTreeNode::new(self.meta.name.clone()))
+    }
+
+    #[recursive::recursive]
+    fn partial_format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        if let Some(child) = &self.child {
+            return child.partial_format(ctx);
+        }
+        Ok(FormatTreeNode::new(self.meta.name.clone()))
     }
 }

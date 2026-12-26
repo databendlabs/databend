@@ -42,6 +42,7 @@ pub use range::LineageKeyRange;
 pub use range::NodeTightBlocks;
 pub use range::RECLUSTER_LINEAGE_FALLBACK;
 pub use range::RangeDeletedRows;
+pub use range::RangeLineageMode;
 pub use range::RangePartitionRouter;
 pub use range::RangeReclusterPlan;
 pub use range::ReclusterBucketSortProcessor;
