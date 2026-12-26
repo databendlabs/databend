@@ -82,7 +82,7 @@ impl TtlDrop {
         &self.leaf_column_ids
     }
 
-    pub(super) fn segment_expiry_candidate(&self, summary: &Statistics) -> bool {
+    pub(crate) fn segment_expiry_candidate(&self, summary: &Statistics) -> bool {
         let input = RangeIndexInput::new(
             &summary.col_stats,
             summary.row_count,
@@ -93,7 +93,7 @@ impl TtlDrop {
 
     // Summaries written before #21267 may omit blocks (#21305). Verify each block
     // before using its defaults to complete the statistics of the removed segment.
-    pub(super) fn verify_expired_segment(
+    pub(crate) fn verify_expired_segment(
         &self,
         segment: &CompactSegmentInfo,
         defaults: &ColumnDefaults,
@@ -114,11 +114,11 @@ impl TtlDrop {
             .evaluate(&RangeIndexInput::from_block_meta(block, None, None), None)
     }
 
-    pub(super) fn block_expired(&self, block: &BlockMeta) -> bool {
+    pub(crate) fn block_expired(&self, block: &BlockMeta) -> bool {
         self.evaluate_block(block) == RangeResult::KeepAll
     }
 
-    pub(super) fn block_may_have_expired_rows(&self, block: &BlockMeta) -> bool {
+    pub(crate) fn block_may_have_expired_rows(&self, block: &BlockMeta) -> bool {
         self.evaluate_block(block) != RangeResult::Drop
     }
 }
@@ -168,6 +168,16 @@ impl TransformTtlFilter {
     /// The rows of `block` to keep, or `None` if none expired. Counts the expired rows
     /// as removed.
     pub fn alive_rows(&self, block: &DataBlock) -> Result<Option<Bitmap>> {
+        self.alive_rows_in_mask(block, None)
+    }
+
+    /// Evaluates TTL expiration over `block`, incrementing `deleted_rows` only for expired
+    /// rows where `owner_mask` is set (or all expired rows when `owner_mask` is `None`).
+    pub fn alive_rows_in_mask(
+        &self,
+        block: &DataBlock,
+        owner_mask: Option<&Bitmap>,
+    ) -> Result<Option<Bitmap>> {
         if block.is_empty() {
             return Ok(None);
         }
@@ -181,8 +191,17 @@ impl TransformTtlFilter {
         if removed == 0 {
             return Ok(None);
         }
-        self.add_deleted_rows(removed as u64);
-        Ok(Some((!expired).into()))
+        let alive: Bitmap = (!expired).into();
+        let owned_removed = match owner_mask {
+            Some(mask) => mask
+                .true_count()
+                .saturating_sub((&alive & mask).true_count()),
+            None => removed,
+        };
+        if owned_removed > 0 {
+            self.add_deleted_rows(owned_removed as u64);
+        }
+        Ok(Some(alive))
     }
 
     pub fn filter(&self, block: DataBlock) -> Result<DataBlock> {

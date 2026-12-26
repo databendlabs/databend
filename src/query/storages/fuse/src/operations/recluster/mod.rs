@@ -12,43 +12,50 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
+//! Modular FUSE table reclustering architecture:
+//! - [`base`]: shared metadata scanner, unified memory budgets, sort runner trait, and index merge.
+//! - [`range`]: unified 1D scalar `CLUSTER BY` engine (VKR lineage gather + in-memory bucket sort).
+//! - [`hilbert`]: 2D `CLUSTER BY HILBERT(...)` MBR witness planner, range exchange, and spill buffer.
+//! - [`vector`]: `CLUSTER BY (..., vec_col)` sphere overlap planner and K-means layout clustering.
+//! - [`table`]: `FuseTable::plan_recluster` entry point and `ReclusterRoundPlan`.
 
-mod hilbert_recluster;
-mod linear_recluster;
-mod range_recluster;
-mod recluster_mutator;
-mod recluster_strategy;
-mod recluster_table;
-mod recluster_task_budget;
-mod vector_recluster;
+pub mod base;
+pub mod hilbert;
+pub mod range;
+pub mod table;
+pub mod vector;
 
-pub(crate) use hilbert_recluster::HilbertReclusterStrategy;
-pub(crate) use linear_recluster::LinearReclusterStrategy;
-pub(crate) use linear_recluster::select_scalar_segments;
-pub use range_recluster::DistributedRangeReclusterPlan;
-pub use range_recluster::NodeTightBlocks;
-pub use range_recluster::compute_split_keys;
-pub use range_recluster::route_key_to_bucket;
-pub use recluster_mutator::ReclusterCandidateWindow;
-pub use recluster_mutator::ReclusterFinalCarry;
-pub use recluster_mutator::ReclusterMutator;
-pub use recluster_strategy::CandidateScore;
-pub(crate) use recluster_strategy::ReclusterBlock;
-pub(crate) use recluster_strategy::ReclusterBlockStats;
-pub(crate) use recluster_strategy::ReclusterGroup;
-pub use recluster_strategy::ReclusterMode;
-pub(crate) use recluster_strategy::ReclusterProperties;
-pub(crate) use recluster_strategy::ReclusterStrategy;
-pub(crate) use recluster_strategy::ReclusterTaskCandidate;
-pub(crate) use recluster_strategy::ScalarSlice;
-pub use recluster_strategy::SelectedReclusterSegment;
-pub(crate) use recluster_strategy::passes_depth_gate;
-pub(crate) use recluster_strategy::task_candidate;
-pub use recluster_table::VectorFinalPlan;
-pub use recluster_table::VectorReclusterBlock;
-pub use recluster_table::vector_final_plan;
-pub use recluster_task_budget::ReclusterTaskBudget;
-pub(crate) use vector_recluster::VECTOR_LEVEL_MIXED;
-pub(crate) use vector_recluster::VECTOR_LEVEL_NEW;
-pub(crate) use vector_recluster::VectorReclusterStrategy;
+pub use base::*;
+pub use hilbert::HilbertRangeExchange;
+pub use hilbert::TransformHilbertCluster;
+pub use hilbert::build_hilbert_task_pipeline;
+pub use hilbert::plan_hilbert_round;
+pub use range::LineageKeyRange;
+pub use range::NodeTightBlocks;
+pub use range::RECLUSTER_LINEAGE_FALLBACK;
+pub use range::RECLUSTER_RANGE_BUCKET_OVERFLOW;
+pub use range::RangeDeletedRows;
+pub use range::RangeLineageMode;
+pub use range::RangePartitionRouter;
+pub use range::RangeReclusterPlan;
+pub use range::ReclusterBucketSortProcessor;
+pub use range::ShuffleFrameCodec;
+pub use range::build_range_lineage_sink_pipeline;
+pub use range::build_range_shuffle_source_pipeline;
+pub use range::build_range_sort_sink_pipeline;
+pub use range::compute_split_keys;
+pub use range::has_unmaterialized_stored_column;
+pub use range::mount_recluster_lineage_source;
+pub use range::plan_range_round;
+pub use range::resolve_lineage_key_fields;
+pub use range::route_key_to_bucket;
+pub use table::ReclusterRoundPlan;
+pub use vector::SharedVectorLayout;
+pub use vector::TransformVectorCluster;
+pub use vector::VECTOR_LEVEL_MIXED;
+pub use vector::VECTOR_LEVEL_NEW;
+pub use vector::VectorFinalPlan;
+pub use vector::VectorReclusterBlock;
+pub use vector::build_vector_task_pipeline;
+pub use vector::plan_vector_round;
+pub use vector::vector_final_plan;

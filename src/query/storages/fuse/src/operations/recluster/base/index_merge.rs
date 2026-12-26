@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Overlapped inverted-index merge for recluster pipelines.
+//! Overlapped inverted-index merge for recluster and compact pipelines.
 //!
 //! [`ReclusterIndexMergeState`] owns one background worker that (1) concurrently opens source
 //! index bundles and prefetches sibling stream heads as soon as `start()` is called, and (2)
 //! runs parallel index merge as soon as `set_lineage()` publishes output row lineage.
 //! [`TransformReclusterIndexMerge`] collects serialized `ReclusterIndexOutput` blocks, awaits the
 //! merged outputs, attaches `BlockIndexMeta`s, and emits `MutationLogs`. It passes on the logs
-//! in which the serializers report the rows a TTL deleted; the merge leaves those rows out.
+//! in which the serializers report the rows a TTL deleted; the merge leaves those rows (and any
+//! rows routed to sibling nodes by virtual key-range partitioning) out.
 
 use std::io;
 use std::sync::Arc;
@@ -33,7 +34,6 @@ use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::Thread;
 use databend_common_base::runtime::ThreadJoinHandle;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::ReclusterTask;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::AbortChecker;
 use databend_common_catalog::table_context::TableContext;
@@ -102,21 +102,6 @@ pub struct ReclusterIndexMergeInputs {
 }
 
 impl ReclusterIndexMergeInputs {
-    /// `vector_build_threshold` is the `vector_index_build_threshold` setting.
-    pub fn try_create(
-        table: &FuseTable,
-        task: &ReclusterTask,
-        vector_build_threshold: usize,
-    ) -> Result<Option<Self>> {
-        Self::try_create_from_parts(
-            table,
-            &task.parts,
-            &task.inverted_index_sources,
-            Some(task.total_rows as u64),
-            vector_build_threshold,
-        )
-    }
-
     pub fn try_create_from_parts(
         table: &FuseTable,
         parts: &Partitions,
@@ -149,8 +134,7 @@ impl ReclusterIndexMergeInputs {
     }
 
     /// The merges of the indexes of sources of `source_rows` rows each, whose index metas
-    /// are `inverted_index_sources`, one entry a source; `None` when no index can be
-    /// merged.
+    /// are `inverted_index_sources`, one entry a source; `None` when no index can be merged.
     pub(crate) fn try_create_from_sources<'a>(
         table: &FuseTable,
         source_rows: Vec<u32>,
@@ -206,8 +190,10 @@ impl ReclusterIndexMergeInputs {
 
 struct LineageWait {
     outputs: Option<ReclusterIndexLineage>,
-    /// Source rows the published lineage leaves out.
-    removed_rows: u64,
+    /// Total source rows unmapped in this node's outputs (`expired_rows + partition_filtered_rows`).
+    unmapped_rows: u64,
+    /// Source rows routed to sibling nodes by virtual key-range partitioning (not TTL-deleted).
+    partition_filtered_rows: u64,
     aborted: bool,
 }
 
@@ -250,7 +236,8 @@ impl ReclusterIndexMergeState {
             cancelled: Arc::new(AtomicBool::new(false)),
             lineage: Mutex::new(LineageWait {
                 outputs: None,
-                removed_rows: 0,
+                unmapped_rows: 0,
+                partition_filtered_rows: 0,
                 aborted: false,
             }),
             lineage_cv: Condvar::new(),
@@ -270,13 +257,25 @@ impl ReclusterIndexMergeState {
         }
     }
 
-    /// Publishes the lineage of every output. `removed_rows` source rows belong to no output.
+    /// Publishes the lineage of every output. `removed_rows` source rows expired via TTL.
     pub fn set_lineage(self: &Arc<Self>, outputs: ReclusterIndexLineage, removed_rows: u64) {
+        self.set_lineage_with_partition_filtered(outputs, removed_rows, 0);
+    }
+
+    /// Publishes output lineage when virtual key-range partitioning also leaves out
+    /// `partition_filtered_rows` handled by sibling nodes.
+    pub fn set_lineage_with_partition_filtered(
+        self: &Arc<Self>,
+        outputs: ReclusterIndexLineage,
+        removed_rows: u64,
+        partition_filtered_rows: u64,
+    ) {
         self.start();
         let mut slot = self.lineage.lock().unwrap();
         if slot.outputs.is_none() {
             slot.outputs = Some(outputs);
-            slot.removed_rows = removed_rows;
+            slot.unmapped_rows = removed_rows.saturating_add(partition_filtered_rows);
+            slot.partition_filtered_rows = partition_filtered_rows;
             self.lineage_cv.notify_all();
         }
     }
@@ -284,6 +283,16 @@ impl ReclusterIndexMergeState {
     pub fn abort(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.lineage.lock().unwrap().aborted = true;
+        self.lineage_cv.notify_all();
+    }
+
+    /// Cancels an empty-output VKR slice while still publishing `partition_filtered_rows`
+    /// so `finish_outputs()` verifies exact row conservation (`0 + owned_expired + partition_filtered == expected`).
+    pub fn abort_with_partition_filtered(&self, partition_filtered_rows: u64) {
+        self.cancelled.store(true, Ordering::Release);
+        let mut slot = self.lineage.lock().unwrap();
+        slot.partition_filtered_rows = partition_filtered_rows;
+        slot.aborted = true;
         self.lineage_cv.notify_all();
     }
 
@@ -314,7 +323,7 @@ impl ReclusterIndexMergeState {
                 }
                 self.abort_checker.try_check_aborting()?;
                 if let Some(outputs) = slot.outputs.clone() {
-                    break (outputs, slot.removed_rows);
+                    break (outputs, slot.unmapped_rows);
                 }
                 slot = self
                     .lineage_cv
@@ -362,7 +371,6 @@ impl ReclusterIndexMergeState {
 
     /// Checks the sources of every index before the worker starts, and fails as opening
     /// them does, as on a source whose index schema differs from the current definition.
-    /// As the worker does, only the first index stays open.
     pub fn prepare_sources(&self) -> Result<()> {
         let abort_checker = self.abort_checker.clone();
         let check: BlockIndexMergeCheck = Arc::new(move || {
@@ -380,8 +388,7 @@ impl ReclusterIndexMergeState {
         Ok(())
     }
 
-    /// Checks that `output`, one written block of the task, holds the rows its lineage
-    /// names.
+    /// Checks that `output`, one written block of the task, holds the rows its lineage names.
     pub fn check_output(&self, output: &ReclusterIndexOutput) -> Result<()> {
         let mut rows = 0u64;
         for origin in output.rows.iter() {
@@ -413,23 +420,23 @@ impl ReclusterIndexMergeState {
         self.abort_checker.try_check_aborting()
     }
 
-    /// Checks that `outputs`, all written blocks of the task, hold every source row once
-    /// in output order and match the lineage published early, if any; then waits for the
+    /// Checks that `outputs`, all written blocks of the task, hold every surviving local row
+    /// once in output order and match the lineage published early, if any; then waits for the
     /// merged indexes and records them in the outputs. Sorts `outputs` by output row.
-    /// `removed_rows` source rows belong to no output.
     pub fn finish_outputs(
         self: &Arc<Self>,
         outputs: &mut [ReclusterIndexOutput],
         removed_rows: u64,
     ) -> Result<()> {
         self.abort_checker.try_check_aborting()?;
+        let partition_filtered = self.lineage.lock().unwrap().partition_filtered_rows;
+        let total_unmapped = removed_rows.saturating_add(partition_filtered);
         let expected: u64 = self.inputs.source_rows.iter().map(|&r| u64::from(r)).sum();
         let actual_rows: u64 = outputs.iter().map(|o| o.meta.block_meta.row_count).sum();
-        if actual_rows + removed_rows != expected {
+        if actual_rows + total_unmapped != expected {
             self.abort();
             return Err(ErrorCode::Internal("recluster index merge lost input rows"));
         }
-        // Every row expired: no output needs an index.
         if outputs.is_empty() {
             self.abort();
             return Ok(());
@@ -450,7 +457,7 @@ impl ReclusterIndexMergeState {
         let mismatch = {
             let slot = self.lineage.lock().unwrap();
             slot.outputs.as_ref().map(|expected| {
-                slot.removed_rows != removed_rows
+                slot.unmapped_rows != total_unmapped
                     || expected.len() != outputs.len()
                     || expected
                         .iter()
@@ -468,7 +475,11 @@ impl ReclusterIndexMergeState {
             Some(false) => {}
             None => {
                 let actual_lineage = Arc::new(outputs.iter().map(|o| o.rows.clone()).collect());
-                self.set_lineage(actual_lineage, removed_rows);
+                self.set_lineage_with_partition_filtered(
+                    actual_lineage,
+                    removed_rows,
+                    partition_filtered,
+                );
             }
         }
         let all_written = self.wait_results()?;
@@ -484,8 +495,6 @@ impl ReclusterIndexMergeState {
     }
 }
 
-/// Memory a query may still use for index merges: what is left under the process
-/// limit, capped by the query limit `query_mem`; 0 when neither is set.
 fn available_merge_memory(query_mem: usize) -> usize {
     let max_mem = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
     let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
@@ -540,7 +549,6 @@ impl AccumulatingTransform for TransformReclusterIndexMerge {
 
     fn transform(&mut self, mut block: DataBlock) -> Result<Vec<DataBlock>> {
         self.state.start();
-        // A serializer reports the deleted rows with a log of its own: pass it on.
         if let Some(logs) = block.get_meta().and_then(MutationLogs::downcast_ref_from) {
             let deleted_only = logs.logical_updated_rows == 0
                 && logs

@@ -51,6 +51,7 @@ use super::InsertMultiTableInterpreter;
 use super::InterpreterFactory;
 use crate::interpreters::Interpreter;
 use crate::interpreters::QueryFinishHooks;
+use crate::interpreters::ReclusterTableInterpreter;
 use crate::interpreters::common::result_cache_key;
 use crate::interpreters::interpreter_mutation::MutationInterpreter;
 use crate::interpreters::interpreter_mutation::build_mutation_info;
@@ -187,6 +188,22 @@ impl Interpreter for ExplainInterpreter {
                             .await?;
                         self.explain_physical_plan(&plan, metadata, &None).await?
                     }
+                    Plan::ReclusterTable(plan) => {
+                        let interpreter = ReclusterTableInterpreter::try_create(
+                            self.ctx.clone(),
+                            (**plan).clone(),
+                            false,
+                        )?;
+                        match interpreter.explain_physical_plan().await? {
+                            Some((physical_plan, metadata)) => {
+                                self.explain_physical_plan(&physical_plan, &metadata, &None)
+                                    .await?
+                            }
+                            None => vec![DataBlock::new_from_columns(vec![StringType::from_data(
+                                vec!["ReclusterNoOp"],
+                            )])],
+                        }
+                    }
                     _ => self.explain_plan(&self.plan)?,
                 },
 
@@ -322,6 +339,22 @@ impl Interpreter for ExplainInterpreter {
                         .await?;
                         self.explain_physical_fragments(physical_plan, plan.meta_data.clone())
                             .await?
+                    }
+                    Plan::ReclusterTable(plan) => {
+                        let interpreter = ReclusterTableInterpreter::try_create(
+                            self.ctx.clone(),
+                            (**plan).clone(),
+                            false,
+                        )?;
+                        match interpreter.explain_physical_plan().await? {
+                            Some((physical_plan, metadata)) => {
+                                self.explain_physical_fragments(physical_plan, metadata)
+                                    .await?
+                            }
+                            None => vec![DataBlock::new_from_columns(vec![StringType::from_data(
+                                vec!["ReclusterNoOp"],
+                            )])],
+                        }
                     }
                     _ => {
                         return Err(ErrorCode::Unimplemented("Unsupported EXPLAIN statement"));

@@ -66,6 +66,12 @@ pub enum OutofMemoryBehavior {
     Spilling,
 }
 
+impl OutofMemoryBehavior {
+    pub fn is_spilling(self) -> bool {
+        matches!(self, Self::Spilling)
+    }
+}
+
 impl SpillFileFormat {
     pub fn range() -> Vec<String> {
         ["arrow", "parquet"]
@@ -833,18 +839,6 @@ impl Settings {
 
     pub fn get_enable_recluster_inverted_index_merge(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_recluster_inverted_index_merge")? != 0)
-    }
-
-    pub fn get_enable_recluster_multiway_merge(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
-    }
-
-    pub fn get_enable_range_recluster(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_range_recluster")? != 0)
-    }
-
-    pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
-        self.try_get_u64("recluster_depth_reduction")
     }
 
     pub fn set_recluster_block_size(&self, val: u64) -> Result<()> {

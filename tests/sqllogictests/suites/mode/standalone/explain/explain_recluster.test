@@ -1,0 +1,303 @@
+# Pin (`EXPLAIN`) all standalone FUSE recluster execution modes, operator pipelines,
+# cost-model thresholds, and feature flags so future changes cannot silently regress
+# wide-column lineage gather, virtual-column sidecar streaming, inverted-index merge,
+# metadata-only repacks, computed-key range shuffle, Hilbert, or Vector.
+
+statement ok
+DROP DATABASE IF EXISTS db_explain_recluster
+
+statement ok
+CREATE DATABASE db_explain_recluster
+
+statement ok
+USE db_explain_recluster
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET max_threads = 4
+
+# 1a. Wide-column + Variant Virtual Column + Text & JSON Inverted Index Merge
+#     selects key-first `lineage_single` with `VirtualColumnSidecar` + `StreamingInvertedIndexMerge`
+#     and `phase_a_blocks: 0 (bypassed)`.
+statement ok
+CREATE TABLE t_wide_vc_fts (
+    k INT NOT NULL,
+    doc STRING NOT NULL,
+    attrs VARIANT NULL,
+    wide_payload STRING NOT NULL,
+    INVERTED INDEX idx_doc(doc),
+    INVERTED INDEX idx_attrs(attrs)
+) CLUSTER BY (k) ROW_PER_BLOCK = 200 ENABLE_VIRTUAL_COLUMN = true
+
+statement ok
+INSERT INTO t_wide_vc_fts
+SELECT
+    (number * 2)::INT,
+    concat('doc_', to_string(number), ' common'),
+    parse_json(concat('{"svc":"api-', to_string(number % 4), '","lat":', to_string(number), '}')),
+    repeat('W', 1024)
+FROM numbers_local(200)
+
+statement ok
+INSERT INTO t_wide_vc_fts
+SELECT
+    (number * 2 + 1)::INT,
+    concat('doc_', to_string(number), ' common'),
+    parse_json(concat('{"svc":"api-', to_string(number % 4), '","lat":', to_string(number + 1), '}')),
+    repeat('X', 1024)
+FROM numbers_local(200)
+
+query T
+EXPLAIN ALTER TABLE t_wide_vc_fts RECLUSTER FINAL
+----
+CommitSink
+└── ReclusterRangeSink
+    ├── table: db_explain_recluster.t_wide_vc_fts, cluster_key: (k), target_level: 1
+    ├── mode: lineage_single
+    ├── execution: local (nodes: 1)
+    ├── input_blocks: 2, rows: 400, commit: [removed_segments: 2, retained_blocks: 0]
+    ├── pipeline: [KeyScan -> StreamingPageGather -> VirtualColumnSidecar -> StreamingInvertedIndexMerge -> BlockSerialize]
+    ├── features: [index_merge: true, virtual_column: true, ttl_filter: false]
+    └── ReclusterRangeSource
+        └── phase_a_blocks: 0 (bypassed)
+
+# On small single-page blocks (< 8 MiB) when `enable_recluster_inverted_index_merge = 0`,
+# the cost model switches to single-pass `range_shuffle` rather than two-pass page gather.
+statement ok
+SET enable_recluster_inverted_index_merge = 0
+
+query T
+EXPLAIN OPTIMIZE TABLE t_wide_vc_fts RECLUSTER FINAL
+----
+CommitSink
+└── ReclusterRangeSink
+    ├── table: db_explain_recluster.t_wide_vc_fts, cluster_key: (k), target_level: 1
+    ├── mode: range_shuffle
+    ├── execution: local (nodes: 1)
+    ├── input_blocks: 2 (phase_a: 2, tight_bypass: 0), rows: 400, commit: [removed_segments: 2, retained_blocks: 0]
+    ├── pipeline: [LocalBucketRoute -> InMemBucketSort -> VirtualColumnSidecar -> BlockSerialize]
+    ├── features: [virtual_column: true, ttl_filter: false]
+    └── ReclusterRangeSource
+        ├── phase_a_blocks: 2, read_rows: 400
+        └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
+
+statement ok
+SET enable_recluster_inverted_index_merge = 1
+
+statement ok
+ALTER TABLE t_wide_vc_fts RECLUSTER FINAL
+
+# Once converged, `EXPLAIN` must report `ReclusterNoOp`.
+query T
+EXPLAIN ALTER TABLE t_wide_vc_fts RECLUSTER FINAL
+----
+ReclusterNoOp
+
+# 1b. Multi-page wide blocks (~18.6 MiB per block, WITHOUT any inverted index) must select
+#     `mode: lineage_single` purely from wide-column page-streaming memory savings.
+statement ok
+CREATE TABLE t_wide_multipage (
+    k BIGINT NOT NULL,
+    wide_payload STRING NOT NULL
+) CLUSTER BY (k) ROW_PER_BLOCK = 6000 DATA_PAGE_ROWS = 97
+
+statement ok
+INSERT INTO t_wide_multipage
+SELECT
+    (number * 2)::BIGINT,
+    concat(
+        sha2(to_string(number * 24 + 0), 512), sha2(to_string(number * 24 + 1), 512),
+        sha2(to_string(number * 24 + 2), 512), sha2(to_string(number * 24 + 3), 512),
+        sha2(to_string(number * 24 + 4), 512), sha2(to_string(number * 24 + 5), 512),
+        sha2(to_string(number * 24 + 6), 512), sha2(to_string(number * 24 + 7), 512),
+        sha2(to_string(number * 24 + 8), 512), sha2(to_string(number * 24 + 9), 512),
+        sha2(to_string(number * 24 + 10), 512), sha2(to_string(number * 24 + 11), 512),
+        sha2(to_string(number * 24 + 12), 512), sha2(to_string(number * 24 + 13), 512),
+        sha2(to_string(number * 24 + 14), 512), sha2(to_string(number * 24 + 15), 512),
+        sha2(to_string(number * 24 + 16), 512), sha2(to_string(number * 24 + 17), 512),
+        sha2(to_string(number * 24 + 18), 512), sha2(to_string(number * 24 + 19), 512),
+        sha2(to_string(number * 24 + 20), 512), sha2(to_string(number * 24 + 21), 512),
+        sha2(to_string(number * 24 + 22), 512), sha2(to_string(number * 24 + 23), 512)
+    )
+FROM numbers_local(6000)
+
+statement ok
+INSERT INTO t_wide_multipage SELECT k + 1, wide_payload FROM t_wide_multipage
+
+query T
+EXPLAIN ALTER TABLE t_wide_multipage RECLUSTER FINAL
+----
+CommitSink
+└── ReclusterRangeSink
+    ├── table: db_explain_recluster.t_wide_multipage, cluster_key: (k), target_level: 1
+    ├── mode: lineage_single
+    ├── execution: local (nodes: 1)
+    ├── input_blocks: 2, rows: 12000, commit: [removed_segments: 2, retained_blocks: 0]
+    ├── pipeline: [KeyScan -> StreamingPageGather -> BlockSerialize]
+    ├── features: [index_merge: false, virtual_column: false, ttl_filter: false]
+    └── ReclusterRangeSource
+        └── phase_a_blocks: 0 (bypassed)
+
+# 2. Unordered / altered cluster key -> in-memory `range_shuffle`.
+statement ok
+ALTER TABLE t_wide_vc_fts CLUSTER BY (-k)
+
+query T
+EXPLAIN ALTER TABLE t_wide_vc_fts RECLUSTER FINAL
+----
+CommitSink
+└── ReclusterRangeSink
+    ├── table: db_explain_recluster.t_wide_vc_fts, cluster_key: (- k), target_level: 1
+    ├── mode: range_shuffle
+    ├── execution: local (nodes: 1)
+    ├── input_blocks: 2 (phase_a: 2, tight_bypass: 0), rows: 400, commit: [removed_segments: 1, retained_blocks: 0]
+    ├── pipeline: [LocalBucketRoute -> InMemBucketSort -> VirtualColumnSidecar -> BlockSerialize]
+    ├── features: [virtual_column: true, ttl_filter: false]
+    └── ReclusterRangeSource
+        ├── phase_a_blocks: 2, read_rows: 400
+        └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
+
+# 3. TTL whole-segment drop / metadata-only repack (`mode: metadata_only`) vs row-level `ttl_filter: true`.
+statement ok
+CREATE TABLE t_ttl_meta (
+    k INT NOT NULL,
+    expires TIMESTAMP NOT NULL,
+    doc STRING NOT NULL,
+    INVERTED INDEX idx_ttl_doc(doc)
+) CLUSTER BY (k) TTL expires ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO t_ttl_meta SELECT number, '2000-01-01 00:00:00'::TIMESTAMP, concat('expired_', to_string(number)) FROM numbers_local(50)
+
+statement ok
+INSERT INTO t_ttl_meta SELECT number + 100, '2099-01-01 00:00:00'::TIMESTAMP, concat('alive_', to_string(number)) FROM numbers_local(100)
+
+query T
+EXPLAIN ALTER TABLE t_ttl_meta RECLUSTER
+----
+CommitSink
+└── Recluster
+    ├── table: db_explain_recluster.t_ttl_meta, cluster_key: (k)
+    ├── mode: metadata_only
+    ├── execution: local (nodes: 1)
+    └── commit: [removed_segments: 1, retained_blocks: 0]
+
+statement ok
+ALTER TABLE t_ttl_meta RECLUSTER
+
+statement ok
+INSERT INTO t_ttl_meta
+SELECT
+    number + 100,
+    if(number % 2 = 0, '2000-01-01 00:00:00'::TIMESTAMP, '2099-01-01 00:00:00'::TIMESTAMP),
+    concat('mixed_', to_string(number))
+FROM numbers_local(100)
+
+query T
+EXPLAIN ALTER TABLE t_ttl_meta RECLUSTER FINAL
+----
+CommitSink
+└── ReclusterRangeSink
+    ├── table: db_explain_recluster.t_ttl_meta, cluster_key: (k), target_level: 1
+    ├── mode: lineage_single
+    ├── execution: local (nodes: 1)
+    ├── input_blocks: 2, rows: 200, commit: [removed_segments: 2, retained_blocks: 0]
+    ├── pipeline: [KeyScan -> TtlFilter -> DeadLeadingPageSkip -> StreamingPageGather -> StreamingInvertedIndexMerge -> BlockSerialize]
+    ├── features: [index_merge: true, virtual_column: false, ttl_filter: true]
+    └── ReclusterRangeSource
+        └── phase_a_blocks: 0 (bypassed)
+
+# 4. Computed expression cluster key evaluates onto native `range_shuffle` (`VariableRowConverter`).
+statement ok
+CREATE TABLE t_expr_key (
+    a INT NOT NULL,
+    b STRING NOT NULL
+) ROW_PER_BLOCK = 50
+
+statement ok
+INSERT INTO t_expr_key SELECT (number * 7) % 50, to_string(number) FROM numbers_local(50)
+
+statement ok
+INSERT INTO t_expr_key SELECT (number * 7 + 1) % 50, to_string(number) FROM numbers_local(50)
+
+statement ok
+ALTER TABLE t_expr_key CLUSTER BY (a * 10)
+
+query T
+EXPLAIN ALTER TABLE t_expr_key RECLUSTER FINAL
+----
+CommitSink
+└── ReclusterRangeSink
+    ├── table: db_explain_recluster.t_expr_key, cluster_key: (a * 10), target_level: 1
+    ├── mode: range_shuffle
+    ├── execution: local (nodes: 1)
+    ├── input_blocks: 2 (phase_a: 2, tight_bypass: 0), rows: 100, commit: [removed_segments: 2, retained_blocks: 0]
+    ├── pipeline: [LocalBucketRoute -> InMemBucketSort -> BlockSerialize]
+    ├── features: [virtual_column: false, ttl_filter: false]
+    └── ReclusterRangeSource
+        ├── phase_a_blocks: 2, read_rows: 100
+        └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
+
+# 5. Hilbert (`mode: hilbert`) and Vector (`mode: vector`) reclustering plans.
+statement ok
+CREATE TABLE t_hilbert (x INT NOT NULL, y INT NOT NULL) CLUSTER BY HILBERT(x, y) ROW_PER_BLOCK = 2 RECLUSTER_DEPTH = 8
+
+statement ok
+INSERT INTO t_hilbert SELECT if(number % 2 = 0, 0, 100), if(number % 2 = 0, 100, 0) FROM numbers_local(18)
+
+query T
+EXPLAIN ALTER TABLE t_hilbert RECLUSTER FINAL
+----
+CommitSink
+└── Recluster
+    ├── table: db_explain_recluster.t_hilbert, cluster_key: HILBERT(x, y)
+    ├── mode: hilbert
+    ├── execution: local (tasks: 1)
+    ├── input_blocks: 9, rows: 18, commit: [removed_segments: 1, retained_blocks: 0]
+    ├── pipeline: [ParquetRead -> HilbertKeyEncode -> HilbertSort -> BlockSerialize]
+    └── features: [virtual_column: false, ttl_filter: false]
+
+statement ok
+SET vector_index_build_threshold = 0
+
+statement ok
+CREATE TABLE t_vector (
+    id INT NOT NULL,
+    emb VECTOR(2) NOT NULL,
+    VECTOR INDEX idx_emb(emb) DISTANCE = 'cosine'
+) CLUSTER BY (emb) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO t_vector VALUES (1, [1, 0]), (2, [0, 1])
+
+statement ok
+INSERT INTO t_vector VALUES (3, [1, 0]), (4, [0, 1])
+
+query T
+EXPLAIN ALTER TABLE t_vector RECLUSTER FINAL
+----
+CommitSink
+└── Recluster
+    ├── table: db_explain_recluster.t_vector, cluster_key: (emb)
+    ├── mode: vector
+    ├── execution: local (tasks: 1)
+    ├── input_blocks: 2, rows: 4, commit: [removed_segments: 2, retained_blocks: 0]
+    ├── pipeline: [ParquetRead -> CentroidAssignSort -> BlockSerialize]
+    └── features: [virtual_column: false, ttl_filter: false]
+
+statement ok
+UNSET vector_index_build_threshold
+
+statement ok
+UNSET enable_recluster_inverted_index_merge
+
+statement ok
+UNSET max_threads
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+DROP DATABASE db_explain_recluster
