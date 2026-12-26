@@ -7,6 +7,16 @@
   ]
 ]
 null
+=== exact numeric params ===
+[
+  [
+    "12345678901234567.89",
+    "18446744073709551617",
+    "-9223372036854775809",
+    "1"
+  ]
+]
+null
 === positional params in CASE follow SQL order ===
 [
   [

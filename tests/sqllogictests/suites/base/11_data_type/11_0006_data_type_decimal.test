@@ -30,6 +30,12 @@ select typeof(1e76);
 ----
 DOUBLE
 
+# Exponents at the i32 limits need more than 76 digits, so they parse as DOUBLE.
+query TTBB
+select typeof(1e2147483647), typeof(0e-2147483648), 1e2147483647 > 1e308, 0e-2147483648 = 0;
+----
+DOUBLE DOUBLE 1 1
+
 # 1e38 - 1
 query R
 select 99999999999999999999999999999999999999;
