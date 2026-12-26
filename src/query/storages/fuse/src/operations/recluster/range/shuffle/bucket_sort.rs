@@ -970,10 +970,13 @@ pub fn compute_balanced_output_slices(
     let target = rows_per_block
         .min((bytes_per_block / (total_bytes / total_rows).max(1)).max(1))
         .max(1);
-    if total_rows <= target {
+    if total_rows <= target
+        || (total_rows <= min_rows_per_block.saturating_mul(2)
+            && total_bytes <= bytes_per_block.saturating_mul(2))
+    {
         return vec![(0, total_rows)];
     }
-    let min_cut = min_rows_per_block.min(target * 80 / 100);
+    let min_cut = min_rows_per_block.min(target - target / 5);
     let (full, rem) = (total_rows / target, total_rows % target);
     let n = if rem == 0 || rem * 4 < target || total_rows / (full + 1) < min_cut {
         full.max(1)

@@ -209,26 +209,28 @@ CommitSink
     └── ReclusterRangeSource
         └── phase_a_blocks: 0 (bypassed)
 
-# 4. Computed virtual column cluster key expands onto native `range_shuffle` (`VariableRowConverter`).
+# 4. Computed expression cluster key evaluates onto native `range_shuffle` (`VariableRowConverter`).
 statement ok
-CREATE TABLE t_virt_key (
+CREATE TABLE t_expr_key (
     a INT NOT NULL,
-    v BIGINT AS (a * 10) VIRTUAL,
     b STRING NOT NULL
-) CLUSTER BY (v) ROW_PER_BLOCK = 50
+) ROW_PER_BLOCK = 50
 
 statement ok
-INSERT INTO t_virt_key (a, b) SELECT (number * 7) % 50, to_string(number) FROM numbers_local(50)
+INSERT INTO t_expr_key SELECT (number * 7) % 50, to_string(number) FROM numbers_local(50)
 
 statement ok
-INSERT INTO t_virt_key (a, b) SELECT (number * 7 + 1) % 50, to_string(number) FROM numbers_local(50)
+INSERT INTO t_expr_key SELECT (number * 7 + 1) % 50, to_string(number) FROM numbers_local(50)
+
+statement ok
+ALTER TABLE t_expr_key CLUSTER BY (a * 10)
 
 query T
-EXPLAIN ALTER TABLE t_virt_key RECLUSTER FINAL
+EXPLAIN ALTER TABLE t_expr_key RECLUSTER FINAL
 ----
 CommitSink
 └── ReclusterRangeSink
-    ├── table: db_explain_recluster.t_virt_key, cluster_key: (v), target_level: 1
+    ├── table: db_explain_recluster.t_expr_key, cluster_key: (a * 10), target_level: 1
     ├── mode: range_shuffle
     ├── execution: local (nodes: 1)
     ├── input_blocks: 2 (phase_a: 2, tight_bypass: 0), rows: 100, commit: [removed_segments: 2, retained_blocks: 0]

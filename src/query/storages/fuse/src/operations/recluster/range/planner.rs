@@ -641,16 +641,14 @@ fn vkr_node_peak_mem(
         .map(|&i| blocks[i].meta.row_count as usize)
         .fold(0usize, usize::saturating_add);
     let slice_rows = total_rows.div_ceil(k);
-    // `RowMapping::build_with_removed` allocates `(dest_ord, dest_row)` (`8 B/row`) across all
-    // source rows in `node_idxs`, while output `plan.lineage` (`8 B`) + output index `SourceRows`
-    // (`12 B`) scale with `slice_rows` (`1 / k`).
-    let full_source_map_per_row = costs.index_lineage_per_row.min(8);
-    let slice_index_per_row = costs
-        .index_lineage_per_row
-        .saturating_sub(full_source_map_per_row);
+    // `LineageMerge::visit_type` and (sequentially) `RowMapping::build_with_removed` each allocate
+    // `8 B/row` across all source rows in `node_idxs`, while output `plan.lineage` (`8 B`) +
+    // output index `SourceRows` (`12 B`) scale with `slice_rows` (`1 / k`).
+    let slice_lineage_per_row =
+        8usize.saturating_add(costs.index_lineage_per_row.saturating_sub(8));
     let lineage_bytes = total_rows
-        .saturating_mul(full_source_map_per_row)
-        .saturating_add(slice_rows.saturating_mul(8usize.saturating_add(slice_index_per_row)));
+        .saturating_mul(8)
+        .saturating_add(slice_rows.saturating_mul(slice_lineage_per_row));
     let key_bytes = node_idxs.len().saturating_mul(costs.avg_key);
     let active_runs = max_overlap_depth(node_idxs, blocks)
         .saturating_add(window_outputs.saturating_mul(2))
@@ -1461,15 +1459,18 @@ fn pick_best_wave_group(
     cross_level_fits: impl Fn(&[usize]) -> bool,
 ) -> Option<SelectedWaveGroup> {
     let props = &scanner.properties;
-    // Priority tuple: `(is_unordered, is_hotspot_overlap, is_cross_level, depth_or_count, bytes)`
+    // Priority tuple: `(is_small_compaction, is_unordered, is_cross_level, depth_or_count, bytes)`
     type WavePriority = (bool, bool, bool, usize, usize);
     let mut best: Option<(WavePriority, SelectedWaveGroup)> = None;
     let is_unord = |idxs: &[usize]| {
         idxs.iter()
             .any(|&i| matches!(blocks[i].stats, ReclusterBlockStats::Normalized(_)))
     };
+    let has_small_compaction = groups
+        .iter()
+        .any(|((group, _), idxs)| scanner.merges_small_blocks(*group, idxs, blocks));
 
-    if props.mode == ReclusterMode::Aggressive {
+    if props.mode == ReclusterMode::Aggressive && !has_small_compaction {
         let mut by_part: BTreeMap<_, (usize, Vec<usize>)> = BTreeMap::new();
         for ((_, part), idxs) in &groups {
             let e = by_part.entry(*part).or_insert_with(|| (0, Vec::new()));
@@ -1497,7 +1498,7 @@ fn pick_best_wave_group(
                 .map(|&i| blocks[i].index.segment_idx)
                 .collect::<HashSet<_>>()
                 .len();
-            let prio = (false, true, true, peak, tot_u);
+            let prio = (false, false, true, peak, tot_u);
             if (budgets.fits(tot_u, tot_c, true) || cross_level_fits(&cands))
                 && segs <= MAX_SEGMENT_LOCATIONS_PER_CLAIM
                 && !only_moves_boundaries(&cands, blocks, &props.block_thresholds)
@@ -1518,14 +1519,15 @@ fn pick_best_wave_group(
         if idxs.is_empty() {
             continue;
         }
-        // 1. Sub-threshold physical small-block compaction (ranked below genuine key-overlap hotspots).
+        // 1. Sub-threshold physical small-block compaction takes precedence over overlap depth
+        //    gates so fragmented layouts converge before cross-level or overlap merges.
         if scanner.merges_small_blocks(group, &idxs, blocks) {
             let bytes: usize = idxs
                 .iter()
                 .map(|&i| blocks[i].meta.block_size as usize)
                 .sum();
             let unord = is_unord(&idxs);
-            let prio = (unord, false, false, idxs.len(), bytes);
+            let prio = (true, unord, false, idxs.len(), bytes);
             if best.as_ref().is_none_or(|(bp, _)| prio > *bp) {
                 best = Some((prio, SelectedWaveGroup {
                     group_opt: Some(group),
@@ -1552,7 +1554,7 @@ fn pick_best_wave_group(
                     .iter()
                     .map(|&i| blocks[i].meta.block_size as usize)
                     .sum();
-                let prio = (true, false, false, unord_idxs.len(), bytes);
+                let prio = (false, true, false, unord_idxs.len(), bytes);
                 if best.as_ref().is_none_or(|(bp, _)| prio > *bp) {
                     best = Some((prio, SelectedWaveGroup {
                         group_opt: Some(group),
@@ -1573,7 +1575,7 @@ fn pick_best_wave_group(
                     .iter()
                     .map(|&i| blocks[i].meta.block_size as usize)
                     .sum();
-                let prio = (false, true, false, peak, bytes);
+                let prio = (false, false, false, peak, bytes);
                 if best.as_ref().is_none_or(|(bp, _)| prio > *bp) {
                     best = Some((prio, SelectedWaveGroup {
                         group_opt: Some(group),
@@ -1595,7 +1597,7 @@ fn pick_best_wave_group(
                 .iter()
                 .map(|&i| blocks[i].meta.block_size as usize)
                 .sum();
-            let prio = (false, true, false, peak, bytes);
+            let prio = (false, false, false, peak, bytes);
             if best.as_ref().is_none_or(|(bp, _)| prio > *bp) {
                 best = Some((prio, SelectedWaveGroup {
                     group_opt: Some(group),
@@ -2189,7 +2191,23 @@ pub async fn plan_range_round(
                                 splits,
                                 wave_nodes,
                             ) {
-                                return Ok(Some((l_sel, vkr_slices)));
+                                let eff_k =
+                                    vkr_slices.iter().filter(|(v, _, _)| !v.is_empty()).count();
+                                if eff_k >= 2
+                                    && (eff_k >= k
+                                        || vkr_slices.iter().all(|(idxs, _, _)| {
+                                            vkr_node_peak_mem(
+                                                idxs,
+                                                blocks_ref,
+                                                costs,
+                                                eff_k,
+                                                lineage_window_outputs,
+                                                lineage_win_mem,
+                                            ) <= lineage_mem_budget
+                                        }))
+                                {
+                                    return Ok(Some((l_sel, vkr_slices)));
+                                }
                             }
                         }
                         Ok(None)
