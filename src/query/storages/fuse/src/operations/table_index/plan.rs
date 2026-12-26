@@ -115,19 +115,16 @@ pub fn build_index_specs(
 
 /// Plans table-index refresh work from one snapshot.
 ///
-/// `segment_locs == Some([])` is deliberately a no-op (not a full-table refresh).
+/// An explicit empty set is a no-op, not a full-table refresh.
 /// `limit == Some(0)` returns `Ok(None)` without reading any segment metadata.
 pub async fn plan_refresh_table_index(
     table: &FuseTable,
     ctx: Arc<dyn TableContext>,
     index_names: &[String],
-    segment_locs: Option<Vec<Location>>,
+    segment_locs: Option<&HashSet<Location>>,
     limit: Option<u64>,
 ) -> Result<Option<PlannedTableIndexRefresh>> {
-    if index_names.is_empty()
-        || segment_locs.as_ref().is_some_and(Vec::is_empty)
-        || limit == Some(0)
-    {
+    if index_names.is_empty() || segment_locs.is_some_and(HashSet::is_empty) || limit == Some(0) {
         return Ok(None);
     }
 
@@ -138,14 +135,12 @@ pub async fn plan_refresh_table_index(
         return Ok(None);
     };
 
-    let targets = segment_locs.map(|locs| locs.into_iter().collect::<HashSet<_>>());
-    let candidate_segments: Vec<(usize, Location)> = snapshot
+    let candidate_segments = snapshot
         .segments
         .iter()
         .enumerate()
-        .filter(|(_, loc)| targets.as_ref().is_none_or(|set| set.contains(*loc)))
-        .map(|(idx, loc)| (idx, loc.clone()))
-        .collect();
+        .filter(|(_, loc)| segment_locs.is_none_or(|set| set.contains(*loc)))
+        .collect::<Vec<_>>();
     if candidate_segments.is_empty() {
         return Ok(None);
     }

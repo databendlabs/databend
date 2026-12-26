@@ -114,14 +114,7 @@ async fn apply_snapshot_pruning(
     )?;
     prune_pipeline.set_max_threads(1);
 
-    let settings = ExecutorSettings {
-        query_id: Arc::new("".to_string()),
-        max_execute_time_in_seconds: Default::default(),
-
-        max_threads: 8,
-        executor_node_id: "".to_string(),
-        perf_event_groups: vec![],
-    };
+    let settings = ExecutorSettings::new("", 8);
     let executor = QueryPipelineExecutor::create(prune_pipeline, settings)?;
 
     executor.execute()?;

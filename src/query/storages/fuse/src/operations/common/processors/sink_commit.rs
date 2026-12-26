@@ -27,7 +27,6 @@ use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::schema::TableInfo;
@@ -134,6 +133,7 @@ pub struct CommitSink<F: SnapshotGenerator> {
     statistics_hll: BlockHLL,
     insert_top_n: BlockTopN,
     statistics_rows: u64,
+    logical_written_bytes: Option<u64>,
     enable_auto_analyze: bool,
 
     change_tracking: bool,
@@ -201,6 +201,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
             statistics_hll: HashMap::new(),
             insert_top_n: HashMap::new(),
             statistics_rows: 0,
+            logical_written_bytes: None,
             start_time: Instant::now(),
             enable_auto_analyze,
             prev_snapshot_id,
@@ -290,28 +291,20 @@ where F: SnapshotGenerator + Send + Sync + 'static
             self.ctx.set_status_info("begin commit");
         }
 
-        let input_meta = self
-            .input
-            .pull_data()
-            .unwrap()?
-            .get_meta()
-            .cloned()
-            .ok_or_else(|| ErrorCode::Internal("No block meta. It's a bug"))?;
-
+        let block = self.input.pull_data().unwrap()?;
         self.input.finish();
-
-        let meta = CommitMeta::downcast_from(input_meta)
-            .ok_or_else(|| ErrorCode::Internal("No commit meta. It's a bug"))?;
 
         let CommitMeta {
             conflict_resolve_context,
             new_segment_locs,
             logical_updated_rows,
             logical_deleted_rows,
+            logical_written_bytes,
             hll,
             top_n,
             ..
-        } = meta;
+        } = CommitMeta::try_from(block)?;
+        self.logical_written_bytes = logical_written_bytes;
 
         let has_new_segments = !new_segment_locs.is_empty();
         let statistics_rows = conflict_resolve_context.logical_insert_rows(logical_deleted_rows)
@@ -996,6 +989,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                             (tbl, stream_descriptions)
                         };
                         info!(
+                            logical_written_bytes :? = self.logical_written_bytes;
                             "Mutation committed successfully, targets: {:?}",
                             target_descriptions
                         );

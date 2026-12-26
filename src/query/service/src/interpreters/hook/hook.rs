@@ -197,7 +197,7 @@ impl HookOperator {
                     },
                     table,
                     table_id,
-                    written_segments: ctx.written_segment_locations().list().into_iter().collect(),
+                    written_segments: ctx.written_segment_locations().snapshot(),
                     enable_auto_analyze: ctx.get_enable_auto_analyze(),
                 };
                 ctx.txn_mgr()

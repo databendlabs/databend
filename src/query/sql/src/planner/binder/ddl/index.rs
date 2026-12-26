@@ -321,7 +321,6 @@ impl Binder {
             database,
             table,
             index_name: self.normalize_object_identifier(&stmt.index_name),
-            segment_locs: None,
             limit: stmt.limit,
         })))
     }

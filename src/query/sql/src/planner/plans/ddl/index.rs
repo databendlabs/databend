@@ -28,7 +28,6 @@ use databend_common_meta_app::principal::StageInfo;
 use databend_common_meta_app::schema::CreateOption;
 use databend_common_storage::init_stage_operator;
 use databend_meta_client::types::MetaId;
-use databend_storages_common_table_meta::meta::Location;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateTableIndexPlan {
@@ -103,7 +102,6 @@ pub struct RefreshTableIndexPlan {
     pub database: String,
     pub table: String,
     pub index_name: String,
-    pub segment_locs: Option<Vec<Location>>,
     pub limit: Option<u64>,
 }
 

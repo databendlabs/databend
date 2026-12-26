@@ -41,14 +41,7 @@ use tokio::sync::mpsc::channel;
 async fn test_always_call_on_finished() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
 
-    let settings = ExecutorSettings {
-        query_id: Arc::new("".to_string()),
-        max_execute_time_in_seconds: Default::default(),
-
-        max_threads: 8,
-        executor_node_id: "".to_string(),
-        perf_event_groups: vec![],
-    };
+    let settings = ExecutorSettings::new("", 8);
 
     {
         let (called_finished, pipeline) = create_pipeline();

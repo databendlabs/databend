@@ -17,8 +17,9 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
-use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::ReclusterParts;
@@ -48,7 +49,6 @@ use fastrace::Span;
 use fastrace::func_path;
 use fastrace::future::FutureExt;
 use log::debug;
-use log::info;
 use opendal::Operator;
 use tokio::sync::Semaphore;
 
@@ -73,6 +73,7 @@ use crate::operations::recluster::ReclusterBlockStats;
 use crate::operations::recluster::ReclusterGroup;
 use crate::operations::recluster::ReclusterMode;
 use crate::operations::recluster::ReclusterProperties;
+use crate::operations::recluster::ReclusterRoundBudget;
 use crate::operations::recluster::ReclusterStrategy;
 use crate::operations::recluster::ReclusterTaskBudget;
 use crate::operations::recluster::ReclusterTaskCandidate;
@@ -235,6 +236,24 @@ pub struct ReclusterCandidateWindow {
 }
 
 impl ReclusterCandidateWindow {
+    /// A carried joint winner must still fit as a whole before its segments
+    /// may be excluded from probing under a different round budget.
+    pub(crate) fn fits_budget(
+        &self,
+        batch: Option<ReclusterTaskBudget>,
+        nodes: usize,
+        input_bytes: usize,
+    ) -> bool {
+        let mut tasks = self.tasks.iter().filter(|task| !task.is_repack_only());
+        if let Some(batch) = batch {
+            return batch
+                .assign(tasks.map(|task| (task.score.selected_total_bytes, task.kind)))
+                .is_some();
+        }
+        (!self.atomic_tasks || self.tasks.len() <= nodes)
+            && tasks.all(|task| task.score.selected_total_bytes <= input_bytes)
+    }
+
     /// Number of task candidates in this window.
     pub fn task_count(&self) -> usize {
         self.tasks.len()
@@ -271,7 +290,7 @@ impl ReclusterCandidateWindow {
 /// Carry-over state reused across rounds of one `RECLUSTER FINAL` statement.
 #[derive(Clone, Default)]
 pub struct ReclusterFinalCarry {
-    // State reused across rounds of one RECLUSTER FINAL statement.
+    // State reused across rounds of one recluster job.
     pub(crate) pending: Vec<ReclusterCandidateWindow>,
     // Next scan-range start in the latest snapshot. A successful task resets this to the current
     // range start so the next round can continue reclustering replacement segments.
@@ -290,7 +309,7 @@ pub struct ReclusterFinalCarry {
     pub(crate) index_merge_disabled: bool,
     // Cached candidates must match this cluster key.
     pub(crate) cluster_key_id: u32,
-    // Reuse block-meta decode workers across rounds of one FINAL statement.
+    // Reuse block-meta decode workers across rounds of one recluster job.
     pub(crate) decode_runtime: Option<Arc<Runtime>>,
     // The full pass of a vector RECLUSTER FINAL (see `vector_final_plan`): the blocks
     // present when it starts, rewritten once together regardless of level, so new
@@ -384,42 +403,7 @@ pub struct ReclusterMutator {
     /// Completes the summaries of the removed segments from their blocks.
     pub(super) column_defaults: Arc<ColumnDefaults>,
     ttl: Option<Arc<TtlDrop>>,
-}
-
-/// Caps the selected block bytes of one recluster task.
-///
-/// Takes the tighter of the node-global (`GLOBAL_MEM_STAT`) and query-local
-/// remaining-memory views; logs when pressure shrinks the task below the
-/// nominal `recluster_block_size`.
-pub(super) fn recluster_memory_threshold(ctx: &dyn TableContext) -> Result<usize> {
-    let settings = ctx.get_settings();
-    let recluster_block_size = settings.get_recluster_block_size()? as usize;
-    let max_memory_usage = settings.get_max_memory_usage()? as usize;
-    // `max_memory_usage == 0` means memory usage is unlimited.
-    if max_memory_usage == 0 {
-        return Ok(recluster_block_size);
-    }
-    let global_memory_usage = GLOBAL_MEM_STAT.get_memory_usage();
-    let query_memory_usage = ctx.get_max_node_memory_usage();
-    // The tighter view wins: the larger of the two per-node usages.
-    let memory_usage = global_memory_usage.max(query_memory_usage);
-    let memory_budget = max_memory_usage.saturating_sub(memory_usage) * 30 / 100;
-    if memory_budget == 0 {
-        return Err(ErrorCode::MemoryExceedsLimit(format!(
-            "Not enough memory for recluster: max_memory_usage = {}, global_used = {}, query_used = {}.",
-            max_memory_usage, global_memory_usage, query_memory_usage
-        )));
-    }
-    // Actual block sizes are checked during task selection.
-    let memory_threshold = recluster_block_size.min(memory_budget);
-    // Log only when pressure actually shrinks the task.
-    if memory_threshold < recluster_block_size {
-        info!(
-            "recluster: memory pressure shrinks task threshold: max_memory_usage = {}, global_used = {}, query_used = {}, threshold = {}.",
-            max_memory_usage, global_memory_usage, query_memory_usage, memory_threshold
-        );
-    }
-    Ok(memory_threshold)
+    over_budget: Arc<AtomicBool>,
 }
 
 impl ReclusterMutator {
@@ -429,6 +413,7 @@ impl ReclusterMutator {
         ctx: Arc<dyn TableContext>,
         snapshot: &TableSnapshot,
         mode: ReclusterMode,
+        budget: ReclusterRoundBudget,
     ) -> Result<Self> {
         let schema = table.schema_with_stream();
         let cluster_key_info = table
@@ -459,12 +444,8 @@ impl ReclusterMutator {
             _ => DEFAULT_RECLUSTER_DEPTH,
         } as f64;
 
-        let memory_threshold = recluster_memory_threshold(ctx.as_ref())?;
-        let mut max_tasks = 1;
-        let cluster = ctx.get_cluster();
-        if !cluster.is_empty() {
-            max_tasks = cluster.nodes.len();
-        }
+        let memory_threshold = budget.input_limit()?;
+        let max_tasks = budget.nodes;
 
         let Some(cluster_keys) = table.resolve_cluster_keys() else {
             return Err(ErrorCode::Internal(
@@ -511,6 +492,7 @@ impl ReclusterMutator {
             virtual_column_layout_policy: table.virtual_column_layout_policy(),
             column_defaults,
             ttl: None,
+            over_budget: Default::default(),
         })
     }
 
@@ -667,6 +649,26 @@ impl ReclusterMutator {
             virtual_column_layout_policy: Default::default(),
             column_defaults: Default::default(),
             ttl: None,
+            over_budget: Default::default(),
+        }
+    }
+
+    /// Report a blocked scan only after all probes finish without useful work.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.over_budget.load(Ordering::Relaxed)
+    }
+
+    /// Other windows in this range may still produce an executable plan.
+    fn defer_over_budget(
+        &self,
+        result: Result<Vec<ReclusterTaskCandidate>>,
+    ) -> Result<Vec<ReclusterTaskCandidate>> {
+        match result {
+            Err(error) if error.code() == ErrorCode::NO_RESOURCES_AVAILABLE => {
+                self.over_budget.store(true, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+            result => result,
         }
     }
 
@@ -877,7 +879,7 @@ impl ReclusterMutator {
         }) {
             return Ok(None);
         }
-        Self::plan_linear_tasks(
+        self.defer_over_budget(Self::plan_linear_tasks(
             &self.properties,
             blocks,
             groups
@@ -885,7 +887,7 @@ impl ReclusterMutator {
                 .map(|((group, _), indices)| (group, indices)),
             self.task_budget,
             task_limit,
-        )
+        ))
         .map(Some)
     }
 
@@ -1035,6 +1037,30 @@ impl ReclusterMutator {
         }
         if let Some(&(group_idx, peak, height, _)) = selected_peaks.first() {
             focus_runs.push(make_tasks(group_idx, peak, height, true, false, run_limit));
+        }
+        // An empty pack is not by itself evidence that the budget blocked work.
+        // Check the bounded set of peaks for a useful run, without constructing
+        // an alternative plan or treating a boundary-only rewrite as progress.
+        if spread.is_empty() && focus_runs.iter().all(Vec::is_empty) {
+            for &(group_idx, peak, _, _) in selected_peaks {
+                let (_, indices, scan) = &groups[group_idx];
+                for (selected, bytes) in
+                    scan.peak_packs(peak, false, true, 1, indices, blocks, usize::MAX)
+                {
+                    if bytes > properties.memory_threshold
+                        && !stats.only_moves_boundaries(
+                            &selected,
+                            bytes,
+                            &properties.block_thresholds,
+                        )
+                        && stats.gain(std::iter::once(selected.as_slice()), properties)? > 0
+                    {
+                        return Err(ErrorCode::NoResourcesAvailable(
+                            "Linear Recluster candidate exceeds the input budget",
+                        ));
+                    }
+                }
+            }
         }
         if task_budget.is_some() {
             for tasks in &focus_runs {
@@ -1238,12 +1264,23 @@ impl ReclusterMutator {
                 break;
             }
             let remaining_task_limit = task_limit - tasks.len();
-            let candidates = self.build_recluster_task_candidates_for_indices(
+            let mut candidates = self.build_recluster_task_candidates_for_indices(
                 group,
                 indices,
                 blocks,
                 remaining_task_limit,
             )?;
+            // Some strategies (Hilbert) treat the input limit as soft and
+            // keep at least a pair. A shared budget cannot admit such a pair.
+            if self.max_tasks > 1 && !self.strategy.supports_ordered_merge() {
+                candidates.retain(|task| {
+                    let fits = task.score.selected_total_bytes <= self.properties.memory_threshold;
+                    if !fits {
+                        self.over_budget.store(true, Ordering::Relaxed);
+                    }
+                    fits
+                });
+            }
 
             // Defer and backfill each scalar group's joint winner intact.
             // Non-linear strategy candidates remain independent.
@@ -1639,8 +1676,13 @@ impl ReclusterMutator {
         if block_count < 2 && !full_pass {
             return Ok(Vec::new());
         }
-        self.strategy
-            .fetch_task_candidates(&self.properties, group, &indices, blocks, task_limit)
+        self.defer_over_budget(self.strategy.fetch_task_candidates(
+            &self.properties,
+            group,
+            &indices,
+            blocks,
+            task_limit,
+        ))
     }
 
     /// Pack unordered blocks into byte-bounded tasks within one candidate group.
@@ -1654,7 +1696,11 @@ impl ReclusterMutator {
     ) -> Vec<(Vec<usize>, usize)> {
         let block_bytes = |idx: usize| blocks[idx].meta.block_size as usize;
         let memory = self.properties.memory_threshold;
+        let unfiltered = indices.len();
         indices.retain(|&idx| block_bytes(idx) <= memory);
+        if indices.len() < unfiltered {
+            self.over_budget.store(true, Ordering::Relaxed);
+        }
         indices.sort_by_key(|&idx| std::cmp::Reverse(block_bytes(idx)));
         let mut pending = indices.into_iter();
         let mut bins = pending

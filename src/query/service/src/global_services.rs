@@ -56,6 +56,7 @@ use crate::ee_features::DummyResourcesManagement;
 use crate::history_tables::GlobalHistoryLog;
 use crate::interpreters::TableHookScheduler;
 use crate::locks::CoordinationManager;
+use crate::pipelines::executor::MaintenanceWorkerPool;
 use crate::pipelines::executor::QueryWorkerPool;
 use crate::servers::flight::v1::exchange::DataExchangeManager;
 use crate::servers::http::v1::ClientSessionManager;
@@ -230,6 +231,10 @@ impl GlobalServices {
         // Bound only the idle reserve, not the width or number of concurrent queries.
         GlobalInstance::set(QueryWorkerPool::new(
             num_cpus::get() * 4,
+            std::time::Duration::from_secs(10),
+        ));
+        GlobalInstance::set(MaintenanceWorkerPool::new(
+            num_cpus::get(),
             std::time::Duration::from_secs(10),
         ));
         // Queries prune on a global runtime, so they do not spawn and join pruning threads.

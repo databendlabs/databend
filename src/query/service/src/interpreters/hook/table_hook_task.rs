@@ -116,7 +116,7 @@ impl TableHookTask {
                 )
             });
         }
-        self.execute_refresh().await;
+        self.execute_refresh(is_async).await;
         if let Some(guard) = self.lock_guard.take() {
             drop(guard.try_take());
         }
@@ -150,7 +150,7 @@ impl SchedulerTask for TableHookTask {
         other
             .ctx
             .written_segment_locations()
-            .extend(self.ctx.written_segment_locations().list());
+            .extend(self.ctx.written_segment_locations().snapshot());
 
         let compaction_num_block_hint = self
             .ctx

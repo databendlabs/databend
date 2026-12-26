@@ -82,6 +82,8 @@ use crate::servers::flight::FlightClient;
 use crate::servers::flight::FlightOperation;
 use crate::servers::flight::add_flight_error_context;
 use crate::servers::flight::keep_alive::build_keep_alive_config;
+use crate::servers::flight::v1::actions::NODE_CAPACITY;
+use crate::servers::flight::v1::actions::NodeCapacity;
 
 pub struct ClusterDiscovery {
     local_id: String,
@@ -115,6 +117,10 @@ pub trait ClusterHelper {
         message: HashMap<String, T>,
         flight_params: FlightParams,
     ) -> Result<HashMap<String, Res>>;
+
+    /// Ask every peer what it could take now, one second per peer. Peers that fail or
+    /// miss the bound are absent; the caller decides what an unknown peer means.
+    async fn probe_capacities(&self) -> HashMap<String, NodeCapacity>;
 }
 
 #[async_trait::async_trait]
@@ -263,6 +269,41 @@ impl ClusterHelper for Cluster {
         }
 
         Ok(response)
+    }
+
+    async fn probe_capacities(&self) -> HashMap<String, NodeCapacity> {
+        let config = GlobalConfig::instance();
+        let probes = self
+            .nodes
+            .iter()
+            .filter(|node| node.id != self.local_id)
+            .cloned()
+            .map(|node| {
+                let config = config.clone();
+                async move {
+                    let probe = async {
+                        let mut client = create_client(
+                            &config,
+                            &node.id,
+                            &node.flight_address,
+                            FlightKeepAliveParams::default(),
+                        )
+                        .await?;
+                        client
+                            .do_action::<_, NodeCapacity>(NODE_CAPACITY, node.secret.clone(), (), 1)
+                            .await
+                    };
+                    match tokio::time::timeout(Duration::from_secs(1), probe).await {
+                        Ok(Ok(capacity)) => Some((node.id.clone(), capacity)),
+                        _ => None,
+                    }
+                }
+            });
+        futures::future::join_all(probes)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
