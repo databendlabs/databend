@@ -33,7 +33,9 @@ use crate::servers::flight::v1::packets::DataflowDiagramBuilder;
 use crate::servers::flight::v1::packets::QueryEnv;
 use crate::servers::flight::v1::packets::QueryFragment;
 use crate::servers::flight::v1::packets::QueryFragments;
+use crate::servers::flight::v1::packets::SessionRoles;
 use crate::sessions::QueryContext;
+use crate::sessions::SessionPrivilegeManager;
 use crate::sessions::TableContextAuthorization;
 use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextCluster;
@@ -193,7 +195,8 @@ impl QueryFragmentsActions {
     }
 
     pub fn get_query_env(&self) -> Result<QueryEnv> {
-        let workload_group = self.ctx.get_current_session().get_current_workload_group();
+        let session = self.ctx.get_current_session();
+        let workload_group = session.get_current_workload_group();
         let mut builder = DataflowDiagramBuilder::create(self.ctx.get_cluster().nodes.clone());
 
         self.fragments_connections(&mut builder)?;
@@ -217,6 +220,11 @@ impl QueryFragmentsActions {
             user: self.ctx.get_current_user()?,
             audit_role_name: self.ctx.audit_role_name(),
             cache_policy: self.ctx.cache_policy(),
+            session_roles: Some(SessionRoles {
+                current_role: session.get_current_role().map(|role| role.name),
+                auth_role: session.privilege_mgr().get_auth_role(),
+                secondary_roles: session.get_secondary_roles(),
+            }),
         })
     }
 
