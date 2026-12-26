@@ -19,9 +19,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use databend_meta_client::ClientHandle;
-use databend_meta_client::runtime_api::SpawnApi;
 use databend_meta_runtime::DatabendRuntime;
-use futures::FutureExt;
 use log::info;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -44,6 +42,9 @@ pub struct Semaphore {
     ///
     /// Such as `foo`, not `foo/`
     prefix: String,
+
+    /// The capacity of the semaphore: how many permits it admits at once, as this client counts.
+    capacity: u64,
 
     /// The sequence number generation policy for permit ordering.
     ///
@@ -151,7 +152,8 @@ impl Semaphore {
     /// * `capacity` - The capacity of the semaphore.
     /// * `permit_ttl` - The time-to-live duration for permit entries.
     ///
-    /// This method spawns a background task to subscribe to the meta-service key value change events.
+    /// This method spawns a background task to subscribe to the meta-service key value change events,
+    /// and returns once meta-service has registered the watch, or the task failed to create it.
     /// The task will be notified to quit when this instance is dropped.
     pub async fn new(
         meta_client: Arc<ClientHandle<DatabendRuntime>>,
@@ -173,6 +175,7 @@ impl Semaphore {
                 generator_key: Self::seq_generator_key_for(&prefix),
             },
             prefix,
+            capacity,
             meta_client,
             permit_ttl,
             subscriber_task_handle: None,
@@ -272,6 +275,7 @@ impl Semaphore {
             lease,
             seq_policy: self.seq_policy(),
             meta_client: self.meta_client.clone(),
+            capacity: self.capacity,
             subscriber_cancel_tx: self.subscriber_cancel_tx,
             permit_event_rx: self.sem_event_rx.take().unwrap(),
             stat,
@@ -291,29 +295,34 @@ impl Semaphore {
     ///
     /// The subscriber watches a specific key range determined by the semaphore's prefix.
     /// When semaphore permit are created or deleted, appropriate events are generated.
+    ///
+    /// It returns once meta-service has registered the watch, so that a permit entry inserted
+    /// later reaches the subscriber as an event, and so does every later change of it. If the
+    /// subscriber fails to create the watch, the [`Acquirer`] watches again.
     async fn spawn_meta_event_subscriber(
         &mut self,
         tx: mpsc::Sender<Result<PermitEvent, ConnectionClosed>>,
         capacity: u64,
         cancel_rx: oneshot::Receiver<()>,
     ) {
-        let (left, right) = self.queue_key_range();
-
         let watcher_name = format!("{}-watcher", self);
-        let subscriber = MetaEventSubscriber {
-            left,
-            right,
-            meta_client: self.meta_client.clone(),
-            permit_ttl: self.permit_ttl,
-            processor: Processor::new(capacity, tx).with_watcher_name(&watcher_name),
-            watcher_name,
-        };
+        let processor = Processor::new(capacity, tx).with_watcher_name(&watcher_name);
 
-        let task_name = self.to_string();
-        let fu = subscriber.subscribe_kv_changes(cancel_rx.map(|_| ()));
+        let (registered_tx, registered_rx) = oneshot::channel::<()>();
 
-        let handle = DatabendRuntime::spawn(fu, Some(task_name));
+        let handle = MetaEventSubscriber::spawn(
+            self.meta_client.clone(),
+            self.queue_key_range(),
+            self.permit_ttl,
+            processor,
+            Some(registered_tx),
+            cancel_rx,
+            self.to_string(),
+        );
         self.subscriber_task_handle = Some(handle);
+
+        // An error means that the subscriber quit before the watch was registered.
+        registered_rx.await.ok();
     }
 
     fn seq_policy(&self) -> SeqPolicy {
@@ -336,7 +345,12 @@ impl Semaphore {
     /// Since `'0'` is the next char of `'/'`.
     /// `[prefix + "/queue/", prefix + "/queue0")` is the range of the semaphore ids.
     fn queue_key_range(&self) -> (String, String) {
-        let p = format!("{}/queue", self.prefix);
+        Self::queue_key_range_for(&self.prefix)
+    }
+
+    /// [`Self::queue_key_range`] of the semaphore `prefix`.
+    pub(crate) fn queue_key_range_for(prefix: &str) -> (String, String) {
+        let p = format!("{}/queue", prefix);
         let left = p.clone() + "/";
         let right = p + "0";
 

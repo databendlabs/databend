@@ -24,7 +24,10 @@ use databend_meta_client::errors::CreationError;
 use databend_meta_client::runtime_api::RuntimeApi;
 use databend_meta_client::runtime_api::SpawnApi;
 use databend_meta_client::types::UpsertKV;
+use databend_meta_plugin_semaphore::PermitKey;
 use databend_meta_plugin_semaphore::Semaphore;
+use databend_meta_plugin_semaphore::acquirer::Permit;
+use databend_meta_plugin_semaphore::errors::AcquireError;
 use databend_meta_runtime::DatabendRuntime;
 use databend_meta_test_harness::meta_service_test_harness;
 use databend_meta_test_harness::start_metasrv_cluster;
@@ -639,20 +642,22 @@ async fn test_time_based_pause_streaming() -> anyhow::Result<()> {
 
     let res = rx.await;
     info!("permit2: {:?}", res);
-    // Re-connect in side subscriber is dangerous, it may miss some event and never acquire a
-    // permit.
+    // The watch of permit2 times out during the pause, so permit2 watches again: its new
+    // subscriber builds the queue from a new initial flush, and permit2 is acquired once permit1
+    // is released.
     assert!(
-        res.unwrap().unwrap().is_err(),
-        "permit2 can not be acquired"
+        res.unwrap().unwrap().is_ok(),
+        "permit2 is acquired after the pause"
     );
 
     Ok(())
 }
 
-/// The acquirer should receive a connection closed error when the stream is closed
+/// A waiting acquirer keeps waiting while the server is stopped: it watches again until its
+/// caller gives up.
 #[test(harness = meta_service_test_harness::<DatabendRuntime, _, _>)]
 #[fastrace::trace]
-async fn test_time_based_connection_closed_error() -> anyhow::Result<()> {
+async fn test_time_based_waits_while_server_is_stopped() -> anyhow::Result<()> {
     let mut tcs = start_metasrv_cluster::<DatabendRuntime>(&[0]).await?;
 
     let mut tc = tcs.remove(0);
@@ -684,14 +689,159 @@ async fn test_time_based_connection_closed_error() -> anyhow::Result<()> {
     let mut srv = tc.grpc_srv.take().unwrap();
     srv.do_stop(None).await;
 
-    let res = rx.await;
+    let res = rx.await?;
     info!("permit2: {:?}", res);
-    println!("permit2: {:?}", res);
-    let err = res.unwrap().unwrap().unwrap_err();
     assert!(
-        err.to_string()
-            .contains("distributed-Semaphore connection closed")
+        res.is_err(),
+        "the acquirer should still wait when its caller gives up: {:?}",
+        res
     );
 
     Ok(())
+}
+
+/// A waiting acquirer keeps its entry, and so its place in the queue, when a leader change ends
+/// its watch: it watches the new leader, and is admitted before an acquirer that enqueued after it.
+#[test(harness = meta_service_test_harness::<DatabendRuntime, _, _>)]
+#[fastrace::trace]
+async fn test_waiting_acquirer_keeps_its_place_across_leader_change() -> anyhow::Result<()> {
+    let tcs = start_metasrv_cluster::<DatabendRuntime>(&[0, 1, 2]).await?;
+
+    let addresses = tcs
+        .iter()
+        .map(|tc| tc.config.grpc.api_address().unwrap())
+        .collect::<Vec<_>>();
+
+    let cli = make_grpc_client::<DatabendRuntime>(addresses)?;
+    let secs = |n| Duration::from_secs(n);
+    let at = |millis| Some(Duration::from_millis(millis));
+
+    let meta0 = tcs[0].grpc_srv.as_ref().unwrap().get_meta_handle();
+    assert_eq!(meta0.handle_get_leader().await?, Some(0));
+
+    let holder =
+        Semaphore::new_acquired_by_time(cli.clone(), "s", 1, "holder", at(1000), secs(10)).await?;
+
+    let first = spawn_acquire(cli.clone(), "s", "first", at(2000), secs(10));
+
+    // Let `first` enqueue, and watch the leader, node 0.
+    tokio::time::sleep(secs(1)).await;
+
+    // Node 0 ends every watch it serves once it stops leading, the watch of `first` included.
+    let transferred = meta0.handle_trigger_transfer_leader(2).await?;
+    assert!(transferred.is_ok(), "{:?}", transferred);
+
+    let mut leader = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        leader = meta0.handle_get_leader().await?;
+        if leader == Some(2) {
+            break;
+        }
+    }
+    assert_eq!(leader, Some(2));
+
+    let mut second = spawn_acquire(cli.clone(), "s", "second", at(3000), secs(10));
+
+    // Let `first` watch the new leader.
+    tokio::time::sleep(secs(2)).await;
+
+    drop(holder);
+
+    let first = timeout(secs(10), first).await??;
+    let _first = first?;
+
+    let second_res = timeout(Duration::from_millis(500), &mut second).await;
+    assert!(
+        second_res.is_err(),
+        "second should wait behind first: {:?}",
+        second_res
+    );
+
+    Ok(())
+}
+
+/// A waiting acquirer whose entry was removed while its watch received nothing fails with
+/// `EarlyRemoved`: no event reports the removal, but the initial flush of its next watch lacks
+/// the entry.
+#[test(harness = meta_service_test_harness::<DatabendRuntime, _, _>)]
+#[fastrace::trace]
+async fn test_waiting_acquirer_entry_removed_while_not_watched() -> anyhow::Result<()> {
+    let mut tcs = start_metasrv_cluster::<DatabendRuntime>(&[0]).await?;
+
+    let tc = tcs.remove(0);
+
+    let cli = make_grpc_client::<DatabendRuntime>(vec![tc.config.grpc.api_address().unwrap()])?;
+    let secs = |n| Duration::from_secs(n);
+    let at = |millis| Some(Duration::from_millis(millis));
+
+    let _holder =
+        Semaphore::new_acquired_by_time(cli.clone(), "s", 1, "holder", at(1000), secs(10)).await?;
+
+    // With a 1 s lease, the watch of `waiter` times out 1.5 s after the last event it receives.
+    let waiter = spawn_acquire(cli.clone(), "s", "waiter", at(2000), secs(1));
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // The server stops sending changes, so the watch of `waiter` misses the deletion of its entry.
+    let meta_node = tc
+        .grpc_srv
+        .as_ref()
+        .unwrap()
+        .meta_handle
+        .clone()
+        .unwrap()
+        .get_meta_node()
+        .await?;
+
+    let rc = meta_node.runtime_config();
+    rc.broadcast_state_machine_changes
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+
+    // The timestamp of `waiter`, 2000 ms, is its seq in microseconds.
+    let waiter_key = PermitKey::new("s", 2_000_000).format_key();
+    cli.upsert_kv(UpsertKV::delete(&waiter_key)).await?;
+
+    let res = timeout(secs(10), waiter).await??;
+
+    rc.broadcast_state_machine_changes
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    assert!(
+        matches!(res, Err(AcquireError::EarlyRemoved(_))),
+        "unexpected: {:?}",
+        res
+    );
+
+    Ok(())
+}
+
+/// Spawns an acquisition of a permit of the time-based semaphore `prefix`, of capacity 1, and
+/// returns the receiver of its result.
+fn spawn_acquire(
+    client: Arc<ClientHandle<DatabendRuntime>>,
+    prefix: &str,
+    id: &str,
+    timestamp: Option<Duration>,
+    lease: Duration,
+) -> oneshot::Receiver<Result<Permit, AcquireError>> {
+    let (tx, rx) = oneshot::channel();
+
+    let acquire = Semaphore::new_acquired_by_time(
+        client,
+        prefix.to_string(),
+        1,
+        id.to_string(),
+        timestamp,
+        lease,
+    );
+
+    DatabendRuntime::spawn(
+        async move {
+            tx.send(acquire.await).ok();
+        },
+        None,
+    );
+
+    rx
 }
