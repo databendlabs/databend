@@ -41,6 +41,7 @@ use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -692,25 +693,19 @@ pub async fn plan_unified_refresh(
         offset = end;
 
         // Load CompactSegmentInfo once per segment in parallel.
-        let mut loaded_segments = try_join_all(batch.iter().map(|(seg_idx, loc)| {
-            let (seg_cache, file_owner, segment_reader) = (
-                seg_cache.clone(),
-                file_owner.clone(),
-                segment_reader.clone(),
-            );
-            async move {
-                let seg = seg_cache
-                    .get_for_table(&file_owner, &segment_reader, loc)
-                    .await?;
-                let metas = seg.block_metas()?;
-                Ok::<_, ErrorCode>((*seg_idx, loc.clone(), seg, metas))
-            }
-        }))
-        .await?;
+        struct LoadedBatchSegment {
+            pos_in_batch: usize,
+            seg_idx: usize,
+            seg_loc: Location,
+            seg_info: Arc<CompactSegmentInfo>,
+            all_block_metas: Arc<Vec<Arc<BlockMeta>>>,
+            pruned_blocks: Option<Vec<(usize, Arc<BlockMeta>)>>,
+        }
 
-        // Optional WHERE predicate pruning across this segment batch.
-        let pruned_allowed: Option<HashSet<(usize, usize)>> = if let Some(pruner) = pruner.as_mut()
-        {
+        // Load and (when `WHERE` is present) prune segments in a single metadata pass:
+        // segment-level pruning rejects non-matching segments before decoding `BlockMeta`s,
+        // and surviving segments reuse their already-loaded `CompactSegmentInfo` + `BlockMeta`s.
+        let mut loaded_segments: Vec<LoadedBatchSegment> = if let Some(pruner) = pruner.as_mut() {
             let seg_locs = batch
                 .iter()
                 .map(|(segment_idx, loc)| SegmentLocation {
@@ -719,15 +714,58 @@ pub async fn plan_unified_refresh(
                     snapshot_loc: Some(snapshot_location.clone()),
                 })
                 .collect();
-            let surviving = pruner.read_pruning(seg_locs).await?;
-            Some(
-                surviving
-                    .into_iter()
-                    .map(|(idx, _)| (idx.segment_idx, idx.block_idx))
-                    .collect(),
-            )
+            let surviving = pruner.refresh_pruning(seg_locs, policy).await?;
+            surviving
+                .into_iter()
+                .map(|seg| {
+                    let seg_idx = seg.location.segment_idx;
+                    let pos_in_batch = batch
+                        .binary_search_by_key(&seg_idx, |(idx, _)| *idx)
+                        .unwrap_or(0);
+                    let pruned_blocks = seg
+                        .surviving_blocks
+                        .into_iter()
+                        .map(|(idx, bm)| (idx.block_idx, bm))
+                        .collect();
+                    LoadedBatchSegment {
+                        pos_in_batch,
+                        seg_idx,
+                        seg_loc: seg.location.location,
+                        seg_info: seg.segment_info,
+                        all_block_metas: seg.all_block_metas,
+                        pruned_blocks: Some(pruned_blocks),
+                    }
+                })
+                .collect()
         } else {
-            None
+            try_join_all(
+                batch
+                    .iter()
+                    .enumerate()
+                    .map(|(pos_in_batch, (seg_idx, loc))| {
+                        let (seg_cache, file_owner, segment_reader) = (
+                            seg_cache.clone(),
+                            file_owner.clone(),
+                            segment_reader.clone(),
+                        );
+                        async move {
+                            let seg_info = seg_cache
+                                .get_for_table(&file_owner, &segment_reader, loc)
+                                .await?;
+                            let all_block_metas =
+                                seg_cache.block_metas(&loc.0, || seg_info.block_metas())?;
+                            Ok::<_, ErrorCode>(LoadedBatchSegment {
+                                pos_in_batch,
+                                seg_idx: *seg_idx,
+                                seg_loc: loc.clone(),
+                                seg_info,
+                                all_block_metas,
+                                pruned_blocks: None,
+                            })
+                        }
+                    }),
+            )
+            .await?
         };
 
         // Flatten candidate blocks in deterministic `(segment_idx, block_idx)` order.
@@ -749,15 +787,20 @@ pub async fn plan_unified_refresh(
         let mut guaranteed = 0usize;
         let mut limit_stopped_at_seg: Option<usize> = None;
 
-        'scan_batch: for (seg_pos_in_batch, (seg_idx, _, _, block_metas)) in
-            loaded_segments.iter().enumerate()
-        {
-            for (block_idx, bm) in block_metas.iter().enumerate() {
-                if let Some(allowed) = &pruned_allowed
-                    && !allowed.contains(&(*seg_idx, block_idx))
-                {
-                    continue;
-                }
+        'scan_batch: for (seg_pos_in_batch, loaded) in loaded_segments.iter().enumerate() {
+            let seg_idx = loaded.seg_idx;
+            let mut block_iter_pruned;
+            let mut block_iter_all;
+            let blocks: &mut dyn Iterator<Item = (usize, &Arc<BlockMeta>)> =
+                if let Some(pruned) = &loaded.pruned_blocks {
+                    block_iter_pruned = pruned.iter().map(|(idx, bm)| (*idx, bm));
+                    &mut block_iter_pruned
+                } else {
+                    block_iter_all = loaded.all_block_metas.iter().enumerate();
+                    &mut block_iter_all
+                };
+
+            for (block_idx, bm) in blocks {
                 if let Some(target_blk) = blk_filter {
                     let hit = bm.location.0 == target_blk
                         || bm.data_files().iter().any(|f| f.location == target_blk);
@@ -847,7 +890,7 @@ pub async fn plan_unified_refresh(
                 cands.push(BlockCand {
                     seg_pos_in_batch,
                     index: BlockMetaIndex {
-                        segment_idx: *seg_idx,
+                        segment_idx: seg_idx,
                         block_idx,
                     },
                     bm: bm.clone(),
@@ -997,13 +1040,11 @@ pub async fn plan_unified_refresh(
         let mut accepted_segments = Vec::with_capacity(loaded_segments.len());
         let mut est_running_weight = planned_weighted_bytes;
         let mut hit_quantum_cap = false;
-        for (seg_pos, (seg_idx, seg_loc, seg_info, all_seg_bms)) in
-            loaded_segments.into_iter().enumerate()
-        {
+        for (seg_pos, loaded) in loaded_segments.into_iter().enumerate() {
             let seg_cands = std::mem::take(&mut cands_by_seg[seg_pos]);
             if seg_cands.is_empty() {
                 if pruner.is_none() && blk_filter.is_none() {
-                    newly_clean_segments.push(seg_loc);
+                    newly_clean_segments.push(loaded.seg_loc);
                 }
                 continue;
             }
@@ -1027,11 +1068,17 @@ pub async fn plan_unified_refresh(
             {
                 exhausted_snapshot = false;
                 hit_quantum_cap = true;
-                offset = batch_start + seg_pos;
+                offset = batch_start + loaded.pos_in_batch;
                 break;
             }
             est_running_weight = est_running_weight.saturating_add(seg_est_weight);
-            accepted_segments.push((seg_idx, seg_loc, seg_info, all_seg_bms, seg_cands));
+            accepted_segments.push((
+                loaded.seg_idx,
+                loaded.seg_loc,
+                loaded.seg_info,
+                loaded.all_block_metas,
+                seg_cands,
+            ));
         }
 
         // Plan VirtualColumn layouts concurrently across all accepted VC-dirty segments in this batch.

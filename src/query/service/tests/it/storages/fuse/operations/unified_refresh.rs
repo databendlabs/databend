@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_ast::ast::TableIndexType as AstTableIndexType;
+use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::session_type::SessionType;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
@@ -32,9 +33,11 @@ use databend_common_meta_app::schema::SetTableColumnMaskPolicyReq;
 use databend_common_meta_app::schema::SetTableRowAccessPolicyReq;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
+use databend_common_sql::parse_to_filters;
 use databend_common_sql::plans::Plan;
 use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::operations::RefreshCommitOutcome;
 use databend_common_storages_fuse::operations::RefreshCommitReceipt;
@@ -55,6 +58,7 @@ use databend_query::sql::Planner;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
+use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::table::OPT_KEY_LEGACY_SNAPSHOT_LOC;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use futures_util::TryStreamExt;
@@ -1169,6 +1173,140 @@ async fn test_legacy_vc_mixed_counts_system_history_and_filtered_refresh_rbac() 
         hist_snap_before, hist_snap_after,
         "REFRESH ALL must never mutate default.system_history tables"
     );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_filtered_refresh_reuses_pruned_segments_without_double_read_or_eager_block_decode()
+-> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    fixture
+        .execute_command("SET enable_compact_after_write = 0")
+        .await?;
+    fixture
+        .execute_command(&format!(
+            "CREATE TABLE {db}.t_cold_where (id INT, body STRING)"
+        ))
+        .await?;
+    for id in 1..=6 {
+        fixture
+            .execute_command(&format!(
+                "INSERT INTO {db}.t_cold_where VALUES ({id}, 'doc_{id}')"
+            ))
+            .await?;
+    }
+    fixture
+        .execute_command(&format!(
+            "CREATE ASYNC INVERTED INDEX idx_cw ON {db}.t_cold_where(body)"
+        ))
+        .await?;
+
+    let setup_ctx = fixture.new_query_ctx().await?;
+    let setup_tbl = setup_ctx.get_table("default", &db, "t_cold_where").await?;
+    let setup_fuse = FuseTable::try_from_table(setup_tbl.as_ref())?;
+    let snap_loc = setup_fuse.snapshot_loc().expect("snapshot location");
+    let snap = setup_fuse.read_table_snapshot().await?.expect("snapshot");
+    assert_eq!(snap.segments.len(), 6);
+    let op = setup_fuse.get_operator();
+
+    // Corrupt `raw_block_metas` inside oldest segment (`id = 1`, `snap.segments[5]`) while keeping
+    // its `SegmentSummary` intact: if planning eagerly decodes `block_metas` before segment pruning,
+    // `block_metas()` fails immediately.
+    let rejected_seg_path = snap.segments[5].0.clone();
+    let orig_seg_bytes = op.read(&rejected_seg_path).await?.to_vec();
+    let parsed_seg = CompactSegmentInfo::from_reader(orig_seg_bytes.as_slice())?;
+    let raw_len = parsed_seg.raw_block_metas.bytes.len();
+    assert!(raw_len > 0);
+    let raw_offset = orig_seg_bytes
+        .windows(raw_len)
+        .position(|w| w == parsed_seg.raw_block_metas.bytes.as_slice())
+        .expect("locate raw_block_metas slice");
+    let mut corrupted_seg_bytes = orig_seg_bytes.clone();
+    corrupted_seg_bytes[raw_offset..raw_offset + raw_len].fill(0xFF);
+    assert!(
+        CompactSegmentInfo::from_reader(corrupted_seg_bytes.as_slice())?
+            .block_metas()
+            .is_err(),
+        "corrupted raw_block_metas must fail if decoded"
+    );
+    op.write(&rejected_seg_path, corrupted_seg_bytes).await?;
+
+    let snap_bytes = op.stat(&snap_loc).await?.content_length() as usize;
+    let mut total_seg_bytes = 0usize;
+    for loc in &snap.segments {
+        total_seg_bytes += op.stat(&loc.0).await?.content_length() as usize;
+    }
+
+    let evict_cold = || {
+        FuseCaches::instance().snapshots.evict(&snap_loc);
+        for loc in &snap.segments {
+            FuseCaches::instance().segments.evict(&loc.0);
+        }
+    };
+
+    // 1. Cold-cache `plan_unified_refresh` with `WHERE id = 6` must read snapshot + each segment
+    //    at most once (`snap_bytes + total_seg_bytes`, never `2 * total_seg_bytes`) and skip
+    //    decoding `block_metas` on segment-pruned `snap.segments[5]`.
+    evict_cold();
+    let plan_ctx = fixture.new_query_ctx().await?;
+    let plan_tbl = plan_ctx.get_table("default", &db, "t_cold_where").await?;
+    let plan_fuse = FuseTable::try_from_table(plan_tbl.as_ref())?;
+    let push_down = PushDownInfo {
+        filters: Some(parse_to_filters(
+            plan_ctx.clone(),
+            plan_tbl.clone(),
+            "id = 6",
+        )?),
+        ..Default::default()
+    };
+    let metrics = plan_fuse.get_data_metrics().expect("data metrics");
+    let bytes_before = metrics.get_read_bytes();
+    let planned = plan_unified_refresh(
+        plan_ctx,
+        plan_fuse,
+        &RefreshComponentFilter::All,
+        Some(push_down),
+        None,
+        RefreshPlanBudget::default(),
+    )
+    .await?
+    .expect("matching segment must plan 1 block");
+    let bytes_read = metrics.get_read_bytes() - bytes_before;
+    assert_eq!(planned.parts.len(), 1);
+    assert_eq!(
+        bytes_read,
+        snap_bytes + total_seg_bytes,
+        "cold filtered refresh planning must read each segment strictly once (got {bytes_read}, expected {} = {snap_bytes} + {total_seg_bytes})",
+        snap_bytes + total_seg_bytes
+    );
+
+    // 2. End-to-end `REFRESH TABLE ... WHERE id = 6` on cold cache refreshes only the matching block
+    //    without touching or decoding the corrupted rejected segment.
+    evict_cold();
+    let blocks = fixture
+        .execute_query(&format!("REFRESH TABLE {db}.t_cold_where WHERE id = 6"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let row = &decode_summary_rows(&blocks)[0];
+    assert_eq!(row.refreshed_blocks, 1);
+    assert_eq!(row.status, "REFRESHED");
+
+    // Restore `snap.segments[5]` and verify the remaining 5 blocks refresh cleanly.
+    op.write(&rejected_seg_path, orig_seg_bytes).await?;
+    FuseCaches::instance().segments.evict(&rejected_seg_path);
+    let rest = fixture
+        .execute_query(&format!("REFRESH TABLE {db}.t_cold_where"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let rest_row = &decode_summary_rows(&rest)[0];
+    assert_eq!(rest_row.refreshed_blocks, 5);
+    assert_eq!(rest_row.status, "REFRESHED");
 
     Ok(())
 }
