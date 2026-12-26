@@ -22,6 +22,19 @@ access_key_id = "minioadmin"
 secret_access_key = "minioadmin"
 allow_insecure = true
 EOF
+elif [ "${1:-}" = "external_storage_policy" ]; then
+	# The [storage] policy the suite tests is node config.
+	python3 - ./scripts/ci/deploy/config/databend-query-node-1.toml <<'EOF'
+import sys
+
+path = sys.argv[1]
+with open(path) as f:
+    config = f.read()
+policy = 'allowed_external_schemes = ["s3"]\ninline_location_roles = ["inline_location_user"]\n'
+assert config.count("\n[storage]\n") == 1
+with open(path, "w") as f:
+    f.write(config.replace("\n[storage]\n", "\n[storage]\n" + policy))
+EOF
 elif [ "${1:-}" = "tpch" ]; then
 	# Spill to a local directory, the only local storage left. The tpch suite has the
 	# spill tests that do not pin whether spill is local or remote.

@@ -21,6 +21,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_storage::StorageSecurityRegistry;
 use databend_common_storage::external_catalog_policy::CloudService;
 use databend_common_storage::external_catalog_policy::ensure_catalog_https;
 use databend_common_storage::external_catalog_policy::ensure_catalog_region;
@@ -331,6 +332,7 @@ pub(crate) fn azure_endpoint(location: &str) -> Option<String> {
 /// from the table location's host instead of the host each path names.
 fn checked_table(table: Table, allow_insecure: bool) -> Result<Table> {
     let (scheme, props, extensions) = table.file_io().clone().into_builder().into_parts();
+    StorageSecurityRegistry::ensure_catalog_scheme_allowed(&scheme)?;
     let location = table.metadata().location();
     let mut checked =
         secure_file_io_props(Some(&scheme), Some(location), props.clone(), allow_insecure)?;

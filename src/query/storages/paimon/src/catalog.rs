@@ -100,6 +100,7 @@ use crate::error::read_only;
 use crate::parse_system_name;
 use crate::storage_policy::create_catalog;
 use crate::storage_policy::ensure_secure_catalog_options;
+use crate::storage_policy::ensure_warehouse_scheme_allowed;
 use crate::system::PaimonSystemTable;
 use crate::table::PaimonTable;
 
@@ -148,16 +149,23 @@ impl PaimonCatalog {
         };
         // Policy errors are returned on use; others, such as an unreachable
         // REST catalog server, fail here as before.
-        let created = match ensure_secure_catalog_options(
-            &options,
-            StorageSecurityRegistry::allow_insecure(),
-        ) {
+        let created = match ensure_warehouse_scheme_allowed(&options).and_then(|()| {
+            ensure_secure_catalog_options(&options, StorageSecurityRegistry::allow_insecure())
+        }) {
             Ok(()) => databend_common_base::runtime::block_on(create_catalog(&options)),
             Err(err) => Err(err),
         };
         let ctl = match created {
             Err(err) if err.code() == ErrorCode::STORAGE_INSECURE => {
                 Err(ErrorCode::StorageInsecure(format!(
+                    "paimon catalog `{}`: {}",
+                    info.name_ident.catalog_name,
+                    err.message()
+                )))
+            }
+            // `storage.allowed_external_schemes`.
+            Err(err) if err.code() == ErrorCode::STORAGE_UNSUPPORTED => {
+                Err(ErrorCode::StorageUnsupported(format!(
                     "paimon catalog `{}`: {}",
                     info.name_ident.catalog_name,
                     err.message()

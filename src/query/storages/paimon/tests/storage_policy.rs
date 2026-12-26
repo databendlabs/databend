@@ -19,6 +19,7 @@ use databend_common_base::base::GlobalInstance;
 use databend_common_catalog::catalog::Catalog as _;
 use databend_common_exception::ErrorCode;
 use databend_common_meta_app::tenant::Tenant;
+use databend_common_storage::StorageConfig;
 use databend_common_storage::StorageSecurityRegistry;
 use databend_common_storages_paimon::PaimonCatalog;
 
@@ -27,7 +28,10 @@ use databend_common_storages_paimon::PaimonCatalog;
 fn test_local_warehouse_fails_on_use_without_allow_insecure() {
     assert_local_warehouse_rejected();
     GlobalInstance::init_production();
-    StorageSecurityRegistry::init(false);
+    StorageSecurityRegistry::init(&StorageConfig {
+        allow_insecure: false,
+        ..Default::default()
+    });
     assert_local_warehouse_rejected();
 }
 

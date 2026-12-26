@@ -96,8 +96,10 @@ use databend_common_sql::plans::TruncateMode;
 use databend_common_storage::EndpointPolicyScope;
 use databend_common_storage::StorageMetrics;
 use databend_common_storage::StorageMetricsLayer;
+use databend_common_storage::StorageSecurityRegistry;
 use databend_common_storage::init_operator;
 use databend_common_storage::init_operator_with_policy_scope;
+use databend_common_storage::init_rejected_storage_operator;
 use databend_common_storage::init_unsupported_fs_operator;
 use databend_common_storage::is_history_log_table;
 use databend_storages_common_cache::CachePolicy;
@@ -341,6 +343,13 @@ impl FuseTable {
                         // the operator as trusted (skipping the request-time
                         // endpoint egress policy).
                         let is_system_history = is_system_history_table(table_info, &sp);
+                        if !is_system_history
+                            && let Err(err) = StorageSecurityRegistry::ensure_scheme_allowed(&sp)
+                        {
+                            // Stored tables may predate the current policy. Keep them
+                            // loadable and droppable, but reject every I/O.
+                            return Ok(init_rejected_storage_operator(err.message())?);
+                        }
                         let sp = apply_storage_class(
                             table_info,
                             sp,
