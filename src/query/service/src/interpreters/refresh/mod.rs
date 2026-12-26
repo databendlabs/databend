@@ -24,6 +24,8 @@ use databend_common_exception::Result;
 use databend_common_metrics::storage::metrics_dec_refresh_active_jobs;
 use databend_common_metrics::storage::metrics_inc_refresh_active_jobs;
 use databend_common_sql::plans::RefreshPlan;
+pub(crate) use filter::is_pure_location_refresh_selection;
+pub(crate) use filter::validate_refresh_data_predicate;
 
 use crate::interpreters::Interpreter;
 use crate::pipelines::PipelineBuildResult;

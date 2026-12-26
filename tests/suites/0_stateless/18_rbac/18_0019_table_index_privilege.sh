@@ -63,6 +63,7 @@ create role idx_db_owner_role;
 
 create database idx_priv;
 create table idx_priv.t_alter(id int, content string);
+create async inverted index idx_inv_alter on idx_priv.t_alter(content);
 create table idx_priv.t_table_owner(id int, content string);
 create table idx_priv.t_db_owner_vec(id int, embedding vector(4));
 create table idx_priv.t_super(id int, content string);
@@ -72,6 +73,7 @@ create table idx_priv.numbers(id int, content string);
 create ngram index idx_ngram_global_drop on idx_priv.t_global_drop(content) gram_size = 2 bloom_size = 1048576;
 
 grant alter on idx_priv.t_alter to idx_alter;
+grant usage on idx_priv.* to idx_alter;
 grant ownership on idx_priv.t_table_owner to role idx_table_owner_role;
 grant role idx_table_owner_role to idx_table_owner;
 alter user idx_table_owner with default_role = 'idx_table_owner_role';
@@ -81,6 +83,7 @@ grant ownership on idx_priv.* to role idx_db_owner_role;
 grant role idx_db_owner_role to idx_db_owner;
 alter user idx_db_owner with default_role = 'idx_db_owner_role';
 "
+run_root_sql "set enable_compact_after_write = 0; insert into idx_priv.t_alter values (1, 'secret row');" >/dev/null
 
 echo "=== denied table index ==="
 echo "CREATE NGRAM INDEX idx_denied ON idx_priv.t_denied(content) gram_size = 2 bloom_size = 1048576" |
@@ -134,6 +137,27 @@ echo "REFRESH NGRAM INDEX idx_priv_sys ON system_history.idx_priv_sys" |
 	$SUPER_USER_CONNECT 2>&1 |
 	grep 'sensitive system resource' |
 	wc -l
+echo "REFRESH TABLE system_history.idx_priv_sys" |
+	$SUPER_USER_CONNECT 2>&1 |
+	grep 'sensitive system resource' |
+	wc -l
+echo "REFRESH DATABASE system_history" |
+	$SUPER_USER_CONNECT 2>&1 |
+	grep 'sensitive system resource' |
+	wc -l
+
+echo "=== alter-only filtered refresh requires select ==="
+echo "REFRESH TABLE idx_priv.t_alter WHERE content = 'secret row'" |
+	$ALTER_USER_CONNECT 2>&1 |
+	grep 'privilege \[Select\]' |
+	wc -l
+echo "REFRESH TABLE idx_priv.t_alter WHERE block_location = 'no/such/block.parquet'" |
+	$ALTER_USER_CONNECT 2>&1 |
+	grep 'not found' |
+	wc -l
+run_user_alter "
+REFRESH TABLE idx_priv.t_alter LIMIT 0;
+" | wc -l
 
 run_root_sql "
 drop user if exists idx_alter;

@@ -53,6 +53,27 @@ impl FuseTable {
         segment_locs: Option<Vec<Location>>,
         pipeline: &mut Pipeline,
     ) -> Result<u64> {
+        self.do_refresh_indexes_with_lock_opt(
+            ctx,
+            index_names,
+            segment_locs,
+            &LockTableOption::LockWithRetry,
+            pipeline,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::do_refresh_indexes`] that respects `lock_opt` so synchronous
+    /// post-write hooks already holding the statement lock (`LockTableOption::NoLock`)
+    /// do not queue a second non-reentrant lock revision behind themselves.
+    pub async fn do_refresh_indexes_with_lock_opt(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        index_names: &[String],
+        segment_locs: Option<Vec<Location>>,
+        lock_opt: &LockTableOption,
+        pipeline: &mut Pipeline,
+    ) -> Result<u64> {
         self.check_mutable_for_maintenance()?;
         if index_names.is_empty() || segment_locs.as_ref().is_some_and(Vec::is_empty) {
             return Ok(0);
@@ -66,12 +87,12 @@ impl FuseTable {
                     .get(name)
                     .is_some_and(|idx| idx.index_type == TableIndexType::Ngram)
             });
-        let lock_guard = if touches_ngram {
+        let lock_guard = if touches_ngram && *lock_opt != LockTableOption::NoLock {
             ctx.clone()
                 .acquire_table_lock_by_id(
                     self.table_info.catalog(),
                     self.table_info.ident.table_id,
-                    &LockTableOption::LockWithRetry,
+                    lock_opt,
                 )
                 .await?
         } else {

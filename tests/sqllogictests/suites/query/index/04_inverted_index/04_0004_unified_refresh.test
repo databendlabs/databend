@@ -244,6 +244,60 @@ SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_unified_refresh_o
 ----
 1
 
+## 4. `system_history` hard-deny before metadata resolution, subquery rejection,
+##    physical `block_location` selector, and synchronous post-UPDATE ASYNC NGRAM lock reuse.
+statement error sensitive system resource
+REFRESH NGRAM INDEX idx_priv_sys ON system_history.idx_priv_sys;
+
+statement error sensitive system resource
+REFRESH TABLE system_history.idx_priv_sys;
+
+statement error sensitive system resource
+REFRESH DATABASE system_history;
+
+statement error Subqueries and stage references are not supported
+REFRESH TABLE test_unified_refresh_oss_b.t_vc_lim0 WHERE id IN (SELECT 1);
+
+statement error block_location 'no/such/block.parquet' not found
+REFRESH TABLE test_unified_refresh_oss_b.t_vc_lim0 WHERE block_location = 'no/such/block.parquet';
+
+statement ok
+SET enable_table_lock = 1;
+
+statement ok
+SET acquire_lock_timeout = 3;
+
+statement ok
+CREATE TABLE test_unified_refresh_oss_b.t_ngram_sync_hook (id INT, body STRING);
+
+statement ok
+INSERT INTO test_unified_refresh_oss_b.t_ngram_sync_hook VALUES (1, 'alpha beta'), (2, 'gamma delta');
+
+statement ok
+CREATE ASYNC NGRAM INDEX idx_ng_hook ON test_unified_refresh_oss_b.t_ngram_sync_hook(body) gram_size = 3;
+
+statement ok
+REFRESH TABLE test_unified_refresh_oss_b.t_ngram_sync_hook;
+
+statement ok
+UPDATE test_unified_refresh_oss_b.t_ngram_sync_hook SET body = 'omega zeta' WHERE id = 1;
+
+query I
+REFRESH NGRAM INDEX idx_ng_hook ON test_unified_refresh_oss_b.t_ngram_sync_hook;
+----
+0
+
+query I
+SELECT count(*) FROM test_unified_refresh_oss_b.t_ngram_sync_hook WHERE body LIKE '%omega%';
+----
+1
+
+statement ok
+UNSET acquire_lock_timeout;
+
+statement ok
+UNSET enable_table_lock;
+
 statement ok
 UNSET vector_index_build_threshold;
 

@@ -126,6 +126,9 @@ pub struct PlannedUnifiedRefresh {
     pub segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
     pub presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
     pub pre_resolved_mutations: Vec<MutationLogEntry>,
+    /// Per-segment count of sampled pathless blocks bypassed within mixed VC segments
+    /// on legacy `REFRESH VIRTUAL COLUMN` runs.
+    pub bypassed_vc_blocks_by_segment: HashMap<usize, u64>,
     pub table_meta_timestamps: TableMetaTimestamps,
     pub refreshed_blocks: u64,
     pub counts: ComponentBlockCounts,
@@ -377,6 +380,7 @@ pub async fn plan_unified_refresh(
             segment_layouts,
             presampled_blocks,
             empty_path_mutations,
+            bypassed_blocks_by_segment,
             refreshed_blocks,
         }) = plan_refresh_virtual_column(
             ctx.clone(),
@@ -419,6 +423,7 @@ pub async fn plan_unified_refresh(
             segment_layouts,
             presampled_blocks,
             pre_resolved_mutations: empty_path_mutations,
+            bypassed_vc_blocks_by_segment: bypassed_blocks_by_segment,
             table_meta_timestamps,
             refreshed_blocks,
             counts,
@@ -1243,6 +1248,7 @@ pub async fn plan_unified_refresh(
         segment_layouts,
         presampled_blocks: Arc::new(Mutex::new(presampled_blocks)),
         pre_resolved_mutations,
+        bypassed_vc_blocks_by_segment: HashMap::new(),
         table_meta_timestamps,
         refreshed_blocks,
         counts,

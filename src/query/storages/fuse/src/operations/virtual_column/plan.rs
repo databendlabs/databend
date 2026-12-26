@@ -146,6 +146,9 @@ pub struct PlannedVirtualColumnRefresh {
     /// Metadata-only `ReplacedBlock` entries stamping `S1` (`DraftVirtualBlockMeta::empty_paths`)
     /// on blocks already proven pathless during planning, committed directly on the coordinator.
     pub empty_path_mutations: Vec<MutationLogEntry>,
+    /// Per-segment count of sampled pathless blocks bypassed within mixed (`layout.is_some()`)
+    /// segments, preserving legacy selected-block accounting on committed segments.
+    pub bypassed_blocks_by_segment: HashMap<usize, u64>,
     /// SQL-visible count of refreshed blocks (excludes whole-segment pathless blocks
     /// so `LIMIT` and `REFRESH` return counts stay unchanged).
     pub refreshed_blocks: u64,
@@ -464,6 +467,7 @@ struct RefreshPlanCollector {
     part_infos: Vec<PartInfoPtr>,
     segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
     empty_path_mutations: Vec<MutationLogEntry>,
+    bypassed_blocks_by_segment: HashMap<usize, u64>,
     bypassed_progress: ProgressValues,
 }
 
@@ -483,6 +487,7 @@ impl RefreshPlanCollector {
             part_infos: Vec::new(),
             segment_layouts: HashMap::new(),
             empty_path_mutations: Vec::new(),
+            bypassed_blocks_by_segment: HashMap::new(),
             bypassed_progress: ProgressValues::default(),
         }
     }
@@ -547,6 +552,10 @@ impl RefreshPlanCollector {
             if let Some(progress) = sampled_empty.get(&bm.location.0) {
                 self.bypassed_progress.rows += progress.rows;
                 self.bypassed_progress.bytes += progress.bytes;
+                *self
+                    .bypassed_blocks_by_segment
+                    .entry(segment_idx)
+                    .or_default() += 1;
                 if let Some(entry) = empty_virtual_paths_mutation(index, bm) {
                     self.empty_path_mutations.push(entry);
                 }
@@ -1011,6 +1020,7 @@ pub async fn plan_refresh_virtual_column(
         part_infos,
         segment_layouts,
         empty_path_mutations,
+        bypassed_blocks_by_segment,
         bypassed_progress,
         ..
     } = collector;
@@ -1039,6 +1049,7 @@ pub async fn plan_refresh_virtual_column(
         segment_layouts,
         presampled_blocks: Arc::new(Mutex::new(presampled_blocks)),
         empty_path_mutations,
+        bypassed_blocks_by_segment,
         refreshed_blocks: selected_blocks as u64,
     }))
 }

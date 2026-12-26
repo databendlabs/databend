@@ -223,7 +223,7 @@ mod interpreter_view_create;
 mod interpreter_view_describe;
 mod interpreter_view_drop;
 mod interpreter_virtual_column_vacuum;
-mod refresh;
+pub(crate) mod refresh;
 pub(crate) mod util;
 
 pub(crate) use access::Accessor;

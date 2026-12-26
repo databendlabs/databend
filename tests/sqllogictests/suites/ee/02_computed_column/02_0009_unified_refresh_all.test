@@ -339,6 +339,71 @@ SELECT count(*) FROM fuse_snapshot('test_unified_refresh_ee', 't_s1_stored');
 ----
 3
 
+## 8. Column Masking Policies and Row Access Policies on filtered `REFRESH ... WHERE` predicates.
+statement ok
+SET enable_experimental_row_access_policy = 1;
+
+statement ok
+DROP TABLE IF EXISTS t_policy_where;
+
+statement ok
+DROP MASKING POLICY IF EXISTS refresh_ee_mask_pol;
+
+statement ok
+DROP ROW ACCESS POLICY IF EXISTS refresh_ee_rap_pol;
+
+statement ok
+CREATE TABLE t_policy_where (id INT, dept STRING, secret STRING);
+
+statement ok
+INSERT INTO t_policy_where VALUES (1, 'eng', 'topsecret');
+
+statement ok
+CREATE ASYNC INVERTED INDEX idx_pol_sec ON t_policy_where(secret);
+
+statement ok
+CREATE MASKING POLICY refresh_ee_mask_pol AS (val STRING) RETURNS STRING -> '***';
+
+statement ok
+ALTER TABLE t_policy_where MODIFY COLUMN secret SET MASKING POLICY refresh_ee_mask_pol;
+
+statement error protected by a masking policy
+REFRESH TABLE t_policy_where WHERE secret = 'topsecret';
+
+# Unmasked column predicate remains permitted when only `secret` is masked and no row policy is set.
+statement ok
+REFRESH TABLE t_policy_where WHERE id = 1 LIMIT 0;
+
+statement ok
+CREATE ROW ACCESS POLICY refresh_ee_rap_pol AS (d STRING) RETURNS BOOLEAN -> d = 'eng';
+
+statement ok
+ALTER TABLE t_policy_where ADD ROW ACCESS POLICY refresh_ee_rap_pol ON (dept);
+
+statement error protected by a row access policy
+REFRESH TABLE t_policy_where WHERE id = 1;
+
+# Unfiltered `REFRESH TABLE` continues to maintain physical storage on policy-protected tables.
+statement ok
+REFRESH TABLE t_policy_where;
+
+query I
+REFRESH INVERTED INDEX idx_pol_sec ON t_policy_where;
+----
+0
+
+statement ok
+DROP TABLE t_policy_where;
+
+statement ok
+DROP MASKING POLICY refresh_ee_mask_pol;
+
+statement ok
+DROP ROW ACCESS POLICY refresh_ee_rap_pol;
+
+statement ok
+UNSET enable_experimental_row_access_policy;
+
 statement ok
 UNSET vector_index_build_threshold;
 

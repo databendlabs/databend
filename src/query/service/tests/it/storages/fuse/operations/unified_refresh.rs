@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_ast::ast::TableIndexType as AstTableIndexType;
+use databend_common_catalog::session_type::SessionType;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::DataBlock;
@@ -25,7 +26,12 @@ use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeType;
+use databend_common_meta_app::schema::RenameDatabaseReq;
+use databend_common_meta_app::schema::SetSecurityPolicyAction;
+use databend_common_meta_app::schema::SetTableColumnMaskPolicyReq;
+use databend_common_meta_app::schema::SetTableRowAccessPolicyReq;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
+use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_sql::plans::Plan;
 use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_storages_fuse::FuseTable;
@@ -34,6 +40,7 @@ use databend_common_storages_fuse::operations::RefreshCommitOutcome;
 use databend_common_storages_fuse::operations::RefreshCommitReceipt;
 use databend_common_storages_fuse::operations::RefreshPlanBudget;
 use databend_common_storages_fuse::operations::plan_unified_refresh;
+use databend_common_version::BUILD_INFO;
 use databend_meta_client::types::MatchSeq;
 use databend_query::interpreters::InterpreterFactory;
 use databend_query::physical_plans::RefreshCommitSpec;
@@ -835,6 +842,333 @@ async fn test_spatial_all_null_block_does_not_starve_limit_and_bounded_limit_ski
     let rl = &decode_summary_rows(&lim_blocks)[0];
     assert_eq!(rl.refreshed_blocks, 1);
     assert_eq!(rl.status, "PARTIAL_LIMIT");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sync_hook_update_with_async_ngram_reuses_statement_lock() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    for sql in [
+        "SET enable_table_lock = 1".to_string(),
+        "SET acquire_lock_timeout = 3".to_string(),
+        format!("CREATE TABLE {db}.t_ngram_hook (id INT, body STRING)"),
+        format!("INSERT INTO {db}.t_ngram_hook VALUES (1, 'alpha beta'), (2, 'gamma delta')"),
+        format!("CREATE ASYNC NGRAM INDEX idx_ng ON {db}.t_ngram_hook(body) gram_size = 3"),
+        format!("REFRESH TABLE {db}.t_ngram_hook"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    // With default synchronous hooks and `enable_table_lock = 1`, `UPDATE` hands its statement
+    // lock to `TableHookTask`. Post-write Ngram refresh must reuse that lock instead of
+    // self-deadlocking until `acquire_lock_timeout` and skipping the index refresh.
+    let start = std::time::Instant::now();
+    fixture
+        .execute_command(&format!(
+            "UPDATE {db}.t_ngram_hook SET body = 'omega zeta' WHERE id = 1"
+        ))
+        .await?;
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "UPDATE with ASYNC NGRAM hook must not stall on its own table lock"
+    );
+
+    let post_blocks = fixture
+        .execute_query(&format!("REFRESH TABLE {db}.t_ngram_hook"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let post = &decode_summary_rows(&post_blocks)[0];
+    assert_eq!(
+        post.refreshed_blocks, 0,
+        "synchronous post-UPDATE hook must have refreshed the ASYNC NGRAM index"
+    );
+    assert_eq!(post.status, "CLEAN");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_legacy_vc_mixed_counts_system_history_and_filtered_refresh_rbac() -> anyhow::Result<()>
+{
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    // 1. Legacy `REFRESH VIRTUAL COLUMN` on a mixed segment (9 pathless + 1 object-path block)
+    //    plus a wholly pathless segment (2 blocks) must return `10`, then `0`, and `10` on `OVERWRITE`.
+    for sql in [
+        "SET enable_compact_after_write = 0".to_string(),
+        format!(
+            "CREATE TABLE {db}.t_vc_mix (id INT, data VARIANT) ROW_PER_BLOCK = 1 ENABLE_VIRTUAL_COLUMN = FALSE"
+        ),
+        format!(
+            "INSERT INTO {db}.t_vc_mix VALUES \
+             (0, '[1,2]'), (1, '[1,2]'), (2, '[1,2]'), (3, '[1,2]'), (4, '[1,2]'), \
+             (5, '[1,2]'), (6, '[1,2]'), (7, '[1,2]'), (8, '[1,2]'), (9, '{{\"rare_tail\": 99}}')"
+        ),
+        format!("INSERT INTO {db}.t_vc_mix VALUES (10, '[10]'), (11, '{{}}')"),
+        format!("ALTER TABLE {db}.t_vc_mix SET OPTIONS (ENABLE_VIRTUAL_COLUMN = TRUE)"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    let read_scalar_u64 = |blocks: &[DataBlock]| -> u64 {
+        let val = blocks[0].get_by_offset(0).value();
+        match unsafe { val.index_unchecked(0) } {
+            ScalarRef::Number(NumberScalar::UInt64(n)) => n,
+            other => panic!("expected UInt64 scalar, got {other:?}"),
+        }
+    };
+
+    let vc_b1 = fixture
+        .execute_query(&format!("REFRESH VIRTUAL COLUMN FOR {db}.t_vc_mix"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(read_scalar_u64(&vc_b1), 10);
+
+    let vc_b2 = fixture
+        .execute_query(&format!("REFRESH VIRTUAL COLUMN FOR {db}.t_vc_mix"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(read_scalar_u64(&vc_b2), 0);
+
+    let vc_ov = fixture
+        .execute_query(&format!(
+            "REFRESH VIRTUAL COLUMN FOR {db}.t_vc_mix OVERWRITE"
+        ))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    assert_eq!(read_scalar_u64(&vc_ov), 10);
+
+    // 2. `system_history` hard-deny must fire BEFORE metadata lookup even on nonexistent targets.
+    for sys_sql in [
+        "REFRESH NGRAM INDEX idx_priv_sys ON system_history.idx_priv_sys",
+        "REFRESH TABLE system_history.idx_priv_sys",
+        "REFRESH DATABASE system_history",
+    ] {
+        let err = fixture.execute_command(sys_sql).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sys_sql}: {err}");
+        assert!(
+            err.message().contains("sensitive system resource"),
+            "expected sensitive system resource denial for `{sys_sql}`, got: {err}"
+        );
+    }
+
+    // 3. Filtered `REFRESH ... WHERE <expr>` must require `SELECT`, reject subqueries,
+    //    reject masked columns, and reject tables protected by row access policies.
+    //    Create `t_priv_where` under `account_admin` so `public` does not inherit table ownership.
+    let default_session = fixture.default_session();
+    let mut admin = default_session.get_current_user()?;
+    admin.grants.grant_role("account_admin".to_string());
+    default_session.set_authed_user(admin, None).await?;
+    default_session
+        .set_current_role_checked("account_admin")
+        .await?;
+
+    for sql in [
+        format!("CREATE TABLE {db}.t_priv_where (id INT, secret STRING)"),
+        format!("INSERT INTO {db}.t_priv_where VALUES (1, 'topsecret')"),
+        format!("CREATE ASYNC INVERTED INDEX idx_sec ON {db}.t_priv_where(secret)"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    let admin_ctx = fixture.new_query_ctx().await?;
+    let tenant = admin_ctx.get_tenant();
+    let catalog = admin_ctx.get_default_catalog()?;
+
+    let seed_tbl = catalog.get_table(&tenant, &db, "t_priv_where").await?;
+    let seed_fuse = FuseTable::try_from_table(seed_tbl.as_ref())?;
+    let seed_snap = seed_fuse.read_table_snapshot().await?.expect("snapshot");
+    let seed_seg = SegmentInfoReader::new(seed_fuse.get_operator(), seed_fuse.schema())
+        .read(&seed_snap.segments[0], &CachePolicy::BYPASS)
+        .await?;
+    let real_blk_loc = seed_seg.block_metas()?[0].location.0.clone();
+
+    // Authenticate an isolated MySQL session as an ALTER-only user (without SELECT or ownership).
+    let user_session = fixture.new_session_with_type(SessionType::MySQL).await?;
+    let mut alter_only = UserInfo::new("alter_only_refresh_user", "%", AuthInfo::None);
+    alter_only.grants.grant_privileges(
+        &GrantObject::Database("default".into(), db.clone()),
+        UserPrivilegeType::Usage.into(),
+    );
+    alter_only.grants.grant_privileges(
+        &GrantObject::Table("default".into(), db.clone(), "t_priv_where".into()),
+        UserPrivilegeType::Alter.into(),
+    );
+    set_meta_user(&user_session, alter_only.clone()).await?;
+
+    let no_sel_err = execute_command(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where WHERE secret = 'topsecret'"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        no_sel_err.code(),
+        ErrorCode::PERMISSION_DENIED,
+        "ALTER-only user must not probe column data via REFRESH WHERE: {no_sel_err}"
+    );
+
+    // Pure physical `block_location = '...'` selector and unfiltered `REFRESH TABLE` remain allowed for ALTER-only user.
+    let loc_ok = execute_query(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where WHERE block_location = '{real_blk_loc}' LIMIT 0"),
+    )
+    .await?
+    .try_collect::<Vec<_>>()
+    .await?;
+    assert_eq!(decode_summary_rows(&loc_ok)[0].refreshed_blocks, 0);
+
+    let loc_missing_err = execute_command(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where WHERE block_location = 'no/such/block.parquet'"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        loc_missing_err.code(),
+        ErrorCode::BAD_ARGUMENTS,
+        "physical block_location selector must reach planner instead of failing SELECT privilege: {loc_missing_err}"
+    );
+
+    let unfilt = execute_query(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where LIMIT 0"),
+    )
+    .await?
+    .try_collect::<Vec<_>>()
+    .await?;
+    assert_eq!(decode_summary_rows(&unfilt)[0].refreshed_blocks, 0);
+
+    // Grant SELECT as well and verify subqueries, masking policies, and row access policies.
+    alter_only.grants.grant_privileges(
+        &GrantObject::Table("default".into(), db.clone(), "t_priv_where".into()),
+        UserPrivilegeType::Select.into(),
+    );
+    set_meta_user(&user_session, alter_only).await?;
+
+    let subq_err = execute_command(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where WHERE id IN (SELECT 1)"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(subq_err.code(), ErrorCode::BAD_ARGUMENTS, "{subq_err}");
+
+    let tbl = catalog.get_table(&tenant, &db, "t_priv_where").await?;
+    let secret_col_id = tbl.schema().field_with_name("secret")?.column_id();
+    let id_col_id = tbl.schema().field_with_name("id")?.column_id();
+    catalog
+        .set_table_column_mask_policy(SetTableColumnMaskPolicyReq {
+            tenant: tenant.clone(),
+            table_id: tbl.get_id(),
+            seq: MatchSeq::Exact(tbl.get_table_info().ident.seq),
+            action: SetSecurityPolicyAction::Set(9001, vec![secret_col_id]),
+            where_use_unmasked_value: true,
+        })
+        .await?;
+
+    let mask_err = execute_command(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where WHERE secret = 'topsecret'"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(mask_err.code(), ErrorCode::PERMISSION_DENIED, "{mask_err}");
+
+    // Unmasked column predicate still works when only `secret` is masked and no row policy is set.
+    let unmasked_ok = execute_query(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where WHERE id = 1 LIMIT 0"),
+    )
+    .await?
+    .try_collect::<Vec<_>>()
+    .await?;
+    assert_eq!(decode_summary_rows(&unmasked_ok)[0].refreshed_blocks, 0);
+
+    // Attach a row access policy: any data-dependent REFRESH WHERE predicate must be rejected.
+    catalog
+        .set_table_row_access_policy(SetTableRowAccessPolicyReq {
+            tenant: tenant.clone(),
+            table_id: tbl.get_id(),
+            action: SetSecurityPolicyAction::Set(9002, vec![id_col_id]),
+        })
+        .await?;
+
+    let rap_err = execute_command(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where WHERE id = 1"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rap_err.code(), ErrorCode::PERMISSION_DENIED, "{rap_err}");
+
+    // Unfiltered `REFRESH TABLE` still succeeds on row-access-protected tables.
+    let full_ok = execute_query(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where"),
+    )
+    .await?
+    .try_collect::<Vec<_>>()
+    .await?;
+    assert_eq!(decode_summary_rows(&full_ok)[0].refreshed_blocks, 1);
+
+    // 4. `REFRESH ALL` must exclude protected `default.system_history` during catalog sweep.
+    for sql in [
+        "CREATE DATABASE db_hist_seed",
+        "CREATE TABLE db_hist_seed.t_hist_dirty (id INT, body STRING)",
+        "INSERT INTO db_hist_seed.t_hist_dirty VALUES (1, 'history log row')",
+        "CREATE ASYNC INVERTED INDEX idx_hist ON db_hist_seed.t_hist_dirty(body)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    catalog
+        .rename_database(RenameDatabaseReq {
+            if_exists: false,
+            name_ident: DatabaseNameIdent::new(&tenant, "db_hist_seed"),
+            new_db_name: "system_history".to_string(),
+        })
+        .await?;
+    let hist_snap_before = FuseTable::try_from_table(
+        catalog
+            .get_table(&tenant, "system_history", "t_hist_dirty")
+            .await?
+            .as_ref(),
+    )?
+    .snapshot_loc();
+
+    let all_blocks = fixture
+        .execute_query("REFRESH ALL")
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let all_rows = decode_summary_rows(&all_blocks);
+    assert!(
+        all_rows
+            .iter()
+            .all(|r| !r.database.eq_ignore_ascii_case("system_history")),
+        "REFRESH ALL must skip default.system_history: {all_rows:?}"
+    );
+    let hist_snap_after = FuseTable::try_from_table(
+        catalog
+            .get_table(&tenant, "system_history", "t_hist_dirty")
+            .await?
+            .as_ref(),
+    )?
+    .snapshot_loc();
+    assert_eq!(
+        hist_snap_before, hist_snap_after,
+        "REFRESH ALL must never mutate default.system_history tables"
+    );
 
     Ok(())
 }

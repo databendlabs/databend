@@ -19,7 +19,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_catalog::catalog_kind::CATALOG_DEFAULT;
 use databend_common_catalog::database::Database;
+use databend_common_catalog::database::is_system_database;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
@@ -538,6 +540,7 @@ async fn execute_single_fuse_quantum(
             segment_layouts,
             presampled_blocks,
             pre_resolved_mutations,
+            bypassed_vc_blocks_by_segment,
             table_meta_timestamps,
             refreshed_blocks: _,
             counts: _,
@@ -637,6 +640,11 @@ async fn execute_single_fuse_quantum(
                         .virtual_blocks += 1;
                 }
                 _ => {}
+            }
+        }
+        for (&seg_idx, &cnt) in &bypassed_vc_blocks_by_segment {
+            if touched_seg_indices.contains(&seg_idx) {
+                seg_mutating_stats.entry(seg_idx).or_default().0 += cnt;
             }
         }
 
@@ -1118,6 +1126,11 @@ async fn execute_single_object_refresh(
                 table.engine()
             )));
         }
+        if plan.selection.is_some() {
+            return Err(ErrorCode::BadArguments(
+                "WHERE clause is not supported when refreshing an external table",
+            ));
+        }
         if plan.limit == Some(0) {
             return Ok(RefreshRowSummary {
                 database: database.to_string(),
@@ -1488,6 +1501,7 @@ async fn execute_multi_object_refresh(
             .into_iter()
             .filter(|db| {
                 !db.engine().eq_ignore_ascii_case("SYSTEM")
+                    && !(catalog == CATALOG_DEFAULT && is_system_database(db.name()))
                     && !db.name().eq_ignore_ascii_case("information_schema")
                     && !db.name().eq_ignore_ascii_case("system")
             })
