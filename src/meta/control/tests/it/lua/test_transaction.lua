@@ -105,6 +105,8 @@ assert_equal(put.prev_value, metactl.NULL, "table put previous")
 local created_seq = put.current.seq
 assert_equal(created_seq, seed_seq + 1, "table put sequence")
 assert_seqv(put.current, created_seq, "alpha", "table put current")
+assert_fields(put.current.meta, "expire_at,proposed_at_ms", "table put metadata")
+assert_equal(put.current.meta.expire_at, metactl.NULL, "table put has no TTL")
 
 local read = response(table_reply, 2, "Get", "key,value", "table get")
 assert_equal(read.key, "lua-txn/created", "table get key")

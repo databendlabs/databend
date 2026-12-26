@@ -17,7 +17,6 @@ use std::time::Instant;
 
 use databend_common_meta_store::MetaStore;
 use databend_meta::runtime_api::TokioRuntime;
-use databend_meta_client::kvapi::KVApi;
 use databend_meta_client::types::UpsertKV;
 use databend_meta_client::types::protobuf::WatchRequest;
 use futures::StreamExt;

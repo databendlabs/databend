@@ -233,6 +233,9 @@ fn subscribe_error(client_err: MetaClientError) -> SubscribeError {
         MetaClientError::NetworkError(net_err) => {
             SubscribeError::Connection(ConnectionClosed::new_str(net_err.to_string()))
         }
+        MetaClientError::FailedPrecondition(pre) => {
+            SubscribeError::Connection(ConnectionClosed::new_str(pre.to_string()))
+        }
     }
 }
 

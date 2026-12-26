@@ -282,6 +282,9 @@ impl App {
         args: &UpsertArgs,
         client_config: &GrpcClientConfig,
     ) -> anyhow::Result<()> {
+        // Keep this import local so reads still use ClientHandle's forwarding get_kv.
+        use databend_meta_client::kvapi::KvApiExt;
+
         let addresses = vec![args.grpc_api_address.clone()];
         let client = self.new_grpc_client(addresses, client_config)?;
 
