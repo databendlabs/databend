@@ -99,6 +99,14 @@ impl SimpleTableFunc for FuseDumpSnapshotsFunc {
                 "Invalid table engine, only FUSE table supports fuse_dump_snapshots",
             )
         })?;
+        // A snapshot holds the schema and the statistics of every column of the source table,
+        // the ones the column list of an ATTACH table excludes included.
+        if FuseTable::has_attached_column_list(&table.table_info.meta.schema) {
+            return Err(ErrorCode::InvalidOperation(format!(
+                "fuse_dump_snapshots is not supported on ATTACH table {} with a column list",
+                table.table_info.desc
+            )));
+        }
 
         let meta_location_generator = table.meta_location_generator.clone();
         let snapshot_location = table.snapshot_loc();
@@ -108,6 +116,12 @@ impl SimpleTableFunc for FuseDumpSnapshotsFunc {
                 .as_ref()
                 .and_then(|v| v.limit)
                 .unwrap_or(DEFAULT_SNAPSHOT_LIMIT);
+            // A consumer of a shared table sees only its current snapshot, see
+            // `FuseTable::check_shared_history`.
+            let limit = match table.table_info.is_shared() {
+                true => limit.min(1),
+                false => limit,
+            };
 
             let caches = FuseCaches::instance();
             let format_version =

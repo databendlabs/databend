@@ -80,6 +80,7 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::AutoIncrementExpr;
+use databend_common_expression::ColumnId;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataField;
@@ -3125,13 +3126,19 @@ impl Binder {
     }
 }
 
+/// `masked_column` is the column a masking policy masks, `None` for the row access policy.
 fn validate_policy_column_types(
     table_meta: &TableMeta,
+    current_schema: &TableSchema,
     policy: &SecurityPolicyColumnMap,
     policy_args: &[(String, String)],
-    policy_kind: &str,
+    masked_column: Option<ColumnId>,
     operation: &str,
 ) -> Result<()> {
+    let policy_kind = match masked_column {
+        Some(_) => "masking",
+        None => "row access",
+    };
     if policy.columns_ids.len() != policy_args.len() {
         return Err(ErrorCode::UnmatchColumnDataType(format!(
             "Cannot {operation} the selected snapshot: {policy_kind} policy {} expects {} column(s), but its assignment contains {}",
@@ -3142,15 +3149,20 @@ fn validate_policy_column_types(
     }
 
     for (column_id, (_, type_name)) in policy.columns_ids.iter().zip(policy_args) {
-        let field = table_meta
-            .schema
-            .field_of_column_id(*column_id)
-            .map_err(|_| {
-                ErrorCode::IllegalReference(format!(
-                    "Cannot {operation} the selected snapshot: {policy_kind} policy {} references column ID {} that does not exist in its schema",
-                    policy.policy_id, column_id
-                ))
-            })?;
+        // The snapshot lacks the column, so only the current table names it.
+        let Ok(field) = table_meta.schema.field_of_column_id(*column_id) else {
+            let owner = match masked_column {
+                Some(masked) => format!(
+                    "the masking policy of column '{}'",
+                    current_schema.field_of_column_id(masked)?.name()
+                ),
+                None => "the row access policy".to_string(),
+            };
+            return Err(ErrorCode::IllegalReference(format!(
+                "Cannot {operation} the selected snapshot: {owner} reads column '{}', which does not exist in the snapshot",
+                current_schema.field_of_column_id(*column_id)?.name()
+            )));
+        };
         let policy_type = resolve_type_name_by_str(type_name, false)?.remove_nullable();
         if field.data_type().remove_nullable() != policy_type {
             return Err(ErrorCode::UnmatchColumnDataType(format!(
@@ -3169,10 +3181,12 @@ fn validate_policy_column_types(
 ///
 /// Policy definitions live in Meta and belong to the SQL/security layer rather than storage.
 /// Callers that persist historical metadata use this to reject missing or type-incompatible
-/// definitions before publishing the projected schema.
+/// definitions before publishing the projected schema. `current_schema`, the schema of the
+/// table now, names the columns the projected schema lacks.
 pub async fn validate_security_policies_by_schema(
     ctx: Arc<dyn TableContext>,
     table_meta: &TableMeta,
+    current_schema: &TableSchema,
     operation: &str,
 ) -> Result<()> {
     if table_meta.column_mask_policy_columns_ids.is_empty()
@@ -3231,9 +3245,10 @@ pub async fn validate_security_policies_by_schema(
         }
         validate_policy_column_types(
             table_meta,
+            current_schema,
             policy,
             &definition.data.args,
-            "masking",
+            Some(*column_id),
             operation,
         )?;
     }
@@ -3251,9 +3266,10 @@ pub async fn validate_security_policies_by_schema(
             })?;
         validate_policy_column_types(
             table_meta,
+            current_schema,
             policy,
             &definition.data.args,
-            "row access",
+            None,
             operation,
         )?;
     }

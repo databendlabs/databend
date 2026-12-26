@@ -75,6 +75,8 @@ impl TableMetaFunc for FuseVirtualColumnSegmentSchema {
     ) -> Result<DataBlock> {
         let limit = limit.unwrap_or(usize::MAX);
         let source_column_names = build_source_column_name_map(tbl.schema().as_ref());
+        // An ATTACH table with a column list shows only the listed columns.
+        let listed_only = FuseTable::has_attached_column_list(&tbl.schema());
         let func_ctx = ctx.get_function_context()?;
         let segments_io = SegmentsIO::create(ctx.clone(), tbl.operator.clone(), tbl.schema());
         let capacity = limit.min(snapshot.segments.len());
@@ -92,11 +94,19 @@ impl TableMetaFunc for FuseVirtualColumnSegmentSchema {
                 .await?;
             for (location, segment) in chunk.iter().zip(segments) {
                 let segment = segment?;
-                let virtual_schema = segment
-                    .summary
-                    .virtual_segment_schema
-                    .as_ref()
-                    .map(|schema| build_segment_schema(schema, &source_column_names, &func_ctx));
+                let virtual_schema =
+                    segment
+                        .summary
+                        .virtual_segment_schema
+                        .as_ref()
+                        .map(|schema| {
+                            build_segment_schema(
+                                schema,
+                                &source_column_names,
+                                listed_only,
+                                &func_ctx,
+                            )
+                        });
 
                 segment_locations.push(location.0.clone());
                 block_counts.push(segment.summary.block_count);
@@ -124,11 +134,16 @@ impl TableMetaFunc for FuseVirtualColumnSegmentSchema {
 fn build_segment_schema(
     schema: &VirtualSegmentSchema,
     source_column_names: &HashMap<ColumnId, String>,
+    listed_only: bool,
     func_ctx: &FunctionContext,
 ) -> Vec<u8> {
     let mut column_ids = Vec::new();
     let mut path_names = Vec::new();
     for column_paths in &schema.column_paths {
+        // Only the columns of `source_column_names` when `listed_only`.
+        if listed_only && !source_column_names.contains_key(&column_paths.source_column_id) {
+            continue;
+        }
         let source_name = source_column_names
             .get(&column_paths.source_column_id)
             .cloned()
