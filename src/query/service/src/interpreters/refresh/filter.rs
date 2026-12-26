@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_ast::ast::ColumnID;
@@ -23,6 +24,8 @@ use databend_common_catalog::plan as cplan;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
 use databend_common_sql as sql;
 use databend_common_sql::ColumnEntry;
 use databend_common_sql::ScalarBinder;
@@ -108,17 +111,106 @@ pub(crate) fn validate_refresh_data_predicate(
     let (scalar, _) = binder.bind(expr)?;
 
     if !table_meta.column_mask_policy_columns_ids.is_empty() {
+        let schema = table.schema_with_stream();
+        // `Metadata::add_table` assigns `path_indices[0]` sequentially across non-`Virtual`
+        // top-level fields, and assigns later tuple leaves distinct `ColumnId`s from the
+        // containing top-level `TableField::column_id()` stored in `column_mask_policy_columns_ids`.
+        let non_virtual_top_fields: Vec<_> = schema
+            .fields()
+            .iter()
+            .filter(|f| !matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_))))
+            .collect();
+        let mut masked_col_names: HashMap<ColumnId, String> = HashMap::new();
+        for field in schema.fields() {
+            if table_meta
+                .column_mask_policy_columns_ids
+                .contains_key(&field.column_id())
+            {
+                masked_col_names.insert(field.column_id(), field.name().clone());
+                for leaf_id in field.leaf_column_ids() {
+                    masked_col_names.insert(leaf_id, field.name().clone());
+                }
+            }
+        }
+        // Defensively propagate masking provenance across any STORED computed columns
+        // (e.g. if a policy was attached directly via low-level catalog APIs).
+        loop {
+            let mut progressed = false;
+            for field in schema.fields() {
+                if masked_col_names.contains_key(&field.column_id()) {
+                    continue;
+                }
+                let Some(ComputedExpr::Stored(stored_sql)) = field.computed_expr() else {
+                    continue;
+                };
+                let masked_source = match sql::parse_computed_table_field_index_expr(
+                    ctx.clone(),
+                    &schema,
+                    stored_sql,
+                ) {
+                    Ok(dep_expr) => dep_expr
+                        .column_refs()
+                        .keys()
+                        .filter_map(|&idx| schema.fields().get(idx))
+                        .find_map(|input| masked_col_names.get(&input.column_id()).cloned()),
+                    Err(_) => Some(field.name().clone()),
+                };
+                if let Some(source_name) = masked_source {
+                    masked_col_names.insert(field.column_id(), source_name.clone());
+                    for leaf_id in field.leaf_column_ids() {
+                        masked_col_names.insert(leaf_id, source_name.clone());
+                    }
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
         let meta_guard = meta.read();
         for col_idx in scalar.used_columns() {
-            if let ColumnEntry::BaseTableColumn(base) = meta_guard.column(col_idx)
-                && table_meta
-                    .column_mask_policy_columns_ids
-                    .contains_key(&base.column_id)
-            {
-                return Err(ErrorCode::PermissionDenied(format!(
-                    "Filtered REFRESH with a data predicate cannot reference column '{}' protected by a masking policy",
-                    base.column_name
-                )));
+            match meta_guard.column(col_idx) {
+                ColumnEntry::BaseTableColumn(base) => {
+                    let masked_name = base
+                        .path_indices
+                        .as_ref()
+                        .and_then(|indices| indices.first())
+                        .and_then(|&top_idx| non_virtual_top_fields.get(top_idx))
+                        .and_then(|top_field| masked_col_names.get(&top_field.column_id()))
+                        .map(String::as_str)
+                        .or_else(|| masked_col_names.get(&base.column_id).map(String::as_str))
+                        .or_else(|| {
+                            table_meta
+                                .column_mask_policy_columns_ids
+                                .contains_key(&base.column_id)
+                                .then_some(base.column_name.as_str())
+                        });
+                    if let Some(col_name) = masked_name {
+                        return Err(ErrorCode::PermissionDenied(format!(
+                            "Filtered REFRESH with a data predicate cannot reference column '{}' protected by a masking policy",
+                            col_name
+                        )));
+                    }
+                }
+                ColumnEntry::VirtualColumn(vc) => {
+                    let masked_name = masked_col_names
+                        .get(&vc.source_column_id)
+                        .map(String::as_str)
+                        .or_else(|| {
+                            table_meta
+                                .column_mask_policy_columns_ids
+                                .contains_key(&vc.source_column_id)
+                                .then_some(vc.column_name.as_str())
+                        });
+                    if let Some(col_name) = masked_name {
+                        return Err(ErrorCode::PermissionDenied(format!(
+                            "Filtered REFRESH with a data predicate cannot reference column '{}' protected by a masking policy",
+                            col_name
+                        )));
+                    }
+                }
+                _ => {}
             }
         }
     }

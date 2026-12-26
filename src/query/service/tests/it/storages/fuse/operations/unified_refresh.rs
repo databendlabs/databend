@@ -985,8 +985,12 @@ async fn test_legacy_vc_mixed_counts_system_history_and_filtered_refresh_rbac() 
         .await?;
 
     for sql in [
-        format!("CREATE TABLE {db}.t_priv_where (id INT, secret STRING)"),
-        format!("INSERT INTO {db}.t_priv_where VALUES (1, 'topsecret')"),
+        format!(
+            "CREATE TABLE {db}.t_priv_where (id INT, secret STRING, tup_secret TUPLE(a INT, nested TUPLE(x INT, y INT)), pub_tup TUPLE(p INT, q INT))"
+        ),
+        format!(
+            "INSERT INTO {db}.t_priv_where VALUES (1, 'topsecret', (10, (20, 30)), (100, 200))"
+        ),
         format!("CREATE ASYNC INVERTED INDEX idx_sec ON {db}.t_priv_where(secret)"),
     ] {
         fixture.execute_command(&sql).await?;
@@ -1060,12 +1064,13 @@ async fn test_legacy_vc_mixed_counts_system_history_and_filtered_refresh_rbac() 
     .await?;
     assert_eq!(decode_summary_rows(&unfilt)[0].refreshed_blocks, 0);
 
-    // Grant SELECT as well and verify subqueries, masking policies, and row access policies.
+    // Grant SELECT as well and verify subqueries, masking policies (including nested tuples
+    // and computed columns), and row access policies.
     alter_only.grants.grant_privileges(
         &GrantObject::Table("default".into(), db.clone(), "t_priv_where".into()),
         UserPrivilegeType::Select.into(),
     );
-    set_meta_user(&user_session, alter_only).await?;
+    set_meta_user(&user_session, alter_only.clone()).await?;
 
     let subq_err = execute_command(
         user_session.create_query_context(&BUILD_INFO).await?,
@@ -1077,6 +1082,7 @@ async fn test_legacy_vc_mixed_counts_system_history_and_filtered_refresh_rbac() 
 
     let tbl = catalog.get_table(&tenant, &db, "t_priv_where").await?;
     let secret_col_id = tbl.schema().field_with_name("secret")?.column_id();
+    let tup_secret_col_id = tbl.schema().field_with_name("tup_secret")?.column_id();
     let id_col_id = tbl.schema().field_with_name("id")?.column_id();
     catalog
         .set_table_column_mask_policy(SetTableColumnMaskPolicyReq {
@@ -1087,16 +1093,44 @@ async fn test_legacy_vc_mixed_counts_system_history_and_filtered_refresh_rbac() 
             where_use_unmasked_value: true,
         })
         .await?;
+    let tbl = catalog.get_table(&tenant, &db, "t_priv_where").await?;
+    catalog
+        .set_table_column_mask_policy(SetTableColumnMaskPolicyReq {
+            tenant: tenant.clone(),
+            table_id: tbl.get_id(),
+            seq: MatchSeq::Exact(tbl.get_table_info().ident.seq),
+            action: SetSecurityPolicyAction::Set(9003, vec![tup_secret_col_id]),
+            where_use_unmasked_value: true,
+        })
+        .await?;
 
-    let mask_err = execute_command(
-        user_session.create_query_context(&BUILD_INFO).await?,
-        &format!("REFRESH TABLE {db}.t_priv_where WHERE secret = 'topsecret'"),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(mask_err.code(), ErrorCode::PERMISSION_DENIED, "{mask_err}");
+    for masked_sql in [
+        format!("REFRESH TABLE {db}.t_priv_where WHERE secret = 'topsecret'"),
+        format!("REFRESH TABLE {db}.t_priv_where WHERE tup_secret.1 = 10"),
+        format!("REFRESH TABLE {db}.t_priv_where WHERE tup_secret.2.2 = 30"),
+        format!("REFRESH TABLE {db}.t_priv_where WHERE tup_secret:nested:y = 30"),
+        format!("REFRESH STORED COLUMN dummy_col ON {db}.t_priv_where WHERE tup_secret.2.2 = 30"),
+    ] {
+        let mask_err = execute_command(
+            user_session.create_query_context(&BUILD_INFO).await?,
+            &masked_sql,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            mask_err.code(),
+            ErrorCode::PERMISSION_DENIED,
+            "expected PERMISSION_DENIED for `{masked_sql}`, got: {mask_err}"
+        );
+        if masked_sql.contains("tup_secret") {
+            assert!(
+                mask_err.message().contains("'tup_secret'"),
+                "expected top-level masked column name 'tup_secret' in `{mask_err}`"
+            );
+        }
+    }
 
-    // Unmasked column predicate still works when only `secret` is masked and no row policy is set.
+    // Unmasked scalar and unmasked tuple leaf predicates still work and prune via leaf stats.
     let unmasked_ok = execute_query(
         user_session.create_query_context(&BUILD_INFO).await?,
         &format!("REFRESH TABLE {db}.t_priv_where WHERE id = 1 LIMIT 0"),
@@ -1105,6 +1139,142 @@ async fn test_legacy_vc_mixed_counts_system_history_and_filtered_refresh_rbac() 
     .try_collect::<Vec<_>>()
     .await?;
     assert_eq!(decode_summary_rows(&unmasked_ok)[0].refreshed_blocks, 0);
+
+    let unmasked_tup_pruned = execute_query(
+        user_session.create_query_context(&BUILD_INFO).await?,
+        &format!("REFRESH TABLE {db}.t_priv_where WHERE pub_tup.2 = 999"),
+    )
+    .await?
+    .try_collect::<Vec<_>>()
+    .await?;
+    assert_eq!(
+        decode_summary_rows(&unmasked_tup_pruned)[0].refreshed_blocks,
+        0
+    );
+
+    // Also verify a schema with a preceding VIRTUAL computed column (shifting `path_indices[0]`
+    // relative to `schema.fields()`) and VIRTUAL/STORED columns referencing a masked nested tuple leaf.
+    {
+        use databend_common_expression::ComputedExpr;
+        use databend_common_expression::TableDataType;
+        use databend_common_expression::TableField;
+        use databend_common_expression::TableSchema;
+        use databend_common_expression::types::NumberDataType;
+        use databend_common_meta_app::schema::CreateOption;
+        use databend_common_meta_app::schema::CreateTableReq;
+        use databend_common_meta_app::schema::TableMeta;
+        use databend_common_meta_app::schema::TableNameIdent;
+        use databend_storages_common_table_meta::table::OPT_KEY_DATABASE_ID;
+
+        let db_id = catalog
+            .get_database(&tenant, &db)
+            .await?
+            .get_db_info()
+            .database_id
+            .db_id;
+        let i32_ty = TableDataType::Number(NumberDataType::Int32);
+        let null_i32_ty = TableDataType::Nullable(Box::new(i32_ty.clone()));
+        let nested_tup_ty = TableDataType::Tuple {
+            fields_name: vec!["a".to_string(), "nested".to_string()],
+            fields_type: vec![i32_ty.clone(), TableDataType::Tuple {
+                fields_name: vec!["x".to_string(), "y".to_string()],
+                fields_type: vec![i32_ty.clone(), i32_ty.clone()],
+            }],
+        };
+        let pub_tup_ty = TableDataType::Tuple {
+            fields_name: vec!["p".to_string(), "q".to_string()],
+            fields_type: vec![i32_ty.clone(), i32_ty.clone()],
+        };
+        let schema = Arc::new(TableSchema::new(vec![
+            TableField::new("id", i32_ty),
+            TableField::new("v_shift", null_i32_ty.clone())
+                .with_computed_expr(Some(ComputedExpr::Virtual("id + 1".to_string()))),
+            TableField::new("tup_secret", nested_tup_ty),
+            TableField::new("s_leak", null_i32_ty.clone())
+                .with_computed_expr(Some(ComputedExpr::Stored("tup_secret.2.2".to_string()))),
+            TableField::new("v_leak", null_i32_ty)
+                .with_computed_expr(Some(ComputedExpr::Virtual("tup_secret.2.2".to_string()))),
+            TableField::new("pub_tup", pub_tup_ty),
+        ]));
+        catalog
+            .create_table(CreateTableReq {
+                create_option: CreateOption::Create,
+                catalog_name: None,
+                name_ident: TableNameIdent {
+                    tenant: tenant.clone(),
+                    db_name: db.clone(),
+                    table_name: "t_priv_computed_tuple".to_string(),
+                },
+                table_meta: TableMeta {
+                    schema,
+                    engine: "FUSE".to_string(),
+                    options: [(OPT_KEY_DATABASE_ID.to_string(), db_id.to_string())].into(),
+                    ..Default::default()
+                },
+                source_table_option: None,
+                as_dropped: false,
+                materialized_view: None,
+                clone: None,
+                table_properties: None,
+                table_partition: None,
+            })
+            .await?;
+        let ctbl = catalog
+            .get_table(&tenant, &db, "t_priv_computed_tuple")
+            .await?;
+        let ctup_id = ctbl.schema().field_with_name("tup_secret")?.column_id();
+        catalog
+            .set_table_column_mask_policy(SetTableColumnMaskPolicyReq {
+                tenant: tenant.clone(),
+                table_id: ctbl.get_id(),
+                seq: MatchSeq::Exact(ctbl.get_table_info().ident.seq),
+                action: SetSecurityPolicyAction::Set(9004, vec![ctup_id]),
+                where_use_unmasked_value: true,
+            })
+            .await?;
+
+        alter_only.grants.grant_privileges(
+            &GrantObject::Table("default".into(), db.clone(), "t_priv_computed_tuple".into()),
+            (UserPrivilegeType::Alter | UserPrivilegeType::Select).into(),
+        );
+        set_meta_user(&user_session, alter_only).await?;
+
+        for computed_masked_sql in [
+            format!("REFRESH TABLE {db}.t_priv_computed_tuple WHERE tup_secret.2.2 = 30"),
+            format!("REFRESH TABLE {db}.t_priv_computed_tuple WHERE s_leak = 30"),
+            format!("REFRESH TABLE {db}.t_priv_computed_tuple WHERE v_leak = 30"),
+            format!(
+                "REFRESH STORED COLUMN s_leak ON {db}.t_priv_computed_tuple WHERE tup_secret.2.2 = 30"
+            ),
+        ] {
+            let err = execute_command(
+                user_session.create_query_context(&BUILD_INFO).await?,
+                &computed_masked_sql,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.code(),
+                ErrorCode::PERMISSION_DENIED,
+                "expected PERMISSION_DENIED for `{computed_masked_sql}`, got: {err}"
+            );
+            assert!(
+                err.message().contains("'tup_secret'"),
+                "expected 'tup_secret' in `{err}`"
+            );
+        }
+
+        let pub_ok = execute_query(
+            user_session.create_query_context(&BUILD_INFO).await?,
+            &format!(
+                "REFRESH TABLE {db}.t_priv_computed_tuple WHERE v_shift = 2 AND pub_tup.2 = 200 LIMIT 0"
+            ),
+        )
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+        assert_eq!(decode_summary_rows(&pub_ok)[0].refreshed_blocks, 0);
+    }
 
     // Attach a row access policy: any data-dependent REFRESH WHERE predicate must be rejected.
     catalog
