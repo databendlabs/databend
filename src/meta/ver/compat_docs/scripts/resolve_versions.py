@@ -19,6 +19,10 @@ OUTPUT = os.path.join(BASE_DIR, "generated", "resolved_min_compatibles.txt")
 
 EXT_PREFIX = "ext:"
 
+# Protocol floors without an exact MetaService entry in the release table.
+# Databend 1.2.890 first bundled the 260312 line, which meets 260217.0.0.
+SERVER_PROTOCOL_TO_BUNDLED_META = {"260217.0.0": "260312.0.0"}
+
 
 class ExternalMinCompatibles:
     """Resolves ext: CalVer references to databend repo tag versions.
@@ -107,6 +111,8 @@ class ExternalMinCompatibles:
             if ver not in self._min_compatibles:
                 return None
             resolved = self._min_compatibles[ver][ext_col]
+            if ext_col == 1 and resolved not in calver_to_tag:
+                resolved = SERVER_PROTOCOL_TO_BUNDLED_META.get(resolved, resolved)
             return calver_to_tag.get(resolved, resolved)
         return v
 

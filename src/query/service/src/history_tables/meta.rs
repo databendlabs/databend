@@ -26,6 +26,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storages_system::HistoryEtlError;
 use databend_meta_client::ClientHandle;
+use databend_meta_client::kvapi;
 use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::Operation;
 use databend_meta_client::types::TxnCondition;
@@ -325,13 +326,13 @@ impl HistoryMetaHandle {
     }
 
     pub async fn set_u64_to_meta(&self, meta_key: &str, value: u64) -> Result<()> {
-        self.meta_client
-            .upsert_kv(UpsertKV::new(
-                meta_key,
-                MatchSeq::Any,
-                Operation::Update(serde_json::to_vec(&value)?),
-                None,
-            ))
+        let upsert = UpsertKV::new(
+            meta_key,
+            MatchSeq::Any,
+            Operation::Update(serde_json::to_vec(&value)?),
+            None,
+        );
+        kvapi::KvApiExt::upsert_kv(&self.meta_client, upsert)
             .await
             .map_err(meta_service_error)?;
         Ok(())
@@ -346,11 +347,11 @@ impl HistoryMetaHandle {
     }
 
     async fn set_last_error(&self, meta_key: &str, error: &HistoryEtlError) -> Result<()> {
-        self.meta_client
-            .upsert_kv(UpsertKV::update(
-                format!("{}/last_error", meta_key),
-                &serde_json::to_vec(error)?,
-            ))
+        let upsert = UpsertKV::update(
+            format!("{}/last_error", meta_key),
+            &serde_json::to_vec(error)?,
+        );
+        kvapi::KvApiExt::upsert_kv(&self.meta_client, upsert)
             .await
             .map_err(meta_service_error)?;
         Ok(())
@@ -398,6 +399,7 @@ mod tests {
     use databend_common_base::runtime::spawn;
     use databend_common_exception::Result;
     use databend_common_meta_store::MetaStore;
+    use databend_meta_client::kvapi;
     use databend_meta_client::types::UpsertKV;
     use databend_meta_runtime::DatabendRuntime;
 
@@ -540,8 +542,7 @@ mod tests {
         let upsert = UpsertKV::update("test_heartbeat_key/heartbeat", &heartbeat_message)
             .with_ttl(Duration::from_secs(2));
 
-        meta_client
-            .upsert_kv(upsert)
+        kvapi::KvApiExt::upsert_kv(&meta_client, upsert)
             .await
             .map_err(meta_service_error)?;
 

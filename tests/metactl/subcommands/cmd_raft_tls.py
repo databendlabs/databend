@@ -156,6 +156,16 @@ def check_replication(cluster: LocalMetaCluster) -> None:
         for node_id in cluster.node_ids:
             value = get(cluster, node_id, key)
             assert value == label, (node_id, value)
+
+    print_step("Lua can read through a follower too")
+    address = cluster.grpc_address(follower)
+    script = f"""
+local client = metactl.new_grpc_client("{address}")
+local value, err = client:get("raft-tls/via-follower")
+assert(err == nil, tostring(err))
+assert(value and string.char(table.unpack(value.data)) == "follower")
+"""
+    run_ok(Metactl(address), ["lua", "--script", script])
     wait_for("every node to apply the same log", lambda: all_applied_alike(cluster))
 
 

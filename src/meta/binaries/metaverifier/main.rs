@@ -36,6 +36,7 @@ use databend_meta::runtime_api::SpawnApi;
 use databend_meta_client::ClientHandle;
 use databend_meta_client::DEFAULT_GRPC_MESSAGE_SIZE;
 use databend_meta_client::MetaGrpcClient;
+use databend_meta_client::kvapi;
 use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::Operation;
 use databend_meta_client::types::UpsertKV;
@@ -249,18 +250,14 @@ async fn verifier(
         let seq = MatchSeq::Any;
         let value = Operation::Update(node_key.as_bytes().to_vec());
 
-        let _res = client
-            .upsert_kv(UpsertKV::new(&node_key, seq, value, None))
-            .await?;
+        kvapi::KvApiExt::upsert_kv(client, UpsertKV::new(&node_key, seq, value, None)).await?;
 
         let n: u64 = rng.gen_range(0..=100);
         if n < remove_percent {
             let seq = MatchSeq::Any;
             let value = Operation::Delete;
 
-            let _res = client
-                .upsert_kv(UpsertKV::new(&node_key, seq, value, None))
-                .await?;
+            kvapi::KvApiExt::upsert_kv(client, UpsertKV::new(&node_key, seq, value, None)).await?;
         } else {
             kv.insert(node_key);
         }

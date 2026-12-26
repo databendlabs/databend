@@ -61,6 +61,7 @@ use databend_meta_client::ClientHandle;
 use databend_meta_client::DEFAULT_GRPC_MESSAGE_SIZE;
 use databend_meta_client::MetaGrpcClient;
 use databend_meta_client::errors::CreationError;
+use databend_meta_client::kvapi;
 use databend_meta_client::types::UpsertKV;
 use databend_meta_client::types::protobuf::WatchRequest;
 use databend_meta_runtime::DatabendRuntime;
@@ -287,7 +288,9 @@ impl App {
 
         let upsert = UpsertKV::update(args.key.clone(), args.value.as_bytes());
 
-        let res = client.upsert_kv(upsert).await?;
+        // Importing KvApiExt would shadow ClientHandle::get_kv on Arc<ClientHandle>
+        // and switch reads to an RPC that the follower does not forward.
+        let res = kvapi::KvApiExt::upsert_kv(&client, upsert).await?;
         println!(
             "upsert-result: {}: {:?} -> {:?}",
             res.ident.display(),
