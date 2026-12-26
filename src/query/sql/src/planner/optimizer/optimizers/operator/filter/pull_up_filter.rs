@@ -25,7 +25,6 @@ use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::operator::InferFilterOptimizer;
 use crate::optimizer::optimizers::operator::NormalizeDisjunctiveFilterOptimizer;
 use crate::plans::Filter;
-use crate::plans::FunctionCall;
 use crate::plans::JoinType;
 use crate::plans::RelOperator;
 use crate::plans::ScalarItem;
@@ -85,9 +84,7 @@ impl PullUpFilterOptimizer {
                 self.pull_up_others(s_expr)
             }
             RelOperator::Filter(_) => self.pull_up_filter(s_expr),
-            RelOperator::Join(join) if !join.is_lateral && !join.has_null_equi_condition() => {
-                self.pull_up_join(s_expr)
-            }
+            RelOperator::Join(join) if !join.is_lateral => self.pull_up_join(s_expr),
             RelOperator::EvalScalar(_) => self.pull_up_eval_scalar(s_expr),
             _ => self.pull_up_others(s_expr),
         }
@@ -144,18 +141,17 @@ impl PullUpFilterOptimizer {
         let mut join = join.clone();
         if pull_up_conditions {
             for condition in std::mem::take(&mut join.equi_conditions) {
-                let predicate = ScalarExpr::FunctionCall(FunctionCall::new(
-                    None,
-                    "eq".to_string(),
-                    vec![],
-                    vec![condition.left, condition.right],
-                )?);
-                self.predicates.push(predicate);
+                match condition.to_predicate()? {
+                    Some(predicate) => self.predicates.push(predicate),
+                    None => join.equi_conditions.push(condition),
+                }
             }
             for predicate in std::mem::take(&mut join.non_equi_conditions) {
                 self.predicates.extend(into_conjunctions(predicate));
             }
-            join.join_type = JoinType::Cross;
+            if join.equi_conditions.is_empty() {
+                join.join_type = JoinType::Cross;
+            }
         }
         let left = left.map_or_else(|| s_expr.left_child_arc(), Arc::new);
         let right = right.map_or_else(|| s_expr.right_child_arc(), Arc::new);

@@ -24,6 +24,7 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 
 use crate::ColumnSet;
 use crate::Symbol;
+use crate::binder::NullSafeEquality;
 use crate::optimizer::cost::eval_bcast;
 use crate::optimizer::cost::eval_bcast_with_required;
 use crate::optimizer::ir::Distribution;
@@ -35,6 +36,7 @@ use crate::optimizer::ir::RequiredProperty;
 use crate::optimizer::ir::Side;
 use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
+use crate::plans::FunctionCall;
 use crate::plans::JoinRuntimeFilter;
 use crate::plans::Operator;
 use crate::plans::PhysicalOperator;
@@ -261,6 +263,37 @@ impl JoinEquiCondition {
                 is_null_equal: is_null_equal.contains(&index),
             })
             .collect()
+    }
+
+    /// Whether `to_predicate` can express the condition. Not a NULL-safe key of a type whose
+    /// `=` differs from the equality of join keys.
+    pub fn has_predicate_form(&self) -> bool {
+        !self.is_null_equal || self.null_safe_equality().is_join_key()
+    }
+
+    /// The condition as a predicate that `JoinPredicate::equi_condition` turns into the same
+    /// key, or `None` if there is no such predicate.
+    pub fn to_predicate(&self) -> Result<Option<ScalarExpr>> {
+        if !self.has_predicate_form() {
+            return Ok(None);
+        }
+        Ok(Some(if self.is_null_equal {
+            self.null_safe_equality().to_scalar()?
+        } else {
+            FunctionCall::new(None, "eq", vec![], vec![
+                self.left.clone(),
+                self.right.clone(),
+            ])?
+            .into()
+        }))
+    }
+
+    fn null_safe_equality(&self) -> NullSafeEquality<'_> {
+        NullSafeEquality {
+            left: &self.left,
+            right: &self.right,
+            matches_nulls: true,
+        }
     }
 }
 
