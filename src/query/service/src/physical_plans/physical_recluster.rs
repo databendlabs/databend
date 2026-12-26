@@ -438,8 +438,6 @@ pub struct ReclusterRangeSink {
     #[serde(default)]
     pub is_local: bool,
     #[serde(default)]
-    pub spill_policy: String,
-    #[serde(default)]
     pub removed_segments: usize,
     #[serde(default)]
     pub retained_blocks: usize,
@@ -485,11 +483,6 @@ impl IPhysicalPlan for ReclusterRangeSink {
         let is_mv = is_materialized_view_engine(self.table_info.engine());
         let has_vc = self.virtual_column_layout.is_some();
         let has_ttl = self.ttl.is_some();
-        let spill = if self.spill_policy.is_empty() {
-            "enabled"
-        } else {
-            self.spill_policy.as_str()
-        };
         let mode = if self.use_lineage_gather {
             self.lineage_mode
                 .map_or("lineage_single", RangeLineageMode::as_str)
@@ -595,11 +588,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
             if tight > 0 {
                 stages.push("TightBlockPrefetch");
             }
-            if spill == "disabled" {
-                stages.push("InMemBucketSort(WinnerTree)");
-            } else {
-                stages.push("SpillableBucketSort(WinnerTree)");
-            }
+            stages.push("InMemBucketSort");
             if is_mv {
                 stages.push("MvReaggregate");
             }
@@ -615,8 +604,8 @@ impl IPhysicalPlan for ReclusterRangeSink {
             )
         } else {
             format!(
-                "features: [spill: {}, virtual_column: {}, ttl_filter: {}]",
-                spill, has_vc, has_ttl
+                "features: [virtual_column: {}, ttl_filter: {}]",
+                has_vc, has_ttl
             )
         };
         let mut nodes = vec![
@@ -770,8 +759,6 @@ impl IPhysicalPlan for ReclusterRangeSink {
         }
 
         self.input.build_pipeline(builder)?;
-        let spiller = ReclusterSpiller::create(builder.ctx.clone())?;
-        let memory_settings = spiller.memory_settings().clone();
         let sorter = ServiceSortRunner {
             ctx: builder.ctx.clone(),
         };
@@ -801,8 +788,6 @@ impl IPhysicalPlan for ReclusterRangeSink {
             self.virtual_column_layout.clone(),
             self.table_meta_timestamps,
             self.ttl.as_ref(),
-            spiller,
-            memory_settings,
             &sorter,
         )
     }
@@ -822,8 +807,6 @@ pub struct Recluster {
     pub tasks: Vec<NodeTaskPlan>,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
-    #[serde(default)]
-    pub spill_policy: String,
     #[serde(default)]
     pub removed_segments: usize,
     #[serde(default)]
@@ -855,11 +838,6 @@ impl IPhysicalPlan for Recluster {
         let is_mv = is_materialized_view_engine(self.table_info.engine());
         let has_vc = self.tasks.iter().any(|t| t.virtual_column_layout.is_some());
         let has_ttl = self.ttl.is_some() && self.tasks.iter().any(|t| t.ttl_filter);
-        let spill = if self.spill_policy.is_empty() {
-            "enabled"
-        } else {
-            self.spill_policy.as_str()
-        };
         let nodes = match self.layout {
             ReclusterTaskLayout::MetadataOnly => vec![
                 FormatTreeNode::new(format!("table: {table_name}, cluster_key: {cluster_key}")),
@@ -885,11 +863,7 @@ impl IPhysicalPlan for Recluster {
                 }
                 if is_hilbert {
                     stages.push("HilbertKeyEncode");
-                    stages.push(if spill == "disabled" {
-                        "InMemSort"
-                    } else {
-                        "SpillableSort"
-                    });
+                    stages.push("HilbertSort");
                 } else {
                     stages.push("CentroidAssignSort");
                 }
@@ -900,17 +874,8 @@ impl IPhysicalPlan for Recluster {
                     stages.push("VirtualColumnSidecar");
                 }
                 stages.push("BlockSerialize");
-                let features = if is_hilbert {
-                    format!(
-                        "features: [spill: {}, virtual_column: {}, ttl_filter: {}]",
-                        spill, has_vc, has_ttl
-                    )
-                } else {
-                    format!(
-                        "features: [virtual_column: {}, ttl_filter: {}]",
-                        has_vc, has_ttl
-                    )
-                };
+                let features =
+                    format!("features: [virtual_column: {has_vc}, ttl_filter: {has_ttl}]");
                 let mut out = vec![
                     FormatTreeNode::new(format!("table: {table_name}, cluster_key: {cluster_key}")),
                     FormatTreeNode::new(format!(

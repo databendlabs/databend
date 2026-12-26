@@ -2,7 +2,7 @@
 # Covers multi-col + expr keys, ALTER CLUSTER BY, skewed + NULL keys, WHERE, PARTITION BY,
 # retired setting no-op, and complete distributed EXPLAIN / EXPLAIN FRAGMENTS pinning across
 # VKR (`lineage_vkr` + per-slice block pruning + FTS merge + VC sidecar), distributed Range Shuffle
-# (`FastZstd` pass-through + forced bucket-sort disk spill), Mode 1 (`lineage_components`),
+# (`FastZstd` pass-through + in-memory bucket sort), Mode 1 (`lineage_components`),
 # Mode 2 (`lineage_sharded_premerge`), and distributed multi-task `Hilbert`.
 
 statement ok
@@ -348,13 +348,10 @@ SELECT (info:max_depth::INT <= 1)::INT FROM clustering_information('db_dist_rang
 ----
 1
 
-# 8. Distributed Phase-A/B Bucket Sort Disk Spill (`force_sort_data_spill = 1`) + FastZstd pass-through
+# 8. Distributed Phase-A/B In-Memory Bucket Sort + FastZstd pass-through
 #    + Virtual Column sidecar rebuild after ALTER CLUSTER BY, pinned end-to-end via EXPLAIN!
 statement ok
 ALTER TABLE t_vkr_fts CLUSTER BY (-k)
-
-statement ok
-SET force_sort_data_spill = 1
 
 query T
 EXPLAIN ALTER TABLE t_vkr_fts RECLUSTER FINAL
@@ -368,8 +365,8 @@ CommitSink
         ├── mode: range_shuffle
         ├── execution: distributed (cluster_nodes: 3, buckets_per_node: 1, flight_pass_through: fast_zstd)
         ├── input_blocks: 3 (phase_a: 3, tight_bypass: 0), rows: 800, commit: [removed_segments: 1, retained_blocks: 0]
-        ├── pipeline: [PhaseAChannelBuffer(FastZstd) -> SpillableBucketSort(WinnerTree) -> VirtualColumnSidecar -> BlockSerialize]
-        ├── features: [spill: forced, virtual_column: true, ttl_filter: false]
+        ├── pipeline: [PhaseAChannelBuffer(FastZstd) -> InMemBucketSort -> VirtualColumnSidecar -> BlockSerialize]
+        ├── features: [virtual_column: true, ttl_filter: false]
         ├── node slices
         │   ├── node[0]: buckets: [0..=0], tight_bypass_blocks: 0, tight_rows: 0
         │   ├── node[1]: buckets: [1..=1], tight_bypass_blocks: 0, tight_rows: 0
@@ -383,9 +380,6 @@ CommitSink
 
 statement ok
 ALTER TABLE t_vkr_fts RECLUSTER FINAL
-
-statement ok
-UNSET force_sort_data_spill
 
 query III
 SELECT count(), sum(k), count_if(wide_payload LIKE 'P%') FROM t_vkr_fts
@@ -543,8 +537,8 @@ CommitSink
         ├── mode: range_shuffle
         ├── execution: distributed (cluster_nodes: 3, buckets_per_node: 4, flight_pass_through: fast_zstd)
         ├── input_blocks: 72 (phase_a: 72, tight_bypass: 0), rows: 7200, commit: [removed_segments: 72, retained_blocks: 0]
-        ├── pipeline: [PhaseAChannelBuffer(FastZstd) -> SpillableBucketSort(WinnerTree) -> BlockSerialize]
-        ├── features: [spill: enabled, virtual_column: false, ttl_filter: false]
+        ├── pipeline: [PhaseAChannelBuffer(FastZstd) -> InMemBucketSort -> BlockSerialize]
+        ├── features: [virtual_column: false, ttl_filter: false]
         ├── node slices
         │   ├── node[0]: buckets: [0..=3], tight_bypass_blocks: 0, tight_rows: 0
         │   ├── node[1]: buckets: [4..=7], tight_bypass_blocks: 0, tight_rows: 0
@@ -588,8 +582,8 @@ CommitSink
         ├── mode: hilbert
         ├── execution: distributed (tasks: 3)
         ├── input_blocks: 27, rows: 54, commit: [removed_segments: 3, retained_blocks: 0]
-        ├── pipeline: [ParquetRead -> HilbertKeyEncode -> SpillableSort -> BlockSerialize]
-        ├── features: [spill: enabled, virtual_column: false, ttl_filter: false]
+        ├── pipeline: [ParquetRead -> HilbertKeyEncode -> HilbertSort -> BlockSerialize]
+        ├── features: [virtual_column: false, ttl_filter: false]
         └── node tasks
             ├── task[0]: blocks: 9, rows: 18, target_level: 1
             ├── task[1]: blocks: 9, rows: 18, target_level: 1

@@ -18,7 +18,7 @@
 //!   multi-node lineage partitioning, and Sampled Virtual Key-Range (`[lo, hi)`) partitioning.
 //! - [`lineage`]: key-first streaming Parquet page gather with VKR `[lo, hi)` slicing and
 //!   100%-dead leading page CPU skipping.
-//! - [`shuffle`]: quantile split-key routing, `RangePartitionRouter`, and spill-capable
+//! - [`shuffle`]: quantile split-key routing, `RangePartitionRouter`, and pure in-memory
 //!   Phase-A/B `ReclusterBucketSortProcessor`.
 
 pub mod lineage;

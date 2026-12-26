@@ -1,7 +1,7 @@
 # Pin (`EXPLAIN`) all standalone FUSE recluster execution modes, operator pipelines,
 # cost-model thresholds, and feature flags so future changes cannot silently regress
 # wide-column lineage gather, virtual-column sidecar streaming, inverted-index merge,
-# spill policies, metadata-only repacks, exotic-key global sort fallback, Hilbert, or Vector.
+# metadata-only repacks, computed-key range shuffle, Hilbert, or Vector.
 
 statement ok
 DROP DATABASE IF EXISTS db_explain_recluster
@@ -77,8 +77,8 @@ CommitSink
     ├── mode: range_shuffle
     ├── execution: local (nodes: 1)
     ├── input_blocks: 2 (phase_a: 2, tight_bypass: 0), rows: 400, commit: [removed_segments: 2, retained_blocks: 0]
-    ├── pipeline: [LocalBucketRoute -> SpillableBucketSort(WinnerTree) -> VirtualColumnSidecar -> BlockSerialize]
-    ├── features: [spill: enabled, virtual_column: true, ttl_filter: false]
+    ├── pipeline: [LocalBucketRoute -> InMemBucketSort -> VirtualColumnSidecar -> BlockSerialize]
+    ├── features: [virtual_column: true, ttl_filter: false]
     └── ReclusterRangeSource
         ├── phase_a_blocks: 2, read_rows: 400
         └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
@@ -140,8 +140,7 @@ CommitSink
     └── ReclusterRangeSource
         └── phase_a_blocks: 0 (bypassed)
 
-# 2. Unordered / altered cluster key -> `range_shuffle` with spill policy tracking
-#    (`enabled`, `forced`, `disabled`).
+# 2. Unordered / altered cluster key -> in-memory `range_shuffle`.
 statement ok
 ALTER TABLE t_wide_vc_fts CLUSTER BY (-k)
 
@@ -154,53 +153,11 @@ CommitSink
     ├── mode: range_shuffle
     ├── execution: local (nodes: 1)
     ├── input_blocks: 2 (phase_a: 2, tight_bypass: 0), rows: 400, commit: [removed_segments: 1, retained_blocks: 0]
-    ├── pipeline: [LocalBucketRoute -> SpillableBucketSort(WinnerTree) -> VirtualColumnSidecar -> BlockSerialize]
-    ├── features: [spill: enabled, virtual_column: true, ttl_filter: false]
+    ├── pipeline: [LocalBucketRoute -> InMemBucketSort -> VirtualColumnSidecar -> BlockSerialize]
+    ├── features: [virtual_column: true, ttl_filter: false]
     └── ReclusterRangeSource
         ├── phase_a_blocks: 2, read_rows: 400
         └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
-
-statement ok
-SET force_sort_data_spill = 1
-
-query T
-EXPLAIN ALTER TABLE t_wide_vc_fts RECLUSTER FINAL
-----
-CommitSink
-└── ReclusterRangeSink
-    ├── table: db_explain_recluster.t_wide_vc_fts, cluster_key: (- k), target_level: 1
-    ├── mode: range_shuffle
-    ├── execution: local (nodes: 1)
-    ├── input_blocks: 2 (phase_a: 2, tight_bypass: 0), rows: 400, commit: [removed_segments: 1, retained_blocks: 0]
-    ├── pipeline: [LocalBucketRoute -> SpillableBucketSort(WinnerTree) -> VirtualColumnSidecar -> BlockSerialize]
-    ├── features: [spill: forced, virtual_column: true, ttl_filter: false]
-    └── ReclusterRangeSource
-        ├── phase_a_blocks: 2, read_rows: 400
-        └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
-
-statement ok
-UNSET force_sort_data_spill
-
-statement ok
-SET query_out_of_memory_behavior = 'throw'
-
-query T
-EXPLAIN ALTER TABLE t_wide_vc_fts RECLUSTER FINAL
-----
-CommitSink
-└── ReclusterRangeSink
-    ├── table: db_explain_recluster.t_wide_vc_fts, cluster_key: (- k), target_level: 1
-    ├── mode: range_shuffle
-    ├── execution: local (nodes: 1)
-    ├── input_blocks: 2 (phase_a: 2, tight_bypass: 0), rows: 400, commit: [removed_segments: 1, retained_blocks: 0]
-    ├── pipeline: [LocalBucketRoute -> InMemBucketSort(WinnerTree) -> VirtualColumnSidecar -> BlockSerialize]
-    ├── features: [spill: disabled, virtual_column: true, ttl_filter: false]
-    └── ReclusterRangeSource
-        ├── phase_a_blocks: 2, read_rows: 400
-        └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
-
-statement ok
-UNSET query_out_of_memory_behavior
 
 # 3. TTL whole-segment drop / metadata-only repack (`mode: metadata_only`) vs row-level `ttl_filter: true`.
 statement ok
@@ -275,8 +232,8 @@ CommitSink
     ├── mode: range_shuffle
     ├── execution: local (nodes: 1)
     ├── input_blocks: 2 (phase_a: 2, tight_bypass: 0), rows: 100, commit: [removed_segments: 2, retained_blocks: 0]
-    ├── pipeline: [LocalBucketRoute -> SpillableBucketSort(WinnerTree) -> BlockSerialize]
-    ├── features: [spill: enabled, virtual_column: false, ttl_filter: false]
+    ├── pipeline: [LocalBucketRoute -> InMemBucketSort -> BlockSerialize]
+    ├── features: [virtual_column: false, ttl_filter: false]
     └── ReclusterRangeSource
         ├── phase_a_blocks: 2, read_rows: 100
         └── pipeline: [ParquetRead -> ClusterKeyEval -> RangeScatter]
@@ -297,8 +254,8 @@ CommitSink
     ├── mode: hilbert
     ├── execution: local (tasks: 1)
     ├── input_blocks: 9, rows: 18, commit: [removed_segments: 1, retained_blocks: 0]
-    ├── pipeline: [ParquetRead -> HilbertKeyEncode -> SpillableSort -> BlockSerialize]
-    └── features: [spill: enabled, virtual_column: false, ttl_filter: false]
+    ├── pipeline: [ParquetRead -> HilbertKeyEncode -> HilbertSort -> BlockSerialize]
+    └── features: [virtual_column: false, ttl_filter: false]
 
 statement ok
 SET vector_index_build_threshold = 0

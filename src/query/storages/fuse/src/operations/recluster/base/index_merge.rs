@@ -286,6 +286,16 @@ impl ReclusterIndexMergeState {
         self.lineage_cv.notify_all();
     }
 
+    /// Cancels an empty-output VKR slice while still publishing `partition_filtered_rows`
+    /// so `finish_outputs()` verifies exact row conservation (`0 + owned_expired + partition_filtered == expected`).
+    pub fn abort_with_partition_filtered(&self, partition_filtered_rows: u64) {
+        self.cancelled.store(true, Ordering::Release);
+        let mut slot = self.lineage.lock().unwrap();
+        slot.partition_filtered_rows = partition_filtered_rows;
+        slot.aborted = true;
+        self.lineage_cv.notify_all();
+    }
+
     fn run_worker(&self) -> Result<MergedIndexOutputs> {
         let (abort_checker, cancelled) = (self.abort_checker.clone(), self.cancelled.clone());
         let check: BlockIndexMergeCheck = Arc::new(move || {

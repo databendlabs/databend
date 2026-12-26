@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Range recluster Phase-A/B execution: scatter routing, spill-capable bucket sort,
+//! Range recluster Phase-A/B execution: scatter routing, pure in-memory bucket sort,
 //! and sink pipeline builders.
 
 pub mod bucket_sort;

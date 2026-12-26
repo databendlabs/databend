@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Sink pipeline builders for `Range` reclustering (Lineage Gather sink, spill-capable
-//! Bucket Sort sink, and exotic-key global sort fallback).
+//! Sink pipeline builders for `Range` reclustering (Lineage Gather sink, pure in-memory
+//! Phase-A/B Bucket Sort sink, and exotic-key global sort fallback).
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -37,13 +37,11 @@ use databend_common_metrics::storage::metrics_inc_recluster_row_nums_to_read;
 use databend_common_pipeline::basic::create_resize_item;
 use databend_common_pipeline::core::Pipe;
 use databend_common_pipeline::core::Pipeline;
-use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::build_ordered_compact_pipeline;
 use databend_common_pipeline_transforms::processors::Transform;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
-use databend_common_pipeline_transforms::traits::DataBlockSpill;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use super::bucket_sort::NodeBucketSortState;
@@ -192,10 +190,10 @@ pub fn build_range_lineage_sink_pipeline(
     )
 }
 
-/// Mounts the spill-capable Phase-A/B Bucket Sort (or `ReclusterSortRunner` exotic-key fallback),
+/// Mounts the pure in-memory Phase-A/B Bucket Sort (or `ReclusterSortRunner` exotic-key fallback),
 /// optional `AggregatingFuse` MV re-aggregation, and Serialize tail onto `pipeline`.
 #[allow(clippy::too_many_arguments)]
-pub fn build_range_sort_sink_pipeline<S: DataBlockSpill, C: ShuffleFrameCodec>(
+pub fn build_range_sort_sink_pipeline<C: ShuffleFrameCodec>(
     ctx: Arc<dyn TableContext>,
     pipeline: &mut Pipeline,
     table: &FuseTable,
@@ -215,8 +213,6 @@ pub fn build_range_sort_sink_pipeline<S: DataBlockSpill, C: ShuffleFrameCodec>(
     virtual_column_layout: Option<VirtualColumnLayout>,
     table_meta_timestamps: TableMetaTimestamps,
     ttl: Option<&RemoteExpr<String>>,
-    spiller: S,
-    memory_settings: MemorySettings,
     sorter: &dyn ReclusterSortRunner,
 ) -> Result<()> {
     let deleted_rows = if let Some(key_desc) = key_desc {
@@ -246,15 +242,14 @@ pub fn build_range_sort_sink_pipeline<S: DataBlockSpill, C: ShuffleFrameCodec>(
             wave_total_bytes,
             num_workers,
             is_local,
-            memory_settings,
         )?;
         let items: Vec<_> = (0..num_workers)
-            .map(|w| ReclusterBucketSortProcessor::create_item(w, shared.clone(), spiller.clone()))
+            .map(|w| ReclusterBucketSortProcessor::create_item(w, shared.clone()))
             .collect::<Result<_>>()?;
         pipeline.add_pipe(Pipe::create(num_workers, num_workers, items));
 
         let num_ser = recommended_recluster_serializers(
-            shared.spill_limit,
+            shared.node_budget,
             shared.bytes_per_block,
             num_workers,
             virtual_column_layout.is_some(),

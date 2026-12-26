@@ -14,7 +14,7 @@
 
 //! Modular FUSE table reclustering architecture:
 //! - [`base`]: shared metadata scanner, unified memory budgets, sort runner trait, and index merge.
-//! - [`range`]: unified 1D scalar `CLUSTER BY` engine (VKR lineage gather + spill-capable bucket sort).
+//! - [`range`]: unified 1D scalar `CLUSTER BY` engine (VKR lineage gather + in-memory bucket sort).
 //! - [`hilbert`]: 2D `CLUSTER BY HILBERT(...)` MBR witness planner, range exchange, and spill buffer.
 //! - [`vector`]: `CLUSTER BY (..., vec_col)` sphere overlap planner and K-means layout clustering.
 //! - [`table`]: `FuseTable::plan_recluster` entry point and `ReclusterRoundPlan`.

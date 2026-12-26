@@ -1104,10 +1104,6 @@ impl LineageHub {
         let block = self
             .spec
             .complete_block(DataBlock::new(entries, run.rows))?;
-        let ttl_alive = match &self.ttl {
-            Some(ttl) => ttl.alive_rows(&block)?,
-            None => None,
-        };
         let range_alive = match (&self.spec.key_range, &self.spec.var_keys) {
             (Some((lo, hi)), Some(var_keys)) if lo.is_some() || hi.is_some() => {
                 let enc = VariableRowConverter::new(var_keys.clone())?.convert(&block)?;
@@ -1125,19 +1121,18 @@ impl LineageHub {
             }
             _ => None,
         };
-        let (alive, part_filtered) = match (ttl_alive, range_alive) {
-            (Some(a), Some(b)) => {
-                let ttl_true = a.true_count();
-                let comb = &a & &b;
-                let pf = ttl_true.saturating_sub(comb.true_count()) as u64;
-                (Some(comb), pf)
-            }
-            (Some(a), None) => (Some(a), 0),
-            (None, Some(b)) => {
-                let pf = b.len().saturating_sub(b.true_count()) as u64;
-                (Some(b), pf)
-            }
-            (None, None) => (None, 0),
+        let ttl_alive = match &self.ttl {
+            Some(ttl) => ttl.alive_rows_in_mask(&block, range_alive.as_ref())?,
+            None => None,
+        };
+        let part_filtered = range_alive
+            .as_ref()
+            .map_or(0u64, |b| b.len().saturating_sub(b.true_count()) as u64);
+        let alive = match (ttl_alive, range_alive) {
+            (Some(a), Some(b)) => Some(&a & &b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
 
         let plan_inputs = {
@@ -1205,8 +1200,8 @@ impl LineageHub {
         drop(key_blocks);
         let outputs = plan.ranges.len();
         let plan_rows = plan.lineage.len();
-        // Note: `self.ttl.alive_rows(&block)` in `decode_key_run` already recorded
-        // `ttl_expired` into `ttl.deleted_rows()`, so do not add it a second time here.
+        // Note: `self.ttl.alive_rows_in_mask(&block, range_alive.as_ref())` in `decode_key_run`
+        // already recorded `ttl_expired` (owned expired rows only) into `ttl.deleted_rows()`.
         let ttl_expired = plan.filtered_rows().saturating_sub(partition_filtered_rows);
         if outputs == 0 {
             if let Some(merge) = &self.index_merge {
@@ -1215,7 +1210,9 @@ impl LineageHub {
                         "recluster lineage produced no outputs for index merge",
                     ));
                 }
-                merge.state.abort();
+                merge
+                    .state
+                    .abort_with_partition_filtered(partition_filtered_rows);
             }
             self.inner.lock().phase = HubPhase::Finished;
             self.wake(true, true);

@@ -641,8 +641,16 @@ fn vkr_node_peak_mem(
         .map(|&i| blocks[i].meta.row_count as usize)
         .fold(0usize, usize::saturating_add);
     let slice_rows = total_rows.div_ceil(k);
-    let lineage_bytes =
-        slice_rows.saturating_mul(8usize.saturating_add(costs.index_lineage_per_row));
+    // `RowMapping::build_with_removed` allocates `(dest_ord, dest_row)` (`8 B/row`) across all
+    // source rows in `node_idxs`, while output `plan.lineage` (`8 B`) + output index `SourceRows`
+    // (`12 B`) scale with `slice_rows` (`1 / k`).
+    let full_source_map_per_row = costs.index_lineage_per_row.min(8);
+    let slice_index_per_row = costs
+        .index_lineage_per_row
+        .saturating_sub(full_source_map_per_row);
+    let lineage_bytes = total_rows
+        .saturating_mul(full_source_map_per_row)
+        .saturating_add(slice_rows.saturating_mul(8usize.saturating_add(slice_index_per_row)));
     let key_bytes = node_idxs.len().saturating_mul(costs.avg_key);
     let active_runs = max_overlap_depth(node_idxs, blocks)
         .saturating_add(window_outputs.saturating_mul(2))
@@ -1368,7 +1376,6 @@ fn select_wave_block_indices(
     blocks: &[&ReclusterBlock],
     budgets: RangeWaveBudgets,
     max_segments: usize,
-    spill_enabled: bool,
 ) -> Vec<usize> {
     let tot_u: usize = candidates
         .iter()
@@ -1394,12 +1401,7 @@ fn select_wave_block_indices(
             c.saturating_add(comp),
         );
         if !budgets.fits(nu, nc, false) {
-            if !spill_enabled {
-                continue;
-            }
-            if !sel.is_empty() {
-                break;
-            }
+            continue;
         }
         sel.push(i);
         (u, c) = (nu, nc);
@@ -1456,11 +1458,10 @@ fn pick_best_wave_group(
     nodes: usize,
     budgets: RangeWaveBudgets,
     is_mv: bool,
-    spill_enabled: bool,
     cross_level_fits: impl Fn(&[usize]) -> bool,
 ) -> Option<SelectedWaveGroup> {
     let props = &scanner.properties;
-    // Priority tuple: `(is_small_compaction, is_unordered, is_cross_level, depth_or_count, bytes)`
+    // Priority tuple: `(is_unordered, is_hotspot_overlap, is_cross_level, depth_or_count, bytes)`
     type WavePriority = (bool, bool, bool, usize, usize);
     let mut best: Option<(WavePriority, SelectedWaveGroup)> = None;
     let is_unord = |idxs: &[usize]| {
@@ -1496,7 +1497,7 @@ fn pick_best_wave_group(
                 .map(|&i| blocks[i].index.segment_idx)
                 .collect::<HashSet<_>>()
                 .len();
-            let prio = (false, false, true, peak, tot_u);
+            let prio = (false, true, true, peak, tot_u);
             if (budgets.fits(tot_u, tot_c, true) || cross_level_fits(&cands))
                 && segs <= MAX_SEGMENT_LOCATIONS_PER_CLAIM
                 && !only_moves_boundaries(&cands, blocks, &props.block_thresholds)
@@ -1517,14 +1518,14 @@ fn pick_best_wave_group(
         if idxs.is_empty() {
             continue;
         }
-        // 1. Sub-threshold physical small-block compaction takes precedence over depth gates.
+        // 1. Sub-threshold physical small-block compaction (ranked below genuine key-overlap hotspots).
         if scanner.merges_small_blocks(group, &idxs, blocks) {
             let bytes: usize = idxs
                 .iter()
                 .map(|&i| blocks[i].meta.block_size as usize)
                 .sum();
             let unord = is_unord(&idxs);
-            let prio = (true, unord, false, idxs.len(), bytes);
+            let prio = (unord, false, false, idxs.len(), bytes);
             if best.as_ref().is_none_or(|(bp, _)| prio > *bp) {
                 best = Some((prio, SelectedWaveGroup {
                     group_opt: Some(group),
@@ -1545,15 +1546,13 @@ fn pick_best_wave_group(
                 idxs.into_iter()
                     .partition(|&i| matches!(blocks[i].stats, ReclusterBlockStats::Original))
             };
-            if !spill_enabled {
-                unord_idxs.retain(|&i| (blocks[i].meta.block_size as usize) <= budgets.max_uncomp);
-            }
+            unord_idxs.retain(|&i| (blocks[i].meta.block_size as usize) <= budgets.max_uncomp);
             if (!is_mv && !unord_idxs.is_empty()) || (is_mv && unord_idxs.len() >= 2) {
                 let bytes: usize = unord_idxs
                     .iter()
                     .map(|&i| blocks[i].meta.block_size as usize)
                     .sum();
-                let prio = (false, true, false, unord_idxs.len(), bytes);
+                let prio = (true, false, false, unord_idxs.len(), bytes);
                 if best.as_ref().is_none_or(|(bp, _)| prio > *bp) {
                     best = Some((prio, SelectedWaveGroup {
                         group_opt: Some(group),
@@ -1574,7 +1573,7 @@ fn pick_best_wave_group(
                     .iter()
                     .map(|&i| blocks[i].meta.block_size as usize)
                     .sum();
-                let prio = (false, false, false, peak, bytes);
+                let prio = (false, true, false, peak, bytes);
                 if best.as_ref().is_none_or(|(bp, _)| prio > *bp) {
                     best = Some((prio, SelectedWaveGroup {
                         group_opt: Some(group),
@@ -1596,7 +1595,7 @@ fn pick_best_wave_group(
                 .iter()
                 .map(|&i| blocks[i].meta.block_size as usize)
                 .sum();
-            let prio = (false, false, false, peak, bytes);
+            let prio = (false, true, false, peak, bytes);
             if best.as_ref().is_none_or(|(bp, _)| prio > *bp) {
                 best = Some((prio, SelectedWaveGroup {
                     group_opt: Some(group),
@@ -1833,7 +1832,13 @@ pub async fn plan_range_round(
         .get_memory_usage()
         .max(ctx.get_max_node_memory_usage());
     let max_query_mem = settings.get_max_query_memory_usage()? as usize;
-    let spill_enabled =
+    let avail_node_mem = match (max_mem > 0, max_query_mem > 0) {
+        (true, true) => max_mem.saturating_sub(used_mem).min(max_query_mem),
+        (true, false) => max_mem.saturating_sub(used_mem),
+        (false, true) => max_query_mem,
+        (false, false) => 0,
+    };
+    let use_node_mem =
         ctx.get_enable_sort_spill() && settings.get_query_out_of_memory_behavior()?.is_spilling();
     let budgets = range_wave_budgets(
         cluster_nodes,
@@ -1843,17 +1848,11 @@ pub async fn plan_range_round(
         used_mem,
         settings.get_sort_spilling_memory_ratio()?,
         max_query_mem,
-        spill_enabled,
+        use_node_mem,
         cluster_nodes == 1 || settings.get_query_flight_compression()?.is_some(),
     );
     let per_node_in_mem = (budgets.in_mem_single / cluster_nodes.max(1)).max(1);
-    let lineage_mem_budget = if spill_enabled {
-        let avail_node_mem = match (max_mem > 0, max_query_mem > 0) {
-            (true, true) => max_mem.saturating_sub(used_mem).min(max_query_mem),
-            (true, false) => max_mem.saturating_sub(used_mem),
-            (false, true) => max_query_mem,
-            (false, false) => per_node_in_mem,
-        };
+    let lineage_mem_budget = if use_node_mem && avail_node_mem > 0 {
         (avail_node_mem * 40 / 100).max(per_node_in_mem)
     } else {
         per_node_in_mem
@@ -1971,7 +1970,6 @@ pub async fn plan_range_round(
                 cluster_nodes,
                 budgets,
                 is_mv,
-                spill_enabled,
                 |cands| {
                     let merge_ok = group_has_mergeable_inverted_index(&merge_specs, cands, &blocks)
                         .unwrap_or(false);
@@ -2086,7 +2084,7 @@ pub async fn plan_range_round(
                 })
                 .flatten();
 
-            let comp_idxs = if !is_unordered && !fallback_global_sort {
+            let comp_idxs = if !is_unordered && !is_small_compaction && !fallback_global_sort {
                 restrict_to_hotspot_component(&group_idxs, peak_set.as_ref(), &blocks, &key_types)?
             } else {
                 group_idxs.clone()
@@ -2295,7 +2293,6 @@ pub async fn plan_range_round(
                             &blocks,
                             wave_budgets,
                             MAX_SEGMENT_LOCATIONS_PER_CLAIM,
-                            spill_enabled,
                         ),
                         None,
                         None,
@@ -2670,9 +2667,11 @@ mod tests {
             make_blk(1, 1, 49, 98, 10_000, 1, false),
         ];
         let t_refs: Vec<_> = touching.iter().collect();
-        let mut thresholds = BlockThresholds::default();
-        thresholds.max_rows_per_block = 100;
-        thresholds.min_rows_per_block = 80;
+        let thresholds = BlockThresholds {
+            max_rows_per_block: 100,
+            min_rows_per_block: 80,
+            ..Default::default()
+        };
         assert!(only_moves_boundaries(&[0, 1], &t_refs, &thresholds));
     }
 

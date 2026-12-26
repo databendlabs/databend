@@ -978,7 +978,8 @@ async fn test_vector_mixed_and_vector_only_overlap_selection() -> anyhow::Result
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_hilbert_and_range_core_execution_with_spill_and_lineage() -> anyhow::Result<()> {
+async fn test_hilbert_and_range_core_execution_with_lineage_and_in_mem_sort() -> anyhow::Result<()>
+{
     let fixture = TestFixture::setup().await?;
     fixture.create_default_database().await?;
     let db = fixture.default_db_name();
@@ -987,7 +988,7 @@ async fn test_hilbert_and_range_core_execution_with_spill_and_lineage() -> anyho
         .get_settings()
         .set_setting("enable_compact_after_write".to_string(), "0".to_string())?;
 
-    // 1. Hilbert clustering end-to-end with forced sort data spill.
+    // 1. Hilbert clustering end-to-end.
     let h_tbl = format!("{db}.t_hilbert_core");
     fixture
         .execute_command(&format!(
@@ -1002,13 +1003,7 @@ async fn test_hilbert_and_range_core_execution_with_spill_and_lineage() -> anyho
             .await?;
     }
     fixture
-        .execute_command("SET force_sort_data_spill = 1")
-        .await?;
-    fixture
         .execute_command(&format!("ALTER TABLE {h_tbl} RECLUSTER FINAL"))
-        .await?;
-    fixture
-        .execute_command("UNSET force_sort_data_spill")
         .await?;
     let h_table = fixture
         .new_query_ctx()
@@ -1021,8 +1016,7 @@ async fn test_hilbert_and_range_core_execution_with_spill_and_lineage() -> anyho
         .unwrap();
     assert_eq!(h_snap.summary.row_count, 500);
 
-    // 2. Range wide-table Lineage Gather + Inverted Index Merge + multi-page dead-page skip,
-    //    AND forced Bucket Sort Spill on unordered / change-tracking tables!
+    // 2. Range wide-table Lineage Gather + Inverted Index Merge + in-memory bucket sort on key change.
     let r_tbl = format!("{db}.t_range_lineage_fts");
     fixture
         .execute_command(&format!(
@@ -1050,18 +1044,11 @@ async fn test_hilbert_and_range_core_execution_with_spill_and_lineage() -> anyho
         .unwrap();
     assert_eq!(r_snap.summary.row_count, 360);
 
-    // Re-cluster onto descending key with forced Phase-A/B Bucket Sort Disk Spill!
     fixture
         .execute_command(&format!("ALTER TABLE {r_tbl} CLUSTER BY (-k)"))
         .await?;
     fixture
-        .execute_command("SET force_sort_data_spill = 1")
-        .await?;
-    fixture
         .execute_command(&format!("ALTER TABLE {r_tbl} RECLUSTER FINAL"))
-        .await?;
-    fixture
-        .execute_command("UNSET force_sort_data_spill")
         .await?;
     let r_table = fixture
         .new_query_ctx()

@@ -41,9 +41,9 @@ SELECT count(), sum(k) FROM t WHERE p = 0
 ----
 4 10
 
-# With spill disabled (`query_out_of_memory_behavior = 'throw'`), the only two
-# blocks that fit in `recluster_block_size = 8192` touch at 49. Rewriting them
-# cannot reduce overlap with the third, oversized block: no snapshot is committed.
+# With `query_out_of_memory_behavior = 'throw'`, the only two blocks that fit in
+# `recluster_block_size = 8192` touch at 49. Rewriting them cannot reduce overlap
+# with the third, oversized block: no snapshot is committed.
 statement ok
 SET query_out_of_memory_behavior = 'throw'
 
@@ -88,24 +88,8 @@ SELECT info:max_depth::INT FROM clustering_information('db_recluster_window', 'e
 ----
 2
 
-# Re-enabling spill with aggressive cross-level merging allows Range to merge blocks
-# exceeding `recluster_block_size` across levels down to depth 1.
 statement ok
 UNSET query_out_of_memory_behavior
-
-statement ok
-SET recluster_block_size = 8192
-
-statement ok
-ALTER TABLE edge SET OPTIONS (aggressive_recluster = 1)
-
-statement ok
-ALTER TABLE edge RECLUSTER FINAL
-
-query BI
-SELECT count() >= 5, (SELECT sum(k) FROM edge) FROM fuse_snapshot('db_recluster_window', 'edge')
-----
-1 14750
 
 statement ok
 UNSET recluster_block_size

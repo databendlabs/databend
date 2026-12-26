@@ -193,20 +193,22 @@ pub fn range_wave_budgets(
     } else {
         None
     };
-    let limit = enable_sort_spill
-        .then(|| {
-            let q = (max_query_memory_usage > 0).then_some(max_query_memory_usage);
-            match (avail_global, q) {
-                (Some(g), Some(q)) => Some(g.min(q)),
-                (g, q) => g.or(q),
-            }
-        })
-        .flatten();
-    let Some(limit) = limit else {
+    let node_cap = {
+        let q = (max_query_memory_usage > 0).then_some(max_query_memory_usage);
+        match (avail_global, q) {
+            (Some(g), Some(q)) => Some(g.min(q)),
+            (g, q) => g.or(q),
+        }
+    };
+    let Some(limit) = enable_sort_spill.then_some(node_cap).flatten() else {
+        let capped = match node_cap {
+            Some(c) => min_c.min((c * 60 / 100).saturating_mul(nodes)),
+            None => min_c,
+        };
         return RangeWaveBudgets {
-            in_mem_wave: min_c,
-            in_mem_single: min_c,
-            max_uncomp: min_c,
+            in_mem_wave: capped,
+            in_mem_single: capped,
+            max_uncomp: capped,
             wave_comp_bytes: 0,
             single_wave_comp_bytes: 0,
         };
@@ -224,8 +226,8 @@ pub fn range_wave_budgets(
     } else {
         (0, 0)
     };
-    // With disk-spillable Phase-B bucket sorting, allow large multi-hundred-GiB waves when spill
-    // is enabled while still bounding total wave size to keep round commits incremental.
+    // Bound total uncompressed wave bytes to what fits in Phase-A compressed wire channels in RAM
+    // while keeping round commits incremental.
     let chan_cap = (limit.saturating_mul(60) / 100).saturating_mul(max_threads.max(1));
     RangeWaveBudgets {
         in_mem_wave: per_wave.saturating_mul(nodes),

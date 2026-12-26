@@ -94,7 +94,6 @@ use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextLicense;
-use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
@@ -354,19 +353,6 @@ impl ReclusterTableInterpreter {
             }
         } else {
             Ok(VectorFinalPlan::Rounds)
-        }
-    }
-
-    fn current_spill_policy(&self) -> Result<String> {
-        let settings = self.ctx.get_settings();
-        if !self.ctx.get_enable_sort_spill()
-            || !settings.get_query_out_of_memory_behavior()?.is_spilling()
-        {
-            Ok("disabled".to_string())
-        } else if settings.get_force_sort_data_spill()? {
-            Ok("forced".to_string())
-        } else {
-            Ok("enabled".to_string())
         }
     }
 
@@ -799,7 +785,6 @@ impl ReclusterTableInterpreter {
             .ctx
             .get_table_meta_timestamps(tbl, Some(snapshot.clone()))?;
         let table_info = tbl.get_table_info().clone();
-        let spill_policy = self.current_spill_policy()?;
         let index_merge_setting = self
             .ctx
             .get_settings()
@@ -819,7 +804,6 @@ impl ReclusterTableInterpreter {
                         tasks: Vec::new(),
                         table_info: table_info.clone(),
                         table_meta_timestamps,
-                        spill_policy,
                         removed_segments: plan.commit.removed_segment_indexes.len(),
                         retained_blocks: plan.commit.remained_blocks.len(),
                         ttl: None,
@@ -914,7 +898,6 @@ impl ReclusterTableInterpreter {
                         fallback_global_sort: plan.fallback_global_sort,
                         virtual_column_layout: commit.virtual_column_layout.clone(),
                         is_local: !is_dist,
-                        spill_policy,
                         removed_segments: commit.removed_segment_indexes.len(),
                         retained_blocks: commit.remained_blocks.len(),
                         ttl: ttl_filter,
@@ -935,7 +918,6 @@ impl ReclusterTableInterpreter {
                     tasks: plan.tasks,
                     table_info: table_info.clone(),
                     table_meta_timestamps,
-                    spill_policy,
                     removed_segments: plan.commit.removed_segment_indexes.len(),
                     retained_blocks: plan.commit.remained_blocks.len(),
                     ttl: ttl.map(|ttl| ttl.predicate.clone()),
@@ -955,7 +937,6 @@ impl ReclusterTableInterpreter {
                     tasks: plan.tasks,
                     table_info: table_info.clone(),
                     table_meta_timestamps,
-                    spill_policy,
                     removed_segments: plan.commit.removed_segment_indexes.len(),
                     retained_blocks: plan.commit.remained_blocks.len(),
                     ttl: ttl.map(|ttl| ttl.predicate.clone()),
