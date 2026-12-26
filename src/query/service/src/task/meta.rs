@@ -175,6 +175,8 @@ impl TaskMetaHandle {
     }
 
     pub async fn update_last_execution_timestamp(&self, meta_key: &str) -> Result<()> {
+        use databend_meta_client::kvapi::KvApiExt;
+
         self.meta_client
             .upsert_kv(UpsertKV::new(
                 format!("{}/last_timestamp", meta_key),

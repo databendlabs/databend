@@ -39,6 +39,7 @@ databend-common-meta-store = { workspace = true }
 databend-meta-runtime = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
+state-machine-api = { workspace = true }
 
 [lints]
 workspace = true

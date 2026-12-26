@@ -41,9 +41,13 @@ use serde::Serialize;
 use serde::Serializer;
 use tokio::time;
 
+use self::grpc_reply::LuaChange;
+use self::grpc_reply::LuaTxnReply;
 use crate::admin::MetaAdminClient;
 use crate::admin_client_config::AdminClientConfig;
 use crate::grpc_client_config::GrpcClientConfig;
+
+mod grpc_reply;
 
 const LUA_UTIL: &str = include_str!("../lua/lua_util.lua");
 const ZIPF_LOAD_GENERATOR: &str = include_str!("../lua/zipf_load_generator.lua");
@@ -350,8 +354,13 @@ impl UserData for LuaGrpcClient {
         methods.add_async_method(
             "upsert",
             |lua, this, (key, value): (String, mlua::String)| async move {
+                use databend_meta_client::kvapi::KvApiExt;
+
                 let upsert = UpsertKV::update(key, value.as_bytes().as_ref());
-                lua_call(&lua, "gRPC error", || this.client.upsert_kv(upsert)).await
+                lua_call(&lua, "gRPC error", || async {
+                    this.client.upsert_kv(upsert).await.map(LuaChange::from)
+                })
+                .await
             },
         );
 
@@ -362,7 +371,10 @@ impl UserData for LuaGrpcClient {
                     return Ok((None::<Value>, Some(transaction_error(error))));
                 }
             };
-            lua_call(&lua, "gRPC error", || this.client.transaction(txn)).await
+            lua_call(&lua, "gRPC error", || async {
+                this.client.transaction(txn).await.map(LuaTxnReply::from)
+            })
+            .await
         });
     }
 }

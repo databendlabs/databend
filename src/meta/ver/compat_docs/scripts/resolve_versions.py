@@ -7,6 +7,8 @@ Resolves CalVer references so the output has only databend tag versions.
 import os
 import sys
 
+from packaging.version import Version
+
 from tsv import parse_tsv
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -18,10 +20,14 @@ EXTERNAL = os.path.join(SRC_DIR, "external-meta-min-compatibles.txt")
 OUTPUT = os.path.join(BASE_DIR, "generated", "resolved_min_compatibles.txt")
 
 EXT_PREFIX = "ext:"
+CALVER_MIN_MAJOR = 100000  # Meta CalVer starts with a YYMMDD date.
 
 
 class ExternalMinCompatibles:
     """Resolves ext: CalVer references to databend repo tag versions.
+
+    A CalVer floor resolves to the first tag for the lowest bundled version
+    at or above that floor. Legacy floors already name a Databend version.
 
     Combines two data sources:
     - external-meta-min-compatibles.txt: CalVer → (min_client, min_server)
@@ -84,11 +90,7 @@ class ExternalMinCompatibles:
     def resolve_to_min_compatibles(
         self, tag: str, meta_client: str, meta_service: str
     ) -> tuple[str, str, str] | None:
-        """Resolve ext: CalVer in meta_client/meta_service to the first databend tag that references each CalVer.
-
-        Non-ext values pass through unchanged.
-        Returns (tag, min_client, min_server), or None if a CalVer cannot be resolved.
-        """
+        """Return (tag, min_client, min_server) or None if a floor cannot be resolved."""
         server = self.resolve_min_server(meta_client)
         if server is None:
             return None
@@ -103,12 +105,21 @@ class ExternalMinCompatibles:
         self, v: str, ext_col: int, calver_to_tag: dict[str, str]
     ) -> str | None:
         ver = _strip_ext_prefix(v)
-        if ver is not None:
-            if ver not in self._min_compatibles:
-                return None
-            resolved = self._min_compatibles[ver][ext_col]
-            return calver_to_tag.get(resolved, resolved)
-        return v
+        if ver is None:
+            return v
+        if ver not in self._min_compatibles:
+            return None
+
+        resolved = self._min_compatibles[ver][ext_col]
+        floor = Version(resolved)
+        if floor.major < CALVER_MIN_MAJOR:
+            return resolved
+
+        bundled = sorted((Version(calver), tag) for calver, tag in calver_to_tag.items())
+        for version, tag in bundled:
+            if version >= floor:
+                return tag
+        return None
 
 
 def _strip_ext_prefix(v: str) -> str | None:
