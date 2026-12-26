@@ -591,12 +591,13 @@ pub async fn plan_unified_refresh(
     let has_stored_variant = stored_targets
         .iter()
         .any(|f| f.data_type().remove_nullable() == TableDataType::Variant);
+    let vc_source_id_set: HashSet<ColumnId> = vc_source_schema
+        .fields()
+        .iter()
+        .map(|f| f.column_id)
+        .collect();
     let vc_planner = if let Some(ov) = vc_active {
-        let source_column_ids = vc_source_schema
-            .fields()
-            .iter()
-            .map(|f| f.column_id)
-            .collect();
+        let source_column_ids = vc_source_id_set.iter().copied().collect();
         Some(Arc::new(SegmentPlanner {
             operator: operator.clone(),
             table_schema: table_schema.clone(),
@@ -706,6 +707,7 @@ pub async fn plan_unified_refresh(
             need_origin: bool,
             missing_indexes: Vec<u16>,
             needs_vc: bool,
+            rewriting_variant: bool,
             deferred_strict_err: Option<ErrorCode>,
         }
 
@@ -728,14 +730,14 @@ pub async fn plan_unified_refresh(
                     matched_block_filter = true;
                 }
 
-                // (a) Stored columns check.
+                // (a) Stored columns check (including secondary column-group coalesces of VARIANT columns).
                 let mut stored_target_ids = Vec::new();
-                let mut materializing_stored_variant = false;
+                let mut rewriting_variant = false;
                 for f in &stored_targets {
                     if has_unmaterialized_stored_column_in_block(bm, f) {
                         stored_target_ids.push(f.column_id());
-                        if f.data_type().remove_nullable() == TableDataType::Variant {
-                            materializing_stored_variant = true;
+                        if vc_source_id_set.contains(&f.column_id()) {
+                            rewriting_variant = true;
                         }
                     }
                 }
@@ -743,6 +745,9 @@ pub async fn plan_unified_refresh(
                     (Vec::new(), false)
                 } else {
                     let coal = secondary_coalesce_ids(&schema_with_stream, bm, &stored_target_ids);
+                    if coal.iter().any(|id| vc_source_id_set.contains(id)) {
+                        rewriting_variant = true;
+                    }
                     let orig = change_tracking
                         && bm
                             .col_stats
@@ -785,10 +790,9 @@ pub async fn plan_unified_refresh(
                     }
                 }
 
-                // (c) Virtual column metadata check (including S1 -> dirty when STORED VARIANT is co-scheduled!).
-                let needs_vc = vc_active.is_some_and(|ov| {
-                    needs_sidecar_refresh(bm, ov || materializing_stored_variant)
-                });
+                // (c) Virtual column metadata check (including S1/Sidecar -> dirty when any VARIANT is materialized or coalesced!).
+                let needs_vc =
+                    vc_active.is_some_and(|ov| needs_sidecar_refresh(bm, ov || rewriting_variant));
 
                 cands.push(BlockCand {
                     seg_pos_in_batch,
@@ -802,6 +806,7 @@ pub async fn plan_unified_refresh(
                     need_origin,
                     missing_indexes,
                     needs_vc,
+                    rewriting_variant,
                     deferred_strict_err: None,
                 });
             }
@@ -980,11 +985,12 @@ pub async fn plan_unified_refresh(
             let vc_jobs: Vec<_> = accepted_segments
                 .iter()
                 .filter(|(_, _, _, _, seg_cands)| seg_cands.iter().any(|c| c.needs_vc))
-                .map(|(seg_idx, _, seg_info, all_seg_bms, _)| {
+                .map(|(seg_idx, _, seg_info, all_seg_bms, seg_cands)| {
                     (
                         *seg_idx,
                         seg_info.summary.virtual_segment_schema.clone(),
                         all_seg_bms.clone(),
+                        seg_cands.iter().any(|c| c.rewriting_variant),
                     )
                 })
                 .collect();
@@ -992,7 +998,7 @@ pub async fn plan_unified_refresh(
                 let seg_conc = vc_jobs.len().clamp(1, max_threads.clamp(2, 16));
                 let sample_workers = (max_threads / seg_conc).max(1);
                 let results = iter(vc_jobs)
-                    .map(|(seg_idx, virtual_schema, all_seg_bms)| {
+                    .map(|(seg_idx, virtual_schema, all_seg_bms, force_ov)| {
                         let planner = planner.clone();
                         let runtime = runtime.clone();
                         async move {
@@ -1004,6 +1010,7 @@ pub async fn plan_unified_refresh(
                                             virtual_schema.as_ref(),
                                             &all_seg_bms,
                                             sample_workers,
+                                            force_ov,
                                         )
                                         .await?;
                                     Ok::<_, ErrorCode>((seg_idx, res))

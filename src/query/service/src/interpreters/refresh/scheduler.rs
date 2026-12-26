@@ -918,6 +918,20 @@ async fn execute_single_object_refresh(
         if !matches!(component, RefreshComponentFilter::All) {
             let _ = FuseTable::try_from_table(table.as_ref())?;
         }
+        if plan.limit == Some(0) {
+            return Ok(RefreshRowSummary {
+                database: database.to_string(),
+                object: object.to_string(),
+                kind: "EXTERNAL TABLE",
+                components: "-".to_string(),
+                refreshed_blocks: 0,
+                read_bytes: 0,
+                written_bytes: 0,
+                status: "CLEAN",
+                duration_ms: obj_start.elapsed().as_millis() as u64,
+                error: None,
+            });
+        }
         return refresh_external_table_cache(ctx, catalog, database, object).await;
     }
 
@@ -1797,6 +1811,9 @@ async fn execute_multi_object_refresh(
     // TIER 3: External / Iceberg Table Metadata Caches
     // =========================================================================
     for (db_name, tbl_name) in tier3_external {
+        if remaining_global_blocks == Some(0) {
+            break;
+        }
         ctx.check_aborting()
             .map_err(|e| e.with_context("executing Tier-3 external cache refresh"))?;
         telemetry.set_phase("3/3(external)", 0, format!("{db_name}.{tbl_name}"));

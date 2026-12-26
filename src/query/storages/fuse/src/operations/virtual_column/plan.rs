@@ -788,6 +788,7 @@ impl SegmentPlanner {
                 segment.info.summary.virtual_segment_schema.as_ref(),
                 &block_metas,
                 sample_workers,
+                false,
             )
             .await?;
         Ok(PlannedSegment {
@@ -804,7 +805,9 @@ impl SegmentPlanner {
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
         sample_workers: usize,
+        force_overwrite: bool,
     ) -> Result<(Option<VirtualColumnLayout>, HashMap<String, ProgressValues>)> {
+        let overwrite = self.overwrite || force_overwrite;
         let mut planner = VirtualColumnLayoutPlanner::create(self.layout_policy);
         planner.add_blocks(
             virtual_segment_schema,
@@ -813,11 +816,11 @@ impl SegmentPlanner {
 
         let untracked_blocks: Vec<Arc<BlockMeta>> = block_metas
             .iter()
-            .filter(|bm| !has_persisted_virtual_metadata(bm, self.overwrite))
+            .filter(|bm| !has_persisted_virtual_metadata(bm, overwrite))
             .cloned()
             .collect();
         let sampled_empty = if (!planner.has_observed_paths()
-            || needs_legacy_segment_sampling(block_metas, self.overwrite))
+            || needs_legacy_segment_sampling(block_metas, overwrite))
             && !untracked_blocks.is_empty()
         {
             sample_legacy_segment_layout(

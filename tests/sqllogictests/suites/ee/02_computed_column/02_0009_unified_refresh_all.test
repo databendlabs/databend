@@ -264,6 +264,48 @@ SELECT count(*) FROM fuse_block('test_unified_refresh_ee', 'mv_filtered');
 ----
 3
 
+## 6. Secondary column-group coalesce of an already-materialized VARIANT rebuilds `_vb_v2` in the same pass.
+statement ok
+CREATE TABLE t_vc_coalesce (id INT NOT NULL) ENABLE_VIRTUAL_COLUMN = TRUE;
+
+statement ok
+INSERT INTO t_vc_coalesce VALUES (1);
+
+statement ok
+ALTER TABLE t_vc_coalesce ADD COLUMN v VARIANT AS (parse_json(concat('{"k":', id::STRING, '}'))) STORED;
+
+statement ok
+REFRESH t_vc_coalesce;
+
+query I
+SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_unified_refresh_ee', 't_vc_coalesce');
+----
+1
+
+statement ok
+ALTER TABLE t_vc_coalesce ADD COLUMN s1 BIGINT NOT NULL AS (id + 1) STORED;
+
+statement ok
+REFRESH t_vc_coalesce;
+
+statement ok
+ALTER TABLE t_vc_coalesce ADD COLUMN s2 BIGINT NOT NULL AS (id + 2) STORED;
+
+statement ok
+REFRESH t_vc_coalesce;
+
+# 4th column group triggers `secondary_coalesce_ids` merging `v` (`VARIANT`) + `s1` + `s2` + `s3`!
+statement ok
+ALTER TABLE t_vc_coalesce ADD COLUMN s3 BIGINT NOT NULL AS (id + 3) STORED;
+
+statement ok
+REFRESH DATABASE test_unified_refresh_ee;
+
+query I
+SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_unified_refresh_ee', 't_vc_coalesce');
+----
+1
+
 statement ok
 UNSET vector_index_build_threshold;
 
