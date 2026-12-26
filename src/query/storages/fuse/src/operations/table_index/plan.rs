@@ -136,7 +136,7 @@ pub(crate) fn needs_spatial_refresh(
         block.row_count == 0
             || stats
                 .and_then(|s| s.get(id))
-                .is_some_and(|st| *st == SpatialStatistics::default())
+                .is_some_and(SpatialStatistics::is_unindexable)
     };
     if !index.column_ids.is_empty() && index.column_ids.iter().all(is_proven_unindexable) {
         return false;

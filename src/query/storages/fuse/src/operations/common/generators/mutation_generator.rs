@@ -48,7 +48,9 @@ pub struct RefreshCommittedSnapshot {
     pub snapshot_id: SnapshotId,
     pub prev_snapshot_id: Option<SnapshotId>,
     pub committed_base_segment_indices: HashSet<usize>,
+    pub superseded_base_segment_indices: HashSet<usize>,
     pub replacement_segments: HashSet<Location>,
+    pub committed_replacements: Vec<(usize, Location)>,
 }
 
 /// Authoritative commit outcome populated by [`CommitSink`] for a refresh pipeline.
@@ -121,13 +123,18 @@ impl MutationGenerator {
         let receipt = self.refresh_commit_receipt.as_ref()?.clone();
         let snap_segs: HashSet<&Location> = snapshot.segments.iter().collect();
         let mut committed_base_segment_indices = HashSet::new();
+        let mut superseded_base_segment_indices = HashSet::new();
         let mut replacement_segments = HashSet::new();
+        let mut committed_replacements = Vec::new();
         match &self.conflict_resolve_ctx {
             ConflictResolveContext::RefreshSegments(replaced) => {
                 for (&base_idx, change) in replaced {
                     if snap_segs.contains(&change.location) {
                         committed_base_segment_indices.insert(base_idx);
                         replacement_segments.insert(change.location.clone());
+                        committed_replacements.push((base_idx, change.location.clone()));
+                    } else {
+                        superseded_base_segment_indices.insert(base_idx);
                     }
                 }
             }
@@ -136,6 +143,9 @@ impl MutationGenerator {
                     if snap_segs.contains(loc) {
                         committed_base_segment_indices.insert(base_idx);
                         replacement_segments.insert(loc.clone());
+                        committed_replacements.push((base_idx, loc.clone()));
+                    } else {
+                        superseded_base_segment_indices.insert(base_idx);
                     }
                 }
             }
@@ -145,7 +155,9 @@ impl MutationGenerator {
             snapshot_id: snapshot.snapshot_id,
             prev_snapshot_id: snapshot.prev_snapshot_id.map(|(id, _)| id),
             committed_base_segment_indices,
+            superseded_base_segment_indices,
             replacement_segments,
+            committed_replacements,
         }))
     }
 }

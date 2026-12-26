@@ -39,6 +39,7 @@ use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::FuseCaches;
 use databend_common_storages_fuse::io::SegmentInfoReader;
+use databend_common_storages_fuse::operations::DeferredRefreshPlanCache;
 use databend_common_storages_fuse::operations::RefreshCommitOutcome;
 use databend_common_storages_fuse::operations::RefreshCommitReceipt;
 use databend_common_storages_fuse::operations::RefreshPlanBudget;
@@ -53,12 +54,18 @@ use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelineCompleteExecutor;
 use databend_query::schedulers::build_query_pipeline_without_render_result_set;
 use databend_query::sessions::TableContextProgress;
+use databend_query::sessions::TableContextQueryState;
 use databend_query::sessions::TableContextTableAccess;
 use databend_query::sql::Planner;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
+use databend_storages_common_table_meta::meta::MetaCompression;
+use databend_storages_common_table_meta::meta::MetaEncoding;
+use databend_storages_common_table_meta::meta::SegmentInfo;
+use databend_storages_common_table_meta::meta::SpatialStatistics;
+use databend_storages_common_table_meta::meta::Versioned;
 use databend_storages_common_table_meta::table::OPT_KEY_LEGACY_SNAPSHOT_LOC;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use futures_util::TryStreamExt;
@@ -1307,6 +1314,220 @@ async fn test_filtered_refresh_reuses_pruned_segments_without_double_read_or_eag
     let rest_row = &decode_summary_rows(&rest)[0];
     assert_eq!(rest_row.refreshed_blocks, 5);
     assert_eq!(rest_row.status, "REFRESHED");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_legacy_origin_spatial_rebuild_deferred_quantum_cache_and_vc_abort()
+-> anyhow::Result<()> {
+    use std::collections::HashSet;
+
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    // 1. Legacy pre-`is_valid` SRID-0 `POINT(0 0)` block (`min=0, max=0, srid=0, has_null=false`,
+    //    `is_valid` / `has_empty_rect` absent on disk -> deserializes to `SpatialStatistics::default()`):
+    //    must NOT be mistaken for proven-unindexable and MUST build its missing spatial R-tree.
+    for sql in [
+        "SET enable_compact_after_write = 0".to_string(),
+        format!("CREATE TABLE {db}.t_legacy_origin (g GEOMETRY)"),
+        format!("INSERT INTO {db}.t_legacy_origin VALUES (to_geometry('POINT(0 0)'))"),
+        format!("CREATE ASYNC SPATIAL INDEX idx_origin ON {db}.t_legacy_origin(g)"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    let lo_ctx = fixture.new_query_ctx().await?;
+    let lo_tbl = lo_ctx.get_table("default", &db, "t_legacy_origin").await?;
+    let lo_fuse = FuseTable::try_from_table(lo_tbl.as_ref())?;
+    let lo_snap = lo_fuse.read_table_snapshot().await?.expect("snapshot");
+    let lo_seg_loc = lo_snap.segments[0].clone();
+    let lo_op = lo_fuse.get_operator();
+    let lo_csi = SegmentInfoReader::new(lo_op.clone(), lo_fuse.schema())
+        .read(&lo_seg_loc, &CachePolicy::BYPASS)
+        .await?;
+    let lo_seg: SegmentInfo = lo_csi.try_into()?;
+    let mut blocks_json = serde_json::to_value(&lo_seg.blocks)?;
+    let mut summary_json = serde_json::to_value(&lo_seg.summary)?;
+    for val in blocks_json
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .chain(std::iter::once(&mut summary_json))
+    {
+        if let Some(stats_obj) = val["spatial_stats"].as_object_mut() {
+            for stat in stats_obj.values_mut() {
+                let fields = stat.as_object_mut().unwrap();
+                fields.remove("is_valid");
+                fields.remove("has_empty_rect");
+            }
+        }
+    }
+    let blocks_bytes = serde_json::to_vec(&blocks_json)?;
+    let summary_bytes = serde_json::to_vec(&summary_json)?;
+    let mut legacy_seg_bytes = SegmentInfo::VERSION.to_le_bytes().to_vec();
+    legacy_seg_bytes.push(MetaEncoding::Json as u8);
+    legacy_seg_bytes.push(MetaCompression::None as u8);
+    legacy_seg_bytes.extend_from_slice(&(blocks_bytes.len() as u64).to_le_bytes());
+    legacy_seg_bytes.extend_from_slice(&(summary_bytes.len() as u64).to_le_bytes());
+    legacy_seg_bytes.extend(blocks_bytes);
+    legacy_seg_bytes.extend(summary_bytes);
+    lo_op.write(&lo_seg_loc.0, legacy_seg_bytes).await?;
+    FuseCaches::instance().segments.evict(&lo_seg_loc.0);
+
+    let reloaded_csi = SegmentInfoReader::new(lo_op.clone(), lo_fuse.schema())
+        .read(&lo_seg_loc, &CachePolicy::BYPASS)
+        .await?;
+    let reloaded_bms = reloaded_csi.block_metas()?;
+    let legacy_stat = reloaded_bms[0]
+        .spatial_stats
+        .as_ref()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(*legacy_stat, SpatialStatistics::default());
+    assert!(!legacy_stat.is_unindexable());
+
+    let lo_res = fixture
+        .execute_query(&format!("REFRESH TABLE {db}.t_legacy_origin"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let lo_row = &decode_summary_rows(&lo_res)[0];
+    assert_eq!(lo_row.refreshed_blocks, 1);
+    assert_eq!(lo_row.status, "REFRESHED");
+
+    let lo_ctx2 = fixture.new_query_ctx().await?;
+    let lo_tbl2 = lo_ctx2.get_table("default", &db, "t_legacy_origin").await?;
+    let lo_fuse2 = FuseTable::try_from_table(lo_tbl2.as_ref())?;
+    let lo_snap2 = lo_fuse2.read_table_snapshot().await?.expect("snapshot");
+    let built_bms = SegmentInfoReader::new(lo_op, lo_fuse2.schema())
+        .read(&lo_snap2.segments[0], &CachePolicy::BYPASS)
+        .await?
+        .block_metas()?;
+    assert!(built_bms[0].spatial_index_location.is_some());
+    assert!(
+        built_bms[0]
+            .spatial_stats
+            .as_ref()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .is_valid
+    );
+
+    // 2. Multi-quantum cold-cache planning with `DeferredRefreshPlanCache`:
+    //    6 dirty segments with `quantum_weighted_bytes = Some(1)` (1 segment accepted per quantum)
+    //    must read each cold segment file strictly ONCE across all 6 quanta combined!
+    fixture
+        .execute_command(&format!(
+            "CREATE TABLE {db}.t_deferred_quanta (id INT, body STRING)"
+        ))
+        .await?;
+    for id in 1..=6 {
+        fixture
+            .execute_command(&format!(
+                "INSERT INTO {db}.t_deferred_quanta VALUES ({id}, 'doc_{id}')"
+            ))
+            .await?;
+    }
+    fixture
+        .execute_command(&format!(
+            "CREATE ASYNC INVERTED INDEX idx_dq ON {db}.t_deferred_quanta(body)"
+        ))
+        .await?;
+
+    let dq_ctx = fixture.new_query_ctx().await?;
+    let dq_tbl = dq_ctx
+        .get_table("default", &db, "t_deferred_quanta")
+        .await?;
+    let dq_fuse = FuseTable::try_from_table(dq_tbl.as_ref())?;
+    let dq_snap_loc = dq_fuse.snapshot_loc().expect("snap_loc");
+    let dq_snap = dq_fuse.read_table_snapshot().await?.expect("snapshot");
+    assert_eq!(dq_snap.segments.len(), 6);
+    let dq_op = dq_fuse.get_operator();
+    let dq_snap_bytes = dq_op.stat(&dq_snap_loc).await?.content_length() as usize;
+    let mut dq_total_seg_bytes = 0usize;
+    for loc in &dq_snap.segments {
+        dq_total_seg_bytes += dq_op.stat(&loc.0).await?.content_length() as usize;
+    }
+
+    let deferred_cache = DeferredRefreshPlanCache::default();
+    let mut completed_segs: HashSet<_> = HashSet::new();
+    let dq_metrics = dq_fuse.get_data_metrics().expect("metrics");
+    let dq_bytes_before = dq_metrics.get_read_bytes();
+
+    for turn in 0..6 {
+        FuseCaches::instance().snapshots.evict(&dq_snap_loc);
+        for loc in &dq_snap.segments {
+            FuseCaches::instance().segments.evict(&loc.0);
+        }
+        let planned = plan_unified_refresh(
+            dq_ctx.clone(),
+            dq_fuse,
+            &RefreshComponentFilter::All,
+            None,
+            None,
+            RefreshPlanBudget {
+                quantum_weighted_bytes: Some(1),
+                skip_segments: (!completed_segs.is_empty()).then_some(&completed_segs),
+                deferred_cache: Some(&deferred_cache),
+                allow_stored_in_all: true,
+                allow_virtual_in_all: true,
+                ..Default::default()
+            },
+        )
+        .await?
+        .expect("dirty segment must be planned");
+        assert_eq!(planned.parts.len(), 1);
+        assert_eq!(planned.exhausted_snapshot, turn == 5);
+        completed_segs.insert(dq_snap.segments[turn].clone());
+    }
+    let dq_bytes_read = dq_metrics.get_read_bytes() - dq_bytes_before;
+    assert_eq!(
+        dq_bytes_read,
+        6 * dq_snap_bytes + dq_total_seg_bytes,
+        "cold deferred segments must be read strictly once across all 6 quanta (got {dq_bytes_read}, expected {} = 6 * {dq_snap_bytes} + {dq_total_seg_bytes})",
+        6 * dq_snap_bytes + dq_total_seg_bytes
+    );
+
+    // 3. Pre-pipeline query cancellation (`abort_notify`) during unified virtual-column layout
+    //    planning must return `ABORTED_QUERY` promptly.
+    for sql in [
+        format!(
+            "CREATE TABLE {db}.t_vc_abort (id INT, body STRING, v VARIANT) ENABLE_VIRTUAL_COLUMN = TRUE"
+        ),
+        format!("INSERT INTO {db}.t_vc_abort VALUES (1, 'hello', parse_json('{{\"k\": 1}}'))"),
+        format!("CREATE ASYNC INVERTED INDEX idx_vca ON {db}.t_vc_abort(body)"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+    let ab_ctx = fixture.new_query_ctx().await?;
+    let ab_tbl = ab_ctx.get_table("default", &db, "t_vc_abort").await?;
+    let ab_fuse = FuseTable::try_from_table(ab_tbl.as_ref())?;
+    ab_ctx.get_abort_notify().notify_waiters();
+    let ab_err = match plan_unified_refresh(
+        ab_ctx,
+        ab_fuse,
+        &RefreshComponentFilter::All,
+        None,
+        None,
+        RefreshPlanBudget {
+            allow_stored_in_all: true,
+            allow_virtual_in_all: true,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("aborted query must fail unified refresh planning"),
+        Err(err) => err,
+    };
+    assert_eq!(ab_err.code(), ErrorCode::ABORTED_QUERY, "{ab_err}");
 
     Ok(())
 }

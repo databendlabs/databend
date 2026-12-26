@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use databend_common_ast::ast;
 use databend_common_base::base::ProgressValues;
+use databend_common_base::base::WatchNotify;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
@@ -89,7 +90,9 @@ struct AbortOnDropTask<T>(Option<tokio::task::JoinHandle<T>>);
 
 impl<T> AbortOnDropTask<T> {
     async fn join(mut self) -> std::result::Result<T, tokio::task::JoinError> {
-        self.0.take().unwrap().await
+        let res = self.0.as_mut().unwrap().await;
+        self.0 = None;
+        res
     }
 }
 
@@ -98,6 +101,136 @@ impl<T> Drop for AbortOnDropTask<T> {
         if let Some(handle) = self.0.take() {
             handle.abort();
         }
+    }
+}
+
+async fn await_unless_aborted<T>(
+    abort_notify: &WatchNotify,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if abort_notify.has_notified() {
+        return Err(ErrorCode::aborting().with_context("planning unified refresh"));
+    }
+    let notified = std::pin::pin!(abort_notify.notified());
+    let fut = std::pin::pin!(fut);
+    match futures::future::select(notified, fut).await {
+        futures::future::Either::Left(((), _)) => {
+            Err(ErrorCode::aborting().with_context("planning unified refresh"))
+        }
+        futures::future::Either::Right((res, _)) => res,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DeferredBlockCand {
+    block_idx: usize,
+    bm: Arc<BlockMeta>,
+    stored_target_ids: Vec<ColumnId>,
+    stored_coalesce_ids: Vec<ColumnId>,
+    need_origin: bool,
+    missing_indexes: Vec<u16>,
+    needs_vc: bool,
+    rewriting_variant: bool,
+    deferred_strict_err: Option<ErrorCode>,
+}
+
+#[derive(Clone)]
+struct DeferredSegmentPlan {
+    seg_info: Arc<CompactSegmentInfo>,
+    all_block_metas: Arc<Vec<Arc<BlockMeta>>>,
+    cands: Vec<DeferredBlockCand>,
+    matched_block_filter: bool,
+    was_truncated_mid_seg: bool,
+}
+
+#[derive(Clone)]
+enum DeferredSegmentEntry {
+    Empty { matched_block_filter: bool },
+    Dirty(DeferredSegmentPlan),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeferredPlanKey {
+    stored_target_ids: Vec<ColumnId>,
+    index_specs: Vec<(String, String, TableIndexType)>,
+    vc_active: Option<bool>,
+    vector_build_threshold: usize,
+    change_tracking: bool,
+    is_strict_index_only: bool,
+    filter_key: Option<String>,
+    block_filter: Option<String>,
+}
+
+#[derive(Default)]
+struct DeferredRefreshPlanInner {
+    key: Option<DeferredPlanKey>,
+    segments: HashMap<Location, DeferredSegmentEntry>,
+}
+
+/// Retains pre-checked segment planning results across Cost-DRR / multi-quantum turns
+/// on the same table so cold deferred segments are never re-fetched or re-checked.
+#[derive(Clone, Default)]
+pub struct DeferredRefreshPlanCache {
+    inner: Arc<Mutex<DeferredRefreshPlanInner>>,
+}
+
+impl std::fmt::Debug for DeferredRefreshPlanCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = self.inner.lock();
+        f.debug_struct("DeferredRefreshPlanCache")
+            .field("has_key", &g.key.is_some())
+            .field("segments", &g.segments.len())
+            .finish()
+    }
+}
+
+impl DeferredRefreshPlanCache {
+    pub fn clear(&self) {
+        let mut g = self.inner.lock();
+        g.key = None;
+        g.segments.clear();
+    }
+
+    fn prepare(&self, key: DeferredPlanKey) {
+        let mut g = self.inner.lock();
+        if g.key.as_ref() != Some(&key) {
+            g.key = Some(key);
+            g.segments.clear();
+        }
+    }
+
+    fn contains(&self, loc: &Location) -> bool {
+        self.inner.lock().segments.contains_key(loc)
+    }
+
+    /// Returns `Some(Empty)` without removing (since immutable clean/pruned segments stay empty
+    /// for all remaining quanta under `key`), or removes and returns `Some(Dirty(plan))`.
+    fn inspect_or_take_dirty(&self, loc: &Location) -> Option<DeferredSegmentEntry> {
+        let mut g = self.inner.lock();
+        match g.segments.get(loc)? {
+            DeferredSegmentEntry::Empty {
+                matched_block_filter,
+            } => Some(DeferredSegmentEntry::Empty {
+                matched_block_filter: *matched_block_filter,
+            }),
+            DeferredSegmentEntry::Dirty(_) => g.segments.remove(loc),
+        }
+    }
+
+    fn insert_empty(&self, loc: Location, matched_block_filter: bool) {
+        self.inner
+            .lock()
+            .segments
+            .insert(loc, DeferredSegmentEntry::Empty {
+                matched_block_filter,
+            });
+    }
+
+    fn insert_dirty(&self, loc: Location, plan: DeferredSegmentPlan) {
+        self.inner
+            .lock()
+            .segments
+            .insert(loc, DeferredSegmentEntry::Dirty(plan));
     }
 }
 
@@ -112,6 +245,8 @@ pub struct RefreshPlanBudget<'a> {
     pub skip_segments: Option<&'a HashSet<Location>>,
     /// Baseline segment set captured at wave start to prevent hot-INSERT livelock.
     pub baseline_segments: Option<&'a HashSet<Location>>,
+    /// Cross-quantum cache of pre-checked deferred segment plans for this table.
+    pub deferred_cache: Option<&'a DeferredRefreshPlanCache>,
     /// Whether stored computed columns are permitted in `RefreshComponentFilter::All`.
     pub allow_stored_in_all: bool,
     /// Whether virtual columns are permitted in `RefreshComponentFilter::All` (`SUPER` / owner).
@@ -136,6 +271,8 @@ pub struct PlannedUnifiedRefresh {
     pub planned_weighted_bytes: u64,
     /// Segments scanned during this planning call that had zero dirty blocks across all components.
     pub newly_clean_segments: Vec<Location>,
+    /// Base segment index whose dirty candidates were truncated mid-segment by `user_block_limit`.
+    pub truncated_segment_idx: Option<usize>,
     /// True if no remaining dirty segments in the candidate snapshot were deferred by budget/limit.
     pub exhausted_snapshot: bool,
     /// Number of candidate index objects inspected via `IndexPresence` during this planning call.
@@ -364,8 +501,6 @@ pub async fn plan_unified_refresh(
     if let RefreshComponentFilter::VirtualColumns { overwrite } = component
         && push_down.is_none()
         && budget.quantum_weighted_bytes.is_none()
-        && budget.skip_segments.is_none()
-        && budget.baseline_segments.is_none()
     {
         if budget.user_block_limit == Some(0) {
             if !table.enable_virtual_column() {
@@ -389,6 +524,8 @@ pub async fn plan_unified_refresh(
             budget.user_block_limit,
             *overwrite,
             location_selection,
+            budget.skip_segments,
+            budget.baseline_segments,
         )
         .await?
         else {
@@ -430,6 +567,7 @@ pub async fn plan_unified_refresh(
             counts,
             planned_weighted_bytes: weighted,
             newly_clean_segments: Vec::new(),
+            truncated_segment_idx: None,
             exhausted_snapshot: budget.user_block_limit.is_none(),
             presence_checked_files: 0,
         }));
@@ -610,6 +748,29 @@ pub async fn plan_unified_refresh(
         .iter()
         .any(|s| s.index.index_type == TableIndexType::Spatial);
 
+    let filter_key = push_down.as_ref().map(|p| format!("{p:?}"));
+    if let Some(cache) = budget.deferred_cache {
+        cache.prepare(DeferredPlanKey {
+            stored_target_ids: stored_targets.iter().map(TableField::column_id).collect(),
+            index_specs: index_specs
+                .iter()
+                .map(|s| {
+                    (
+                        s.index.name.clone(),
+                        s.index.version.clone(),
+                        s.index.index_type.clone(),
+                    )
+                })
+                .collect(),
+            vc_active,
+            vector_build_threshold,
+            change_tracking,
+            is_strict_index_only,
+            filter_key,
+            block_filter: blk_filter.map(ToOwned::to_owned),
+        });
+    }
+
     let mut pruner = if push_down.is_some() {
         Some(table.build_fuse_pruner(
             ctx.clone(),
@@ -673,6 +834,7 @@ pub async fn plan_unified_refresh(
     let mut counts = ComponentBlockCounts::default();
     let mut planned_weighted_bytes = 0u64;
     let mut newly_clean_segments: Vec<Location> = Vec::new();
+    let mut truncated_segment_idx: Option<usize> = None;
     let mut matched_block_filter = false;
     let mut exhausted_snapshot = true;
     let mut presence_checked_files = 0usize;
@@ -681,404 +843,549 @@ pub async fn plan_unified_refresh(
     'seg_batches: while offset < candidate_segments.len() {
         ctx.check_aborting()
             .map_err(|e| e.with_context("planning unified refresh"))?;
+        if ctx.get_abort_notify().has_notified() {
+            return Err(ErrorCode::aborting().with_context("planning unified refresh"));
+        }
         let remaining_limit =
             (user_limit < usize::MAX).then(|| user_limit.saturating_sub(parts.len()));
         if remaining_limit == Some(0) {
             exhausted_snapshot = false;
             break;
         }
-        let batch_start = offset;
-        let end = (offset + seg_batch_size).min(candidate_segments.len());
-        let batch = &candidate_segments[offset..end];
-        offset = end;
 
-        // Load CompactSegmentInfo once per segment in parallel.
-        struct LoadedBatchSegment {
-            pos_in_batch: usize,
-            seg_idx: usize,
-            seg_loc: Location,
-            seg_info: Arc<CompactSegmentInfo>,
-            all_block_metas: Arc<Vec<Arc<BlockMeta>>>,
-            pruned_blocks: Option<Vec<(usize, Arc<BlockMeta>)>>,
-        }
-
-        // Load and (when `WHERE` is present) prune segments in a single metadata pass:
-        // segment-level pruning rejects non-matching segments before decoding `BlockMeta`s,
-        // and surviving segments reuse their already-loaded `CompactSegmentInfo` + `BlockMeta`s.
-        let mut loaded_segments: Vec<LoadedBatchSegment> = if let Some(pruner) = pruner.as_mut() {
-            let seg_locs = batch
-                .iter()
-                .map(|(segment_idx, loc)| SegmentLocation {
-                    segment_idx: *segment_idx,
-                    location: loc.clone(),
-                    snapshot_loc: Some(snapshot_location.clone()),
-                })
-                .collect();
-            let surviving = pruner.refresh_pruning(seg_locs, policy).await?;
-            surviving
-                .into_iter()
-                .map(|seg| {
-                    let seg_idx = seg.location.segment_idx;
-                    let pos_in_batch = batch
-                        .binary_search_by_key(&seg_idx, |(idx, _)| *idx)
-                        .unwrap_or(0);
-                    let pruned_blocks = seg
-                        .surviving_blocks
-                        .into_iter()
-                        .map(|(idx, bm)| (idx.block_idx, bm))
-                        .collect();
-                    LoadedBatchSegment {
-                        pos_in_batch,
-                        seg_idx,
-                        seg_loc: seg.location.location,
-                        seg_info: seg.segment_info,
-                        all_block_metas: seg.all_block_metas,
-                        pruned_blocks: Some(pruned_blocks),
-                    }
-                })
-                .collect()
-        } else {
-            try_join_all(
-                batch
-                    .iter()
-                    .enumerate()
-                    .map(|(pos_in_batch, (seg_idx, loc))| {
-                        let (seg_cache, file_owner, segment_reader) = (
-                            seg_cache.clone(),
-                            file_owner.clone(),
-                            segment_reader.clone(),
-                        );
-                        async move {
-                            let seg_info = seg_cache
-                                .get_for_table(&file_owner, &segment_reader, loc)
-                                .await?;
-                            let all_block_metas =
-                                seg_cache.block_metas(&loc.0, || seg_info.block_metas())?;
-                            Ok::<_, ErrorCode>(LoadedBatchSegment {
-                                pos_in_batch,
-                                seg_idx: *seg_idx,
-                                seg_loc: loc.clone(),
-                                seg_info,
-                                all_block_metas,
-                                pruned_blocks: None,
-                            })
-                        }
-                    }),
-            )
-            .await?
-        };
-
-        // Flatten candidate blocks in deterministic `(segment_idx, block_idx)` order.
-        struct BlockCand {
-            seg_pos_in_batch: usize,
-            index: BlockMetaIndex,
-            bm: Arc<BlockMeta>,
-            stored_target_ids: Vec<ColumnId>,
-            stored_coalesce_ids: Vec<ColumnId>,
-            need_origin: bool,
-            missing_indexes: Vec<u16>,
-            needs_vc: bool,
-            rewriting_variant: bool,
-            deferred_strict_err: Option<ErrorCode>,
-        }
-
-        let mut cands: Vec<BlockCand> = Vec::new();
-        let mut file_checks: Vec<(usize, u16, String, u64)> = Vec::new();
-        let mut guaranteed = 0usize;
-        let mut limit_stopped_at_seg: Option<usize> = None;
-
-        'scan_batch: for (seg_pos_in_batch, loaded) in loaded_segments.iter().enumerate() {
-            let seg_idx = loaded.seg_idx;
-            let mut block_iter_pruned;
-            let mut block_iter_all;
-            let blocks: &mut dyn Iterator<Item = (usize, &Arc<BlockMeta>)> =
-                if let Some(pruned) = &loaded.pruned_blocks {
-                    block_iter_pruned = pruned.iter().map(|(idx, bm)| (*idx, bm));
-                    &mut block_iter_pruned
-                } else {
-                    block_iter_all = loaded.all_block_metas.iter().enumerate();
-                    &mut block_iter_all
-                };
-
-            for (block_idx, bm) in blocks {
-                if let Some(target_blk) = blk_filter {
-                    let hit = bm.location.0 == target_blk
-                        || bm.data_files().iter().any(|f| f.location == target_blk);
-                    if !hit {
-                        continue;
-                    }
-                    matched_block_filter = true;
-                }
-
-                // (a) Stored columns check (including secondary column-group coalesces of VARIANT columns).
-                let mut stored_target_ids = Vec::new();
-                let mut rewriting_variant = false;
-                for f in &stored_targets {
-                    if has_unmaterialized_stored_column_in_block(bm, f) {
-                        stored_target_ids.push(f.column_id());
-                        if vc_source_id_set.contains(&f.column_id()) {
-                            rewriting_variant = true;
-                        }
-                    }
-                }
-                let (stored_coalesce_ids, need_origin) = if stored_target_ids.is_empty() {
-                    (Vec::new(), false)
-                } else {
-                    let coal = secondary_coalesce_ids(&schema_with_stream, bm, &stored_target_ids);
-                    if coal.iter().any(|id| vc_source_id_set.contains(id)) {
-                        rewriting_variant = true;
-                    }
-                    let orig = change_tracking
-                        && bm
-                            .col_stats
-                            .get(&expr::ORIGIN_VERSION_COLUMN_ID)
-                            .is_none_or(|s| s.null_count > 0);
-                    (coal, orig)
-                };
-
-                // (b) In-memory Inverted / Vector index metadata check.
-                let slot = cands.len();
-                let mut missing_indexes = Vec::new();
-                for (spec_idx, spec) in index_specs.iter().enumerate() {
-                    let check = match spec.index.index_type {
-                        TableIndexType::Inverted => {
-                            bm.inverted_index_meta(&spec.index.name).filter(|m| {
-                                !m.location.0.is_empty()
-                                    && m.index_version == spec.index.version
-                                    && m.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
-                            })
-                        }
-                        TableIndexType::Vector => {
-                            if !thresholds.should_build_vector_index(
-                                vector_build_threshold,
-                                bm.row_count as usize,
-                                bm.block_size as usize,
-                                bm.file_size as usize,
-                            ) {
-                                continue;
-                            }
-                            bm.vector_index_meta(&spec.index.name)
-                                .filter(|m| m.index_version == spec.index.version)
-                        }
-                        _ => continue,
-                    };
-                    match check {
-                        Some(m) => {
-                            file_checks.push((slot, spec_idx as u16, m.location.0.clone(), m.size))
-                        }
-                        None => missing_indexes.push(spec_idx as u16),
-                    }
-                }
-
-                // (c) Virtual column metadata check (including S1/Sidecar -> dirty when any VARIANT is materialized or coalesced!).
-                let needs_vc =
-                    vc_active.is_some_and(|ov| needs_sidecar_refresh(bm, ov || rewriting_variant));
-
-                let is_guaranteed = !stored_target_ids.is_empty()
-                    || missing_indexes.iter().any(|&spec_idx| {
-                        is_strict_index_only
-                            || unscheduled_stored_column_for_index(
-                                &table_schema,
-                                bm,
-                                &index_specs[spec_idx as usize],
-                                &stored_target_ids,
-                            )
-                            .1
-                            .is_none()
-                    });
-
-                cands.push(BlockCand {
-                    seg_pos_in_batch,
-                    index: BlockMetaIndex {
-                        segment_idx: seg_idx,
-                        block_idx,
-                    },
-                    bm: bm.clone(),
-                    stored_target_ids,
-                    stored_coalesce_ids,
-                    need_origin,
-                    missing_indexes,
-                    needs_vc,
-                    rewriting_variant,
-                    deferred_strict_err: None,
-                });
-
-                // Stop collecting trailing candidates (and their S3 `stat`/footer checks) once
-                // enough in-memory guaranteed-dirty worker blocks already satisfy `LIMIT`.
-                if is_guaranteed {
-                    guaranteed += 1;
-                    if remaining_limit.is_some_and(|rem| guaranteed >= rem) {
-                        exhausted_snapshot = false;
-                        limit_stopped_at_seg = Some(seg_pos_in_batch);
-                        break 'scan_batch;
-                    }
-                }
-            }
-        }
-        if let Some(last_seg_pos) = limit_stopped_at_seg {
-            loaded_segments.truncate(last_seg_pos + 1);
-        }
-
-        // Batch Inverted / Vector object existence check via adaptive prefix LIST / stat.
-        if !file_checks.is_empty() {
-            presence_checked_files += file_checks.len();
-            let eager = remaining_limit.is_none_or(|rem| rem >= presence.threshold());
-            for (slot, spec_idx) in presence
-                .find_missing(&file_checks, io_concurrency, eager)
-                .await?
-            {
-                cands[slot].missing_indexes.push(spec_idx);
-            }
-        }
-
-        // Concurrent Ngram / Spatial metadata check across candidates in this window.
-        if (check_bloom || check_spatial) && !cands.is_empty() {
-            let jobs: Vec<(usize, Arc<BlockMeta>)> = cands
-                .iter()
-                .enumerate()
-                .map(|(slot, c)| (slot, c.bm.clone()))
-                .collect();
-            let specs_ref = Arc::new(index_specs.clone());
-            let extra = iter(jobs)
-                .map(|(slot, meta)| {
-                    let (operator, specs_ref) = (operator.clone(), specs_ref.clone());
-                    async move {
-                        let bloom = if check_bloom {
-                            load_existing_bloom_meta(&operator, &meta, check_policy).await?
-                        } else {
-                            None
-                        };
-                        let spatial = if check_spatial {
-                            load_existing_spatial_meta(&operator, &meta, check_policy).await?
-                        } else {
-                            None
-                        };
-                        let mut missing = Vec::new();
-                        for (spec_idx, spec) in specs_ref.iter().enumerate() {
-                            let needs = match spec.index.index_type {
-                                TableIndexType::Ngram => needs_ngram_refresh(
-                                    &spec.index,
-                                    &spec.schema,
-                                    bloom.as_deref(),
-                                )?,
-                                TableIndexType::Spatial => {
-                                    needs_spatial_refresh(&meta, &spec.index, spatial.as_deref())
-                                }
-                                _ => false,
-                            };
-                            if needs {
-                                missing.push(spec_idx as u16);
-                            }
-                        }
-                        Ok::<_, ErrorCode>((slot, missing))
-                    }
-                })
-                .buffered(io_concurrency)
-                .try_collect::<Vec<_>>()
-                .await?;
-            for (slot, missing) in extra {
-                cands[slot].missing_indexes.extend(missing);
-            }
-        }
-
-        // Group dirty candidates per segment so whole-segment Cost-DRR budgeting and
-        // per-segment VirtualColumn layout planning run cleanly in segment order.
-        let mut cands_by_seg: Vec<Vec<BlockCand>> =
-            (0..loaded_segments.len()).map(|_| Vec::new()).collect();
-        for mut cand in cands {
-            cand.missing_indexes.sort_unstable();
-            cand.missing_indexes.dedup();
-
-            // Validate or filter unmaterialized STORED columns & split-block Ngram constraints.
-            if !cand.missing_indexes.is_empty() {
-                let mut filtered_missing = Vec::with_capacity(cand.missing_indexes.len());
-                for &spec_idx in &cand.missing_indexes {
-                    let spec = &index_specs[spec_idx as usize];
-                    let (on_stored_col, unmat_not_scheduled) = unscheduled_stored_column_for_index(
-                        &table_schema,
-                        &cand.bm,
-                        spec,
-                        &cand.stored_target_ids,
-                    );
-                    if let Some(col_name) = unmat_not_scheduled {
-                        if is_strict_index_only && cand.deferred_strict_err.is_none() {
-                            cand.deferred_strict_err = Some(ErrorCode::BadArguments(format!(
-                                "Cannot refresh index '{}' on unmaterialized STORED column '{}'; run `REFRESH STORED COLUMN {} ON {}` first",
-                                spec.index.name,
-                                col_name,
-                                col_name,
-                                table.name()
-                            )));
-                        }
-                        // Defer strict failure until emission so candidates past `LIMIT` never fail early.
-                        continue;
-                    }
-                    if spec.index.index_type == TableIndexType::Ngram
-                        && (cand.bm.is_split() || on_stored_col)
-                        && !is_strict_index_only
-                    {
-                        // Split column-group blocks do not support legacy Ngram files;
-                        // in `REFRESH ALL` / `REFRESH TABLE` skip Ngram on split blocks
-                        // without blocking Inverted/Vector/Spatial/Stored/Virtual refresh.
-                        continue;
-                    }
-                    filtered_missing.push(spec_idx);
-                }
-                cand.missing_indexes = filtered_missing;
-            }
-
-            if cand.stored_target_ids.is_empty()
-                && cand.missing_indexes.is_empty()
-                && !cand.needs_vc
-                && cand.deferred_strict_err.is_none()
-            {
-                continue;
-            }
-            cands_by_seg[cand.seg_pos_in_batch].push(cand);
-        }
-
-        let mut accepted_segments = Vec::with_capacity(loaded_segments.len());
+        let mut accepted_segments: Vec<(usize, Location, DeferredSegmentPlan)> = Vec::new();
         let mut est_running_weight = planned_weighted_bytes;
         let mut hit_quantum_cap = false;
-        for (seg_pos, loaded) in loaded_segments.into_iter().enumerate() {
-            let seg_cands = std::mem::take(&mut cands_by_seg[seg_pos]);
-            if seg_cands.is_empty() {
-                if pruner.is_none() && blk_filter.is_none() {
-                    newly_clean_segments.push(loaded.seg_loc);
+        let mut accepted_guaranteed_blocks = 0usize;
+
+        // 4a. Drain contiguous pre-checked deferred segments before issuing any S3 reads.
+        if let Some(cache) = budget.deferred_cache {
+            while offset < candidate_segments.len() {
+                let (seg_idx, seg_loc) = &candidate_segments[offset];
+                let Some(entry) = cache.inspect_or_take_dirty(seg_loc) else {
+                    break;
+                };
+                match entry {
+                    DeferredSegmentEntry::Empty {
+                        matched_block_filter: seg_matched,
+                    } => {
+                        if seg_matched {
+                            matched_block_filter = true;
+                        }
+                        if pruner.is_none() && blk_filter.is_none() {
+                            newly_clean_segments.push(seg_loc.clone());
+                        }
+                        offset += 1;
+                    }
+                    DeferredSegmentEntry::Dirty(cached) => {
+                        if cached.matched_block_filter {
+                            matched_block_filter = true;
+                        }
+                        let seg_est_weight = cached.cands.iter().fold(0u64, |acc, c| {
+                            acc.saturating_add(estimate_block_weighted_bytes(
+                                c.bm.file_size,
+                                !c.stored_target_ids.is_empty(),
+                                c.missing_indexes.len(),
+                                c.needs_vc,
+                            ))
+                        });
+                        if let Some(max_weight) = budget.quantum_weighted_bytes
+                            && (!parts.is_empty()
+                                || !pre_resolved_mutations.is_empty()
+                                || !accepted_segments.is_empty())
+                            && est_running_weight.saturating_add(seg_est_weight) > max_weight
+                        {
+                            cache.insert_dirty(seg_loc.clone(), cached);
+                            exhausted_snapshot = false;
+                            hit_quantum_cap = true;
+                            break;
+                        }
+                        offset += 1;
+                        est_running_weight = est_running_weight.saturating_add(seg_est_weight);
+                        accepted_guaranteed_blocks += cached
+                            .cands
+                            .iter()
+                            .filter(|c| {
+                                !c.stored_target_ids.is_empty() || !c.missing_indexes.is_empty()
+                            })
+                            .count();
+                        accepted_segments.push((*seg_idx, seg_loc.clone(), cached));
+                        if remaining_limit.is_some_and(|rem| accepted_guaranteed_blocks >= rem) {
+                            if offset < candidate_segments.len() {
+                                exhausted_snapshot = false;
+                            }
+                            break;
+                        }
+                        if budget
+                            .quantum_weighted_bytes
+                            .is_some_and(|max_w| est_running_weight >= max_w)
+                            && offset < candidate_segments.len()
+                        {
+                            exhausted_snapshot = false;
+                            hit_quantum_cap = true;
+                            break;
+                        }
+                    }
                 }
-                continue;
+            }
+        }
+
+        let need_s3_batch = !hit_quantum_cap
+            && offset < candidate_segments.len()
+            && remaining_limit.is_none_or(|rem| accepted_guaranteed_blocks < rem);
+
+        if need_s3_batch {
+            let remaining_after_cached =
+                remaining_limit.map(|rem| rem.saturating_sub(accepted_guaranteed_blocks));
+            let batch_start = offset;
+            let max_end = (offset + seg_batch_size).min(candidate_segments.len());
+            let mut end = offset + 1;
+            while end < max_end {
+                if budget
+                    .deferred_cache
+                    .is_some_and(|c| c.contains(&candidate_segments[end].1))
+                {
+                    break;
+                }
+                end += 1;
+            }
+            let batch = &candidate_segments[batch_start..end];
+            offset = end;
+
+            struct LoadedBatchSegment {
+                pos_in_batch: usize,
+                seg_idx: usize,
+                seg_loc: Location,
+                seg_info: Arc<CompactSegmentInfo>,
+                all_block_metas: Arc<Vec<Arc<BlockMeta>>>,
+                pruned_blocks: Option<Vec<(usize, Arc<BlockMeta>)>>,
             }
 
-            // Estimate segment's weighted cost before sampling VC layouts so segments deferred
-            // to the next Cost-DRR quantum incur zero wasted sample reads!
-            let seg_est_weight = seg_cands.iter().fold(0u64, |acc, c| {
-                acc.saturating_add(estimate_block_weighted_bytes(
-                    c.bm.file_size,
-                    !c.stored_target_ids.is_empty(),
-                    c.missing_indexes.len(),
-                    c.needs_vc,
-                ))
-            });
-
-            if let Some(max_weight) = budget.quantum_weighted_bytes
-                && (!parts.is_empty()
-                    || !pre_resolved_mutations.is_empty()
-                    || !accepted_segments.is_empty())
-                && est_running_weight.saturating_add(seg_est_weight) > max_weight
+            // Load and (when `WHERE` is present) prune segments in a single metadata pass:
+            // segment-level pruning rejects non-matching segments before decoding `BlockMeta`s,
+            // and surviving segments reuse their already-loaded `CompactSegmentInfo` + `BlockMeta`s.
+            let mut loaded_segments: Vec<LoadedBatchSegment> = if let Some(pruner) = pruner.as_mut()
             {
-                exhausted_snapshot = false;
-                hit_quantum_cap = true;
-                offset = batch_start + loaded.pos_in_batch;
-                break;
+                let seg_locs = batch
+                    .iter()
+                    .map(|(segment_idx, loc)| SegmentLocation {
+                        segment_idx: *segment_idx,
+                        location: loc.clone(),
+                        snapshot_loc: Some(snapshot_location.clone()),
+                    })
+                    .collect();
+                let surviving = pruner.refresh_pruning(seg_locs, policy).await?;
+                surviving
+                    .into_iter()
+                    .map(|seg| {
+                        let seg_idx = seg.location.segment_idx;
+                        let pos_in_batch = batch
+                            .binary_search_by_key(&seg_idx, |(idx, _)| *idx)
+                            .unwrap_or(0);
+                        let pruned_blocks = seg
+                            .surviving_blocks
+                            .into_iter()
+                            .map(|(idx, bm)| (idx.block_idx, bm))
+                            .collect();
+                        LoadedBatchSegment {
+                            pos_in_batch,
+                            seg_idx,
+                            seg_loc: seg.location.location,
+                            seg_info: seg.segment_info,
+                            all_block_metas: seg.all_block_metas,
+                            pruned_blocks: Some(pruned_blocks),
+                        }
+                    })
+                    .collect()
+            } else {
+                try_join_all(
+                    batch
+                        .iter()
+                        .enumerate()
+                        .map(|(pos_in_batch, (seg_idx, loc))| {
+                            let (seg_cache, file_owner, segment_reader) = (
+                                seg_cache.clone(),
+                                file_owner.clone(),
+                                segment_reader.clone(),
+                            );
+                            async move {
+                                let seg_info = seg_cache
+                                    .get_for_table(&file_owner, &segment_reader, loc)
+                                    .await?;
+                                let all_block_metas =
+                                    seg_cache.block_metas(&loc.0, || seg_info.block_metas())?;
+                                Ok::<_, ErrorCode>(LoadedBatchSegment {
+                                    pos_in_batch,
+                                    seg_idx: *seg_idx,
+                                    seg_loc: loc.clone(),
+                                    seg_info,
+                                    all_block_metas,
+                                    pruned_blocks: None,
+                                })
+                            }
+                        }),
+                )
+                .await?
+            };
+
+            let mut cands: Vec<(usize, DeferredBlockCand)> = Vec::new();
+            let mut file_checks: Vec<(usize, u16, String, u64)> = Vec::new();
+            let mut seg_matched_blk = vec![false; loaded_segments.len()];
+            let mut guaranteed = 0usize;
+            let mut limit_stopped_at_seg: Option<usize> = None;
+            let mut limit_stopped_mid_seg = false;
+
+            'scan_batch: for (seg_pos_in_batch, loaded) in loaded_segments.iter().enumerate() {
+                let mut block_iter_pruned;
+                let mut block_iter_all;
+                let blocks: &mut dyn Iterator<Item = (usize, &Arc<BlockMeta>)> =
+                    if let Some(pruned) = &loaded.pruned_blocks {
+                        block_iter_pruned = pruned.iter().map(|(idx, bm)| (*idx, bm));
+                        &mut block_iter_pruned
+                    } else {
+                        block_iter_all = loaded.all_block_metas.iter().enumerate();
+                        &mut block_iter_all
+                    };
+
+                while let Some((block_idx, bm)) = blocks.next() {
+                    if let Some(target_blk) = blk_filter {
+                        let hit = bm.location.0 == target_blk
+                            || bm.data_files().iter().any(|f| f.location == target_blk);
+                        if !hit {
+                            continue;
+                        }
+                        matched_block_filter = true;
+                        seg_matched_blk[seg_pos_in_batch] = true;
+                    }
+
+                    // (a) Stored columns check (including secondary column-group coalesces of VARIANT columns).
+                    let mut stored_target_ids = Vec::new();
+                    let mut rewriting_variant = false;
+                    for f in &stored_targets {
+                        if has_unmaterialized_stored_column_in_block(bm, f) {
+                            stored_target_ids.push(f.column_id());
+                            if vc_source_id_set.contains(&f.column_id()) {
+                                rewriting_variant = true;
+                            }
+                        }
+                    }
+                    let (stored_coalesce_ids, need_origin) = if stored_target_ids.is_empty() {
+                        (Vec::new(), false)
+                    } else {
+                        let coal =
+                            secondary_coalesce_ids(&schema_with_stream, bm, &stored_target_ids);
+                        if coal.iter().any(|id| vc_source_id_set.contains(id)) {
+                            rewriting_variant = true;
+                        }
+                        let orig = change_tracking
+                            && bm
+                                .col_stats
+                                .get(&expr::ORIGIN_VERSION_COLUMN_ID)
+                                .is_none_or(|s| s.null_count > 0);
+                        (coal, orig)
+                    };
+
+                    // (b) In-memory Inverted / Vector index metadata check.
+                    let slot = cands.len();
+                    let mut missing_indexes = Vec::new();
+                    for (spec_idx, spec) in index_specs.iter().enumerate() {
+                        let check = match spec.index.index_type {
+                            TableIndexType::Inverted => {
+                                bm.inverted_index_meta(&spec.index.name).filter(|m| {
+                                    !m.location.0.is_empty()
+                                        && m.index_version == spec.index.version
+                                        && m.location.1 == INVERTED_INDEX_FILE_FORMAT_VERSION
+                                })
+                            }
+                            TableIndexType::Vector => {
+                                if !thresholds.should_build_vector_index(
+                                    vector_build_threshold,
+                                    bm.row_count as usize,
+                                    bm.block_size as usize,
+                                    bm.file_size as usize,
+                                ) {
+                                    continue;
+                                }
+                                bm.vector_index_meta(&spec.index.name)
+                                    .filter(|m| m.index_version == spec.index.version)
+                            }
+                            _ => continue,
+                        };
+                        match check {
+                            Some(m) => file_checks.push((
+                                slot,
+                                spec_idx as u16,
+                                m.location.0.clone(),
+                                m.size,
+                            )),
+                            None => missing_indexes.push(spec_idx as u16),
+                        }
+                    }
+
+                    // (c) Virtual column metadata check (including S1/Sidecar -> dirty when any VARIANT is materialized or coalesced!).
+                    let needs_vc = vc_active
+                        .is_some_and(|ov| needs_sidecar_refresh(bm, ov || rewriting_variant));
+
+                    let is_guaranteed = !stored_target_ids.is_empty()
+                        || missing_indexes.iter().any(|&spec_idx| {
+                            is_strict_index_only
+                                || unscheduled_stored_column_for_index(
+                                    &table_schema,
+                                    bm,
+                                    &index_specs[spec_idx as usize],
+                                    &stored_target_ids,
+                                )
+                                .1
+                                .is_none()
+                        });
+
+                    cands.push((seg_pos_in_batch, DeferredBlockCand {
+                        block_idx,
+                        bm: bm.clone(),
+                        stored_target_ids,
+                        stored_coalesce_ids,
+                        need_origin,
+                        missing_indexes,
+                        needs_vc,
+                        rewriting_variant,
+                        deferred_strict_err: None,
+                    }));
+
+                    // Stop collecting trailing candidates (and their S3 `stat`/footer checks) once
+                    // enough in-memory guaranteed-dirty worker blocks already satisfy `LIMIT`.
+                    if is_guaranteed {
+                        guaranteed += 1;
+                        if remaining_after_cached.is_some_and(|rem| guaranteed >= rem) {
+                            exhausted_snapshot = false;
+                            limit_stopped_at_seg = Some(seg_pos_in_batch);
+                            limit_stopped_mid_seg = blocks.next().is_some();
+                            break 'scan_batch;
+                        }
+                    }
+                }
             }
-            est_running_weight = est_running_weight.saturating_add(seg_est_weight);
-            accepted_segments.push((
-                loaded.seg_idx,
-                loaded.seg_loc,
-                loaded.seg_info,
-                loaded.all_block_metas,
-                seg_cands,
-            ));
+            if let Some(last_seg_pos) = limit_stopped_at_seg {
+                loaded_segments.truncate(last_seg_pos + 1);
+                seg_matched_blk.truncate(last_seg_pos + 1);
+            }
+
+            let scanned_batch_end = match limit_stopped_at_seg {
+                Some(last_pos) => loaded_segments[last_pos].pos_in_batch + 1,
+                None => batch.len(),
+            };
+            if pruner.is_some()
+                && let Some(cache) = budget.deferred_cache
+            {
+                let mut present = vec![false; scanned_batch_end];
+                for loaded in &loaded_segments {
+                    if loaded.pos_in_batch < scanned_batch_end {
+                        present[loaded.pos_in_batch] = true;
+                    }
+                }
+                for (pos, is_present) in present.into_iter().enumerate() {
+                    if !is_present {
+                        cache.insert_empty(batch[pos].1.clone(), false);
+                    }
+                }
+            }
+
+            // Batch Inverted / Vector object existence check via adaptive prefix LIST / stat.
+            if !file_checks.is_empty() {
+                presence_checked_files += file_checks.len();
+                let eager = remaining_after_cached.is_none_or(|rem| rem >= presence.threshold());
+                for (slot, spec_idx) in presence
+                    .find_missing(&file_checks, io_concurrency, eager)
+                    .await?
+                {
+                    cands[slot].1.missing_indexes.push(spec_idx);
+                }
+            }
+
+            // Concurrent Ngram / Spatial metadata check across candidates in this window.
+            if (check_bloom || check_spatial) && !cands.is_empty() {
+                let jobs: Vec<(usize, Arc<BlockMeta>)> = cands
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, (_, c))| (slot, c.bm.clone()))
+                    .collect();
+                let specs_ref = Arc::new(index_specs.clone());
+                let extra = iter(jobs)
+                    .map(|(slot, meta)| {
+                        let (operator, specs_ref) = (operator.clone(), specs_ref.clone());
+                        async move {
+                            let bloom = if check_bloom {
+                                load_existing_bloom_meta(&operator, &meta, check_policy).await?
+                            } else {
+                                None
+                            };
+                            let spatial = if check_spatial {
+                                load_existing_spatial_meta(&operator, &meta, check_policy).await?
+                            } else {
+                                None
+                            };
+                            let mut missing = Vec::new();
+                            for (spec_idx, spec) in specs_ref.iter().enumerate() {
+                                let needs = match spec.index.index_type {
+                                    TableIndexType::Ngram => needs_ngram_refresh(
+                                        &spec.index,
+                                        &spec.schema,
+                                        bloom.as_deref(),
+                                    )?,
+                                    TableIndexType::Spatial => needs_spatial_refresh(
+                                        &meta,
+                                        &spec.index,
+                                        spatial.as_deref(),
+                                    ),
+                                    _ => false,
+                                };
+                                if needs {
+                                    missing.push(spec_idx as u16);
+                                }
+                            }
+                            Ok::<_, ErrorCode>((slot, missing))
+                        }
+                    })
+                    .buffered(io_concurrency)
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                for (slot, missing) in extra {
+                    cands[slot].1.missing_indexes.extend(missing);
+                }
+            }
+
+            // Group dirty candidates per segment so whole-segment Cost-DRR budgeting and
+            // per-segment VirtualColumn layout planning run cleanly in segment order.
+            let mut cands_by_seg: Vec<Vec<DeferredBlockCand>> =
+                (0..loaded_segments.len()).map(|_| Vec::new()).collect();
+            for (seg_pos_in_batch, mut cand) in cands {
+                cand.missing_indexes.sort_unstable();
+                cand.missing_indexes.dedup();
+
+                // Validate or filter unmaterialized STORED columns & split-block Ngram constraints.
+                if !cand.missing_indexes.is_empty() {
+                    let mut filtered_missing = Vec::with_capacity(cand.missing_indexes.len());
+                    for &spec_idx in &cand.missing_indexes {
+                        let spec = &index_specs[spec_idx as usize];
+                        let (on_stored_col, unmat_not_scheduled) =
+                            unscheduled_stored_column_for_index(
+                                &table_schema,
+                                &cand.bm,
+                                spec,
+                                &cand.stored_target_ids,
+                            );
+                        if let Some(col_name) = unmat_not_scheduled {
+                            if is_strict_index_only && cand.deferred_strict_err.is_none() {
+                                cand.deferred_strict_err = Some(ErrorCode::BadArguments(format!(
+                                    "Cannot refresh index '{}' on unmaterialized STORED column '{}'; run `REFRESH STORED COLUMN {} ON {}` first",
+                                    spec.index.name,
+                                    col_name,
+                                    col_name,
+                                    table.name()
+                                )));
+                            }
+                            // Defer strict failure until emission so candidates past `LIMIT` never fail early.
+                            continue;
+                        }
+                        if spec.index.index_type == TableIndexType::Ngram
+                            && (cand.bm.is_split() || on_stored_col)
+                            && !is_strict_index_only
+                        {
+                            // Split column-group blocks do not support legacy Ngram files;
+                            // in `REFRESH ALL` / `REFRESH TABLE` skip Ngram on split blocks
+                            // without blocking Inverted/Vector/Spatial/Stored/Virtual refresh.
+                            continue;
+                        }
+                        filtered_missing.push(spec_idx);
+                    }
+                    cand.missing_indexes = filtered_missing;
+                }
+
+                if cand.stored_target_ids.is_empty()
+                    && cand.missing_indexes.is_empty()
+                    && !cand.needs_vc
+                    && cand.deferred_strict_err.is_none()
+                {
+                    continue;
+                }
+                cands_by_seg[seg_pos_in_batch].push(cand);
+            }
+
+            let mut first_deferred_offset: Option<usize> = None;
+            for (seg_pos, loaded) in loaded_segments.into_iter().enumerate() {
+                let was_truncated_by_limit =
+                    limit_stopped_at_seg == Some(seg_pos) && limit_stopped_mid_seg;
+                let seg_matched = seg_matched_blk[seg_pos];
+                let seg_cands = std::mem::take(&mut cands_by_seg[seg_pos]);
+                if seg_cands.is_empty() {
+                    if !was_truncated_by_limit {
+                        if let Some(cache) = budget.deferred_cache {
+                            cache.insert_empty(loaded.seg_loc.clone(), seg_matched);
+                        }
+                        if pruner.is_none() && blk_filter.is_none() {
+                            newly_clean_segments.push(loaded.seg_loc);
+                        }
+                    }
+                    continue;
+                }
+
+                if hit_quantum_cap {
+                    if !was_truncated_by_limit && let Some(cache) = budget.deferred_cache {
+                        cache.insert_dirty(loaded.seg_loc, DeferredSegmentPlan {
+                            seg_info: loaded.seg_info,
+                            all_block_metas: loaded.all_block_metas,
+                            cands: seg_cands,
+                            matched_block_filter: seg_matched,
+                            was_truncated_mid_seg: false,
+                        });
+                    }
+                    continue;
+                }
+
+                // Estimate segment's weighted cost before sampling VC layouts so segments deferred
+                // to the next Cost-DRR quantum incur zero wasted sample reads!
+                let seg_est_weight = seg_cands.iter().fold(0u64, |acc, c| {
+                    acc.saturating_add(estimate_block_weighted_bytes(
+                        c.bm.file_size,
+                        !c.stored_target_ids.is_empty(),
+                        c.missing_indexes.len(),
+                        c.needs_vc,
+                    ))
+                });
+
+                if let Some(max_weight) = budget.quantum_weighted_bytes
+                    && (!parts.is_empty()
+                        || !pre_resolved_mutations.is_empty()
+                        || !accepted_segments.is_empty())
+                    && est_running_weight.saturating_add(seg_est_weight) > max_weight
+                {
+                    exhausted_snapshot = false;
+                    hit_quantum_cap = true;
+                    if first_deferred_offset.is_none() {
+                        first_deferred_offset = Some(batch_start + loaded.pos_in_batch);
+                    }
+                    if !was_truncated_by_limit && let Some(cache) = budget.deferred_cache {
+                        cache.insert_dirty(loaded.seg_loc, DeferredSegmentPlan {
+                            seg_info: loaded.seg_info,
+                            all_block_metas: loaded.all_block_metas,
+                            cands: seg_cands,
+                            matched_block_filter: seg_matched,
+                            was_truncated_mid_seg: false,
+                        });
+                    }
+                    continue;
+                }
+                est_running_weight = est_running_weight.saturating_add(seg_est_weight);
+                accepted_segments.push((loaded.seg_idx, loaded.seg_loc, DeferredSegmentPlan {
+                    seg_info: loaded.seg_info,
+                    all_block_metas: loaded.all_block_metas,
+                    cands: seg_cands,
+                    matched_block_filter: seg_matched,
+                    was_truncated_mid_seg: was_truncated_by_limit,
+                }));
+            }
+            if let Some(next_off) = first_deferred_offset {
+                offset = next_off;
+            }
         }
 
         // Plan VirtualColumn layouts concurrently across all accepted VC-dirty segments in this batch.
@@ -1089,11 +1396,11 @@ pub async fn plan_unified_refresh(
             let runtime = planning_runtime()?;
             let vc_jobs: Vec<_> = accepted_segments
                 .iter()
-                .filter(|(_, _, _, _, seg_cands)| seg_cands.iter().any(|c| c.needs_vc))
-                .map(|(seg_idx, _, seg_info, all_seg_bms, seg_cands)| {
+                .filter(|(_, _, plan)| plan.cands.iter().any(|c| c.needs_vc))
+                .map(|(seg_idx, _, plan)| {
                     let sample_pool: Option<Vec<Arc<BlockMeta>>> =
                         bound_vc_sample_pool.then(|| {
-                            seg_cands
+                            plan.cands
                                 .iter()
                                 .filter(|c| c.needs_vc)
                                 .map(|c| c.bm.clone())
@@ -1101,17 +1408,20 @@ pub async fn plan_unified_refresh(
                         });
                     (
                         *seg_idx,
-                        seg_info.summary.virtual_segment_schema.clone(),
-                        all_seg_bms.clone(),
+                        plan.seg_info.summary.virtual_segment_schema.clone(),
+                        plan.all_block_metas.clone(),
                         sample_pool,
-                        seg_cands.iter().any(|c| c.rewriting_variant),
+                        plan.cands.iter().any(|c| c.rewriting_variant),
                     )
                 })
                 .collect();
             if !vc_jobs.is_empty() {
+                ctx.check_aborting()
+                    .map_err(|e| e.with_context("planning unified refresh"))?;
+                let abort_notify = ctx.get_abort_notify();
                 let seg_conc = vc_jobs.len().clamp(1, max_threads.clamp(2, 16));
                 let sample_workers = (max_threads / seg_conc).max(1);
-                let results = iter(vc_jobs)
+                let collect_fut = iter(vc_jobs)
                     .map(
                         |(seg_idx, virtual_schema, all_seg_bms, sample_pool, force_ov)| {
                             let planner = planner.clone();
@@ -1138,15 +1448,18 @@ pub async fn plan_unified_refresh(
                         },
                     )
                     .buffered(seg_conc)
-                    .try_collect::<Vec<_>>()
-                    .await?;
+                    .try_collect::<Vec<_>>();
+                let results = await_unless_aborted(&abort_notify, collect_fut).await?;
                 for (seg_idx, res) in results {
                     planned_vc_layouts.insert(seg_idx, res);
                 }
             }
         }
 
-        for (seg_idx, seg_loc, _, _, seg_cands) in accepted_segments {
+        let mut accepted_iter = accepted_segments.into_iter();
+        while let Some((seg_idx, seg_loc, seg_plan)) = accepted_iter.next() {
+            let seg_matched_blk = seg_plan.matched_block_filter;
+            let seg_truncated_mid = seg_plan.was_truncated_mid_seg;
             let (seg_layout, sampled_empty) = planned_vc_layouts
                 .remove(&seg_idx)
                 .unwrap_or_else(|| (None, HashMap::new()));
@@ -1156,10 +1469,15 @@ pub async fn plan_unified_refresh(
             }
 
             let mut seg_emitted_work = false;
-            for cand in seg_cands {
+            let mut cand_iter = seg_plan.cands.into_iter();
+            while let Some(cand) = cand_iter.next() {
                 if let Some(err) = cand.deferred_strict_err {
                     return Err(err);
                 }
+                let cand_index = BlockMetaIndex {
+                    segment_idx: seg_idx,
+                    block_idx: cand.block_idx,
+                };
                 let virtual_mode = if !cand.needs_vc {
                     VirtualRefreshMode::None
                 } else if seg_layout.is_none() || sampled_empty.contains_key(&cand.bm.location.0) {
@@ -1182,7 +1500,7 @@ pub async fn plan_unified_refresh(
 
                 if !has_stored && !has_index && !has_vc_worker {
                     if virtual_mode == VirtualRefreshMode::StampEmpty
-                        && let Some(entry) = empty_virtual_paths_mutation(cand.index, cand.bm)
+                        && let Some(entry) = empty_virtual_paths_mutation(cand_index, cand.bm)
                     {
                         seg_emitted_work = true;
                         counts.virtual_blocks += 1;
@@ -1202,7 +1520,7 @@ pub async fn plan_unified_refresh(
                 touched_index_slots.extend(cand.missing_indexes.iter().copied());
 
                 let part = UnifiedRefreshPartInfo {
-                    index: cand.index,
+                    index: cand_index,
                     block_meta: cand.bm,
                     stored_target_column_ids: cand.stored_target_ids,
                     stored_coalesce_column_ids: cand.stored_coalesce_ids,
@@ -1215,12 +1533,25 @@ pub async fn plan_unified_refresh(
                 parts.push(part.create());
 
                 if parts.len() >= user_limit {
+                    if seg_truncated_mid || cand_iter.next().is_some() {
+                        truncated_segment_idx = Some(seg_idx);
+                    }
+                    if let Some(cache) = budget.deferred_cache {
+                        for (_, rem_loc, rem_plan) in accepted_iter.by_ref() {
+                            cache.insert_dirty(rem_loc, rem_plan);
+                        }
+                    }
                     exhausted_snapshot = false;
                     break 'seg_batches;
                 }
             }
-            if !seg_emitted_work && pruner.is_none() && blk_filter.is_none() {
-                newly_clean_segments.push(seg_loc);
+            if !seg_emitted_work {
+                if let Some(cache) = budget.deferred_cache {
+                    cache.insert_empty(seg_loc.clone(), seg_matched_blk);
+                }
+                if pruner.is_none() && blk_filter.is_none() {
+                    newly_clean_segments.push(seg_loc);
+                }
             }
         }
         if hit_quantum_cap {
@@ -1244,6 +1575,10 @@ pub async fn plan_unified_refresh(
 
     if bypassed_progress.rows > 0 || bypassed_progress.bytes > 0 {
         ctx.get_scan_progress().incr(&bypassed_progress);
+    }
+
+    if exhausted_snapshot && let Some(cache) = budget.deferred_cache {
+        cache.clear();
     }
 
     if parts.is_empty() && pre_resolved_mutations.is_empty() {
@@ -1301,7 +1636,78 @@ pub async fn plan_unified_refresh(
         counts,
         planned_weighted_bytes,
         newly_clean_segments,
+        truncated_segment_idx,
         exhausted_snapshot,
         presence_checked_files,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_await_unless_aborted_cancels_in_flight_vc_layout_tasks() -> Result<()> {
+        let runtime = planning_runtime()?;
+        for notify_before in [true, false] {
+            let abort = Arc::new(WatchNotify::new());
+            let (dropped_tx, dropped_rx) = mpsc::channel();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            struct DropSignal(mpsc::Sender<()>);
+            impl Drop for DropSignal {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+
+            let rt = runtime.clone();
+            let mut started_slot = Some(started_tx);
+            let collect_fut = iter(vec![0usize])
+                .map(move |_| {
+                    let rt = rt.clone();
+                    let dropped_tx = dropped_tx.clone();
+                    let started = started_slot.take();
+                    async move {
+                        let signal = DropSignal(dropped_tx);
+                        let task = AbortOnDropTask(Some(rt.spawn(async move {
+                            let _signal = signal;
+                            if let Some(tx) = started {
+                                let _ = tx.send(());
+                            }
+                            std::future::pending::<Result<usize>>().await
+                        })));
+                        task.join().await.map_err(ErrorCode::from)?
+                    }
+                })
+                .buffered(1)
+                .try_collect::<Vec<_>>();
+
+            if notify_before {
+                abort.notify_waiters();
+            } else {
+                let abort_bg = abort.clone();
+                runtime.spawn(async move {
+                    let _ = started_rx.await;
+                    abort_bg.notify_waiters();
+                });
+            }
+
+            let waited = tokio::time::timeout(
+                Duration::from_secs(5),
+                await_unless_aborted(&abort, collect_fut),
+            )
+            .await
+            .expect("await_unless_aborted must not hang after query abort");
+            assert_eq!(waited.unwrap_err().code(), ErrorCode::ABORTED_QUERY);
+            if !notify_before {
+                dropped_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("spawned VC layout sampling task must be aborted on cancellation");
+            }
+        }
+        Ok(())
+    }
 }

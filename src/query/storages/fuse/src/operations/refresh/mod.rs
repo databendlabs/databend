@@ -30,6 +30,7 @@ pub use ledger::compute_refresh_digest;
 pub use part::ComponentBlockCounts;
 pub use part::UnifiedRefreshPartInfo;
 pub use part::VirtualRefreshMode;
+pub use plan::DeferredRefreshPlanCache;
 pub use plan::PlannedUnifiedRefresh;
 pub use plan::RefreshPlanBudget;
 pub use plan::plan_unified_refresh;

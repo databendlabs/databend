@@ -160,6 +160,15 @@ pub struct SpatialStatistics {
     pub is_valid: bool,
 }
 
+impl SpatialStatistics {
+    /// Returns `true` when this column was explicitly recorded as having no valid single-SRID
+    /// bounding box (`!is_valid` with inverted `min > max` sentinel bounds), distinguishing it
+    /// from legacy pre-`is_valid` statistics whose valid origin `POINT(0 0)` bounds satisfy `min <= max`.
+    pub fn is_unindexable(&self) -> bool {
+        !self.is_valid && (self.min_x > self.max_x || self.min_y > self.max_y)
+    }
+}
+
 #[derive(
     serde::Serialize,
     serde::Deserialize,

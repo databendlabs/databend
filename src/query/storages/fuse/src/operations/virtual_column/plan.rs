@@ -14,6 +14,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
@@ -716,11 +717,14 @@ pub(crate) fn planning_runtime() -> Result<Arc<Runtime>> {
 fn candidate_segments<'a>(
     segments: &'a [Location],
     seg_filter: Option<&'a str>,
+    skip_segments: Option<&'a HashSet<Location>>,
+    baseline_segments: Option<&'a HashSet<Location>>,
 ) -> impl Iterator<Item = (usize, &'a Location)> + 'a {
-    segments
-        .iter()
-        .enumerate()
-        .filter(move |(_, (loc, _))| seg_filter.is_none_or(|target| loc == target))
+    segments.iter().enumerate().filter(move |(_, loc)| {
+        seg_filter.is_none_or(|target| loc.0 == target)
+            && skip_segments.is_none_or(|skip| !skip.contains(*loc))
+            && baseline_segments.is_none_or(|base| base.contains(*loc))
+    })
 }
 
 /// State shared by the segment planning tasks.
@@ -871,6 +875,8 @@ pub async fn plan_refresh_virtual_column(
     limit: Option<u64>,
     overwrite: bool,
     selection: Option<RefreshSelection>,
+    skip_segments: Option<&HashSet<Location>>,
+    baseline_segments: Option<&HashSet<Location>>,
 ) -> Result<Option<PlannedVirtualColumnRefresh>> {
     if !fuse_table.enable_virtual_column() {
         return Err(ErrorCode::VirtualColumnError(
@@ -903,11 +909,26 @@ pub async fn plan_refresh_virtual_column(
         None => (None, None),
     };
 
-    let num_candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref()).count();
+    if let Some(target) = seg_filter.as_deref()
+        && !snapshot.segments.iter().any(|(loc, _)| loc == target)
+    {
+        if let Some(sel) = selection.as_ref() {
+            return Err(unmatched_selection_error(sel));
+        }
+        return Ok(None);
+    }
+
+    let num_candidates = candidate_segments(
+        &snapshot.segments,
+        seg_filter.as_deref(),
+        skip_segments,
+        baseline_segments,
+    )
+    .count();
     if num_candidates == 0 {
         return match selection.as_ref() {
-            Some(sel) => Err(unmatched_selection_error(sel)),
-            None => Ok(None),
+            Some(sel @ RefreshSelection::BlockLocation(_)) => Err(unmatched_selection_error(sel)),
+            _ => Ok(None),
         };
     }
 
@@ -954,7 +975,12 @@ pub async fn plan_refresh_virtual_column(
     );
     let abort_notify = ctx.get_abort_notify();
     let aborted = || abort_error(ctx.check_aborting());
-    let mut candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref());
+    let mut candidates = candidate_segments(
+        &snapshot.segments,
+        seg_filter.as_deref(),
+        skip_segments,
+        baseline_segments,
+    );
     let mut deciding = true;
     loop {
         if ctx.check_aborting().is_err() || abort_notify.has_notified() {
@@ -2006,22 +2032,35 @@ mod tests {
     #[test]
     fn test_candidate_segments_borrow_locations() {
         let segments: Vec<Location> = (0..1000).map(|i| (format!("1/_sg/{i}.json"), 2)).collect();
-        let first = candidate_segments(&segments, None).next().unwrap();
+        let first = candidate_segments(&segments, None, None, None)
+            .next()
+            .unwrap();
         assert_eq!(first.0, 0);
         assert!(
             std::ptr::eq(first.1, &segments[0]),
             "candidates must not copy locations"
         );
-        assert_eq!(candidate_segments(&segments, None).count(), 1000);
+        assert_eq!(
+            candidate_segments(&segments, None, None, None).count(),
+            1000
+        );
 
-        let only: Vec<_> = candidate_segments(&segments, Some("1/_sg/417.json")).collect();
+        let only: Vec<_> =
+            candidate_segments(&segments, Some("1/_sg/417.json"), None, None).collect();
         assert_eq!(only.len(), 1);
         assert_eq!(only[0].0, 417);
         assert!(std::ptr::eq(only[0].1, &segments[417]));
         assert_eq!(
-            candidate_segments(&segments, Some("1/_sg/missing.json")).count(),
+            candidate_segments(&segments, Some("1/_sg/missing.json"), None, None).count(),
             0
         );
+
+        let skip = HashSet::from([segments[0].clone()]);
+        let base = HashSet::from([segments[0].clone(), segments[5].clone()]);
+        let filtered: Vec<_> =
+            candidate_segments(&segments, None, Some(&skip), Some(&base)).collect();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, 5);
     }
 
     #[test]

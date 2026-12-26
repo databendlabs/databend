@@ -46,6 +46,7 @@ use databend_common_sql::plans::RefreshScope;
 use databend_common_sql::plans::RefreshSelection;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::ComponentBlockCounts;
+use databend_common_storages_fuse::operations::DeferredRefreshPlanCache;
 use databend_common_storages_fuse::operations::MutationLogEntry;
 use databend_common_storages_fuse::operations::PlannedUnifiedRefresh;
 use databend_common_storages_fuse::operations::RefreshCleanLedger;
@@ -449,6 +450,7 @@ struct QuantumOutcome {
     duration_ms: u64,
     planned_digest: Option<u64>,
     newly_clean_segments: Vec<Location>,
+    completed_segments: Vec<Location>,
     committed_clean_segments: Vec<Location>,
     post_cert: Option<PinnedSnapshotCert>,
     exhausted_snapshot: bool,
@@ -489,6 +491,11 @@ async fn execute_single_fuse_quantum(
     let write_before = ctx.get_write_progress().get_values().bytes as u64;
 
     for replan_attempt in 0..=MAX_OCC_SUPERSEDED_REPLANS {
+        if replan_attempt > 0
+            && let Some(cache) = budget.deferred_cache
+        {
+            cache.clear();
+        }
         ctx.clear_table_meta_timestamps_cache();
         ctx.clear_pending_round_error();
         ctx.evict_table_from_cache(catalog, database, table_name)?;
@@ -546,6 +553,7 @@ async fn execute_single_fuse_quantum(
             counts: _,
             planned_weighted_bytes: _,
             newly_clean_segments,
+            truncated_segment_idx,
             mut exhausted_snapshot,
             ..
         }) = plan_unified_refresh(
@@ -591,9 +599,7 @@ async fn execute_single_fuse_quantum(
         let mut stored_resized_segs = HashSet::new();
         let mut seg_mutating_stats: HashMap<usize, (u64, ComponentBlockCounts, u64)> =
             HashMap::new();
-        let mut in_place_blocks = 0u64;
-        let mut in_place_counts = ComponentBlockCounts::default();
-        let mut in_place_weight = 0u64;
+        let mut in_place_seg_indices = HashSet::new();
 
         for p in &parts.partitions {
             if let Ok(info) = UnifiedRefreshPartInfo::from_part(p) {
@@ -605,26 +611,16 @@ async fn execute_single_fuse_quantum(
                 part_counts.record(has_stored, has_index, has_vc);
                 let w = info.weighted_cost_bytes();
 
-                let mutates_segment = has_stored
-                    || has_vc
-                    || info.missing_indexes.iter().any(|&slot| {
-                        active_indexes
-                            .get(slot as usize)
-                            .is_some_and(|idx| idx.index_type != TableIndexType::Ngram)
-                    });
-                if mutates_segment {
-                    touched_seg_indices.insert(seg_idx);
-                    let entry = seg_mutating_stats.entry(seg_idx).or_default();
-                    entry.0 += 1;
-                    entry.1.merge(part_counts);
-                    entry.2 = entry.2.saturating_add(w);
-                    if has_vector_idx && has_stored {
-                        stored_resized_segs.insert(seg_idx);
-                    }
-                } else {
-                    in_place_blocks += 1;
-                    in_place_counts.merge(part_counts);
-                    in_place_weight = in_place_weight.saturating_add(w);
+                // Every worker part (Stored, all index types incl. Ngram, and VC) emits a
+                // `ReplacedBlock` / `AppendColumnGroup` entry unless an `OVERWRITE` VC worker
+                // suppresses a redundant `S1` draft (handled via `superseded_base_segment_indices`).
+                touched_seg_indices.insert(seg_idx);
+                let entry = seg_mutating_stats.entry(seg_idx).or_default();
+                entry.0 += 1;
+                entry.1.merge(part_counts);
+                entry.2 = entry.2.saturating_add(w);
+                if has_vector_idx && has_stored {
+                    stored_resized_segs.insert(seg_idx);
                 }
             }
         }
@@ -688,29 +684,74 @@ async fn execute_single_fuse_quantum(
             continue;
         }
 
-        let mut committed_blocks = in_place_blocks;
-        let mut committed_counts = in_place_counts;
-        let mut committed_weight = in_place_weight;
+        if let Some(trunc_idx) = truncated_segment_idx {
+            stored_resized_segs.insert(trunc_idx);
+        }
+        let mut committed_blocks = 0u64;
+        let mut committed_counts = ComponentBlockCounts::default();
+        let mut committed_weight = 0u64;
+        let mut completed_segments = Vec::new();
         let mut superseded_uncommitted = false;
         let committed_snapshot = match &commit_outcome {
             Some(RefreshCommitOutcome::Committed(snap_receipt)) => {
                 for (&seg_idx, &(b, c, w)) in &seg_mutating_stats {
                     if snap_receipt
-                        .committed_base_segment_indices
+                        .superseded_base_segment_indices
                         .contains(&seg_idx)
                     {
+                        superseded_uncommitted = true;
+                        exhausted_snapshot = false;
+                    } else {
                         committed_blocks += b;
                         committed_counts.merge(c);
                         committed_weight = committed_weight.saturating_add(w);
-                    } else {
-                        superseded_uncommitted = true;
-                        exhausted_snapshot = false;
+                        if !snap_receipt
+                            .committed_base_segment_indices
+                            .contains(&seg_idx)
+                        {
+                            // Workers emitted no replacement for `seg_idx` (e.g. redundant `S1`
+                            // virtual-column drafts suppressed under `OVERWRITE`), so `seg_idx`
+                            // completed in place on its original baseline segment.
+                            in_place_seg_indices.insert(seg_idx);
+                            touched_seg_indices.remove(&seg_idx);
+                        }
+                    }
+                }
+                for (base_idx, loc) in &snap_receipt.committed_replacements {
+                    if !stored_resized_segs.contains(base_idx) {
+                        completed_segments.push(loc.clone());
+                    }
+                }
+                for &seg_idx in &in_place_seg_indices {
+                    if !stored_resized_segs.contains(&seg_idx)
+                        && let Some(loc) = baseline_segments.get(seg_idx)
+                    {
+                        completed_segments.push(loc.clone());
                     }
                 }
                 Some(snap_receipt)
             }
-            Some(RefreshCommitOutcome::InPlaceNoSnapshot) if touched_seg_indices.is_empty() => None,
-            _ => {
+            Some(RefreshCommitOutcome::InPlaceNoSnapshot) => {
+                // Workers completed every scheduled block without needing a new snapshot
+                // (e.g. `OVERWRITE` blocks already carrying authoritative-empty `S1` virtual path
+                // metadata). No OCC supersession occurred.
+                for &(b, c, w) in seg_mutating_stats.values() {
+                    committed_blocks += b;
+                    committed_counts.merge(c);
+                    committed_weight = committed_weight.saturating_add(w);
+                }
+                in_place_seg_indices.extend(touched_seg_indices.iter().copied());
+                touched_seg_indices.clear();
+                for &seg_idx in &in_place_seg_indices {
+                    if !stored_resized_segs.contains(&seg_idx)
+                        && let Some(loc) = baseline_segments.get(seg_idx)
+                    {
+                        completed_segments.push(loc.clone());
+                    }
+                }
+                None
+            }
+            Some(RefreshCommitOutcome::SupersededNoop) | None => {
                 if !touched_seg_indices.is_empty() {
                     superseded_uncommitted = true;
                     exhausted_snapshot = false;
@@ -749,6 +790,22 @@ async fn execute_single_fuse_quantum(
                     &stored_resized_segs,
                     committed_snapshot,
                 );
+                if matches!(
+                    commit_outcome,
+                    Some(RefreshCommitOutcome::Committed(_))
+                        | Some(RefreshCommitOutcome::InPlaceNoSnapshot)
+                ) {
+                    for &seg_idx in &in_place_seg_indices {
+                        if !touched_seg_indices.contains(&seg_idx)
+                            && !stored_resized_segs.contains(&seg_idx)
+                            && let Some(loc) = baseline_segments.get(seg_idx)
+                            && post_snap.segments.contains(loc)
+                            && !committed_clean_segments.contains(loc)
+                        {
+                            committed_clean_segments.push(loc.clone());
+                        }
+                    }
+                }
                 post_cert = Some(PinnedSnapshotCert {
                     snapshot_location: post_loc,
                     digest: post_digest,
@@ -787,6 +844,7 @@ async fn execute_single_fuse_quantum(
             duration_ms,
             planned_digest,
             newly_clean_segments,
+            completed_segments,
             committed_clean_segments,
             post_cert,
             exhausted_snapshot,
@@ -1268,6 +1326,7 @@ async fn run_full_fuse_table_refresh(
 
     let mut clean_segments: HashSet<Location> = HashSet::new();
     let mut proven_clean_segments: HashSet<Location> = HashSet::new();
+    let deferred_cache = DeferredRefreshPlanCache::default();
     let mut expected_digest: Option<Option<u64>> = None;
     let mut digest_drifted = false;
     let mut baseline_segments: Option<HashSet<Location>> = None;
@@ -1303,6 +1362,7 @@ async fn run_full_fuse_table_refresh(
                     .then_some(quantum_cap),
                 skip_segments: (!clean_segments.is_empty()).then_some(&clean_segments),
                 baseline_segments: baseline_segments.as_ref(),
+                deferred_cache: Some(&deferred_cache),
                 allow_stored_in_all,
                 allow_virtual_in_all,
             },
@@ -1351,8 +1411,10 @@ async fn run_full_fuse_table_refresh(
         total_blocks += out.refreshed_blocks;
         total_counts.merge(out.counts);
         proven_clean_segments.extend(out.newly_clean_segments.iter().cloned());
-        proven_clean_segments.extend(out.committed_clean_segments);
+        proven_clean_segments.extend(out.committed_clean_segments.iter().cloned());
         clean_segments.extend(out.newly_clean_segments);
+        clean_segments.extend(out.completed_segments);
+        clean_segments.extend(out.committed_clean_segments);
         if out.duration_ms > SOFT_QUANTUM_TARGET_MS {
             quantum_cap = (quantum_cap / 2).max(MIN_QUANTUM_WEIGHTED_BYTES);
         }
@@ -1361,11 +1423,17 @@ async fn run_full_fuse_table_refresh(
             hit_limit = !out.exhausted_snapshot;
             break;
         }
-        if out.superseded_uncommitted && superseded_replan_budget > 0 {
-            superseded_replan_budget -= 1;
-            baseline_segments = out.post_cert.map(|c| c.segments.into_iter().collect());
-            wave += 1;
-            continue;
+        if out.superseded_uncommitted {
+            if superseded_replan_budget > 0 {
+                superseded_replan_budget -= 1;
+                deferred_cache.clear();
+                baseline_segments = out.post_cert.map(|c| c.segments.into_iter().collect());
+                wave += 1;
+                continue;
+            }
+            return Err(ErrorCode::StorageOther(format!(
+                "Concurrent modifications repeatedly superseded refresh on '{database}.{object}' after {MAX_OCC_SUPERSEDED_REPLANS} retries"
+            )));
         }
         if out.exhausted_snapshot || !enable_quantum_budget || loc_sel.is_some() {
             if unfiltered_all && out.exhausted_snapshot && !digest_drifted {
@@ -1400,7 +1468,8 @@ struct MultiTableState {
     quantum_cap: u64,
     clean_segments: HashSet<Location>,
     proven_clean_segments: HashSet<Location>,
-    baseline_segments: HashSet<Location>,
+    baseline_segments: Option<HashSet<Location>>,
+    deferred_cache: DeferredRefreshPlanCache,
     superseded_replan_budget: usize,
     total_blocks: u64,
     total_counts: ComponentBlockCounts,
@@ -1689,6 +1758,7 @@ async fn execute_multi_object_refresh(
             continue;
         };
 
+        let deferred_cache = DeferredRefreshPlanCache::default();
         telemetry.set_phase("1/3(tables)", 0, format!("{db_name}.{tbl_name}"));
         let res = execute_single_fuse_quantum(
             ctx,
@@ -1705,6 +1775,7 @@ async fn execute_multi_object_refresh(
                 quantum_weighted_bytes: Some(DEFAULT_QUANTUM_WEIGHTED_BYTES),
                 skip_segments: None,
                 baseline_segments: None,
+                deferred_cache: Some(&deferred_cache),
                 allow_stored_in_all: allow_stored,
                 allow_virtual_in_all: allow_vc,
             },
@@ -1737,7 +1808,7 @@ async fn execute_multi_object_refresh(
             Ok(QuantumStep::Executed(out)) => {
                 let mut proven_clean_segments: HashSet<Location> =
                     out.newly_clean_segments.iter().cloned().collect();
-                proven_clean_segments.extend(out.committed_clean_segments);
+                proven_clean_segments.extend(out.committed_clean_segments.iter().cloned());
 
                 if let Some(rem) = &mut remaining_global_blocks {
                     *rem = rem.saturating_sub(out.refreshed_blocks);
@@ -1771,12 +1842,14 @@ async fn execute_multi_object_refresh(
                 } else {
                     let mut clean_segments: HashSet<Location> =
                         out.newly_clean_segments.into_iter().collect();
-                    let baseline_segments: HashSet<Location> = if out.superseded_uncommitted
-                        && let Some(cert) = out.post_cert
+                    clean_segments.extend(out.completed_segments);
+                    clean_segments.extend(out.committed_clean_segments);
+                    let baseline_segments: Option<HashSet<Location>> = if out.superseded_uncommitted
                     {
-                        cert.segments.into_iter().collect()
+                        deferred_cache.clear();
+                        out.post_cert.map(|c| c.segments.into_iter().collect())
                     } else {
-                        out.baseline_segments.into_iter().collect()
+                        Some(out.baseline_segments.into_iter().collect())
                     };
                     let quantum_cap = if out.duration_ms > SOFT_QUANTUM_TARGET_MS {
                         (DEFAULT_QUANTUM_WEIGHTED_BYTES / 2).max(MIN_QUANTUM_WEIGHTED_BYTES)
@@ -1799,6 +1872,7 @@ async fn execute_multi_object_refresh(
                             clean_segments,
                             proven_clean_segments,
                             baseline_segments,
+                            deferred_cache,
                             superseded_replan_budget: MAX_OCC_SUPERSEDED_REPLANS,
                             total_blocks: out.refreshed_blocks,
                             total_counts: out.counts,
@@ -1875,7 +1949,8 @@ async fn execute_multi_object_refresh(
                 user_block_limit: remaining_global_blocks,
                 quantum_weighted_bytes: Some(effective_budget),
                 skip_segments: (!st.clean_segments.is_empty()).then_some(&st.clean_segments),
-                baseline_segments: Some(&st.baseline_segments),
+                baseline_segments: st.baseline_segments.as_ref(),
+                deferred_cache: Some(&st.deferred_cache),
                 allow_stored_in_all: allow_stored,
                 allow_virtual_in_all: st.allow_virtual,
             },
@@ -1893,6 +1968,12 @@ async fn execute_multi_object_refresh(
                     st.digest_drifted = true;
                 }
                 if !st.digest_drifted {
+                    if st.baseline_segments.is_none()
+                        && let Some(cert) = &pinned_cert
+                    {
+                        st.proven_clean_segments
+                            .extend(cert.segments.iter().cloned());
+                    }
                     try_certify_and_mark_clean(
                         &tenant.tenant,
                         catalog,
@@ -1928,8 +2009,10 @@ async fn execute_multi_object_refresh(
                 st.proven_clean_segments
                     .extend(out.newly_clean_segments.iter().cloned());
                 st.proven_clean_segments
-                    .extend(out.committed_clean_segments);
+                    .extend(out.committed_clean_segments.iter().cloned());
                 st.clean_segments.extend(out.newly_clean_segments);
+                st.clean_segments.extend(out.completed_segments);
+                st.clean_segments.extend(out.committed_clean_segments);
                 st.waves_executed += 1;
                 if out.duration_ms > SOFT_QUANTUM_TARGET_MS {
                     st.quantum_cap = (st.quantum_cap / 2).max(MIN_QUANTUM_WEIGHTED_BYTES);
@@ -1942,24 +2025,29 @@ async fn execute_multi_object_refresh(
                 if out.superseded_uncommitted && !hit_global_limit {
                     if st.superseded_replan_budget > 0 {
                         st.superseded_replan_budget -= 1;
-                        if let Some(cert) = &out.post_cert {
-                            st.baseline_segments = cert.segments.iter().cloned().collect();
-                        }
+                        st.deferred_cache.clear();
+                        st.baseline_segments = out
+                            .post_cert
+                            .as_ref()
+                            .map(|c| c.segments.iter().cloned().collect());
                         drr_queue.requeue(st, granted_budget, out.weighted_bytes);
                     } else {
-                        finalize_converged_table(
+                        record_failed_object(
                             &mut summary_rows,
                             telemetry,
-                            &mut dirty_gauge,
                             st.database,
                             st.table_name,
-                            st.total_counts,
+                            "TABLE",
+                            st.total_counts.format_components(),
                             st.total_blocks,
                             st.read_bytes,
                             st.written_bytes,
-                            false,
                             st.duration_ms,
+                            format!(
+                                "Concurrent modifications repeatedly superseded refresh after {MAX_OCC_SUPERSEDED_REPLANS} retries"
+                            ),
                         );
+                        dirty_gauge.dec_one();
                     }
                     continue;
                 }
@@ -1988,6 +2076,9 @@ async fn execute_multi_object_refresh(
                         st.duration_ms,
                     );
                 } else {
+                    if st.baseline_segments.is_none() {
+                        st.baseline_segments = Some(out.baseline_segments.into_iter().collect());
+                    }
                     drr_queue.requeue(st, granted_budget, out.weighted_bytes);
                 }
             }
@@ -2202,7 +2293,9 @@ mod tests {
             snapshot_id: s1,
             prev_snapshot_id: Some(s0),
             committed_base_segment_indices: HashSet::from([1usize]),
+            superseded_base_segment_indices: HashSet::new(),
             replacement_segments: HashSet::from([loc("seg_b1")]),
+            committed_replacements: vec![(1usize, loc("seg_b1"))],
         };
 
         // 1. Direct child commit recorded in `commit_receipt` certifies replacement `seg_b1`.
@@ -2258,7 +2351,9 @@ mod tests {
             snapshot_id: s1,
             prev_snapshot_id: Some(s_concurrent),
             committed_base_segment_indices: HashSet::new(),
+            superseded_base_segment_indices: HashSet::from([1usize]),
             replacement_segments: HashSet::new(),
+            committed_replacements: Vec::new(),
         };
         let occ_committed = verify_direct_quantum_replacements(
             s0,
@@ -2299,7 +2394,9 @@ mod tests {
             snapshot_id: s_concurrent,
             prev_snapshot_id: Some(s0),
             committed_base_segment_indices: HashSet::from([1usize]),
+            superseded_base_segment_indices: HashSet::new(),
             replacement_segments: HashSet::from([loc("seg_b1")]),
+            committed_replacements: vec![(1usize, loc("seg_b1"))],
         };
         assert!(
             verify_direct_quantum_replacements(
@@ -2324,7 +2421,9 @@ mod tests {
             snapshot_id: s1,
             prev_snapshot_id: Some(s0),
             committed_base_segment_indices: HashSet::from([0usize, 1usize]),
+            superseded_base_segment_indices: HashSet::new(),
             replacement_segments: HashSet::from([loc("seg_a1"), loc("seg_b1")]),
+            committed_replacements: vec![(0usize, loc("seg_a1")), (1usize, loc("seg_b1"))],
         };
         assert_eq!(
             verify_direct_quantum_replacements(
