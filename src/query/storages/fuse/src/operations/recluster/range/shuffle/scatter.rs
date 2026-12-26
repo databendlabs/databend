@@ -366,7 +366,10 @@ impl AccumulatingTransform for SliceWideBlocks {
     const NAME: &'static str = "SliceWideBlocks";
 
     fn transform(&mut self, block: DataBlock) -> Result<Vec<DataBlock>> {
-        let (n, mem) = (block.num_rows(), block.memory_size());
+        let (n, mem) = (
+            block.num_rows(),
+            block.estimate_block_size(block.num_columns()),
+        );
         if n <= 1 || mem <= self.max_bytes {
             return Ok(vec![block]);
         }

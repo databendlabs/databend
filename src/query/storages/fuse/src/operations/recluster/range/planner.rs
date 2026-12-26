@@ -98,7 +98,9 @@ use crate::operations::recluster::base::ReclusterMode;
 use crate::operations::recluster::base::ReclusterProperties;
 use crate::operations::recluster::base::ReclusterScanner;
 use crate::operations::recluster::base::ScalarSlice;
+use crate::operations::recluster::base::bucket_sort_footprint;
 use crate::operations::recluster::base::calc_point_depth;
+use crate::operations::recluster::base::compute_node_memory_budget;
 use crate::operations::recluster::base::lineage_window_budget;
 use crate::operations::recluster::base::passes_depth_gate;
 use crate::operations::recluster::base::range_wave_budgets;
@@ -1282,12 +1284,11 @@ fn choose_buckets_per_node(
     target_bucket_bytes: usize,
 ) -> usize {
     let nodes = nodes.max(1);
-    let target = target_bucket_bytes.max(TARGET_BUCKET_UNCOMP_BYTES);
+    let target = target_bucket_bytes.max(16 << 20);
     let by_bytes = total_bytes.div_ceil(nodes).div_ceil(target).max(1);
     let max_by_blocks = (est_output_blocks / (nodes * MIN_BLOCKS_PER_RANGE_BUCKET)).max(1);
     by_bytes
-        .max(max_threads.max(1))
-        .min(max_by_blocks)
+        .max(max_threads.max(1).min(max_by_blocks))
         .clamp(1, MAX_BUCKETS_PER_NODE)
 }
 
@@ -1373,36 +1374,44 @@ fn select_wave_block_indices(
     est_comp: &[usize],
     blocks: &[&ReclusterBlock],
     budgets: RangeWaveBudgets,
+    max_sort_footprint: usize,
     max_segments: usize,
 ) -> Vec<usize> {
-    let tot_u: usize = candidates
-        .iter()
-        .map(|&i| blocks[i].meta.block_size as usize)
-        .fold(0, usize::saturating_add);
+    let (tot_u, tot_r) = candidates.iter().fold((0usize, 0usize), |(u, r), &i| {
+        (
+            u.saturating_add(blocks[i].meta.block_size as usize),
+            r.saturating_add(blocks[i].meta.row_count as usize),
+        )
+    });
     let tot_c: usize = est_comp.iter().copied().fold(0, usize::saturating_add);
     let seg_cnt = candidates
         .iter()
         .map(|&i| blocks[i].index.segment_idx)
         .collect::<HashSet<_>>()
         .len();
-    if budgets.fits(tot_u, tot_c, true) && seg_cnt <= max_segments {
+    if budgets.fits(tot_u, tot_c, true)
+        && bucket_sort_footprint(tot_u, tot_r) <= max_sort_footprint
+        && seg_cnt <= max_segments
+    {
         return candidates.to_vec();
     }
-    let (mut sel, mut u, mut c, mut used) = (Vec::new(), 0usize, 0usize, HashSet::new());
+    let (mut sel, mut u, mut r, mut c, mut used) =
+        (Vec::new(), 0usize, 0usize, 0usize, HashSet::new());
     for (&i, &comp) in candidates.iter().zip(est_comp) {
         let s = blocks[i].index.segment_idx;
         if !used.contains(&s) && used.len() >= max_segments {
             continue;
         }
-        let (nu, nc) = (
+        let (nu, nr, nc) = (
             u.saturating_add(blocks[i].meta.block_size as usize),
+            r.saturating_add(blocks[i].meta.row_count as usize),
             c.saturating_add(comp),
         );
-        if !budgets.fits(nu, nc, false) {
+        if !budgets.fits(nu, nc, false) || bucket_sort_footprint(nu, nr) > max_sort_footprint {
             continue;
         }
         sel.push(i);
-        (u, c) = (nu, nc);
+        (u, r, c) = (nu, nr, nc);
         used.insert(s);
     }
     sel
@@ -1455,6 +1464,7 @@ fn pick_best_wave_group(
     blocks: &[&ReclusterBlock],
     nodes: usize,
     budgets: RangeWaveBudgets,
+    max_sort_footprint: usize,
     is_mv: bool,
     cross_level_fits: impl Fn(&[usize]) -> bool,
 ) -> Option<SelectedWaveGroup> {
@@ -1548,7 +1558,12 @@ fn pick_best_wave_group(
                 idxs.into_iter()
                     .partition(|&i| matches!(blocks[i].stats, ReclusterBlockStats::Original))
             };
-            unord_idxs.retain(|&i| (blocks[i].meta.block_size as usize) <= budgets.max_uncomp);
+            unord_idxs.retain(|&i| {
+                let m = &blocks[i].meta;
+                (m.block_size as usize) <= budgets.max_uncomp
+                    && bucket_sort_footprint(m.block_size as usize, m.row_count as usize)
+                        <= max_sort_footprint
+            });
             if (!is_mv && !unord_idxs.is_empty()) || (is_mv && unord_idxs.len() >= 2) {
                 let bytes: usize = unord_idxs
                     .iter()
@@ -1820,6 +1835,9 @@ pub async fn plan_range_round(
     let var_row_supported = prepared
         .iter()
         .all(|k| VariableRowConverter::support_data_type(&k.data_type));
+    let keys_context_independent = prepared
+        .iter()
+        .all(|k| k.expr.is_context_independent(&BUILTIN_FUNCTIONS));
     let fallback_global_sort = !var_row_supported || key_refs_virtual_or_const;
 
     let global_max = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
@@ -1834,12 +1852,18 @@ pub async fn plan_range_round(
         .get_memory_usage()
         .max(ctx.get_max_node_memory_usage());
     let max_query_mem = settings.get_max_query_memory_usage()? as usize;
+    let spill_ratio = settings.get_sort_spilling_memory_ratio()?;
     let avail_node_mem = match (max_mem > 0, max_query_mem > 0) {
         (true, true) => max_mem.saturating_sub(used_mem).min(max_query_mem),
         (true, false) => max_mem.saturating_sub(used_mem),
         (false, true) => max_query_mem,
         (false, false) => 0,
     };
+    let shift = carry.range_budget_shift();
+    let exec_node_budget =
+        compute_node_memory_budget(max_mem, used_mem, max_query_mem, spill_ratio, 1).max(64 << 20);
+    let bucket_cap = (((exec_node_budget * 65 / 100) * 3 / 4) >> shift).max(16 << 20);
+    let per_node_cap = ((exec_node_budget * 60 / 100) >> shift).max(1);
     let use_node_mem =
         ctx.get_enable_sort_spill() && settings.get_query_out_of_memory_behavior()?.is_spilling();
     let budgets = range_wave_budgets(
@@ -1848,17 +1872,28 @@ pub async fn plan_range_round(
         scanner.properties.memory_threshold,
         max_mem,
         used_mem,
-        settings.get_sort_spilling_memory_ratio()?,
+        spill_ratio,
         max_query_mem,
         use_node_mem,
         cluster_nodes == 1 || settings.get_query_flight_compression()?.is_some(),
-    );
-    let per_node_in_mem = (budgets.in_mem_single / cluster_nodes.max(1)).max(1);
+    )
+    .shrink(shift);
+    let per_node_in_mem = if use_node_mem {
+        budgets.in_mem_single / cluster_nodes.max(1)
+    } else {
+        budgets.in_mem_single.min(per_node_cap)
+    }
+    .max(1);
     let lineage_mem_budget = if use_node_mem && avail_node_mem > 0 {
-        (avail_node_mem * 40 / 100).max(per_node_in_mem)
+        ((avail_node_mem * 40 / 100) >> shift).max(per_node_in_mem)
     } else {
         per_node_in_mem
     };
+    let cluster_max_sort_footprint = bucket_cap.saturating_mul(if fallback_global_sort {
+        1
+    } else {
+        cluster_nodes.saturating_mul(MAX_BUCKETS_PER_NODE)
+    });
     let (lineage_window_outputs, lineage_win_mem) = lineage_window_budget(
         max_threads,
         scanner.properties.block_thresholds.max_bytes_per_block,
@@ -1971,6 +2006,7 @@ pub async fn plan_range_round(
                 &blocks,
                 cluster_nodes,
                 budgets,
+                cluster_max_sort_footprint,
                 is_mv,
                 |cands| {
                     let merge_ok = group_has_mergeable_inverted_index(&merge_specs, cands, &blocks)
@@ -2040,10 +2076,18 @@ pub async fn plan_range_round(
                 .properties
                 .block_thresholds
                 .calc_rows_for_recluster(cand_rows, cand_bytes, cand_comp);
-            let cand_est_outputs = cand_rows
-                .div_ceil(cand_rpb.max(1))
-                .max(cand_bytes.div_ceil(cand_bpb.max(1)))
-                .max(1);
+            let cand_est_outputs = if !scanner
+                .properties
+                .block_thresholds
+                .check_too_large(cand_rows, cand_bytes)
+            {
+                1
+            } else {
+                cand_rows
+                    .div_ceil(cand_rpb.max(1))
+                    .max(cand_bytes.div_ceil(cand_bpb.max(1)))
+                    .max(1)
+            };
             let has_remote_flight = cluster
                 .nodes
                 .iter()
@@ -2052,9 +2096,15 @@ pub async fn plan_range_round(
                 || !has_remote_flight
                 || fallback_global_sort
                 || is_small_compaction
+                || (!use_node_mem && budgets.in_mem_single <= per_node_cap)
                 || (cand_est_outputs <= 1
                     && cand_bytes <= scanner.properties.memory_threshold.min(per_node_in_mem));
             let wave_nodes = if force_local { 1 } else { cluster_nodes };
+            let node_lineage_budget = if use_node_mem || wave_nodes <= 1 {
+                lineage_mem_budget
+            } else {
+                (lineage_mem_budget / wave_nodes).max(1)
+            };
 
             let group_supports_lineage = !is_unordered
                 && group_idxs.len() >= 2
@@ -2101,7 +2151,7 @@ pub async fn plan_range_round(
                         costs,
                         lineage_window_outputs,
                         lineage_win_mem,
-                        lineage_mem_budget,
+                        node_lineage_budget,
                         MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                     );
                     if l_sel.len() >= 2
@@ -2116,23 +2166,25 @@ pub async fn plan_range_round(
                     }
                 } else {
                     // 1. Mode 1 (disjoint block-range components, zero sampling, 1-round final).
-                    lineage_plan = plan_multi_node_lineage_wave(
-                        group_opt,
-                        &group_idxs,
-                        peak_set.as_ref(),
-                        &blocks,
-                        &key_types,
-                        costs,
-                        wave_nodes,
-                        lineage_window_outputs,
-                        lineage_win_mem,
-                        lineage_mem_budget,
-                        (wave_nodes * 2).max(4),
-                        MAX_SEGMENT_LOCATIONS_PER_CLAIM,
-                        has_mergeable_index,
-                        false,
-                    )?
-                    .map(|p| (p, RangeLineageMode::DisjointComponents));
+                    if keys_context_independent {
+                        lineage_plan = plan_multi_node_lineage_wave(
+                            group_opt,
+                            &group_idxs,
+                            peak_set.as_ref(),
+                            &blocks,
+                            &key_types,
+                            costs,
+                            wave_nodes,
+                            lineage_window_outputs,
+                            lineage_win_mem,
+                            node_lineage_budget,
+                            (wave_nodes * 2).max(4),
+                            MAX_SEGMENT_LOCATIONS_PER_CLAIM,
+                            has_mergeable_index,
+                            false,
+                        )?
+                        .map(|p| (p, RangeLineageMode::DisjointComponents));
+                    }
 
                     // Helper closure for Mode 3: Sampled Virtual Key-Range (`[lo, hi)`) partitioning.
                     let comp_idxs_ref = &comp_idxs;
@@ -2155,7 +2207,7 @@ pub async fn plan_range_round(
                             k,
                             lineage_window_outputs,
                             lineage_win_mem,
-                            lineage_mem_budget,
+                            node_lineage_budget,
                             MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                         );
                         if l_sel.len() < 2
@@ -2183,8 +2235,14 @@ pub async fn plan_range_round(
                             Err(e) => return Err(e),
                         };
                         if !splits.is_empty() {
-                            let enc_bounds =
-                                encode_block_min_max_keys(&l_sel, blocks_ref, key_types_ref)?;
+                            // Persisted min/max stats depend on write-time FunctionContext (e.g. session
+                            // timezone); disable block-level pruning when any key expression is context-
+                            // dependent so row-level `[lo, hi)` filtering partitions all blocks losslessly.
+                            let enc_bounds = if keys_context_independent {
+                                encode_block_min_max_keys(&l_sel, blocks_ref, key_types_ref)?
+                            } else {
+                                vec![None; l_sel.len()]
+                            };
                             if let Some(vkr_slices) = partition_sampled_virtual_key_ranges(
                                 &l_sel,
                                 &enc_bounds,
@@ -2203,7 +2261,7 @@ pub async fn plan_range_round(
                                                 eff_k,
                                                 lineage_window_outputs,
                                                 lineage_win_mem,
-                                            ) <= lineage_mem_budget
+                                            ) <= node_lineage_budget
                                         }))
                                 {
                                     return Ok(Some((l_sel, vkr_slices)));
@@ -2240,7 +2298,7 @@ pub async fn plan_range_round(
                             wave_nodes,
                             lineage_window_outputs,
                             lineage_win_mem,
-                            lineage_mem_budget,
+                            node_lineage_budget,
                             (wave_nodes * 2).max(4),
                             MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                             has_mergeable_index,
@@ -2269,7 +2327,7 @@ pub async fn plan_range_round(
                             costs,
                             lineage_window_outputs,
                             lineage_win_mem,
-                            lineage_mem_budget,
+                            node_lineage_budget,
                             MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                         );
                         if l_sel.len() >= 2
@@ -2290,7 +2348,7 @@ pub async fn plan_range_round(
             let (sel, lineage_slices, lineage_mode) = match lineage_plan {
                 Some(((l_sel, slices), l_mode)) => (l_sel, Some(slices), Some(l_mode)),
                 None => {
-                    let wave_budgets = if force_local {
+                    let wave_budgets = if force_local && use_node_mem {
                         RangeWaveBudgets {
                             in_mem_wave: budgets.in_mem_wave / cluster_nodes.max(1),
                             in_mem_single: per_node_in_mem,
@@ -2299,9 +2357,23 @@ pub async fn plan_range_round(
                             single_wave_comp_bytes: budgets.single_wave_comp_bytes
                                 / cluster_nodes.max(1),
                         }
+                    } else if force_local {
+                        RangeWaveBudgets {
+                            in_mem_wave: budgets.in_mem_wave.min(per_node_cap),
+                            in_mem_single: per_node_in_mem,
+                            max_uncomp: budgets.max_uncomp.min(per_node_cap),
+                            wave_comp_bytes: 0,
+                            single_wave_comp_bytes: 0,
+                        }
                     } else {
                         budgets
                     };
+                    let wave_max_sort_footprint =
+                        bucket_cap.saturating_mul(if fallback_global_sort {
+                            1
+                        } else {
+                            wave_nodes.saturating_mul(MAX_BUCKETS_PER_NODE)
+                        });
                     let est_comp =
                         estimate_candidates_phase_a_comp(&comp_idxs, &blocks, wave_nodes);
                     (
@@ -2310,6 +2382,7 @@ pub async fn plan_range_round(
                             &est_comp,
                             &blocks,
                             wave_budgets,
+                            wave_max_sort_footprint,
                             MAX_SEGMENT_LOCATIONS_PER_CLAIM,
                         ),
                         None,
@@ -2378,14 +2451,18 @@ pub async fn plan_range_round(
                 );
                 let target_bucket_bytes = (per_node_in_mem / max_threads.max(1))
                     .saturating_mul(2)
-                    .clamp(TARGET_BUCKET_UNCOMP_BYTES, MAX_TARGET_BUCKET_UNCOMP_BYTES);
-                let buckets_per_node = if is_small_compaction || (is_local && sel.len() == 1) {
+                    .clamp(TARGET_BUCKET_UNCOMP_BYTES, MAX_TARGET_BUCKET_UNCOMP_BYTES)
+                    .min(bucket_cap);
+                let sort_footprint = bucket_sort_footprint(total_bytes, total_rows);
+                let buckets_per_node = if (is_small_compaction || (is_local && sel.len() == 1))
+                    && sort_footprint <= target_bucket_bytes
+                {
                     1
                 } else {
                     choose_buckets_per_node(
                         exec_nodes,
                         max_threads,
-                        total_bytes,
+                        sort_footprint,
                         total_rows.div_ceil(rpb.max(1)),
                         target_bucket_bytes,
                     )
@@ -2415,7 +2492,8 @@ pub async fn plan_range_round(
                 };
                 // `BlockReader` in Phase-B tight prefetch reads raw stored columns without
                 // stream-column generation or virtual/unmaterialized-stored expression evaluation.
-                let allow_tight = !table.change_tracking_enabled()
+                let allow_tight = keys_context_independent
+                    && !table.change_tracking_enabled()
                     && !is_mv
                     && !has_virtual_col
                     && !has_unmat_stored(&sel, &blocks);
@@ -2853,5 +2931,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(costs.avg_over, 52 << 20);
+    }
+
+    #[test]
+    fn test_narrow_row_bucket_sizing_and_carry_shrink() {
+        // 8M Int32 rows (~32 MiB raw, ~288 MiB with 32 B/row sort aux) under a 400 MiB node budget
+        // and `max_threads = 1` must split into >= 2 buckets so each bucket stays <= 260 MiB cap.
+        let node_budget = 400 << 20;
+        let max_bucket_bytes = node_budget * 65 / 100;
+        let bucket_cap = (max_bucket_bytes * 3 / 4).max(16 << 20);
+        let sort_footprint = bucket_sort_footprint(32 << 20, 8_000_000);
+        let bpn = choose_buckets_per_node(1, 1, sort_footprint, 8, bucket_cap);
+        assert!(bpn >= 2);
+        assert!(sort_footprint.div_ceil(bpn) <= max_bucket_bytes);
+        assert_eq!(choose_buckets_per_node(4, 16, 200 << 30, 800, 3 << 30), 17);
+
+        let mut carry = ReclusterCarry::default();
+        for expected in 1..=4 {
+            assert!(carry.can_shrink_range_wave());
+            assert!(carry.shrink_range_wave());
+            assert_eq!(carry.range_budget_shift(), expected);
+        }
+        assert!(!carry.can_shrink_range_wave());
+        assert!(!carry.shrink_range_wave());
     }
 }

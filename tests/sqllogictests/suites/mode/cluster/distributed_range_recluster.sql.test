@@ -348,6 +348,88 @@ SELECT (info:max_depth::INT <= 1)::INT FROM clustering_information('db_dist_rang
 ----
 1
 
+# 7c. Cross-timezone VKR (`CLUSTER BY (to_yyyymmddhh(ts), id)`): blocks written in `UTC` and
+#     reclustered in `Asia/Shanghai` must NOT prune blocks using write-time UTC min/max stats,
+#     preserving 100% of rows and merged inverted indexes across all VKR `[lo, hi)` slices.
+statement ok
+SET timezone = 'UTC'
+
+statement ok
+CREATE TABLE t_vkr_tz (
+    ts TIMESTAMP NOT NULL,
+    id BIGINT NOT NULL,
+    doc VARCHAR NOT NULL,
+    wide_payload VARCHAR NOT NULL,
+    INVERTED INDEX idx_tz_doc(doc)
+) CLUSTER BY (to_yyyymmddhh(ts), id) row_per_block = 400 data_page_rows = 97
+
+statement ok
+INSERT INTO t_vkr_tz
+SELECT
+    date_add(second, (number * 90)::INT, '2026-01-01 00:00:00'::TIMESTAMP),
+    number::BIGINT,
+    concat('tz_tok u_', to_string(number % 10)),
+    repeat('U', 1024)
+FROM numbers_local(400)
+
+statement ok
+INSERT INTO t_vkr_tz
+SELECT
+    date_add(second, 18000 + (number * 135)::INT, '2026-01-01 00:00:00'::TIMESTAMP),
+    (400 + number)::BIGINT,
+    concat('tz_tok s_', to_string(number % 10)),
+    repeat('S', 1024)
+FROM numbers_local(400)
+
+statement ok
+ALTER TABLE t_vkr_tz SET OPTIONS (row_per_block = 250)
+
+statement ok
+SET timezone = 'Asia/Shanghai'
+
+query T
+EXPLAIN ALTER TABLE t_vkr_tz RECLUSTER FINAL
+----
+CommitSink
+└── Exchange
+    ├── output columns: []
+    ├── exchange type: Merge
+    └── ReclusterRangeSink
+        ├── table: db_dist_range_recluster.t_vkr_tz, cluster_key: (to_yyyymmddhh(ts), id), target_level: 1
+        ├── mode: lineage_vkr
+        ├── execution: distributed (cluster_nodes: 3, active_nodes: 3, vkr_slices: 3)
+        ├── input_blocks: 2, rows: 800, commit: [removed_segments: 2, retained_blocks: 0]
+        ├── pipeline: [KeyScan -> VkrFilter -> DeadLeadingPageSkip -> StreamingPageGather -> StreamingInvertedIndexMerge -> BlockSerialize]
+        ├── features: [index_merge: true, virtual_column: false, ttl_filter: false]
+        ├── node slices
+        │   ├── node[0]: blocks: 2, source_rows: 800, key_range: [-inf, split_0), index_sources: 2
+        │   ├── node[1]: blocks: 2, source_rows: 800, key_range: [split_0, split_1), index_sources: 2
+        │   └── node[2]: blocks: 2, source_rows: 800, key_range: [split_1, +inf), index_sources: 2
+        └── Exchange
+            ├── output columns: [#ts, #id, #doc, #wide_payload, #to_yyyymmddhh<Timestamp>(t_vkr_tz.ts (#0))]
+            ├── exchange type: SliceDispatch(zero_network_shuffle)
+            └── ReclusterRangeSource
+                └── phase_a_blocks: 0 (bypassed)
+
+statement ok
+ALTER TABLE t_vkr_tz RECLUSTER FINAL
+
+query III
+SELECT count(), sum(id), sum(length(wide_payload)) FROM t_vkr_tz
+----
+800 319600 819200
+
+query I
+SELECT count() FROM t_vkr_tz WHERE MATCH(doc, 'tz_tok')
+----
+800
+
+statement ok
+UNSET timezone
+
+statement ok
+DROP TABLE t_vkr_tz
+
 # 8. Distributed Phase-A/B In-Memory Bucket Sort + FastZstd pass-through
 #    + Virtual Column sidecar rebuild after ALTER CLUSTER BY, pinned end-to-end via EXPLAIN!
 statement ok

@@ -31,6 +31,13 @@ pub const LINEAGE_COL_OVERSHOOT_CAP: usize = 8 << 20;
 /// Per-row memory of shared index-merge lineage (`SourceRows`, 12 B) plus `RowMapping`
 /// destination arrays (`dest_ord` + `dest_row`, 8 B).
 pub const INDEX_MERGE_LINEAGE_BYTES_PER_ROW: usize = 20;
+/// Per-row auxiliary memory (`encoded key` + `(prefix_u64, block_idx, row_idx)`) during bucket sort.
+pub const SORT_AUX_BYTES_PER_ROW: usize = 32;
+
+#[inline]
+pub fn bucket_sort_footprint(data_bytes: usize, rows: usize) -> usize {
+    data_bytes.saturating_add(rows.saturating_mul(SORT_AUX_BYTES_PER_ROW))
+}
 
 /// Per-source-block and per-row memory costs of key-first streaming lineage gather.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +71,20 @@ impl RangeWaveBudgets {
             (self.in_mem_wave, self.wave_comp_bytes)
         };
         uncomp <= u_lim || (c_lim > 0 && uncomp <= self.max_uncomp && est_comp <= c_lim)
+    }
+
+    pub fn shrink(self, shift: u8) -> Self {
+        if shift == 0 {
+            return self;
+        }
+        let scale = |v: usize| if v == 0 { 0 } else { (v >> shift).max(1) };
+        Self {
+            in_mem_wave: scale(self.in_mem_wave),
+            in_mem_single: scale(self.in_mem_single),
+            max_uncomp: scale(self.max_uncomp),
+            wave_comp_bytes: scale(self.wave_comp_bytes),
+            single_wave_comp_bytes: scale(self.single_wave_comp_bytes),
+        }
     }
 }
 
@@ -172,7 +193,6 @@ pub fn range_wave_budgets(
     enable_sort_spill: bool,
     flight_compressed: bool,
 ) -> RangeWaveBudgets {
-    let min_c = memory_threshold.saturating_mul(nodes).max(memory_threshold);
     let ratio = if sort_spilling_memory_ratio > 0 {
         sort_spilling_memory_ratio.min(100)
     } else {
@@ -202,8 +222,8 @@ pub fn range_wave_budgets(
     };
     let Some(limit) = enable_sort_spill.then_some(node_cap).flatten() else {
         let capped = match node_cap {
-            Some(c) => min_c.min((c * 60 / 100).saturating_mul(nodes)),
-            None => min_c,
+            Some(c) => memory_threshold.min((c * 60 / 100).saturating_mul(nodes.max(1))),
+            None => memory_threshold,
         };
         return RangeWaveBudgets {
             in_mem_wave: capped,
@@ -302,5 +322,9 @@ mod tests {
         assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 36 / 100));
         assert!(b.fits(20 << 30, 4 << 30, false) && !b.fits(20 << 30, 12 << 30, false));
         assert!(!b.fits(250 << 30, 1 << 30, false));
+        assert_eq!(b.shrink(2).in_mem_wave, b.in_mem_wave >> 2);
+
+        let throw_b = range_wave_budgets(3, 4, 8192, 16 << 30, 0, 60, 0, false, true);
+        assert_eq!(throw_b.in_mem_single, 8192);
     }
 }

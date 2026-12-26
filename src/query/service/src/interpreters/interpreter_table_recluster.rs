@@ -51,6 +51,7 @@ use databend_common_sql::plans::ReclusterPlan;
 use databend_common_storages_fuse::FUSE_OPT_KEY_AGGRESSIVE_RECLUSTER;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::RECLUSTER_LINEAGE_FALLBACK;
+use databend_common_storages_fuse::operations::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 use databend_common_storages_fuse::operations::ReclusterCarry;
 use databend_common_storages_fuse::operations::ReclusterMode;
 use databend_common_storages_fuse::operations::ReclusterRoundPlan;
@@ -113,7 +114,15 @@ fn is_lineage_fallback_retry(err: &ErrorCode, allow_lineage_fallback: bool) -> b
     allow_lineage_fallback && err.message().contains(RECLUSTER_LINEAGE_FALLBACK)
 }
 
-fn is_retryable_recluster_error(err: &ErrorCode, allow_lineage_fallback: bool) -> bool {
+fn is_range_overflow_retry(err: &ErrorCode, allow_range_shrink: bool) -> bool {
+    allow_range_shrink && err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
+}
+
+fn is_retryable_recluster_error(
+    err: &ErrorCode,
+    allow_lineage_fallback: bool,
+    allow_range_shrink: bool,
+) -> bool {
     matches!(
         err.code(),
         ErrorCode::LEASE_EXPIRED
@@ -121,6 +130,7 @@ fn is_retryable_recluster_error(err: &ErrorCode, allow_lineage_fallback: bool) -
             | ErrorCode::TABLE_VERSION_MISMATCHED
             | ErrorCode::UNRESOLVABLE_CONFLICT
     ) || is_lineage_fallback_retry(err, allow_lineage_fallback)
+        || is_range_overflow_retry(err, allow_range_shrink)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -242,21 +252,31 @@ impl Interpreter for ReclusterTableInterpreter {
                     }
                     Err(e) => {
                         let allow_lineage_fallback = !carry.is_lineage_disabled();
+                        let allow_range_shrink = carry.can_shrink_range_wave();
                         let schema_mismatch_fallback = is_index_merge_schema_mismatch_retry(
                             &e,
                             !carry.is_index_merge_disabled(),
                         );
                         let lineage_fallback =
                             is_lineage_fallback_retry(&e, allow_lineage_fallback);
+                        let range_overflow = is_range_overflow_retry(&e, allow_range_shrink);
                         let retryable = schema_mismatch_fallback
                             || lineage_fallback
+                            || range_overflow
                             || (is_final
-                                && is_retryable_recluster_error(&e, allow_lineage_fallback));
+                                && is_retryable_recluster_error(
+                                    &e,
+                                    allow_lineage_fallback,
+                                    allow_range_shrink,
+                                ));
                         if schema_mismatch_fallback {
                             carry.disable_index_merge();
                         }
                         if lineage_fallback {
                             carry.disable_lineage_gather();
+                        }
+                        if range_overflow {
+                            carry.shrink_range_wave();
                         }
                         if retryable {
                             warn!(
@@ -626,14 +646,18 @@ impl ReclusterTableInterpreter {
                 Ok(res) => res,
                 Err(err) => {
                     drop(claim_guard);
-                    let will_retry = is_index_merge_schema_mismatch_retry(
-                        &err,
-                        !carry.is_index_merge_disabled(),
-                    ) || is_lineage_fallback_retry(
-                        &err,
-                        !carry.is_lineage_disabled(),
-                    ) || (self.plan.is_final
-                        && is_retryable_recluster_error(&err, !carry.is_lineage_disabled()));
+                    let will_retry =
+                        is_index_merge_schema_mismatch_retry(
+                            &err,
+                            !carry.is_index_merge_disabled(),
+                        ) || is_lineage_fallback_retry(&err, !carry.is_lineage_disabled())
+                            || is_range_overflow_retry(&err, carry.can_shrink_range_wave())
+                            || (self.plan.is_final
+                                && is_retryable_recluster_error(
+                                    &err,
+                                    !carry.is_lineage_disabled(),
+                                    carry.can_shrink_range_wave(),
+                                ));
                     if will_retry && let Some(claim_manager) = &claim_manager {
                         claim_manager
                             .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
@@ -709,8 +733,13 @@ impl ReclusterTableInterpreter {
             let will_retry =
                 is_index_merge_schema_mismatch_retry(err, !carry.is_index_merge_disabled())
                     || is_lineage_fallback_retry(err, !carry.is_lineage_disabled())
+                    || is_range_overflow_retry(err, carry.can_shrink_range_wave())
                     || (self.plan.is_final
-                        && is_retryable_recluster_error(err, !carry.is_lineage_disabled()));
+                        && is_retryable_recluster_error(
+                            err,
+                            !carry.is_lineage_disabled(),
+                            carry.can_shrink_range_wave(),
+                        ));
             if will_retry && let Some(claim_manager) = &claim_manager {
                 claim_manager
                     .wait_query_segment_claims_released(self.ctx.as_ref(), tbl.get_id())
@@ -1227,15 +1256,25 @@ mod tests {
         ));
         assert!(is_lineage_fallback_retry(&lineage_err, true));
         assert!(!is_lineage_fallback_retry(&lineage_err, false));
-        assert!(is_retryable_recluster_error(&lineage_err, true));
-        assert!(!is_retryable_recluster_error(&lineage_err, false));
+        assert!(is_retryable_recluster_error(&lineage_err, true, false));
+        assert!(!is_retryable_recluster_error(&lineage_err, false, false));
+
+        let overflow_err = ErrorCode::MemoryExceedsLimit(format!(
+            "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: bucket 0 exceeded cap"
+        ));
+        assert!(is_range_overflow_retry(&overflow_err, true));
+        assert!(!is_range_overflow_retry(&overflow_err, false));
+        assert!(is_retryable_recluster_error(&overflow_err, false, true));
+        assert!(!is_retryable_recluster_error(&overflow_err, false, false));
 
         assert!(is_retryable_recluster_error(
             &ErrorCode::TableVersionMismatched("conflict"),
             false,
+            false,
         ));
         assert!(!is_retryable_recluster_error(
             &ErrorCode::Internal("other error"),
+            true,
             true,
         ));
         let mismatch_err = ErrorCode::StorageOther(format!(

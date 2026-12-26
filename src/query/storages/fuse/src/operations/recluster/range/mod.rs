@@ -37,6 +37,7 @@ pub use planner::RangeLineageMode;
 pub use planner::RangeReclusterPlan;
 pub use planner::plan_range_round;
 pub use shuffle::NodeBucketSortState;
+pub use shuffle::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 pub use shuffle::RangeDeletedRows;
 pub use shuffle::RangePartitionRouter;
 pub use shuffle::ReclusterBucketSortProcessor;

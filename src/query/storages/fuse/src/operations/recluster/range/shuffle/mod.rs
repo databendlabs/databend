@@ -20,6 +20,7 @@ pub mod pipeline;
 pub mod scatter;
 
 pub use bucket_sort::NodeBucketSortState;
+pub use bucket_sort::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 pub use bucket_sort::ReclusterBucketSortProcessor;
 pub use bucket_sort::ShuffleFrameCodec;
 pub use bucket_sort::compute_balanced_output_slices;

@@ -319,6 +319,8 @@ pub fn passes_depth_gate(depth_threshold: f64, average_depth: f64, max_depth: us
     average_depth > depth_threshold || max_depth as f64 >= mature_gate
 }
 
+pub const MAX_RANGE_BUDGET_SHIFT: u8 = 4;
+
 /// Statement-scoped carry state across `RECLUSTER FINAL` rounds and retryable fallbacks.
 #[derive(Default)]
 pub struct ReclusterCarry {
@@ -331,6 +333,8 @@ pub struct ReclusterCarry {
     pub(crate) index_merge_disabled: bool,
     /// Latched on `RECLUSTER_LINEAGE_FALLBACK` to bypass lineage gather on retry.
     pub(crate) lineage_disabled: bool,
+    /// In-memory wave halving shift (`0..=4`) applied after `RECLUSTER_RANGE_BUCKET_OVERFLOW`.
+    pub(crate) range_budget_shift: u8,
 }
 
 impl ReclusterCarry {
@@ -363,6 +367,23 @@ impl ReclusterCarry {
 
     pub fn is_lineage_disabled(&self) -> bool {
         self.lineage_disabled
+    }
+
+    pub fn range_budget_shift(&self) -> u8 {
+        self.range_budget_shift
+    }
+
+    pub fn can_shrink_range_wave(&self) -> bool {
+        self.range_budget_shift < MAX_RANGE_BUDGET_SHIFT
+    }
+
+    pub fn shrink_range_wave(&mut self) -> bool {
+        if self.can_shrink_range_wave() {
+            self.range_budget_shift += 1;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn start_vector_full_pass(&mut self, blocks: HashSet<String>) {

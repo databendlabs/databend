@@ -22,6 +22,7 @@ use databend_common_base::runtime::Runtime;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_storages_fuse::operations::RECLUSTER_LINEAGE_FALLBACK;
+use databend_common_storages_fuse::operations::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 use databend_storages_common_index::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 use futures_util::future::Either;
 use futures_util::future::select;
@@ -163,6 +164,7 @@ impl StatisticsReceiver {
         shutdown_tx: &Sender<bool>,
     ) {
         if cause.message().contains(RECLUSTER_LINEAGE_FALLBACK)
+            || cause.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
             || cause
                 .message()
                 .contains(INVERTED_INDEX_MERGE_SCHEMA_MISMATCH)

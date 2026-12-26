@@ -76,13 +76,22 @@ use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::io::BlockReader;
 use crate::operations::TransformTtlFilter;
+use crate::operations::recluster::base::bucket_sort_footprint;
 use crate::operations::recluster::base::compute_node_memory_budget;
 use crate::operations::recluster::range::planner::NodeTightBlocks;
 use crate::statistics::ClusterStatsGenerator;
 
+/// Round-scoped retry marker emitted when a pure in-memory range bucket exceeds node/bucket RAM,
+/// allowing `ReclusterTableInterpreter` to halve the wave budget and retry in memory.
+pub const RECLUSTER_RANGE_BUCKET_OVERFLOW: &str = "RECLUSTER_RANGE_BUCKET_OVERFLOW";
+
 const LOCAL_COMPRESS_CHUNK_BYTES: usize = 8 << 20;
 const LOCAL_WORKER_MAX_BUF_BYTES: usize = 32 << 20;
-const SORT_AUX_BYTES_PER_ROW: usize = 32;
+
+#[inline]
+fn logical_block_bytes(block: &DataBlock) -> usize {
+    block.estimate_block_size(block.num_columns())
+}
 
 /// Zero-copy pass-through codec for compressed Phase-A shuffle frames (`FlightData` + `FastZstd`),
 /// keeping `storages/fuse` independent of `arrow-flight`.
@@ -492,7 +501,7 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
             let cap = self.max_memory_usage.saturating_mul(85) / 100;
             if used.saturating_add(extra) > cap {
                 return Err(ErrorCode::MemoryExceedsLimit(format!(
-                    "Recluster range bucket sort exceeded node memory headroom: used = {used} + {extra}, cap = {cap}"
+                    "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: Recluster range bucket sort exceeded node memory headroom: used = {used} + {extra}, cap = {cap}"
                 )));
             }
         }
@@ -515,7 +524,7 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
     }
 
     fn push_phase_a_subblock(&self, local_b: usize, sub: DataBlock) -> Result<()> {
-        let (sz, nr) = (sub.memory_size(), sub.num_rows());
+        let (sz, nr) = (logical_block_bytes(&sub), sub.num_rows());
         if nr == 0 {
             return Ok(());
         }
@@ -866,7 +875,7 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
                 &self.salt,
                 self.deterministic_ties,
             )? {
-                let (sz, nr) = (sub.memory_size(), sub.num_rows());
+                let (sz, nr) = (logical_block_bytes(&sub), sub.num_rows());
                 actual = actual.saturating_add(sz);
                 let mut b = self.buckets[local_b].lock().unwrap();
                 b.tight_bytes = b.tight_bytes.saturating_add(sz);
@@ -903,14 +912,10 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
     }
 }
 
-fn bucket_sort_footprint(data_bytes: usize, rows: usize) -> usize {
-    data_bytes.saturating_add(rows.saturating_mul(SORT_AUX_BYTES_PER_ROW))
-}
-
 fn check_bucket_cap(bucket_id: usize, bytes: usize, cap: usize) -> Result<()> {
     if bytes > cap {
         return Err(ErrorCode::MemoryExceedsLimit(format!(
-            "Recluster range bucket {bucket_id} bytes {bytes} exceeded in-memory cap {cap}"
+            "{RECLUSTER_RANGE_BUCKET_OVERFLOW}: Recluster range bucket {bucket_id} bytes {bytes} exceeded in-memory cap {cap}"
         )));
     }
     Ok(())
@@ -930,7 +935,7 @@ pub(crate) fn sort_blocks_by_key(
     max_bucket_bytes: usize,
 ) -> Result<(Vec<BlockIndex>, usize, usize)> {
     let (rows, bytes) = blocks.iter().fold((0usize, 0usize), |(r, b), blk| {
-        (r + blk.num_rows(), b + blk.memory_size())
+        (r + blk.num_rows(), b + logical_block_bytes(blk))
     });
     check_bucket_cap(0, bucket_sort_footprint(bytes, rows), max_bucket_bytes)?;
     let encoded: Vec<_> = blocks
@@ -1165,7 +1170,7 @@ impl<C: ShuffleFrameCodec> Processor for ReclusterBucketSortProcessor<C> {
                         self.state = WorkerState::PhaseALocalBufRoute(block);
                         return Ok(Event::Sync);
                     }
-                    let sz = block.memory_size();
+                    let sz = logical_block_bytes(&block);
                     self.local_bufs[0].1 = self.local_bufs[0].1.saturating_add(sz);
                     self.local_buf_total = self.local_buf_total.saturating_add(sz);
                     self.local_bufs[0].0.push(block);
@@ -1245,7 +1250,7 @@ impl<C: ShuffleFrameCodec> Processor for ReclusterBucketSortProcessor<C> {
                         };
                     for (ch, sub) in scatter_by_ids(block, &ch_ids, 0, self.shared.num_workers - 1)?
                     {
-                        let sz = sub.memory_size();
+                        let sz = logical_block_bytes(&sub);
                         self.local_bufs[ch].1 = self.local_bufs[ch].1.saturating_add(sz);
                         self.local_buf_total = self.local_buf_total.saturating_add(sz);
                         self.local_bufs[ch].0.push(sub);
@@ -1666,5 +1671,52 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), commit_fut)
             .await
             .expect("commit reducing reservation must wake notify");
+    }
+
+    #[test]
+    fn test_sliced_string_block_logical_bytes_not_overcounted() {
+        use databend_common_expression::types::StringType;
+
+        let keys: Vec<i64> = (0..400).collect();
+        let strs: Vec<String> = (0..400)
+            .map(|i| format!("payload-{i:04}-{}", "x".repeat(256)))
+            .collect();
+        let block = DataBlock::new_from_columns(vec![
+            Int64Type::from_data(keys),
+            StringType::from_data(strs),
+        ]);
+        let full_logical = logical_block_bytes(&block);
+        let ids: Vec<usize> = (0..400).map(|i| i / 100).collect();
+        let subblocks = scatter_by_ids(block, &ids, 0, 3).unwrap();
+        assert_eq!(subblocks.len(), 4);
+        let sliced_sum: usize = subblocks
+            .iter()
+            .map(|(_, sub)| logical_block_bytes(sub))
+            .sum();
+        assert_eq!(sliced_sum, full_logical);
+
+        let schema = DataSchemaRefExt::create(vec![
+            DataField::new("k", DataType::Number(NumberDataType::Int64)),
+            DataField::new("v", DataType::String),
+        ]);
+        let key_desc = SortKeyDescription::new(
+            Arc::from(vec![SortColumnDescription {
+                offset: 0,
+                asc: true,
+                nulls_first: false,
+            }]),
+            schema,
+            false,
+        )
+        .unwrap();
+        let conv = VariableRowConverter::new(key_desc).unwrap();
+        let only_blocks: Vec<DataBlock> = subblocks.into_iter().map(|(_, b)| b).collect();
+        let (_, rows, bytes) = sort_blocks_by_key(&only_blocks, &conv, full_logical * 2).unwrap();
+        assert_eq!(rows, 400);
+        assert_eq!(bytes, full_logical);
+        assert_eq!(
+            compute_balanced_output_slices(rows, bytes, 1000, 800, full_logical * 2),
+            vec![(0, 400)]
+        );
     }
 }

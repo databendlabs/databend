@@ -52,10 +52,12 @@ use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::NodeTaskPlan;
 use databend_common_storages_fuse::operations::NodeTightBlocks;
+use databend_common_storages_fuse::operations::RECLUSTER_LINEAGE_FALLBACK;
 use databend_common_storages_fuse::operations::RangeLineageMode;
 use databend_common_storages_fuse::operations::RangePartitionRouter;
 use databend_common_storages_fuse::operations::ReclusterSortRunner;
 use databend_common_storages_fuse::operations::ShuffleFrameCodec;
+use databend_common_storages_fuse::operations::bucket_sort_footprint;
 use databend_common_storages_fuse::operations::build_hilbert_task_pipeline;
 use databend_common_storages_fuse::operations::build_range_lineage_sink_pipeline;
 use databend_common_storages_fuse::operations::build_range_shuffle_source_pipeline;
@@ -715,10 +717,12 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .unwrap_or(0)
         };
 
-        if self.use_lineage_gather
-            && !self.fallback_global_sort
-            && stats_gen.vector_operator().is_none()
-        {
+        if self.use_lineage_gather {
+            if self.fallback_global_sort || stats_gen.vector_operator().is_some() {
+                return Err(ErrorCode::Internal(format!(
+                    "{RECLUSTER_LINEAGE_FALLBACK}: lineage gather unavailable for global/vector sort"
+                )));
+            }
             let local_tight = self.tight_blocks_by_node.get(node_idx);
             if local_tight.is_none_or(|t| t.parts.is_empty()) {
                 if !self.is_local {
@@ -730,32 +734,34 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 return builder.main_pipeline.add_source(EmptySource::create, 1);
             }
             let local_tight = local_tight.unwrap();
-            if let Some(key_fields) =
-                resolve_lineage_key_fields(table, &local_tight.parts, &stats_gen)
-            {
-                if !self.is_local {
-                    self.input.build_pipeline(builder)?;
-                    builder
-                        .main_pipeline
-                        .add_sink(|inp| Ok(ProcessorPtr::create(EmptySink::create(inp))))?;
-                }
-                return build_range_lineage_sink_pipeline(
-                    builder.ctx.clone(),
-                    &mut builder.main_pipeline,
-                    table,
-                    stats_gen,
-                    local_tight,
-                    key_fields,
-                    self.total_bytes,
-                    self.total_compressed,
-                    out_t,
-                    bytes_per_block,
-                    max_threads,
-                    self.virtual_column_layout.clone(),
-                    self.table_meta_timestamps,
-                    self.ttl.as_ref(),
-                );
+            let key_fields = resolve_lineage_key_fields(table, &local_tight.parts, &stats_gen)
+                .ok_or_else(|| {
+                    ErrorCode::Internal(format!(
+                        "{RECLUSTER_LINEAGE_FALLBACK}: unable to resolve lineage key fields"
+                    ))
+                })?;
+            if !self.is_local {
+                self.input.build_pipeline(builder)?;
+                builder
+                    .main_pipeline
+                    .add_sink(|inp| Ok(ProcessorPtr::create(EmptySink::create(inp))))?;
             }
+            return build_range_lineage_sink_pipeline(
+                builder.ctx.clone(),
+                &mut builder.main_pipeline,
+                table,
+                stats_gen,
+                local_tight,
+                key_fields,
+                self.total_bytes,
+                self.total_compressed,
+                out_t,
+                bytes_per_block,
+                max_threads,
+                self.virtual_column_layout.clone(),
+                self.table_meta_timestamps,
+                self.ttl.as_ref(),
+            );
         }
 
         self.input.build_pipeline(builder)?;
@@ -782,7 +788,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
             self.buckets_per_node.max(1),
             out_t,
             bytes_per_block,
-            self.total_bytes,
+            bucket_sort_footprint(self.total_bytes, self.total_rows),
             max_threads,
             self.is_local,
             self.virtual_column_layout.clone(),
