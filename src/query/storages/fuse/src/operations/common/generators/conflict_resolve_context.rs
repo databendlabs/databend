@@ -157,6 +157,10 @@ pub struct SnapshotChanges {
 
     pub merged_statistics: Statistics,
     pub removed_statistics: Statistics,
+    /// Rows the rewrite dropped on purpose, so the rows it removed are those it wrote plus
+    /// these: the index rows of blocks a SECONDARY index no longer covers, see
+    /// [`crate::secondary_index`]. Zero for every other table.
+    pub filtered_rows: u64,
 }
 
 impl SnapshotChanges {

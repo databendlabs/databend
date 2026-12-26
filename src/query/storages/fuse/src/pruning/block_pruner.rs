@@ -21,6 +21,7 @@ use std::time::Instant;
 use databend_common_catalog::plan::block_id_in_segment;
 use databend_common_exception::Result;
 use databend_common_expression::BLOCK_NAME_COL_NAME;
+use databend_common_expression::ColumnId;
 use databend_common_metrics::storage::*;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::IndexMatches;
@@ -38,6 +39,7 @@ use crate::pruning::BloomIndexFile;
 use crate::pruning::PruningContext;
 use crate::pruning::PruningCostKind;
 use crate::pruning::RuntimeStatsPruner;
+use crate::secondary_index::SecondaryIndexPruner;
 
 pub struct BlockPruner {
     pub pruning_ctx: Arc<PruningContext>,
@@ -63,6 +65,7 @@ impl BlockPruner {
             || self.pruning_ctx.inverted_index_pruner.is_some()
             || self.pruning_ctx.spatial_index_pruner.is_some()
             || self.pruning_ctx.virtual_column_pruner.is_some()
+            || self.pruning_ctx.secondary_index_pruner.is_some()
         {
             // async pruning with bloom index, inverted index or virtual columns.
             self.block_pruning(
@@ -70,6 +73,7 @@ impl BlockPruner {
                 block_metas,
                 block_meta_indexes,
                 projected_virtual_schema,
+                None,
                 None,
             )
             .await
@@ -123,6 +127,7 @@ impl BlockPruner {
                             block_meta.row_count,
                             true,
                             None,
+                            Vec::new(),
                         )
                         .await?;
 
@@ -183,7 +188,30 @@ impl BlockPruner {
         block_meta_indexes: Vec<(usize, Arc<BlockMeta>)>,
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
+        runtime_index_pruner: Option<Arc<SecondaryIndexPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
+        let static_index = self.pruning_ctx.secondary_index_pruner.as_deref();
+        let runtime_index = runtime_index_pruner.as_deref();
+        let (block_meta_indexes, bloom_proven) =
+            if static_index.is_some() || runtime_index.is_some() {
+                SecondaryIndexPruner::prune_blocks(
+                    [static_index, runtime_index],
+                    &self.pruning_ctx,
+                    &segment_location.location.0,
+                    block_meta_indexes,
+                )
+                .await?
+                .into_iter()
+                .map(|block| {
+                    (
+                        (block.position, block.meta),
+                        (block.bloom_proven, block.runtime_inlist_proven),
+                    )
+                })
+                .unzip()
+            } else {
+                (block_meta_indexes, Vec::new())
+            };
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let pruning_semaphore = &self.pruning_ctx.pruning_semaphore;
@@ -192,6 +220,7 @@ impl BlockPruner {
         let virtual_predicate_refs = self.pruning_ctx.virtual_predicate_refs.clone();
 
         let mut block_meta_indexes = block_meta_indexes.into_iter();
+        let mut bloom_proven = bloom_proven.into_iter();
         let pruning_tasks = std::iter::from_fn(|| {
             // check limit speculatively
             if limit_pruner.exceeded() || pruning_ctx.check_aborting().is_err() {
@@ -245,6 +274,8 @@ impl BlockPruner {
                     }
                 }
 
+                let (bloom_proven, runtime_inlist_proven) = bloom_proven.next().unwrap_or_default();
+                prune_result.runtime_inlist_proven = runtime_inlist_proven;
                 if prune_result.keep {
                     // not pruned by block zone map index,
                     let pruning_ctx = pruning_ctx.clone();
@@ -259,6 +290,7 @@ impl BlockPruner {
                                 row_count,
                                 false,
                                 projected_virtual_schema,
+                                bloom_proven,
                             )
                             .await
                         })
@@ -304,6 +336,7 @@ impl BlockPruner {
                         vector_index_matches: None,
                         virtual_block_meta: prune_result.virtual_block_meta.clone(),
                         prewhere_all_true: prune_result.prewhere_all_true,
+                        runtime_inlist_proven: prune_result.runtime_inlist_proven,
                     },
                     block,
                 ))
@@ -320,6 +353,8 @@ impl BlockPruner {
         Ok(result)
     }
 
+    /// `bloom_proven`: the columns whose Bloom filters cannot drop the block, which are not
+    /// read for it.
     async fn prune_after_range(
         pruning_ctx: Arc<PruningContext>,
         mut prune_result: BlockPruneResult,
@@ -327,6 +362,7 @@ impl BlockPruner {
         row_count: u64,
         limit_before_bloom: bool,
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
+        bloom_proven: Vec<ColumnId>,
     ) -> Result<BlockPruneResult> {
         if !prune_result.keep {
             return Ok(prune_result);
@@ -355,7 +391,10 @@ impl BlockPruner {
                 pruning_stats.set_blocks_bloom_pruning_before(1);
 
                 let keep_by_bloom = filters_all_true || {
-                    let index_files = BloomIndexFile::of_block(&block_meta);
+                    let mut index_files = BloomIndexFile::of_block(&block_meta);
+                    for file in &mut index_files {
+                        file.column_ids.retain(|id| !bloom_proven.contains(id));
+                    }
                     // The rebuild reads the block as a single data file.
                     let rebuild_from =
                         (!block_meta.is_split()).then(|| BlockReadInfo::from(block_meta.as_ref()));
@@ -470,6 +509,8 @@ impl BlockPruner {
         projected_virtual_schema: Option<Arc<ProjectedVirtualSegmentSchema>>,
         runtime_stats_pruner: Option<Arc<RuntimeStatsPruner>>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
+        // The SECONDARY index prunes in `block_pruning` only.
+        debug_assert!(self.pruning_ctx.secondary_index_pruner.is_none());
         let pruning_stats = self.pruning_ctx.pruning_stats.clone();
         let pruning_cost = self.pruning_ctx.pruning_cost.clone();
         let limit_pruner = self.pruning_ctx.limit_pruner.clone();
@@ -529,6 +570,7 @@ impl BlockPruner {
                         vector_index_matches: None,
                         virtual_block_meta: None,
                         prewhere_all_true: range.prewhere_all_true,
+                        runtime_inlist_proven: Vec::new(),
                     },
                     block_meta.clone(),
                 ))
@@ -564,6 +606,7 @@ struct BlockPruneResult {
     filters_all_true: bool,
     // see `BlockMetaIndex::prewhere_all_true`
     prewhere_all_true: bool,
+    runtime_inlist_proven: Vec<usize>,
 }
 
 impl BlockPruneResult {
@@ -577,6 +620,7 @@ impl BlockPruneResult {
             virtual_block_meta: None,
             filters_all_true: false,
             prewhere_all_true: false,
+            runtime_inlist_proven: Vec::new(),
         }
     }
 
@@ -590,6 +634,7 @@ impl BlockPruneResult {
             virtual_block_meta: block_meta_index.virtual_block_meta.clone(),
             filters_all_true: false,
             prewhere_all_true: block_meta_index.prewhere_all_true,
+            runtime_inlist_proven: block_meta_index.runtime_inlist_proven.clone(),
         }
     }
 

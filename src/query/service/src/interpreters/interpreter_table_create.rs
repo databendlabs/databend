@@ -998,6 +998,7 @@ impl CreateTableInterpreter {
                 location,
             );
             let req = CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::Create,
                 index_type: index.index_type,
                 tenant: tenant.clone(),

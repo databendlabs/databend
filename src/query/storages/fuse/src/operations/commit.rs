@@ -106,6 +106,36 @@ impl FuseTable {
         prev_snapshot_id: Option<SnapshotId>,
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<()> {
+        self.add_append_commit_meta(ctx.clone(), pipeline, table_meta_timestamps)?;
+
+        let snapshot_gen = AppendGenerator::new(overwrite);
+        pipeline.add_sink(|input| {
+            CommitSink::try_create(
+                self,
+                ctx.clone(),
+                copied_files.clone(),
+                update_stream_meta.clone(),
+                snapshot_gen.clone(),
+                input,
+                None,
+                prev_snapshot_id,
+                table_meta_timestamps,
+                false,
+                None,
+            )
+        })?;
+
+        Ok(())
+    }
+
+    /// Collects the blocks an append wrote into segments, and those into one `CommitMeta`
+    /// with an append-only conflict resolve context: what a commit of the append needs.
+    pub fn add_append_commit_meta(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        pipeline: &mut Pipeline,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Result<()> {
         let block_thresholds = self.get_block_thresholds();
         let preserve_lanes = self.use_hash_write_distribution();
 
@@ -139,24 +169,6 @@ impl FuseTable {
                 table_meta_timestamps,
             )
         });
-
-        let snapshot_gen = AppendGenerator::new(overwrite);
-        pipeline.add_sink(|input| {
-            CommitSink::try_create(
-                self,
-                ctx.clone(),
-                copied_files.clone(),
-                update_stream_meta.clone(),
-                snapshot_gen.clone(),
-                input,
-                None,
-                prev_snapshot_id,
-                table_meta_timestamps,
-                false,
-                None,
-            )
-        })?;
-
         Ok(())
     }
 

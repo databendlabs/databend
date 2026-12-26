@@ -195,7 +195,7 @@ impl FuseTable {
     /// Protect live table-tag references from VACUUM2 and remove expired tags.
     ///
     /// Tagged snapshots keep their segments (`protected_segments`), the
-    /// segment zone map file they point to (`protected_segment_zone_maps`),
+    /// segment zone map and block directory files they point to (`protected_sidecars`),
     /// and the table statistics file they point to (`protected_table_statistics`).
     #[allow(clippy::too_many_arguments)]
     pub async fn protect_table_tag_references(
@@ -204,7 +204,7 @@ impl FuseTable {
         root_snapshot_location: &str,
         snapshot_files_to_gc: &mut Vec<String>,
         protected_segments: &mut HashSet<Location>,
-        protected_segment_zone_maps: &mut HashSet<String>,
+        protected_sidecars: &mut HashSet<String>,
         protected_table_statistics: &mut HashSet<String>,
         policy: CachePolicy,
     ) -> Result<()> {
@@ -248,8 +248,7 @@ impl FuseTable {
             .await?
             {
                 protected_segments.extend(snapshot.segments.iter().cloned());
-                protected_segment_zone_maps
-                    .extend(snapshot.segment_zone_map_path().map(str::to_string));
+                protected_sidecars.extend(snapshot.sidecar_paths().map(str::to_string));
                 protected_table_statistics.extend(snapshot.table_statistics_location());
             }
             if tag_snapshot_loc.as_str() < root_snapshot_location {

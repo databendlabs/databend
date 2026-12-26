@@ -82,6 +82,16 @@ impl<T: PrunedSegmentMeta> AsyncAccumulatingTransform for SegmentPruneTransform<
                 {
                     return Ok(None);
                 }
+                if let Some(pruner) = self
+                    .runtime_filter_prune_context
+                    .as_ref()
+                    .and_then(RuntimeFilterPruneContext::secondary_index_pruner)
+                    && !pruner
+                        .keep_segment(&self.pruning_ctx, &location.location.0)
+                        .await?
+                {
+                    return Ok(None);
+                }
                 let mut pruned_segments = self
                     .segment_pruner
                     .pruning_generic::<T>(vec![location])

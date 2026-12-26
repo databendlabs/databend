@@ -531,6 +531,7 @@ async fn test_block_pruner() -> anyhow::Result<()> {
     let tenant = ctx.get_tenant();
 
     let req = CreateTableIndexReq {
+        index_table: None,
         create_option: CreateOption::Create,
         table_id,
         tenant,

@@ -72,7 +72,9 @@ use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::operations::index_merge_writer_budget;
+use databend_common_storages_fuse::secondary_index::IndexRowFilter;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
+use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::physical_plans::physical_plan::IPhysicalPlan;
@@ -106,6 +108,9 @@ pub struct Recluster {
     pub task_batches: Option<Vec<Vec<usize>>>,
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
+    /// The directory of the reclustered snapshot, if the table is the hidden table of a
+    /// SECONDARY index: the rows rewritten keep only the blocks it covers.
+    pub block_directory: Option<BlockDirectoryMeta>,
     /// The TTL predicate of the tasks marked `ttl_filter`.
     pub ttl: Option<RemoteExpr<String>>,
     /// Set after a runtime `RECLUSTER_LINEAGE_FALLBACK` retry to force standard merge sort.
@@ -134,6 +139,7 @@ impl IPhysicalPlan for Recluster {
             task_batches: self.task_batches.clone(),
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
+            block_directory: self.block_directory.clone(),
             ttl: self.ttl.clone(),
             disable_lineage: self.disable_lineage,
         })
@@ -477,7 +483,9 @@ impl Recluster {
         let lineage_budget = current_lineage_memory_budget(&builder.ctx, active_tasks)?;
         let bytes_per_output_block = output_bytes.max(compact_thresholds.min_bytes_per_block);
 
+        // Lineage gather never filters stale index rows: skip it for hidden index tables.
         let candidate_lineage_keys = if !self.disable_lineage
+            && self.block_directory.is_none()
             && task.kind == ReclusterTaskKind::MergeBlocks
             && !multiway_merge
             && sorted_outputs == 1
@@ -580,6 +588,7 @@ impl Recluster {
             )
         });
         let ttl_deleted_rows = ttl_filter.as_ref().map(TransformTtlFilter::deleted_rows);
+        let mut row_filter = None;
 
         if let Some(key_fields) = lineage_keys {
             mount_recluster_lineage_source(
@@ -663,6 +672,12 @@ impl Recluster {
                     });
                 }
             }
+            // Before the rows are sorted, but for the multiway merge, which sorts as it reads.
+            row_filter = IndexRowFilter::try_add(
+                &mut builder.main_pipeline,
+                table,
+                self.block_directory.as_ref(),
+            )?;
             if index_merge.is_some() {
                 builder
                     .main_pipeline
@@ -742,7 +757,11 @@ impl Recluster {
             self.table_meta_timestamps,
             index_merge,
             ttl_deleted_rows,
-        )
+        )?;
+        if let Some(row_filter) = row_filter {
+            row_filter.add_report(&mut builder.main_pipeline)?;
+        }
+        Ok(())
     }
 }
 
@@ -1132,6 +1151,7 @@ mod tests {
                 task_batches: Some(vec![(0..task_count).rev().collect()]),
                 table_info: table.get_table_info().clone(),
                 table_meta_timestamps,
+                block_directory: None,
                 ttl: Some(ttl),
                 disable_lineage: false,
             };
@@ -1456,6 +1476,7 @@ mod tests {
                 task_batches: None,
                 table_info: info.clone(),
                 table_meta_timestamps: TestFixture::default_table_meta_timestamps(),
+                block_directory: None,
                 ttl: None,
                 disable_lineage,
             });

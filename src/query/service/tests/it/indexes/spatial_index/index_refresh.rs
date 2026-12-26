@@ -122,6 +122,7 @@ async fn test_fuse_do_refresh_spatial_index() -> anyhow::Result<()> {
 
     let index_name1 = "idx_geom1".to_string();
     let req1 = CreateTableIndexReq {
+        index_table: None,
         create_option: CreateOption::Create,
         table_id,
         tenant: tenant.clone(),
@@ -135,6 +136,7 @@ async fn test_fuse_do_refresh_spatial_index() -> anyhow::Result<()> {
 
     let index_name2 = "idx_geom2".to_string();
     let req2 = CreateTableIndexReq {
+        index_table: None,
         create_option: CreateOption::Create,
         table_id,
         tenant,

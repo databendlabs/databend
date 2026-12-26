@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use databend_common_catalog::table::CompactionLimits;
+use databend_common_meta_app::schema::SecondaryIndexBinding;
 
 use crate::plans::Operator;
 use crate::plans::PhysicalOperator;
@@ -33,6 +34,9 @@ pub struct OptimizeCompactBlock {
     pub table: String,
     /// Automatic maintenance must not follow a name reused by another table.
     pub expected_table_id: Option<u64>,
+    /// Set when the table is the hidden table of a SECONDARY index: it has no name to look
+    /// up and is reached through this binding.
+    pub secondary_index: Option<SecondaryIndexBinding>,
     pub limit: CompactionLimits,
 }
 

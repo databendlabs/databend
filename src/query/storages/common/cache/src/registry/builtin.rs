@@ -18,6 +18,7 @@ use crate::kinds::column;
 use crate::kinds::iceberg;
 use crate::kinds::inverted;
 use crate::kinds::parquet;
+use crate::kinds::secondary_index;
 use crate::kinds::segment;
 use crate::kinds::spatial;
 use crate::kinds::table;
@@ -37,6 +38,8 @@ impl CacheRegistry {
             .register::<segment::BlockMetas>()
             .register::<segment::Stats>()
             .register::<zone_map::Meta>()
+            .register::<secondary_index::DirectoryMeta>()
+            .register::<secondary_index::DirectoryRows>()
             .register::<bloom::IndexMeta>()
             .register::<inverted::Meta>()
             .register::<vector::Meta>()
@@ -47,6 +50,7 @@ impl CacheRegistry {
             .register::<table::PruneResult>()
             .register::<table::Condition>()
             .register::<table::TopNBoundary>()
+            .register::<secondary_index::Hits>()
             .register::<bloom::Filter>()
             .register::<zone_map::Chunk>()
             .register::<vector::Index>()

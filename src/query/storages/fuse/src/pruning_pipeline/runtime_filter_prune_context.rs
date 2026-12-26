@@ -24,10 +24,13 @@ use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchemaRef;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::IndexType;
 
+use crate::FuseTable;
 use crate::operations::read::runtime_filter_wait::wait_runtime_filters_for_pruning;
 use crate::pruning::RuntimeStatsPruner;
+use crate::secondary_index::SecondaryIndexPruner;
 
 #[derive(Clone)]
 pub struct RuntimeFilterPruneContext {
@@ -35,10 +38,17 @@ pub struct RuntimeFilterPruneContext {
     scan_id: IndexType,
     func_ctx: FunctionContext,
     table_schema: TableSchemaRef,
-    runtime_filter_ready: Vec<Arc<RuntimeFilterReady>>,
+    runtime_filter_ready: Arc<OnceLock<Vec<Arc<RuntimeFilterReady>>>>,
     statistics_column_ids: Vec<ColumnId>,
     runtime_filter_wait_finished: Arc<AtomicBool>,
     runtime_stats_pruner: Arc<OnceLock<Option<Arc<RuntimeStatsPruner>>>>,
+    secondary_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
+}
+
+struct RuntimeSecondaryIndexes {
+    base: FuseTable,
+    pinned: Vec<TableInfo>,
+    pruner: OnceLock<Option<Arc<SecondaryIndexPruner>>>,
 }
 
 impl RuntimeFilterPruneContext {
@@ -47,23 +57,81 @@ impl RuntimeFilterPruneContext {
         scan_id: IndexType,
         table_schema: TableSchemaRef,
     ) -> Result<Option<Self>> {
-        let runtime_filter_ready = Self::statistics_ready(&ctx.get_runtime_filter_ready(scan_id));
-        if runtime_filter_ready.is_empty() {
+        Self::create(ctx, scan_id, table_schema, None)
+    }
+
+    pub(crate) fn with_secondary_indexes(
+        ctx: Arc<dyn TableContext>,
+        scan_id: IndexType,
+        table_schema: TableSchemaRef,
+        base: &FuseTable,
+        pinned: Vec<TableInfo>,
+    ) -> Result<Option<Self>> {
+        let indexes = (!pinned.is_empty()).then(|| {
+            Arc::new(RuntimeSecondaryIndexes {
+                base: base.clone(),
+                pinned,
+                pruner: OnceLock::new(),
+            })
+        });
+        Self::create(ctx, scan_id, table_schema, indexes)
+    }
+
+    fn create(
+        ctx: Arc<dyn TableContext>,
+        scan_id: IndexType,
+        table_schema: TableSchemaRef,
+        secondary_indexes: Option<Arc<RuntimeSecondaryIndexes>>,
+    ) -> Result<Option<Self>> {
+        let ready = Self::statistics_ready(&ctx.get_runtime_filter_ready(scan_id));
+        if ready.is_empty() && secondary_indexes.is_none() {
             return Ok(None);
         }
-        let statistics_column_ids =
-            Self::statistics_column_ids_from_ready(&table_schema, &runtime_filter_ready)?;
+        let statistics_column_ids = Self::statistics_column_ids_from_ready(&table_schema, &ready)?;
+        // Another fragment can register the join's watchers after this pipeline
+        // is built. Discover them at execution for runtime-index scans.
+        let runtime_filter_ready = if secondary_indexes.is_some() {
+            OnceLock::new()
+        } else {
+            OnceLock::from(ready)
+        };
 
         Ok(Some(Self {
             func_ctx: ctx.get_function_context()?,
             ctx,
             scan_id,
             table_schema,
-            runtime_filter_ready,
+            runtime_filter_ready: Arc::new(runtime_filter_ready),
             statistics_column_ids,
             runtime_filter_wait_finished: Arc::new(AtomicBool::new(false)),
             runtime_stats_pruner: Arc::new(OnceLock::new()),
+            secondary_indexes,
         }))
+    }
+
+    fn ready(&self) -> &[Arc<RuntimeFilterReady>] {
+        self.runtime_filter_ready.get_or_init(|| {
+            Self::statistics_ready(&self.ctx.get_runtime_filter_ready(self.scan_id))
+        })
+    }
+
+    /// Call after `runtime_stats_pruner` has performed the bounded readiness wait.
+    pub(crate) fn secondary_index_pruner(&self) -> Option<Arc<SecondaryIndexPruner>> {
+        let indexes = self.secondary_indexes.as_ref()?;
+        let ready = self.ready();
+        if ready.is_empty() || !Self::all_runtime_filters_ready(ready) {
+            return None;
+        }
+        indexes
+            .pruner
+            .get_or_init(|| {
+                SecondaryIndexPruner::for_runtime_filters(
+                    &indexes.base,
+                    &indexes.pinned,
+                    &self.ctx.get_runtime_filters(self.scan_id),
+                )
+            })
+            .clone()
     }
 
     pub fn statistics_column_ids(&self) -> &[ColumnId] {
@@ -75,15 +143,12 @@ impl RuntimeFilterPruneContext {
             return Ok(pruner.clone());
         }
 
+        let ready = self.ready();
         if !self.runtime_filter_wait_finished.load(Ordering::Acquire)
-            && !Self::all_runtime_filters_ready(&self.runtime_filter_ready)
+            && !Self::all_runtime_filters_ready(ready)
         {
-            wait_runtime_filters_for_pruning(
-                self.scan_id,
-                self.ctx.get_abort_notify(),
-                &self.runtime_filter_ready,
-            )
-            .await?;
+            wait_runtime_filters_for_pruning(self.scan_id, self.ctx.get_abort_notify(), ready)
+                .await?;
             self.runtime_filter_wait_finished
                 .store(true, Ordering::Release);
         }
@@ -98,7 +163,7 @@ impl RuntimeFilterPruneContext {
         Ok(Self::cache_runtime_stats_pruner(
             &self.runtime_stats_pruner,
             pruner,
-            Self::all_runtime_filters_ready(&self.runtime_filter_ready),
+            Self::all_runtime_filters_ready(ready),
         ))
     }
 

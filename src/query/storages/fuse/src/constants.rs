@@ -70,6 +70,8 @@ pub const FUSE_TBL_SNAPSHOT_PREFIX: &str = "_ss";
 pub const FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX: &str = "_ts";
 pub const FUSE_TBL_SEGMENT_STATISTICS_PREFIX: &str = "_hs";
 pub const FUSE_TBL_SEGMENT_ZONE_MAP_PREFIX: &str = "_zm";
+/// Block directory files of the hidden table of a SECONDARY index.
+pub const FUSE_TBL_BLOCK_DIRECTORY_PREFIX: &str = "_bd";
 pub const FUSE_TBL_LAST_SNAPSHOT_HINT: &str = "last_snapshot_location_hint";
 pub const FUSE_TBL_LAST_SNAPSHOT_HINT_V2: &str = "last_snapshot_location_hint_v2";
 pub const FUSE_TBL_VIRTUAL_BLOCK_PREFIX: &str = "_vb_v2";

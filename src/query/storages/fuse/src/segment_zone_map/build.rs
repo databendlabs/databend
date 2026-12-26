@@ -108,6 +108,23 @@ fn admitted_count(uncovered: usize, ratio: f64) -> usize {
     ((uncovered as f64 * ratio).ceil() as usize).min(uncovered)
 }
 
+fn admission_ratio(
+    hidden_index: bool,
+    uncovered_segments: u64,
+    uncovered_full: u64,
+    full_segment_threshold: u64,
+    previous: f64,
+    survival: Option<f64>,
+) -> Option<f64> {
+    if hidden_index {
+        // A miss on even one uncovered segment requires reading its metadata.
+        // Reclustering replaces segments regularly; that should not reduce coverage.
+        (uncovered_segments > 0).then_some(1.0)
+    } else {
+        (uncovered_full > full_segment_threshold).then(|| next_ratio(previous, survival))
+    }
+}
+
 /// Whether a built zone map may be committed on top of `latest`.
 #[derive(Debug, PartialEq, Eq)]
 enum CommitCheck {
@@ -249,19 +266,28 @@ impl FuseTable {
         );
         let survival = (fresh_rows > 0).then(|| fresh_alive as f64 / fresh_rows as f64);
         let previous_ratio = previous.as_ref().map_or(1.0, SegmentZoneMapFile::ratio);
-        let ratio = next_ratio(previous_ratio, survival);
+        let ratio = admission_ratio(
+            self.table_info.meta.is_secondary_index_table(),
+            uncovered_segments,
+            uncovered_full,
+            full_segment_threshold,
+            previous_ratio,
+            survival,
+        );
         let previous_rows = previous.as_ref().map_or(0, |f| f.num_rows() as u64);
         let dead_rows = previous_rows - alive_rows;
         info!(
             "segment zone map of table {}: {total_segments} live segments ({} blocks), {alive_rows} covered, \
              {dead_rows} dead rows ({dead_blocks} blocks), {uncovered_segments} uncovered segments \
              ({uncovered_blocks} blocks, about {uncovered_full} full), threshold {full_segment_threshold}, \
-             fresh survival {survival:?}, ratio {previous_ratio} -> {ratio}",
-            self.table_info.desc, snapshot.summary.block_count,
+             fresh survival {survival:?}, ratio {previous_ratio} -> {}",
+            self.table_info.desc,
+            snapshot.summary.block_count,
+            ratio.unwrap_or(previous_ratio),
         );
-        if uncovered_full <= full_segment_threshold {
+        let Some(ratio) = ratio else {
             return Ok(RefreshOutcome::Skipped);
-        }
+        };
 
         // Admission: the oldest uncovered segments first (appends go to the front).
         let uncovered: Vec<usize> = (0..covered.len()).filter(|idx| !covered[*idx]).collect();
@@ -467,6 +493,21 @@ mod tests {
         assert_eq!(estimate_uncovered_full_segments(5, 5, 1), 5);
         // Inconsistent inputs never underflow.
         assert_eq!(estimate_uncovered_full_segments(1, 5, 1000), 0);
+    }
+
+    #[test]
+    fn test_hidden_index_admits_all_replacement_segments_and_append_fragments() {
+        let ratio = admission_ratio(true, 6, 6, 0, 1.0, Some(0.0)).unwrap();
+        assert_eq!(ratio, 1.0);
+        assert_eq!(admitted_count(6, ratio), 6);
+        // A four-block daily append is not counted as a full segment.
+        let ratio = admission_ratio(true, 1, 0, 0, RATIO_MIN, Some(1.0)).unwrap();
+        assert_eq!(admitted_count(1, ratio), 1);
+        assert_eq!(admission_ratio(true, 0, 0, 0, 1.0, Some(1.0)), None);
+        assert_eq!(
+            admission_ratio(false, 6, 6, 0, 1.0, Some(0.0)),
+            Some(RATIO_MIN)
+        );
     }
 
     #[test]

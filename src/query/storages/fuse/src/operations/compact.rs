@@ -111,6 +111,7 @@ impl FuseTable {
             removed_segment_indexes: compaction.removed_segment_indexes,
             merged_statistics: compaction.removed_statistics.clone(),
             removed_statistics: compaction.removed_statistics,
+            filtered_rows: 0,
         };
 
         let conflict_resolve_ctx =

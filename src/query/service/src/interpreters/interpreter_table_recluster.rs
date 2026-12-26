@@ -58,6 +58,8 @@ use databend_common_storages_fuse::operations::VectorFinalPlan;
 use databend_common_storages_fuse::operations::VectorReclusterBlock;
 use databend_common_storages_fuse::operations::is_auto_vacuum_enabled;
 use databend_common_storages_fuse::operations::vector_final_plan;
+use databend_common_storages_fuse::secondary_index::IndexRowFilter;
+use databend_common_storages_fuse::secondary_index::bind_index_table_by_id;
 use databend_common_storages_fuse::segment_zone_map::RefreshOutcome;
 use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_index::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
@@ -397,6 +399,24 @@ impl Interpreter for ReclusterTableInterpreter {
 }
 
 impl ReclusterTableInterpreter {
+    /// The table to recluster: by name, or the hidden table of a SECONDARY index through its
+    /// binding, which is read afresh each time.
+    async fn load_table(&self) -> Result<Arc<dyn Table>> {
+        let ReclusterPlan {
+            catalog,
+            database,
+            table,
+            secondary_index,
+            ..
+        } = &self.plan;
+        match secondary_index {
+            Some(binding) => {
+                bind_index_table_by_id(self.ctx.as_ref(), catalog, database, binding).await
+            }
+            None => self.ctx.get_table(catalog, database, table).await,
+        }
+    }
+
     async fn vector_recluster_blocks(&self) -> Result<Option<Vec<VectorReclusterBlock>>> {
         let ReclusterPlan {
             catalog,
@@ -405,7 +425,7 @@ impl ReclusterTableInterpreter {
             ..
         } = &self.plan;
         self.ctx.evict_table_from_cache(catalog, database, table)?;
-        let tbl = self.ctx.get_table(catalog, database, table).await?;
+        let tbl = self.load_table().await?;
         let Ok(fuse_table) = FuseTable::try_from_table(tbl.as_ref()) else {
             return Ok(None);
         };
@@ -425,12 +445,14 @@ impl ReclusterTableInterpreter {
             // The round's on-finished hook evicted the table from the cache, so this
             // is the snapshot the round committed.
             self.ctx.clear_table_meta_timestamps_cache();
-            let table = self
-                .ctx
-                .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
-                .await?;
+            let table = self.load_table().await?;
             let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-            let threshold = settings.get_segment_zone_map_full_segment_threshold()?;
+            // The hidden table of a SECONDARY index is read by every query that uses the
+            // index: its zone map is kept up to date with each full segment.
+            let threshold = match self.plan.secondary_index {
+                Some(_) => 0,
+                None => settings.get_segment_zone_map_full_segment_threshold()?,
+            };
             let ctx = self.ctx.clone();
             fuse_table.refresh_segment_zone_map(ctx, threshold).await
         }
@@ -465,16 +487,20 @@ impl ReclusterTableInterpreter {
         let result = async {
             // Bypass the query-level cache. Automatic maintenance must verify the original
             // table ID again; user RECLUSTER statements keep their name-bound semantics.
-            let table = self
-                .ctx
-                .get_catalog(&self.plan.catalog)
-                .await?
-                .get_table(
-                    &self.ctx.get_tenant(),
-                    &self.plan.database,
-                    &self.plan.table,
-                )
-                .await?;
+            let table = match &self.plan.secondary_index {
+                Some(_) => self.load_table().await?,
+                None => {
+                    self.ctx
+                        .get_catalog(&self.plan.catalog)
+                        .await?
+                        .get_table(
+                            &self.ctx.get_tenant(),
+                            &self.plan.database,
+                            &self.plan.table,
+                        )
+                        .await?
+                }
+            };
             check_expected_table_id(table.get_id(), self.plan.expected_table_id)?;
             let fuse_table = FuseTable::try_from_table(table.as_ref())?;
             // Transient tables retain their existing per-commit PurgeAllHistory behavior.
@@ -540,7 +566,7 @@ impl ReclusterTableInterpreter {
         if use_segment_claims {
             self.ctx.evict_table_from_cache(catalog, database, table)?;
         }
-        let mut tbl = self.ctx.get_table(catalog, database, table).await?;
+        let mut tbl = self.load_table().await?;
         check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
         progress.init_from_table(&self.ctx, tbl.as_ref()).await;
         progress.emit(
@@ -616,7 +642,7 @@ impl ReclusterTableInterpreter {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
             self.ctx.evict_table_from_cache(catalog, database, table)?;
-            tbl = self.ctx.get_table(catalog, database, table).await?;
+            tbl = self.load_table().await?;
             check_expected_table_id(tbl.get_id(), self.plan.expected_table_id)?;
         };
         progress.table_segments = snapshot.segments.len();
@@ -675,6 +701,8 @@ impl ReclusterTableInterpreter {
             let catalog = self.plan.catalog.clone();
             let database = self.plan.database.clone();
             let table = self.plan.table.clone();
+            // The hidden table of a SECONDARY index stays out of user-visible history.
+            let log_history = self.plan.secondary_index.is_none();
             build_res.main_pipeline.set_on_finished(always_callback(
                 move |info: &ExecutionInfo| {
                     // Retain parent-write refresh hints and published output
@@ -692,10 +720,11 @@ impl ReclusterTableInterpreter {
                     hook_disk_temp_dir(&ctx)?;
                     match &info.res {
                         Ok(_) => {
-                            InterpreterClusteringHistory::write_log(
-                                &ctx, start, &database, &table,
-                            )?;
-
+                            if log_history {
+                                InterpreterClusteringHistory::write_log(
+                                    &ctx, start, &database, &table,
+                                )?;
+                            }
                             Ok(())
                         }
                         Err(error) => Err(error.clone()),
@@ -892,11 +921,13 @@ impl ReclusterTableInterpreter {
                     .as_ref()
                     .map_or(parts.tasks.len(), Vec::len);
                 let is_dist = !self.ctx.get_cluster().is_empty() && placements > 1;
+                let block_directory = IndexRowFilter::directory_of(&table_info, &snapshot)?;
                 let plan = PhysicalPlan::new(Recluster {
                     tasks: parts.tasks,
                     task_batches: parts.task_batches,
                     table_meta_timestamps,
                     table_info: table_info.clone(),
+                    block_directory,
                     ttl: ttl.map(|ttl| ttl.predicate.clone()),
                     disable_lineage,
                     meta: PhysicalPlanMeta::new("Recluster"),
@@ -979,6 +1010,7 @@ impl ReclusterTableInterpreter {
                 let sink = PhysicalPlan::new(ReclusterRangeSink {
                     meta: PhysicalPlanMeta::new("ReclusterRangeSink"),
                     input: sink_input,
+                    block_directory: IndexRowFilter::directory_of(&table_info, &snapshot)?,
                     table_info: table_info.clone(),
                     table_meta_timestamps,
                     level: plan.level,

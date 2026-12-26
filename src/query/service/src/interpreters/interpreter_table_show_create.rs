@@ -35,6 +35,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::types::StringType;
 use databend_common_meta_app::schema::DYNAMIC_TABLE_ENGINE;
 use databend_common_meta_app::schema::MATERIALIZED_VIEW_ENGINE;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_meta_app::tenant::Tenant;
@@ -297,6 +298,10 @@ impl ShowCreateTableInterpreter {
             }
 
             for index_field in table_info.meta.indexes.values() {
+                // Secondary indexes are created only by a separate CREATE INDEX.
+                if index_field.index_type == TableIndexType::Secondary {
+                    continue;
+                }
                 let sync = if index_field.sync_creation {
                     "SYNC"
                 } else {

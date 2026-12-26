@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableMeta;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::table::OPT_KEY_CHANGE_TRACKING_BEGIN_VER;
@@ -48,6 +49,10 @@ impl FuseTable {
         // inherited by the target table.
         table_meta.part_prefix.clear();
         table_meta.drop_on = None;
+        // Each secondary index owns a hidden table bound to the source table ID.
+        table_meta
+            .indexes
+            .retain(|_, index| index.index_type != TableIndexType::Secondary);
         table_meta.options.remove(OPT_KEY_SNAPSHOT_LOCATION);
         table_meta.options.remove(OPT_KEY_LEGACY_SNAPSHOT_LOC);
         table_meta

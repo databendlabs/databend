@@ -30,6 +30,7 @@ use chrono::Utc;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::VirtualDataSchema;
 use databend_meta_client::kvapi;
@@ -110,27 +111,30 @@ impl TableInfo {
         matches!(self.db_type, DatabaseType::SharedDB)
     }
 
+    /// The database name extracted from `desc` (`'<db_name>'.'<table_name>'`).
+    ///
+    /// Strips the known table name from the end rather than splitting on `.`,
+    /// because the database name itself may contain `.`.
+    pub fn database_name_from_desc(&self) -> Option<&str> {
+        self.desc
+            .strip_suffix(&format!(".'{}'", self.name))?
+            .strip_prefix('\'')?
+            .strip_suffix('\'')
+    }
+
     pub fn database_name(&self) -> Result<&str> {
-        if self.engine() != "FUSE" {
+        if self.engine() != "FUSE" && !crate::schema::is_materialized_view_engine(self.engine()) {
             return Err(ErrorCode::Internal(format!(
                 "Invalid engine: {}",
                 self.engine()
             )));
         }
-        // desc format is "'db_name'.'table_name'"
-        let raw = self
-            .desc
-            .split('.')
-            .next()
-            .ok_or_else(|| ErrorCode::Internal(format!("empty desc in table {}", self.name)))?;
-        raw.strip_prefix('\'')
-            .and_then(|s| s.strip_suffix('\''))
-            .ok_or_else(|| {
-                ErrorCode::Internal(format!(
-                    "unexpected desc format: {} in table {}",
-                    raw, self.name
-                ))
-            })
+        self.database_name_from_desc().ok_or_else(|| {
+            ErrorCode::Internal(format!(
+                "unexpected desc format: {} in table {}",
+                self.desc, self.name
+            ))
+        })
     }
 }
 
@@ -295,6 +299,10 @@ pub enum TableIndexType {
     /// This release only decodes the variant so table metadata that carries it
     /// remains readable; creating or refreshing such an index is rejected.
     Bloom = 4,
+    /// Table-level index on one column. Its data lives in a hidden Fuse table bound to the
+    /// index, see [`crate::schema::secondary_index`]; dropping the index drops that table, so
+    /// no index data is marked for vacuum.
+    Secondary = 5,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
@@ -311,6 +319,22 @@ pub struct TableIndex {
     pub version: String,
     // index options specify the index configs, like tokenizer.
     pub options: BTreeMap<String, String>,
+}
+
+impl TableIndex {
+    /// Whether `data_type` is a supported key type for a `SECONDARY` index
+    /// (scalar cluster-key types, excluding vectors and complex types).
+    pub fn is_supported_secondary_key_type(data_type: &TableDataType) -> bool {
+        matches!(
+            data_type.remove_nullable(),
+            TableDataType::Number(_)
+                | TableDataType::String
+                | TableDataType::Timestamp
+                | TableDataType::Date
+                | TableDataType::Boolean
+                | TableDataType::Decimal(_)
+        )
+    }
 }
 
 impl TableInfo {
@@ -498,6 +522,22 @@ impl Display for TableIndexType {
             TableIndexType::Bloom => {
                 write!(f, "BLOOM")
             }
+            TableIndexType::Secondary => {
+                write!(f, "SECONDARY")
+            }
+        }
+    }
+}
+
+impl From<databend_common_ast::ast::TableIndexType> for TableIndexType {
+    fn from(index_type: databend_common_ast::ast::TableIndexType) -> Self {
+        use databend_common_ast::ast::TableIndexType as Ast;
+        match index_type {
+            Ast::Inverted => TableIndexType::Inverted,
+            Ast::Ngram => TableIndexType::Ngram,
+            Ast::Vector => TableIndexType::Vector,
+            Ast::Spatial => TableIndexType::Spatial,
+            Ast::Secondary => TableIndexType::Secondary,
         }
     }
 }
@@ -987,6 +1027,10 @@ pub struct CreateTableIndexReq {
     pub column_ids: Vec<u32>,
     pub sync_creation: bool,
     pub options: BTreeMap<String, String>,
+    /// The hidden table a SECONDARY index stores its data in, created in the same
+    /// transaction; `None` for every other index type. Meta assigns its ID and name,
+    /// and the options that bind it to the index.
+    pub index_table: Option<TableMeta>,
 }
 
 impl Display for CreateTableIndexReq {

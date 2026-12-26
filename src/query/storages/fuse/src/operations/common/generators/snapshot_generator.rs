@@ -126,6 +126,29 @@ pub(crate) fn try_set_compaction_num_block_hint(
     table_info: &TableInfo,
     imperfect_count: u64,
 ) -> Result<()> {
+    try_set_maintenance_hint(ctx, table_info, imperfect_count, false)
+}
+
+/// As [`set_compaction_num_block_hint`], after a write whose blocks may overlap others in the
+/// cluster key, which only a recluster merges, though they are full: `overlapping` asks for
+/// maintenance below the threshold of imperfect blocks too, unless it is turned off.
+pub(crate) fn set_maintenance_hint(
+    ctx: &dyn TableContext,
+    table_info: &TableInfo,
+    imperfect_count: u64,
+    overlapping: bool,
+) {
+    if let Err(e) = try_set_maintenance_hint(ctx, table_info, imperfect_count, overlapping) {
+        log::warn!("set_maintenance_hint failed: {}", e);
+    }
+}
+
+fn try_set_maintenance_hint(
+    ctx: &dyn TableContext,
+    table_info: &TableInfo,
+    imperfect_count: u64,
+    overlapping: bool,
+) -> Result<()> {
     // check if need to auto compact
     // the algorithm is: if the number of imperfect blocks is greater than the threshold, then auto compact.
     // the threshold is set by the table option `auto_compaction_imperfect_blocks_threshold`.
@@ -145,16 +168,21 @@ pub(crate) fn try_set_compaction_num_block_hint(
         return Ok(());
     }
 
-    if imperfect_count >= auto_compaction_imperfect_blocks_threshold {
+    let compact_num_block_hint = if imperfect_count >= auto_compaction_imperfect_blocks_threshold {
         // If imperfect_count is larger, SLIGHTLY increase the number of blocks
         // eligible for auto-compaction, this adjustment is intended to help reduce
         // fragmentation over time.
-        let compact_num_block_hint = std::cmp::min(
+        std::cmp::min(
             imperfect_count,
             (auto_compaction_imperfect_blocks_threshold as f64 * 1.5).ceil() as u64,
-        );
-        info!("set compact_num_block_hint to {compact_num_block_hint }");
-        ctx.set_compaction_num_block_hint(table_info.name.as_str(), compact_num_block_hint);
-    }
+        )
+    } else if overlapping {
+        // The compaction takes the few imperfect blocks, the recluster the overlap.
+        imperfect_count.max(1)
+    } else {
+        return Ok(());
+    };
+    info!("set compact_num_block_hint to {compact_num_block_hint}");
+    ctx.set_compaction_num_block_hint(table_info.name.as_str(), compact_num_block_hint);
     Ok(())
 }

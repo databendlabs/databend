@@ -27,6 +27,10 @@ use databend_storages_common_cache::TopNBoundaryValue;
 use databend_storages_common_cache::kinds::bloom;
 use databend_storages_common_cache::kinds::column;
 use databend_storages_common_cache::kinds::inverted;
+use databend_storages_common_cache::kinds::secondary_index;
+use databend_storages_common_cache::kinds::secondary_index::DirectoryFooter;
+use databend_storages_common_cache::kinds::secondary_index::DirectoryRowsValue;
+use databend_storages_common_cache::kinds::secondary_index::HitsValue;
 use databend_storages_common_cache::kinds::segment;
 use databend_storages_common_cache::kinds::spatial;
 use databend_storages_common_cache::kinds::table;
@@ -74,6 +78,30 @@ pub struct FuseCaches {
     /// Deserialized columns, keyed by `TableDataCacheKey` with the type.
     pub column_arrays: MemCache<SizedColumnArray>,
     pub segment_zone_maps: SegmentZoneMapCache,
+    pub secondary_index: SecondaryIndexCache,
+}
+
+/// SECONDARY indexes: block directory files, and hits by hidden block.
+#[derive(Clone)]
+pub struct SecondaryIndexCache {
+    /// Footers of `blocks` files, keyed by file location.
+    pub directory_meta: MemCache<DirectoryFooter>,
+    /// Whole `segments` files keyed by location, and row groups of `blocks` files keyed by
+    /// `{location}#{row_group}`.
+    pub directory_rows: MemCache<DirectoryRowsValue>,
+    /// Hits of a predicate in a hidden block (`enable_condition_cache`), keyed by predicate
+    /// and block location.
+    pub hits: MemCache<HitsValue>,
+}
+
+impl SecondaryIndexCache {
+    pub fn with_policy(&self, policy: CachePolicy) -> Self {
+        SecondaryIndexCache {
+            directory_meta: self.directory_meta.with_policy(policy),
+            directory_rows: self.directory_rows.with_policy(policy),
+            hits: self.hits.with_policy(policy),
+        }
+    }
 }
 
 /// Segment zone map files: the footer and the column chunks read from it.
@@ -183,6 +211,11 @@ impl FuseCaches {
                 meta: manager.cache::<zone_map::Meta>(),
                 chunks: manager.cache::<zone_map::Chunk>(),
             },
+            secondary_index: SecondaryIndexCache {
+                directory_meta: manager.cache::<secondary_index::DirectoryMeta>(),
+                directory_rows: manager.cache::<secondary_index::DirectoryRows>(),
+                hits: manager.cache::<secondary_index::Hits>(),
+            },
         })
     }
 
@@ -209,6 +242,7 @@ impl FuseCaches {
             vector_indexes: self.vector_indexes.with_policy(policy),
             column_arrays: self.column_arrays.with_policy(policy),
             segment_zone_maps: self.segment_zone_maps.with_policy(policy),
+            secondary_index: self.secondary_index.with_policy(policy),
         })
     }
 

@@ -593,7 +593,7 @@ impl Catalog for MutableCatalog {
             set_hint(None);
             return Ok((db.get_table(table_name).await?, Some(db_id)));
         }
-        let Some(table_niv) = table_niv else {
+        let Some(table_niv) = DefaultDatabase::visible_by_name(table_niv) else {
             set_hint(None);
             return Err(DefaultDatabase::unknown_table_error(db_name, table_name));
         };

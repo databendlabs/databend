@@ -351,7 +351,7 @@ pub async fn plan_refresh_stored_column(
     }
 
     let op = table.get_operator();
-    let mut pruner = table.build_fuse_pruner(ctx.clone(), push_down, schema.clone(), op)?;
+    let mut pruner = table.build_fuse_pruner(ctx.clone(), push_down, schema.clone(), op, &[])?;
     let threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
     let chunk_size = if user_limit < usize::MAX {
         user_limit.div_ceil(8).clamp(1, threads)

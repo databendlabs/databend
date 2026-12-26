@@ -125,6 +125,11 @@ impl Binder {
         let mut table_indexes = BTreeMap::new();
         let mut index_user_dictionaries: Option<BTreeMap<String, IndexUserDictionary>> = None;
         for def in table_index_defs {
+            if def.index_type == AstTableIndexType::Secondary {
+                return Err(ErrorCode::UnsupportedIndex(
+                    "SECONDARY index cannot be defined in CREATE TABLE, use CREATE INDEX",
+                ));
+            }
             let name = self.normalize_object_identifier(&def.index_name);
             if table_indexes.contains_key(&name) {
                 return Err(ErrorCode::BadArguments(format!(
@@ -190,6 +195,11 @@ impl Binder {
                 table.name()
             )));
         }
+        if *index_type == AstTableIndexType::Secondary && table.is_column_oriented() {
+            return Err(ErrorCode::UnsupportedIndex(
+                "SECONDARY index does not support column-oriented segments",
+            ));
+        }
         if is_mv {
             let catalog_impl = self.ctx.get_catalog(&catalog).await?;
             let definition = get_materialized_view_handler()
@@ -226,12 +236,30 @@ impl Binder {
 
         let table_schema = table.schema();
         let index_name = self.normalize_object_identifier(index_name);
+        let normalized_columns;
+        let columns = if *index_type == AstTableIndexType::Secondary {
+            normalized_columns = columns
+                .iter()
+                .map(|column| {
+                    Identifier::from_name(column.span, self.normalize_object_identifier(column))
+                })
+                .collect::<Vec<_>>();
+            &normalized_columns[..]
+        } else {
+            columns.as_slice()
+        };
         let (meta_index_type, column_ids, index_options, user_dictionary) = self
             .resolve_validated_index(&table_schema, *index_type, columns, index_options)
             .await?;
 
+        let table_info = table.get_table_info();
         let column_ids_set: HashSet<ColumnId> = column_ids.iter().copied().collect();
-        for table_index in table.get_table_info().meta.indexes.values() {
+        // CREATE INDEX IF NOT EXISTS keeps an existing SECONDARY index of that name,
+        // so the columns of other indexes do not matter.
+        let keeps_existing = meta_index_type == TableIndexType::Secondary
+            && matches!(create_option, CreateOption::CreateIfNotExists)
+            && table_info.meta.indexes.contains_key(&index_name);
+        for table_index in table_info.meta.indexes.values() {
             if index_name == table_index.name {
                 if matches!(
                     create_option,
@@ -243,7 +271,7 @@ impl Binder {
                     "Index `{index_name}` already exist"
                 )));
             }
-            if meta_index_type != table_index.index_type {
+            if keeps_existing || meta_index_type != table_index.index_type {
                 continue;
             }
             let overlap: Vec<String> = table_index

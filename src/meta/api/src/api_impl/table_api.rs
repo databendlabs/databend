@@ -114,6 +114,7 @@ use databend_common_meta_app::schema::database_name_ident::DatabaseNameIdent;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_meta_app::schema::least_visible_time_ident::LeastVisibleTimeIdent;
 use databend_common_meta_app::schema::parse_clone_group_id;
+use databend_common_meta_app::schema::secondary_index_table_name;
 use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::tenant::Tenant;
 use databend_common_meta_app::value_id::ValueId;
@@ -158,6 +159,8 @@ use super::schema_api::construct_table_reference_cleanup_operations;
 use super::schema_api::get_db_by_id_or_err;
 use super::schema_api::get_history_table_metas;
 use super::schema_api::handle_undrop_table;
+use super::schema_api::pin_table_database;
+use super::secondary_index_util::bound_index_table;
 use crate::DEFAULT_MGET_SIZE;
 use crate::assert_table_exist;
 use crate::deserialize_struct;
@@ -202,6 +205,60 @@ fn assert_table_id_is_latest(
     Err(KVAppError::AppError(AppError::UnknownTable(
         UnknownTable::new(table_name, msg),
     )))
+}
+
+/// Move the current ID between name histories, leaving older versions in place.
+/// The caller guards both databases in the same transaction.
+async fn append_table_rename(
+    kv_api: &(impl KVPbApi<Error = MetaError> + ?Sized),
+    source: &DBIdTableName,
+    source_seq: u64,
+    table_id: u64,
+    target_db_id: u64,
+    target: &TableNameIdent,
+    txn: &mut TxnRequest,
+) -> Result<(), KVAppError> {
+    let source_history = TableIdHistoryIdent {
+        database_id: source.db_id,
+        table_name: source.table_name.clone(),
+    };
+    let history = kv_api.get_pb(&source_history).await?;
+    let history_seq = history.seq();
+    // Tables created before name histories were introduced have no list.
+    let mut ids = history
+        .into_value()
+        .unwrap_or_else(|| TableIdList::new_with_ids([table_id]));
+    assert_table_id_is_latest(table_id, &ids, &source.table_name, "rename_table")?;
+
+    let destination = DBIdTableName::new(target_db_id, &target.table_name);
+    table_has_to_not_exist(kv_api.get_seq(&destination).await?, target, "rename_table")?;
+    let target_history = TableIdHistoryIdent {
+        database_id: target_db_id,
+        table_name: target.table_name.clone(),
+    };
+    let new_history = kv_api.get_pb(&target_history).await?;
+    let new_history_seq = new_history.seq();
+    let mut new_ids = new_history.into_value().unwrap_or_default();
+    let reverse_name = TableIdToName { table_id };
+    let reverse_seq = kv_api.get_seq(&reverse_name).await?;
+
+    ids.pop();
+    new_ids.append(table_id);
+    txn.condition.extend([
+        txn_cond_eq_seq(source, source_seq),
+        txn_cond_eq_seq(&destination, 0),
+        txn_cond_eq_seq(&source_history, history_seq),
+        txn_cond_eq_seq(&target_history, new_history_seq),
+        txn_cond_eq_seq(&reverse_name, reverse_seq),
+    ]);
+    txn.if_then.extend([
+        txn_del(source),
+        txn_put_pb(&destination, &TableId::new(table_id)),
+        txn_put_pb(&source_history, &ids),
+        txn_put_pb(&target_history, &new_ids),
+        txn_put_pb(&reverse_name, &destination),
+    ]);
+    Ok(())
 }
 
 fn validate_index_columns(meta: &TableMeta) -> Result<(), KVAppError> {
@@ -260,34 +317,15 @@ async fn build_create_table_clone_txn(
     if source_meta.drop_on.is_some() {
         return Err(not_visible());
     }
-    let source_name = kv_api
-        .get_pb(&TableIdToName {
-            table_id: clone.source_table_id,
-        })
-        .await?
-        .ok_or_else(not_visible)?
-        .data;
-    // A concurrent RENAME between reading TableIdToName and this name binding can make the old
-    // binding disappear. We may then reject a still-visible source; the caller can retry using
-    // its new name. Do not weaken this check: it also rejects replaced sources before commit.
-    let name_binding = kv_api
-        .get_pb(&source_name)
-        .await?
-        .filter(|binding| binding.data.table_id == clone.source_table_id)
-        .ok_or_else(not_visible)?;
-    let source_db_id = DatabaseId {
-        db_id: source_name.db_id,
-    };
-    let source_db = kv_api
-        .get_pb(&source_db_id)
-        .await?
-        .filter(|db| db.drop_on.is_none())
-        .ok_or_else(not_visible)?;
-    txn.condition.extend([
-        txn_cond_seq(&source_id, Eq, source_meta.seq),
-        txn_cond_seq(&source_name, Eq, name_binding.seq),
-        txn_cond_seq(&source_db_id, Eq, source_db.seq),
-    ]);
+    txn.condition
+        .push(txn_cond_eq_seq(&source_id, source_meta.seq));
+    pin_table_database(
+        kv_api,
+        clone.source_table_id,
+        "create table clone source is no longer visible",
+        txn,
+    )
+    .await?;
 
     // 2. Group: the source's own group option, else its table ID as a new group root. The
     // request must carry the same value in the target's options.
@@ -636,6 +674,11 @@ where
                                 &req.table_meta.engine,
                             )
                             .map_err(|e| KVAppError::AppError(e.into()))?;
+                            // The hidden table of a SECONDARY index is dropped only with
+                            // its index.
+                            if existing_table_meta.is_secondary_index_table() {
+                                return Err(KVAppError::AppError(make_exists_err(&req)));
+                            }
 
                             if req.as_dropped {
                                 // If the table is being created as a dropped table, we do not
@@ -983,118 +1026,76 @@ where
                 )?;
             }
 
-            // get table id list from _fd_table_id_list/db_id/table_name
-            let dbid_tbname_idlist = TableIdHistoryIdent {
-                database_id: *seq_db_id.data,
-                table_name: req.name_ident.table_name.clone(),
-            };
-
-            let seq_table_history = self.get_pb(&dbid_tbname_idlist).await?;
-
-            let tb_id_list_seq = seq_table_history.seq();
-            // may the table is created before add db_id_list,
-            // so we just add the id into the list.
-            let mut tb_id_list = seq_table_history
-                .into_value()
-                .unwrap_or_else(|| TableIdList::new_with_ids([table_id]));
-
-            assert_table_id_is_latest(
-                table_id,
-                &tb_id_list,
-                &req.name_ident.table_name,
-                "rename_table",
-            )?;
-
-            // Get the renaming target db to ensure presence.
-
             let tenant_new_dbname =
                 DatabaseNameIdent::new(tenant_dbname.tenant(), &req.new_db_name);
             let (new_seq_db_id, new_db_meta) =
                 get_db_or_err(self, &tenant_new_dbname, "rename_table: new db").await?;
 
-            // Get the renaming target table to ensure absence
+            let mut txn = TxnRequest::new(
+                vec![
+                    txn_cond_eq_seq(&seq_db_id.data, db_meta.seq),
+                    txn_cond_eq_seq(&new_seq_db_id.data, new_db_meta.seq),
+                ],
+                vec![txn_put_pb(&seq_db_id.data, &*db_meta)],
+            );
+            append_table_rename(
+                self,
+                &dbid_tbname,
+                tb_id_seq,
+                table_id,
+                *new_seq_db_id.data,
+                &tenant_newdbname_newtbname,
+                &mut txn,
+            )
+            .await?;
 
-            let newdbid_newtbname = DBIdTableName {
-                db_id: *new_seq_db_id.data,
-                table_name: req.new_table_name.clone(),
-            };
-            let (new_tb_id_seq, _new_tb_id) = self.get_pb_seq_and_value(&newdbid_newtbname).await?;
-            table_has_to_not_exist(new_tb_id_seq, &tenant_newdbname_newtbname, "rename_table")?;
-
-            let new_dbid_tbname_idlist = TableIdHistoryIdent {
-                database_id: *new_seq_db_id.data,
-                table_name: req.new_table_name.clone(),
-            };
-
-            let seq_list = self.get_pb(&new_dbid_tbname_idlist).await?;
-
-            let new_tb_id_list_seq = seq_list.seq();
-
-            let mut new_tb_id_list = if let Some(seq_list) = seq_list {
-                seq_list.data
-            } else {
-                TableIdList::new()
-            };
-
-            // get table id name
-            let table_id_to_name_key = TableIdToName { table_id };
-            let table_id_to_name_seq = self.get_seq(&table_id_to_name_key).await?;
-
-            let db_id_table_name = DBIdTableName {
-                db_id: *new_seq_db_id.data,
-                table_name: req.new_table_name.clone(),
-            };
-
-            {
-                // move table id from old table id list to new table id list
-                tb_id_list.pop();
-                new_tb_id_list.append(table_id);
-
-                let mut txn = TxnRequest::new(
-                    vec![
-                        // db has not to change, i.e., no new table is created.
-                        // Renaming db is OK and does not affect the seq of db_meta.
-                        txn_cond_seq(&seq_db_id.data, Eq, db_meta.seq),
-                        txn_cond_seq(&new_seq_db_id.data, Eq, new_db_meta.seq),
-                        // table_name->table_id does not change.
-                        // Updating the table meta is ok.
-                        txn_cond_seq(&dbid_tbname, Eq, tb_id_seq),
-                        txn_cond_seq(&newdbid_newtbname, Eq, 0),
-                        // no other table id with the same name is append.
-                        txn_cond_seq(&dbid_tbname_idlist, Eq, tb_id_list_seq),
-                        txn_cond_seq(&new_dbid_tbname_idlist, Eq, new_tb_id_list_seq),
-                        txn_cond_seq(&table_id_to_name_key, Eq, table_id_to_name_seq),
-                    ],
-                    vec![
-                        txn_del(&dbid_tbname), // (db_id, tb_name) -> tb_id
-                        txn_put_pb(&newdbid_newtbname, &TableId::new(table_id)), /* (db_id, new_tb_name) -> tb_id */
-                        // Changing a table in a db has to update the seq of db_meta,
-                        // to block the batch-delete-tables when deleting a db.
-                        txn_put_pb(&seq_db_id.data, &*db_meta), // (db_id) -> db_meta
-                        txn_put_pb(&dbid_tbname_idlist, &tb_id_list), /* _fd_table_id_list/db_id/old_table_name -> tb_id_list */
-                        txn_put_pb(&new_dbid_tbname_idlist, &new_tb_id_list), /* _fd_table_id_list/db_id/new_table_name -> tb_id_list */
-                        txn_put_pb(&table_id_to_name_key, &db_id_table_name), /* __fd_table_id_to_name/db_id/table_name -> DBIdTableName */
-                    ],
-                );
-
-                if *seq_db_id.data != *new_seq_db_id.data {
-                    txn.if_then
-                        .push(txn_put_pb(&new_seq_db_id.data, &*new_db_meta)); // (db_id) -> db_meta
+            // Internal names contain the owner ID and index version, so a rename
+            // within a database leaves the hidden tables exactly where they are.
+            if *seq_db_id.data != *new_seq_db_id.data {
+                txn.if_then
+                    .push(txn_put_pb(&new_seq_db_id.data, &*new_db_meta));
+                let base = self.get_pb(&TableId::new(table_id)).await?.ok_or_else(|| {
+                    AppError::UnknownTableId(UnknownTableId::new(table_id, "rename_table"))
+                })?;
+                for index in base.indexes.values() {
+                    let Some(hidden) = bound_index_table(self, table_id, index).await? else {
+                        continue;
+                    };
+                    let name = secondary_index_table_name(table_id, &index.version);
+                    let source = DBIdTableName::new(*seq_db_id.data, &name);
+                    let binding = self
+                        .get_pb(&source)
+                        .await?
+                        .filter(|v| v.data == hidden.id)
+                        .ok_or_else(|| {
+                            AppError::UnknownTableId(UnknownTableId::new(
+                                hidden.id.table_id,
+                                "rename_table: secondary index table",
+                            ))
+                        })?;
+                    append_table_rename(
+                        self,
+                        &source,
+                        binding.seq,
+                        hidden.id.table_id,
+                        *new_seq_db_id.data,
+                        &TableNameIdent::new(&req.name_ident.tenant, &req.new_db_name, name),
+                        &mut txn,
+                    )
+                    .await?;
                 }
+            }
+            let (succ, _responses) = send_txn(self, txn).await?;
+            debug!(
+                name :? =(tenant_dbname_tbname),
+                to :? =(&tenant_newdbname_newtbname),
+                table_id :? =(&table_id),
+                succ = succ;
+                "rename_table"
+            );
 
-                let (succ, _responses) = send_txn(self, txn).await?;
-
-                debug!(
-                    name :? =(tenant_dbname_tbname),
-                    to :? =(&newdbid_newtbname),
-                    table_id :? =(&table_id),
-                    succ = succ;
-                    "rename_table"
-                );
-
-                if succ {
-                    return Ok(RenameTableReply { table_id });
-                }
+            if succ {
+                return Ok(RenameTableReply { table_id });
             }
         }
     }

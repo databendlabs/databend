@@ -17,6 +17,7 @@ use std::marker::PhantomData;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_storages_common_index::VECTOR_BUNDLE_VERSION;
+use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
@@ -32,6 +33,7 @@ use uuid::Uuid;
 use uuid::Version;
 
 use crate::FUSE_TBL_AGG_INDEX_PREFIX;
+use crate::FUSE_TBL_BLOCK_DIRECTORY_PREFIX;
 use crate::FUSE_TBL_INVERTED_INDEX_DICT_PREFIX;
 use crate::FUSE_TBL_INVERTED_INDEX_PREFIX;
 use crate::FUSE_TBL_INVERTED_INDEX_PREFIX_V2;
@@ -88,6 +90,7 @@ pub struct TableMetaLocationGenerator {
     virtual_block_location_prefix: String,
     segment_statistics_location_prefix: String,
     segment_zone_map_location_prefix: String,
+    block_directory_location_prefix: String,
 }
 
 impl TableMetaLocationGenerator {
@@ -122,6 +125,8 @@ impl TableMetaLocationGenerator {
             format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_STATISTICS_PREFIX);
         let segment_zone_map_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_ZONE_MAP_PREFIX);
+        let block_directory_location_prefix =
+            format!("{}/{}/", prefix, FUSE_TBL_BLOCK_DIRECTORY_PREFIX);
         Self {
             prefix,
             block_location_prefix,
@@ -140,6 +145,7 @@ impl TableMetaLocationGenerator {
             virtual_block_location_prefix,
             segment_statistics_location_prefix,
             segment_zone_map_location_prefix,
+            block_directory_location_prefix,
         }
     }
 
@@ -194,6 +200,10 @@ impl TableMetaLocationGenerator {
 
     pub fn segment_zone_map_location_prefix(&self) -> &str {
         &self.segment_zone_map_location_prefix
+    }
+
+    pub fn block_directory_location_prefix(&self) -> &str {
+        &self.block_directory_location_prefix
     }
 
     pub fn gen_block_location(
@@ -313,6 +323,24 @@ impl TableMetaLocationGenerator {
         let uuid = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
         let version = SegmentZoneMapMeta::VERSION;
         let prefix = &self.segment_zone_map_location_prefix;
+        (
+            format!(
+                "{prefix}{VACUUM2_OBJECT_KEY_PREFIX}{}_v{version}.parquet",
+                uuid.as_simple()
+            ),
+            version,
+        )
+    }
+
+    /// A new location of a block directory file, named like a segment zone map: vacuum keeps
+    /// the file while a retained snapshot points to it, and while it is newer than the gc root.
+    pub fn gen_block_directory_location(
+        &self,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Location {
+        let uuid = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
+        let version = BlockDirectoryMeta::VERSION;
+        let prefix = &self.block_directory_location_prefix;
         (
             format!(
                 "{prefix}{VACUUM2_OBJECT_KEY_PREFIX}{}_v{version}.parquet",

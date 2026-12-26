@@ -110,6 +110,7 @@ async fn test_fuse_do_refresh_inverted_index() -> anyhow::Result<()> {
     let tenant = ctx.get_tenant();
 
     let req = CreateTableIndexReq {
+        index_table: None,
         create_option: CreateOption::Create,
         table_id,
         tenant,
@@ -560,6 +561,7 @@ async fn test_refresh_batch_conflict_does_not_publish_snapshot() -> anyhow::Resu
     let catalog = ctx.get_catalog(&fixture.default_catalog_name()).await?;
     catalog
         .create_table_index(CreateTableIndexReq {
+            index_table: None,
             create_option: CreateOption::CreateOrReplace,
             tenant: ctx.get_tenant(),
             table_id: table.get_id(),

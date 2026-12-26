@@ -35,6 +35,8 @@ pub enum TableIndexType {
     Ngram,
     Vector,
     Spatial,
+    /// Written as plain `CREATE INDEX` and `DROP INDEX`, without a type keyword.
+    Secondary,
 }
 
 impl Display for TableIndexType {
@@ -51,6 +53,9 @@ impl Display for TableIndexType {
             }
             TableIndexType::Spatial => {
                 write!(f, "SPATIAL")
+            }
+            TableIndexType::Secondary => {
+                write!(f, "SECONDARY")
             }
         }
     }
@@ -81,7 +86,10 @@ impl Display for CreateTableIndexStmt {
         if !self.sync_creation {
             write!(f, "ASYNC ")?;
         }
-        write!(f, "{} INDEX", self.index_type)?;
+        if self.index_type != TableIndexType::Secondary {
+            write!(f, "{} ", self.index_type)?;
+        }
+        write!(f, "INDEX")?;
         if let CreateOption::CreateIfNotExists = self.create_option {
             write!(f, " IF NOT EXISTS")?;
         }
@@ -120,7 +128,11 @@ pub struct DropTableIndexStmt {
 
 impl Display for DropTableIndexStmt {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "DROP {} INDEX", self.index_type)?;
+        write!(f, "DROP ")?;
+        if self.index_type != TableIndexType::Secondary {
+            write!(f, "{} ", self.index_type)?;
+        }
+        write!(f, "INDEX")?;
         if self.if_exists {
             write!(f, " IF EXISTS")?;
         }
@@ -150,7 +162,11 @@ pub struct RefreshTableIndexStmt {
 
 impl Display for RefreshTableIndexStmt {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "REFRESH {} INDEX", self.index_type)?;
+        write!(f, "REFRESH ")?;
+        if self.index_type != TableIndexType::Secondary {
+            write!(f, "{} ", self.index_type)?;
+        }
+        write!(f, "INDEX")?;
         write!(f, " {}", self.index_name)?;
         write!(f, " ON ")?;
         write_dot_separated_list(

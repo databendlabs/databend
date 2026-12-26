@@ -74,6 +74,7 @@ use crate::operations::StoredSnapshotReconciler;
 use crate::operations::TruncateGenerator;
 use crate::operations::set_backoff;
 use crate::operations::set_compaction_num_block_hint;
+use crate::secondary_index::validate_index_table_binding;
 use crate::statistics::TableStatsGenerator;
 use crate::statistics::stamp_table_statistics_with_snapshot_predecessor;
 
@@ -873,6 +874,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                         }
                     }
 
+                    validate_index_table_binding(catalog.as_ref(), &table_info).await?;
                     FuseTable::try_from_table(self.table.as_ref())?
                         .update_table_meta(
                             self.ctx.as_ref(),

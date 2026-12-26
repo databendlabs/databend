@@ -80,6 +80,11 @@ pub enum MutationLogEntry {
     CompactExtras {
         extras: CompactExtraInfo,
     },
+    /// Rows a rewrite of the hidden table of a SECONDARY index dropped, see
+    /// [`crate::operations::SnapshotChanges::filtered_rows`].
+    FilteredRows {
+        rows: u64,
+    },
     DoNothing,
 }
 

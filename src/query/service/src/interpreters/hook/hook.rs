@@ -199,6 +199,7 @@ impl HookOperator {
                     table_id,
                     written_segments: ctx.written_segment_locations().list().into_iter().collect(),
                     enable_auto_analyze: ctx.get_enable_auto_analyze(),
+                    secondary_index: None,
                 };
                 ctx.txn_mgr()
                     .lock()
@@ -236,6 +237,7 @@ impl HookOperator {
                 database: self.database.clone(),
                 table: self.table.clone(),
                 table_id,
+                secondary_index: None,
             },
             hook_settings: TableHookTaskSettings::create(&self.ctx),
             lock_opt,
@@ -258,12 +260,14 @@ fn enqueue_table_hook(task: TableHookTask) {
 
 /// Called only after the committed transaction has been cleared. Each task owns a separate
 /// session, so a later BEGIN on the caller's session cannot capture background maintenance.
+/// Returns `true` when all hooks executed synchronously to completion in this call.
 pub(crate) async fn execute_deferred_table_hooks(
     ctx: Arc<QueryContext>,
     hooks: Vec<TxnTableHook>,
     txn_id: &str,
-) {
+) -> bool {
     let is_async = TableHookScheduler::is_async_enabled();
+    let mut all_ran_sync = !is_async && !hooks.is_empty();
     for hook in hooks {
         let table_id = hook.table_id;
         log::info!("Dispatch post-commit table hook, txn_id={txn_id}, table_id={table_id}");
@@ -273,6 +277,7 @@ pub(crate) async fn execute_deferred_table_hooks(
                 warn!(
                     "Failed to initialize post-commit table hook, txn_id={txn_id}, table_id={table_id}: {e}"
                 );
+                all_ran_sync = false;
                 continue;
             }
         };
@@ -282,6 +287,7 @@ pub(crate) async fn execute_deferred_table_hooks(
             task.execute(is_async).await;
         }
     }
+    all_ran_sync
 }
 
 async fn create_deferred_table_hook_task(
@@ -308,6 +314,7 @@ async fn create_deferred_table_hook_task(
             database: hook.database,
             table: hook.table,
             table_id: hook.table_id,
+            secondary_index: hook.secondary_index,
         },
         hook_settings: TableHookTaskSettings {
             compact_after_write: hook.compaction_num_block_hint > 0,

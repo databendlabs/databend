@@ -72,6 +72,16 @@ pub async fn commit_with_backoff(
             write_snapshot_hints(ctx.as_ref(), &req).await;
             return Ok(());
         };
+        // REFRESH publishes its block directory and index rows together. Replaying
+        // just the segment delta onto another refresh would split that snapshot.
+        if update_failed_tbls
+            .iter()
+            .any(|(_, _, meta)| meta.is_secondary_index_table())
+        {
+            return Err(ErrorCode::UnresolvableConflict(
+                "Secondary index changed during REFRESH INDEX. Retry the transaction.",
+            ));
+        }
         let Some(duration) = backoff.next_backoff() else {
             return Err(ErrorCode::OCCRetryFailure(retry_too_many_msg(
                 retries,
@@ -160,6 +170,12 @@ async fn compute_table_segments_diffs(
     let mut table_original_snapshots = HashMap::new();
 
     for (update_table_meta_req, table_info) in &req.update_table_metas {
+        if update_table_meta_req
+            .new_table_meta
+            .is_secondary_index_table()
+        {
+            continue;
+        }
         let tid = update_table_meta_req.table_id;
         let engine = update_table_meta_req.new_table_meta.engine.as_str();
 

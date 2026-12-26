@@ -34,6 +34,7 @@ use databend_common_io::prelude::BinaryRead;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::meta::BlockDirectoryMeta;
 use crate::meta::ClusterKey;
 use crate::meta::ClusterKeyInfo;
 use crate::meta::FormatVersion;
@@ -56,7 +57,7 @@ use crate::meta::v3;
 use crate::readers::snapshot_reader::TableSnapshotAccessor;
 use crate::table::ClusterType;
 
-#[frozen_api("40e6d4dd")]
+#[frozen_api("4204dea7")]
 #[derive(Serialize, Deserialize, Clone, Debug, FrozenAPI)]
 pub struct TableSnapshot {
     /// format version of TableSnapshot metadata
@@ -117,6 +118,12 @@ pub struct TableSnapshot {
     /// exclude segments, so carrying a stale pointer forward is safe.
     #[serde(default)]
     pub segment_zone_map: Option<SegmentZoneMapMeta>,
+
+    /// Block directory of a SECONDARY index, only in snapshots of its hidden table. It is
+    /// published with the index rows in one commit and covers exactly them, so only the
+    /// writers of index rows replace it; every other commit carries it forward.
+    #[serde(default)]
+    pub block_directory: Option<BlockDirectoryMeta>,
 }
 
 /// Cumulative UPDATE/DELETE counters. Only endpoints with the same known epoch
@@ -282,6 +289,9 @@ impl TableSnapshot {
         let segment_zone_map = prev_snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.segment_zone_map.clone());
+        let block_directory = prev_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.block_directory.clone());
         let inherited_version = prev_snapshot
             .as_ref()
             .map_or(Self::VERSION, |s| s.format_version);
@@ -300,6 +310,7 @@ impl TableSnapshot {
             table_statistics_location,
             logical_change_counters: Some(counters),
             segment_zone_map,
+            block_directory,
         })
     }
 
@@ -403,6 +414,14 @@ impl TableSnapshot {
         self.segment_zone_map
             .as_ref()
             .map(|meta| meta.location.0.as_str())
+    }
+
+    /// Paths of the files besides segments that this snapshot points to and that vacuum
+    /// keeps while the snapshot is retained: the segment zone map and the block directory.
+    pub fn sidecar_paths(&self) -> impl Iterator<Item = &str> {
+        self.segment_zone_map_path()
+            .into_iter()
+            .chain(self.block_directory.iter().flat_map(|d| d.paths()))
     }
 
     #[inline]
@@ -554,6 +573,7 @@ impl From<v2::TableSnapshot> for TableSnapshot {
             table_statistics_location: s.table_statistics_location,
             logical_change_counters: None,
             segment_zone_map: None,
+            block_directory: None,
         }
     }
 }
@@ -581,6 +601,7 @@ where T: Into<v3::TableSnapshot>
             table_statistics_location: s.table_statistics_location,
             logical_change_counters: None,
             segment_zone_map: None,
+            block_directory: None,
         }
     }
 }
@@ -998,6 +1019,37 @@ mod tests {
             TableSnapshotLite::from((&decoded, TableSnapshot::VERSION)).segment_zone_map_location,
             Some("t/_zm/h01_v1.parquet".to_string())
         );
+    }
+
+    fn block_directory_meta() -> BlockDirectoryMeta {
+        BlockDirectoryMeta {
+            segments_location: ("t/_bd/h01_v1.parquet".to_string(), 1),
+            blocks_location: ("t/_bd/h02_v1.parquet".to_string(), 1),
+            blocks_footer_offset: 512,
+        }
+    }
+
+    /// A snapshot written before block directories existed reads back without one; the
+    /// pointer round-trips, is carried forward, and is a sidecar kept by vacuum.
+    #[test]
+    fn test_block_directory_absent_in_old_snapshot_and_inherited() {
+        let mut current = snapshot_at(Some(10), None);
+        current.block_directory = Some(block_directory_meta());
+
+        let mut value = serde_json::to_value(&current).unwrap();
+        value.as_object_mut().unwrap().remove("block_directory");
+        let old: TableSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(old.block_directory, None);
+        assert_eq!(old.sidecar_paths().count(), 0);
+
+        let decoded = TableSnapshot::from_slice(&current.to_bytes().unwrap()).unwrap();
+        assert_eq!(decoded.block_directory, Some(block_directory_meta()));
+        let next = snapshot_at(Some(11), Some(Arc::new(decoded)));
+        assert_eq!(next.block_directory, Some(block_directory_meta()));
+        assert_eq!(next.sidecar_paths().collect::<Vec<_>>(), vec![
+            "t/_bd/h01_v1.parquet",
+            "t/_bd/h02_v1.parquet"
+        ]);
     }
 
     #[test]

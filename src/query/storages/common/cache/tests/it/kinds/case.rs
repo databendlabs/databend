@@ -32,6 +32,7 @@ use databend_storages_common_cache::kinds::column;
 use databend_storages_common_cache::kinds::iceberg;
 use databend_storages_common_cache::kinds::inverted;
 use databend_storages_common_cache::kinds::parquet;
+use databend_storages_common_cache::kinds::secondary_index;
 use databend_storages_common_cache::kinds::segment;
 use databend_storages_common_cache::kinds::spatial;
 use databend_storages_common_cache::kinds::table;
@@ -80,6 +81,8 @@ pub fn cases() -> Vec<Box<dyn KindCase>> {
         case::<segment::BlockMetas>(),
         case::<segment::Stats>(),
         case::<zone_map::Meta>(),
+        case::<secondary_index::DirectoryMeta>(),
+        case::<secondary_index::DirectoryRows>(),
         case::<bloom::IndexMeta>(),
         case::<inverted::Meta>(),
         case::<vector::Meta>(),
@@ -90,6 +93,7 @@ pub fn cases() -> Vec<Box<dyn KindCase>> {
         case::<table::PruneResult>(),
         case::<table::Condition>(),
         case::<table::TopNBoundary>(),
+        case::<secondary_index::Hits>(),
         case::<bloom::Filter>(),
         case::<zone_map::Chunk>(),
         case::<vector::Index>(),

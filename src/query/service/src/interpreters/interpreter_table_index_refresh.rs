@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_ast::ast;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -22,11 +21,14 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::types::UInt64Type;
 use databend_common_meta_app::schema::TableIndexType;
+use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_sql::plans::RefreshTableIndexPlan;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::plan_refresh_table_index;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::check_materialized_view_license;
+use crate::interpreters::common::refresh_secondary_index;
 use crate::physical_plans::RefreshCommitSpec;
 use crate::physical_plans::RefreshKind;
 use crate::physical_plans::build_refresh_physical_plan;
@@ -67,7 +69,15 @@ impl Interpreter for RefreshTableIndexInterpreter {
                 .ctx
                 .get_table(&self.plan.catalog, &self.plan.database, &self.plan.table)
                 .await?;
-            table.check_mutable()?;
+            let expected_type = TableIndexType::from(self.plan.index_type);
+            if expected_type == TableIndexType::Secondary
+                && is_materialized_view_engine(table.engine())
+            {
+                check_materialized_view_license(&self.ctx, table.engine())?;
+                table.check_mutable_for_maintenance()?;
+            } else {
+                table.check_mutable()?;
+            }
 
             let index_name = self.plan.index_name.clone();
             let table_meta = &table.get_table_info().meta;
@@ -77,16 +87,18 @@ impl Interpreter for RefreshTableIndexInterpreter {
                     self.plan.index_type, index_name
                 )));
             };
-            let expected_type = match self.plan.index_type {
-                ast::TableIndexType::Inverted => TableIndexType::Inverted,
-                ast::TableIndexType::Ngram => TableIndexType::Ngram,
-                ast::TableIndexType::Vector => TableIndexType::Vector,
-                ast::TableIndexType::Spatial => TableIndexType::Spatial,
-            };
             if index.index_type != expected_type {
                 return Err(ErrorCode::RefreshIndexError(format!(
                     "Index {index_name} is not a {expected_type} index"
                 )));
+            }
+            if expected_type == TableIndexType::Secondary {
+                let refreshed_blocks =
+                    refresh_secondary_index(&self.ctx, table.clone(), &index_name).await?;
+                let result_block = DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![
+                    refreshed_blocks,
+                ])]);
+                return PipelineBuildResult::from_blocks(vec![result_block]);
             }
             let table_schema = &table_meta.schema;
             let valid_columns = index

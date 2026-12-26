@@ -65,6 +65,7 @@ pub mod io;
 pub mod operations;
 pub mod pruning;
 mod pruning_pipeline;
+pub mod secondary_index;
 pub mod segment_zone_map;
 pub mod statistics;
 pub mod table_functions;

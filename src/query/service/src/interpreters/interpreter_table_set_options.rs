@@ -27,6 +27,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
 use databend_common_meta_app::schema::OPT_KEY_CLONE_GROUP_ID;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
 use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::SetOptionsPlan;
@@ -358,6 +359,18 @@ async fn set_segment_format(
         return Ok(None);
     };
     let segment_format = FuseSegmentFormat::from_str(value)?;
+    if matches!(segment_format, FuseSegmentFormat::Column)
+        && table
+            .get_table_info()
+            .meta
+            .indexes
+            .values()
+            .any(|idx| idx.index_type == TableIndexType::Secondary)
+    {
+        return Err(ErrorCode::AlterTableError(
+            "Cannot set segment_format to 'column_oriented' on a table with SECONDARY indexes; drop the SECONDARY indexes first",
+        ));
+    }
     let Ok(fuse_table) = FuseTable::try_from_table(table.as_ref()) else {
         return Err(ErrorCode::Unimplemented(format!(
             "table {}, engine type {}, does not support {}",

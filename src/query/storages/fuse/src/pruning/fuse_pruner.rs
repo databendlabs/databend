@@ -86,6 +86,7 @@ use crate::pruning::VectorIndexPruner;
 use crate::pruning::VirtualColumnPruner;
 use crate::pruning::segment_pruner::SegmentPruner;
 use crate::pruning_pipeline::ExtractSegmentTransform;
+use crate::secondary_index::SecondaryIndexPruner;
 
 const SMALL_DATASET_SAMPLE_THRESHOLD: usize = 100;
 
@@ -162,6 +163,7 @@ pub struct PruningContext {
     pub inverted_index_pruner: Option<Arc<InvertedIndexPruner>>,
     pub virtual_column_pruner: Option<Arc<VirtualColumnPruner>>,
     pub spatial_index_pruner: Option<Arc<SpatialIndexPruner>>,
+    pub secondary_index_pruner: Option<Arc<SecondaryIndexPruner>>,
 
     /// All virtual paths requested by the query, including precomputed lookup
     /// prefixes. Used to project each segment's virtual schema once before
@@ -202,6 +204,7 @@ impl PruningContext {
         spatial_index_columns: HashSet<ColumnId>,
         max_concurrency: usize,
         bloom_index_builder: Option<BloomIndexRebuilder>,
+        secondary_index_pruner: Option<Arc<SecondaryIndexPruner>>,
     ) -> Result<Arc<PruningContext>> {
         let func_ctx = ctx.get_function_context()?;
         let collect_pruning_cost =
@@ -381,6 +384,7 @@ impl PruningContext {
             inverted_index_pruner,
             virtual_column_pruner,
             spatial_index_pruner,
+            secondary_index_pruner: secondary_index_pruner.filter(|_| !lightweight_pruning),
             virtual_column_paths,
             virtual_predicate_refs,
             pruning_stats,
@@ -398,12 +402,7 @@ impl PruningContext {
     /// I/O and CPU bound steps: nothing else stops them, and on the runtime
     /// shared by the queries they would keep its threads from the other queries.
     pub fn check_aborting(&self) -> Result<()> {
-        self.ctx.check_aborting().with_context(|| "query aborted")?;
-        // A query that is stopped while it is planned is only notified.
-        if self.ctx.get_abort_notify().has_notified() {
-            return Err(ErrorCode::aborting());
-        }
-        Ok(())
+        check_pruning_aborted(self.ctx.as_ref())
     }
 
     /// Runs the block pruning `tasks` on the pruning runtime, one permit of
@@ -425,6 +424,15 @@ impl PruningContext {
         self.check_aborting()?;
         Ok(results)
     }
+}
+
+pub(crate) fn check_pruning_aborted(ctx: &dyn TableContext) -> Result<()> {
+    ctx.check_aborting().with_context(|| "query aborted")?;
+    // During planning cancellation may only be signalled through the notification.
+    if ctx.get_abort_notify().has_notified() {
+        return Err(ErrorCode::aborting());
+    }
+    Ok(())
 }
 
 /// A query that is stopped while it is planned is only notified: nothing drops
@@ -496,11 +504,12 @@ impl FusePruner {
             ngram_args,
             spatial_index_columns,
             bloom_index_builder,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn create_with_options(
+    pub(crate) fn create_with_options(
         ctx: &Arc<dyn TableContext>,
         file_owner: Arc<TableFileOwner>,
         dal: Operator,
@@ -511,6 +520,7 @@ impl FusePruner {
         ngram_args: Vec<NgramArgs>,
         spatial_index_columns: HashSet<ColumnId>,
         bloom_index_builder: Option<BloomIndexRebuilder>,
+        secondary_index_pruner: Option<Arc<SecondaryIndexPruner>>,
     ) -> Result<Self> {
         let max_concurrency = {
             let max_io_requests = ctx.get_settings().get_max_storage_io_requests()? as usize;
@@ -542,6 +552,7 @@ impl FusePruner {
             spatial_index_columns,
             max_concurrency,
             bloom_index_builder,
+            secondary_index_pruner,
         )?;
 
         Ok(FusePruner {

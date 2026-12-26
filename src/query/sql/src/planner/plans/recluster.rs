@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use databend_common_ast::ast::Expr;
+use databend_common_meta_app::schema::SecondaryIndexBinding;
 
 use crate::plans::MaintenanceTarget;
 
@@ -24,6 +25,9 @@ pub struct ReclusterPlan {
     pub target: MaintenanceTarget,
     /// Pin automatic maintenance, including retries and history vacuum, to this table ID.
     pub expected_table_id: Option<u64>,
+    /// Set when the table is the hidden table of a SECONDARY index, reached through this
+    /// binding instead of by name.
+    pub secondary_index: Option<SecondaryIndexBinding>,
 
     pub limit: Option<usize>,
     pub selection: Option<Expr>,

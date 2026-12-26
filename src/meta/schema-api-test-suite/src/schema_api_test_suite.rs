@@ -134,6 +134,7 @@ use databend_common_meta_app::schema::MVDefinition;
 use databend_common_meta_app::schema::MarkedDeletedIndexType;
 use databend_common_meta_app::schema::MaterializedViewListFilter;
 use databend_common_meta_app::schema::OPT_KEY_CLONE_GROUP_ID;
+use databend_common_meta_app::schema::OPT_KEY_INDEX_TABLE_ID;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_COUNT;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_SOURCE_TABLE_ID;
 use databend_common_meta_app::schema::RenameDatabaseReq;
@@ -157,6 +158,7 @@ use databend_common_meta_app::schema::TableIdHistoryIdent;
 use databend_common_meta_app::schema::TableIdList;
 use databend_common_meta_app::schema::TableIdToName;
 use databend_common_meta_app::schema::TableIdent;
+use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_meta_app::schema::TableLvtCheck;
@@ -185,6 +187,7 @@ use databend_common_meta_app::schema::marked_deleted_index_id::MarkedDeletedInde
 use databend_common_meta_app::schema::marked_deleted_index_ident::MarkedDeletedIndexIdIdent;
 use databend_common_meta_app::schema::marked_deleted_table_index_id::MarkedDeletedTableIndexId;
 use databend_common_meta_app::schema::marked_deleted_table_index_ident::MarkedDeletedTableIndexIdIdent;
+use databend_common_meta_app::schema::secondary_index_table_name;
 use databend_common_meta_app::schema::sequence_storage::SequenceStorageIdent;
 use databend_common_meta_app::schema::table_niv::TableNIV;
 use databend_common_meta_app::schema::vacuum_watermark_ident::VacuumWatermarkIdent;
@@ -8941,6 +8944,7 @@ impl SchemaApiTestSuite {
         {
             info!("--- create table index 1");
             let req = CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::Create,
                 index_type: TableIndexType::Inverted,
                 tenant: tenant.clone(),
@@ -8961,6 +8965,7 @@ impl SchemaApiTestSuite {
 
             info!("--- create table index 2 with duplicate column id");
             let req = CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::Create,
                 table_id,
                 tenant: tenant.clone(),
@@ -8975,6 +8980,7 @@ impl SchemaApiTestSuite {
 
             info!("--- create table index 2");
             let req = CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::Create,
                 table_id,
                 tenant: tenant.clone(),
@@ -8997,6 +9003,7 @@ impl SchemaApiTestSuite {
         {
             info!("--- create table index again with if_not_exists = false");
             let req = CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::Create,
                 table_id,
                 tenant: tenant.clone(),
@@ -9018,6 +9025,7 @@ impl SchemaApiTestSuite {
         {
             info!("--- create table index again with if_not_exists = true");
             let req = CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::CreateIfNotExists,
                 table_id,
                 tenant: tenant.clone(),
@@ -9035,6 +9043,7 @@ impl SchemaApiTestSuite {
         {
             info!("--- create table index with invalid column id");
             let req = CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::Create,
                 table_id,
                 tenant: tenant.clone(),
@@ -9051,6 +9060,7 @@ impl SchemaApiTestSuite {
         {
             info!("--- create table index with duplicate column id and different index type");
             let req = CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::Create,
                 table_id,
                 tenant: tenant.clone(),
@@ -9202,6 +9212,7 @@ impl SchemaApiTestSuite {
         {
             info!("--- replace index_2");
             let req = CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::CreateOrReplace,
                 table_id,
                 tenant: tenant.clone(),
@@ -9279,6 +9290,184 @@ impl SchemaApiTestSuite {
                 let res = mt.list_marked_deleted_table_indexes(&tenant, None).await?;
                 assert_eq!(res.table_indexes.len(), 0);
             }
+        }
+
+        {
+            info!("--- secondary index: bound hidden table, no index data to mark");
+            let index_name_4 = "idx4".to_string();
+            let index_schema = |key_type: TableDataType| {
+                Arc::new(TableSchema::new(vec![
+                    TableField::new("index_key", key_type.wrap_nullable()),
+                    TableField::new("block_id", TableDataType::Binary),
+                ]))
+            };
+            let create = |create_option, index_type| {
+                let index_table = (index_type == TableIndexType::Secondary).then(|| TableMeta {
+                    schema: index_schema(TableDataType::String),
+                    options: maplit::btreemap! {"data_retention_period_in_hours".to_string() => "1".to_string()},
+                    ..TableMeta::default()
+                });
+                CreateTableIndexReq {
+                    index_table,
+                    create_option,
+                    table_id,
+                    tenant: tenant.clone(),
+                    name: index_name_4.clone(),
+                    column_ids: vec![0],
+                    sync_creation: true,
+                    options: BTreeMap::new(),
+                    index_type,
+                }
+            };
+            let index_of = |meta: &TableMeta| meta.indexes[&index_name_4].clone();
+            let base_index = async || -> anyhow::Result<TableIndex> {
+                Ok(index_of(&mt.get_table_by_id(table_id).await?.unwrap().data))
+            };
+            let index_table = async |id: u64| -> anyhow::Result<TableMeta> {
+                Ok(mt.get_table_by_id(id).await?.unwrap().data)
+            };
+
+            // A stale hidden-table template whose key type disagrees with the base column is rejected.
+            let mut mismatched = create(CreateOption::Create, TableIndexType::Secondary);
+            mismatched.index_table.as_mut().unwrap().schema =
+                index_schema(TableDataType::Number(NumberDataType::Int64));
+            assert!(matches!(
+                mt.create_table_index(mismatched).await,
+                Err(KVAppError::AppError(AppError::TableVersionMismatched(_)))
+            ));
+
+            // The index and its hidden table name each other by ID.
+            mt.create_table_index(create(CreateOption::Create, TableIndexType::Secondary))
+                .await?;
+            let secondary = base_index().await?;
+            let hidden_id = secondary.index_table_id().unwrap();
+            let hidden = index_table(hidden_id).await?;
+            assert!(hidden.is_secondary_index_table_of(table_id));
+            assert_eq!(hidden.options["data_retention_period_in_hours"], "1");
+            assert!(hidden.drop_on.is_none());
+            let names = mt.mget_table_names_by_ids(&[hidden_id], false).await?;
+            assert_eq!(names, vec![Some(secondary_index_table_name(
+                table_id,
+                &secondary.version
+            ))]);
+
+            // IF NOT EXISTS keeps the index and its hidden table.
+            mt.create_table_index(create(
+                CreateOption::CreateIfNotExists,
+                TableIndexType::Secondary,
+            ))
+            .await?;
+            assert_eq!(base_index().await?, secondary);
+
+            // A SECONDARY index always comes with its hidden table, and only it does.
+            let mut unbound = create(CreateOption::Create, TableIndexType::Secondary);
+            unbound.index_table = None;
+            assert!(mt.create_table_index(unbound).await.is_err());
+
+            // Both tables become eligible for VACUUM DROP at the same time.
+            util.drop_table_by_id().await?;
+            let dropped = index_table(table_id).await?.drop_on;
+            assert!(dropped.is_some());
+            assert_eq!(index_table(hidden_id).await?.drop_on, dropped);
+            mt.undrop_table(UndropTableReq {
+                name_ident: TableNameIdent::new(&tenant, db_name, tbl_name),
+            })
+            .await?;
+            assert_eq!(base_index().await?, secondary);
+            assert!(index_table(hidden_id).await?.drop_on.is_none());
+
+            // Replacing the SECONDARY index drops its hidden table in the same
+            // transaction and leaves no index data to vacuum.
+            mt.create_table_index(create(CreateOption::CreateOrReplace, TableIndexType::Ngram))
+                .await?;
+            let ngram = base_index().await?;
+            assert_ne!(ngram.version, secondary.version);
+            assert!(!ngram.options.contains_key(OPT_KEY_INDEX_TABLE_ID));
+            assert!(index_table(hidden_id).await?.drop_on.is_some());
+            // The dropped hidden table cannot be restored by its internal name.
+            let undrop = mt
+                .undrop_table(UndropTableReq {
+                    name_ident: TableNameIdent::new(
+                        &tenant,
+                        db_name,
+                        secondary_index_table_name(table_id, &secondary.version),
+                    ),
+                })
+                .await;
+            assert!(undrop.is_err());
+            assert!(index_table(hidden_id).await?.drop_on.is_some());
+            let res = mt
+                .list_marked_deleted_table_indexes(&tenant, Some(table_id))
+                .await?;
+            assert_eq!(res.table_indexes.len(), 0);
+
+            // Replacing the NGRAM index marks its data with its own type, and a new
+            // SECONDARY index gets a new hidden table.
+            mt.create_table_index(create(
+                CreateOption::CreateOrReplace,
+                TableIndexType::Secondary,
+            ))
+            .await?;
+            let recreated_id = base_index().await?.index_table_id().unwrap();
+            assert_ne!(recreated_id, hidden_id);
+            let res = mt
+                .list_marked_deleted_table_indexes(&tenant, Some(table_id))
+                .await?;
+            let marked = &res.table_indexes[&table_id];
+            assert_eq!(marked.len(), 1);
+            assert_eq!(marked[0].1, ngram.version);
+            assert!(matches!(
+                marked[0].2.index_type,
+                MarkedDeletedIndexType::NGRAM
+            ));
+            mt.remove_marked_deleted_table_indexes(&tenant, table_id, &[(
+                index_name_4.clone(),
+                ngram.version,
+            )])
+            .await?;
+
+            // Only the live hidden table follows a cross-database rename.
+            let mut target = DbTableHarness::new(mt, tenant_name, "db2", "moved", "");
+            target.create_db().await?;
+            mt.rename_table(RenameTableReq {
+                if_exists: false,
+                name_ident: TableNameIdent::new(&tenant, db_name, tbl_name),
+                new_db_name: target.db_name(),
+                new_table_name: target.tbl_name(),
+            })
+            .await?;
+            let moved: DBIdTableName = get_kv_data(mt, &TableIdToName {
+                table_id: recreated_id,
+            })
+            .await?;
+            assert_eq!(moved.db_id, *target.db_id());
+            let history: TableIdList = get_kv_data(mt, &TableIdHistoryIdent {
+                database_id: moved.db_id,
+                table_name: moved.table_name,
+            })
+            .await?;
+            assert_eq!(history.id_list, vec![recreated_id]);
+            let older: DBIdTableName = get_kv_data(mt, &TableIdToName {
+                table_id: hidden_id,
+            })
+            .await?;
+            assert_eq!(older.db_id, *util.db_id());
+
+            mt.drop_table_index(DropTableIndexReq {
+                index_type: TableIndexType::Secondary,
+                tenant: tenant.clone(),
+                if_exists: false,
+                table_id,
+                name: index_name_4.clone(),
+            })
+            .await?;
+            let seqv = mt.get_table_by_id(table_id).await?.unwrap();
+            assert!(!seqv.data.indexes.contains_key(&index_name_4));
+            assert!(index_table(recreated_id).await?.drop_on.is_some());
+            let res = mt
+                .list_marked_deleted_table_indexes(&tenant, Some(table_id))
+                .await?;
+            assert_eq!(res.table_indexes.len(), 0);
         }
 
         Ok(())
@@ -9631,6 +9820,7 @@ impl SchemaApiTestSuite {
         info!("--- create and drop an inverted index and an aggregating index in each tenant");
         for (tenant, table_id) in [(&tenant1, table_id_1), (&tenant2, table_id_2)] {
             mt.create_table_index(CreateTableIndexReq {
+                index_table: None,
                 create_option: CreateOption::Create,
                 index_type: TableIndexType::Inverted,
                 tenant: tenant.clone(),
@@ -9952,6 +10142,7 @@ impl SchemaApiTestSuite {
         util_tbl.create_db().await?;
         let (table_id_1, _) = util_tbl.create_table().await?;
         mt.create_table_index(CreateTableIndexReq {
+            index_table: None,
             create_option: CreateOption::Create,
             index_type: TableIndexType::Inverted,
             tenant: tenant_tbl.clone(),
@@ -10056,6 +10247,7 @@ impl SchemaApiTestSuite {
         util_db.create_db().await?;
         let (table_id_2, _) = util_db.create_table().await?;
         mt.create_table_index(CreateTableIndexReq {
+            index_table: None,
             create_option: CreateOption::Create,
             index_type: TableIndexType::Vector,
             tenant: tenant_db.clone(),
@@ -10104,6 +10296,7 @@ impl SchemaApiTestSuite {
         util_sibling.create_db().await?;
         let (sibling_table_id, _) = util_sibling.create_table().await?;
         mt.create_table_index(CreateTableIndexReq {
+            index_table: None,
             create_option: CreateOption::Create,
             index_type: TableIndexType::Spatial,
             tenant: tenant_sibling.clone(),

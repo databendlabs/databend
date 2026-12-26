@@ -84,9 +84,12 @@ use databend_common_storages_fuse::operations::NodeTightBlocks;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
 use databend_common_storages_fuse::operations::TransformTtlFilter;
+use databend_common_storages_fuse::operations::align_index_output_slices;
 use databend_common_storages_fuse::operations::route_key_to_bucket;
+use databend_common_storages_fuse::secondary_index::IndexRowFilter;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_io::ReadSettings;
+use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -529,6 +532,10 @@ pub struct ReclusterRangeSink {
     pub virtual_column_layout: Option<VirtualColumnLayout>,
     #[serde(default)]
     pub is_local: bool,
+    /// The directory of the planned snapshot of the hidden table of a SECONDARY index: only
+    /// the rows of the blocks it covers are rewritten (see `IndexRowFilter`).
+    #[serde(default)]
+    pub block_directory: Option<BlockDirectoryMeta>,
     pub ttl: Option<RemoteExpr<String>>,
 }
 
@@ -595,7 +602,10 @@ impl IPhysicalPlan for ReclusterRangeSink {
         };
 
         let mut index_merge: Option<Arc<ReclusterIndexMergeState>> = None;
+        let mut row_filter: Option<Arc<IndexRowFilter>> = None;
+        // Lineage gather never filters rows: the planner does not pick it for index tables.
         let deleted_rows = if self.use_lineage_gather
+            && self.block_directory.is_none()
             && stats_gen.vector_operator().is_none()
             && let Some(local_tight) = self.tight_blocks_by_node.get(node_idx)
             && let Some(key_fields) =
@@ -703,6 +713,7 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 .main_pipeline
                 .add_pipe(Pipe::create(num_workers, num_workers, items));
 
+            row_filter = shared.row_filter.clone();
             let num_ser =
                 recommended_serializers(shared.spill_limit, shared.bytes_per_block, num_workers);
             builder
@@ -725,7 +736,12 @@ impl IPhysicalPlan for ReclusterRangeSink {
             self.table_meta_timestamps,
             index_merge,
             deleted_rows,
-        )
+        )?;
+        // Every node reports its dropped rows, even if it serialized no block.
+        if let Some(row_filter) = row_filter {
+            row_filter.add_report(&mut builder.main_pipeline)?;
+        }
+        Ok(())
     }
 }
 
@@ -868,6 +884,9 @@ struct NodeReclusterState {
     salt: AtomicUsize,
     prefetch_ctx: Mutex<Option<TightPrefetchCtx>>,
     prefetch_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Drops the stale rows of a ready bucket, from Phase A and tight blocks alike, before
+    /// it is sorted and cut into output blocks.
+    row_filter: Option<Arc<IndexRowFilter>>,
 }
 
 impl Drop for NodeReclusterState {
@@ -955,6 +974,7 @@ impl NodeReclusterState {
             tight_blocks,
         });
         let conc = (num_workers / 2).clamp(2, 8);
+        let row_filter = IndexRowFilter::try_create(table, sink.block_directory.as_ref())?;
         Ok(Arc::new(Self {
             cluster_stats_gen,
             ttl_filter,
@@ -1000,6 +1020,7 @@ impl NodeReclusterState {
             salt: AtomicUsize::new(0),
             prefetch_ctx: Mutex::new(prefetch_ctx),
             prefetch_handle: Mutex::new(None),
+            row_filter,
         }))
     }
 
@@ -1921,13 +1942,30 @@ impl Processor for ReclusterStreamingBucketProcessor {
                         &self.converter,
                         self.shared.max_bucket_bytes,
                     )?;
-                    let slices = compute_balanced_output_slices(
+                    let mut slices = compute_balanced_output_slices(
                         rows,
                         bytes,
                         self.shared.rows_per_block,
                         self.shared.min_rows_per_block,
                         self.shared.bytes_per_block,
                     );
+                    if self.shared.row_filter.is_some() {
+                        let key = self.shared.cluster_stats_gen.stats_keys()[0].offset;
+                        align_index_output_slices(
+                            &mut slices,
+                            self.shared.rows_per_block / 20,
+                            |a, b| {
+                                let (ab, ar) = order[a];
+                                let (bb, br) = order[b];
+                                inputs.blocks[ab as usize]
+                                    .get_by_offset(key)
+                                    .index(ar as usize)
+                                    == inputs.blocks[bb as usize]
+                                        .get_by_offset(key)
+                                        .index(br as usize)
+                            },
+                        );
+                    }
                     if slices.is_empty() {
                         drop(permit);
                         self.shared
@@ -1983,7 +2021,21 @@ impl Processor for ReclusterStreamingBucketProcessor {
                 match self.shared.ready_rx.try_recv() {
                     Ok(bucket_res) => {
                         let id = bucket_res?;
-                        let inputs = std::mem::take(&mut *self.shared.buckets[id].lock().unwrap());
+                        let mut inputs =
+                            std::mem::take(&mut *self.shared.buckets[id].lock().unwrap());
+                        if let Some(row_filter) = &self.shared.row_filter {
+                            let blocks = std::mem::take(&mut inputs.blocks);
+                            match row_filter.filter_blocks(blocks).await {
+                                Ok(blocks) => inputs.blocks = blocks,
+                                Err(err) => {
+                                    drop(permit);
+                                    self.shared
+                                        .finish_bucket(inputs.phase_a_bytes, inputs.tight_bytes);
+                                    self.shared.shutdown();
+                                    return Err(err);
+                                }
+                            }
+                        }
                         self.state = WorkerState::PhaseBSort(inputs, permit);
                         return Ok(());
                     }

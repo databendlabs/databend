@@ -857,6 +857,56 @@ pub fn route_key_to_bucket(split_keys: &[Vec<u8>], key: &[u8], salt: usize) -> u
     }
 }
 
+/// Move balanced output cuts off equal-key runs when there is a nearby legal cut.
+/// Keep the original cut for very hot keys: a key can exceed a whole block, so
+/// never enlarge a block without bound merely to avoid overlap.
+pub fn align_index_output_slices(
+    slices: &mut [(usize, usize)],
+    max_shift: usize,
+    same_key: impl Fn(usize, usize) -> bool,
+) {
+    for i in 1..slices.len() {
+        let cut = slices[i].0;
+        if !same_key(cut - 1, cut) {
+            continue;
+        }
+        let lower = cut.saturating_sub(max_shift).max(slices[i - 1].0 + 1);
+        let upper = cut.saturating_add(max_shift).min(slices[i].1 - 1);
+        let left = (!same_key(lower - 1, cut)).then(|| {
+            let (mut lo, mut hi) = (lower, cut);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if same_key(mid, cut) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            lo
+        });
+        let right = (!same_key(upper, cut)).then(|| {
+            let (mut lo, mut hi) = (cut + 1, upper);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if same_key(mid, cut) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        });
+        if let Some(aligned) = left
+            .into_iter()
+            .chain(right)
+            .min_by_key(|&i| i.abs_diff(cut))
+        {
+            slices[i - 1].1 = aligned;
+            slices[i].0 = aligned;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RangeWaveBudgets {
     in_mem_wave: usize,
@@ -1509,7 +1559,10 @@ impl FuseTable {
                         .any(|id| blocks[i].meta.column_meta(id).is_none())
                 })
         };
+        // The narrow hidden table of a SECONDARY index gains nothing from gathering by lineage,
+        // and its rewritten rows must pass `IndexRowFilter`, which only the sort path applies.
         let table_supports_lineage = !carry.lineage_disabled
+            && !self.table_info.meta.is_secondary_index_table()
             && matches!(self.get_storage_format(), crate::FuseStorageFormat::Parquet)
             && !self.change_tracking_enabled()
             && !is_materialized_view_engine(self.engine())
@@ -2049,9 +2102,19 @@ impl FuseTable {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::BlockThresholds;
+    use databend_common_expression::ColumnRef;
+    use databend_common_expression::Constant;
+    use databend_common_expression::Expr;
     use databend_common_expression::FromData;
+    use databend_common_expression::FunctionContext;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchema;
     use databend_common_expression::types::Int64Type;
     use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::StringType;
+    use databend_common_functions::local_fn;
+    use databend_storages_common_table_meta::meta::ClusterKeyInfo;
     use databend_storages_common_table_meta::meta::ClusterStatistics;
     use databend_storages_common_table_meta::meta::CompactSegmentInfo;
     use databend_storages_common_table_meta::meta::MetaCompression;
@@ -2060,6 +2123,10 @@ mod tests {
 
     use super::*;
     use crate::operations::common::BlockMetaIndex;
+    use crate::statistics::ClusterStatsGenerator;
+    use crate::statistics::ClusterStatsKey;
+    use crate::statistics::ClusterStatsLayout;
+    use crate::statistics::gen_columns_statistics;
 
     fn make_blk(
         seg_idx: usize,
@@ -2104,6 +2171,106 @@ mod tests {
                 ReclusterBlockStats::Original
             },
         }
+    }
+
+    #[test]
+    fn test_index_output_cuts_do_not_split_repeated_string_keys() -> Result<()> {
+        let func_ctx = FunctionContext::default();
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "index_key",
+            TableDataType::String,
+        )]));
+        let substr = local_fn!("substr").call(vec![
+            Expr::ColumnRef(ColumnRef {
+                span: None,
+                id: 0,
+                display_name: "index_key".to_string(),
+                data_type: DataType::String,
+            }),
+            Constant {
+                span: None,
+                scalar: Scalar::from(1_i64),
+                data_type: DataType::Number(NumberDataType::Int64),
+            }
+            .into(),
+            Constant {
+                span: None,
+                scalar: Scalar::from(32_u64),
+                data_type: DataType::Number(NumberDataType::UInt64),
+            }
+            .into(),
+        ])?;
+        let generator = ClusterStatsGenerator::new(
+            1,
+            vec![ClusterStatsKey {
+                offset: 1,
+                source_column_id: None,
+            }],
+            1,
+            1,
+            BlockThresholds::default(),
+            vec![],
+            ClusterStatsLayout::Linear,
+            vec![],
+            func_ctx.clone(),
+        );
+        for width in [16, 32] {
+            // A sorted index has distinct (key, block ID) rows, not distinct keys.
+            let keys: Vec<_> = (0..10_000).map(|i| format!("{:0width$}", i / 7)).collect();
+            let mut block = DataBlock::new_from_columns(vec![StringType::from_data(
+                keys.iter().map(String::as_str),
+            )]);
+            let cluster_key = Evaluator::new(&block, &func_ctx, &BUILTIN_FUNCTIONS).run(&substr)?;
+            block.add_entry(BlockEntry::new(cluster_key, || {
+                (DataType::String, keys.len())
+            }));
+            let mut slices: Vec<_> = (0..100).map(|i| (i * 100, (i + 1) * 100)).collect();
+            let depth = |slices: &[(usize, usize)]| -> Result<_> {
+                let mut events = Vec::new();
+                for &(s, e) in slices {
+                    let state = generator.gen_stats_for_append(block.slice(s..e))?;
+                    let stats = state.cluster_stats.unwrap();
+                    let col_stats = gen_columns_statistics(
+                        &state.data_block,
+                        None,
+                        &schema,
+                        &BTreeMap::from([(0, 32)]),
+                        state.column_min_max,
+                    )?;
+                    assert_eq!(col_stats[&0].min(), &stats.min()[0]);
+                    assert_eq!(col_stats[&0].max(), &stats.max()[0]);
+                    events.push((stats.min()[0].clone(), 0));
+                    events.push((stats.max()[0].clone(), 1));
+                }
+                events.sort_unstable();
+                let mut live = 0;
+                let mut max = 0;
+                let mut sum = 0;
+                for (_, kind) in events {
+                    if kind == 0 {
+                        live += 1;
+                        max = max.max(live);
+                        sum += live;
+                    } else {
+                        live -= 1;
+                    }
+                }
+                Ok((max, sum as f64 / slices.len() as f64))
+            };
+            assert!(depth(&slices)?.1 > 1.8);
+            align_index_output_slices(&mut slices, 10, |a, b| {
+                block.get_by_offset(1).index(a) == block.get_by_offset(1).index(b)
+            });
+            assert_eq!(depth(&slices)?, (1, 1.0));
+            assert_eq!(slices.first().unwrap().0, 0);
+            assert_eq!(slices.last().unwrap().1, keys.len());
+            assert!(slices.windows(2).all(|w| w[0].1 == w[1].0));
+            assert!(slices.iter().all(|&(s, e)| (80..=120).contains(&(e - s))));
+        }
+        let mut hot = [(0, 100), (100, 200)];
+        align_index_output_slices(&mut hot, 10, |_, _| true);
+        assert_eq!(hot, [(0, 100), (100, 200)]);
+        Ok(())
     }
 
     #[test]
@@ -2727,5 +2894,295 @@ mod tests {
         assert!(
             lineage_peak_mem(&capped_rows, &dense_refs, dense_costs, 4, 512 << 20) <= (7 << 30)
         );
+    }
+
+    /// Rows, uncompressed and Parquet bytes of a block of the hidden table of a SECONDARY
+    /// index on 2B rows: `(index_key, block_id)` compresses about 25 times.
+    const INDEX_BLOCK_ROWS: u64 = 260_000;
+    const INDEX_BLOCK_BYTES: u64 = 15 << 20;
+    const INDEX_BLOCK_FILE: u64 = 600 << 10;
+
+    fn index_blk(
+        seg: usize,
+        idx: usize,
+        mn: i64,
+        mx: i64,
+        rows: u64,
+        level: i32,
+    ) -> ReclusterBlock {
+        let mut blk = make_blk(seg, idx, mn, mx, 0, level, false);
+        let meta = Arc::make_mut(&mut blk.meta);
+        meta.row_count = rows;
+        meta.block_size = rows * INDEX_BLOCK_BYTES / INDEX_BLOCK_ROWS;
+        meta.file_size = rows * INDEX_BLOCK_FILE / INDEX_BLOCK_ROWS;
+        blk
+    }
+
+    /// `runs` sorted runs of `per_run` blocks, each over the whole key range, in 6 segments,
+    /// as `REFRESH INDEX` writes them.
+    fn sorted_runs(runs: usize, per_run: usize) -> Vec<ReclusterBlock> {
+        let width = 1_000_000i64;
+        let total = runs * per_run;
+        (0..total)
+            .map(|i| {
+                let (run, pos) = (i / per_run, (i % per_run) as i64);
+                let start = pos * width + (run as i64 * width) / runs as i64;
+                index_blk(
+                    i * 6 / total,
+                    i,
+                    start,
+                    start + width - 1,
+                    INDEX_BLOCK_ROWS,
+                    0,
+                )
+            })
+            .collect()
+    }
+
+    /// The blocks a wave writes from `selected`: cut where the rows of the inputs, each spread
+    /// evenly over its key range, add up to a full block.
+    fn wave_output(selected: &[&ReclusterBlock], level: i32, seg: usize) -> Vec<ReclusterBlock> {
+        let bound = |b: &ReclusterBlock, max: bool| {
+            let s = b.stats();
+            let v = if max { s.max() } else { s.min() };
+            v[0].as_ref().into_number().unwrap().into_int64().unwrap()
+        };
+        let mut events = Vec::new();
+        for b in selected {
+            let (mn, mx) = (bound(b, false), bound(b, true));
+            let density = b.meta.row_count as f64 / (mx - mn + 1) as f64;
+            events.push((mn, density));
+            events.push((mx + 1, -density));
+        }
+        events.sort_by_key(|e| e.0);
+        let (mut out, mut density, mut acc, mut start) = (Vec::new(), 0.0f64, 0.0f64, events[0].0);
+        let emit = |out: &mut Vec<ReclusterBlock>, mn: i64, mx: i64, rows: f64| {
+            let n = out.len();
+            out.push(index_blk(seg, n, mn, mx, rows.round() as u64, level));
+        };
+        for pair in events.windows(2) {
+            density += pair[0].1;
+            let (mut at, end) = (pair[0].0, pair[1].0);
+            while density > 0.0 && at < end {
+                let need = INDEX_BLOCK_ROWS as f64 - acc;
+                let cut = at + (need / density).ceil() as i64;
+                if cut > end {
+                    acc += (end - at) as f64 * density;
+                    break;
+                }
+                emit(&mut out, start, cut - 1, INDEX_BLOCK_ROWS as f64);
+                (at, start, acc) = (cut, cut, 0.0);
+            }
+        }
+        if acc >= 1.0 {
+            emit(&mut out, start, events.last().unwrap().0 - 1, acc);
+        }
+        out
+    }
+
+    struct PlannedWave {
+        blocks: usize,
+        tight: usize,
+        bytes: usize,
+        est_comp: usize,
+        buckets_per_node: usize,
+    }
+
+    /// One wave of the sort path of `plan_distributed_range_recluster` over one window: the
+    /// path of the hidden table of a SECONDARY index, which never gathers by lineage.
+    fn plan_index_wave(
+        blocks: &mut Vec<ReclusterBlock>,
+        props: &ReclusterProperties,
+        nodes: usize,
+        max_threads: usize,
+        budgets: RangeWaveBudgets,
+        wave: usize,
+    ) -> Option<PlannedWave> {
+        let key_types = vec![DataType::Number(NumberDataType::Int64)];
+        let refs: Vec<&ReclusterBlock> = blocks.iter().collect();
+        let mut groups = BTreeMap::new();
+        for (i, b) in refs.iter().enumerate() {
+            groups
+                .entry((
+                    ReclusterGroup::assign(b.stats().level, props.mode),
+                    ScalarSlice(&[][..]),
+                ))
+                .or_insert_with(Vec::new)
+                .push(i);
+        }
+        let min_blocks = (nodes * 4).max(8);
+        let (group, _, idxs, peak) = pick_best_wave_group(
+            props,
+            groups,
+            &refs,
+            nodes,
+            budgets,
+            |_| min_blocks,
+            |_| false,
+        )?;
+        let comp = restrict_to_hotspot_component(&idxs, peak.as_ref(), &refs, &key_types).unwrap();
+        let est = estimate_candidates_phase_a_comp(&comp, &refs, nodes);
+        let sel =
+            select_wave_block_indices(&comp, &est, &refs, budgets, MAX_SEGMENT_LOCATIONS_PER_CLAIM);
+        if sel.len() < min_blocks
+            || peak
+                .as_ref()
+                .is_some_and(|pc| sel.iter().filter(|i| pc.contains(i)).count() < 2)
+        {
+            return None;
+        }
+        let bytes: usize = sel.iter().map(|&i| refs[i].meta.block_size as usize).sum();
+        let rows: usize = sel.iter().map(|&i| refs[i].meta.row_count as usize).sum();
+        let target_bucket_bytes = (budgets.in_mem_single / nodes / max_threads)
+            .saturating_mul(2)
+            .clamp(TARGET_BUCKET_UNCOMP_BYTES, MAX_TARGET_BUCKET_UNCOMP_BYTES);
+        let bpn = choose_buckets_per_node(
+            nodes,
+            max_threads,
+            bytes,
+            rows.div_ceil(INDEX_BLOCK_ROWS as usize),
+            target_bucket_bytes,
+        );
+        let conv = VariableRowConverter::new(build_key_desc(&key_types).unwrap()).unwrap();
+        let sample_keys: Vec<i64> = sel
+            .iter()
+            .flat_map(|&i| {
+                let s = refs[i].stats();
+                let v = |x: &[Scalar]| x[0].as_ref().into_number().unwrap().into_int64().unwrap();
+                let (mn, mx) = (v(s.min()), v(s.max()));
+                (0..8).map(move |k| mn + (mx - mn) * k / 8)
+            })
+            .collect();
+        let enc = conv
+            .convert(&DataBlock::new_from_columns(vec![Int64Type::from_data(
+                sample_keys,
+            )]))
+            .unwrap();
+        let mut samples: Vec<Vec<u8>> = (0..enc.len()).map(|i| enc.row(i).to_vec()).collect();
+        let splits = compute_split_keys(&mut samples, nodes * bpn);
+        let (_, tight) =
+            classify_wave_blocks(&sel, &refs, &key_types, &splits, nodes, bpn, true).unwrap();
+        let level = match group {
+            Some(g) => g.base_level(&sel, &refs),
+            None => cross_level_base_level(&sel, &refs),
+        };
+        let planned = PlannedWave {
+            blocks: sel.len(),
+            tight: tight.iter().map(Vec::len).sum(),
+            bytes,
+            est_comp: sel
+                .iter()
+                .map(|i| est[comp.iter().position(|c| c == i).unwrap()])
+                .sum(),
+            buckets_per_node: bpn,
+        };
+        let output = wave_output(
+            &sel.iter().map(|&i| refs[i]).collect::<Vec<_>>(),
+            level + 1,
+            100 + wave,
+        );
+        let sel: HashSet<usize> = sel.into_iter().collect();
+        let mut kept: Vec<_> = std::mem::take(blocks)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !sel.contains(i))
+            .map(|(_, b)| b)
+            .collect();
+        kept.extend(output);
+        *blocks = kept;
+        Some(planned)
+    }
+
+    /// Runs `RECLUSTER FINAL` waves over `blocks` until none is planned: the waves and the
+    /// final overlap depth.
+    fn recluster_final(
+        mut blocks: Vec<ReclusterBlock>,
+        nodes: usize,
+        max_threads: usize,
+        budgets: RangeWaveBudgets,
+    ) -> (Vec<PlannedWave>, usize, usize) {
+        let schema = Arc::new(TableSchema::new(vec![
+            TableField::new("index_key", TableDataType::Number(NumberDataType::Int64)),
+            TableField::new("block_id", TableDataType::Binary),
+        ]));
+        let key = Expr::ColumnRef(ColumnRef {
+            span: None,
+            data_type: DataType::Number(NumberDataType::Int64),
+            id: 0,
+            display_name: "index_key".to_string(),
+        });
+        let (props, _) = ReclusterProperties::for_test(
+            &schema,
+            vec![key],
+            ReclusterMode::Aggressive,
+            2.0,
+            BlockThresholds::default(),
+            ClusterKeyInfo::new((0, "(index_key)".to_string()), ClusterType::Linear),
+            0,
+            1 << 30,
+            None,
+        );
+        let mut waves = Vec::new();
+        while let Some(wave) = plan_index_wave(
+            &mut blocks,
+            &props,
+            nodes,
+            max_threads,
+            budgets,
+            waves.len(),
+        ) {
+            waves.push(wave);
+            assert!(waves.len() <= 64, "RECLUSTER FINAL does not converge");
+        }
+        let refs: Vec<&ReclusterBlock> = blocks.iter().collect();
+        let all: Vec<usize> = (0..refs.len()).collect();
+        (waves, max_overlap_depth(&all, &refs), blocks.len())
+    }
+
+    /// The sorted runs `REFRESH INDEX` writes into the hidden table of a SECONDARY index on 2B
+    /// rows (6,610-6,930 blocks of ~15 MiB, ~100 GiB) fit one range wave on 2 nodes: almost
+    /// every block is read by the node that owns its key range, and the table ends at depth 1.
+    /// With a budget too small for one wave, the waves sweep the key range and still converge.
+    #[test]
+    fn test_sorted_index_runs_converge_in_range_waves() {
+        let (nodes, max_threads) = (2, 16);
+        // 24 GiB of memory, 3 GiB in use, the default sort spill ratio and query memory limit.
+        let budgets = range_wave_budgets(
+            nodes,
+            max_threads,
+            1 << 30,
+            24 << 30,
+            3 << 30,
+            60,
+            12 << 30,
+            true,
+            true,
+        );
+        for (runs, per_run) in [(10, 661), (15, 462)] {
+            let input = sorted_runs(runs, per_run);
+            let refs: Vec<&ReclusterBlock> = input.iter().collect();
+            let all: Vec<usize> = (0..refs.len()).collect();
+            assert_eq!(max_overlap_depth(&all, &refs), runs);
+            let (waves, depth, count) = recluster_final(input, nodes, max_threads, budgets);
+            assert_eq!(waves.len(), 1, "{runs} runs");
+            let wave = &waves[0];
+            assert_eq!(wave.blocks, runs * per_run);
+            assert!(wave.bytes > 90 << 30 && wave.est_comp < 2 << 30);
+            // Buckets of under 1 GiB, read without a shuffle.
+            assert!((32..=128).contains(&wave.buckets_per_node));
+            assert!(wave.tight * 100 >= wave.blocks * 99, "{runs} runs");
+            assert_eq!(depth, 1, "{runs} runs");
+            assert!(count <= runs * per_run + 1);
+        }
+
+        // 4 GiB of memory per node: the waves sweep the key range from its start.
+        let small = range_wave_budgets(nodes, 8, 256 << 20, 4 << 30, 0, 60, 2 << 30, true, true);
+        let (waves, depth, _) = recluster_final(sorted_runs(15, 462), nodes, 8, small);
+        assert!(
+            waves.len() > 1 && waves.len() <= 12,
+            "{} waves",
+            waves.len()
+        );
+        assert!(depth <= 2, "depth {depth} after {} waves", waves.len());
     }
 }

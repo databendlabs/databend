@@ -76,6 +76,7 @@ pub use recluster::ReclusterTaskBudget;
 pub use recluster::SelectedReclusterSegment;
 pub use recluster::VectorFinalPlan;
 pub use recluster::VectorReclusterBlock;
+pub use recluster::align_index_output_slices;
 pub use recluster::compute_split_keys;
 pub use recluster::route_key_to_bucket;
 pub use recluster::vector_final_plan;

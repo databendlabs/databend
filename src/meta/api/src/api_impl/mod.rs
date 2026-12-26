@@ -39,6 +39,7 @@ pub(crate) mod errors;
 pub(crate) mod row_access_policy_api;
 pub(crate) mod row_access_policy_api_impl;
 pub(crate) mod schema_api;
+pub(crate) mod secondary_index_util;
 pub(crate) mod sequence_api;
 pub(crate) mod sequence_api_impl;
 pub(crate) mod sequence_nextval_impl;

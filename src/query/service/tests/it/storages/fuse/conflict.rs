@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::vec;
 
 use databend_common_expression::TableSchema;
+use databend_common_meta_app::schema::OPT_KEY_SECONDARY_INDEX_OF;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_storages_fuse::operations::ConflictResolveContext;
@@ -24,6 +25,7 @@ use databend_common_storages_fuse::operations::MutationGenerator;
 use databend_common_storages_fuse::operations::SnapshotChanges;
 use databend_common_storages_fuse::operations::SnapshotGenerator;
 use databend_query::test_kits::TestFixture;
+use databend_storages_common_table_meta::meta::BlockDirectoryMeta;
 use databend_storages_common_table_meta::meta::Statistics;
 
 use crate::storages::fuse::utils::new_empty_snapshot;
@@ -55,6 +57,7 @@ fn test_unresolvable_delete_conflict() {
         removed_segment_indexes: vec![1],
         removed_statistics: Statistics::default(),
         merged_statistics: Statistics::default(),
+        filtered_rows: 0,
     });
 
     let mut generator = MutationGenerator::new(Some(Arc::new(base_snapshot)), MutationKind::Delete);
@@ -193,6 +196,7 @@ fn test_resolvable_delete_conflict() {
         removed_segment_indexes: vec![1],
         removed_statistics,
         merged_statistics,
+        filtered_rows: 0,
     });
 
     let mut generator = MutationGenerator::new(Some(Arc::new(base_snapshot)), MutationKind::Delete);
@@ -358,6 +362,7 @@ fn test_resolvable_replace_conflict() {
         removed_segment_indexes: vec![1],
         removed_statistics,
         merged_statistics,
+        filtered_rows: 0,
     });
 
     let mut generator =
@@ -403,4 +408,70 @@ fn test_resolvable_replace_conflict() {
         additional_stats_meta: None,
     };
     assert_eq!(actual, expected);
+}
+
+/// A concurrent refresh can update just the directory or append a new segment too.
+/// The rewrite of X and Y must keep both changes and remove exactly two stale rows.
+#[test]
+fn test_index_table_compaction_rebases_on_refresh() {
+    let directory = |name: &str| BlockDirectoryMeta {
+        segments_location: (format!("{name}_segments"), BlockDirectoryMeta::VERSION),
+        blocks_location: (format!("{name}_blocks"), BlockDirectoryMeta::VERSION),
+        blocks_footer_offset: 0,
+    };
+    let rows = |row_count| Statistics {
+        row_count,
+        ..Default::default()
+    };
+    let segment = |name: &str| (name.to_string(), 1);
+    let mut base_snapshot = new_empty_snapshot(TableSchema::default());
+    base_snapshot.segments = vec![segment("x"), segment("y"), segment("z")];
+    base_snapshot.summary = rows(8);
+    base_snapshot.block_directory = Some(directory("old"));
+    let ctx = ConflictResolveContext::ModifiedSegmentExistsInLatest(SnapshotChanges {
+        appended_segments: vec![],
+        replaced_segments: HashMap::from([(0, segment("xy"))]),
+        removed_segment_indexes: vec![1],
+        removed_statistics: rows(7),
+        merged_statistics: rows(5),
+        filtered_rows: 2,
+    });
+    let mut generator =
+        MutationGenerator::new(Some(Arc::new(base_snapshot.clone())), MutationKind::Compact);
+    generator.set_conflict_resolve_context(ctx);
+
+    let mut table_info = TableInfo::default();
+    table_info
+        .meta
+        .options
+        .insert(OPT_KEY_SECONDARY_INDEX_OF.to_string(), "42".to_string());
+    generator.validate_commit(&table_info).unwrap();
+    for append in [false, true] {
+        let mut latest = new_empty_snapshot(TableSchema::default());
+        latest.segments = base_snapshot.segments.clone();
+        latest.block_directory = Some(directory("new"));
+        let mut expected = vec![segment("xy"), segment("z")];
+        if append {
+            latest.segments.insert(0, segment("f"));
+            expected.insert(0, segment("f"));
+        }
+        let latest_rows = if append { 9 } else { 8 };
+        latest.summary = rows(latest_rows);
+        let snapshot = generator
+            .do_generate_new_snapshot(
+                &table_info,
+                None,
+                &Some(Arc::new(latest)),
+                TestFixture::default_table_meta_timestamps(),
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(snapshot.segments, expected);
+        assert_eq!(snapshot.summary.row_count, latest_rows - 2);
+        assert_eq!(snapshot.block_directory, Some(directory("new")));
+    }
+
+    // DROP INDEX dropped the hidden table meanwhile.
+    table_info.meta.drop_on = Some(chrono::Utc::now());
+    assert!(generator.validate_commit(&table_info).is_err());
 }
