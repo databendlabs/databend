@@ -208,35 +208,28 @@ impl FuseTable {
         format_version: u64,
         s3_storage_class: S3StorageClass,
     ) -> Result<Arc<FuseTable>> {
+        let location = self
+            .meta_location_generator()
+            .gen_snapshot_location(&snapshot.snapshot_id, format_version)?;
         self.load_snapshot_table(
             snapshot,
-            format_version,
+            location,
             s3_storage_class,
             SnapshotSchema::Historical,
         )
+        .map(Into::into)
     }
 
     pub(super) fn load_snapshot_table(
         &self,
         snapshot: &TableSnapshot,
-        format_version: u64,
+        location: String,
         s3_storage_class: S3StorageClass,
         schema: SnapshotSchema,
-    ) -> Result<Arc<FuseTable>> {
+    ) -> Result<Box<FuseTable>> {
         // The `seq` of ident that we cloned here is JUST a place holder
         // we should NOT use it other than a pure place holder.
         let mut table_info = self.table_info.clone();
-
-        // There are more to be kept in snapshot, like engine_options, ordering keys...
-        // or we could just keep a clone of TableMeta in the snapshot.
-        //
-        // currently, here are what we can recovery from the snapshot:
-
-        // 1. the table schema
-        // 2. the table option `snapshot_location`
-        let loc = self
-            .meta_location_generator
-            .gen_snapshot_location(&snapshot.snapshot_id, format_version)?;
 
         if matches!(schema, SnapshotSchema::Historical)
             && self.apply_snapshot_metadata_to_meta(&mut table_info.meta, snapshot)?
@@ -252,11 +245,9 @@ impl FuseTable {
         table_info
             .meta
             .options
-            .insert(OPT_KEY_SNAPSHOT_LOCATION.to_owned(), loc);
+            .insert(OPT_KEY_SNAPSHOT_LOCATION.to_owned(), location);
 
-        // let's instantiate it
-        let table = FuseTable::create_without_refresh_table_info(table_info, s3_storage_class)?;
-        Ok(table.into())
+        FuseTable::create_without_refresh_table_info(table_info, s3_storage_class)
     }
 
     #[async_backtrace::framed]
