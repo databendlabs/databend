@@ -32,6 +32,7 @@ use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::BloomIndexMeta;
 use databend_storages_common_index::SpatialIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::SpatialStatistics;
 use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::stream::iter;
@@ -131,8 +132,12 @@ pub(crate) fn needs_spatial_refresh(
     spatial: Option<&SpatialIndexMeta>,
 ) -> bool {
     let stats = block.spatial_stats.as_ref();
-    let is_proven_unindexable =
-        |id: &ColumnId| stats.and_then(|s| s.get(id)).is_some_and(|st| !st.is_valid);
+    let is_proven_unindexable = |id: &ColumnId| {
+        block.row_count == 0
+            || stats
+                .and_then(|s| s.get(id))
+                .is_some_and(|st| *st == SpatialStatistics::default())
+    };
     if !index.column_ids.is_empty() && index.column_ids.iter().all(is_proven_unindexable) {
         return false;
     }
@@ -143,7 +148,7 @@ pub(crate) fn needs_spatial_refresh(
         || !index.column_ids.iter().all(|id| {
             is_proven_unindexable(id)
                 || (meta.columns.iter().any(|(name, _)| name == &id.to_string())
-                    && stats.and_then(|s| s.get(id)).is_some_and(|st| st.is_valid))
+                    && stats.is_some_and(|stats| stats.contains_key(id)))
         })
 }
 
