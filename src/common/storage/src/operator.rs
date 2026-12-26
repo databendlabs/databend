@@ -46,6 +46,7 @@ use databend_common_meta_app::storage::StorageWebhdfsConfig;
 use databend_common_meta_app::storage::set_s3_storage_class;
 use log::warn;
 use opendal::Builder;
+use opendal::Configurator;
 use opendal::Operator;
 use opendal::layers::AsyncBacktraceLayer;
 use opendal::layers::FastraceLayer;
@@ -966,11 +967,13 @@ pub struct IcebergFileIO {
     /// `storage.allow_insecure`; without it, the node's default credentials
     /// are only loaded for official endpoints.
     allow_insecure: bool,
+    /// A loader that refreshes catalog-vended GCS tokens, set by the Iceberg table.
+    gcs_token_loader: Option<Arc<iceberg::io::CustomGcsTokenLoader>>,
 }
 
 impl IcebergFileIO {
     pub fn new(file_io: iceberg::io::FileIO, table_location: &str) -> Self {
-        let (scheme, props, _extensions) = file_io.into_builder().into_parts();
+        let (scheme, props, extensions) = file_io.into_builder().into_parts();
         let table_host = url::Url::parse(table_location)
             .ok()
             .and_then(|url| url.host_str().map(str::to_string));
@@ -979,6 +982,7 @@ impl IcebergFileIO {
             props,
             table_host,
             allow_insecure: crate::StorageSecurityRegistry::allow_insecure(),
+            gcs_token_loader: extensions.get::<iceberg::io::CustomGcsTokenLoader>(),
         }
     }
 
@@ -1124,8 +1128,15 @@ impl IcebergFileIO {
         if let Some(credential) = credential {
             opendal_config.insert("credential".to_string(), credential.clone());
         }
+        // `gcs.oauth2.token` is the property Iceberg REST catalogs vend.
+        if let Some(token) = self
+            .props
+            .get(iceberg::io::GCS_TOKEN)
+            .or_else(|| self.props.get("gcs.token"))
+        {
+            opendal_config.insert("token".to_string(), token.clone());
+        }
         for (key, opendal_key) in [
-            ("gcs.token", "token"),
             ("gcs.service.path", "endpoint"),
             ("gcs.project-id", "project_id"),
         ] {
@@ -1182,9 +1193,22 @@ impl IcebergFileIO {
     }
 
     fn build_operator(&self, location: &str) -> Result<(Operator, usize)> {
-        let (opendal_scheme, opendal_config, relative_path_pos) = self.opendal_config(location)?;
-        let op = Operator::via_iter(opendal_scheme, opendal_config)
-            .map_err(|e| Error::other(e.to_string()))?;
+        let (opendal_scheme, mut opendal_config, relative_path_pos) =
+            self.opendal_config(location)?;
+        let op = match (&self.gcs_token_loader, opendal_scheme) {
+            (Some(loader), opendal::Scheme::Gcs) => {
+                // OpenDAL uses a static token before the loader, and the vended
+                // one expires: let the loader provide every token.
+                opendal_config.remove("token");
+                let builder = services::GcsConfig::from_iter(opendal_config)
+                    .map_err(|e| Error::other(e.to_string()))?
+                    .into_builder()
+                    .customized_token_loader(loader.as_ref().clone().into_opendal_loader());
+                Operator::new(builder).map(|builder| builder.finish())
+            }
+            _ => Operator::via_iter(opendal_scheme, opendal_config),
+        }
+        .map_err(|e| Error::other(e.to_string()))?;
 
         Ok((op, relative_path_pos))
     }
@@ -1396,6 +1420,7 @@ mod tests {
     use super::DataOperator;
     use super::DatabendRetryInterceptor;
     use super::IcebergFileIO;
+    use super::OperatorRegistry;
     use super::init_operator;
     use super::init_operator_observed;
     use crate::EndpointPolicyScope;
@@ -1447,6 +1472,7 @@ mod tests {
             ]),
             table_host: None,
             allow_insecure: false,
+            gcs_token_loader: None,
         };
 
         let res = file_io.build_operator("s3://bucket/path/to/file.parquet");
@@ -1520,6 +1546,7 @@ mod tests {
                 props: HashMap::new(),
                 table_host: Some("myaccount.dfs.core.windows.net".to_string()),
                 allow_insecure: false,
+                gcs_token_loader: None,
             };
             for location in [
                 "abfs://myfs@myaccount.dfs.core.windows.net/t/data/a.parquet",
@@ -1542,6 +1569,7 @@ mod tests {
             props: HashMap::from([("s3.region".to_string(), "us-east-1".to_string())]),
             table_host: None,
             allow_insecure: false,
+            gcs_token_loader: None,
         };
         let res = file_io.build_operator("s3a://bucket/t/data/a.parquet");
         assert!(res.is_ok(), "{:?}", res.err());
@@ -1557,6 +1585,7 @@ mod tests {
             ]),
             table_host: None,
             allow_insecure: false,
+            gcs_token_loader: None,
         };
         let (op, _) = file_io
             .build_operator("s3://bucket/t/data/a.parquet")
@@ -1579,6 +1608,7 @@ mod tests {
             ]),
             table_host: None,
             allow_insecure: false,
+            gcs_token_loader: None,
         };
         let mut config = HashMap::new();
         file_io.insert_opendal_props(&mut config).unwrap();
@@ -1604,6 +1634,7 @@ mod tests {
                 .collect(),
             table_host: None,
             allow_insecure: false,
+            gcs_token_loader: None,
         };
         let mut config = HashMap::new();
         file_io.insert_opendal_props(&mut config).unwrap();
@@ -1645,6 +1676,7 @@ mod tests {
                 .collect(),
             table_host: None,
             allow_insecure: false,
+            gcs_token_loader: None,
         };
         let (op, _) = file_io
             .build_operator("gs://bucket/t/data/a.parquet")
@@ -1720,6 +1752,7 @@ mod tests {
                 .host_str()
                 .map(str::to_string),
             allow_insecure,
+            gcs_token_loader: None,
         }
     }
 
@@ -1879,6 +1912,7 @@ mod tests {
             ]),
             table_host: None,
             allow_insecure: false,
+            gcs_token_loader: None,
         };
 
         let err = file_io
@@ -1898,6 +1932,7 @@ mod tests {
             props: HashMap::from([("s3.session-token".to_string(), "s3_token".to_string())]),
             table_host: None,
             allow_insecure: false,
+            gcs_token_loader: None,
         };
 
         let err = file_io
@@ -1907,6 +1942,66 @@ mod tests {
             err.to_string()
                 .contains("s3.session-token requires s3.access-key-id and s3.secret-access-key"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn iceberg_file_io_uses_vended_gcs_token() {
+        use iceberg::io::CustomGcsTokenLoader;
+        use iceberg::io::FileIOBuilder;
+        use iceberg::io::GCS_TOKEN;
+        use iceberg::io::GoogleToken;
+        use iceberg::io::GoogleTokenLoad;
+        use wiremock::Mock;
+        use wiremock::MockServer;
+        use wiremock::ResponseTemplate;
+        use wiremock::matchers::header;
+        use wiremock::matchers::method;
+
+        #[derive(Debug)]
+        struct RefreshedToken;
+
+        #[async_trait::async_trait]
+        impl GoogleTokenLoad for RefreshedToken {
+            async fn load(&self, _: reqwest::Client) -> anyhow::Result<Option<GoogleToken>> {
+                Ok(Some(GoogleToken::new("refreshed-test-token", 600, "")))
+            }
+        }
+
+        let gcs = MockServer::start().await;
+        for token in ["vended-test-token", "refreshed-test-token"] {
+            Mock::given(method("GET"))
+                .and(header("authorization", format!("Bearer {token}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string("data"))
+                .expect(if token == "vended-test-token" { 1 } else { 2 })
+                .mount(&gcs)
+                .await;
+        }
+        let builder = FileIOBuilder::new("gs")
+            .with_prop("gcs.service.path", gcs.uri())
+            .with_prop(GCS_TOKEN, "vended-test-token")
+            .with_prop("gcs.disable-vm-metadata", "true")
+            .with_prop("gcs.disable-config-load", "true");
+        let refreshed = builder
+            .clone()
+            .with_extension(CustomGcsTokenLoader::new(Arc::new(RefreshedToken)));
+        let location = "gs://test-bucket/file.parquet";
+        for builder in [builder, refreshed.clone()] {
+            let file_io = IcebergFileIO::new(builder.build().unwrap(), "gs://test-bucket/table");
+            let (operator, path) = file_io.get_operator_path(location).unwrap();
+            assert_eq!(operator.read(path).await.unwrap().to_vec(), b"data");
+        }
+        // Manifest reads use iceberg-rust directly; verify the same extension there.
+        let file_io = refreshed.build().unwrap();
+        assert_eq!(
+            file_io
+                .new_input(location)
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"data"
         );
     }
 

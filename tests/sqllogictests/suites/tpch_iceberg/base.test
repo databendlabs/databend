@@ -196,6 +196,15 @@ select * from t_write_basic;
 2 bob 90.0
 3 charlie 75.5
 
+# The second append adds two rows, but its snapshot totals include the first append.
+query III rowsort
+SELECT summary['added-records']::BIGINT, summary['total-records']::BIGINT,
+       summary['total-data-files']::BIGINT
+FROM iceberg_snapshot('test', 't_write_basic') WHERE operation = 'append';
+----
+1 1 1
+2 3 2
+
 statement ok
 drop table if exists t_write_types;
 
