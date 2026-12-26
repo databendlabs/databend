@@ -39,6 +39,8 @@ use super::matched_mutator::AggregationContext;
 use crate::io::BlockReadResult;
 use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
+#[cfg(test)]
+use crate::io::PendingBlockSerialization;
 use crate::operations::BlockMetaIndex;
 use crate::operations::common::MutationLogEntry;
 use crate::operations::common::MutationLogs;
@@ -339,10 +341,15 @@ impl MatchedBlockUploadTask {
                     write_progress,
                     partial_hll,
                 ) = *u;
-                let meta = if concurrent {
-                    BlockWriter::write_down_serialized_block_concurrent(&dal, serialized).await?
-                } else {
-                    BlockWriter::write_down(&dal, serialized).await?
+                let meta = match serialized {
+                    serialized if concurrent => {
+                        BlockWriter::write_down_serialized_block_concurrent(&dal, serialized)
+                            .await?
+                    }
+                    BlockSerialization::Pending(pending) => {
+                        BlockWriter::write_down(&dal, pending).await?
+                    }
+                    BlockSerialization::Written(meta) => meta,
                 };
                 drop(permit);
                 if let Some(write_progress) = write_progress
@@ -444,7 +451,7 @@ mod tests {
             databend_storages_common_table_meta::meta::Compression::Zstd,
             None,
         );
-        BlockSerialization {
+        BlockSerialization::Pending(PendingBlockSerialization {
             block_raw_data: opendal::Buffer::from(bb.to_vec()),
             block_meta,
             block_indexes: PendingBlockIndexOutput {
@@ -460,9 +467,12 @@ mod tests {
             },
             virtual_column_state: None,
             path_statistics: None,
+            granule_index_state: None,
+            granule_index_payloads: vec![],
             column_hlls: None,
             column_top_n: None,
-        }
+            timings: Default::default(),
+        })
     }
 
     #[tokio::test]
@@ -478,7 +488,12 @@ mod tests {
         assert_eq!(compute_matched_prefetch_width(16, 4), 4);
         assert_eq!(compute_matched_upload_width(16, 4), 4);
 
-        let meta = make_test_serialized("b.pq", b"x", "b.bf", b"y").block_meta;
+        let BlockSerialization::Pending(serialized) =
+            make_test_serialized("b.pq", b"x", "b.bf", b"y")
+        else {
+            unreachable!("a test serialization is pending")
+        };
+        let meta = serialized.block_meta;
         assert!(is_full_block_deleted(&meta, &(0..8).collect()));
         assert!(!is_full_block_deleted(&meta, &(0..7).collect()));
 

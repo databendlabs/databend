@@ -1005,6 +1005,7 @@ mod tests {
             location.to_string(),
             None,
             0,
+            None,
             10,
             HashMap::new(),
             None,

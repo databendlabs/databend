@@ -91,6 +91,10 @@ use super::plan::LineagePlan;
 use super::plan::RECLUSTER_LINEAGE_FALLBACK;
 use super::plan::TaskInput;
 use super::plan::plan_lineage;
+use super::progress::FieldStats;
+use super::progress::ProgressTimer;
+use super::progress::ReadCounters;
+use super::progress::lagging_summary;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
 
@@ -498,6 +502,7 @@ struct StreamState {
     decodes_in_flight: usize,
     gather_queue: BTreeSet<usize>,
     gathers_in_flight: usize,
+    field_stats: FieldStats,
 }
 
 impl StreamState {
@@ -770,6 +775,7 @@ impl LineageHub {
         let mut in_flight: AbortSet<Result<(usize, PartInfoPtr, BlockReadResult)>> =
             AbortSet::default();
         let mut next_run = 0usize;
+        let mut progress = ProgressTimer::new();
 
         loop {
             let notified = self.io_wake.notified();
@@ -787,6 +793,17 @@ impl LineageHub {
                 }
             };
             self.abort.try_check_aborting()?;
+            if progress.due() {
+                log::info!(
+                    event = "recluster.lineage_key_progress",
+                    runs = num_runs,
+                    key_reads_issued = next_run,
+                    key_reads_in_flight = in_flight.0.len(),
+                    runs_decoded = decoded_runs,
+                    elapsed :? = self.started_at.elapsed();
+                    "Recluster lineage stream reading keys"
+                );
+            }
 
             // Bound total un-decoded key reads (in-flight S3 reads + queued raw key_reads
             // + active KeyDecodes) by `io_limit` so slow CPU decoding cannot retain unbounded
@@ -868,7 +885,10 @@ impl LineageHub {
     async fn run_data_reads(&self, plan: Arc<LineagePlan>) -> Result<()> {
         let mut cut = StreamCut::new(&self.input, &plan.bounds);
         let mut in_flight: AbortSet<Result<(usize, usize, Buffer)>> = AbortSet::default();
-        let (mut read_count, mut read_bytes) = (0u64, 0u64);
+        let mut counters = ReadCounters::default();
+        let mut progress = ProgressTimer::new();
+        let schema = self.reader.schema();
+        let field_name = |f: usize| schema.fields()[f].name().as_str();
 
         loop {
             let notified = self.io_wake.notified();
@@ -894,11 +914,15 @@ impl LineageHub {
                     log::info!(
                         event = "recluster.lineage_stream_finished",
                         runs = self.input.runs.len(),
-                        reads = read_count,
-                        read_bytes = read_bytes,
+                        outputs = st.outputs.len(),
+                        rows = st.total_rows,
+                        reads = counters.reads,
+                        read_bytes = counters.read_bytes,
+                        peak_reads_in_flight = counters.peak_in_flight,
                         peak_decoded_bytes = st.peak_decoded_bytes,
                         peak_held_bytes = st.peak_held_bytes,
                         budget_holds = st.budget_holds,
+                        slowest_fields = st.field_stats.slowest(field_name).as_str(),
                         elapsed :? = self.started_at.elapsed();
                         "Recluster lineage stream finished"
                     );
@@ -915,6 +939,37 @@ impl LineageHub {
                 };
                 let has_waiting_output =
                     st.lo < check_hi && st.outputs[st.lo..check_hi].contains(&OutputState::Waiting);
+                if progress.due() {
+                    let lagging = st.lagging_fields(check_hi);
+                    log::info!(
+                        event = "recluster.lineage_stream_progress",
+                        outputs = st.outputs.len(),
+                        gathered_outputs = st.lo,
+                        window_end = st.hi,
+                        retained_outputs = st.retained_outputs,
+                        gathered_rows = st.gathered_rows,
+                        rows = st.total_rows,
+                        reads = counters.reads,
+                        read_bytes = counters.read_bytes,
+                        reads_in_flight = in_flight.0.len(),
+                        peak_reads_in_flight = counters.peak_in_flight,
+                        budget_holds = st.budget_holds,
+                        decode_bytes_waiting = st.fetched,
+                        decoded_bytes = st.decoded_bytes,
+                        held_bytes = st.held_bytes,
+                        raw_budget = self.raw_budget,
+                        memory_budget = self.memory_budget,
+                        decodes_queued = st.decode_queue.len(),
+                        decodes_in_flight = st.decodes_in_flight,
+                        gathers_queued = st.gather_queue.len(),
+                        gathers_in_flight = st.gathers_in_flight,
+                        lagging_fields = lagging.len(),
+                        lagging = lagging_summary(&lagging, field_name).as_str(),
+                        slowest_fields = st.field_stats.slowest(field_name).as_str(),
+                        elapsed :? = self.started_at.elapsed();
+                        "Recluster lineage stream progress"
+                    );
+                }
                 let lagging = (in_flight.0.is_empty() && workers_idle && has_waiting_output)
                     .then(|| st.lagging_fields(check_hi));
                 (st.hi, st.fetched, max_prio, lagging)
@@ -959,8 +1014,8 @@ impl LineageHub {
                 ru.once = false;
                 let range = ru.offset + w.range.start as u64..ru.offset + w.range.end as u64;
                 let loc = self.input.runs[ru.run].files[ru.file].clone();
-                read_count += 1;
-                read_bytes += range.end - range.start;
+                counters.reads += 1;
+                counters.read_bytes += range.end - range.start;
                 let op = self.operator.clone();
                 in_flight.0.push(spawn(async move {
                     Ok((unit, w.range.start, op.read_with(&loc).range(range).await?))
@@ -968,6 +1023,7 @@ impl LineageHub {
                 cut.push_candidate(unit, &self.input, &plan.bounds);
                 spawned = true;
             }
+            counters.peak_in_flight = counters.peak_in_flight.max(in_flight.0.len());
             for (prio, unit) in deferred {
                 let ru = &cut.units[unit];
                 cut.candidates
@@ -1285,6 +1341,7 @@ impl LineageHub {
             decodes_in_flight: 0,
             gather_queue: BTreeSet::new(),
             gathers_in_flight: 0,
+            field_stats: FieldStats::new(self.spec.data_types.len()),
         };
         for o in 0..hi {
             st.queue_if_ready(o);
@@ -1305,12 +1362,14 @@ impl LineageHub {
         w: DecodeWork,
         alive: Option<Bitmap>,
     ) -> Result<Option<(usize, DataBlock)>> {
+        let decode_start = Instant::now();
         let column = self
             .reader
             .decode_field_pages(w.field, w.max_rows, &w.chunks)
             .map_err(|e| self.misaligned(w.run, w.field, e.message()))?;
         let run_rows = self.input.runs[w.run].rows;
         let decoded_rows = column.len();
+        let decode_elapsed = decode_start.elapsed();
         if let Some(expected) = w.rows.filter(|&r| r != decoded_rows) {
             return Err(self.misaligned(
                 w.run,
@@ -1341,6 +1400,8 @@ impl LineageHub {
                 let fs = &mut st.fields[w.run][w.field];
                 if first {
                     st.fetched = st.fetched.saturating_sub(w.bytes);
+                    st.field_stats
+                        .record(w.field, w.bytes, decoded_rows, decode_elapsed);
                     if w.last {
                         fs.last_seq = Some(w.seq);
                     }
@@ -2025,6 +2086,7 @@ mod tests {
             "1/2/_b/0.parquet".to_string(),
             None,
             0,
+            None,
             10,
             std::collections::HashMap::new(),
             None,
@@ -2165,6 +2227,7 @@ mod tests {
                 path.clone(),
                 None,
                 0,
+                None,
                 4,
                 col_metas,
                 None,
@@ -2495,6 +2558,7 @@ mod tests {
                 path,
                 None,
                 flen,
+                None,
                 4,
                 col_metas,
                 None,
@@ -2611,6 +2675,7 @@ mod tests {
                 name.to_string(),
                 None,
                 (4 << 20) + 64,
+                None,
                 100,
                 cm,
                 None,
@@ -2709,6 +2774,7 @@ mod tests {
                 path,
                 None,
                 flen,
+                None,
                 4,
                 col_metas,
                 None,

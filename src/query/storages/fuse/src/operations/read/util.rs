@@ -45,13 +45,15 @@ pub(crate) fn add_data_block_meta(
     offsets: Option<RoaringTreemap>,
     base_block_ids: Option<Scalar>,
     block_meta_options: &BlockMetaOptions,
+    block_row_offset: usize,
 ) -> Result<DataBlock> {
     let mut meta: Option<BlockMetaInfoPtr> = None;
 
     if block_meta_options.update_stream_columns {
         // Fill `BlockMetaInfoPtr` if update stream columns. `_origin_block_row_num` numbers
         // the rows by their offsets in the block, which the filters of the scan may leave.
-        let mut stream_meta = gen_mutation_stream_meta(meta, &fuse_part.location)?;
+        let mut stream_meta =
+            gen_mutation_stream_meta(meta, &fuse_part.location, block_row_offset)?;
         stream_meta.offsets = offsets.clone();
         meta = Some(Box::new(stream_meta));
     }

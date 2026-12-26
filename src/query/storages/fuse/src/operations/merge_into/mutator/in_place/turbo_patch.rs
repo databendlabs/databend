@@ -82,6 +82,7 @@ use crate::io::BlockSerialization;
 use crate::io::BlockStatsBuilder;
 use crate::io::DataItem;
 use crate::io::FieldLevelsCache;
+use crate::io::PendingBlockSerialization;
 use crate::io::block_index::PendingBlockIndexOutput;
 use crate::operations::BlockMetaIndex;
 use crate::operations::column_parquet_metas;
@@ -188,7 +189,7 @@ pub(super) fn try_patch_turbo(
             DataItem::RawData(buf) => {
                 raw_by_col_id.insert(col_id, buf);
             }
-            DataItem::ColumnArray(_) => fallback_runs!(),
+            DataItem::ColumnArray(_) | DataItem::GranuleData(..) => fallback_runs!(),
         }
     }
 
@@ -991,7 +992,9 @@ pub(super) fn try_patch_turbo(
     } else {
         shared.base_writer_props.clone()
     };
-    let SerializedParquet { payload, metadata } = assemble_parquet_with_passthrough_plan(
+    let SerializedParquet {
+        payload, metadata, ..
+    } = assemble_parquet_with_passthrough_plan(
         &shared.assemble_plan,
         &shared.arrow_schema,
         out_props,
@@ -1032,6 +1035,7 @@ pub(super) fn try_patch_turbo(
         spatial_index_size: None,
         spatial_index_location: None,
         spatial_stats: None,
+        granule_index: None,
         vector_stats: None,
         packed_vector_stats: None,
         compression: ws.table_compression.into(),
@@ -1067,15 +1071,18 @@ pub(super) fn try_patch_turbo(
             Box::new((
                 shared.upload_operator.clone(),
                 index.clone(),
-                BlockSerialization {
+                BlockSerialization::Pending(PendingBlockSerialization {
                     block_raw_data: buffer,
                     block_meta: new_block_meta,
                     block_indexes,
                     virtual_column_state: None,
                     path_statistics,
+                    granule_index_state: None,
+                    granule_index_payloads: Vec::new(),
                     column_hlls,
                     column_top_n: None,
-                },
+                    timings: Default::default(),
+                }),
                 origin_num_rows,
                 (updated_rows_count, 0),
                 Some(upload_permit),

@@ -29,6 +29,8 @@ use tantivy::HasLen;
 use tantivy::directory::FileHandle;
 use tantivy::directory::OwnedBytes;
 
+use super::stats::StreamReadCounts;
+
 pub const STREAMING_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
 const STREAMING_PREFETCH_DEPTH: usize = 2;
 const STREAMING_KEPT_CHUNKS: usize = 2;
@@ -83,7 +85,9 @@ pub struct StreamingFileHandle {
     ring: Mutex<Ring>,
     fetched: Condvar,
     fetches: AtomicU64,
+    fetch_bytes: AtomicU64,
     behind_reads: AtomicU64,
+    behind_bytes: AtomicU64,
 }
 
 impl fmt::Debug for StreamingFileHandle {
@@ -122,7 +126,19 @@ impl StreamingFileHandle {
             }),
             fetched: Condvar::new(),
             fetches: AtomicU64::new(0),
+            fetch_bytes: AtomicU64::new(0),
             behind_reads: AtomicU64::new(0),
+            behind_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// The chunks this stream fetched and the ranges read behind it, for the merge logs.
+    pub(super) fn read_counts(&self) -> StreamReadCounts {
+        StreamReadCounts {
+            fetches: self.fetches.load(Ordering::Relaxed),
+            fetch_bytes: self.fetch_bytes.load(Ordering::Relaxed),
+            behind_reads: self.behind_reads.load(Ordering::Relaxed),
+            behind_bytes: self.behind_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -248,6 +264,8 @@ impl StreamingFileHandle {
     ) -> io::Result<()> {
         let data = fetched?;
         self.fetches.fetch_add(1, Ordering::Relaxed);
+        self.fetch_bytes
+            .fetch_add(range.end - range.start, Ordering::Relaxed);
         r.chunks.push_back(Chunk {
             start: range.start,
             data: OwnedBytes::new(data),
@@ -310,6 +328,8 @@ impl StreamingFileHandle {
 
     fn read_behind(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
         self.behind_reads.fetch_add(1, Ordering::Relaxed);
+        self.behind_bytes
+            .fetch_add(range.len() as u64, Ordering::Relaxed);
         let mut reader = OperatorRangeReader::new(self.operator.clone(), self.object.clone(), 1);
         let data = RangeReader::read(
             &mut reader,

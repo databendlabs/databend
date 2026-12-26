@@ -21,6 +21,7 @@ use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::Projection;
+use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
@@ -294,6 +295,7 @@ impl PhysicalPlanBuilder {
             table,
             expected_table_id,
             limit,
+            selection,
         } = compact_block;
 
         let tenant = self.ctx.get_tenant();
@@ -311,11 +313,16 @@ impl PhysicalPlanBuilder {
 
         let table_info = tbl.get_table_info().clone();
 
+        let push_downs = selection.clone().map(|filters| PushDownInfo {
+            filters: Some(filters),
+            ..PushDownInfo::default()
+        });
         let ttl = MaintenanceTtl::bind(&self.ctx, &tbl);
         let Some((parts, snapshot)) = fuse_table
             .compact_blocks(
                 self.ctx.clone(),
                 limit.clone(),
+                push_downs,
                 ttl.as_ref().map(|ttl| ttl.drop.clone()),
             )
             .await?

@@ -569,7 +569,7 @@ impl InPlacePatchShared {
             )?
         };
         if self.stream_ctx.is_some() {
-            stored.add_entry(build_origin_block_row_num(origin_num_rows));
+            stored.add_entry(build_origin_block_row_num(0, origin_num_rows));
         }
         let delta = match pre_evaluated_delta {
             Some(delta) => delta,
@@ -641,7 +641,7 @@ impl InPlacePatchShared {
             )));
         }
         if let Some(stream_ctx) = &self.stream_ctx {
-            let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0)?;
+            let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0, 0)?;
             block = stream_ctx.apply(block, &stream_meta)?;
         }
         let serialized = if cluster_key_changed {
@@ -772,6 +772,7 @@ mod tests {
             spatial_index_size: None,
             spatial_index_location: None,
             spatial_stats: None,
+            granule_index: None,
             vector_stats: None,
             packed_vector_stats: None,
             compression: Compression::Zstd,

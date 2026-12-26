@@ -582,6 +582,7 @@ mod tests {
         let context = BlockIndexWriteContext {
             func_ctx: Default::default(),
             physical_schema: schema,
+            block_location: ("block.parquet".into(), 0),
             meta_locations: locations,
             table_meta_timestamps:
                 databend_storages_common_table_meta::meta::TableMetaTimestamps::new(

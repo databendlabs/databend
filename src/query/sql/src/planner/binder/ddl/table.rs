@@ -147,6 +147,7 @@ use crate::Planner;
 use crate::SelectBuilder;
 use crate::StoredKeyNormalizer;
 use crate::TtlBinding;
+use crate::bind_selection_to_filters;
 use crate::bind_ttl_definition;
 use crate::binder::Binder;
 use crate::binder::ConstraintExprBinder;
@@ -2267,8 +2268,20 @@ impl Binder {
             self.normalize_object_identifier_triple(catalog, database, table);
         let limit = limit.map(|v| v as usize);
         let plan = match ast_action {
-            AstOptimizeTableAction::Compact { target } => match target {
+            AstOptimizeTableAction::Compact { target, selection } => match target {
                 CompactTarget::Block => {
+                    let selection = match selection {
+                        Some(selection) => {
+                            let target_table =
+                                self.ctx.get_table(&catalog, &database, &table).await?;
+                            Some(bind_selection_to_filters(
+                                self.ctx.clone(),
+                                target_table,
+                                selection,
+                            )?)
+                        }
+                        None => None,
+                    };
                     let compact_block = RelOperator::CompactBlock(OptimizeCompactBlock {
                         catalog,
                         database,
@@ -2278,6 +2291,7 @@ impl Binder {
                             segment_limit: limit,
                             block_limit: None,
                         },
+                        selection,
                     });
                     let s_expr = SExpr::create_leaf(Arc::new(compact_block));
                     Plan::OptimizeCompactBlock {
@@ -2285,6 +2299,11 @@ impl Binder {
                     }
                 }
                 CompactTarget::Segment => {
+                    if selection.is_some() {
+                        return Err(ErrorCode::Unimplemented(
+                            "COMPACT SEGMENT WHERE is not supported",
+                        ));
+                    }
                     Plan::OptimizeCompactSegment(Box::new(OptimizeCompactSegmentPlan {
                         catalog,
                         database,

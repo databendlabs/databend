@@ -37,6 +37,7 @@ pub use block::FuseLowLevelColumnBatchReader;
 pub use block::FuseLowLevelColumnReader;
 pub use block::FuseLowLevelDataReader;
 pub use block::FuseLowLevelFullRowReader;
+pub(crate) use block::GranuleDataReader;
 pub use block::PageCut;
 pub use block::PageHeader;
 pub(crate) use block::ParquetBatches;

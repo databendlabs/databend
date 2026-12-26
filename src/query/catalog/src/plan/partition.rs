@@ -674,6 +674,8 @@ pub struct ReclusterTask {
     #[serde(default)]
     pub overlap_depth: usize,
     pub virtual_column_layout: Option<VirtualColumnLayout>,
+    /// Whether the task filters TTL-expired rows; a task without it filters none.
+    #[serde(default)]
     pub ttl_filter: bool,
     /// Index metadata in original input-block order; absent when reuse is disabled.
     #[serde(default)]
@@ -725,4 +727,28 @@ pub struct ReclusterInfoSideCar {
     /// Acquire the table lock only around refresh, sequence validation, and CAS publish.
     #[serde(default)]
     pub acquire_commit_lock: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_old_recluster_task_defaults_optional_fields() {
+        let encoded = serde_json::json!({
+            "parts": { "kind": "Seq", "partitions": [] },
+            "stats": PartStatistics::default(),
+            "total_rows": 0,
+            "total_bytes": 0,
+            "total_compressed": 0,
+            "level": 0,
+            "kind": "SortBlocks"
+        });
+        let decoded: ReclusterTask = serde_json::from_value(encoded).unwrap();
+
+        assert!(decoded.input_level_stats.is_empty());
+        assert!(decoded.virtual_column_layout.is_none());
+        assert!(!decoded.ttl_filter);
+        assert!(decoded.inverted_index_sources.is_empty());
+    }
 }

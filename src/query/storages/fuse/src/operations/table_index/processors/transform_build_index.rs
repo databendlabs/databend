@@ -190,7 +190,7 @@ impl BlockMetaTransform<TableIndexRefreshInput> for BuildTableIndexTransform {
                 }
                 TableIndexType::Bloom => {
                     return Err(ErrorCode::RefreshIndexError(format!(
-                        "BLOOM index {} is not supported by this release and cannot be refreshed",
+                        "BLOOM index {} is built with the blocks and cannot be refreshed",
                         spec.index.name
                     )));
                 }

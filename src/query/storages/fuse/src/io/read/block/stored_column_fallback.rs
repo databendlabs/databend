@@ -250,7 +250,7 @@ impl StoredColumnFallback {
                             None => base,
                         }
                     }
-                    Some(DataItem::RawData(_)) => {
+                    Some(DataItem::RawData(_) | DataItem::GranuleData(..)) => {
                         let arr = column_by_name(batch, std::slice::from_ref(&d.name));
                         expr::Value::from_arrow_rs(arr, &d.data_type)?
                     }

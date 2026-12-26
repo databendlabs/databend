@@ -95,6 +95,7 @@ fn test_each_kind_reads_its_option() {
         ("memory_cache_inverted_index_searcher", Bytes(1073741824)),
         ("memory_cache_inverted_index_term_info", Bytes(67108864)),
         ("memory_cache_spatial_index_file", Bytes(17)),
+        ("memory_cache_granule_index_marks", Bytes(268435456)),
         ("memory_cache_column_data", Disabled),
         ("memory_cache_table_data", Bytes(19)),
     ]);

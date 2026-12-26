@@ -40,6 +40,7 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_storages_common_blocks::ColumnarParquetOptions;
 use databend_storages_common_blocks::ColumnarParquetWriter;
+use databend_storages_common_blocks::LeafPageLayout;
 use databend_storages_common_blocks::SerializedParquet;
 use databend_storages_common_index::Index;
 use databend_storages_common_index::RangeIndex;
@@ -95,6 +96,8 @@ pub(super) struct WrittenVirtualSidecar {
     pub(super) metas: Vec<DraftVirtualColumnMeta>,
     pub(super) num_fields: usize,
     pub(super) has_shared_paths: bool,
+    /// With granule rows, the page layout of each leaf and the start of its column chunk.
+    pub(super) granule_pages: Option<(Vec<LeafPageLayout>, Vec<u64>)>,
 }
 
 struct VirtualSidecarPlan {
@@ -113,6 +116,7 @@ pub(super) fn write_streaming_virtual_sidecar(
     total_rows: usize,
     effective_layout: &VirtualColumnLayout,
     write_settings: &WriteSettings,
+    granule_rows: Option<usize>,
 ) -> Result<WrittenVirtualSidecar> {
     let plan = VirtualSidecarPlan::build(
         variant_fields,
@@ -126,11 +130,13 @@ pub(super) fn write_streaming_virtual_sidecar(
         ColumnarParquetWriter::try_new(plan.schema.as_ref(), ColumnarParquetOptions {
             num_rows: total_rows,
             compression: write_settings.table_compression,
-            enable_dictionary: write_settings.enable_parquet_dictionary,
+            // A granule read decodes pages alone, without a dictionary page.
+            enable_dictionary: write_settings.enable_parquet_dictionary && granule_rows.is_none(),
             metadata: Some(plan.footer_metadata),
             data_page_rows: write_settings.data_page_rows,
             data_page_bytes: write_settings.data_page_bytes,
             string_dictionary_page_size: write_settings.string_dictionary_page_size,
+            page_rows: granule_rows,
         })?;
 
     let mut columns_statistics = StatisticsOfColumns::new();
@@ -205,12 +211,23 @@ pub(super) fn write_streaming_virtual_sidecar(
     let SerializedParquet {
         payload,
         metadata: file_meta,
+        page_layout,
     } = writer.finish()?;
+    let granule_pages = page_layout.map(|layout| {
+        let chunk_starts = file_meta
+            .row_group(0)
+            .columns()
+            .iter()
+            .map(|meta| meta.byte_range().0)
+            .collect();
+        (layout, chunk_starts)
+    });
     Ok(WrittenVirtualSidecar {
         data: opendal::Buffer::from(payload),
         metas: file_meta_to_virtual_column_metas(file_meta, plan.mappings, columns_statistics)?,
         num_fields: plan.schema.num_fields(),
         has_shared_paths: plan.has_shared_paths,
+        granule_pages,
     })
 }
 

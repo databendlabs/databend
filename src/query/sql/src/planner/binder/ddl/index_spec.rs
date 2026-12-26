@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Stateless column and option validation for table indexes (`INVERTED`, `NGRAM`, `VECTOR`, `SPATIAL`).
+//! Stateless column and option validation for table indexes (`INVERTED`, `NGRAM`, `VECTOR`,
+//! `SPATIAL`, `BLOOM`).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -97,9 +98,45 @@ pub(super) fn validate_index_definition(
             },
             BTreeMap::new(),
         ),
+        AstTableIndexType::Bloom => (
+            IndexTypeSpec {
+                meta_type: TableIndexType::Bloom,
+                label: "Bloom",
+                supported_desc: "only supports Number, String, Timestamp, Date and Map of them",
+                is_supported: is_bloom_supported_type,
+            },
+            validate_bloom_options(options)?,
+        ),
     };
     let column_ids = validate_columns(schema, columns, &spec)?;
     Ok((spec.meta_type, column_ids, validated_opts))
+}
+
+/// Whether a column type can be indexed by a bloom filter. Mirrors
+/// `Xor8Filter::supported_type` (storages-common-index), duplicated here to avoid pulling the
+/// index crate into the planner. Keep in sync with that source.
+fn is_bloom_supported_type(data_type: &TableDataType) -> bool {
+    let inner = data_type.remove_nullable();
+    if let TableDataType::Map(inner_ty) = &inner {
+        if let TableDataType::Tuple { fields_type, .. } = inner_ty.remove_nullable() {
+            return matches!(
+                fields_type[1].remove_nullable(),
+                TableDataType::Number(_)
+                    | TableDataType::String
+                    | TableDataType::Variant
+                    | TableDataType::Timestamp
+                    | TableDataType::Date
+            );
+        }
+        return false;
+    }
+    matches!(
+        inner,
+        TableDataType::Number(_)
+            | TableDataType::String
+            | TableDataType::Timestamp
+            | TableDataType::Date
+    )
 }
 
 fn validate_columns(
@@ -291,6 +328,31 @@ fn validate_inverted_options(
     Ok(options)
 }
 
+fn validate_bloom_options(
+    index_options: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut options = BTreeMap::new();
+    for (opt, val) in index_options {
+        let (key, value) = (opt.to_lowercase(), val.to_lowercase());
+        match key.as_str() {
+            "filter_type" => {
+                if !matches!(value.as_str(), "xor8" | "binary_fuse32") {
+                    return Err(ErrorCode::IndexOptionInvalid(format!(
+                        "value `{value}` is invalid bloom index filter type, must be one of: xor8, binary_fuse32"
+                    )));
+                }
+                options.insert(key, value);
+            }
+            _ => {
+                return Err(ErrorCode::IndexOptionInvalid(format!(
+                    "index option `{key}` is invalid key for create bloom index statement"
+                )));
+            }
+        }
+    }
+    Ok(options)
+}
+
 fn validate_vector_options(
     index_options: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
@@ -376,12 +438,7 @@ pub fn validate_table_indexes_by_schema(
             TableIndexType::Ngram => AstTableIndexType::Ngram,
             TableIndexType::Vector => AstTableIndexType::Vector,
             TableIndexType::Spatial => AstTableIndexType::Spatial,
-            TableIndexType::Bloom => {
-                return Err(ErrorCode::UnsupportedIndex(format!(
-                    "Index '{}' is incompatible with the target schema: BLOOM index is not supported by this release",
-                    index.name
-                )));
-            }
+            TableIndexType::Bloom => AstTableIndexType::Bloom,
         };
 
         let mut cleaned_opts;

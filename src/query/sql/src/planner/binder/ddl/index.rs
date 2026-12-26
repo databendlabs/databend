@@ -126,6 +126,11 @@ impl Binder {
         let mut index_user_dictionaries: Option<BTreeMap<String, IndexUserDictionary>> = None;
         for def in table_index_defs {
             let name = self.normalize_object_identifier(&def.index_name);
+            if matches!(def.index_type, AstTableIndexType::Bloom) && !def.sync_creation {
+                return Err(ErrorCode::UnsupportedIndex(
+                    "ASYNC BLOOM INDEX is not supported".to_string(),
+                ));
+            }
             if table_indexes.contains_key(&name) {
                 return Err(ErrorCode::BadArguments(format!(
                     "Duplicated index name: {name}"
@@ -173,6 +178,12 @@ impl Binder {
             sync_creation,
             index_options,
         } = stmt;
+
+        if matches!(index_type, AstTableIndexType::Bloom) && !sync_creation {
+            return Err(ErrorCode::UnsupportedIndex(
+                "ASYNC BLOOM INDEX is not supported".to_string(),
+            ));
+        }
 
         let (catalog, database, table) =
             self.normalize_object_identifier_triple(catalog, database, table);

@@ -19,6 +19,7 @@ databend_common_tracing::register_module_tag!("[FUSE-RECLUSTER]");
 mod cutter;
 mod pipeline;
 mod plan;
+mod progress;
 mod sizing;
 mod source;
 

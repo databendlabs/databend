@@ -51,6 +51,7 @@ use crate::io::TableMetaLocationGenerator;
 pub struct BlockIndexWriteContext {
     pub func_ctx: FunctionContext,
     pub physical_schema: TableSchemaRef,
+    pub block_location: Location,
     pub meta_locations: TableMetaLocationGenerator,
     pub table_meta_timestamps: TableMetaTimestamps,
     pub bloom_location: Location,
