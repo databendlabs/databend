@@ -1232,8 +1232,8 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
                 (crate::ENABLE_EXPERIMENTAL_CONNECTION_PRIVILEGE_CHECK, DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
-                    desc: "Enable Connection object privilege checks. At 0, retain legacy SUPER management and skip named Connection usage checks.",
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enable Connection object privileges for management and visibility. At 0, SUPER manages Connections and all names are visible. Named usage always requires access.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Global,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -2075,5 +2075,19 @@ impl TryFrom<u64> for ReplaceIntoShuffleStrategy {
                 "value of replace_into_shuffle_strategy should be one of {0,1}, 0 for block level shuffling, 1 for segment level shuffling",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_connection_privilege_check_enabled_by_default() -> Result<()> {
+        assert_eq!(
+            DefaultSettings::try_get_u64(crate::ENABLE_EXPERIMENTAL_CONNECTION_PRIVILEGE_CHECK)?,
+            1
+        );
+        Ok(())
     }
 }
