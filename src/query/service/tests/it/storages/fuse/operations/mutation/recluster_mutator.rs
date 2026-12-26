@@ -293,7 +293,7 @@ impl ReclusterFixture {
         let mut selected = (0..count).collect::<Vec<_>>();
         selected.sort_by(|&a, &b| window.task_score(b).cmp_desc(&window.task_score(a)));
         let score = window.task_score(0);
-        let (blocks, parts) = mutator
+        let (blocks, parts, _) = mutator
             .materialize_task_candidates(&live_segments, vec![(window, selected)])
             .await?;
         if parts.tasks.is_empty() {

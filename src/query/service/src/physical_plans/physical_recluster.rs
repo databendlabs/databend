@@ -73,6 +73,7 @@ use databend_common_storages_fuse::operations::TransformVectorCluster;
 use databend_common_storages_fuse::operations::add_aggregate_state_reaggregate_transform;
 use databend_common_storages_fuse::operations::index_merge_writer_budget;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
+use databend_storages_common_index::EncodedVectorLayoutModel;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::physical_plans::physical_plan::IPhysicalPlan;
@@ -111,6 +112,11 @@ pub struct Recluster {
     /// Set after a runtime `RECLUSTER_LINEAGE_FALLBACK` retry to force standard merge sort.
     #[serde(default)]
     pub disable_lineage: bool,
+    /// The layout model every task of a vector recluster lays its rows out with,
+    /// trained on a sample of all their input blocks; `None` for other tables, or to
+    /// let each task train on the first rows it reads.
+    #[serde(default)]
+    pub vector_layout: Option<EncodedVectorLayoutModel>,
 }
 
 #[typetag::serde]
@@ -136,6 +142,7 @@ impl IPhysicalPlan for Recluster {
             table_meta_timestamps: self.table_meta_timestamps,
             ttl: self.ttl.clone(),
             disable_lineage: self.disable_lineage,
+            vector_layout: self.vector_layout.clone(),
         })
     }
 
@@ -862,7 +869,20 @@ impl Recluster {
             let vector_column_input_offset = vector_operator.vector_column_input_offset;
             let dimension = vector_operator.info.dimension;
             let distance_type = vector_operator.info.distance_type;
-            let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
+            // The model of the recluster, trained on a sample of all its blocks; else
+            // the task trains one on the first rows it reads.
+            let layout = match &self.vector_layout {
+                Some(encoded) => {
+                    let model = encoded.decode()?;
+                    if model.dimension() != dimension || model.distance_type() != distance_type {
+                        return Err(ErrorCode::Internal(
+                            "Vector recluster layout model does not match the cluster key",
+                        ));
+                    }
+                    SharedVectorLayout::create_with_model(model)
+                }
+                None => SharedVectorLayout::create(dimension, distance_type, rows_per_block),
+            };
             builder.main_pipeline.try_resize(1)?;
             builder.main_pipeline.add_accumulating_transformer(move || {
                 TransformVectorCluster::new(vector_column_input_offset, layout.clone())
@@ -1134,6 +1154,7 @@ mod tests {
                 table_meta_timestamps,
                 ttl: Some(ttl),
                 disable_lineage: false,
+                vector_layout: None,
             };
 
             // Placement already checked the coordinator's input bound. A smaller
@@ -1458,6 +1479,7 @@ mod tests {
                 table_meta_timestamps: TestFixture::default_table_meta_timestamps(),
                 ttl: None,
                 disable_lineage,
+                vector_layout: None,
             });
             let built = PipelineBuilder::create(
                 ctx.get_function_context()?,

@@ -703,6 +703,9 @@ pub struct ReclusterParts {
     pub removed_segment_summary: Statistics,
     /// Rows dropped by metadata, excluding rows filtered by workers.
     pub deleted_rows: u64,
+    /// The encoded vector layout model every task of a vector recluster lays rows
+    /// out with, trained on a sample of all its input blocks. Opaque here.
+    pub vector_layout_model: Option<Arc<Vec<u8>>>,
 }
 
 impl ReclusterParts {

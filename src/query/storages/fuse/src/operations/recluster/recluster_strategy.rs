@@ -203,6 +203,12 @@ pub(crate) trait ReclusterStrategy: Send + Sync {
         false
     }
 
+    /// The vector cluster key column, for strategies that lay rows out with a
+    /// vector layout model.
+    fn vector_cluster_info(&self) -> Option<&VectorClusterInfo> {
+        None
+    }
+
     /// Select windows from a partition-local segment slice. ReclusterMutator performs partition
     /// grouping and filters segments without exact partition metadata before calling strategies.
     fn select_segments(

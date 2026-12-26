@@ -57,10 +57,15 @@ use crate::io::write::block_index::PendingVectorIndex;
 
 const DEFAULT_M: usize = 16;
 const DEFAULT_EF_CONSTRUCT: usize = 100;
-/// Blocks of at least this many rows default to `LARGE_BLOCK_M`.
+/// Blocks of at least this many rows default to `LARGE_BLOCK_M` and
+/// `LARGE_BLOCK_EF_CONSTRUCT`.
 const LARGE_BLOCK_ROWS: usize = 100_000;
 /// Larger graphs use more links per node to improve recall.
 const LARGE_BLOCK_M: usize = 24;
+/// Larger graphs need a deeper search per insert to link each point to its true
+/// neighbours. At 100 the graph of a reclustered block, where nearby vectors gather,
+/// misses close points the search must find.
+const LARGE_BLOCK_EF_CONSTRUCT: usize = 200;
 
 /// The options of a vector index (`TableIndex::options`), as vector index writes,
 /// searches and the block size limit use them.
@@ -459,15 +464,16 @@ impl VectorIndexBuilder {
 }
 
 /// HNSW `(m, ef_construct)` for a block of `rows` rows: the options when set,
-/// otherwise the defaults, with `LARGE_BLOCK_M` from `LARGE_BLOCK_ROWS` rows.
+/// otherwise the defaults, with `LARGE_BLOCK_M` and `LARGE_BLOCK_EF_CONSTRUCT` from
+/// `LARGE_BLOCK_ROWS` rows.
 fn hnsw_build_params(m: Option<usize>, ef_construct: Option<usize>, rows: usize) -> (usize, usize) {
-    let default_m = match rows >= LARGE_BLOCK_ROWS {
-        true => LARGE_BLOCK_M,
-        false => DEFAULT_M,
+    let (default_m, default_ef_construct) = match rows >= LARGE_BLOCK_ROWS {
+        true => (LARGE_BLOCK_M, LARGE_BLOCK_EF_CONSTRUCT),
+        false => (DEFAULT_M, DEFAULT_EF_CONSTRUCT),
     };
     (
         m.unwrap_or(default_m),
-        ef_construct.unwrap_or(DEFAULT_EF_CONSTRUCT),
+        ef_construct.unwrap_or(default_ef_construct),
     )
 }
 
@@ -705,15 +711,18 @@ mod tests {
         Ok(())
     }
 
-    /// Options set win; otherwise `LARGE_BLOCK_M` from `LARGE_BLOCK_ROWS` rows.
+    /// Options set win; otherwise `LARGE_BLOCK_M` and `LARGE_BLOCK_EF_CONSTRUCT`
+    /// from `LARGE_BLOCK_ROWS` rows.
     #[test]
     fn test_hnsw_build_params() {
         let large = LARGE_BLOCK_ROWS;
         assert_eq!(hnsw_build_params(None, None, large - 1), (16, 100));
-        assert_eq!(hnsw_build_params(None, None, large), (24, 100));
+        assert_eq!(hnsw_build_params(None, None, large), (24, 200));
         assert_eq!(hnsw_build_params(Some(32), None, 10), (32, 100));
+        assert_eq!(hnsw_build_params(Some(32), None, large), (32, 200));
         assert_eq!(hnsw_build_params(Some(8), Some(64), large), (8, 64));
-        assert_eq!(hnsw_build_params(None, Some(200), large), (24, 200));
+        assert_eq!(hnsw_build_params(None, Some(100), large), (24, 100));
+        assert_eq!(hnsw_build_params(None, Some(300), 10), (16, 300));
 
         // Unset or invalid options are unset.
         let options = |pairs: &[(&str, &str)]| {
