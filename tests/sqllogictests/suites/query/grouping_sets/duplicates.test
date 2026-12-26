@@ -1,0 +1,43 @@
+# run-with-settings: enable_cascading_grouping_sets=0
+# run-with-settings: optimizer_skip_list=HierarchicalGroupingSetsToUnion
+# run-with-settings: grouping_sets_to_union=0
+
+query I
+SELECT count(*) GROUP BY GROUPING SETS ((), ())
+----
+1
+1
+
+# The duplicate may be spelled in a different key order. Each occurrence
+# gets the same grouping mask and aggregate values, including for real NULLs.
+query IIII rowsort
+SELECT a, b, grouping(a, b), count(*)
+FROM (VALUES (1, 2), (1, 2), (NULL, 2)) AS t(a, b)
+GROUP BY GROUPING SETS ((a,b), (b,a), (b), ())
+----
+1 2 0 2
+1 2 0 2
+NULL 2 0 1
+NULL 2 0 1
+NULL 2 2 3
+NULL NULL 3 3
+
+query II
+SELECT count(*), count(DISTINCT n) FROM (
+  SELECT sum(a) AS n FROM (VALUES (1), (2)) AS t(a)
+  GROUP BY GROUPING SETS ((), ())
+) AS g
+----
+2 1
+
+query I
+SELECT DISTINCT count(*) GROUP BY GROUPING SETS ((), ())
+----
+1
+
+# The window runs after the grouping set occurrences have been emitted.
+query I
+SELECT count(*) OVER () GROUP BY GROUPING SETS ((), ())
+----
+2
+2

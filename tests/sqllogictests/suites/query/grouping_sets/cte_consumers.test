@@ -68,12 +68,12 @@ FROM (SELECT p, a, avg(v) AS m FROM t GROUP BY GROUPING SETS ((p), (a), ())) x
 ----
 44 40 3
 
-# Repeated sets.
+# Each occurrence of a repeated set produces rows.
 query III
 SELECT count(*), count(p), count(a)
 FROM (SELECT p, a, sum(v) AS s FROM t GROUP BY GROUPING SETS ((p, a), (p), (p), (), ())) x
 ----
-161 160 120
+202 200 120
 
 # A plain key next to a CUBE leaves no empty set, so no level becomes a constant
 # scan and every reader is kept.
