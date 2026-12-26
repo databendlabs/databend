@@ -20,47 +20,7 @@ use derive_visitor::DriveMut;
 
 use crate::ast::Expr;
 use crate::ast::Identifier;
-use crate::ast::write_comma_separated_list;
 use crate::ast::write_dot_separated_list;
-
-#[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
-pub enum RefreshComponentClause {
-    All,
-    StoredColumns { columns: Vec<Identifier> },
-    Indexes { names: Vec<Identifier> },
-    VirtualColumns { overwrite: bool },
-}
-
-impl Display for RefreshComponentClause {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        match self {
-            Self::All => Ok(()),
-            Self::StoredColumns { columns } => {
-                write!(f, " STORED COLUMNS")?;
-                if !columns.is_empty() {
-                    write!(f, " ")?;
-                    write_comma_separated_list(f, columns)?;
-                }
-                Ok(())
-            }
-            Self::Indexes { names } => {
-                write!(f, " INDEXES")?;
-                if !names.is_empty() {
-                    write!(f, " ")?;
-                    write_comma_separated_list(f, names)?;
-                }
-                Ok(())
-            }
-            Self::VirtualColumns { overwrite } => {
-                write!(f, " VIRTUAL COLUMNS")?;
-                if *overwrite {
-                    write!(f, " OVERWRITE")?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub enum RefreshTarget {
@@ -71,17 +31,11 @@ pub enum RefreshTarget {
         catalog: Option<Identifier>,
         database: Identifier,
     },
-    /// `REFRESH TABLES [FROM [<catalog>.]<database>]`
-    Tables {
-        catalog: Option<Identifier>,
-        database: Option<Identifier>,
-    },
-    /// `REFRESH [TABLE] [<catalog>.][<database>.]<object> [<component>]`
+    /// `REFRESH [TABLE] [<catalog>.][<database>.]<object>`
     Object {
         catalog: Option<Identifier>,
         database: Option<Identifier>,
         name: Identifier,
-        component: RefreshComponentClause,
     },
 }
 
@@ -100,22 +54,13 @@ impl Display for RefreshStmt {
                 write!(f, "REFRESH DATABASE ")?;
                 write_dot_separated_list(f, catalog.iter().chain(Some(database)))?;
             }
-            RefreshTarget::Tables { catalog, database } => {
-                write!(f, "REFRESH TABLES")?;
-                if let Some(db) = database {
-                    write!(f, " FROM ")?;
-                    write_dot_separated_list(f, catalog.iter().chain(Some(db)))?;
-                }
-            }
             RefreshTarget::Object {
                 catalog,
                 database,
                 name,
-                component,
             } => {
                 write!(f, "REFRESH TABLE ")?;
                 write_dot_separated_list(f, catalog.iter().chain(database).chain(Some(name)))?;
-                write!(f, "{component}")?;
             }
         }
         if let Some(sel) = &self.selection {
@@ -153,12 +98,6 @@ mod tests {
                 "REFRESH DATABASE main_ctl.sales LIMIT 25",
                 "REFRESH DATABASE main_ctl.sales LIMIT 25",
             ),
-            ("REFRESH TABLES", "REFRESH TABLES"),
-            ("REFRESH TABLES FROM sales", "REFRESH TABLES FROM sales"),
-            (
-                "REFRESH TABLES IN main_ctl.sales LIMIT 10",
-                "REFRESH TABLES FROM main_ctl.sales LIMIT 10",
-            ),
             ("REFRESH orders", "REFRESH TABLE orders"),
             ("REFRESH TABLE sales.orders", "REFRESH TABLE sales.orders"),
             (
@@ -166,24 +105,8 @@ mod tests {
                 "REFRESH TABLE orders WHERE id >= 10 LIMIT 5",
             ),
             (
-                "REFRESH TABLE orders STORED COLUMNS LIMIT 5",
-                "REFRESH TABLE orders STORED COLUMNS LIMIT 5",
-            ),
-            (
-                "REFRESH TABLE orders STORED COLUMNS (s1, s2) WHERE id > 0 LIMIT 3",
-                "REFRESH TABLE orders STORED COLUMNS s1, s2 WHERE id > 0 LIMIT 3",
-            ),
-            (
-                "REFRESH TABLE orders INDEXES WHERE id > 0",
-                "REFRESH TABLE orders INDEXES WHERE id > 0",
-            ),
-            (
-                "REFRESH TABLE orders INDEXES (idx_a, idx_b) LIMIT 8",
-                "REFRESH TABLE orders INDEXES idx_a, idx_b LIMIT 8",
-            ),
-            (
-                "REFRESH TABLE orders VIRTUAL COLUMNS OVERWRITE WHERE block_location = '1/b.parquet'",
-                "REFRESH TABLE orders VIRTUAL COLUMNS OVERWRITE WHERE block_location = '1/b.parquet'",
+                "REFRESH TABLE orders WHERE block_location = '1/b.parquet'",
+                "REFRESH TABLE orders WHERE block_location = '1/b.parquet'",
             ),
             // Unquoted keyword-adjacent table names must parse cleanly as object targets.
             ("REFRESH lineage", "REFRESH TABLE lineage"),

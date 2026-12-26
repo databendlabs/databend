@@ -30,6 +30,7 @@ use databend_common_pipeline::sources::EmptySource;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::MutationLogEntry;
+use databend_common_storages_fuse::operations::RefreshCommitReceipt;
 use databend_common_storages_fuse::operations::UnifiedRefreshPartInfo;
 use databend_common_storages_fuse::operations::UnifiedRefreshPipelineParams;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -91,6 +92,7 @@ pub struct RefreshCommitSpec {
     pub expected_indexes: Vec<TableIndex>,
     pub expected_stored_columns: Vec<(ColumnId, String)>,
     pub pre_resolved_mutations: Vec<MutationLogEntry>,
+    pub commit_receipt: Option<RefreshCommitReceipt>,
 }
 
 /// Builds the unified local/distributed `RefreshSource -> [Exchange(Merge)] -> CommitSink`
@@ -135,6 +137,7 @@ pub fn build_refresh_physical_plan(
             expected_indexes: commit_spec.expected_indexes,
             expected_stored_columns: commit_spec.expected_stored_columns,
             pre_resolved_mutations: commit_spec.pre_resolved_mutations,
+            commit_receipt: commit_spec.commit_receipt,
         },
         update_stream_meta: vec![],
         recluster_info: None,

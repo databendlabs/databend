@@ -134,6 +134,32 @@ pub struct PlannedUnifiedRefresh {
     pub newly_clean_segments: Vec<Location>,
     /// True if no remaining dirty segments in the candidate snapshot were deferred by budget/limit.
     pub exhausted_snapshot: bool,
+    /// Number of candidate index objects inspected via `IndexPresence` during this planning call.
+    pub presence_checked_files: usize,
+}
+
+fn unscheduled_stored_column_for_index<'a>(
+    table_schema: &'a expr::TableSchema,
+    bm: &BlockMeta,
+    spec: &IndexSpec,
+    stored_target_ids: &[ColumnId],
+) -> (bool, Option<&'a str>) {
+    let mut unmat_not_scheduled = None;
+    let mut on_stored_col = false;
+    for &col_id in &spec.index.column_ids {
+        if let Some(f) = table_schema
+            .fields()
+            .iter()
+            .find(|f| f.column_id() == col_id)
+            && has_unmaterialized_stored_column_in_block(bm, f)
+        {
+            on_stored_col = true;
+            if !stored_target_ids.contains(&col_id) {
+                unmat_not_scheduled = Some(f.name().as_str());
+            }
+        }
+    }
+    (on_stored_col, unmat_not_scheduled)
 }
 
 fn convert_ast_index_type(ty: ast::TableIndexType) -> TableIndexType {
@@ -399,6 +425,7 @@ pub async fn plan_unified_refresh(
             planned_weighted_bytes: weighted,
             newly_clean_segments: Vec::new(),
             exhausted_snapshot: budget.user_block_limit.is_none(),
+            presence_checked_files: 0,
         }));
     }
 
@@ -642,6 +669,7 @@ pub async fn plan_unified_refresh(
     let mut newly_clean_segments: Vec<Location> = Vec::new();
     let mut matched_block_filter = false;
     let mut exhausted_snapshot = true;
+    let mut presence_checked_files = 0usize;
     let mut offset = 0usize;
 
     'seg_batches: while offset < candidate_segments.len() {
@@ -659,7 +687,7 @@ pub async fn plan_unified_refresh(
         offset = end;
 
         // Load CompactSegmentInfo once per segment in parallel.
-        let loaded_segments = try_join_all(batch.iter().map(|(seg_idx, loc)| {
+        let mut loaded_segments = try_join_all(batch.iter().map(|(seg_idx, loc)| {
             let (seg_cache, file_owner, segment_reader) = (
                 seg_cache.clone(),
                 file_owner.clone(),
@@ -713,8 +741,12 @@ pub async fn plan_unified_refresh(
 
         let mut cands: Vec<BlockCand> = Vec::new();
         let mut file_checks: Vec<(usize, u16, String, u64)> = Vec::new();
+        let mut guaranteed = 0usize;
+        let mut limit_stopped_at_seg: Option<usize> = None;
 
-        for (seg_pos_in_batch, (seg_idx, _, _, block_metas)) in loaded_segments.iter().enumerate() {
+        'scan_batch: for (seg_pos_in_batch, (seg_idx, _, _, block_metas)) in
+            loaded_segments.iter().enumerate()
+        {
             for (block_idx, bm) in block_metas.iter().enumerate() {
                 if let Some(allowed) = &pruned_allowed
                     && !allowed.contains(&(*seg_idx, block_idx))
@@ -794,6 +826,19 @@ pub async fn plan_unified_refresh(
                 let needs_vc =
                     vc_active.is_some_and(|ov| needs_sidecar_refresh(bm, ov || rewriting_variant));
 
+                let is_guaranteed = !stored_target_ids.is_empty()
+                    || missing_indexes.iter().any(|&spec_idx| {
+                        is_strict_index_only
+                            || unscheduled_stored_column_for_index(
+                                &table_schema,
+                                bm,
+                                &index_specs[spec_idx as usize],
+                                &stored_target_ids,
+                            )
+                            .1
+                            .is_none()
+                    });
+
                 cands.push(BlockCand {
                     seg_pos_in_batch,
                     index: BlockMetaIndex {
@@ -809,11 +854,26 @@ pub async fn plan_unified_refresh(
                     rewriting_variant,
                     deferred_strict_err: None,
                 });
+
+                // Stop collecting trailing candidates (and their S3 `stat`/footer checks) once
+                // enough in-memory guaranteed-dirty worker blocks already satisfy `LIMIT`.
+                if is_guaranteed {
+                    guaranteed += 1;
+                    if remaining_limit.is_some_and(|rem| guaranteed >= rem) {
+                        exhausted_snapshot = false;
+                        limit_stopped_at_seg = Some(seg_pos_in_batch);
+                        break 'scan_batch;
+                    }
+                }
             }
+        }
+        if let Some(last_seg_pos) = limit_stopped_at_seg {
+            loaded_segments.truncate(last_seg_pos + 1);
         }
 
         // Batch Inverted / Vector object existence check via adaptive prefix LIST / stat.
         if !file_checks.is_empty() {
+            presence_checked_files += file_checks.len();
             let eager = remaining_limit.is_none_or(|rem| rem >= presence.threshold());
             for (slot, spec_idx) in presence
                 .find_missing(&file_checks, io_concurrency, eager)
@@ -886,21 +946,12 @@ pub async fn plan_unified_refresh(
                 let mut filtered_missing = Vec::with_capacity(cand.missing_indexes.len());
                 for &spec_idx in &cand.missing_indexes {
                     let spec = &index_specs[spec_idx as usize];
-                    let mut unmat_not_scheduled = None;
-                    let mut on_stored_col = false;
-                    for &col_id in &spec.index.column_ids {
-                        if let Some(f) = table_schema
-                            .fields()
-                            .iter()
-                            .find(|f| f.column_id() == col_id)
-                            && has_unmaterialized_stored_column_in_block(&cand.bm, f)
-                        {
-                            on_stored_col = true;
-                            if !cand.stored_target_ids.contains(&col_id) {
-                                unmat_not_scheduled = Some(f.name().clone());
-                            }
-                        }
-                    }
+                    let (on_stored_col, unmat_not_scheduled) = unscheduled_stored_column_for_index(
+                        &table_schema,
+                        &cand.bm,
+                        spec,
+                        &cand.stored_target_ids,
+                    );
                     if let Some(col_name) = unmat_not_scheduled {
                         if is_strict_index_only && cand.deferred_strict_err.is_none() {
                             cand.deferred_strict_err = Some(ErrorCode::BadArguments(format!(
@@ -981,15 +1032,26 @@ pub async fn plan_unified_refresh(
         // Plan VirtualColumn layouts concurrently across all accepted VC-dirty segments in this batch.
         let mut planned_vc_layouts = HashMap::new();
         if let Some(planner) = &vc_planner {
+            let bound_vc_sample_pool =
+                user_limit < usize::MAX || pruner.is_some() || blk_filter.is_some();
             let runtime = planning_runtime()?;
             let vc_jobs: Vec<_> = accepted_segments
                 .iter()
                 .filter(|(_, _, _, _, seg_cands)| seg_cands.iter().any(|c| c.needs_vc))
                 .map(|(seg_idx, _, seg_info, all_seg_bms, seg_cands)| {
+                    let sample_pool: Option<Vec<Arc<BlockMeta>>> =
+                        bound_vc_sample_pool.then(|| {
+                            seg_cands
+                                .iter()
+                                .filter(|c| c.needs_vc)
+                                .map(|c| c.bm.clone())
+                                .collect()
+                        });
                     (
                         *seg_idx,
                         seg_info.summary.virtual_segment_schema.clone(),
                         all_seg_bms.clone(),
+                        sample_pool,
                         seg_cands.iter().any(|c| c.rewriting_variant),
                     )
                 })
@@ -998,28 +1060,31 @@ pub async fn plan_unified_refresh(
                 let seg_conc = vc_jobs.len().clamp(1, max_threads.clamp(2, 16));
                 let sample_workers = (max_threads / seg_conc).max(1);
                 let results = iter(vc_jobs)
-                    .map(|(seg_idx, virtual_schema, all_seg_bms, force_ov)| {
-                        let planner = planner.clone();
-                        let runtime = runtime.clone();
-                        async move {
-                            let task = AbortOnDropTask(Some(runtime.spawn(catch_unwind(
-                                async move {
-                                    let res = planner
-                                        .build_layout(
-                                            seg_idx,
-                                            virtual_schema.as_ref(),
-                                            &all_seg_bms,
-                                            sample_workers,
-                                            force_ov,
-                                        )
-                                        .await?;
-                                    Ok::<_, ErrorCode>((seg_idx, res))
-                                },
-                                "unified refresh virtual column segment planning panicked",
-                            ))));
-                            task.join().await.map_err(ErrorCode::from)?
-                        }
-                    })
+                    .map(
+                        |(seg_idx, virtual_schema, all_seg_bms, sample_pool, force_ov)| {
+                            let planner = planner.clone();
+                            let runtime = runtime.clone();
+                            async move {
+                                let task = AbortOnDropTask(Some(runtime.spawn(catch_unwind(
+                                    async move {
+                                        let res = planner
+                                            .build_layout(
+                                                seg_idx,
+                                                virtual_schema.as_ref(),
+                                                &all_seg_bms,
+                                                sample_pool.as_deref(),
+                                                sample_workers,
+                                                force_ov,
+                                            )
+                                            .await?;
+                                        Ok::<_, ErrorCode>((seg_idx, res))
+                                    },
+                                    "unified refresh virtual column segment planning panicked",
+                                ))));
+                                task.join().await.map_err(ErrorCode::from)?
+                            }
+                        },
+                    )
                     .buffered(seg_conc)
                     .try_collect::<Vec<_>>()
                     .await?;
@@ -1184,5 +1249,6 @@ pub async fn plan_unified_refresh(
         planned_weighted_bytes,
         newly_clean_segments,
         exhausted_snapshot,
+        presence_checked_files,
     }))
 }

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::TableIndexType;
@@ -41,14 +42,44 @@ pub enum RefreshComponentFilter {
     VirtualColumns { overwrite: bool },
 }
 
+/// Authorization-pinned identity slot carried across privilege validation and execution.
+/// Equality ignores the runtime pin so logical SQL plan comparisons remain structural.
+#[derive(Clone, Debug)]
+pub struct RefreshAuthPin<T>(pub Arc<OnceLock<T>>);
+
+impl<T> Default for RefreshAuthPin<T> {
+    fn default() -> Self {
+        Self(Arc::new(OnceLock::new()))
+    }
+}
+
+impl<T> PartialEq for RefreshAuthPin<T> {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<T> Eq for RefreshAuthPin<T> {}
+
+impl<T: Copy> RefreshAuthPin<T> {
+    pub fn set(&self, val: T) {
+        let _ = self.0.set(val);
+    }
+
+    pub fn get(&self) -> Option<T> {
+        self.0.get().copied()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefreshScope {
     /// `REFRESH ALL` across all non-system databases in `catalog`.
     All { catalog: String },
-    /// `REFRESH DATABASE [<catalog>.]<db>` or `REFRESH TABLES [FROM [<catalog>.]<db>]`.
+    /// `REFRESH DATABASE [<catalog>.]<db>`.
     Database {
         catalog: String,
-        database: Option<String>,
+        database: String,
+        pinned_db_id: RefreshAuthPin<u64>,
     },
     /// Single table, materialized view, or external table.
     Object {
@@ -56,6 +87,7 @@ pub enum RefreshScope {
         database: String,
         object: String,
         component: RefreshComponentFilter,
+        pinned_target: RefreshAuthPin<(u64, u64)>,
     },
 }
 
@@ -88,6 +120,7 @@ impl RefreshPlan {
                     expected_type: Some(index_type),
                     segment_locs,
                 },
+                pinned_target: RefreshAuthPin::default(),
             },
             location_selection: None,
             selection: None,

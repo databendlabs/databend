@@ -782,11 +782,14 @@ impl SegmentPlanner {
         selected: Vec<(usize, Arc<BlockMeta>)>,
         sample_workers: usize,
     ) -> Result<PlannedSegment> {
+        let bounded_pool: Option<Vec<Arc<BlockMeta>>> = (selected.len() < block_metas.len())
+            .then(|| selected.iter().map(|(_, bm)| bm.clone()).collect());
         let (layout, sampled_empty) = self
             .build_layout(
                 segment.segment_idx,
                 segment.info.summary.virtual_segment_schema.as_ref(),
                 &block_metas,
+                bounded_pool.as_deref(),
                 sample_workers,
                 false,
             )
@@ -804,6 +807,7 @@ impl SegmentPlanner {
         segment_idx: usize,
         virtual_segment_schema: Option<&VirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
+        sample_pool_override: Option<&[Arc<BlockMeta>]>,
         sample_workers: usize,
         force_overwrite: bool,
     ) -> Result<(Option<VirtualColumnLayout>, HashMap<String, ProgressValues>)> {
@@ -814,7 +818,8 @@ impl SegmentPlanner {
             block_metas.iter().map(AsRef::as_ref),
         );
 
-        let untracked_blocks: Vec<Arc<BlockMeta>> = block_metas
+        let sample_pool = sample_pool_override.unwrap_or(block_metas);
+        let untracked_blocks: Vec<Arc<BlockMeta>> = sample_pool
             .iter()
             .filter(|bm| !has_persisted_virtual_metadata(bm, overwrite))
             .cloned()

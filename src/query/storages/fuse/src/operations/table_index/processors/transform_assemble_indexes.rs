@@ -23,6 +23,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
+use databend_common_expression::Column;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
@@ -54,6 +55,7 @@ use crate::operations::table_index::inverted_index::write_pending_inverted_index
 use crate::operations::table_index::meta::BuiltSpatialIndex;
 use crate::operations::table_index::meta::IndexArtifact;
 use crate::operations::table_index::meta::PreparedBloomIndex;
+use crate::operations::table_index::meta::PreparedSpatialIndex;
 use crate::operations::table_index::meta::WrittenVectorIndex;
 use crate::operations::table_index::plan::load_existing_bloom_meta;
 use crate::operations::table_index::plan::load_existing_spatial_meta;
@@ -62,6 +64,11 @@ pub(crate) struct LoadedRetainedBloom {
     path: String,
     retained: Option<BlockFilter>,
     old_filter_keys: Vec<String>,
+}
+
+pub(crate) struct LoadedRetainedSpatial {
+    kept_columns: Vec<(String, Column)>,
+    kept_metadata: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -101,7 +108,7 @@ impl IndexArtifactAssembler {
         let mut pending_inverted = Vec::new();
         let mut pending_vectors = Vec::new();
         let mut prepared_blooms = Vec::new();
-        let mut spatial = Vec::new();
+        let mut prepared_spatial = Vec::new();
         for artifact in artifacts {
             match artifact {
                 IndexArtifact::PendingInverted(index) => pending_inverted.push(index),
@@ -112,7 +119,12 @@ impl IndexArtifactAssembler {
                         "Unencoded BloomIndex must be serialized on sync CPU thread before async upload",
                     ));
                 }
-                IndexArtifact::Spatial(index) => spatial.push(index),
+                IndexArtifact::PreparedSpatial(index) => prepared_spatial.push(index),
+                IndexArtifact::Spatial(_) => {
+                    return Err(ErrorCode::Internal(
+                        "Unencoded BuiltSpatialIndex must be serialized on sync CPU thread before async upload",
+                    ));
+                }
             }
         }
 
@@ -176,8 +188,8 @@ impl IndexArtifactAssembler {
         for prepared in prepared_blooms {
             written_bytes += self.write_prepared_bloom(updated, prepared).await?;
         }
-        if !spatial.is_empty() {
-            written_bytes += self.merge_spatial(updated, spatial).await?;
+        for prepared in prepared_spatial {
+            written_bytes += self.write_prepared_spatial(updated, prepared).await?;
         }
         Ok(written_bytes)
     }
@@ -359,32 +371,85 @@ impl IndexArtifactAssembler {
         Ok(written_size)
     }
 
-    async fn merge_spatial(
+    /// Async I/O stage: loads retained non-replaced Spatial columns from existing `_i_s/` file.
+    pub(crate) async fn load_retained_spatial(
         &self,
-        block: &mut BlockMeta,
+        block: &BlockMeta,
+        results: &[BuiltSpatialIndex],
+    ) -> Result<LoadedRetainedSpatial> {
+        let Some(old) =
+            load_existing_spatial_meta(&self.operator, block, self.ctx.cache_policy()).await?
+        else {
+            return Ok(LoadedRetainedSpatial {
+                kept_columns: Vec::new(),
+                kept_metadata: Vec::new(),
+            });
+        };
+        let location = block
+            .spatial_index_location
+            .as_ref()
+            .ok_or_else(|| ErrorCode::Internal("Missing spatial index location"))?;
+        let mut replaced = HashSet::new();
+        let mut replaced_indexes = HashSet::new();
+        for r in results {
+            replaced_indexes.insert(r.name.as_str());
+            replaced.extend(r.ids.iter().map(ToString::to_string));
+        }
+        let names: Vec<String> = old
+            .columns
+            .iter()
+            .map(|(name, _)| name)
+            .filter(|name| !replaced.contains(name.strip_suffix("_srid").unwrap_or(name)))
+            .cloned()
+            .collect();
+        let kept = if names.is_empty() {
+            Vec::new()
+        } else {
+            load_spatial_index_files(
+                self.operator.clone(),
+                &ReadSettings::from_ctx(&self.ctx)?,
+                &names,
+                &location.0,
+                self.ctx.cache_policy(),
+            )
+            .await?
+        };
+        let kept_columns = names.into_iter().zip(kept).collect();
+        let kept_metadata = old
+            .metadata
+            .iter()
+            .filter(|(name, _)| !replaced_indexes.contains(name.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Ok(LoadedRetainedSpatial {
+            kept_columns,
+            kept_metadata,
+        })
+    }
+
+    /// Sync CPU stage: merges retained and newly built Spatial R-tree columns and serializes
+    /// Parquet bytes (`blocks_to_parquet` Zstd) strictly off `GlobalIORuntime`.
+    pub(crate) fn encode_merged_spatial(
+        &self,
+        block: &BlockMeta,
+        loaded: LoadedRetainedSpatial,
         results: Vec<BuiltSpatialIndex>,
-    ) -> Result<u64> {
+    ) -> Result<PreparedSpatialIndex> {
         let start = Instant::now();
         info!(
             "Start assemble spatial indexes for block: {}",
             block.location.0
         );
-        let existing_spatial =
-            load_existing_spatial_meta(&self.operator, block, self.ctx.cache_policy()).await?;
         let mut columns = BTreeMap::new();
         let mut metadata = BTreeMap::new();
-        let mut stats = block.spatial_stats.take().unwrap_or_default();
-        let mut replaced = HashSet::new();
-        let mut replaced_indexes = HashSet::new();
+        let mut stats = block.spatial_stats.clone().unwrap_or_default();
         for BuiltSpatialIndex {
             columns: result,
             stats: new_stats,
             ids,
-            name,
+            ..
         } in results
         {
-            replaced_indexes.insert(name);
-            replaced.extend(ids.iter().map(ToString::to_string));
             stats.retain(|id, _| !ids.contains(id));
             if let Some(new_stats) = new_stats {
                 stats.extend(new_stats);
@@ -398,36 +463,11 @@ impl IndexArtifactAssembler {
                 }
             }
         }
-        if let Some(old) = &existing_spatial {
-            let location = block
-                .spatial_index_location
-                .as_ref()
-                .ok_or_else(|| ErrorCode::Internal("Missing spatial index location"))?;
-            let names = old
-                .columns
-                .iter()
-                .map(|(name, _)| name)
-                .filter(|name| !replaced.contains(name.strip_suffix("_srid").unwrap_or(name)))
-                .cloned()
-                .collect::<Vec<_>>();
-            let kept = load_spatial_index_files(
-                self.operator.clone(),
-                &ReadSettings::from_ctx(&self.ctx)?,
-                &names,
-                &location.0,
-                self.ctx.cache_policy(),
-            )
-            .await?;
-            for (name, column) in names.into_iter().zip(kept) {
-                columns.insert(name, BlockEntry::Column(column));
-            }
-            for (name, version) in &old.metadata {
-                if !replaced_indexes.contains(name) {
-                    metadata
-                        .entry(name.clone())
-                        .or_insert_with(|| version.clone());
-                }
-            }
+        for (name, column) in loaded.kept_columns {
+            columns.insert(name, BlockEntry::Column(column));
+        }
+        for (name, version) in loaded.kept_metadata {
+            metadata.entry(name).or_insert(version);
         }
         let mut result = SpatialIndexResult::default();
         for (name, column) in columns {
@@ -458,16 +498,28 @@ impl IndexArtifactAssembler {
                     .block_spatial_index_location(self.table_meta_timestamps),
             )?)
         };
-        let written_size = state.as_ref().map_or(0, |state| state.size);
-        block.spatial_index_size = state.as_ref().map(|state| state.size);
-        block.spatial_index_location = state.as_ref().map(|state| state.location.clone());
-        block.spatial_stats = (!stats.is_empty()).then_some(stats);
         info!(
             "Finish assemble spatial indexes for block: {}, cost={} ms",
             block.location.0,
             start.elapsed().as_millis()
         );
-        BlockWriter::write_down_spatial_index_state(&self.operator, state).await?;
+        Ok(PreparedSpatialIndex {
+            state,
+            stats: (!stats.is_empty()).then_some(stats),
+        })
+    }
+
+    /// Async I/O stage: uploads pre-encoded Spatial Parquet bytes and stamps `BlockMeta`.
+    async fn write_prepared_spatial(
+        &self,
+        block: &mut BlockMeta,
+        prepared: PreparedSpatialIndex,
+    ) -> Result<u64> {
+        let written_size = prepared.state.as_ref().map_or(0, |state| state.size);
+        block.spatial_index_size = prepared.state.as_ref().map(|state| state.size);
+        block.spatial_index_location = prepared.state.as_ref().map(|state| state.location.clone());
+        block.spatial_stats = prepared.stats;
+        BlockWriter::write_down_spatial_index_state(&self.operator, prepared.state).await?;
         Ok(written_size)
     }
 }

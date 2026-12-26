@@ -23,6 +23,7 @@ use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
@@ -130,13 +131,19 @@ pub(crate) fn needs_spatial_refresh(
     spatial: Option<&SpatialIndexMeta>,
 ) -> bool {
     let stats = block.spatial_stats.as_ref();
+    let is_proven_unindexable =
+        |id: &ColumnId| stats.and_then(|s| s.get(id)).is_some_and(|st| !st.is_valid);
+    if !index.column_ids.is_empty() && index.column_ids.iter().all(is_proven_unindexable) {
+        return false;
+    }
     let Some(meta) = spatial else {
         return true;
     };
     meta.metadata.get(&index.name) != Some(&index.version)
         || !index.column_ids.iter().all(|id| {
-            meta.columns.iter().any(|(name, _)| name == &id.to_string())
-                && stats.is_some_and(|stats| stats.contains_key(id))
+            is_proven_unindexable(id)
+                || (meta.columns.iter().any(|(name, _)| name == &id.to_string())
+                    && stats.and_then(|s| s.get(id)).is_some_and(|st| st.is_valid))
         })
 }
 
@@ -147,8 +154,10 @@ pub(crate) async fn load_existing_bloom_meta(
 ) -> Result<Option<Arc<BloomIndexMeta>>> {
     let path =
         TableMetaLocationGenerator::gen_bloom_index_location_from_block_location(&block.location.0);
-    let Ok(stat) = operator.stat(&path).await else {
-        return Ok(None);
+    let stat = match operator.stat(&path).await {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
     let meta =
         load_index_meta(operator.clone(), &path, stat.content_length(), None, policy).await?;
@@ -160,11 +169,15 @@ pub(crate) async fn load_existing_spatial_meta(
     block: &BlockMeta,
     policy: CachePolicy,
 ) -> Result<Option<Arc<SpatialIndexMeta>>> {
-    match &block.spatial_index_location {
-        Some(location) if operator.stat(&location.0).await.is_ok() => Ok(Some(
+    let Some(location) = &block.spatial_index_location else {
+        return Ok(None);
+    };
+    match operator.stat(&location.0).await {
+        Ok(_) => Ok(Some(
             load_spatial_index_meta(operator.clone(), &location.0, policy).await?,
         )),
-        _ => Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 

@@ -337,7 +337,7 @@ async fn count_mv_snapshots(fixture: &TestFixture, db: &str, mv: &str) -> anyhow
     Ok(val.to_string().parse::<u64>()?)
 }
 
-/// Database-scoped refreshes (`REFRESH DATABASE` / `REFRESH TABLES FROM`) must check `SELECT`
+/// Database-scoped refreshes (`REFRESH DATABASE`) must check `SELECT`
 /// privileges on every MV source table before executing incremental/full MV refresh.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_batch_refresh_database_enforces_cross_db_mv_source_select() -> anyhow::Result<()> {
@@ -423,25 +423,20 @@ async fn test_batch_refresh_database_enforces_cross_db_mv_source_select() -> any
     );
 
     // Batch refreshes isolate `mv` as FAILED with Permission denied without refreshing it.
-    for sql in [
-        "REFRESH DATABASE mv_rbac_dst",
-        "REFRESH TABLES FROM mv_rbac_dst",
-    ] {
-        let blocks = fixture
-            .execute_query(sql)
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        let outcomes = decode_refresh_outcomes(&blocks);
-        assert_eq!(outcomes.len(), 1, "{sql}: {outcomes:?}");
-        assert_eq!(outcomes[0].0, "mv");
-        assert_eq!(outcomes[0].1, "FAILED");
-        let msg = outcomes[0].2.as_deref().unwrap_or_default();
-        assert!(
-            msg.contains("Permission denied"),
-            "expected Permission denied in {sql}, got: {msg}"
-        );
-    }
+    let blocks = fixture
+        .execute_query("REFRESH DATABASE mv_rbac_dst")
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let outcomes = decode_refresh_outcomes(&blocks);
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0].0, "mv");
+    assert_eq!(outcomes[0].1, "FAILED");
+    let msg = outcomes[0].2.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("Permission denied"),
+        "expected Permission denied, got: {msg}"
+    );
 
     // Verify `mv_rbac_dst.mv` did not advance while unauthorized.
     session.set_authed_user(admin.clone(), None).await?;

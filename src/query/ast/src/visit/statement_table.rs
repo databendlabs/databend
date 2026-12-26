@@ -643,35 +643,12 @@ impl Walk for RefreshStmt {
                 }
                 try_walk!(database.walk(visitor));
             }
-            RefreshTarget::Tables { catalog, database } => {
-                if let Some(c) = catalog {
-                    try_walk!(c.walk(visitor));
-                }
-                if let Some(d) = database {
-                    try_walk!(d.walk(visitor));
-                }
-            }
             RefreshTarget::Object {
                 catalog,
                 database,
                 name,
-                component,
             } => {
                 try_walk!((catalog, database, name).walk(visitor));
-                match component {
-                    RefreshComponentClause::StoredColumns { columns } => {
-                        for col in columns {
-                            try_walk!(col.walk(visitor));
-                        }
-                    }
-                    RefreshComponentClause::Indexes { names } => {
-                        for idx in names {
-                            try_walk!(idx.walk(visitor));
-                        }
-                    }
-                    RefreshComponentClause::All | RefreshComponentClause::VirtualColumns { .. } => {
-                    }
-                }
             }
         }
         if let Some(sel) = &self.selection {
@@ -694,35 +671,12 @@ impl WalkMut for RefreshStmt {
                 }
                 try_walk!(database.walk_mut(visitor));
             }
-            RefreshTarget::Tables { catalog, database } => {
-                if let Some(c) = catalog {
-                    try_walk!(c.walk_mut(visitor));
-                }
-                if let Some(d) = database {
-                    try_walk!(d.walk_mut(visitor));
-                }
-            }
             RefreshTarget::Object {
                 catalog,
                 database,
                 name,
-                component,
             } => {
                 try_walk!((catalog, database, name).walk_mut(visitor));
-                match component {
-                    RefreshComponentClause::StoredColumns { columns } => {
-                        for col in columns {
-                            try_walk!(col.walk_mut(visitor));
-                        }
-                    }
-                    RefreshComponentClause::Indexes { names } => {
-                        for idx in names {
-                            try_walk!(idx.walk_mut(visitor));
-                        }
-                    }
-                    RefreshComponentClause::All | RefreshComponentClause::VirtualColumns { .. } => {
-                    }
-                }
             }
         }
         if let Some(sel) = &mut self.selection {

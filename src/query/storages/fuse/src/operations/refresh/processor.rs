@@ -62,10 +62,12 @@ use crate::operations::refresh::part::UnifiedRefreshPartInfo;
 use crate::operations::refresh::part::VirtualRefreshMode;
 use crate::operations::stored_column::ORIGIN_IDS;
 use crate::operations::stored_column::stored_sql;
+use crate::operations::table_index::BuiltSpatialIndex;
 use crate::operations::table_index::IndexArtifact;
 use crate::operations::table_index::IndexArtifactAssembler;
 use crate::operations::table_index::IndexSpec;
 use crate::operations::table_index::LoadedRetainedBloom;
+use crate::operations::table_index::LoadedRetainedSpatial;
 use crate::operations::table_index::build_index_artifacts_for_block;
 use crate::operations::table_index::build_index_specs;
 use crate::operations::virtual_column::build_virtual_column_state;
@@ -129,8 +131,16 @@ enum ProcessorState {
     Read(PreparedWork),
     BuildRaw(PreparedWork, BlockReadResult),
     BuildPreDecoded(PreparedWork, DataBlock),
-    LoadExistingBloom(BuiltPayload, Vec<BloomIndex>),
-    EncodeBloom(BuiltPayload, LoadedRetainedBloom, Vec<BloomIndex>),
+    LoadRetainedIndexes {
+        payload: BuiltPayload,
+        blooms: Vec<BloomIndex>,
+        spatials: Vec<BuiltSpatialIndex>,
+    },
+    EncodeMergedIndexes {
+        payload: BuiltPayload,
+        loaded_bloom: Option<(LoadedRetainedBloom, Vec<BloomIndex>)>,
+        loaded_spatial: Option<(LoadedRetainedSpatial, Vec<BuiltSpatialIndex>)>,
+    },
     Write(BuiltPayload),
     Out(DataBlock),
 }
@@ -361,18 +371,24 @@ impl UnifiedRefreshProcessor {
 
     fn route_after_cpu_build(mut payload: BuiltPayload) -> ProcessorState {
         let mut blooms = Vec::new();
+        let mut spatials = Vec::new();
         let mut others = Vec::with_capacity(payload.index_artifacts.len());
         for art in payload.index_artifacts {
             match art {
                 IndexArtifact::Bloom(b) => blooms.push(b),
+                IndexArtifact::Spatial(s) => spatials.push(s),
                 other => others.push(other),
             }
         }
         payload.index_artifacts = others;
-        if blooms.is_empty() {
+        if blooms.is_empty() && spatials.is_empty() {
             ProcessorState::Write(payload)
         } else {
-            ProcessorState::LoadExistingBloom(payload, blooms)
+            ProcessorState::LoadRetainedIndexes {
+                payload,
+                blooms,
+                spatials,
+            }
         }
     }
 }
@@ -424,14 +440,14 @@ impl pipe::Processor for UnifiedRefreshProcessor {
                 }
             }
             s @ (ProcessorState::Read(_)
-            | ProcessorState::LoadExistingBloom(..)
+            | ProcessorState::LoadRetainedIndexes { .. }
             | ProcessorState::Write(_)) => {
                 self.state = s;
                 Ok(pipe::Event::Async)
             }
             s @ (ProcessorState::BuildRaw(..)
             | ProcessorState::BuildPreDecoded(..)
-            | ProcessorState::EncodeBloom(..)) => {
+            | ProcessorState::EncodeMergedIndexes { .. }) => {
                 self.state = s;
                 Ok(pipe::Event::Sync)
             }
@@ -474,14 +490,30 @@ impl pipe::Processor for UnifiedRefreshProcessor {
             ProcessorState::BuildPreDecoded(w, pre_block) => {
                 self.state = Self::route_after_cpu_build(self.build_from_decoded(w, pre_block)?);
             }
-            ProcessorState::EncodeBloom(mut payload, loaded, blooms) => {
-                let prepared = self
-                    .cfg
-                    .index_assembler
-                    .encode_merged_bloom(loaded, blooms)?;
-                payload
-                    .index_artifacts
-                    .push(IndexArtifact::PreparedBloom(prepared));
+            ProcessorState::EncodeMergedIndexes {
+                mut payload,
+                loaded_bloom,
+                loaded_spatial,
+            } => {
+                if let Some((loaded, blooms)) = loaded_bloom {
+                    let prepared = self
+                        .cfg
+                        .index_assembler
+                        .encode_merged_bloom(loaded, blooms)?;
+                    payload
+                        .index_artifacts
+                        .push(IndexArtifact::PreparedBloom(prepared));
+                }
+                if let Some((loaded, spatials)) = loaded_spatial {
+                    let prepared = self.cfg.index_assembler.encode_merged_spatial(
+                        &payload.part.block_meta,
+                        loaded,
+                        spatials,
+                    )?;
+                    payload
+                        .index_artifacts
+                        .push(IndexArtifact::PreparedSpatial(prepared));
+                }
                 self.state = ProcessorState::Write(payload);
             }
             _ => {
@@ -517,12 +549,35 @@ impl pipe::Processor for UnifiedRefreshProcessor {
                 metrics_inc_refresh_read_bytes(compressed_bytes);
                 self.state = ProcessorState::BuildRaw(w, res);
             }
-            ProcessorState::LoadExistingBloom(payload, blooms) => {
-                let loaded = cfg
-                    .index_assembler
-                    .load_retained_bloom(&payload.part.block_meta, &blooms)
-                    .await?;
-                self.state = ProcessorState::EncodeBloom(payload, loaded, blooms);
+            ProcessorState::LoadRetainedIndexes {
+                payload,
+                blooms,
+                spatials,
+            } => {
+                let assembler = &cfg.index_assembler;
+                let bm = &payload.part.block_meta;
+                let bloom_fut = async {
+                    if blooms.is_empty() {
+                        Ok::<_, ErrorCode>(None)
+                    } else {
+                        let loaded = assembler.load_retained_bloom(bm, &blooms).await?;
+                        Ok(Some((loaded, blooms)))
+                    }
+                };
+                let spatial_fut = async {
+                    if spatials.is_empty() {
+                        Ok::<_, ErrorCode>(None)
+                    } else {
+                        let loaded = assembler.load_retained_spatial(bm, &spatials).await?;
+                        Ok(Some((loaded, spatials)))
+                    }
+                };
+                let (loaded_bloom, loaded_spatial) = futures::try_join!(bloom_fut, spatial_fut)?;
+                self.state = ProcessorState::EncodeMergedIndexes {
+                    payload,
+                    loaded_bloom,
+                    loaded_spatial,
+                };
             }
             ProcessorState::Write(payload) => {
                 let BuiltPayload {
@@ -613,6 +668,7 @@ impl pipe::Processor for UnifiedRefreshProcessor {
                 let mut entries = Vec::with_capacity(2);
                 let effective_vc_draft = vc_draft.filter(|draft| {
                     !(draft.is_authoritative_empty()
+                        && !had_stored
                         && part.block_meta.has_authoritative_empty_virtual_paths())
                 });
                 if had_indexes || effective_vc_draft.is_some() {

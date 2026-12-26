@@ -306,6 +306,39 @@ SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_unified_refresh_e
 ----
 1
 
+## 7. Pathless `S1` (`EmptyPaths`) block + newly added pathless `STORED` `VARIANT` column
+##    preserves authoritative `S1` metadata across fused Stored + Virtual refresh!
+statement ok
+CREATE TABLE t_s1_stored (id INT, v VARIANT) ENABLE_VIRTUAL_COLUMN = TRUE;
+
+statement ok
+INSERT INTO t_s1_stored VALUES (1, '[]');
+
+statement ok
+REFRESH t_s1_stored;
+
+statement ok
+ALTER TABLE t_s1_stored ADD COLUMN v_stored VARIANT AS (parse_json('{}')) STORED;
+
+statement ok
+REFRESH t_s1_stored;
+
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_ee', 't_s1_stored');
+----
+3
+
+# Legacy independent virtual-column refresh confirms `S1` remained authoritative (`0` dirty blocks, `0` new snapshots)!
+query I
+REFRESH VIRTUAL COLUMN FOR t_s1_stored;
+----
+0
+
+query I
+SELECT count(*) FROM fuse_snapshot('test_unified_refresh_ee', 't_s1_stored');
+----
+3
+
 statement ok
 UNSET vector_index_build_threshold;
 

@@ -19,4 +19,5 @@ mod transform_build_index;
 
 pub(crate) use transform_assemble_indexes::IndexArtifactAssembler;
 pub(crate) use transform_assemble_indexes::LoadedRetainedBloom;
+pub(crate) use transform_assemble_indexes::LoadedRetainedSpatial;
 pub(crate) use transform_build_index::build_index_artifacts_for_block;

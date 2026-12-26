@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use databend_common_ast::ast::TableIndexType as AstTableIndexType;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_expression::DataBlock;
@@ -24,17 +26,32 @@ use databend_common_meta_app::principal::GrantObject;
 use databend_common_meta_app::principal::UserInfo;
 use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::UpsertTableOptionReq;
+use databend_common_sql::plans::Plan;
+use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::SegmentInfoReader;
+use databend_common_storages_fuse::operations::RefreshCommitOutcome;
+use databend_common_storages_fuse::operations::RefreshCommitReceipt;
+use databend_common_storages_fuse::operations::RefreshPlanBudget;
+use databend_common_storages_fuse::operations::plan_unified_refresh;
 use databend_meta_client::types::MatchSeq;
+use databend_query::interpreters::InterpreterFactory;
+use databend_query::physical_plans::RefreshCommitSpec;
+use databend_query::physical_plans::RefreshSpec;
+use databend_query::physical_plans::build_refresh_physical_plan;
+use databend_query::pipelines::executor::ExecutorSettings;
+use databend_query::pipelines::executor::PipelineCompleteExecutor;
+use databend_query::schedulers::build_query_pipeline_without_render_result_set;
 use databend_query::sessions::TableContextProgress;
 use databend_query::sessions::TableContextTableAccess;
+use databend_query::sql::Planner;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_table_meta::table::OPT_KEY_LEGACY_SNAPSHOT_LOC;
 use databend_storages_common_table_meta::table::OPT_KEY_SNAPSHOT_LOCATION;
 use futures_util::TryStreamExt;
+use parking_lot::Mutex;
 
 #[derive(Debug)]
 struct SummaryRow {
@@ -349,14 +366,12 @@ async fn test_virtual_column_super_privilege_and_role_scoped_clean_ledger() -> a
         .grant_privileges(&tbl_grant, UserPrivilegeType::Alter.into());
     session.set_authed_user(alter_user, None).await?;
 
-    // 1. Both legacy and unified explicit virtual-column refresh spellings require SUPER.
-    for sql in [
-        "REFRESH VIRTUAL COLUMN FOR vc_rbac_db.t_vc",
-        "REFRESH TABLE vc_rbac_db.t_vc VIRTUAL COLUMNS",
-    ] {
-        let err = fixture.execute_command(sql).await.unwrap_err();
-        assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{sql}: {err}");
-    }
+    // 1. Explicit virtual-column refresh requires SUPER.
+    let err = fixture
+        .execute_command("REFRESH VIRTUAL COLUMN FOR vc_rbac_db.t_vc")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PERMISSION_DENIED, "{err}");
 
     // 2. Database refresh under ALTER-only role refreshes the async inverted index while skipping `_vb_v2`.
     let blocks_alter = fixture
@@ -452,6 +467,374 @@ async fn test_batch_refresh_discovers_legacy_snapshot_loc_table() -> anyhow::Res
     assert_eq!(rows[0].components, "index");
     assert_eq!(rows[0].refreshed_blocks, 1);
     assert_eq!(rows[0].status, "REFRESHED");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_superseded_all_quantum_noop_does_not_certify_partial_index_snapshot()
+-> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    for sql in [
+        format!("CREATE TABLE {db}.t_noop (id INT, a STRING, b STRING)"),
+        format!("INSERT INTO {db}.t_noop VALUES (1, 'alpha', 'beta')"),
+        format!("CREATE ASYNC INVERTED INDEX idx_a ON {db}.t_noop(a)"),
+        format!("CREATE ASYNC INVERTED INDEX idx_b ON {db}.t_noop(b)"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    // 1. Plan a full `All` quantum (`idx_a` + `idx_b`) against base snapshot `S0`.
+    let ctx = fixture.new_query_ctx().await?;
+    let tbl = ctx.get_table("default", &db, "t_noop").await?;
+    let fuse = FuseTable::try_from_table(tbl.as_ref())?;
+    let planned = plan_unified_refresh(
+        ctx.clone(),
+        fuse,
+        &RefreshComponentFilter::All,
+        None,
+        None,
+        RefreshPlanBudget {
+            allow_stored_in_all: true,
+            allow_virtual_in_all: true,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("both async indexes must be dirty on S0");
+    assert_eq!(planned.active_indexes.len(), 2);
+
+    let receipt: RefreshCommitReceipt = Arc::new(Mutex::new(None));
+    let index_names = planned
+        .active_indexes
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
+    let plan = build_refresh_physical_plan(
+        &ctx,
+        fuse,
+        planned.snapshot.clone(),
+        planned.parts,
+        RefreshSpec {
+            index_names,
+            segment_layouts: planned.segment_layouts,
+            presampled_blocks: planned.presampled_blocks,
+            table_meta_timestamps: planned.table_meta_timestamps,
+        },
+        RefreshCommitSpec {
+            expected_indexes: planned.active_indexes,
+            expected_stored_columns: planned.expected_stored_columns,
+            pre_resolved_mutations: planned.pre_resolved_mutations,
+            commit_receipt: Some(receipt.clone()),
+        },
+    )?;
+
+    // 2. Before `All` commits, a concurrent single-index refresh commits `S_partial` (`prev = S0`)
+    //    with only `idx_a` built (`idx_b` still absent).
+    fixture
+        .execute_command(&format!("REFRESH INVERTED INDEX idx_a ON {db}.t_noop"))
+        .await?;
+
+    // 3. Execute the superseded `All` quantum: `CommitSink` hits `is_noop_against` and skips
+    //    publishing its snapshot, recording `RefreshCommitOutcome::SupersededNoop`.
+    let mut build_res = build_query_pipeline_without_render_result_set(&ctx, &plan).await?;
+    build_res.set_max_threads(2);
+    let settings = ExecutorSettings::try_create(ctx.clone())?;
+    let mut pipelines = build_res.sources_pipelines;
+    pipelines.push(build_res.main_pipeline);
+    let executor = PipelineCompleteExecutor::from_pipelines(pipelines, settings)?;
+    executor.execute().await?;
+    assert_eq!(
+        *receipt.lock(),
+        Some(RefreshCommitOutcome::SupersededNoop),
+        "superseded is_noop_against refresh must record SupersededNoop"
+    );
+
+    // 4. Subsequent `REFRESH DATABASE` must NOT treat `S_partial` as clean and must build `idx_b`.
+    let blocks = fixture
+        .execute_query(&format!("REFRESH DATABASE {db}"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let rows = decode_summary_rows(&blocks);
+    assert_eq!(rows.len(), 1, "idx_b must still be refreshed, got {rows:?}");
+    assert_eq!(rows[0].object, "t_noop");
+    assert_eq!(rows[0].components, "index");
+    assert_eq!(rows[0].refreshed_blocks, 1);
+    assert_eq!(rows[0].status, "REFRESHED");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_refresh_inverted_index_limit_bounds_presence_checks() -> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    for sql in [
+        "SET enable_compact_after_write = 0".to_string(),
+        format!("CREATE TABLE {db}.t_lim (id INT, body STRING) ROW_PER_BLOCK = 1"),
+        format!(
+            "INSERT INTO {db}.t_lim SELECT number, concat('doc_', to_string(number)) FROM numbers(8)"
+        ),
+        format!("CREATE ASYNC INVERTED INDEX idx_lim ON {db}.t_lim(body)"),
+        // Index blocks 1..7 inside the single 8-block segment, leaving block 0 (`id = 0`) unindexed.
+        format!("REFRESH TABLE {db}.t_lim WHERE id >= 1"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    let filter = RefreshComponentFilter::Indexes {
+        names: vec!["idx_lim".to_string()],
+        expected_type: Some(AstTableIndexType::Inverted),
+        segment_locs: None,
+    };
+
+    // Confirm all 8 blocks live inside a single segment, and with block 0 guaranteed dirty + `LIMIT 1`,
+    // zero trailing blocks (1..7) are added to `IndexPresence`.
+    let ctx = fixture.new_query_ctx().await?;
+    let tbl = ctx.get_table("default", &db, "t_lim").await?;
+    let fuse = FuseTable::try_from_table(tbl.as_ref())?;
+    let snap = fuse.read_table_snapshot().await?.expect("snapshot");
+    assert_eq!(snap.segments.len(), 1);
+    assert_eq!(snap.summary.block_count, 8);
+
+    let planned = plan_unified_refresh(ctx.clone(), fuse, &filter, None, None, RefreshPlanBudget {
+        user_block_limit: Some(1),
+        ..Default::default()
+    })
+    .await?
+    .expect("block 0 must be planned");
+    assert_eq!(planned.parts.len(), 1);
+    assert_eq!(planned.presence_checked_files, 0);
+    assert!(!planned.exhausted_snapshot);
+
+    // Refresh that final block and confirm the table is now 100% indexed.
+    fixture
+        .execute_command(&format!(
+            "REFRESH INVERTED INDEX idx_lim ON {db}.t_lim LIMIT 1"
+        ))
+        .await?;
+    let ctx2 = fixture.new_query_ctx().await?;
+    let tbl2 = ctx2.get_table("default", &db, "t_lim").await?;
+    let fuse2 = FuseTable::try_from_table(tbl2.as_ref())?;
+    assert!(
+        plan_unified_refresh(
+            ctx2,
+            fuse2,
+            &filter,
+            None,
+            None,
+            RefreshPlanBudget::default(),
+        )
+        .await?
+        .is_none()
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_database_refresh_pins_authorized_db_id_and_rejects_unsupported_view()
+-> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    for sql in [
+        "CREATE DATABASE db_allowed",
+        "CREATE DATABASE db_private",
+        "CREATE TABLE db_allowed.t_ok (id INT, body STRING)",
+        "INSERT INTO db_allowed.t_ok VALUES (1, 'ok')",
+        "CREATE ASYNC INVERTED INDEX idx_ok ON db_allowed.t_ok(body)",
+        "CREATE TABLE db_private.t_secret (id INT, body STRING)",
+        "INSERT INTO db_private.t_secret VALUES (1, 'secret')",
+        "CREATE ASYNC INVERTED INDEX idx_sec ON db_private.t_secret(body)",
+        "CREATE VIEW db_allowed.v_logical AS SELECT id FROM db_allowed.t_ok",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+
+    // 1. Direct `REFRESH TABLE` on a logical VIEW must fail rather than masquerading as an external cache refresh.
+    let view_err = fixture
+        .execute_command("REFRESH TABLE db_allowed.v_logical")
+        .await
+        .unwrap_err();
+    assert_eq!(view_err.code(), ErrorCode::BAD_ARGUMENTS, "{view_err}");
+
+    // 2. Authorize `REFRESH DATABASE db_allowed` under an ID-scoped grant, swap `db_private` into
+    //    the name `db_allowed` before `interpreter.execute`, and verify execution is rejected
+    //    without touching `db_private.t_secret`!
+    let admin_ctx = fixture.new_query_ctx().await?;
+    let admin_session = admin_ctx.get_current_session();
+    let mut admin_user = admin_session.get_current_user()?;
+    admin_user.grants.grant_role("account_admin".to_string());
+    admin_session
+        .set_authed_user(admin_user.clone(), None)
+        .await?;
+    admin_session
+        .set_current_role_checked("account_admin")
+        .await?;
+    let catalog = admin_ctx.get_default_catalog()?;
+    let tenant = admin_ctx.get_tenant();
+    let allowed_db_id = catalog
+        .get_database(&tenant, "db_allowed")
+        .await?
+        .get_db_info()
+        .database_id
+        .db_id;
+    let secret_snap_before = FuseTable::try_from_table(
+        catalog
+            .get_table(&tenant, "db_private", "t_secret")
+            .await?
+            .as_ref(),
+    )?
+    .snapshot_loc();
+
+    admin_session.set_current_role_checked("public").await?;
+    admin_session
+        .set_secondary_roles_checked(Some(vec![]))
+        .await?;
+    let mut scoped_user = UserInfo::new("db_id_pinned_user", "%", AuthInfo::None);
+    let db_grant = GrantObject::DatabaseById("default".into(), allowed_db_id);
+    scoped_user
+        .grants
+        .grant_privileges(&db_grant, UserPrivilegeType::Usage.into());
+    scoped_user
+        .grants
+        .grant_privileges(&db_grant, UserPrivilegeType::Alter.into());
+    admin_session.set_authed_user(scoped_user, None).await?;
+
+    let refresh_ctx = fixture.new_query_ctx().await?;
+    let mut planner = Planner::new(refresh_ctx.clone());
+    let (plan, _) = planner.plan_sql("REFRESH DATABASE db_allowed").await?;
+    assert!(matches!(plan, Plan::Refresh(_)));
+    let interpreter = InterpreterFactory::get(refresh_ctx.clone(), &plan).await?;
+
+    // Switch back to admin on session to perform the concurrent database rename swap before execution.
+    admin_session.set_authed_user(admin_user, None).await?;
+    admin_session
+        .set_current_role_checked("account_admin")
+        .await?;
+    for sql in [
+        "ALTER DATABASE db_allowed RENAME TO db_allowed_moved",
+        "ALTER DATABASE db_private RENAME TO db_allowed",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+
+    let exec_err = interpreter
+        .execute(refresh_ctx)
+        .await
+        .err()
+        .expect("swapped database must fail");
+    assert_eq!(
+        exec_err.code(),
+        ErrorCode::INVALID_OPERATION,
+        "swapped database must be rejected by pinned db_id: {exec_err}"
+    );
+
+    let secret_snap_after = FuseTable::try_from_table(
+        catalog
+            .get_table(&tenant, "db_allowed", "t_secret")
+            .await?
+            .as_ref(),
+    )?
+    .snapshot_loc();
+    assert_eq!(
+        secret_snap_before, secret_snap_after,
+        "replacement database table must never be modified"
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_spatial_all_null_block_does_not_starve_limit_and_bounded_limit_skips_trailing_vc_sampling()
+-> anyhow::Result<()> {
+    let fixture = TestFixture::setup().await?;
+    fixture.create_default_database().await?;
+    let db = fixture.default_db_name();
+
+    // Part A: All-NULL spatial segment 0 (prepended newest) in front of valid spatial segment 1
+    // under repeated `LIMIT 1` must skip proven-unindexable segment 0, build segment 1, and converge.
+    for sql in [
+        "SET enable_compact_after_write = 0".to_string(),
+        format!("CREATE TABLE {db}.t_sp (id INT, g GEOMETRY NULL)"),
+        format!("INSERT INTO {db}.t_sp VALUES (2, to_geometry('POINT(1 2)'))"),
+        format!("INSERT INTO {db}.t_sp VALUES (1, NULL)"),
+        format!("CREATE ASYNC SPATIAL INDEX idx_sp ON {db}.t_sp(g)"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    let sp_ctx = fixture.new_query_ctx().await?;
+    let sp_tbl = sp_ctx.get_table("default", &db, "t_sp").await?;
+    let sp_snap = FuseTable::try_from_table(sp_tbl.as_ref())?
+        .read_table_snapshot()
+        .await?
+        .expect("t_sp snapshot");
+    assert_eq!(sp_snap.segments.len(), 2);
+
+    // 1st `LIMIT 1` skips proven-unindexable all-NULL segment 0 and builds R-tree on segment 1;
+    // 2nd `LIMIT 1` observes 0 remaining dirty blocks (`CLEAN`) instead of starving on segment 0.
+    let b1 = fixture
+        .execute_query(&format!("REFRESH TABLE {db}.t_sp LIMIT 1"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let r1 = &decode_summary_rows(&b1)[0];
+    assert_eq!(r1.refreshed_blocks, 1);
+    assert_eq!(r1.status, "PARTIAL_LIMIT");
+
+    let b2 = fixture
+        .execute_query(&format!("REFRESH TABLE {db}.t_sp LIMIT 1"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let r2 = &decode_summary_rows(&b2)[0];
+    assert_eq!(r2.refreshed_blocks, 0);
+    assert_eq!(r2.status, "CLEAN");
+
+    // Part B: On an 8-block pathless `VARIANT` segment with a guaranteed-dirty inverted index on
+    // block 0, `REFRESH TABLE ... LIMIT 1` must bound VC sampling strictly to block 0 (never
+    // reading trailing blocks 1..7, verified by deleting block 7's Parquet file beforehand!).
+    for sql in [
+        format!(
+            "CREATE TABLE {db}.t_vc_lim (id INT, body STRING, v VARIANT) ROW_PER_BLOCK = 1 ENABLE_VIRTUAL_COLUMN = TRUE"
+        ),
+        format!(
+            "INSERT INTO {db}.t_vc_lim SELECT number, concat('row_', to_string(number)), parse_json('[]') FROM numbers(8)"
+        ),
+        format!("CREATE ASYNC INVERTED INDEX idx_vclim ON {db}.t_vc_lim(body)"),
+    ] {
+        fixture.execute_command(&sql).await?;
+    }
+
+    let ctx = fixture.new_query_ctx().await?;
+    let tbl = ctx.get_table("default", &db, "t_vc_lim").await?;
+    let fuse = FuseTable::try_from_table(tbl.as_ref())?;
+    let snap = fuse.read_table_snapshot().await?.expect("snapshot");
+    assert_eq!(snap.segments.len(), 1);
+    let seg_reader = SegmentInfoReader::new(fuse.get_operator(), fuse.schema());
+    let seg = seg_reader
+        .read(&snap.segments[0], &CachePolicy::BYPASS)
+        .await?;
+    let seg_blocks = seg.block_metas()?;
+    assert_eq!(seg_blocks.len(), 8);
+    fuse.get_operator()
+        .delete(&seg_blocks[7].location.0)
+        .await?;
+
+    let lim_blocks = fixture
+        .execute_query(&format!("REFRESH TABLE {db}.t_vc_lim LIMIT 1"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let rl = &decode_summary_rows(&lim_blocks)[0];
+    assert_eq!(rl.refreshed_blocks, 1);
+    assert_eq!(rl.status, "PARTIAL_LIMIT");
 
     Ok(())
 }

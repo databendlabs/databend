@@ -1943,45 +1943,6 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
-    fn refresh_target_list(i: Input) -> IResult<Vec<Identifier>> {
-        let refresh_target_ident = map(
-            rule! { #not(rule! { WHERE | LIMIT }) ~ #ident },
-            |(_, id)| id,
-        );
-        alt((
-            map(
-                rule! { "(" ~ #comma_separated_list1(ident) ~ ")" },
-                |(_, list, _)| list,
-            ),
-            comma_separated_list1(refresh_target_ident),
-        ))
-        .parse(i)
-    }
-
-    fn refresh_component_clause(i: Input) -> IResult<RefreshComponentClause> {
-        alt((
-            map(
-                rule! { STORED ~ ^( COLUMN | COLUMNS ) ~ #refresh_target_list? },
-                |(_, _, cols)| RefreshComponentClause::StoredColumns {
-                    columns: cols.unwrap_or_default(),
-                },
-            ),
-            map(
-                rule! { ( INDEX | INDEXES ) ~ #refresh_target_list? },
-                |(_, names)| RefreshComponentClause::Indexes {
-                    names: names.unwrap_or_default(),
-                },
-            ),
-            map(
-                rule! { VIRTUAL ~ ^( COLUMN | COLUMNS ) ~ OVERWRITE? },
-                |(_, _, overwrite)| RefreshComponentClause::VirtualColumns {
-                    overwrite: overwrite.is_some(),
-                },
-            ),
-        ))
-        .parse(i)
-    }
-
     let refresh_all = map(
         rule! {
             REFRESH ~ ALL ~ ( LIMIT ~ ^#literal_u64 )?
@@ -2008,34 +1969,16 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
-    let refresh_tables = map(
-        rule! {
-            REFRESH ~ TABLES ~ ( ( FROM | IN ) ~ ^#dot_separated_idents_1_to_2 )? ~ ( LIMIT ~ ^#literal_u64 )?
-        },
-        |(_, _, opt_db, opt_limit)| {
-            let (catalog, database) = match opt_db {
-                Some((_, (c, d))) => (c, Some(d)),
-                None => (None, None),
-            };
-            Statement::Refresh(RefreshStmt {
-                target: RefreshTarget::Tables { catalog, database },
-                selection: None,
-                limit: opt_limit.map(|(_, l)| l),
-            })
-        },
-    );
-
     let refresh_table = map(
         rule! {
-            REFRESH ~ TABLE ~ ^#dot_separated_idents_1_to_3 ~ #refresh_component_clause? ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
+            REFRESH ~ TABLE ~ ^#dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
         },
-        |(_, _, (catalog, database, name), opt_comp, opt_sel, opt_limit)| {
+        |(_, _, (catalog, database, name), opt_sel, opt_limit)| {
             Statement::Refresh(RefreshStmt {
                 target: RefreshTarget::Object {
                     catalog,
                     database,
                     name,
-                    component: opt_comp.unwrap_or(RefreshComponentClause::All),
                 },
                 selection: opt_sel.map(|(_, s)| Box::new(s)),
                 limit: opt_limit.map(|(_, l)| l),
@@ -2045,15 +1988,14 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
 
     let refresh_object_shorthand = map(
         rule! {
-            REFRESH ~ #dot_separated_idents_1_to_3 ~ #refresh_component_clause? ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
+            REFRESH ~ #dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
         },
-        |(_, (catalog, database, name), opt_comp, opt_sel, opt_limit)| {
+        |(_, (catalog, database, name), opt_sel, opt_limit)| {
             Statement::Refresh(RefreshStmt {
                 target: RefreshTarget::Object {
                     catalog,
                     database,
                     name,
-                    component: opt_comp.unwrap_or(RefreshComponentClause::All),
                 },
                 selection: opt_sel.map(|(_, s)| Box::new(s)),
                 limit: opt_limit.map(|(_, l)| l),
@@ -3386,7 +3328,6 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             | #refresh_virtual_column: "`REFRESH VIRTUAL COLUMN FOR [<database>.]<table>`"
             | #refresh_stored_column: "`REFRESH STORED COLUMN [<col>, ...] ON [<database>.]<table> [WHERE <expr>] [LIMIT <n>]`"
             | #refresh_database: "`REFRESH DATABASE [<catalog>.]<database> [LIMIT <n>]`"
-            | #refresh_tables: "`REFRESH TABLES [FROM [<catalog>.]<database>] [LIMIT <n>]`"
             | #refresh_table: "`REFRESH [TABLE] [<database>.]<table> [WHERE <expr>] [LIMIT <n>]`"
             | #refresh_object_shorthand: "`REFRESH [<database>.]<object> [WHERE <expr>] [LIMIT <n>]`"
         ).parse(i),

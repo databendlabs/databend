@@ -18,9 +18,12 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use databend_common_catalog::lock::LockTableOption;
+use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
+use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline::core::Pipeline;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::executor::physical_plans::MutationKind;
@@ -54,6 +57,26 @@ impl FuseTable {
         if index_names.is_empty() || segment_locs.as_ref().is_some_and(Vec::is_empty) {
             return Ok(0);
         }
+
+        let touches_ngram = !self.is_temp()
+            && index_names.iter().any(|name| {
+                self.table_info
+                    .meta
+                    .indexes
+                    .get(name)
+                    .is_some_and(|idx| idx.index_type == TableIndexType::Ngram)
+            });
+        let lock_guard = if touches_ngram {
+            ctx.clone()
+                .acquire_table_lock_by_id(
+                    self.table_info.catalog(),
+                    self.table_info.ident.table_id,
+                    &LockTableOption::LockWithRetry,
+                )
+                .await?
+        } else {
+            None
+        };
 
         let filter = RefreshComponentFilter::Indexes {
             names: index_names.to_vec(),
@@ -126,6 +149,7 @@ impl FuseTable {
                 None,
             )
         })?;
+        pipeline.add_lock_guard(lock_guard);
         Ok(count as u64)
     }
 }

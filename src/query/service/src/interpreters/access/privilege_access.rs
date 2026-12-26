@@ -2585,14 +2585,34 @@ impl AccessChecker for PrivilegeAccess {
                 use databend_common_sql::plans::RefreshComponentFilter;
                 use databend_common_sql::plans::RefreshScope;
                 match &plan.scope {
-                    RefreshScope::All { .. }
-                    | RefreshScope::Database { database: None, .. } => {
+                    RefreshScope::All { .. } => {
                         self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, false, false).await?
                     }
-                    RefreshScope::Database { catalog, database: Some(db) } => {
-                        self.validate_db_access(catalog, db, UserPrivilegeType::Alter, false).await?
+                    RefreshScope::Database { catalog, database: db, pinned_db_id } => {
+                        let tenant = self.ctx.get_tenant();
+                        let cat = self.ctx.get_catalog(catalog).await?;
+                        let db_before = cat.get_database(&tenant, db).await?;
+                        let db_id = db_before.get_db_info().database_id.db_id;
+                        self.validate_db_access(catalog, db, UserPrivilegeType::Alter, false).await?;
+                        let db_after = cat.get_database(&tenant, db).await?;
+                        if db_after.get_db_info().database_id.db_id != db_id {
+                            return Err(ErrorCode::InvalidOperation(format!(
+                                "Database maintenance target changed during authorization: '{db}'"
+                            )));
+                        }
+                        pinned_db_id.set(db_id);
                     }
-                    RefreshScope::Object { catalog, database, object, component } => {
+                    RefreshScope::Object { catalog, database, object, component, pinned_target } => {
+                        let is_temp = self.is_resolved_temp_table(catalog, database, object).await;
+                        let pre_ids = if is_temp {
+                            None
+                        } else {
+                            let tenant = self.ctx.get_tenant();
+                            let cat = self.ctx.get_catalog(catalog).await?;
+                            let db_obj = cat.get_database(&tenant, database).await?;
+                            let tbl_obj = self.ctx.get_table(catalog, database, object).await?;
+                            Some((db_obj.get_db_info().database_id.db_id, tbl_obj.get_id()))
+                        };
                         match component {
                             RefreshComponentFilter::VirtualColumns { .. } => {
                                 self.validate_table_access(catalog, database, object, UserPrivilegeType::Super, false, false).await?
@@ -2610,8 +2630,24 @@ impl AccessChecker for PrivilegeAccess {
                                     self.validate_mv_source_access(table.as_ref()).await?
                                 } else if databend_common_storages_fuse::FuseTable::try_from_table(table.as_ref()).is_ok() {
                                     self.validate_table_index_alter_or_super_access(catalog, database, object).await?
+                                } else {
+                                    self.validate_table_access(catalog, database, object, UserPrivilegeType::Alter, false, false).await?
                                 }
                             }
+                        }
+                        if let Some((db_id, tbl_id)) = pre_ids {
+                            let tenant = self.ctx.get_tenant();
+                            let cat = self.ctx.get_catalog(catalog).await?;
+                            let db_after = cat.get_database(&tenant, database).await?;
+                            let tbl_after = self.ctx.get_table(catalog, database, object).await?;
+                            if db_after.get_db_info().database_id.db_id != db_id
+                                || tbl_after.get_id() != tbl_id
+                            {
+                                return Err(ErrorCode::InvalidOperation(format!(
+                                    "Maintenance target changed during authorization: '{database}.{object}'"
+                                )));
+                            }
+                            pinned_target.set((db_id, tbl_id));
                         }
                     }
                 }

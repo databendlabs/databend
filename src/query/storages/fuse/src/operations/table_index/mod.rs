@@ -34,6 +34,7 @@ mod plan;
 mod processors;
 mod refresh;
 
+pub(crate) use meta::BuiltSpatialIndex;
 pub(crate) use meta::IndexArtifact;
 pub(crate) use meta::IndexSpec;
 pub(crate) use plan::IndexPresence;
@@ -44,6 +45,7 @@ pub(crate) use plan::needs_ngram_refresh;
 pub(crate) use plan::needs_spatial_refresh;
 pub(crate) use processors::IndexArtifactAssembler;
 pub(crate) use processors::LoadedRetainedBloom;
+pub(crate) use processors::LoadedRetainedSpatial;
 pub(crate) use processors::build_index_artifacts_for_block;
 
 pub async fn do_refresh_table_index(

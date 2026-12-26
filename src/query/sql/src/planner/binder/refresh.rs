@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use databend_common_ast::ast::RefreshComponentClause;
 use databend_common_ast::ast::RefreshStmt;
 use databend_common_ast::ast::RefreshStoredColumnStmt;
 use databend_common_ast::ast::RefreshTableIndexStmt;
@@ -23,6 +22,7 @@ use databend_common_exception::Result;
 use crate::binder::Binder;
 use crate::normalize_identifier;
 use crate::plans::Plan;
+use crate::plans::RefreshAuthPin;
 use crate::plans::RefreshComponentFilter;
 use crate::plans::RefreshPlan;
 use crate::plans::RefreshScope;
@@ -45,56 +45,23 @@ impl Binder {
                 let database = normalize_identifier(database, &self.name_resolution_ctx).name;
                 RefreshScope::Database {
                     catalog,
-                    database: Some(database),
+                    database,
+                    pinned_db_id: RefreshAuthPin::default(),
                 }
-            }
-            RefreshTarget::Tables { catalog, database } => {
-                let catalog = match catalog {
-                    Some(c) => normalize_identifier(c, &self.name_resolution_ctx).name,
-                    None => self.ctx.get_current_catalog(),
-                };
-                let database = database
-                    .as_ref()
-                    .map(|d| normalize_identifier(d, &self.name_resolution_ctx).name);
-                RefreshScope::Database { catalog, database }
             }
             RefreshTarget::Object {
                 catalog,
                 database,
                 name,
-                component,
             } => {
                 let (catalog, database, object) =
                     self.normalize_object_identifier_triple(catalog, database, name);
-                let component = match component {
-                    RefreshComponentClause::All => RefreshComponentFilter::All,
-                    RefreshComponentClause::StoredColumns { columns } => {
-                        RefreshComponentFilter::StoredColumns {
-                            columns: columns
-                                .iter()
-                                .map(|id| normalize_identifier(id, &self.name_resolution_ctx).name)
-                                .collect(),
-                        }
-                    }
-                    RefreshComponentClause::Indexes { names } => RefreshComponentFilter::Indexes {
-                        names: names
-                            .iter()
-                            .map(|id| self.normalize_object_identifier(id))
-                            .collect(),
-                        expected_type: None,
-                        segment_locs: None,
-                    },
-                    RefreshComponentClause::VirtualColumns { overwrite } => {
-                        RefreshComponentFilter::VirtualColumns {
-                            overwrite: *overwrite,
-                        }
-                    }
-                };
                 RefreshScope::Object {
                     catalog,
                     database,
                     object,
-                    component,
+                    component: RefreshComponentFilter::All,
+                    pinned_target: RefreshAuthPin::default(),
                 }
             }
         };
@@ -154,6 +121,7 @@ impl Binder {
                 component: RefreshComponentFilter::VirtualColumns {
                     overwrite: stmt.overwrite,
                 },
+                pinned_target: RefreshAuthPin::default(),
             },
             location_selection,
             selection: stmt.selection.as_deref().cloned(),
@@ -185,6 +153,7 @@ impl Binder {
                 database,
                 object,
                 component: RefreshComponentFilter::StoredColumns { columns },
+                pinned_target: RefreshAuthPin::default(),
             },
             location_selection,
             selection: stmt.selection.as_deref().cloned(),

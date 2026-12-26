@@ -136,9 +136,11 @@ FROM fuse_block('test_unified_refresh_oss_a', 't_selective');
 ----
 1 1
 
-# Refresh only INDEXES with LIMIT 1 on the remaining 2 blocks, then finish everything.
-statement ok
-REFRESH TABLE t_selective INDEXES (idx_sel_body) LIMIT 1;
+# Refresh only the inverted index with LIMIT 1 via legacy syntax, then finish everything via `REFRESH t_selective`.
+query I
+REFRESH INVERTED INDEX idx_sel_body ON t_selective LIMIT 1;
+----
+1
 
 query II
 SELECT
@@ -159,7 +161,7 @@ FROM fuse_block('test_unified_refresh_oss_a', 't_selective');
 ----
 3 3
 
-# 3. Multi-table & multi-database REFRESH DATABASE / REFRESH TABLES / REFRESH ALL + Clean Ledger fast-skip.
+# 3. Multi-table & multi-database REFRESH DATABASE / REFRESH ALL + Clean Ledger fast-skip.
 statement ok
 CREATE TABLE test_unified_refresh_oss_a.t_plain_clean (id INT);
 
@@ -199,14 +201,14 @@ FROM fuse_block('test_unified_refresh_oss_b', 't_other_db');
 ----
 1 1
 
-# Immediate second REFRESH TABLES FROM oss_b hits RefreshCleanLedger with 0 dirty rows and 0 new snapshots!
+# Immediate second REFRESH DATABASE on oss_b hits RefreshCleanLedger with 0 dirty rows and 0 new snapshots!
 query I
 SELECT count(*) FROM fuse_snapshot('test_unified_refresh_oss_b', 't_other_db');
 ----
 2
 
 query TTTTIIITIT
-REFRESH TABLES FROM test_unified_refresh_oss_b;
+REFRESH DATABASE test_unified_refresh_oss_b;
 ----
 
 query I
@@ -225,7 +227,7 @@ statement ok
 ALTER TABLE test_unified_refresh_oss_b.t_vc_lim0 SET OPTIONS (ENABLE_VIRTUAL_COLUMN = TRUE);
 
 statement ok
-REFRESH test_unified_refresh_oss_b.t_vc_lim0 VIRTUAL COLUMNS LIMIT 0;
+REFRESH test_unified_refresh_oss_b.t_vc_lim0 LIMIT 0;
 
 query I
 SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_unified_refresh_oss_b', 't_vc_lim0');
