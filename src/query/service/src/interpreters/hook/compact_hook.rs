@@ -22,24 +22,19 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::CompactionLimits;
 use databend_common_exception::Result;
-use databend_common_meta_app::schema::is_materialized_view_engine;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::optimizer::ir::SExpr;
-use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::OptimizeCompactBlock;
-use databend_common_sql::plans::ReclusterPlan;
 use databend_common_sql::plans::RelOperator;
 use log::info;
 
 use crate::interpreters::Interpreter;
 use crate::interpreters::OptimizeCompactBlockInterpreter;
-use crate::interpreters::ReclusterTableInterpreter;
 use crate::interpreters::common::metrics_inc_compact_hook_compact_time_ms;
 use crate::interpreters::common::metrics_inc_compact_hook_main_operation_time_ms;
 use crate::interpreters::hook::table_hook_task::TableHookTarget;
 use crate::interpreters::hook::table_hook_task::TableHookTask;
-use crate::interpreters::hook::table_id_matches_target;
 use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
 use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
 use crate::interpreters::hook::vacuum_hook::hook_vacuum_temp_files;
@@ -50,7 +45,6 @@ use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextSettings;
-use crate::sessions::TableContextTableAccess;
 use crate::sessions::TableContextTableManagement;
 
 pub(crate) fn compact_after_write_enabled(ctx: &Arc<QueryContext>) -> bool {
@@ -149,7 +143,6 @@ impl TableHookTask {
 
 /// compact the target table, will do optimize table actions, including:
 ///  - compact blocks
-///  - re-cluster if the cluster keys are defined
 ///
 /// `compact_target` must already be resolved by `execute_compact`.
 async fn compact_table(
@@ -223,86 +216,7 @@ async fn compact_table(
         error :? = compact_result.as_ref().err();
         "Compact hook stage finished"
     );
-    compact_result?;
-
-    {
-        let table = ctx
-            .get_table(
-                &compact_target.catalog,
-                &compact_target.database,
-                &compact_target.table,
-            )
-            .await?;
-        if !table_id_matches_target(
-            "compact",
-            Some(compact_target.table_id),
-            table.get_id(),
-            &compact_target.catalog,
-            &compact_target.database,
-            &compact_target.table,
-        ) {
-            return Ok(());
-        }
-        // do recluster.
-        if table.cluster_key_meta().is_some() {
-            let recluster_start = Instant::now();
-            let recluster_result: Result<()> = async {
-                // evict the table from cache
-                ctx.evict_table_from_cache(
-                    &compact_target.catalog,
-                    &compact_target.database,
-                    &compact_target.table,
-                )?;
-                // Spill is disabled to keep this synchronous hook fast (spilling adds
-                // disk IO). Admission must then keep tasks inside the memory budget.
-                // TODO: remove once the async hook is enabled.
-                ctx.set_enable_sort_spill(false);
-                let target = if is_materialized_view_engine(table.engine()) {
-                    MaintenanceTarget::MaterializedView {
-                        table_id: table.get_id(),
-                    }
-                } else {
-                    MaintenanceTarget::Table
-                };
-                let recluster = ReclusterPlan {
-                    catalog: compact_target.catalog.clone(),
-                    database: compact_target.database.clone(),
-                    table: compact_target.table.clone(),
-                    target,
-                    expected_table_id: Some(compact_target.table_id),
-                    limit: Some(settings.get_auto_compaction_segments_limit()? as usize),
-                    selection: None,
-                    is_final: false,
-                };
-                let allow_segment_claims = lock_opt != LockTableOption::NoLock;
-                let recluster_interpreter = ReclusterTableInterpreter::try_create(
-                    ctx.clone(),
-                    recluster,
-                    allow_segment_claims,
-                )?;
-                // Recluster will be done in `ReclusterTableInterpreter::execute2` directly,
-                // we do not need to use `PipelineCompleteExecutor` to execute it.
-                let build_res = recluster_interpreter.execute2().await?;
-                debug_assert!(build_res.main_pipeline.is_empty());
-                Ok(())
-            }
-            .await;
-            info!(
-                event = "compact_hook.stage_finished",
-                stage = "recluster",
-                catalog = compact_target.catalog.as_str(),
-                database = compact_target.database.as_str(),
-                table = compact_target.table.as_str(),
-                elapsed_ms = recluster_start.elapsed().as_millis() as u64,
-                success = recluster_result.is_ok(),
-                error :? = recluster_result.as_ref().err();
-                "Compact hook stage finished"
-            );
-            recluster_result?;
-        }
-    }
-
-    Ok(())
+    compact_result
 }
 
 impl TableHookTarget {

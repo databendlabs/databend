@@ -46,6 +46,7 @@ impl ExecutorSettings {
     pub fn try_create(ctx: Arc<dyn TableContext>) -> Result<Self> {
         let settings = ctx.get_settings();
         Ok(Self {
+            lowest_cpu_priority: ctx.is_automatic_maintenance(),
             max_execute_time_in_seconds: Duration::from_secs(
                 settings.get_max_execute_time_in_seconds()?,
             ),

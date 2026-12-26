@@ -715,6 +715,22 @@ impl ReclusterParts {
             .max(1)
     }
 
+    /// The largest executor input, including all tasks packed on that executor.
+    pub fn max_batch_bytes(&self) -> usize {
+        match &self.task_batches {
+            Some(batches) => batches
+                .iter()
+                .map(|batch| {
+                    batch.iter().fold(0usize, |sum, &idx| {
+                        sum.saturating_add(self.tasks[idx].total_bytes)
+                    })
+                })
+                .max(),
+            None => self.tasks.iter().map(|task| task.total_bytes).max(),
+        }
+        .unwrap_or(0)
+    }
+
     pub fn is_empty(&self) -> bool {
         // A round may only drop segments that expired as a whole.
         self.tasks.is_empty()

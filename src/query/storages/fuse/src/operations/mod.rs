@@ -74,6 +74,7 @@ pub use recluster::ReclusterMemoryBudget;
 pub use recluster::ReclusterMode;
 pub use recluster::ReclusterMutator;
 pub use recluster::ReclusterRoundBudget;
+pub use recluster::ReclusterScan;
 pub use recluster::ReclusterTaskBudget;
 pub use recluster::SelectedReclusterSegment;
 pub use recluster::VectorFinalPlan;

@@ -64,6 +64,14 @@ use crate::pruning::SegmentPruner;
 const DEFAULT_RECLUSTER_SEGMENT_LIMIT: usize = 1024;
 const DEFAULT_MIN_RECLUSTER_SEGMENT_WINDOW: usize = 32;
 
+/// A statement scans until it finds work or hits its LIMIT. A background unit
+/// also yields after a stable range to let other maintenance use its slot.
+#[derive(Clone, Copy)]
+pub enum ReclusterScan {
+    Statement(Option<usize>),
+    YieldAfterRange(Option<usize>),
+}
+
 type RankedTaskCandidate = (usize, usize, CandidateScore, bool);
 
 fn index_segment_range(segments: &[Location], range: Range<usize>) -> HashMap<&Location, usize> {
@@ -310,7 +318,7 @@ impl FuseTable {
         &self,
         ctx: Arc<dyn TableContext>,
         push_downs: Option<PushDownInfo>,
-        limit: Option<usize>,
+        scan: ReclusterScan,
         mode: ReclusterMode,
         budget: ReclusterRoundBudget,
         carry: &mut ReclusterFinalCarry,
@@ -318,6 +326,11 @@ impl FuseTable {
         ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Option<(ReclusterParts, Arc<TableSnapshot>)>> {
         let start = Instant::now();
+        carry.scan_incomplete = false;
+        let (limit, yield_after_scan) = match scan {
+            ReclusterScan::Statement(limit) => (limit, false),
+            ReclusterScan::YieldAfterRange(limit) => (limit, true),
+        };
 
         if self.cluster_key_id().is_none() {
             return Ok(None);
@@ -360,7 +373,14 @@ impl FuseTable {
         let segment_limit = limit.unwrap_or(DEFAULT_RECLUSTER_SEGMENT_LIMIT);
         // LIMIT is applied to scan/window sizing, not task selection. It is a
         // soft scan bound because recluster still keeps a minimum candidate window.
-        let chunk_size = segment_limit.max(max_threads * 4);
+        let chunk_size = if yield_after_scan && limit.is_none() {
+            // The queued hook scans one default range per unit even on large nodes.
+            DEFAULT_RECLUSTER_SEGMENT_LIMIT
+        } else {
+            segment_limit.max(max_threads * 4)
+        };
+        // LIMIT also caps one candidate window; select_segments treats this as
+        // a soft upper bound when hotspot blocks are inseparable.
         let max_seg_num =
             segment_limit.min((max_threads * 2).max(DEFAULT_MIN_RECLUSTER_SEGMENT_WINDOW));
         // Only scalar Linear uses shared placement. Range builds a separate mutator
@@ -373,6 +393,7 @@ impl FuseTable {
 
         let number_segments = snapshot.segments.len();
         // Only candidates carried from another snapshot need table-wide relocation.
+        // Background units retain a cursor, not candidate windows.
         let carry_index = (!carry.pending.is_empty())
             .then(|| index_segment_range(&snapshot.segments, 0..number_segments));
         let mut repack_count = 0;
@@ -441,14 +462,17 @@ impl FuseTable {
                 });
                 let mut scan_locations = Vec::with_capacity(scan_range.len());
                 for (offset, location) in scan_range.iter().enumerate() {
-                    // Intentional FINAL semantics: claimed segments are treated as work delegated
-                    // to concurrent recluster tasks. This statement does not wait for claim owners;
-                    // if every remaining candidate is claimed, it may return success even if an
-                    // owner later fails. A subsequent RECLUSTER statement can pick that work up.
-                    if claimed_segments.contains(location.0.as_str())
-                        || carry_locations
-                            .as_ref()
-                            .is_some_and(|locations| locations.contains(location))
+                    if claimed_segments.contains(location.0.as_str()) {
+                        // Manual FINAL delegates this segment to its owner. Background jobs
+                        // revisit only if a claim actually excluded input from their scan.
+                        if yield_after_scan {
+                            carry.skipped_claimed_ranges = true;
+                        }
+                        continue;
+                    }
+                    if carry_locations
+                        .as_ref()
+                        .is_some_and(|locations| locations.contains(location))
                     {
                         continue;
                     }
@@ -709,6 +733,7 @@ impl FuseTable {
                 // whole range once against the latest snapshot before declaring it stable.
                 carry.pending = pending_windows;
                 carry.scan_cursor = scan_start;
+                carry.scan_incomplete = true;
                 break parts;
             }
 
@@ -729,23 +754,36 @@ impl FuseTable {
                 "recluster: candidate stable range advanced next_scan_start={} number_segments={}",
                 scan_end, number_segments,
             );
-            // LIMIT stops after the first non-pruned scan range.
-            if scan_end >= number_segments || (limit.is_some() && scan_had_compact_segments) {
+            // Manual LIMIT retains its statement semantics. Background jobs use the
+            // same window bound, but yield and continue after stable ranges as well.
+            carry.scan_incomplete = scan_end < number_segments;
+            if scan_end >= number_segments
+                || yield_after_scan
+                || (limit.is_some() && scan_had_compact_segments)
+            {
                 break parts;
             }
         };
 
-        // A later window, repack or TTL deletion can still make progress. Only
-        // report a blocked scan when no work fit the shared budget at all.
-        if budget.nodes > 1 && parts.is_empty() && mutator.over_budget() {
+        // Background units yield after a range. Remember a blocked candidate
+        // until the scan ends or a commit resets the scan on the new snapshot.
+        let blocked = if yield_after_scan {
+            carry.over_budget |= mutator.over_budget();
+            !carry.scan_incomplete && carry.over_budget
+        } else {
+            budget.nodes > 1 && mutator.over_budget()
+        };
+        if parts.is_empty() && blocked {
             return Err(ErrorCode::NoResourcesAvailable(format!(
-                "No Recluster candidate fits the common input budget of {} bytes per node",
+                "No Recluster candidate fits the input budget of {} bytes per node",
                 budget.input_bytes
             )));
         }
 
-        if mode != ReclusterMode::Aggressive {
-            // Keeps a started vector full pass.
+        // Manual Conservative statements reset scan state while keeping a started
+        // vector full pass. Background jobs retain scan progress across execution
+        // units, validated against the latest snapshot on the next round.
+        if !yield_after_scan && mode != ReclusterMode::Aggressive {
             carry.reset();
         }
 
@@ -776,7 +814,12 @@ impl FuseTable {
         push_down: &Option<PushDownInfo>,
     ) -> Result<(Arc<PruningContext>, Arc<SegmentPruner>, usize)> {
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
-        let max_concurrency = std::cmp::max(max_threads, 10);
+        let mut max_concurrency = std::cmp::max(max_threads, 10);
+        if ctx.is_automatic_maintenance() {
+            max_concurrency = max_concurrency
+                .min(ctx.get_settings().get_max_storage_io_requests()? as usize)
+                .max(1);
+        }
         if max_concurrency > max_threads {
             warn!(
                 "recluster: max_threads setting too low {}, increased to {}",
@@ -1006,6 +1049,31 @@ mod tests {
         let selected = select_task_candidates(&windows, &ranked, 3);
 
         assert_eq!(selected, vec![vec![0], vec![], vec![0]]);
+    }
+
+    #[test]
+    fn test_carry_resets_preserve_vector_pass() {
+        let mut carry = ReclusterFinalCarry::default();
+        let blocks = HashSet::from(["block".to_string()]);
+        carry.start_vector_full_pass(blocks.clone());
+        carry.scan_cursor = 8;
+        carry.reset();
+        assert_eq!(carry.scan_cursor, 0);
+        assert_eq!(carry.vector_full_pass.as_deref(), Some(&blocks));
+
+        carry.scan_cursor = 8;
+        carry.scan_incomplete = true;
+        carry.skipped_claimed_ranges = true;
+        carry.over_budget = true;
+        carry.release_round_resources();
+        assert!(carry.over_budget);
+        assert!(carry.skipped_claimed_ranges());
+        carry.reset_candidates();
+        assert_eq!(carry.scan_cursor, 0);
+        assert!(!carry.skipped_claimed_ranges());
+        assert!(!carry.scan_incomplete());
+        assert!(!carry.over_budget);
+        assert_eq!(carry.vector_full_pass.as_deref(), Some(&blocks));
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub struct ReclusterMemoryBudget {
     node_limit: usize,
     remaining: Option<usize>,
     query_limit: Option<usize>,
+    automatic: bool,
 }
 
 /// A planning input, not part of the persisted table or the execution context.
@@ -63,6 +64,7 @@ impl ReclusterMemoryBudget {
             node_limit: limit.unwrap_or(0),
             remaining: limit.map(|limit| limit.saturating_sub(used)),
             query_limit: (query != 0).then_some(query),
+            automatic: ctx.is_automatic_maintenance(),
         })
     }
 
@@ -86,15 +88,24 @@ impl ReclusterMemoryBudget {
         self.remaining.is_none_or(|bytes| bytes >= minimum)
     }
 
-    /// Leave room for sorting, serialization and indexes.
+    /// Linear leaves room for sorting, serialization and indexes. A reserved grant
+    /// already accounts for global pressure, so do not subtract live usage twice.
     fn linear_limit(self) -> usize {
-        self.remaining.map_or(usize::MAX, |n| percent(n, 30))
+        if self.automatic {
+            percent(self.query_limit.unwrap_or(0), 30)
+        } else {
+            self.remaining.map_or(usize::MAX, |n| percent(n, 30))
+        }
     }
 
     pub fn plan(self, nodes: usize, block_size: usize) -> ReclusterRoundBudget {
+        let mut input_bytes = self.linear_limit();
+        if !self.automatic {
+            input_bytes = input_bytes.min(block_size);
+        }
         ReclusterRoundBudget {
             nodes: nodes.max(1),
-            input_bytes: self.linear_limit().min(block_size),
+            input_bytes,
             memory: self,
         }
     }
@@ -103,12 +114,17 @@ impl ReclusterMemoryBudget {
     /// preference (recluster_block_size). Streaming/spill eligibility stays with the caller.
     pub fn check_input(self, bytes: usize) -> Result<()> {
         let limit = self.linear_limit();
-        if bytes > limit {
-            return Err(ErrorCode::MemoryExceedsLimit(format!(
-                "Recluster input exceeds node budget: input_bytes = {bytes}, input_limit = {limit}"
-            )));
+        if bytes <= limit && (!self.automatic || limit != 0) {
+            return Ok(());
         }
-        Ok(())
+        let message = format!(
+            "Recluster input exceeds node budget: input_bytes = {bytes}, input_limit = {limit}"
+        );
+        if self.automatic {
+            Err(ErrorCode::NoResourcesAvailable(message))
+        } else {
+            Err(ErrorCode::MemoryExceedsLimit(message))
+        }
     }
 
     /// Range and lineage apply the sort ratio to node headroom, then cap by the
@@ -130,6 +146,10 @@ impl ReclusterRoundBudget {
     pub fn input_limit(self) -> Result<usize> {
         if self.input_bytes != 0 {
             Ok(self.input_bytes)
+        } else if self.memory.automatic {
+            Err(ErrorCode::NoResourcesAvailable(
+                "No input budget for automatic Recluster",
+            ))
         } else {
             Err(ErrorCode::MemoryExceedsLimit(
                 "No input budget for Recluster",
@@ -148,6 +168,7 @@ mod tests {
             node_limit: 0,
             remaining: None,
             query_limit: None,
+            automatic: false,
         };
         let floor = 1 << 30;
         assert!(local.can_distribute(floor));
@@ -176,5 +197,16 @@ mod tests {
         assert!(exhausted.plan(1, 100).input_limit().is_err());
         assert!(peer.check_input(24).is_ok());
         assert!(peer.check_input(25).is_err());
+        let grant = ReclusterMemoryBudget {
+            automatic: true,
+            query_limit: Some(100),
+            ..exhausted
+        };
+        assert_eq!(grant.plan(2, 1).input_bytes, 30);
+        assert!(grant.check_input(30).is_ok());
+        assert_eq!(
+            grant.check_input(31).unwrap_err().code(),
+            ErrorCode::NO_RESOURCES_AVAILABLE
+        );
     }
 }

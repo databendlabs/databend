@@ -189,6 +189,9 @@ impl FuseTable {
         });
         let generator = MutationGenerator::new(Some(snapshot), MutationKind::Refresh)
             .with_expected_indexes(indexes);
+        // Background refresh scans without a table lock. Only publication joins the
+        // table lock queue; the commit rebases onto concurrent snapshots as usual.
+        let acquire_commit_lock = ctx.is_automatic_maintenance();
         pipeline.add_sink(|input| {
             CommitSink::try_create(
                 self,
@@ -200,7 +203,7 @@ impl FuseTable {
                 None,
                 None,
                 table_meta_timestamps,
-                false,
+                acquire_commit_lock,
                 None,
             )
         })?;

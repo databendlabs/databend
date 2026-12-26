@@ -178,6 +178,8 @@ def prepare_tpch(connection: DatabendConnection) -> None:
     data_url = upload_to_s3(generate_duckdb_data("tpch", 1), "sqllogic/tpch_1")
     connection.execute("DROP STAGE IF EXISTS s1")
     connection.execute(f"CREATE STAGE s1 URL='{data_url}' {S3_CONNECTION}")
+    # Keep the layout stable across test handlers and backup/restore.
+    connection.execute("SET enable_compact_after_write = 0")
     for table in TPCH_TABLES:
         print(table)
         connection.execute(

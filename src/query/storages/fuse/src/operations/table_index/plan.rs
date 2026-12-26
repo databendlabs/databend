@@ -160,7 +160,13 @@ pub async fn plan_refresh_table_index(
     let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
     let vector_build_threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
     let thresholds = table.get_block_thresholds();
-    let io_concurrency = (max_threads * 4).clamp(32, 128);
+    let mut io_concurrency = (max_threads * 4).clamp(32, 128);
+    if ctx.is_automatic_maintenance() {
+        // Background refresh shares the IO slots of its grant.
+        io_concurrency = io_concurrency
+            .min(ctx.get_settings().get_max_storage_io_requests()? as usize)
+            .max(1);
+    }
     let user_limit = limit.map(|v| v as usize);
     let expected_checks = user_limit
         .unwrap_or(snapshot.summary.block_count as usize)
@@ -178,9 +184,11 @@ pub async fn plan_refresh_table_index(
         if remaining == Some(0) {
             break;
         }
-        let seg_window = remaining.map_or((max_threads * 2).clamp(16, 64), |rem| {
-            rem.div_ceil(16).clamp(1, 16)
-        });
+        let seg_window = remaining
+            .map_or((max_threads * 2).clamp(16, 64), |rem| {
+                rem.div_ceil(16).clamp(1, 16)
+            })
+            .min(io_concurrency);
         let end = (offset + seg_window).min(candidate_segments.len());
         let batch = &candidate_segments[offset..end];
         offset = end;

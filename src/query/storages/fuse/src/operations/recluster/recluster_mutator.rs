@@ -288,7 +288,7 @@ impl ReclusterCandidateWindow {
 }
 
 /// Carry-over state reused across rounds of one `RECLUSTER FINAL` statement.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct ReclusterFinalCarry {
     // State reused across rounds of one recluster job.
     pub(crate) pending: Vec<ReclusterCandidateWindow>,
@@ -316,6 +316,10 @@ pub struct ReclusterFinalCarry {
     // data is mixed with older clustered blocks. Blocks written by this pass are not
     // in the set, which ends it.
     pub(crate) vector_full_pass: Option<Arc<HashSet<String>>>,
+    pub(crate) scan_incomplete: bool,
+    pub(crate) skipped_claimed_ranges: bool,
+    // A background scan can span several units before it reaches the end.
+    pub(crate) over_budget: bool,
 }
 
 impl ReclusterFinalCarry {
@@ -372,7 +376,32 @@ impl ReclusterFinalCarry {
         self.index_merge_disabled
     }
 
-    /// Lazily create or reuse the block-meta decode runtime for FINAL recluster.
+    pub fn skipped_claimed_ranges(&self) -> bool {
+        self.skipped_claimed_ranges
+    }
+
+    pub fn reset_candidates(&mut self) {
+        self.skipped_claimed_ranges = false;
+        self.over_budget = false;
+        self.scan_cursor = 0;
+        self.scan_incomplete = false;
+        self.release_round_resources();
+    }
+
+    pub fn scan_incomplete(&self) -> bool {
+        self.scan_incomplete
+    }
+
+    /// Release candidate metadata and decode workers without changing scan/claim progress.
+    /// Background hooks call this before returning their execution slot: keeping candidates
+    /// charged to an old grant could prevent admission of the next round that drops them.
+    /// Manual FINAL's existing reset/caching policy is unchanged.
+    pub fn release_round_resources(&mut self) {
+        self.pending = Vec::new();
+        self.decode_runtime = None;
+    }
+
+    /// Lazily create or reuse the block-meta decode runtime of the job.
     pub(crate) fn decode_runtime(&mut self, workers: usize) -> Result<Arc<Runtime>> {
         if self.decode_runtime.is_none() {
             self.decode_runtime = Some(Arc::new(Runtime::with_worker_threads(
@@ -1415,6 +1444,19 @@ impl ReclusterMutator {
                         total_compressed += block_meta.file_size as usize;
                         block_metas.push((None, block_meta));
                     }
+                }
+
+                // Candidate sizing is intentionally soft (e.g. Hilbert keeps at least
+                // two blocks). Automatic maintenance still enforces its grant-derived
+                // input limit here: an oversized candidate is deferred, not executed,
+                // and can remain deferred if the grant does not grow.
+                if self.ctx.is_automatic_maintenance()
+                    && total_bytes > self.properties.memory_threshold
+                {
+                    return Err(ErrorCode::NoResourcesAvailable(format!(
+                        "Recluster candidate exceeds this round's input budget: task_bytes = {}, threshold = {}",
+                        total_bytes, self.properties.memory_threshold
+                    )));
                 }
 
                 let overlap_depth = if candidate.kind == ReclusterTaskKind::MergeBlocks {

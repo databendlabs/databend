@@ -39,6 +39,7 @@ pub use builtin::*;
 pub use config::CacheStorageTypeConfig;
 pub use config::Config;
 pub use config::LineageConfig;
+pub use config::MIN_TABLE_MAINTENANCE_GRANT_BYTES;
 pub use config::MetaServiceCache;
 pub use config::StorageConfig;
 pub use global::GlobalConfig;

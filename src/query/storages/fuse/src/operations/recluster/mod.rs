@@ -48,6 +48,7 @@ pub(crate) use recluster_strategy::ScalarSlice;
 pub use recluster_strategy::SelectedReclusterSegment;
 pub(crate) use recluster_strategy::passes_depth_gate;
 pub(crate) use recluster_strategy::task_candidate;
+pub use recluster_table::ReclusterScan;
 pub use recluster_table::VectorFinalPlan;
 pub use recluster_table::VectorReclusterBlock;
 pub use recluster_table::vector_final_plan;

@@ -205,6 +205,7 @@ fn test_retired_cli_toml_and_env_configs_do_not_error() {
         "--storage-hdfs-root=/data",
         "--hive-meta-store-address=127.0.0.1:9083",
         "--hive-thrift-protocol=binary",
+        "--table-hook-mode=async",
     ])
     .expect("retired CLI flags must parse cleanly without error");
     parsed.retired.warn_if_present();
@@ -221,6 +222,7 @@ internal_merge_on_read_mutation = true
 max_cached_queries_profiles = 50
 table_disk_cache_mb_size = 1024
 table_meta_cache_enabled = true
+table_hook_mode = "async"
 parquet_fast_read_bytes = 52428800
 max_storage_io_requests = 64
 

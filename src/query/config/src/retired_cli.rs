@@ -215,6 +215,10 @@ pub struct RetiredCliArgs {
 
     #[clap(long = "hive-thrift-protocol", hide = true, value_name = "VALUE")]
     pub hive_thrift_protocol: Option<String>,
+
+    /// Post-write maintenance of persistent tables always runs in the background now.
+    #[clap(long = "table-hook-mode", hide = true, value_name = "VALUE")]
+    pub table_hook_mode: Option<String>,
 }
 
 impl RetiredCliArgs {
@@ -349,6 +353,7 @@ impl RetiredCliArgs {
             ("--storage-hdfs-root", &self.storage_hdfs_root),
             ("--hive-meta-store-address", &self.hive_meta_store_address),
             ("--hive-thrift-protocol", &self.hive_thrift_protocol),
+            ("--table-hook-mode", &self.table_hook_mode),
         ];
 
         for (flag, value) in entries {

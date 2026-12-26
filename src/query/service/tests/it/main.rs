@@ -35,4 +35,5 @@ mod spillers;
 mod sql;
 mod storages;
 mod table_functions;
+mod table_maintenance;
 mod tests;
