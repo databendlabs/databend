@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,6 +35,7 @@ use databend_common_sql::ClusterKeys;
 use databend_common_sql::parse_cluster_keys;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
+use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use log::debug;
@@ -52,6 +54,7 @@ use crate::operations::recluster::ReclusterCandidateWindow;
 use crate::operations::recluster::ReclusterFinalCarry;
 use crate::operations::recluster::ReclusterMode;
 use crate::operations::recluster::ReclusterMutator;
+use crate::operations::recluster::ReclusterRoundBudget;
 use crate::operations::recluster::ReclusterTaskBudget;
 use crate::operations::recluster::VECTOR_LEVEL_MIXED;
 use crate::operations::recluster::VECTOR_LEVEL_NEW;
@@ -62,6 +65,10 @@ const DEFAULT_RECLUSTER_SEGMENT_LIMIT: usize = 1024;
 const DEFAULT_MIN_RECLUSTER_SEGMENT_WINDOW: usize = 32;
 
 type RankedTaskCandidate = (usize, usize, CandidateScore, bool);
+
+fn index_segment_range(segments: &[Location], range: Range<usize>) -> HashMap<&Location, usize> {
+    segments[range.clone()].iter().zip(range).collect()
+}
 
 fn sort_task_candidates(tasks: &mut [RankedTaskCandidate]) {
     tasks.sort_by(|left, right| right.3.cmp(&left.3).then_with(|| right.2.cmp_desc(&left.2)));
@@ -305,6 +312,7 @@ impl FuseTable {
         push_downs: Option<PushDownInfo>,
         limit: Option<usize>,
         mode: ReclusterMode,
+        budget: ReclusterRoundBudget,
         carry: &mut ReclusterFinalCarry,
         claimed_segments: &HashSet<String>,
         ttl: Option<Arc<TtlDrop>>,
@@ -328,26 +336,25 @@ impl FuseTable {
             return Ok(None);
         };
 
-        let mut mutator = ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?
-            .with_vector_full_pass(carry.vector_full_pass.clone())
-            .with_ttl(ttl);
+        let mut mutator =
+            ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode, budget)?
+                .with_vector_full_pass(carry.vector_full_pass.clone())
+                .with_ttl(ttl);
 
-        // Carry is tied to the current cluster key because cached block metas
-        // may be normalized during candidate probing.
-        let carry_has_state = !carry.pending.is_empty() || carry.scan_cursor != 0;
-        if carry_has_state
-            && carry.cluster_key_id != mutator.properties.cluster_key_info.cluster_key_id()
+        // Cached candidates and scan progress belong to the original cluster key.
+        let cluster_key_id = mutator.properties.cluster_key_info.cluster_key_id();
+        if (!carry.pending.is_empty() || carry.scan_cursor != 0)
+            && carry.cluster_key_id != cluster_key_id
         {
             debug!(
                 "recluster: reset carry reason=cluster_key_changed old_cluster_key_id={} new_cluster_key_id={}",
-                carry.cluster_key_id,
-                mutator.properties.cluster_key_info.cluster_key_id(),
+                carry.cluster_key_id, cluster_key_id,
             );
             carry.scan_cursor = 0;
             carry.range_exhausted_cursor = None;
             carry.pending.clear();
         }
-        carry.cluster_key_id = mutator.properties.cluster_key_info.cluster_key_id();
+        carry.cluster_key_id = cluster_key_id;
 
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
         let segment_limit = limit.unwrap_or(DEFAULT_RECLUSTER_SEGMENT_LIMIT);
@@ -364,14 +371,10 @@ impl FuseTable {
         }
         let mutator = Arc::new(mutator);
 
-        // Snapshot index for carry validation and task materialization.
-        let live_segments = snapshot
-            .segments
-            .iter()
-            .enumerate()
-            .map(|(idx, location)| (location, idx))
-            .collect::<HashMap<_, _>>();
         let number_segments = snapshot.segments.len();
+        // Only candidates carried from another snapshot need table-wide relocation.
+        let carry_index = (!carry.pending.is_empty())
+            .then(|| index_segment_range(&snapshot.segments, 0..number_segments));
         let mut repack_count = 0;
         let mut recluster_segment_pruner = None;
         let mut decode_semaphore = None;
@@ -382,13 +385,10 @@ impl FuseTable {
             let valid_carry = std::mem::take(&mut carry.pending)
                 .into_iter()
                 .filter(|window| {
-                    let within_budget = mutator.task_budget.is_none_or(|budget| {
-                        budget.assign(window.tasks.iter().filter(|task| !task.is_repack_only())
-                            .map(|task| (task.score.selected_total_bytes, task.kind))).is_some()
-                    });
+                    let within_budget = window.fits_budget(mutator.task_budget, budget.nodes, budget.input_bytes);
                     let valid = within_budget
                         && window.segments.iter().all(|(location, _)| {
-                            live_segments.contains_key(location)
+                            carry_index.as_ref().is_some_and(|index| index.contains_key(location))
                                 && !claimed_segments.contains(location.0.as_str())
                         });
                     if !valid {
@@ -675,9 +675,18 @@ impl FuseTable {
                 pending_windows = remaining_windows;
 
                 // Step 4: build ReclusterParts from selected candidates.
-                mutator
-                    .materialize_task_candidates(&live_segments, selected)
-                    .await?
+                if selected.is_empty() {
+                    (0, ReclusterParts::default())
+                } else {
+                    let range_index;
+                    let index = if let Some(index) = &carry_index {
+                        index
+                    } else {
+                        range_index = index_segment_range(&snapshot.segments, scan_start..scan_end);
+                        &range_index
+                    };
+                    mutator.materialize_task_candidates(index, selected).await?
+                }
             };
 
             parts.deleted_rows += mutator.drop_expired_segments(
@@ -725,6 +734,15 @@ impl FuseTable {
                 break parts;
             }
         };
+
+        // A later window, repack or TTL deletion can still make progress. Only
+        // report a blocked scan when no work fit the shared budget at all.
+        if budget.nodes > 1 && parts.is_empty() && mutator.over_budget() {
+            return Err(ErrorCode::NoResourcesAvailable(format!(
+                "No Recluster candidate fits the common input budget of {} bytes per node",
+                budget.input_bytes
+            )));
+        }
 
         if mode != ReclusterMode::Aggressive {
             // Keeps a started vector full pass.
@@ -1000,6 +1018,18 @@ mod tests {
         let selected = select_task_candidates(&windows, &ranked, 2);
 
         assert_eq!(selected, vec![vec![0, 1]]);
+    }
+
+    #[test]
+    fn test_carried_window_rechecks_topology_and_bytes() {
+        let mut joint = window("joint", 2);
+        joint.tasks = vec![candidate([0]), candidate([1])];
+        joint.atomic_tasks = true;
+        joint.tasks[0].score.selected_total_bytes = 5;
+        assert!(joint.fits_budget(None, 2, 5));
+        assert!(!joint.fits_budget(None, 1, 5));
+        assert!(!joint.fits_budget(None, 2, 4));
+        assert!(repack_window("metadata", 1).fits_budget(None, 1, 0));
     }
 
     #[test]

@@ -36,14 +36,7 @@ use databend_query::test_kits::TestFixture;
 const BLOCK_ROWS: usize = 100;
 
 fn executor_settings(max_threads: u64) -> ExecutorSettings {
-    ExecutorSettings {
-        query_id: Arc::new("test_result_progress".to_string()),
-        max_execute_time_in_seconds: Default::default(),
-
-        max_threads,
-        executor_node_id: "".to_string(),
-        perf_event_groups: vec![],
-    }
+    ExecutorSettings::new("test_result_progress", max_threads)
 }
 
 fn build_blocks(block_count: usize) -> VecDeque<DataBlock> {

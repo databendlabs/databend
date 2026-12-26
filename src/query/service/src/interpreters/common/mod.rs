@@ -22,6 +22,7 @@ mod metrics;
 mod notification;
 mod ownership;
 mod query_log;
+pub(super) mod recluster_placement;
 mod result_cache;
 mod stream;
 mod table;

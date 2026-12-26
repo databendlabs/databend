@@ -40,11 +40,9 @@ use databend_query::test_kits::TestFixture;
 
 fn executor_settings(name: &str, max_threads: usize) -> ExecutorSettings {
     ExecutorSettings {
-        query_id: Arc::new(name.to_string()),
         max_execute_time_in_seconds: Duration::from_secs(10),
-        max_threads: max_threads as u64,
         executor_node_id: "node-0".to_string(),
-        perf_event_groups: vec![],
+        ..ExecutorSettings::new(name, max_threads as u64)
     }
 }
 

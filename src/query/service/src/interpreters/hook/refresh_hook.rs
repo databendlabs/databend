@@ -38,19 +38,19 @@ use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextTableAccess;
 
 impl TableHookTask {
-    pub(super) async fn execute_refresh(&self) {
+    pub(super) async fn execute_refresh(&self, is_async: bool) {
         // Maintenance after the write: `CachePolicy::MAINTENANCE` for its reads, on the context
         // of the write, whose own reads are done by now.
         self.ctx
             .set_cache_policy(self.ctx.cache_policy().at_most(CachePolicy::MAINTENANCE));
         info!("Table hook starting refresh job");
-        match self.do_refresh(self.ctx.clone()).await {
+        match self.do_refresh(self.ctx.clone(), is_async).await {
             Ok(_) => info!("Refresh job completed successfully"),
             Err(e) => info!("Refresh job failed: {:?}", e),
         }
     }
 
-    async fn do_refresh(&self, ctx: Arc<QueryContext>) -> Result<()> {
+    async fn do_refresh(&self, ctx: Arc<QueryContext>, is_async: bool) -> Result<()> {
         let Some(desc) = self.target.resolve(&ctx, "refresh").await? else {
             return Ok(());
         };
@@ -86,7 +86,7 @@ impl TableHookTask {
             .do_refresh_indexes(
                 ctx.clone(),
                 &names,
-                Some(ctx.written_segment_locations().list()),
+                Some(&ctx.written_segment_locations().snapshot()),
                 &mut pipeline,
             )
             .await?;
@@ -101,10 +101,11 @@ impl TableHookTask {
             hook_disk_temp_dir(&query_ctx)?;
             Ok(())
         }));
-        let executor = PipelineCompleteExecutor::try_create(
-            pipeline,
-            ExecutorSettings::try_create(ctx.clone())?,
-        )?;
+        // Only queued refreshes should yield CPU to foreground work. A synchronous
+        // hook is still on the writing statement's critical path.
+        let mut settings = ExecutorSettings::try_create(ctx.clone())?;
+        settings.lowest_cpu_priority = is_async;
+        let executor = PipelineCompleteExecutor::try_create(pipeline, settings)?;
         ctx.set_executor(executor.get_inner())?;
         executor.execute().await
     }

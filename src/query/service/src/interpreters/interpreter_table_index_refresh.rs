@@ -105,7 +105,7 @@ impl Interpreter for RefreshTableIndexInterpreter {
                 fuse_table,
                 self.ctx.clone(),
                 &[index_name],
-                self.plan.segment_locs.clone(),
+                None,
                 self.plan.limit,
             )
             .await?

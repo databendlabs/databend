@@ -19,7 +19,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
@@ -81,6 +80,7 @@ use crate::operations::recluster::ReclusterGroup;
 use crate::operations::recluster::ReclusterMode;
 use crate::operations::recluster::ReclusterMutator;
 use crate::operations::recluster::ReclusterProperties;
+use crate::operations::recluster::ReclusterRoundBudget;
 use crate::operations::recluster::ScalarSlice;
 use crate::operations::recluster::SelectedReclusterSegment;
 use crate::statistics::reducers::merge_statistics_mut;
@@ -953,48 +953,14 @@ fn choose_buckets_per_node(
         .clamp(1, MAX_BUCKETS_PER_NODE)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn range_wave_budgets(
     nodes: usize,
     max_threads: usize,
     memory_threshold: usize,
-    max_memory_usage: usize,
-    used_memory_usage: usize,
-    sort_spilling_memory_ratio: usize,
-    max_query_memory_usage: usize,
-    enable_sort_spill: bool,
+    limit: Option<usize>,
     flight_compressed: bool,
 ) -> RangeWaveBudgets {
     let min_c = memory_threshold.saturating_mul(nodes).max(memory_threshold);
-    let ratio = if sort_spilling_memory_ratio > 0 {
-        sort_spilling_memory_ratio.min(100)
-    } else {
-        60
-    };
-    let avail_global = if max_memory_usage > 0 {
-        let rem = max_memory_usage.saturating_sub(used_memory_usage);
-        if rem == 0 {
-            return RangeWaveBudgets {
-                in_mem_wave: 0,
-                in_mem_single: 0,
-                max_uncomp: 0,
-                wave_comp_bytes: 0,
-                single_wave_comp_bytes: 0,
-            };
-        }
-        Some(rem.saturating_mul(ratio) / 100)
-    } else {
-        None
-    };
-    let limit = enable_sort_spill
-        .then(|| {
-            let q = (max_query_memory_usage > 0).then_some(max_query_memory_usage);
-            match (avail_global, q) {
-                (Some(g), Some(q)) => Some(g.min(q)),
-                (g, q) => g.or(q),
-            }
-        })
-        .flatten();
     let Some(limit) = limit else {
         return RangeWaveBudgets {
             in_mem_wave: min_c,
@@ -1348,12 +1314,13 @@ impl FuseTable {
         push_downs: Option<PushDownInfo>,
         limit: Option<usize>,
         mode: ReclusterMode,
+        budget: ReclusterRoundBudget,
         carry: &mut ReclusterFinalCarry,
         claimed_segments: &HashSet<String>,
         ttl: Option<Arc<TtlDrop>>,
     ) -> Result<Option<DistributedRangeReclusterPlan>> {
         let start = Instant::now();
-        let nodes = ctx.get_cluster().nodes.len().max(1);
+        let nodes = budget.nodes;
         if self.cluster_key_id().is_none()
             || limit == Some(0)
             || carry.vector_full_pass.is_some()
@@ -1373,7 +1340,8 @@ impl FuseTable {
             .map(|ttl| ttl.leaf_column_ids().to_vec())
             .unwrap_or_default();
         let mutator = Arc::new(
-            ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode)?.with_ttl(ttl),
+            ReclusterMutator::try_create(self, ctx.clone(), snapshot.as_ref(), mode, budget)?
+                .with_ttl(ttl),
         );
         let schema_fields = self.schema();
         let prepared = &mutator.properties.prepared_cluster_key_exprs;
@@ -1462,29 +1430,22 @@ impl FuseTable {
             return Ok(None);
         }
 
-        let max_mem = settings.get_max_memory_usage()? as usize;
-        let used_mem = GLOBAL_MEM_STAT
-            .get_memory_usage()
-            .max(ctx.get_max_node_memory_usage());
-        let max_query_mem = settings.get_max_query_memory_usage()? as usize;
+        let spill_budget = if ctx.get_enable_sort_spill() {
+            budget
+                .memory
+                .working_set(settings.get_sort_spilling_memory_ratio()?)
+        } else {
+            None
+        };
         let budgets = range_wave_budgets(
             nodes,
             max_threads,
             mutator.properties.memory_threshold,
-            max_mem,
-            used_mem,
-            settings.get_sort_spilling_memory_ratio()?,
-            max_query_mem,
-            ctx.get_enable_sort_spill(),
+            spill_budget,
             nodes == 1 || settings.get_query_flight_compression()?.is_some(),
         );
-        let per_node_in_mem = budgets.in_mem_single / nodes.max(1);
-        let avail_node_mem = match (max_mem > 0, max_query_mem > 0) {
-            (true, true) => max_mem.saturating_sub(used_mem).min(max_query_mem),
-            (true, false) => max_mem.saturating_sub(used_mem),
-            (false, true) => max_query_mem,
-            (false, false) => per_node_in_mem,
-        };
+        let per_node_in_mem = budgets.in_mem_single / nodes;
+        let avail_node_mem = budget.memory.working_set(100).unwrap_or(per_node_in_mem);
         let lineage_mem_budget = (avail_node_mem * 40 / 100).max(per_node_in_mem);
         let (lineage_window_outputs, lineage_win_mem) = lineage_window_budget(
             max_threads,
@@ -2119,7 +2080,7 @@ mod tests {
             HashSet::from([0, 1])
         );
 
-        let b = range_wave_budgets(4, 8, 1 << 30, 12 << 30, 0, 60, 6 << 30, true, true);
+        let b = range_wave_budgets(4, 8, 1 << 30, Some(6 << 30), true);
         assert_eq!(b.wave_comp_bytes, 4 * ((6usize << 30) * 36 / 100));
         assert!(b.fits(20 << 30, 4 << 30, false) && !b.fits(20 << 30, 12 << 30, false));
         assert!(!b.fits(250 << 30, 1 << 30, false));

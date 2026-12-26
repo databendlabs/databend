@@ -46,6 +46,7 @@ use databend_common_storages_fuse::io::MetaWriter;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::operations::ReclusterFinalCarry;
+use databend_common_storages_fuse::operations::ReclusterMemoryBudget;
 use databend_common_storages_fuse::operations::ReclusterMode;
 use databend_common_storages_fuse::operations::ReclusterMode::Aggressive;
 use databend_common_storages_fuse::operations::ReclusterMode::Conservative;
@@ -508,6 +509,8 @@ async fn test_recluster_limit_skips_empty_range() -> anyhow::Result<()> {
             Some(push_downs),
             Some(2),
             ReclusterMode::Conservative,
+            ReclusterMemoryBudget::sample(ctx.as_ref())?
+                .plan(1, ctx.get_settings().get_recluster_block_size()? as usize),
             &mut carry,
             &claimed_segments,
             None,
@@ -791,6 +794,8 @@ async fn test_sort_blocks_single_round_and_final() -> anyhow::Result<()> {
             None,
             None,
             ReclusterMode::Conservative,
+            ReclusterMemoryBudget::sample(ctx.as_ref())?
+                .plan(2, ctx.get_settings().get_recluster_block_size()? as usize),
             &mut ReclusterFinalCarry::default(),
             &HashSet::new(),
             None,

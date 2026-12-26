@@ -16,6 +16,7 @@
 //! `REFRESH <type> INDEX` and local post-write refresh hooks.
 
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -140,12 +141,12 @@ impl FuseTable {
     /// Local single-node entry point used by post-write `refresh_hook` and storage tests.
     ///
     /// One snapshot, one read of each selected block, and one OCC-retriable metadata
-    /// publication for all selected indexes. `Some([])` is deliberately not a full-table refresh.
+    /// publication for all selected indexes. An explicit empty set refreshes nothing.
     pub async fn do_refresh_indexes(
         &self,
         ctx: Arc<dyn TableContext>,
         index_names: &[String],
-        segment_locs: Option<Vec<Location>>,
+        segment_locs: Option<&HashSet<Location>>,
         pipeline: &mut Pipeline,
     ) -> Result<u64> {
         self.check_mutable()?;

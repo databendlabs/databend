@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
@@ -65,6 +64,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::HilbertRangeExchange;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
+use databend_common_storages_fuse::operations::ReclusterMemoryBudget;
 use databend_common_storages_fuse::operations::ReclusterTaskBudget;
 use databend_common_storages_fuse::operations::SharedVectorLayout;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
@@ -269,9 +269,7 @@ impl Recluster {
                 }
             }
         }
-        let max_memory = settings.get_max_memory_usage()? as usize;
-        if max_memory != 0
-            && self.tasks.len() > 1
+        if self.tasks.len() > 1
             && self.tasks.len() <= settings.get_max_threads()? as usize
             && !ctx.get_enable_sort_spill()
         {
@@ -289,13 +287,7 @@ impl Recluster {
             if !multiway_merge {
                 // Only concurrent, non-streaming tasks without spill need a joint
                 // live-memory guard. Sequential tasks retain the per-task guard below.
-                let used = GLOBAL_MEM_STAT.get_memory_usage();
-                let budget = max_memory.saturating_sub(used) * 30 / 100;
-                if bytes > budget {
-                    return Err(ErrorCode::MemoryExceedsLimit(format!(
-                        "Not enough memory for recluster executor batch: input_bytes = {bytes}, budget = {budget}."
-                    )));
-                }
+                ReclusterMemoryBudget::sample(ctx)?.check_input(bytes)?;
             }
         }
         Ok(bytes)
@@ -357,21 +349,10 @@ impl Recluster {
             && cluster_stats_gen.is_linear()
             && !is_materialized_view_engine(table.engine());
 
-        // Blockwise sort cannot spill, so recheck the worker's input budget
-        // even when sort spilling is enabled. Multiway merge manages its own budget.
+        // Blockwise sort cannot spill, even when sort spilling is enabled.
+        // Multiway merge manages its own memory budget.
         if !multiway_merge && (blockwise_sort || !builder.ctx.get_enable_sort_spill()) {
-            let max_memory_usage = settings.get_max_memory_usage()? as usize;
-            // `max_memory_usage == 0` means memory usage is unlimited.
-            if max_memory_usage != 0 {
-                let global_used = GLOBAL_MEM_STAT.get_memory_usage();
-                let memory_budget = max_memory_usage.saturating_sub(global_used) * 30 / 100;
-                if task.total_bytes > memory_budget {
-                    return Err(ErrorCode::MemoryExceedsLimit(format!(
-                        "Not enough memory to execute recluster task on this node: task_bytes = {}, global_used = {}, max_memory_usage = {}.",
-                        task.total_bytes, global_used, max_memory_usage
-                    )));
-                }
-            }
+            ReclusterMemoryBudget::sample(builder.ctx.as_ref())?.check_input(task.total_bytes)?;
         }
         let recluster_block_nums = task.parts.len();
         let table_info = table.get_table_info();

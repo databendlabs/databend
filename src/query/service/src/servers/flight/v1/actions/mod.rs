@@ -30,6 +30,8 @@ use databend_common_config::GlobalConfig;
 use databend_common_exception::Result;
 use databend_common_settings::Settings;
 pub use flight_actions::FlightActions;
+pub(crate) use flight_actions::NODE_CAPACITY;
+pub use flight_actions::NodeCapacity;
 pub use flight_actions::flight_actions;
 pub use get_running_query_dump::GET_RUNNING_QUERY_DUMP;
 pub use init_query_env::INIT_QUERY_ENV;

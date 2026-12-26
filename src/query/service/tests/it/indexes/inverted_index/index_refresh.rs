@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::iter::once;
 use std::sync::Arc;
 
@@ -129,7 +130,6 @@ async fn test_fuse_do_refresh_inverted_index() -> anyhow::Result<()> {
         database: fixture.default_db_name(),
         table: fixture.default_table_name(),
         index_name: index_name.clone(),
-        segment_locs: None,
         limit: None,
     };
     let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
@@ -357,7 +357,7 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
             .collect::<Vec<_>>();
         let mut pipeline = Pipeline::create();
         assert_eq!(
-            fuse.do_refresh_indexes(ctx.clone(), &names, Some(vec![]), &mut pipeline)
+            fuse.do_refresh_indexes(ctx.clone(), &names, Some(&HashSet::new()), &mut pipeline)
                 .await?,
             0
         );
@@ -374,12 +374,11 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
             let table = fixture.latest_default_table().await?;
             let fuse = FuseTable::try_from_table(table.as_ref())?;
             let mut pipeline = Pipeline::create();
-            // Duplicate and stale hints must neither duplicate work nor broaden its scope.
-            let mut hints = segments.to_vec();
-            hints.extend_from_slice(segments);
-            hints.push(("not-in-current-snapshot".into(), 4));
+            // Stale hints must not broaden the scope of a refresh.
+            let mut hints = segments.iter().cloned().collect::<HashSet<_>>();
+            hints.insert(("not-in-current-snapshot".into(), 4));
             assert_eq!(
-                fuse.do_refresh_indexes(ctx.clone(), &names, Some(hints), &mut pipeline)
+                fuse.do_refresh_indexes(ctx.clone(), &names, Some(&hints), &mut pipeline)
                     .await?,
                 segments.len() as u64
             );
@@ -522,7 +521,7 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
             fuse.do_refresh_indexes(
                 ctx.clone(),
                 &names,
-                Some(after.segments.clone()),
+                Some(&after.segments.iter().cloned().collect()),
                 &mut pipeline
             )
             .await?,
@@ -552,7 +551,7 @@ async fn test_refresh_batch_conflict_does_not_publish_snapshot() -> anyhow::Resu
     fuse.do_refresh_indexes(
         ctx.clone(),
         &names,
-        Some(before.segments.clone()),
+        Some(&before.segments.iter().cloned().collect()),
         &mut pipeline,
     )
     .await?;

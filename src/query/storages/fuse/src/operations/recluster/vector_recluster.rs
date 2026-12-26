@@ -440,6 +440,13 @@ impl ReclusterStrategy for VectorReclusterStrategy {
             }
         }
 
+        // The depth gate above admitted an overlapping pair, or the full
+        // pass owes a rewrite even for a singleton. Only sizing can block both.
+        if candidates.is_empty() && (full_pass || max_depth > 1) {
+            return Err(ErrorCode::NoResourcesAvailable(
+                "Vector Recluster candidate exceeds the input budget",
+            ));
+        }
         debug!(
             "recluster: vector candidate selection group={} block_count={} avg_depth={} depth_threshold={} max_depth={} task_count={}",
             group,

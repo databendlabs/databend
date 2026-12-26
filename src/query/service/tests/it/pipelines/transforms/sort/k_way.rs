@@ -63,14 +63,7 @@ fn create_pipeline(
     pipeline.add_pipe(sink_pipe);
     pipeline.set_max_threads(3);
 
-    let settings = ExecutorSettings {
-        query_id: Arc::new("".to_string()),
-        max_execute_time_in_seconds: Default::default(),
-
-        max_threads: 8,
-        executor_node_id: "".to_string(),
-        perf_event_groups: vec![],
-    };
+    let settings = ExecutorSettings::new("", 8);
     let executor = QueryPipelineExecutor::create(pipeline, settings)?;
     Ok((executor, rx))
 }
@@ -288,13 +281,7 @@ async fn merge_without_combiner(
     let (rxs, sink_pipe) = create_sink_pipe(pipeline.output_len())?;
     pipeline.add_pipe(sink_pipe);
     pipeline.set_max_threads(3);
-    let settings = ExecutorSettings {
-        query_id: Arc::new("".to_string()),
-        max_execute_time_in_seconds: Default::default(),
-        max_threads: 8,
-        executor_node_id: "".to_string(),
-        perf_event_groups: vec![],
-    };
+    let settings = ExecutorSettings::new("", 8);
     QueryPipelineExecutor::create(pipeline, settings)?.execute()?;
 
     let mut outputs = Vec::with_capacity(rxs.len());

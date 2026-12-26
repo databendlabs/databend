@@ -17,6 +17,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use databend_common_base::runtime::CatchUnwindFuture;
+use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_base::runtime::catch_unwind;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -43,6 +44,24 @@ use crate::servers::flight::v1::actions::start_prepared_query::start_prepared_qu
 use crate::servers::flight::v1::actions::system_action::system_action;
 use crate::servers::flight::v1::actions::truncate_table::TRUNCATE_TABLE;
 use crate::servers::flight::v1::actions::truncate_table::truncate_table;
+
+pub(crate) const NODE_CAPACITY: &str = "/actions/node_capacity";
+
+/// A point-in-time sample for planning, not a reservation. Zero memory limit is unlimited.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct NodeCapacity {
+    pub memory_limit: u64,
+    pub memory_used: u64,
+}
+
+impl NodeCapacity {
+    fn sample() -> Self {
+        Self {
+            memory_limit: GLOBAL_MEM_STAT.get_limit().max(0) as u64,
+            memory_used: GLOBAL_MEM_STAT.get_memory_usage() as u64,
+        }
+    }
+}
 
 pub struct FlightActions {
     #[allow(clippy::type_complexity)]
@@ -148,5 +167,6 @@ pub fn flight_actions() -> FlightActions {
         .action(SYSTEM_ACTION, system_action)
         .action(GET_RUNNING_QUERY_DUMP, get_running_query_dump)
         .action(PERF, perf)
+        .action(NODE_CAPACITY, |(): ()| async { Ok(NodeCapacity::sample()) })
         .action(PING, ping)
 }

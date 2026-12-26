@@ -14,6 +14,7 @@
 
 //! Table-index refresh entry points, parallel planning, and 3-stage pipeline execution.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
@@ -45,7 +46,7 @@ pub async fn do_refresh_table_index(
     index_name: String,
     index_type: TableIndexType,
     index_schema: TableSchemaRef,
-    segment_locs: Option<Vec<Location>>,
+    segment_locs: Option<&HashSet<Location>>,
     pipeline: &mut Pipeline,
 ) -> Result<u64> {
     if !matches!(

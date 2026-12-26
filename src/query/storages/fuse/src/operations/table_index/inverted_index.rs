@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -53,7 +54,7 @@ impl FuseTable {
         index_version: String,
         index_options: &BTreeMap<String, String>,
         index_schema: TableSchemaRef,
-        segment_locs: Option<Vec<Location>>,
+        segment_locs: Option<&HashSet<Location>>,
         pipeline: &mut Pipeline,
     ) -> Result<u64> {
         let index = get_refresh_index(self, &index_name)?;

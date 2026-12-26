@@ -34,7 +34,6 @@ pub use plan::RECLUSTER_LINEAGE_FALLBACK;
 pub use sizing::LineageAdmission;
 pub use sizing::LineageIndexMergeCost;
 pub use sizing::LineageStructuralShape;
-pub use sizing::compute_lineage_memory_budget;
 pub use sizing::estimate_lineage_planning_working_bytes;
 pub use sizing::evaluate_linear_lineage_admission;
 pub use sizing::recommended_lineage_serializers;

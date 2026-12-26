@@ -19,7 +19,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
@@ -41,6 +40,7 @@ use databend_common_storages_fuse::FuseStorageFormat;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
+use databend_common_storages_fuse::operations::ReclusterMemoryBudget;
 use databend_common_storages_fuse::operations::TransformReclusterIndexMerge;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::TransformTtlFilter;
@@ -52,7 +52,6 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use super::sizing::LineageAdmission;
 use super::sizing::LineageIndexMergeCost;
 use super::sizing::LineageStructuralShape;
-use super::sizing::compute_lineage_memory_budget;
 use super::sizing::evaluate_linear_lineage_admission;
 use super::sizing::fixed_column_bytes_per_row;
 use super::sizing::recommended_lineage_serializers;
@@ -135,24 +134,7 @@ pub fn resolve_linear_lineage_key_fields(
 
 /// Computes the per-task lineage memory budget from live process/query memory limits.
 pub fn current_lineage_memory_budget(ctx: &QueryContext, active_tasks: usize) -> Result<usize> {
-    let settings = ctx.get_settings();
-    let global_max = GLOBAL_MEM_STAT.get_limit().max(0) as usize;
-    let session_max = settings.get_max_memory_usage()? as usize;
-    let max_mem = match (global_max > 0, session_max > 0) {
-        (true, true) => global_max.min(session_max),
-        (true, false) => global_max,
-        (false, true) => session_max,
-        (false, false) => 0,
-    };
-    let used_mem = GLOBAL_MEM_STAT.get_memory_usage();
-    let query_mem = settings.get_max_query_memory_usage()? as usize;
-    Ok(compute_lineage_memory_budget(
-        max_mem,
-        used_mem,
-        query_mem,
-        50,
-        active_tasks,
-    ))
+    Ok(ReclusterMemoryBudget::sample(ctx)?.lineage(active_tasks))
 }
 
 /// Computes resident source-index and live `OutputWriter` memory requirements for `inputs`.

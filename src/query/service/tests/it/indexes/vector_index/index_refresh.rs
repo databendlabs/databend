@@ -134,7 +134,6 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
         database: fixture.default_db_name(),
         table: fixture.default_table_name(),
         index_name: index_name1.clone(),
-        segment_locs: None,
         limit: None,
     };
 
@@ -155,7 +154,6 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
         database: fixture.default_db_name(),
         table: fixture.default_table_name(),
         index_name: index_name2.clone(),
-        segment_locs: None,
         limit: None,
     };
 
@@ -197,7 +195,6 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
         database: fixture.default_db_name(),
         table: fixture.default_table_name(),
         index_name: index_name1.clone(),
-        segment_locs: None,
         limit: None,
     };
 
