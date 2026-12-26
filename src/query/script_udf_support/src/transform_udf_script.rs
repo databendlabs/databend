@@ -549,6 +549,16 @@ import builtins, sys
 if "DATABEND_RESTRICTED_PYTHON" not in sys._xoptions:
     sys._xoptions['DATABEND_RESTRICTED_PYTHON'] = '1'
 
+    # The trusted prelude runs before Landlock and before user imports. Load
+    # only the system MIME database now, never grant UDFs access to /etc.
+    import mimetypes
+    mimetypes.knownfiles = []
+    try:
+        mimetypes.init(files=['/etc/mime.types'])
+    except (OSError, UnicodeError):
+        # An unreadable or malformed optional database must not break workers.
+        mimetypes.init()
+
     ALLOWED_BASES = {Path("/tmp")}
     for key in ("stdlib", "platstdlib", "purelib", "platlib"):
         path = sysconfig.get_path(key)
@@ -1323,7 +1333,7 @@ pub(super) mod venv {
         }
         // `--` ends option parsing: a requirement can never become a pip option.
         command.arg("--").args(deps.iter().map(|dep| dep.trim()));
-        let status = command
+        let mut child = command
             .env_clear()
             .envs(allowed_env(&[PYTHON_ENV, PIP_ENV].concat(), &[
                 "LC_", "PIP_",
@@ -1331,17 +1341,26 @@ pub(super) mod venv {
             .current_dir(temp_dir_path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|e| format!("Failed to install dependencies: {}", e))?;
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to install dependencies: {e}"))?;
+        let reason = crate::pip_diagnostics::failure_reason(child.stderr.take().unwrap());
+        let status = child
+            .wait()
+            .map_err(|e| format!("Failed to wait for pip: {e}"))?;
 
         if status.success() {
             log::info!("Dependency installation success {}", deps.join(", "));
             Ok(())
-        } else if only_binary {
-            Err("Dependency installation failed (only wheels are allowed: 'python_udf_pip_only_binary' is enabled)".into())
         } else {
-            Err("Dependency installation failed".into())
+            let policy = if only_binary {
+                " (wheel-only mode)"
+            } else {
+                ""
+            };
+            Err(format!(
+                "Dependency installation failed{policy}: {reason} (pip {status})"
+            ))
         }
     }
 

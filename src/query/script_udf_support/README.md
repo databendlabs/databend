@@ -307,6 +307,9 @@ Additional hardening:
   (`SSL_CERT_FILE`, `SSL_CERT_DIR`) and BLAS thread counts. `TMPDIR` is set to
   the private directory.
 - Workers run with `no_new_privs` and `RLIMIT_CORE=0`.
+- Before confinement, the trusted worker prelude initializes `mimetypes` with
+  `/etc/mime.types` when available, otherwise using Python's built-in mappings.
+  This does not grant user code read access to the file.
 - `pip install` runs in the query node, not in the sandbox. It receives only
   `name[extras]<version specifiers>` requirements, after `--`, so requirements
   can never become pip options, URLs, direct references, local paths or
@@ -314,7 +317,9 @@ Additional hardening:
   proxy, CA-bundle and XDG variables, so operator-configured mirrors keep
   working. With `python_udf_pip_only_binary = true` (default) only wheels are
   installed: source distributions would run build scripts on the query node. Set
-  it to `false` for sdist-only packages.
+  it to `false` for sdist-only packages. Installation errors report the pip exit
+  status and a failure category derived from the last 16 KiB of stderr. Raw pip
+  output can contain private index credentials and is not returned or logged.
 
 The process limit bounds manager-created workers. Process-group cleanup is best
 effort and is not a substitute for cgroups.
