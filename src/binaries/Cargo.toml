@@ -30,13 +30,15 @@ databend-enterprise-query = { workspace = true }
 databend-meta-ver = { workspace = true }
 databend-query = { workspace = true }
 databend-storages-common-table-meta = { workspace = true }
-limits-rs = { workspace = true }
 log = { workspace = true }
 opendal = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serfig = { workspace = true }
 tokio = { workspace = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+limits-rs = { workspace = true }
 
 [dev-dependencies]
 databend-query = { workspace = true, features = ["test-util", "mock-s3"] }
