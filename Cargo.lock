@@ -13316,9 +13316,9 @@ dependencies = [
 
 [[package]]
 name = "simple_hll"
-version = "0.0.6"
+version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f033280016a606218e4e3d1908cd7f40637a2e0ee176c548fe705cd9002637e"
+checksum = "eb80cc45c0d2e5a450fa89418a11f6db02e3f20ad0bc6e3e68c843e50fc4122f"
 dependencies = [
  "borsh",
  "serde",
