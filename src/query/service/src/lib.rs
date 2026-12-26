@@ -61,6 +61,7 @@ pub mod share;
 pub mod spillers;
 pub mod stream;
 pub mod table_functions;
+mod table_maintenance;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_kits;
 

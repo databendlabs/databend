@@ -706,6 +706,31 @@ pub struct ReclusterParts {
 }
 
 impl ReclusterParts {
+    /// A batch occupies one executor, not one executor per task. A metadata-only
+    /// repack or TTL deletion still runs its commit on the coordinator.
+    pub fn executor_count(&self) -> usize {
+        self.task_batches
+            .as_ref()
+            .map_or(self.tasks.len(), Vec::len)
+            .max(1)
+    }
+
+    /// The largest executor input, including all tasks packed on that executor.
+    pub fn max_batch_bytes(&self) -> usize {
+        match &self.task_batches {
+            Some(batches) => batches
+                .iter()
+                .map(|batch| {
+                    batch.iter().fold(0usize, |sum, &idx| {
+                        sum.saturating_add(self.tasks[idx].total_bytes)
+                    })
+                })
+                .max(),
+            None => self.tasks.iter().map(|task| task.total_bytes).max(),
+        }
+        .unwrap_or(0)
+    }
+
     pub fn is_empty(&self) -> bool {
         // A round may only drop segments that expired as a whole.
         self.tasks.is_empty()

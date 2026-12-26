@@ -83,6 +83,7 @@ use databend_common_storages_fuse::io::BlockReader;
 use databend_common_storages_fuse::operations::NodeTightBlocks;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
+use databend_common_storages_fuse::operations::ReclusterMemoryBudget;
 use databend_common_storages_fuse::operations::TransformTtlFilter;
 use databend_common_storages_fuse::operations::route_key_to_bucket;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
@@ -102,7 +103,6 @@ use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::recluster_lineage::append_recluster_serialize_and_index_merge;
-use crate::pipelines::processors::recluster_lineage::compute_lineage_memory_budget;
 use crate::pipelines::processors::recluster_lineage::current_lineage_memory_budget;
 use crate::pipelines::processors::recluster_lineage::mount_recluster_lineage_source;
 use crate::pipelines::processors::recluster_lineage::resolve_lineage_key_fields;
@@ -729,10 +729,6 @@ impl IPhysicalPlan for ReclusterRangeSink {
     }
 }
 
-fn compute_spill_limit(max_mem: usize, used_mem: usize, query_mem: usize, ratio: usize) -> usize {
-    compute_lineage_memory_budget(max_mem, used_mem, query_mem, ratio, 1)
-}
-
 fn recommended_serializers(
     spill_limit: usize,
     bytes_per_block: usize,
@@ -935,14 +931,11 @@ impl NodeReclusterState {
                 tight_blockers[b].fetch_add(1, Ordering::Relaxed);
             }
         }
-        let s = ctx.get_settings();
-        let max_memory_usage = s.get_max_memory_usage()? as usize;
-        let spill_limit = compute_spill_limit(
-            max_memory_usage,
-            GLOBAL_MEM_STAT.get_memory_usage(),
-            s.get_max_query_memory_usage()? as usize,
-            s.get_sort_spilling_memory_ratio()?,
-        );
+        let memory = ReclusterMemoryBudget::sample(ctx.as_ref())?;
+        let max_memory_usage = memory.node_limit();
+        let spill_limit = memory
+            .working_set(ctx.get_settings().get_sort_spilling_memory_ratio()?)
+            .unwrap_or(4 << 30);
         let (ready_tx, ready_rx) = async_channel::unbounded();
         let tctx: Arc<dyn TableContext> = ctx.clone();
         let read_settings = ReadSettings::from_ctx(&tctx)?;
@@ -2057,8 +2050,6 @@ mod tests {
         assert_eq!(build_bucket_to_partition(&[2, 2, 2, 2], 16), vec![
             0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7
         ]);
-        assert_eq!(compute_spill_limit(100, 20, 40, 60), 40);
-        assert_eq!(compute_spill_limit(100, 80, 40, 60), 12);
         assert_eq!(recommended_serializers(4 << 30, 64 << 20, 16), 12);
         assert_eq!(
             compute_balanced_output_slices(150, 600, 100, 80, 1 << 30),

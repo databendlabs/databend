@@ -24,24 +24,35 @@ use crate::sessions::TableContext;
 pub struct ExecutorSettings {
     pub query_id: Arc<String>,
     pub max_threads: u64,
+    /// Run on dedicated low-priority workers, never on the foreground pool.
+    pub lowest_cpu_priority: bool,
     pub max_execute_time_in_seconds: Duration,
     pub executor_node_id: String,
     pub perf_event_groups: Vec<Vec<PerfEvent>>,
 }
 
 impl ExecutorSettings {
-    pub fn try_create(ctx: Arc<dyn TableContext>) -> Result<ExecutorSettings> {
-        let query_id = ctx.get_id();
-        let settings = ctx.get_settings();
-        let max_threads = settings.get_max_threads()?;
-        let max_execute_time_in_seconds = settings.get_max_execute_time_in_seconds()?;
-
-        Ok(ExecutorSettings {
-            query_id: Arc::new(query_id),
-            max_execute_time_in_seconds: Duration::from_secs(max_execute_time_in_seconds),
+    pub fn new(query_id: impl Into<String>, max_threads: u64) -> Self {
+        Self {
+            query_id: Arc::new(query_id.into()),
             max_threads,
+            lowest_cpu_priority: false,
+            max_execute_time_in_seconds: Duration::ZERO,
+            executor_node_id: String::new(),
+            perf_event_groups: Vec::new(),
+        }
+    }
+
+    pub fn try_create(ctx: Arc<dyn TableContext>) -> Result<Self> {
+        let settings = ctx.get_settings();
+        Ok(Self {
+            lowest_cpu_priority: ctx.is_automatic_maintenance(),
+            max_execute_time_in_seconds: Duration::from_secs(
+                settings.get_max_execute_time_in_seconds()?,
+            ),
             executor_node_id: ctx.get_cluster().local_id.clone(),
             perf_event_groups: ctx.get_perf_config().event_groups,
+            ..Self::new(ctx.get_id(), settings.get_max_threads()?)
         })
     }
 }

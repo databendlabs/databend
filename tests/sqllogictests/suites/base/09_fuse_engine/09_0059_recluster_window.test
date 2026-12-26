@@ -41,8 +41,8 @@ SELECT count(), sum(k) FROM t WHERE p = 0
 ----
 4 10
 
-# The only two blocks that fit touch at 49. Rewriting them cannot reduce
-# overlap with the third, oversized block. No new snapshot should be committed.
+# The two blocks only touch at 49. Rewriting this boundary cannot reduce
+# overlap, so there is no useful work, even with a tight input cap.
 statement ok
 SET recluster_block_size = 8192
 
@@ -50,18 +50,10 @@ statement ok
 CREATE TABLE edge(k INT NOT NULL, v STRING NOT NULL) CLUSTER BY (k) row_per_block=100 block_per_segment=1 recluster_depth=1
 
 statement ok
-INSERT INTO edge SELECT number, repeat('x', 200) FROM numbers_local(100)
-
-statement ok
 INSERT INTO edge SELECT number DIV 2, 'a' FROM numbers_local(100)
 
 statement ok
 INSERT INTO edge SELECT 49 + (number DIV 2), 'b' FROM numbers_local(100)
-
-query II
-SELECT count(), count_if(block_size < 8192) FROM fuse_block('db_recluster_window', 'edge')
-----
-3 2
 
 statement ok
 ALTER TABLE edge RECLUSTER FINAL
@@ -69,7 +61,15 @@ ALTER TABLE edge RECLUSTER FINAL
 query I
 SELECT count() FROM fuse_snapshot('db_recluster_window', 'edge')
 ----
-3
+2
+
+statement ok
+INSERT INTO edge SELECT number, repeat('x', 200) FROM numbers_local(100)
+
+query II
+SELECT count(), count_if(block_size < 8192) FROM fuse_block('db_recluster_window', 'edge')
+----
+3 2
 
 # Now the spanning block fits with one neighbour, but not both.
 # Merging a genuinely overlapping pair can remove the depth-3 peak at 49.

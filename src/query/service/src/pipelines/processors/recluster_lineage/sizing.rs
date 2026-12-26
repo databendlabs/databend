@@ -61,27 +61,6 @@ pub struct LineageAdmission {
     pub runtime_hub_budget: usize,
 }
 
-/// Computes the per-task live memory budget for a key-first streaming lineage-gather wave.
-pub fn compute_lineage_memory_budget(
-    max_mem: usize,
-    used_mem: usize,
-    query_mem: usize,
-    ratio: usize,
-    concurrent_tasks: usize,
-) -> usize {
-    let r = if ratio > 0 { ratio.min(100) } else { 60 };
-    let global_lim =
-        (max_mem > 0).then(|| max_mem.saturating_sub(used_mem).saturating_mul(r) / 100);
-    let query_lim = (query_mem > 0).then_some(query_mem);
-    let node_budget = match (global_lim, query_lim) {
-        (None, None) => 4usize << 30,
-        (Some(g), None) => g,
-        (None, Some(q)) => q,
-        (Some(g), Some(q)) => g.min(q),
-    };
-    node_budget / concurrent_tasks.max(1)
-}
-
 /// Bounds concurrent `TransformSerializeBlock` instances downstream of a lineage-gather source,
 /// scaling down cleanly to `1..=3` serializers on multi-GiB blocks instead of forcing `.max(4)`.
 pub fn recommended_lineage_serializers(
@@ -241,15 +220,6 @@ mod tests {
 
     #[test]
     fn test_lineage_sizing_and_admission_guards() {
-        assert_eq!(compute_lineage_memory_budget(0, 0, 0, 50, 2), 2 << 30);
-        assert_eq!(
-            compute_lineage_memory_budget(32 << 30, 4 << 30, 8 << 30, 50, 4),
-            2 << 30
-        );
-        assert_eq!(
-            compute_lineage_memory_budget(32 << 30, 32 << 30, 0, 50, 1),
-            0
-        );
         assert!((1..=3).contains(&recommended_lineage_serializers(
             14 << 30,
             4300 << 20,
@@ -262,7 +232,7 @@ mod tests {
             1
         );
 
-        let tight_budget = compute_lineage_memory_budget(1 << 30, 0, 0, 50, 1);
+        let tight_budget = 512 << 20;
         let narrow_shape = LineageStructuralShape {
             num_runs: 180,
             num_fields: 1,

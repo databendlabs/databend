@@ -115,19 +115,16 @@ pub fn build_index_specs(
 
 /// Plans table-index refresh work from one snapshot.
 ///
-/// `segment_locs == Some([])` is deliberately a no-op (not a full-table refresh).
+/// An explicit empty set is a no-op, not a full-table refresh.
 /// `limit == Some(0)` returns `Ok(None)` without reading any segment metadata.
 pub async fn plan_refresh_table_index(
     table: &FuseTable,
     ctx: Arc<dyn TableContext>,
     index_names: &[String],
-    segment_locs: Option<Vec<Location>>,
+    segment_locs: Option<&HashSet<Location>>,
     limit: Option<u64>,
 ) -> Result<Option<PlannedTableIndexRefresh>> {
-    if index_names.is_empty()
-        || segment_locs.as_ref().is_some_and(Vec::is_empty)
-        || limit == Some(0)
-    {
+    if index_names.is_empty() || segment_locs.is_some_and(HashSet::is_empty) || limit == Some(0) {
         return Ok(None);
     }
 
@@ -138,14 +135,12 @@ pub async fn plan_refresh_table_index(
         return Ok(None);
     };
 
-    let targets = segment_locs.map(|locs| locs.into_iter().collect::<HashSet<_>>());
-    let candidate_segments: Vec<(usize, Location)> = snapshot
+    let candidate_segments = snapshot
         .segments
         .iter()
         .enumerate()
-        .filter(|(_, loc)| targets.as_ref().is_none_or(|set| set.contains(*loc)))
-        .map(|(idx, loc)| (idx, loc.clone()))
-        .collect();
+        .filter(|(_, loc)| segment_locs.is_none_or(|set| set.contains(*loc)))
+        .collect::<Vec<_>>();
     if candidate_segments.is_empty() {
         return Ok(None);
     }
@@ -165,7 +160,13 @@ pub async fn plan_refresh_table_index(
     let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
     let vector_build_threshold = ctx.get_settings().get_vector_index_build_threshold()? as usize;
     let thresholds = table.get_block_thresholds();
-    let io_concurrency = (max_threads * 4).clamp(32, 128);
+    let mut io_concurrency = (max_threads * 4).clamp(32, 128);
+    if ctx.is_automatic_maintenance() {
+        // Background refresh shares the IO slots of its grant.
+        io_concurrency = io_concurrency
+            .min(ctx.get_settings().get_max_storage_io_requests()? as usize)
+            .max(1);
+    }
     let user_limit = limit.map(|v| v as usize);
     let expected_checks = user_limit
         .unwrap_or(snapshot.summary.block_count as usize)
@@ -183,9 +184,11 @@ pub async fn plan_refresh_table_index(
         if remaining == Some(0) {
             break;
         }
-        let seg_window = remaining.map_or((max_threads * 2).clamp(16, 64), |rem| {
-            rem.div_ceil(16).clamp(1, 16)
-        });
+        let seg_window = remaining
+            .map_or((max_threads * 2).clamp(16, 64), |rem| {
+                rem.div_ceil(16).clamp(1, 16)
+            })
+            .min(io_concurrency);
         let end = (offset + seg_window).min(candidate_segments.len());
         let batch = &candidate_segments[offset..end];
         offset = end;

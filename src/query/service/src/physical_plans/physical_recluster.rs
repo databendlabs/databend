@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use databend_common_base::runtime::GLOBAL_MEM_STAT;
 use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
@@ -65,6 +64,7 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::HilbertRangeExchange;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeInputs;
 use databend_common_storages_fuse::operations::ReclusterIndexMergeState;
+use databend_common_storages_fuse::operations::ReclusterMemoryBudget;
 use databend_common_storages_fuse::operations::ReclusterTaskBudget;
 use databend_common_storages_fuse::operations::SharedVectorLayout;
 use databend_common_storages_fuse::operations::TransformHilbertCluster;
@@ -269,9 +269,13 @@ impl Recluster {
                 }
             }
         }
-        let max_memory = settings.get_max_memory_usage()? as usize;
-        if max_memory != 0
-            && self.tasks.len() > 1
+        if ctx.is_automatic_maintenance() {
+            // The input limit applies to all tasks assigned to this node, not
+            // independently to each task sharing the reserved grant.
+            ReclusterMemoryBudget::sample(ctx)?.check_input(bytes)?;
+            return Ok(bytes);
+        }
+        if self.tasks.len() > 1
             && self.tasks.len() <= settings.get_max_threads()? as usize
             && !ctx.get_enable_sort_spill()
         {
@@ -289,13 +293,7 @@ impl Recluster {
             if !multiway_merge {
                 // Only concurrent, non-streaming tasks without spill need a joint
                 // live-memory guard. Sequential tasks retain the per-task guard below.
-                let used = GLOBAL_MEM_STAT.get_memory_usage();
-                let budget = max_memory.saturating_sub(used) * 30 / 100;
-                if bytes > budget {
-                    return Err(ErrorCode::MemoryExceedsLimit(format!(
-                        "Not enough memory for recluster executor batch: input_bytes = {bytes}, budget = {budget}."
-                    )));
-                }
+                ReclusterMemoryBudget::sample(ctx)?.check_input(bytes)?;
             }
         }
         Ok(bytes)
@@ -357,21 +355,12 @@ impl Recluster {
             && cluster_stats_gen.is_linear()
             && !is_materialized_view_engine(table.engine());
 
-        // Blockwise sort cannot spill, so recheck the worker's input budget
-        // even when sort spilling is enabled. Multiway merge manages its own budget.
-        if !multiway_merge && (blockwise_sort || !builder.ctx.get_enable_sort_spill()) {
-            let max_memory_usage = settings.get_max_memory_usage()? as usize;
-            // `max_memory_usage == 0` means memory usage is unlimited.
-            if max_memory_usage != 0 {
-                let global_used = GLOBAL_MEM_STAT.get_memory_usage();
-                let memory_budget = max_memory_usage.saturating_sub(global_used) * 30 / 100;
-                if task.total_bytes > memory_budget {
-                    return Err(ErrorCode::MemoryExceedsLimit(format!(
-                        "Not enough memory to execute recluster task on this node: task_bytes = {}, global_used = {}, max_memory_usage = {}.",
-                        task.total_bytes, global_used, max_memory_usage
-                    )));
-                }
-            }
+        // Automatic fragments have a reserved envelope. Manual blockwise sort cannot
+        // spill and must recheck the worker's live budget even when spill is enabled.
+        if builder.ctx.is_automatic_maintenance()
+            || (!multiway_merge && (blockwise_sort || !builder.ctx.get_enable_sort_spill()))
+        {
+            ReclusterMemoryBudget::sample(builder.ctx.as_ref())?.check_input(task.total_bytes)?;
         }
         let recluster_block_nums = task.parts.len();
         let table_info = table.get_table_info();
@@ -987,6 +976,7 @@ mod tests {
     use crate::physical_plans::PhysicalPlanCast;
     use crate::schedulers::Fragmenter;
     use crate::schedulers::QueryFragmentsActions;
+    use crate::table_maintenance::TableMaintenanceService;
     use crate::test_kits::ClusterDescriptor;
     use crate::test_kits::TestFixture;
     use crate::test_kits::execute_pipeline;
@@ -1182,6 +1172,37 @@ mod tests {
             let input_bytes: usize = source.tasks.iter().map(|task| task.total_bytes).sum();
             assert!(input_bytes > 1);
             assert_eq!(source.validate_node_batch(&ctx)?, input_bytes);
+
+            if multiway && threads == 2 && task_count == 2 {
+                let automatic = fixture.new_query_ctx().await?;
+                automatic
+                    .set_maintenance_reservation(TableMaintenanceService::instance().reserve()?)?;
+                let mib = 1024 * 1024;
+                automatic
+                    .get_settings()
+                    .set_max_query_memory_usage(256 * mib)?;
+                let mut large = source.clone();
+                for task in &mut large.tasks {
+                    task.total_bytes = 40 * mib as usize;
+                }
+                ReclusterMemoryBudget::sample(automatic.as_ref())?
+                    .check_input(40 * mib as usize)?;
+                let mut parts = databend_common_catalog::plan::ReclusterParts {
+                    tasks: large.tasks.clone(),
+                    task_batches: large.task_batches.clone(),
+                    ..Default::default()
+                };
+                assert_eq!(parts.executor_count(), 1);
+                assert_eq!(parts.max_batch_bytes(), 80 << 20);
+                parts.task_batches = None;
+                assert_eq!(parts.executor_count(), 2);
+                assert_eq!(parts.max_batch_bytes(), 40 << 20);
+                // Individually the tasks fit the ~77 MiB limit; together they exceed it.
+                assert_eq!(
+                    large.validate_node_batch(&automatic).unwrap_err().code(),
+                    ErrorCode::NO_RESOURCES_AVAILABLE
+                );
+            }
 
             // A whole batch follows either coordinator; worker indices are local
             // even when planning-time task indices arrive in reverse order.

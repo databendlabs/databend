@@ -12,15 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Instant;
 
+use databend_common_base::runtime::LimitMemGuard;
+use databend_common_base::runtime::take_alloc_error_panic;
 use databend_common_exception::Result;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::principal::StageInfo;
 use databend_common_metrics::storage::metrics_inc_copy_purge_files_cost_milliseconds;
 use databend_common_metrics::storage::metrics_inc_copy_purge_files_counter;
+use databend_common_metrics::table_maintenance::record_rejected;
 use databend_common_storage::init_stage_operator;
 use databend_common_storages_fuse::commit_with_backoff;
 use databend_common_storages_fuse::operations::vacuum_tables_from_info;
@@ -28,6 +33,7 @@ use databend_enterprise_features::vacuum::get_vacuum_handler;
 use databend_storages_common_io::Files;
 use databend_storages_common_session::TxnManagerRef;
 use databend_storages_common_session::TxnTableHook;
+use futures::FutureExt;
 use log::error;
 use log::info;
 use log::warn;
@@ -93,15 +99,47 @@ pub struct PostCommitHooks {
 }
 
 impl PostCommitHooks {
+    pub fn table_hooks(&self) -> &[TxnTableHook] {
+        &self.table_hooks
+    }
+
     pub async fn execute(self) {
         // Maintenance builds and executes SQL pipelines. Keep its large future off the
         // caller's stack, including internal transactions nested in materialized-view refresh.
-        Box::pin(execute_deferred_table_hooks(
-            self.ctx,
-            self.table_hooks,
-            &self.txn_id,
-        ))
+        let txn_id = &self.txn_id;
+        // This outer boundary must not allocate: CatchUnwindFuture::create boxes
+        // its input before polling it. Protect the large future's Box allocation too.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the outer boundary must also protect CatchUnwindFuture's allocation"
+        )]
+        let result = AssertUnwindSafe(async {
+            Box::pin(execute_deferred_table_hooks(
+                self.ctx,
+                self.table_hooks,
+                txn_id,
+            ))
+            .await;
+        })
+        .catch_unwind()
         .await;
+        if let Err(error) = result {
+            Self::report_panic(error, txn_id);
+        }
+    }
+
+    fn report_panic(error: Box<dyn Any + Send>, txn_id: &str) {
+        let _guard = LimitMemGuard::enter_unlimited();
+        // These allocation-free boundaries return the original panic payload instead
+        // of converting it to an allocating ErrorCode while still over the limit.
+        take_alloc_error_panic();
+        let message = error
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| error.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        record_rejected("post_commit_panic");
+        warn!(txn_id, error = message; "Discard best-effort post-commit maintenance after panic");
     }
 }
 
@@ -130,7 +168,8 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
             )
         };
         commit_with_backoff(ctx.clone(), &tenant, req).await?;
-        let (need_purge_files, tables_need_purge, table_hooks, txn_id, lineage_logs) = {
+        let committed_at = Instant::now();
+        let (need_purge_files, tables_need_purge, mut table_hooks, txn_id, lineage_logs) = {
             let txn_mgr = ctx.txn_mgr();
             let mut txn_mgr = txn_mgr.lock();
             (
@@ -146,6 +185,11 @@ pub async fn commit_transaction(ctx: Arc<QueryContext>) -> Result<Option<PostCom
         // set_auto_commit only changed the state. Clear the actual buffer before any
         // post-commit work, and finish the guard before handing tasks to another context.
         drop(guard);
+        for hook in &mut table_hooks {
+            if let Some(write) = &mut hook.recluster_write {
+                write.committed_at = committed_at;
+            }
+        }
         for (stage_info, files) in need_purge_files {
             try_purge_files(ctx.clone(), &stage_info, &files).await;
         }

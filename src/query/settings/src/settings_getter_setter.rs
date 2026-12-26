@@ -810,10 +810,6 @@ impl Settings {
         self.try_set_u64("auto_compaction_imperfect_blocks_threshold", val)
     }
 
-    pub fn get_auto_compaction_segments_limit(&self) -> Result<u64> {
-        self.try_get_u64("auto_compaction_segments_limit")
-    }
-
     pub fn get_enable_replace_into_partitioning(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_replace_into_partitioning")? != 0)
     }
@@ -825,6 +821,20 @@ impl Settings {
     pub fn get_replace_into_shuffle_strategy(&self) -> Result<ReplaceIntoShuffleStrategy> {
         let v = self.try_get_u64("replace_into_shuffle_strategy")?;
         ReplaceIntoShuffleStrategy::try_from(v)
+    }
+
+    pub fn get_recluster_accumulation_secs(&self) -> Result<u64> {
+        let seconds = self.try_get_u64("recluster_accumulation_secs")?;
+        // Config defaults and loaded global values bypass SET's range validation.
+        let defaults = DefaultSettings::instance()?;
+        if let Some(range) = &defaults.settings["recluster_accumulation_secs"].range {
+            range.is_within_numeric_range(seconds)?;
+        }
+        Ok(seconds)
+    }
+
+    pub fn get_recluster_min_write_bytes(&self) -> Result<u64> {
+        self.try_get_u64("recluster_min_write_bytes")
     }
 
     pub fn get_recluster_timeout_secs(&self) -> Result<u64> {
@@ -1200,6 +1210,10 @@ impl Settings {
 
     pub fn get_max_query_memory_usage(&self) -> Result<u64> {
         self.try_get_u64("max_query_memory_usage")
+    }
+
+    pub fn set_max_query_memory_usage(&self, max_memory_usage: u64) -> Result<()> {
+        self.try_set_u64("max_query_memory_usage", max_memory_usage)
     }
 
     pub fn get_allow_query_exceeded_limit(&self) -> Result<bool> {

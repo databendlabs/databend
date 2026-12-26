@@ -708,12 +708,6 @@ async fn create_executor_with_simple_pipeline(
     pipeline.add_pipe(create_transform_pipe(size)?);
     pipeline.add_pipe(sink_pipe);
     pipeline.set_max_threads(size);
-    let settings = ExecutorSettings {
-        query_id: Arc::new("".to_string()),
-        max_execute_time_in_seconds: Default::default(),
-        max_threads: 8,
-        executor_node_id: "".to_string(),
-        perf_event_groups: vec![],
-    };
+    let settings = ExecutorSettings::new("", 8);
     QueryPipelineExecutor::create(pipeline, settings)
 }

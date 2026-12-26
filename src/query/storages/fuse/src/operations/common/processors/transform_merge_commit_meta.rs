@@ -151,6 +151,10 @@ impl TransformMergeCommitMeta {
             logical_deleted_rows: l.logical_deleted_rows + r.logical_deleted_rows,
             hll: merge_column_hll(l.hll, r.hll),
             top_n,
+            logical_written_bytes: match (l.logical_written_bytes, r.logical_written_bytes) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                (left, right) => left.or(right),
+            },
         })
     }
 }
@@ -180,6 +184,9 @@ impl AccumulatingTransform for TransformMergeCommitMeta {
 
 #[cfg(test)]
 mod tests {
+    use databend_common_expression::BlockMetaInfoPtr;
+    use databend_common_io::prelude::bincode_deserialize_from_slice;
+    use databend_common_io::prelude::bincode_serialize_into_buf;
     use databend_storages_common_table_meta::meta::Statistics;
 
     use super::*;
@@ -200,6 +207,29 @@ mod tests {
             });
         meta.logical_deleted_rows = deleted_rows;
         meta
+    }
+
+    #[test]
+    fn test_merge_commit_meta_keeps_known_bytes_across_flight() -> Result<()> {
+        let mut merged = CommitMeta::empty(1);
+        for (measured, expected) in [
+            (None, None),
+            (Some(600 << 20), Some(600 << 20)),
+            (None, Some(600 << 20)),
+            (Some(500 << 20), Some(1100 << 20)),
+            (Some(u64::MAX), Some(u64::MAX)),
+        ] {
+            let mut fragment = CommitMeta::empty(1);
+            fragment.logical_written_bytes = measured;
+            let block = DataBlock::from(fragment);
+            let mut wire = Vec::new();
+            bincode_serialize_into_buf(&mut wire, &block.get_meta())?;
+            let meta: Option<BlockMetaInfoPtr> = bincode_deserialize_from_slice(&wire)?;
+            let received = CommitMeta::try_from(DataBlock::empty_with_meta(meta.unwrap()))?;
+            merged = TransformMergeCommitMeta::merge_commit_meta(merged, received, None)?;
+            assert_eq!(merged.logical_written_bytes, expected);
+        }
+        Ok(())
     }
 
     #[test]

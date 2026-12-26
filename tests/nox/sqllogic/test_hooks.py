@@ -144,9 +144,12 @@ class SqlLogicHooksTest(unittest.TestCase):
         upload.assert_called_once_with(Path("/tmp/tpch_1"), "sqllogic/tpch_1")
         self.assertEqual(len(connection.scripts), 1)
         self.assertIn("CREATE TABLE IF NOT EXISTS nation", connection.scripts[0])
-        self.assertEqual(
-            len([sql for sql in connection.statements if sql.startswith("COPY INTO")]),
-            len(hooks.TPCH_TABLES),
+        copies = [
+            i for i, sql in enumerate(connection.statements) if sql.startswith("COPY INTO")
+        ]
+        self.assertEqual(len(copies), len(hooks.TPCH_TABLES))
+        self.assertLess(
+            connection.statements.index("SET enable_compact_after_write = 0"), copies[0]
         )
         self.assertEqual(
             len([sql for sql in connection.statements if sql.startswith("ANALYZE TABLE")]),

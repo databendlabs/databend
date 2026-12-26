@@ -14,8 +14,8 @@
 
 pub(crate) mod analyze_hook;
 pub(crate) mod compact_hook;
+pub(crate) mod recluster_hook;
 pub(crate) mod refresh_hook;
-pub(crate) mod table_hook_scheduler;
 pub(crate) mod table_hook_task;
 pub(crate) mod vacuum_hook;
 
@@ -24,12 +24,12 @@ mod hook;
 
 use std::sync::Arc;
 
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 pub use hook::HookOperator;
 pub(crate) use hook::execute_deferred_table_hooks;
 use log::info;
 use log::warn;
-pub use table_hook_scheduler::TableHookScheduler;
 
 use crate::interpreters::common::check_expected_table_id;
 use crate::sessions::QueryContext;
@@ -190,6 +190,14 @@ async fn table_id_exists_in_database(
     {
         // A mismatch is a failed name candidate, not a resolver error.
         Ok(table) => Ok(check_expected_table_id(table.get_id(), Some(expected_table_id)).is_ok()),
-        Err(_) => Ok(false),
+        Err(error)
+            if matches!(
+                error.code(),
+                ErrorCode::UNKNOWN_TABLE | ErrorCode::UNKNOWN_DATABASE
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
 }

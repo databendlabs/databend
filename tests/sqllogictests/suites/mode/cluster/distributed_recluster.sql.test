@@ -1,6 +1,76 @@
 statement ok
 drop table if exists t_recluster
 
+# A tight input cap does not exclude healthy peers. An empty table or a
+# single block needs no rewrite.
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+set enable_range_recluster = 0
+
+statement ok
+set recluster_block_size = 8192
+
+statement ok
+create table t_recluster (a int not null, v string not null) cluster by (a) row_per_block=100 block_per_segment=1 recluster_depth=1
+
+statement ok
+alter table t_recluster recluster final
+
+statement ok
+insert into t_recluster select number, repeat('x', 200) from numbers_local(100)
+
+statement ok
+alter table t_recluster recluster final
+
+# The two small blocks only touch at 49. Any useful rewrite needs the
+# spanning block, which is larger than the shared input cap.
+statement ok
+insert into t_recluster select number div 2, 'a' from numbers_local(100)
+
+statement ok
+insert into t_recluster select 49 + (number div 2), 'b' from numbers_local(100)
+
+statement error 2404
+alter table t_recluster recluster final
+
+statement error 2404
+alter table t_recluster recluster
+
+# A 512 MiB target means an 8 GiB distributed minimum. The same cap on a
+# local plan keeps the original no-op semantics and must not rewrite the pair.
+statement ok
+set max_memory_usage = 4294967296
+
+statement ok
+alter table t_recluster set options(block_size_threshold=536870912)
+
+statement ok
+alter table t_recluster recluster final
+
+statement ok
+unset max_memory_usage
+
+query II
+select count(), sum(a) from t_recluster
+----
+300 14750
+
+query I
+select count() from fuse_snapshot(current_database(), 't_recluster')
+----
+3
+
+statement ok
+drop table t_recluster
+
+statement ok
+unset enable_range_recluster
+
+statement ok
+unset enable_compact_after_write
+
 statement ok
 create table t_recluster (a int not null) cluster by(a) row_per_block=3
 
@@ -44,3 +114,6 @@ select count(), min(a), max(a) from t_recluster
 
 statement ok
 drop table if exists t_recluster
+
+statement ok
+unset recluster_block_size

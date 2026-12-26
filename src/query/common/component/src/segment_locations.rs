@@ -35,7 +35,7 @@ impl SegmentLocationsState {
         self.locations.write().unwrap().clear();
     }
 
-    pub fn list(&self) -> Vec<Location> {
-        self.locations.read().unwrap().iter().cloned().collect()
+    pub fn snapshot(&self) -> HashSet<Location> {
+        self.locations.read().unwrap().clone()
     }
 }

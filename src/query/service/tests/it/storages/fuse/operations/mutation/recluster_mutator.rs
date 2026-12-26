@@ -46,10 +46,12 @@ use databend_common_storages_fuse::io::MetaWriter;
 use databend_common_storages_fuse::io::SegmentInfoReader;
 use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::operations::ReclusterFinalCarry;
+use databend_common_storages_fuse::operations::ReclusterMemoryBudget;
 use databend_common_storages_fuse::operations::ReclusterMode;
 use databend_common_storages_fuse::operations::ReclusterMode::Aggressive;
 use databend_common_storages_fuse::operations::ReclusterMode::Conservative;
 use databend_common_storages_fuse::operations::ReclusterMutator;
+use databend_common_storages_fuse::operations::ReclusterScan;
 use databend_common_storages_fuse::operations::SelectedReclusterSegment;
 use databend_common_storages_fuse::pruning::SegmentLocation;
 use databend_common_storages_fuse::pruning::create_segment_location_vector;
@@ -460,7 +462,7 @@ async fn test_recluster_limit_skips_empty_range() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
     fixture.create_default_database().await?;
     let ctx = fixture.new_query_ctx().await?;
-    ctx.get_settings().set_max_threads(1)?;
+    ctx.get_session_settings().set_max_threads(1)?;
 
     let mut create_table_plan = fixture.default_create_table_plan();
     create_table_plan
@@ -501,13 +503,48 @@ async fn test_recluster_limit_skips_empty_range() -> anyhow::Result<()> {
         filters: Some(parse_to_filters(ctx.clone(), table.clone(), "id > 90")?),
         ..Default::default()
     };
+    // Background units scan four segments here. A claim in a later range does not
+    // require a rescan unless it still excludes a segment when that range is visited.
+    let budget = ReclusterMemoryBudget::sample(ctx.as_ref())?
+        .plan(1, ctx.get_settings().get_recluster_block_size()? as usize);
+    let mut background = ReclusterFinalCarry::default();
+    for start in (0..=32).step_by(4) {
+        let (parts, _) = fuse_table
+            .do_recluster(
+                ctx.clone(),
+                Some(push_downs.clone()),
+                ReclusterScan::YieldAfterRange(Some(2)),
+                ReclusterMode::Conservative,
+                budget,
+                &mut background,
+                &claimed_segments,
+                None,
+            )
+            .await?
+            .unwrap();
+        if start == 32 {
+            assert!(!parts.removed_segment_indexes.is_empty());
+            assert!(
+                parts
+                    .removed_segment_indexes
+                    .iter()
+                    .all(|idx| (33..36).contains(idx))
+            );
+        } else {
+            assert!(parts.is_empty());
+        }
+        assert_eq!(background.skipped_claimed_ranges(), start == 32);
+        background.release_round_resources();
+    }
+
     let mut carry = ReclusterFinalCarry::default();
     let (parts, _) = fuse_table
         .do_recluster(
             ctx.clone(),
             Some(push_downs),
-            Some(2),
+            ReclusterScan::Statement(Some(2)),
             ReclusterMode::Conservative,
+            budget,
             &mut carry,
             &claimed_segments,
             None,
@@ -789,8 +826,10 @@ async fn test_sort_blocks_single_round_and_final() -> anyhow::Result<()> {
         .do_recluster(
             ctx.clone(),
             None,
-            None,
+            ReclusterScan::Statement(None),
             ReclusterMode::Conservative,
+            ReclusterMemoryBudget::sample(ctx.as_ref())?
+                .plan(2, ctx.get_settings().get_recluster_block_size()? as usize),
             &mut ReclusterFinalCarry::default(),
             &HashSet::new(),
             None,

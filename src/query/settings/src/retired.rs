@@ -18,6 +18,7 @@
 /// Kept in this list so legacy SQL scripts (`SET` / `SET GLOBAL` / `UNSET` / `CREATE TASK`)
 /// and admin callers continue to succeed as silent no-ops without failing upgrades.
 pub const RETIRED_SETTINGS: &[&str] = &[
+    "auto_compaction_segments_limit",
     "collation",
     "dynamic_sample_time_budget_ms",
     "enable_aggregating_index_scan",

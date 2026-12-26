@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
+use databend_common_base::runtime::Thread;
 use databend_common_column::bitmap::TrueIdxIter;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -103,7 +104,9 @@ fn hnsw_build_pool() -> &'static ThreadPool {
 /// blocks being built. It is inserted on the calling thread instead, which would
 /// otherwise sit blocked until the pool returns.
 fn builds_in_parallel(points_left: usize) -> bool {
-    points_left > SINGLE_THREADED_HNSW_BUILD_THRESHOLD
+    // A queued refresh must neither run on foreground workers nor initialize
+    // the shared pool with its own inherited Linux nice value.
+    points_left > SINGLE_THREADED_HNSW_BUILD_THRESHOLD && !Thread::is_low_priority_worker()
 }
 
 /// Name suffixes of the four HNSW components, in the order `HNSWIndex::build`
@@ -906,7 +909,19 @@ mod tests {
         assert!(builds_in_parallel(100_000));
     }
 
-    /// One pool serves every build, whatever the number of blocks being built.
+    #[test]
+    fn test_low_priority_build_stays_on_caller() -> Result<()> {
+        let parallel = Thread::spawn(|| {
+            Thread::set_current_lowest_priority();
+            builds_in_parallel(100_000)
+        })
+        .join()?;
+        assert!(!parallel);
+        assert!(builds_in_parallel(100_000));
+        Ok(())
+    }
+
+    /// One pool serves all parallel builds, whatever the number of blocks being built.
     #[test]
     fn test_build_pool_is_shared() {
         let pool = hnsw_build_pool();
