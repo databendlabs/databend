@@ -31,6 +31,7 @@ pub mod mem_allocator;
 pub mod obfuscator;
 pub mod rangemap;
 pub mod runtime;
+pub mod tls;
 pub mod vec_ext;
 
 pub use runtime::AsyncTaskItem;

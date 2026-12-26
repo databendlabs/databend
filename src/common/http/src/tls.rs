@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! TLS for poem HTTP servers, backed by rustls + ring.
+//! TLS for poem HTTP servers.
 //!
-//! poem's own `rustls` listener hard-codes the aws-lc crypto provider, and its `openssl-tls`
-//! listener requires building OpenSSL. Both are heavy C builds on the critical path of a
-//! clean build, so we provide a small acceptor on top of `tokio-rustls` instead.
+//! The acceptor sits on top of `tokio-rustls` so that it uses the databend TLS policy
+//! (`databend_common_base::tls`) instead of a provider chosen by poem.
 
 use std::io;
 use std::pin::Pin;
@@ -78,7 +77,7 @@ impl TlsConfig {
         let key = PrivateKeyDer::from_pem_file(&self.key_path)
             .map_err(|e| invalid_input(format!("{}: {e}", self.key_path)))?;
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = databend_common_base::tls::crypto_provider();
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?

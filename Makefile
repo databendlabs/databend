@@ -19,7 +19,7 @@ lint:
 	typos --config .config/typos.toml
 	# Cargo.toml file formatter(make setup to install)
 	taplo fmt --config .config/taplo.toml
-	# Keep OpenSSL / aws-lc out of the dependency graph
+	# TLS runs on rustls + aws-lc-rs; keep OpenSSL out of the dependency graph
 	./scripts/ci/ci-check-tls-backend.sh
 	# Enforce Rust test module layout, ColumnId casts, stateless naming, optimizer rule patterns, and doc links
 	python3 ./scripts/ci/ci-check-test-module-layout.py
