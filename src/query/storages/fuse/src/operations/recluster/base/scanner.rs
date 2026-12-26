@@ -386,6 +386,10 @@ impl ReclusterCarry {
         }
     }
 
+    pub fn on_round_committed(&mut self) {
+        self.range_budget_shift = self.range_budget_shift.saturating_sub(1);
+    }
+
     pub fn start_vector_full_pass(&mut self, blocks: HashSet<String>) {
         self.vector_full_pass = Some(Arc::new(blocks));
     }

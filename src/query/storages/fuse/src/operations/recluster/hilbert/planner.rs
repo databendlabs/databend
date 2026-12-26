@@ -400,8 +400,8 @@ impl Ord for Witness {
     fn cmp(&self, other: &Self) -> Ordering {
         self.depth
             .cmp(&other.depth)
-            .then_with(|| self.x.cmp(&self.x))
-            .then_with(|| self.y.cmp(&self.y))
+            .then_with(|| other.x.cmp(&self.x))
+            .then_with(|| other.y.cmp(&self.y))
             .then_with(|| self.signature.cmp(&other.signature))
     }
 }
@@ -758,5 +758,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_witness_equal_depth_prefers_smaller_coords() {
+        let lo = Witness {
+            x: 1,
+            y: 2,
+            depth: 4,
+            signature: [10, 10],
+        };
+        let hi = Witness {
+            x: 3,
+            y: 1,
+            depth: 4,
+            signature: [1, 1],
+        };
+        assert!(lo > hi);
     }
 }

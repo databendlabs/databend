@@ -471,19 +471,27 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
         self.ready_tx.close();
         self.tight_notify.notify_waiters();
         self.work_notify.notify_waiters();
-        *self.prefetch_ctx.lock().unwrap() = None;
-        if let Some(h) = self.prefetch_handle.lock().unwrap().take() {
+        *self.prefetch_ctx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(h) = self
+            .prefetch_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             h.abort();
         }
-        self.tight_decode_queue.lock().unwrap().clear();
+        self.tight_decode_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.tight_decode_queued.store(0, Ordering::Release);
         for ch in &self.channels {
-            ch.lock().unwrap().clear();
+            ch.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        *self.unpack_state.lock().unwrap() = UnpackState::default();
+        *self.unpack_state.lock().unwrap_or_else(|e| e.into_inner()) = UnpackState::default();
         self.total_phase_a_comp.store(0, Ordering::Relaxed);
         for b in &self.buckets {
-            *b.lock().unwrap() = BucketInputs::default();
+            *b.lock().unwrap_or_else(|e| e.into_inner()) = BucketInputs::default();
         }
         self.live_unpacked_bytes.store(0, Ordering::Relaxed);
     }
@@ -516,7 +524,7 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
             .fetch_add(sz, Ordering::Relaxed)
             .saturating_add(sz);
         if let Err(err) = check_bucket_cap(target_ch, retained, self.max_bucket_bytes) {
-            self.total_phase_a_comp.fetch_sub(sz, Ordering::Relaxed);
+            saturating_fetch_sub(&self.total_phase_a_comp, sz);
             return Err(err);
         }
         self.channels[target_ch].lock().unwrap().push(frame);
@@ -624,8 +632,7 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
                 let mut frames = std::mem::take(&mut *self.channels[ch].lock().unwrap());
                 if lo >= hi {
                     let dropped: usize = frames.iter().map(C::frame_size).sum();
-                    self.total_phase_a_comp
-                        .fetch_sub(dropped, Ordering::Relaxed);
+                    saturating_fetch_sub(&self.total_phase_a_comp, dropped);
                     continue;
                 }
                 let Some(first) = frames.pop() else {
@@ -658,9 +665,11 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
     ) -> Result<()> {
         let (lo, hi) = self.channel_ranges[ch];
         let f_sz = C::frame_size(&frame);
-        let block = self.codec.decode_frame(frame);
-        self.total_phase_a_comp.fetch_sub(f_sz, Ordering::Relaxed);
-        let block = block?;
+        saturating_fetch_sub(&self.total_phase_a_comp, f_sz);
+        if self.ready_tx.is_closed() {
+            return Ok(());
+        }
+        let block = self.codec.decode_frame(frame)?;
         if !block.is_empty() && lo < hi {
             for (local_b, sub) in route_and_scatter_rows(
                 block,
@@ -677,7 +686,9 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
         }
         let finished = {
             let mut st = self.unpack_state.lock().unwrap();
-            let active = st.active.as_mut().expect("active unpack channel");
+            let Some(active) = st.active.as_mut() else {
+                return Ok(());
+            };
             active.2 -= 1;
             let done = active.2 == 0;
             if done {
@@ -900,15 +911,26 @@ impl<C: ShuffleFrameCodec> NodeBucketSortState<C> {
 
     fn finish_bucket(&self, phase_a_bytes: usize, tight_bytes: usize) {
         if phase_a_bytes > 0 {
-            self.live_unpacked_bytes
-                .fetch_sub(phase_a_bytes, Ordering::Relaxed);
+            saturating_fetch_sub(&self.live_unpacked_bytes, phase_a_bytes);
         }
         if tight_bytes > 0 {
-            self.tight_live_bytes
-                .fetch_sub(tight_bytes, Ordering::Relaxed);
+            saturating_fetch_sub(&self.tight_live_bytes, tight_bytes);
         }
         self.tight_notify.notify_waiters();
         self.work_notify.notify_waiters();
+    }
+}
+
+#[inline]
+fn saturating_fetch_sub(counter: &AtomicUsize, val: usize) {
+    let mut cur = counter.load(Ordering::Relaxed);
+    while let Err(actual) = counter.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(val),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = actual;
     }
 }
 
@@ -1718,5 +1740,65 @@ mod tests {
             compute_balanced_output_slices(rows, bytes, 1000, 800, full_logical * 2),
             vec![(0, 400)]
         );
+    }
+
+    #[test]
+    fn test_concurrent_unpack_and_overflow_shutdown_no_panic() {
+        let schema = DataSchemaRefExt::create(vec![
+            DataField::new("k", DataType::Number(NumberDataType::Int64)),
+            DataField::new("v", DataType::String),
+        ]);
+        let key_desc = SortKeyDescription::new(
+            Arc::from(vec![SortColumnDescription {
+                offset: 0,
+                asc: true,
+                nulls_first: false,
+            }]),
+            schema,
+            false,
+        )
+        .unwrap();
+        let conv = VariableRowConverter::new(key_desc.clone()).unwrap();
+        // Configure a tiny 1024-byte `node_budget` (`max_bucket_bytes = 1024`) with 2 workers.
+        let shared = NodeBucketSortState::new_for_test(
+            MockFrameCodec,
+            key_desc,
+            vec![],
+            2,
+            100,
+            50,
+            1024,
+            2,
+            false,
+            false,
+            1024,
+        );
+        let mk_blk = |base: i64, rows: usize| {
+            DataBlock::new_from_columns(vec![
+                Int64Type::from_data((base..base + rows as i64).collect::<Vec<_>>()),
+                databend_common_expression::types::StringType::from_data(
+                    (0..rows).map(|_| "x".repeat(64)).collect::<Vec<_>>(),
+                ),
+            ])
+        };
+        // Seed channel 0 directly with two frames; worker 1 pops frame A, worker 2 pops frame B.
+        shared.channels[0].lock().unwrap().push(mk_blk(0, 2));
+        shared.channels[0].lock().unwrap().push(mk_blk(100, 40));
+        shared.phase_a_done.store(2, Ordering::Release);
+
+        let (ch_big, frame_big) = shared.poll_unpack_work().unwrap();
+        let (ch_small, frame_small) = shared.poll_unpack_work().unwrap();
+
+        // Worker 1 hits bucket overflow and triggers `shutdown()` (clearing `unpack_state.active`).
+        let err = shared
+            .process_unpack_work(ch_big, frame_big, &conv)
+            .unwrap_err();
+        assert!(err.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW));
+        shared.shutdown();
+
+        // Worker 2 finishing its in-flight unpack after `shutdown()` must return `Ok(())` cleanly.
+        shared
+            .process_unpack_work(ch_small, frame_small, &conv)
+            .unwrap();
     }
 }

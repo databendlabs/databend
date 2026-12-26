@@ -49,9 +49,14 @@ use databend_common_expression::DataSchemaRefExt;
 use databend_common_expression::Evaluator;
 use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
+use databend_common_expression::ScalarRef;
 use databend_common_expression::SortColumnDescription;
 use databend_common_expression::TableDataType;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::number::F32;
+use databend_common_expression::types::number::F64;
+use databend_common_expression::types::number::NumberScalar;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_meta_app::schema::is_materialized_view_engine;
@@ -735,6 +740,62 @@ pub fn build_key_desc(key_types: &[DataType]) -> Result<SortKeyDescription> {
     SortKeyDescription::new(descs.into(), DataSchemaRefExt::create(fields), false)
 }
 
+fn type_contains_nested_float(ty: &DataType) -> bool {
+    match ty {
+        DataType::Nullable(inner) => type_contains_nested_float(inner),
+        DataType::Array(inner) => {
+            matches!(
+                inner.as_ref(),
+                DataType::Number(NumberDataType::Float32 | NumberDataType::Float64)
+            ) || type_contains_nested_float(inner)
+        }
+        DataType::Tuple(fields) => fields.iter().any(|f| {
+            matches!(
+                f,
+                DataType::Number(NumberDataType::Float32 | NumberDataType::Float64)
+            ) || type_contains_nested_float(f)
+        }),
+        DataType::Map(kv) => type_contains_nested_float(kv),
+        _ => false,
+    }
+}
+
+/// Widens persisted `±0.0` float bounds (`-0.0` for `min`, `+0.0` for `max`) so bitwise
+/// `VariableRowConverter` split keys at `+0.0` never prune a block whose `OrderedFloat` stats
+/// stored `-0.0`, and returns `None` for `NaN` or nested compound floats (unbounded fallback).
+fn normalize_encoded_bound_scalar<'a>(
+    sc: ScalarRef<'a>,
+    ty: &DataType,
+    is_max: bool,
+) -> Option<ScalarRef<'a>> {
+    if type_contains_nested_float(ty) {
+        return None;
+    }
+    match sc {
+        ScalarRef::Number(NumberScalar::Float32(v)) => {
+            if v.is_nan() {
+                None
+            } else if v.0 == 0.0 {
+                let z = if is_max { 0.0f32 } else { -0.0f32 };
+                Some(ScalarRef::Number(NumberScalar::Float32(F32::from(z))))
+            } else {
+                Some(sc)
+            }
+        }
+        ScalarRef::Number(NumberScalar::Float64(v)) => {
+            if v.is_nan() {
+                None
+            } else if v.0 == 0.0 {
+                let z = if is_max { 0.0f64 } else { -0.0f64 };
+                Some(ScalarRef::Number(NumberScalar::Float64(F64::from(z))))
+            } else {
+                Some(sc)
+            }
+        }
+        _ => Some(sc),
+    }
+}
+
 fn encode_block_min_max_keys(
     indices: &[usize],
     blocks: &[&ReclusterBlock],
@@ -763,9 +824,24 @@ fn encode_block_min_max_keys(
         if !ok {
             continue;
         }
-        for (b, (mn, mx)) in builders.iter_mut().zip(s.min().iter().zip(s.max())) {
-            b.push(mn.as_ref());
-            b.push(mx.as_ref());
+        let mut norm_bounds = Vec::with_capacity(key_types.len());
+        let mut valid_bounds = true;
+        for ((mn, mx), ty) in s.min().iter().zip(s.max()).zip(key_types) {
+            let (Some(n_mn), Some(n_mx)) = (
+                normalize_encoded_bound_scalar(mn.as_ref(), ty, false),
+                normalize_encoded_bound_scalar(mx.as_ref(), ty, true),
+            ) else {
+                valid_bounds = false;
+                break;
+            };
+            norm_bounds.push((n_mn, n_mx));
+        }
+        if !valid_bounds {
+            continue;
+        }
+        for (b, (mn, mx)) in builders.iter_mut().zip(norm_bounds) {
+            b.push(mn);
+            b.push(mx);
         }
         enc_pos.push(pos);
     }
@@ -2954,5 +3030,69 @@ mod tests {
         }
         assert!(!carry.can_shrink_range_wave());
         assert!(!carry.shrink_range_wave());
+        carry.on_round_committed();
+        assert_eq!(carry.range_budget_shift(), 3);
+        assert!(carry.can_shrink_range_wave());
+
+        // Persisted `±0.0` float bounds must widen to `[-0.0, +0.0]` under bitwise encoding,
+        // and `NaN` bounds must degrade to `None` (unbounded) rather than pruning VKR slices.
+        let key_types = vec![DataType::Number(NumberDataType::Float64)];
+        let mk_f64_blk = |idx: usize, mn: f64, mx: f64| {
+            let cs = ClusterStatistics::new(
+                0,
+                vec![Scalar::Number(NumberScalar::Float64(F64::from(mn)))],
+                vec![Scalar::Number(NumberScalar::Float64(F64::from(mx)))],
+                1,
+            );
+            let meta = Arc::new(BlockMeta::new(
+                10,
+                80,
+                80,
+                HashMap::new(),
+                HashMap::new(),
+                Some(cs),
+                (format!("f{idx}.parquet"), 0),
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Compression::Zstd,
+                None,
+            ));
+            ReclusterBlock {
+                index: BlockMetaIndex {
+                    segment_idx: idx,
+                    block_idx: idx,
+                },
+                meta,
+                stats: ReclusterBlockStats::Original,
+            }
+        };
+        let b0 = mk_f64_blk(0, -2.0, -0.0);
+        let b1 = mk_f64_blk(1, 0.0, 5.0);
+        let b_nan = mk_f64_blk(2, 1.0, f64::NAN);
+        let f_refs = [&b0, &b1, &b_nan];
+        let enc_bounds = encode_block_min_max_keys(&[0, 1, 2], &f_refs, &key_types).unwrap();
+        assert!(enc_bounds[2].is_none());
+        let conv = VariableRowConverter::new(build_key_desc(&key_types).unwrap()).unwrap();
+        let pos_zero_key = conv
+            .convert(&DataBlock::new_from_columns(vec![
+                databend_common_expression::types::Float64Type::from_data(vec![F64::from(0.0f64)]),
+            ]))
+            .unwrap()
+            .row(0)
+            .to_vec();
+        let slices =
+            partition_sampled_virtual_key_ranges(&[0, 1, 2], &enc_bounds, vec![pos_zero_key], 2)
+                .unwrap();
+        // Both `[ -2.0, -0.0 ]` (widened max `+0.0 >= +0.0`) and `NaN` (`None`) intersect `[+0.0, +inf)`.
+        assert_eq!(slices[0].0, vec![0, 1, 2]);
+        assert_eq!(slices[1].0, vec![0, 1, 2]);
     }
 }

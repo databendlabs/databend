@@ -199,7 +199,7 @@ pub fn scatter_by_ids(
     if let Some(runs) = contiguous_bucket_runs(ids, lo, hi) {
         return Ok(runs
             .into_iter()
-            .map(|(b, s, e)| (b, block.slice(s..e)))
+            .map(|(b, s, e)| (b, block.slice(s..e).maybe_gc()))
             .collect());
     }
     let (mut slot_of, mut present) = (vec![u32::MAX; hi - lo + 1], Vec::new());

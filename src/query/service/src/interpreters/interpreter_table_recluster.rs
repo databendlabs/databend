@@ -234,6 +234,7 @@ impl Interpreter for ReclusterTableInterpreter {
                             break (Ok(()), reason);
                         }
                         committed_rounds += 1;
+                        carry.on_round_committed();
                         progress.emit(&ctx, "round_done", rounds, carry.scan_cursor(), None);
                         if committed_rounds % ZONE_MAP_REFRESH_ROUNDS == 0 {
                             progress.emit(

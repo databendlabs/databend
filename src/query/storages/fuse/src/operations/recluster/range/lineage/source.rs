@@ -1107,6 +1107,11 @@ impl LineageHub {
         let range_alive = match (&self.spec.key_range, &self.spec.var_keys) {
             (Some((lo, hi)), Some(var_keys)) if lo.is_some() || hi.is_some() => {
                 let enc = VariableRowConverter::new(var_keys.clone())?.convert(&block)?;
+                if (1..enc.len()).any(|r| enc.row(r - 1) > enc.row(r)) {
+                    return Err(ErrorCode::Internal(format!(
+                        "{RECLUSTER_LINEAGE_FALLBACK}: recluster input run is not ordered"
+                    )));
+                }
                 let mut kept = 0usize;
                 let bm = Bitmap::from_iter((0..enc.len()).map(|r| {
                     let k = enc.row(r);

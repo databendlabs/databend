@@ -430,6 +430,59 @@ UNSET timezone
 statement ok
 DROP TABLE t_vkr_tz
 
+# 7d. Signed-zero (`-0.0` / `+0.0`) & `NaN` DOUBLE cluster key under VKR: blocks mixing `±0.0`
+#     around split boundaries must preserve 100% of rows without silent VKR boundary drops.
+statement ok
+CREATE TABLE t_vkr_float (
+    k DOUBLE NOT NULL,
+    id BIGINT NOT NULL,
+    doc VARCHAR NOT NULL,
+    INVERTED INDEX idx_float_doc(doc)
+) CLUSTER BY (k) row_per_block = 400
+
+statement ok
+INSERT INTO t_vkr_float
+SELECT
+    CASE
+        WHEN number < 150 THEN -2.0 + number * 0.01
+        WHEN number % 2 = 0 THEN 0.0::DOUBLE
+        ELSE (-0.0)::DOUBLE
+    END,
+    number::BIGINT,
+    'flt_tok'
+FROM numbers_local(400)
+
+statement ok
+INSERT INTO t_vkr_float
+SELECT
+    CASE
+        WHEN number < 250 THEN (if(number % 2 = 0, (-0.0)::DOUBLE, 0.0::DOUBLE))
+        WHEN number < 395 THEN (number - 249) * 0.01
+        ELSE ('NaN'::DOUBLE)
+    END,
+    (400 + number)::BIGINT,
+    'flt_tok'
+FROM numbers_local(400)
+
+statement ok
+ALTER TABLE t_vkr_float SET OPTIONS (row_per_block = 250)
+
+statement ok
+ALTER TABLE t_vkr_float RECLUSTER FINAL
+
+query IIII
+SELECT count(), sum(id), count_if(isnan(k)), count_if(k = 0.0) FROM t_vkr_float
+----
+800 319600 5 500
+
+query I
+SELECT count() FROM t_vkr_float WHERE MATCH(doc, 'flt_tok')
+----
+800
+
+statement ok
+DROP TABLE t_vkr_float
+
 # 8. Distributed Phase-A/B In-Memory Bucket Sort + FastZstd pass-through
 #    + Virtual Column sidecar rebuild after ALTER CLUSTER BY, pinned end-to-end via EXPLAIN!
 statement ok
