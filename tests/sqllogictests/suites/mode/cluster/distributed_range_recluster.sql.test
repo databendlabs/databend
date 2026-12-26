@@ -115,7 +115,7 @@ SELECT pt, count(), sum(k), sum(v) FROM t_part GROUP BY pt ORDER BY pt
 0 2000 999000 999000
 1 2000 999000 2999000
 
-# 6. Fallback when enable_range_recluster = 0.
+# 6. Retired enable_range_recluster = 0 remains a silent no-op and still executes Range cleanly.
 statement ok
 SET enable_range_recluster = 0
 
@@ -132,6 +132,76 @@ SELECT count() FROM t_expr
 
 statement ok
 UNSET enable_range_recluster
+
+# 7. Distributed Virtual Key-Range (VKR `[lo, hi)`) Lineage Gather + Inverted Index Merge + dead-page skip
+#    on JUST 2 large overlapping sorted blocks (< 4N blocks) across cluster nodes!
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE TABLE t_vkr_fts (
+    k BIGINT NOT NULL,
+    doc VARCHAR NOT NULL,
+    wide_payload VARCHAR NOT NULL,
+    INVERTED INDEX idx_vkr_doc(doc)
+) CLUSTER BY (k) row_per_block = 400 data_page_rows = 13
+
+statement ok
+INSERT INTO t_vkr_fts SELECT number * 2, concat('alpha_', to_string(number % 20), ' shared_token'), repeat('P', 512) FROM numbers(400)
+
+statement ok
+INSERT INTO t_vkr_fts SELECT number * 2 + 1, concat('beta_', to_string(number % 20), ' shared_token'), repeat('Q', 512) FROM numbers(400)
+
+query I
+SELECT block_count FROM fuse_snapshot('db_dist_range_recluster', 't_vkr_fts') LIMIT 1
+----
+2
+
+statement ok
+ALTER TABLE t_vkr_fts RECLUSTER FINAL
+
+query III
+SELECT count(), min(k), max(k) FROM t_vkr_fts
+----
+800 0 799
+
+query I
+SELECT (info:max_depth::INT <= 1)::INT FROM clustering_information('db_dist_range_recluster', 't_vkr_fts')
+----
+1
+
+query I
+SELECT count() FROM t_vkr_fts WHERE MATCH(doc, 'shared_token') UNION ALL SELECT count() FROM t_vkr_fts WHERE MATCH(doc, 'alpha_7') UNION ALL SELECT count() FROM t_vkr_fts WHERE MATCH(doc, 'beta_13')
+----
+800
+20
+20
+
+# 8. Distributed Phase-A/B Bucket Sort Disk Spill (`force_sort_data_spill = 1`) across cluster nodes.
+statement ok
+ALTER TABLE t_vkr_fts CLUSTER BY (-k)
+
+statement ok
+SET force_sort_data_spill = 1
+
+statement ok
+ALTER TABLE t_vkr_fts RECLUSTER FINAL
+
+statement ok
+UNSET force_sort_data_spill
+
+query III
+SELECT count(), sum(k), count_if(wide_payload LIKE 'P%') FROM t_vkr_fts
+----
+800 319600 400
+
+query I
+SELECT count() FROM t_vkr_fts WHERE MATCH(doc, 'shared_token')
+----
+800
+
+statement ok
+UNSET enable_compact_after_write
 
 statement ok
 UNSET max_threads

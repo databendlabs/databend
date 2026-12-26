@@ -12,307 +12,382 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! 2D Hilbert space-filling curve MBR window and task planner.
+
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::PushDownInfo;
+use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
+use databend_common_expression::Expr;
 use databend_storages_common_table_meta::meta::ClusterStatistics;
-use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::valid_cluster_stats_hilbert_minmax;
 use databend_storages_common_table_meta::table::HILBERT_CLUSTER_DIMENSIONS;
 use log::debug;
 
-use crate::SegmentLocation;
-use crate::operations::recluster::CandidateScore;
-use crate::operations::recluster::ReclusterBlock;
-use crate::operations::recluster::ReclusterGroup;
-use crate::operations::recluster::ReclusterProperties;
-use crate::operations::recluster::ReclusterStrategy;
-use crate::operations::recluster::ReclusterTaskCandidate;
-use crate::operations::recluster::SelectedReclusterSegment;
-use crate::operations::recluster::task_candidate;
+use crate::FuseTable;
+use crate::operations::TtlDrop;
+use crate::operations::recluster::base::CandidateScore;
+use crate::operations::recluster::base::ProbedSegment;
+use crate::operations::recluster::base::ProbedWindowContext;
+use crate::operations::recluster::base::ReclusterBlock;
+use crate::operations::recluster::base::ReclusterCarry;
+use crate::operations::recluster::base::ReclusterGroup;
+use crate::operations::recluster::base::ReclusterMode;
+use crate::operations::recluster::base::ReclusterProperties;
+use crate::operations::recluster::base::ReclusterScanner;
+use crate::operations::recluster::base::SelectedReclusterSegment;
+use crate::operations::recluster::base::TaskBlockSelection;
+use crate::operations::recluster::base::TaskReclusterPlan;
+use crate::operations::recluster::base::build_task_selection;
 use crate::statistics::HilbertRect;
 use crate::statistics::hilbert_rect_from_stats;
 use crate::statistics::rank_hilbert_rects;
 
-/// Hilbert cluster-key recluster behavior.
-pub(crate) struct HilbertReclusterStrategy;
+pub fn can_reuse_hilbert_stats(
+    properties: &ReclusterProperties,
+    stats: &ClusterStatistics,
+) -> bool {
+    stats.cluster_key_id == properties.cluster_key_info.cluster_key_id()
+        && stats.min().len() == properties.prepared_cluster_key_exprs.len()
+        && stats.max().len() == properties.prepared_cluster_key_exprs.len()
+        && valid_cluster_stats_hilbert_minmax(stats, HILBERT_CLUSTER_DIMENSIONS).is_some()
+}
 
-impl ReclusterStrategy for HilbertReclusterStrategy {
-    fn select_segments(
-        &self,
-        properties: &ReclusterProperties,
-        compact_segments: &[(SegmentLocation, Arc<CompactSegmentInfo>)],
-        soft_min_segments: usize,
-    ) -> Result<Vec<Vec<SelectedReclusterSegment>>> {
-        let block_per_segment = properties.block_thresholds.block_per_segment;
-        let mut segments = Vec::with_capacity(compact_segments.len());
-        let mut bounds = Vec::with_capacity(compact_segments.len());
-        let mut total_blocks = 0usize;
+pub fn select_hilbert_segments(
+    scanner: &ReclusterScanner,
+    compact_segments: &[ProbedSegment],
+    soft_min_segments: usize,
+) -> Result<Vec<Vec<SelectedReclusterSegment>>> {
+    let properties = &scanner.properties;
+    let block_per_segment = properties.block_thresholds.block_per_segment;
+    let mut segments = Vec::with_capacity(compact_segments.len());
+    let mut bounds = Vec::with_capacity(compact_segments.len());
+    let mut total_blocks = 0usize;
 
-        // ReclusterMutator groups segments by partition before dispatching to a strategy. This
-        // method therefore only selects Hilbert MBR windows within one partition-local slice.
-        for (loc, info) in compact_segments {
-            let stats = self.build_cluster_stats(
-                properties,
-                info.summary.cluster_stats.as_ref(),
-                &info.summary.col_stats,
-                info.summary.row_count,
-            );
-            let block_count = info.summary.block_count as usize;
-            if stats.level < 0 && block_count >= block_per_segment {
-                continue;
+    for (loc, info) in compact_segments {
+        let stats = match info.summary.cluster_stats.as_ref() {
+            Some(s) if can_reuse_hilbert_stats(properties, s) => s.clone(),
+            other => {
+                scanner.build_cluster_stats(other, &info.summary.col_stats, info.summary.row_count)
             }
-            total_blocks += block_count;
-            segments.push(SelectedReclusterSegment {
-                loc: loc.clone(),
-                info: info.clone(),
-            });
-            bounds.push(hilbert_rect_from_stats(&stats)?);
+        };
+        let block_count = info.summary.block_count as usize;
+        if stats.level < 0 && block_count >= block_per_segment {
+            continue;
         }
-
-        let soft_min_segments = soft_min_segments.max(1).min(segments.len().max(1));
-        let mut assigned = vec![false; bounds.len()];
-        let mut owners = vec![None; bounds.len()];
-        let mut open: Vec<Option<Vec<usize>>> = Vec::new();
-        let mut windows = Vec::new();
-
-        // Keep related hotspots open only until they reach the soft minimum. Closed windows are not
-        // extended again, which bounds transitive growth without truncating one large hotspot.
-        // Retain two alternatives per expected output window while keeping refinement bounded.
-        let expected_window_count = bounds.len().div_ceil(soft_min_segments);
-        let boxes = rank_hilbert_rects(&bounds);
-        for witness in top_witnesses(&boxes, witness_budget(expected_window_count)) {
-            let members = members_at_witness(&boxes, witness)
-                .into_iter()
-                .filter(|idx| !assigned[*idx])
-                .collect::<Vec<_>>();
-            if members.len() < 2 {
-                continue;
-            }
-
-            let mut matches = members
-                .iter()
-                .filter_map(|idx| owners[*idx])
-                .collect::<Vec<_>>();
-            matches.sort_unstable();
-            matches.dedup();
-            let owner = matches.first().copied().unwrap_or_else(|| {
-                open.push(None);
-                open.len() - 1
-            });
-            let mut window = open[owner].take().unwrap_or_default();
-            for other in matches.into_iter().skip(1) {
-                if let Some(members) = open[other].take() {
-                    window.extend(members);
-                }
-            }
-            window.extend(members);
-            window.sort_unstable();
-            window.dedup();
-
-            if window.len() >= soft_min_segments {
-                for &idx in &window {
-                    assigned[idx] = true;
-                    owners[idx] = None;
-                }
-                windows.push(window);
-            } else {
-                for &idx in &window {
-                    owners[idx] = Some(owner);
-                }
-                open[owner] = Some(window);
-            }
-        }
-
-        for window in open.into_iter().flatten() {
-            for &idx in &window {
-                assigned[idx] = true;
-            }
-            windows.push(window);
-        }
-        let leftovers = assigned
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, assigned)| (!assigned).then_some(idx))
-            .collect::<Vec<_>>();
-        windows.extend(
-            leftovers
-                .chunks(soft_min_segments)
-                .map(|chunk| chunk.to_vec()),
-        );
-
-        let selected_windows = windows
-            .into_iter()
-            .map(|window| {
-                window
-                    .into_iter()
-                    .map(|idx| segments[idx].clone())
-                    .collect()
-            })
-            .collect::<Vec<_>>();
-
-        debug!(
-            "recluster: hilbert segment selection segments={} blocks={} windows={} soft_min={}",
-            segments.len(),
-            total_blocks,
-            selected_windows.len(),
-            soft_min_segments,
-        );
-        Ok(selected_windows)
+        total_blocks += block_count;
+        segments.push(SelectedReclusterSegment {
+            loc: loc.clone(),
+            info: info.clone(),
+        });
+        bounds.push(hilbert_rect_from_stats(&stats)?);
     }
 
-    fn fetch_task_candidates(
-        &self,
-        properties: &ReclusterProperties,
-        group: ReclusterGroup,
-        indices: &[usize],
-        blocks: &[&ReclusterBlock],
-        task_budget: usize,
-    ) -> Result<Vec<ReclusterTaskCandidate>> {
-        if indices.len() < 2 || task_budget == 0 {
-            return Ok(Vec::new());
+    let soft_min_segments = soft_min_segments.max(1).min(segments.len().max(1));
+    let mut assigned = vec![false; bounds.len()];
+    let mut owners = vec![None; bounds.len()];
+    let mut open: Vec<Option<Vec<usize>>> = Vec::new();
+    let mut windows = Vec::new();
+
+    let expected_window_count = bounds.len().div_ceil(soft_min_segments);
+    let boxes = rank_hilbert_rects(&bounds);
+    for witness in top_witnesses(&boxes, witness_budget(expected_window_count)) {
+        let members = members_at_witness(&boxes, witness)
+            .into_iter()
+            .filter(|idx| !assigned[*idx])
+            .collect::<Vec<_>>();
+        if members.len() < 2 {
+            continue;
         }
 
-        let mut ordered_indices = indices.to_vec();
-        ordered_indices.sort_by_key(|idx| (blocks[*idx].meta.block_size, *idx));
-        let bounds = ordered_indices
+        let mut matches = members
             .iter()
-            .map(|idx| hilbert_rect_from_stats(blocks[*idx].stats()))
-            .collect::<Result<Vec<_>>>()?;
-        let boxes = rank_hilbert_rects(&bounds);
-        let witnesses = top_witnesses(&boxes, witness_budget(task_budget));
-        let block_size =
-            |local_idx: usize| blocks[ordered_indices[local_idx]].meta.block_size as usize;
-        let mut used = vec![false; indices.len()];
-        let mut tasks = Vec::new();
+            .filter_map(|idx| owners[*idx])
+            .collect::<Vec<_>>();
+        matches.sort_unstable();
+        matches.dedup();
+        let owner = matches.first().copied().unwrap_or_else(|| {
+            open.push(None);
+            open.len() - 1
+        });
+        let mut window = open[owner].take().unwrap_or_default();
+        for other in matches.into_iter().skip(1) {
+            if let Some(members) = open[other].take() {
+                window.extend(members);
+            }
+        }
+        window.extend(members);
+        window.sort_unstable();
+        window.dedup();
 
-        for witness in witnesses {
-            if tasks.len() == task_budget {
+        if window.len() >= soft_min_segments {
+            for &idx in &window {
+                assigned[idx] = true;
+                owners[idx] = None;
+            }
+            windows.push(window);
+        } else {
+            for &idx in &window {
+                owners[idx] = Some(owner);
+            }
+            open[owner] = Some(window);
+        }
+    }
+
+    for window in open.into_iter().flatten() {
+        for &idx in &window {
+            assigned[idx] = true;
+        }
+        windows.push(window);
+    }
+    let leftovers = assigned
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, assigned)| (!assigned).then_some(idx))
+        .collect::<Vec<_>>();
+    windows.extend(
+        leftovers
+            .chunks(soft_min_segments)
+            .map(|chunk| chunk.to_vec()),
+    );
+
+    let selected_windows = windows
+        .into_iter()
+        .map(|window| {
+            window
+                .into_iter()
+                .map(|idx| segments[idx].clone())
+                .collect()
+        })
+        .collect::<Vec<_>>();
+
+    debug!(
+        "recluster: hilbert segment selection segments={} blocks={} windows={} soft_min={}",
+        segments.len(),
+        total_blocks,
+        selected_windows.len(),
+        soft_min_segments,
+    );
+    Ok(selected_windows)
+}
+
+pub fn select_hilbert_group_tasks(
+    scanner: &ReclusterScanner,
+    group: ReclusterGroup,
+    indices: &[usize],
+    blocks: &[&ReclusterBlock],
+    task_budget: usize,
+) -> Result<Vec<TaskBlockSelection>> {
+    if indices.is_empty() || task_budget == 0 {
+        return Ok(Vec::new());
+    }
+    if indices.len() == 1 {
+        // A singleton block with obsolete/missing Hilbert stats must still be rewritten.
+        if matches!(
+            blocks[indices[0]].stats,
+            crate::operations::recluster::base::ReclusterBlockStats::Normalized(_)
+        ) && (blocks[indices[0]].meta.block_size as usize) <= scanner.properties.memory_threshold
+        {
+            let sz = blocks[indices[0]].meta.block_size as usize;
+            return Ok(vec![build_task_selection(
+                group,
+                CandidateScore {
+                    selected_total_bytes: sz,
+                    max_depth: 1,
+                    average_depth: 1.0,
+                },
+                indices,
+                blocks,
+            )]);
+        }
+        return Ok(Vec::new());
+    }
+
+    if scanner.merges_small_blocks(group, indices, blocks) {
+        let total_bytes: usize = indices
+            .iter()
+            .map(|&i| blocks[i].meta.block_size as usize)
+            .sum();
+        return Ok(vec![build_task_selection(
+            group,
+            CandidateScore {
+                selected_total_bytes: total_bytes,
+                max_depth: indices.len(),
+                average_depth: indices.len() as f64,
+            },
+            indices,
+            blocks,
+        )]);
+    }
+
+    let properties = &scanner.properties;
+    let mut ordered_indices = indices.to_vec();
+    ordered_indices.sort_by_key(|idx| (blocks[*idx].meta.block_size, *idx));
+    let bounds = ordered_indices
+        .iter()
+        .map(|idx| hilbert_rect_from_stats(blocks[*idx].stats()))
+        .collect::<Result<Vec<_>>>()?;
+    let boxes = rank_hilbert_rects(&bounds);
+    let witnesses = top_witnesses(&boxes, witness_budget(task_budget));
+    let block_size = |local_idx: usize| blocks[ordered_indices[local_idx]].meta.block_size as usize;
+    let mut used = vec![false; indices.len()];
+    let mut tasks = Vec::new();
+
+    for witness in witnesses {
+        if tasks.len() == task_budget {
+            break;
+        }
+        let members = members_at_witness(&boxes, witness)
+            .into_iter()
+            .filter(|idx| !used[*idx])
+            .collect::<Vec<_>>();
+        if members.len() as f64 <= properties.depth_threshold {
+            continue;
+        }
+
+        let mut cursor = 0usize;
+        while tasks.len() < task_budget {
+            let mut selected = Vec::new();
+            let mut task_bytes = 0usize;
+            while cursor < members.len() {
+                let candidate = members[cursor];
+                if used[candidate] {
+                    cursor += 1;
+                    continue;
+                }
+                let size = block_size(candidate);
+                if selected.len() >= 2
+                    && task_bytes.saturating_add(size) > properties.memory_threshold
+                {
+                    break;
+                }
+                task_bytes = task_bytes.saturating_add(size);
+                selected.push(candidate);
+                cursor += 1;
+            }
+            if selected.len() < 2 {
                 break;
             }
-            let members = members_at_witness(&boxes, witness)
-                .into_iter()
-                .filter(|idx| !used[*idx])
-                .collect::<Vec<_>>();
-            if members.len() as f64 <= properties.depth_threshold {
-                continue;
+
+            let core_depth = selected.len();
+            for &local_idx in &selected {
+                used[local_idx] = true;
             }
 
-            let mut cursor = 0usize;
-            while tasks.len() < task_budget {
-                // Growth below may consume members of this same witness, so skip anything an
-                // earlier task already took.
-                let mut selected = Vec::new();
-                let mut task_bytes = 0usize;
-                while cursor < members.len() {
-                    let candidate = members[cursor];
-                    if used[candidate] {
-                        cursor += 1;
+            if task_bytes < properties.memory_threshold {
+                let core = HilbertRect::bounding(&boxes, &selected);
+                for local_idx in 0..boxes.len() {
+                    if used[local_idx] || !core.intersects(&boxes[local_idx]) {
                         continue;
                     }
-                    // Keep at least two blocks even when the pair exceeds the soft memory limit.
-                    let size = block_size(candidate);
-                    if selected.len() >= 2
-                        && task_bytes.saturating_add(size) > properties.memory_threshold
-                    {
+                    let size = block_size(local_idx);
+                    if task_bytes.saturating_add(size) > properties.memory_threshold {
                         break;
                     }
                     task_bytes = task_bytes.saturating_add(size);
-                    selected.push(candidate);
-                    cursor += 1;
-                }
-                if selected.len() < 2 {
-                    break;
-                }
-
-                // Every selected block contains this hotspot's exact XY witness. The full witness
-                // was admitted above before memory-bounded splitting; do not reapply the depth
-                // gate to this truncated chunk, or valid deep hotspots can make no progress when
-                // the memory budget fits at most `depth_threshold` blocks. Keep the score pinned
-                // to the chunk's actual core depth because growth below adds overlapping blocks
-                // without deepening this hotspot.
-                let core_depth = selected.len();
-                for &local_idx in &selected {
+                    selected.push(local_idx);
                     used[local_idx] = true;
                 }
-
-                // A witness caps a task at the hotspot depth, which is unrelated to the memory
-                // budget: a depth-17 hotspot yields a ~35MB task even when the budget is several
-                // GB, so RECLUSTER FINAL needs hundreds of near-empty rounds to converge. Absorb
-                // additional unused blocks that overlap the core's fixed bounding rectangle so
-                // one rewrite removes proportionally more local overlap without drifting across
-                // the window while it grows.
-                if task_bytes < properties.memory_threshold {
-                    let core = HilbertRect::bounding(&boxes, &selected);
-                    // `ordered_indices` is sorted by ascending block size, so the first block that
-                    // does not fit ends the scan.
-                    for local_idx in 0..boxes.len() {
-                        if used[local_idx] || !core.intersects(&boxes[local_idx]) {
-                            continue;
-                        }
-                        let size = block_size(local_idx);
-                        if task_bytes.saturating_add(size) > properties.memory_threshold {
-                            break;
-                        }
-                        task_bytes = task_bytes.saturating_add(size);
-                        selected.push(local_idx);
-                        used[local_idx] = true;
-                    }
-                }
-
-                let task_indices = selected
-                    .into_iter()
-                    .map(|local_idx| ordered_indices[local_idx])
-                    .collect::<Vec<_>>();
-                tasks.push(task_candidate(
-                    self.supports_ordered_merge(),
-                    group,
-                    CandidateScore {
-                        selected_total_bytes: task_bytes,
-                        max_depth: core_depth,
-                        average_depth: core_depth as f64,
-                    },
-                    &task_indices,
-                    blocks,
-                ));
             }
+
+            let task_indices = selected
+                .into_iter()
+                .map(|local_idx| ordered_indices[local_idx])
+                .collect::<Vec<_>>();
+            tasks.push(build_task_selection(
+                group,
+                CandidateScore {
+                    selected_total_bytes: task_bytes,
+                    max_depth: core_depth,
+                    average_depth: core_depth as f64,
+                },
+                &task_indices,
+                blocks,
+            ));
         }
-
-        debug!(
-            "recluster: hilbert task selection group={} blocks={} tasks={}",
-            group,
-            indices.len(),
-            tasks.len(),
-        );
-        Ok(tasks)
     }
 
-    fn can_reuse_cluster_stats(
-        &self,
-        properties: &ReclusterProperties,
-        stats: &ClusterStatistics,
-    ) -> bool {
-        stats.cluster_key_id == properties.cluster_key_info.cluster_key_id()
-            && stats.min().len() == properties.prepared_cluster_key_exprs.len()
-            && stats.max().len() == properties.prepared_cluster_key_exprs.len()
-            && valid_cluster_stats_hilbert_minmax(stats, HILBERT_CLUSTER_DIMENSIONS).is_some()
-    }
+    debug!(
+        "recluster: hilbert task selection group={} blocks={} tasks={}",
+        group,
+        indices.len(),
+        tasks.len(),
+    );
+    Ok(tasks)
 }
 
-/// Retain two witness alternatives per target and cap refinement at 1024 witnesses.
-/// With B retained witnesses, discovery costs O(n log n + n log B + Bn) time and
-/// O(n + B) memory.
+pub fn select_hilbert_window_tasks(
+    wctx: &ProbedWindowContext<'_>,
+    task_budget: usize,
+) -> Result<Vec<TaskBlockSelection>> {
+    let mut all = Vec::new();
+    for ((group, _), idxs) in wctx.scanner.bin_blocks_into_groups(wctx.candidates) {
+        let rem = task_budget.saturating_sub(all.len());
+        if rem == 0 {
+            break;
+        }
+        all.extend(select_hilbert_group_tasks(
+            wctx.scanner,
+            group,
+            &idxs,
+            wctx.candidates,
+            rem,
+        )?);
+    }
+    all.sort_by(|a, b| b.score.cmp_desc(&a.score));
+    all.truncate(task_budget);
+    Ok(all)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn plan_hilbert_round(
+    table: &FuseTable,
+    ctx: Arc<dyn TableContext>,
+    dimensions: Vec<Expr<usize>>,
+    push_downs: Option<PushDownInfo>,
+    limit: Option<usize>,
+    mode: ReclusterMode,
+    carry: &mut ReclusterCarry,
+    claimed_segments: &HashSet<String>,
+    ttl: Option<Arc<TtlDrop>>,
+) -> Result<Option<TaskReclusterPlan>> {
+    if table.cluster_key_id().is_none() || limit == Some(0) {
+        return Ok(None);
+    }
+    let Some(snapshot) = table
+        .read_table_snapshot_with_policy(ctx.cache_policy())
+        .await?
+    else {
+        return Ok(None);
+    };
+    let scanner =
+        ReclusterScanner::try_create(table, ctx, snapshot.as_ref(), mode, dimensions, false)?
+            .with_ttl(ttl);
+    scanner
+        .plan_task_strategy_round(
+            table,
+            snapshot,
+            &push_downs,
+            limit,
+            carry,
+            claimed_segments,
+            can_reuse_hilbert_stats,
+            |segs, win_len| select_hilbert_segments(&scanner, segs, win_len),
+            select_hilbert_window_tasks,
+        )
+        .await
+}
+
 fn witness_budget(target_count: usize) -> usize {
     target_count.saturating_mul(2).min(1024)
 }
 
-/// A point covered by a set of Hilbert MBRs.
-///
-/// Ordering is by quality: deeper witnesses are better, followed by stable coordinate tie-breaks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Witness {
     x: usize,
@@ -325,8 +400,8 @@ impl Ord for Witness {
     fn cmp(&self, other: &Self) -> Ordering {
         self.depth
             .cmp(&other.depth)
-            .then_with(|| other.x.cmp(&self.x))
-            .then_with(|| other.y.cmp(&self.y))
+            .then_with(|| self.x.cmp(&self.x))
+            .then_with(|| self.y.cmp(&self.y))
             .then_with(|| self.signature.cmp(&other.signature))
     }
 }
@@ -337,10 +412,6 @@ impl PartialOrd for Witness {
     }
 }
 
-/// Retains the best witness for each active-set fingerprint and enforces a hard memory bound.
-///
-/// The double fingerprint only improves candidate diversity. Exact depth comes from the range tree,
-/// and candidate membership is always reconstructed from the original rectangles before planning.
 struct WitnessCollector {
     budget: usize,
     witnesses: BTreeSet<Witness>,
@@ -380,7 +451,6 @@ impl WitnessCollector {
     }
 }
 
-/// Find diverse high-depth witnesses without materializing their rectangle member lists.
 fn top_witnesses(boxes: &[HilbertRect<usize>], budget: usize) -> Vec<Witness> {
     if boxes.len() < 2 || budget == 0 {
         return Vec::new();
@@ -391,7 +461,6 @@ fn top_witnesses(boxes: &[HilbertRect<usize>], budget: usize) -> Vec<Witness> {
     collector.witnesses.into_iter().rev().collect()
 }
 
-/// Materialize one candidate only when the planner is ready to consume it.
 fn members_at_witness(boxes: &[HilbertRect<usize>], witness: Witness) -> Vec<usize> {
     boxes
         .iter()
@@ -477,7 +546,6 @@ where F: FnMut(Witness) {
                 signature,
             });
         }
-        // Starts are applied before ends so touching closed MBRs overlap at their boundary.
         while end_pos < ends.len() && ends[end_pos].0 == primary {
             let (_, min, max, signature) = ends[end_pos];
             tree.add_with_signature(min, max + 1, -1, signature);

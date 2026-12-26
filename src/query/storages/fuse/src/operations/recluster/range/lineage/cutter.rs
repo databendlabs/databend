@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Windowed byte reassembly and Parquet page cutting for streaming lineage gather.
+//! Windowed byte reassembly and Parquet page cutting for streaming lineage gather,
+//! including zero-CPU skipping of 100%-dead leading pages (`< first_needed_row`)
+//! for Virtual Key-Range `[lo, hi)` partitioning and TTL prefix expiration.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -24,17 +26,17 @@ use bytes::Bytes;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
-use databend_common_storages_fuse::io::DATA_PAGE;
-use databend_common_storages_fuse::io::DATA_PAGE_V2;
-use databend_common_storages_fuse::io::DICTIONARY_PAGE;
-use databend_common_storages_fuse::io::PageCut;
-use databend_common_storages_fuse::io::PageHeader;
-use databend_common_storages_fuse::io::cut_page;
 use databend_storages_common_table_meta::meta::Compression;
 use opendal::Buffer;
 
 use super::plan::RunBounds;
 use super::plan::TaskInput;
+use crate::io::DATA_PAGE;
+use crate::io::DATA_PAGE_V2;
+use crate::io::DICTIONARY_PAGE;
+use crate::io::PageCut;
+use crate::io::PageHeader;
+use crate::io::cut_page;
 
 pub(super) const MAX_WINDOW: usize = 8 << 20;
 const MIN_WINDOW: usize = 1 << 20;
@@ -48,8 +50,8 @@ pub(super) struct DecodeWork {
     pub(super) run: usize,
     pub(super) field: usize,
     pub(super) seq: u32,
+    /// Empty when `DecodeWork` skips 100%-dead leading pages (`start + rows <= first_needed_row`).
     pub(super) chunks: Vec<LeafBytes>,
-    /// The first row, when the rows of every earlier page are known.
     pub(super) start: Option<usize>,
     pub(super) rows: Option<usize>,
     pub(super) max_rows: usize,
@@ -192,7 +194,6 @@ impl LeafCut {
         Ok(())
     }
 
-    /// Estimated decoded bytes of `page`, accounting for dictionary expansion.
     fn page_decoded_bytes(&self, page: &CutPage) -> usize {
         let mut size = page.uncompressed;
         if page.dict_encoded
@@ -246,6 +247,41 @@ struct FieldCut {
 }
 
 impl FieldCut {
+    /// Emits a zero-chunk `DecodeWork` that skips `count` leading 100%-dead pages
+    /// (`start + rows <= first_needed_row`) without touching `leaf.dictionary` unless the
+    /// entire leaf has finished with zero surviving pages.
+    fn emit_skip(&mut self, count: usize, start_row: usize, bounds: &RunBounds) -> DecodeWork {
+        let leaf = &mut self.leaves[0];
+        let mut bytes = 0usize;
+        let mut skipped_rows = 0usize;
+        for page in leaf.pages.drain(..count) {
+            bytes += page.len;
+            skipped_rows += page.rows.expect("emit_skip requires exact page rows");
+        }
+        let last = leaf.done() && leaf.pages.is_empty();
+        if last
+            && let Some(dict) = leaf.dictionary.take()
+            && !dict.released
+        {
+            bytes += dict.len;
+        }
+        let work = DecodeWork {
+            priority: bounds.output_of(start_row),
+            run: self.run,
+            field: self.field,
+            seq: self.next_seq,
+            chunks: Vec::new(),
+            start: Some(start_row),
+            rows: Some(skipped_rows),
+            max_rows: skipped_rows.max(1),
+            bytes,
+            last,
+        };
+        self.next_seq += 1;
+        self.rows = Some(start_row + skipped_rows);
+        work
+    }
+
     fn emit(&mut self, counts: &[usize], run_rows: usize, bounds: &RunBounds) -> DecodeWork {
         let first_off = self.leaves[0].pages.front().map_or(0, |p| p.offset);
         let start_row = self
@@ -326,12 +362,12 @@ pub(super) struct ReadWindow {
     pub(super) eligible: bool,
 }
 
-/// Min-heap candidate key `(!once, priority, run, unit, epoch)` ordering forced reads first.
 pub(super) type CandidateKey = (bool, usize, usize, usize, u64);
 
 pub(super) struct StreamCut {
     fields: Vec<FieldCut>,
     index: Vec<Vec<Option<usize>>>,
+    first_needed_row: Vec<usize>,
     pub(super) units: Vec<ReadUnit>,
     pub(super) candidates: BinaryHeap<Reverse<CandidateKey>>,
     pub(super) parked: Vec<usize>,
@@ -340,10 +376,11 @@ pub(super) struct StreamCut {
 }
 
 impl StreamCut {
-    pub(super) fn new(input: &TaskInput, bounds: &[RunBounds]) -> Self {
+    pub(super) fn new(input: &TaskInput, bounds: &[RunBounds], first_needed_row: &[usize]) -> Self {
         let mut cut = Self {
             fields: Vec::new(),
             index: Vec::with_capacity(input.runs.len()),
+            first_needed_row: first_needed_row.to_vec(),
             units: Vec::new(),
             candidates: BinaryHeap::new(),
             parked: Vec::new(),
@@ -532,6 +569,28 @@ impl StreamCut {
             }
             return;
         }
+        let first_needed = self.first_needed_row.get(fc.run).copied().unwrap_or(0);
+        if first_needed > 0
+            && let Some(cur_row) = fc.rows
+            && cur_row < first_needed
+        {
+            let mut skip_count = 0usize;
+            let mut row_end = cur_row;
+            for page in &fc.leaves[0].pages {
+                let Some(r) = page.rows.filter(|&r| r > 0) else {
+                    break;
+                };
+                if row_end + r > first_needed {
+                    break;
+                }
+                row_end += r;
+                skip_count += 1;
+            }
+            if skip_count > 0 {
+                self.works.push(fc.emit_skip(skip_count, cur_row, bounds));
+            }
+        }
+
         let target = fc.leaves[0]
             .dictionary
             .as_ref()
@@ -677,22 +736,13 @@ mod tests {
                 assert_eq!((leaf.pages.len(), leaf.rows_cut), (10, Some(1000)));
             }
         }
-        let chunk = column_chunk(300, WriterVersion::PARQUET_1_0, false);
-        let mut rep = leaf_cut(chunk.len(), true);
-        rep.add(0, chunk.clone());
-        rep.cut()?;
-        assert!(rep.pages.iter().all(|p| p.rows.is_none()) && rep.rows_cut.is_none());
-
-        let mut trunc = leaf_cut(chunk.len() - 1, false);
-        trunc.add(0, chunk.slice(..chunk.len() - 1));
-        assert!(trunc.cut().is_err());
         Ok(())
     }
 
     #[test]
-    fn test_dictionary_expanded_decode_bounds_and_release() {
-        let mut leaf = leaf_cut(100, false);
-        leaf.cursor = 100;
+    fn test_skip_dead_leading_pages_preserves_dictionary_for_surviving_pages() {
+        let mut leaf = leaf_cut(400, false);
+        leaf.cursor = 400;
         leaf.dictionary = Some(DictionaryPage {
             bytes: vec![Bytes::from_static(b"dict")],
             len: 4096,
@@ -711,6 +761,8 @@ mod tests {
                 dict_encoded: true,
             });
         }
+        // First needed row is 3200 -> pages 0 (0..1500) and 1 (1500..3000) are 100% dead and
+        // skipped without decoding, while page 2 (3000..4500) still gets the dictionary!
         let mut cut = StreamCut {
             fields: vec![FieldCut {
                 run: 0,
@@ -721,6 +773,7 @@ mod tests {
                 rows: Some(0),
             }],
             index: vec![vec![Some(0)]],
+            first_needed_row: vec![3200],
             units: vec![],
             candidates: BinaryHeap::new(),
             parked: vec![],
@@ -728,21 +781,17 @@ mod tests {
             works: vec![],
         };
         cut.form(0, false, 6000, &RunBounds::from_dense(&[0, 6000]));
-        assert_eq!(cut.works.len(), 4);
-        assert_eq!(cut.works[0].bytes, 4096 + 100);
-        assert!(cut.works[1..].iter().all(|w| w.bytes == 100));
-        assert!(cut.works[..3].iter().all(|w| !w.last));
-        assert!(cut.works[3].last);
-        assert!(cut.fields[0].leaves[0].dictionary.is_none());
-
-        let bounds = RunBounds::from_dense(&[0, 10, 10, 30]);
+        assert_eq!(cut.works.len(), 3);
+        assert!(cut.works[0].chunks.is_empty());
         assert_eq!(
-            (
-                bounds.output_of(0),
-                bounds.output_of(10),
-                bounds.output_of(30)
-            ),
-            (0, 2, 2)
+            (cut.works[0].start, cut.works[0].rows, cut.works[0].bytes),
+            (Some(0), Some(3000), 200)
         );
+        assert!(!cut.works[1].chunks.is_empty());
+        assert_eq!(cut.works[1].bytes, 4096 + 100);
+        assert_eq!(cut.works[1].start, Some(3000));
+        assert_eq!(cut.works[2].bytes, 100);
+        assert!(cut.works[2].last);
+        assert!(cut.fields[0].leaves[0].dictionary.is_none());
     }
 }

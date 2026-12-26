@@ -82,7 +82,7 @@ impl TtlDrop {
         &self.leaf_column_ids
     }
 
-    pub(super) fn segment_expiry_candidate(&self, summary: &Statistics) -> bool {
+    pub(crate) fn segment_expiry_candidate(&self, summary: &Statistics) -> bool {
         let input = RangeIndexInput::new(
             &summary.col_stats,
             summary.row_count,
@@ -93,7 +93,7 @@ impl TtlDrop {
 
     // Summaries written before #21267 may omit blocks (#21305). Verify each block
     // before using its defaults to complete the statistics of the removed segment.
-    pub(super) fn verify_expired_segment(
+    pub(crate) fn verify_expired_segment(
         &self,
         segment: &CompactSegmentInfo,
         defaults: &ColumnDefaults,
@@ -114,11 +114,11 @@ impl TtlDrop {
             .evaluate(&RangeIndexInput::from_block_meta(block, None, None), None)
     }
 
-    pub(super) fn block_expired(&self, block: &BlockMeta) -> bool {
+    pub(crate) fn block_expired(&self, block: &BlockMeta) -> bool {
         self.evaluate_block(block) == RangeResult::KeepAll
     }
 
-    pub(super) fn block_may_have_expired_rows(&self, block: &BlockMeta) -> bool {
+    pub(crate) fn block_may_have_expired_rows(&self, block: &BlockMeta) -> bool {
         self.evaluate_block(block) != RangeResult::Drop
     }
 }
