@@ -12,51 +12,52 @@
 # To bump a version, edit the version string in place.
 
 # --- Backward compat: old writer -> current reader ---
-# NOTE: current query requires min-compatible-metasrv-version >= 1.2.770,
-# so meta chains must end with a version >= 1.2.770 (here 1.2.833).
-- { writer: "1.2.46", reader: current, meta: [1.2.527, 1.2.677, 1.2.833], suite: base }
-- { writer: "1.2.241", reader: current, meta: [1.2.527, 1.2.677, 1.2.833], suite: revoke }
-- { writer: "1.2.311", reader: current, meta: [1.2.527, 1.2.677, 1.2.833], suite: rbac_v1_2_311 }
-- { writer: "1.2.318", reader: current, meta: [1.2.527, 1.2.677, 1.2.833], suite: rbac_v1_2_311 }
-- { writer: "1.2.680", reader: current, meta: [1.2.527, 1.2.680, 1.2.833], suite: udf }
+# Current Query needs Meta protocol 260217.0.0 or later. Keep the legacy Meta
+# versions for old writers and on-disk upgrades, then run the current Meta.
+- { writer: "1.2.46", reader: current, meta: [1.2.527, 1.2.677, current], suite: base }
+- { writer: "1.2.241", reader: current, meta: [1.2.527, 1.2.677, current], suite: revoke }
+- { writer: "1.2.311", reader: current, meta: [1.2.527, 1.2.677, current], suite: rbac_v1_2_311 }
+- { writer: "1.2.318", reader: current, meta: [1.2.527, 1.2.677, current], suite: rbac_v1_2_311 }
+- { writer: "1.2.680", reader: current, meta: [1.2.527, 1.2.680, current], suite: udf }
 
 # --- Backward compat: rbac_current (procedure/sequence/connection/warehouse) ---
 # Requires writer >= 1.2.832 (procedure enabled by default since this version).
-- { writer: "1.2.833", reader: current, meta: [1.2.833], suite: rbac_current }
+- { writer: "1.2.833", reader: current, meta: [1.2.833, current], suite: rbac_current }
 
 # Old views store qualified CTE references and no definition namespace.
-- { writer: "1.2.833", reader: current, meta: [1.2.833], suite: view_cte }
+- { writer: "1.2.833", reader: current, meta: [1.2.833, current], suite: view_cte }
 
 # --- Forward compat: current writer -> old reader ---
-- { writer: current, reader: "1.2.311", meta: [1.2.770], suite: rbac_v1_2_311 }
-- { writer: current, reader: "1.2.318", meta: [1.2.770], suite: rbac_v1_2_311 }
-- { writer: current, reader: "1.2.680", meta: [1.2.770], suite: udf }
-- { writer: current, reader: "1.2.833", meta: [1.2.833], suite: rbac_current }
+# The shared Meta requires Query 1.2.676 or later; the older 1.2.311 and
+# 1.2.318 Query binaries still run as writers against legacy Meta above.
+- { writer: current, reader: "1.2.676", meta: [current], suite: rbac_v1_2_311 }
+- { writer: current, reader: "1.2.680", meta: [current], suite: udf }
+- { writer: current, reader: "1.2.833", meta: [current], suite: rbac_current }
 
 # --- Backward compat: segment zone map built on a table an old writer created ---
 # The old snapshot has no pointer; the current reader's recluster builds one and
 # prunes every covered type with it.
-- { writer: "1.2.46", reader: current, meta: [1.2.527, 1.2.677, 1.2.833], suite: segment_zone_map_backward }
+- { writer: "1.2.46", reader: current, meta: [1.2.527, 1.2.677, current], suite: segment_zone_map_backward }
 
 # --- Backward compat: TTL over a segment summary written before #21267 ---
 # COMPACT and RECLUSTER must not drop a segment whose old summary leaves out a block.
-- { writer: "1.2.954", reader: current, meta: [1.2.833], suite: ttl_legacy_summary_backward }
+- { writer: "1.2.954", reader: current, meta: [1.2.833, current], suite: ttl_legacy_summary_backward }
 
 # --- Forward compat: segment zone map pointer (TableSnapshot field segment_zone_map) ---
 # Shared-data group: the current query's recluster builds a zone map, an older
 # query reads and writes the table while skipping the unknown snapshot field
 # (its commits drop the pointer), and the current query then reads without a
 # zone map and reclusters again to rebuild it over segments of both versions.
-- - { writer: current, reader: "1.2.954", meta: [1.2.833], suite: segment_zone_map_forward }
-  - { writer: "1.2.954", reader: current, meta: [1.2.833], suite: segment_zone_map_rewrite }
+- - { writer: current, reader: "1.2.954", meta: [current], suite: segment_zone_map_forward }
+  - { writer: "1.2.954", reader: current, meta: [current], suite: segment_zone_map_rewrite }
 
 # --- Forward compat: masking WHERE authorization (TableMeta field 43) ---
 # Shared-data group: the current query enables the option, an older query keeps
 # masked WHERE semantics and stays able to read and rewrite the table, and the
 # current query observes that the older rewrite dropped the authorization.
 # Requires an enterprise license; reader must support masking policy bindings.
-- - { writer: current, reader: "1.2.954", meta: [1.2.833], suite: masking_where_forward }
-  - { writer: "1.2.954", reader: current, meta: [1.2.833], suite: masking_where_rewrite }
+- - { writer: current, reader: "1.2.954", meta: [current], suite: masking_where_forward }
+  - { writer: "1.2.954", reader: current, meta: [current], suite: masking_where_rewrite }
 
 # --- Forward compat: partial UPDATE dual-write (BlockMeta field column_groups) ---
 # Shared-data group: the current query writes dual-write blocks, a whole block
@@ -64,8 +65,8 @@
 # groups reads the whole blocks, rewrites one table and vacuums both; the
 # current query then reads the column group files the older vacuum left alone.
 # Requires an enterprise license for VACUUM.
-- - { writer: current, reader: "1.2.954", meta: [1.2.833], suite: partial_update_dual_write_forward }
-  - { writer: "1.2.954", reader: current, meta: [1.2.833], suite: partial_update_dual_write_rewrite }
+- - { writer: current, reader: "1.2.954", meta: [current], suite: partial_update_dual_write_forward }
+  - { writer: "1.2.954", reader: current, meta: [current], suite: partial_update_dual_write_rewrite }
 
 # --- Forward compat: partial UPDATE without dual-write (segment version 5) ---
 # Shared-data group: the current query writes split blocks without dual-write,
@@ -73,5 +74,5 @@
 # or vacuum the table instead of reading it wrong or deleting its files; the
 # current query then reads the table intact.
 # Requires an enterprise license for VACUUM.
-- - { writer: current, reader: "1.2.954", meta: [1.2.833], suite: partial_update_split_blocks_forward }
-  - { writer: "1.2.954", reader: current, meta: [1.2.833], suite: partial_update_split_blocks_rewrite }
+- - { writer: current, reader: "1.2.954", meta: [current], suite: partial_update_split_blocks_forward }
+  - { writer: "1.2.954", reader: current, meta: [current], suite: partial_update_split_blocks_rewrite }

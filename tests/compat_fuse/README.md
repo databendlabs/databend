@@ -104,7 +104,7 @@ Run a single case (local debugging):
 python3 tests/compat_fuse/test_compat_fuse.py \
     --writer-version 1.2.46 \
     --reader-version current \
-    --meta-versions 1.2.527 1.2.677 1.2.833 \
+    --meta-versions 1.2.527 1.2.677 current \
     --logictest-path base
 ```
 

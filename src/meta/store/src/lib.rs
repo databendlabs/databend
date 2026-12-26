@@ -33,6 +33,7 @@ use databend_meta_client::Streamed;
 use databend_meta_client::errors::CreationError;
 use databend_meta_client::kvapi;
 use databend_meta_client::kvapi::KVStream;
+use databend_meta_client::kvapi::KvApiExt;
 use databend_meta_client::kvapi::ListOptions;
 use databend_meta_client::kvapi::fail_fast;
 use databend_meta_client::kvapi::limit_stream;
@@ -121,6 +122,12 @@ impl MetaStore {
         let strm = self.inner().watch(watch).await?;
         let strm = strm.map_err(MetaError::from);
         Ok(Box::pin(strm))
+    }
+
+    /// Update or insert a key-value record.
+    #[fastrace::trace]
+    pub async fn upsert_kv(&self, req: UpsertKV) -> Result<Change<Vec<u8>>, MetaError> {
+        self.inner().upsert_kv(req).await
     }
 
     pub async fn new_acquired(
@@ -258,11 +265,6 @@ impl MetaStoreProvider {
 #[tonic::async_trait]
 impl kvapi::KVApi for MetaStore {
     type Error = MetaError;
-
-    #[fastrace::trace]
-    async fn upsert_kv(&self, req: UpsertKV) -> Result<Change<Vec<u8>>, Self::Error> {
-        self.inner().upsert_kv(req).await
-    }
 
     #[fastrace::trace]
     async fn list_kv(

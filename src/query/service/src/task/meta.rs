@@ -19,6 +19,7 @@ use databend_common_base::runtime::block_on;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_meta_client::ClientHandle;
+use databend_meta_client::kvapi;
 use databend_meta_client::types::MatchSeq;
 use databend_meta_client::types::Operation;
 use databend_meta_client::types::UpsertKV;
@@ -175,13 +176,13 @@ impl TaskMetaHandle {
     }
 
     pub async fn update_last_execution_timestamp(&self, meta_key: &str) -> Result<()> {
-        self.meta_client
-            .upsert_kv(UpsertKV::new(
-                format!("{}/last_timestamp", meta_key),
-                MatchSeq::Any,
-                Operation::Update(serde_json::to_vec(&chrono::Utc::now().timestamp_millis())?),
-                None,
-            ))
+        let upsert = UpsertKV::new(
+            format!("{}/last_timestamp", meta_key),
+            MatchSeq::Any,
+            Operation::Update(serde_json::to_vec(&chrono::Utc::now().timestamp_millis())?),
+            None,
+        );
+        kvapi::KvApiExt::upsert_kv(&self.meta_client, upsert)
             .await
             .map_err(meta_service_error)?;
         Ok(())

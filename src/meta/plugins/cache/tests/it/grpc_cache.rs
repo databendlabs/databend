@@ -21,6 +21,7 @@ use databend_meta_client::ClientHandle;
 use databend_meta_client::DEFAULT_GRPC_MESSAGE_SIZE;
 use databend_meta_client::MetaGrpcClient;
 use databend_meta_client::errors::CreationError;
+use databend_meta_client::kvapi::KvApiExt;
 use databend_meta_client::runtime_api::RuntimeApi;
 use databend_meta_client::types::SeqV;
 use databend_meta_client::types::UpsertKV;
@@ -194,7 +195,10 @@ async fn test_ready_cache_read_during_reconnect() -> anyhow::Result<()> {
     writer
         .upsert_kv(UpsertKV::update("ready/a", b"new"))
         .await?;
-    assert_eq!(writer.get_kv("ready/a").await?.unwrap().data, b("new"));
+    assert_eq!(
+        writer.as_ref().get_kv("ready/a").await?.unwrap().data,
+        b("new")
+    );
     // The old blocking try_get would wait for this watch to reconnect forever.
     assert!(cache.try_get_ready("ready/a").is_none());
     Ok(())
