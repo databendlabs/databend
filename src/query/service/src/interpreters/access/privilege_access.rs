@@ -309,6 +309,34 @@ pub(crate) async fn validate_share_management_for_connection(
         .await
 }
 
+pub(crate) async fn check_refresh_mv_source_access(
+    ctx: Arc<QueryContext>,
+    mv_table: &dyn Table,
+) -> Result<()> {
+    PrivilegeAccess::new(ctx)
+        .validate_mv_source_access(mv_table)
+        .await
+}
+
+pub(crate) async fn has_refresh_virtual_column_privilege(
+    ctx: Arc<QueryContext>,
+    catalog_name: &str,
+    db_name: &str,
+    table_name: &str,
+) -> bool {
+    PrivilegeAccess::new(ctx)
+        .validate_table_access(
+            catalog_name,
+            db_name,
+            table_name,
+            UserPrivilegeType::Super,
+            false,
+            false,
+        )
+        .await
+        .is_ok()
+}
+
 pub(crate) async fn validate_share_object_by_id(
     ctx: Arc<QueryContext>,
     database_id: u64,
@@ -2549,15 +2577,116 @@ impl AccessChecker for PrivilegeAccess {
             }
 
             // Virtual Column.
-            Plan::RefreshVirtualColumn(plan) => {
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
-            }
             Plan::VacuumVirtualColumn(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
             }
-            // Stored Column.
-            Plan::RefreshStoredColumn(plan) => {
-                self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Alter, false, false).await?
+            // Unified Refresh.
+            Plan::Refresh(plan) => {
+                use databend_common_sql::plans::RefreshComponentFilter;
+                use databend_common_sql::plans::RefreshScope;
+                match &plan.scope {
+                    RefreshScope::All { .. } => {
+                        self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, false, false).await?
+                    }
+                    RefreshScope::Database { catalog, database: db, pinned_db_id } => {
+                        self.access_system_history(Some(catalog), Some(db), None, UserPrivilegeType::Alter)?;
+                        let tenant = self.ctx.get_tenant();
+                        let pre_db_id = if let Ok(cat) = self.ctx.get_catalog(catalog).await
+                            && let Ok(db_before) = cat.get_database(&tenant, db).await
+                        {
+                            Some(db_before.get_db_info().database_id.db_id)
+                        } else {
+                            None
+                        };
+                        self.validate_db_access(catalog, db, UserPrivilegeType::Alter, false).await?;
+                        let cat = self.ctx.get_catalog(catalog).await?;
+                        let db_after = cat.get_database(&tenant, db).await?;
+                        let after_db_id = db_after.get_db_info().database_id.db_id;
+                        if pre_db_id != Some(after_db_id) {
+                            return Err(ErrorCode::InvalidOperation(format!(
+                                "Database maintenance target changed during authorization: '{db}'"
+                            )));
+                        }
+                        pinned_db_id.set(after_db_id);
+                    }
+                    RefreshScope::Object { catalog, database, object, component, pinned_target } => {
+                        let sys_hist_priv = match component {
+                            RefreshComponentFilter::VirtualColumns { .. } => UserPrivilegeType::Super,
+                            RefreshComponentFilter::StoredColumns { .. }
+                            | RefreshComponentFilter::Indexes { .. }
+                            | RefreshComponentFilter::All => UserPrivilegeType::Alter,
+                        };
+                        self.access_system_history(Some(catalog), Some(database), None, sys_hist_priv)?;
+                        let is_temp = self.is_resolved_temp_table(catalog, database, object).await;
+                        let tenant = self.ctx.get_tenant();
+                        let pre_ids = if is_temp {
+                            None
+                        } else if let Ok(cat) = self.ctx.get_catalog(catalog).await
+                            && let Ok(db_obj) = cat.get_database(&tenant, database).await
+                            && let Ok(tbl_obj) = self.ctx.get_table(catalog, database, object).await
+                        {
+                            Some((db_obj.get_db_info().database_id.db_id, tbl_obj.get_id()))
+                        } else {
+                            None
+                        };
+                        match component {
+                            RefreshComponentFilter::VirtualColumns { .. } => {
+                                self.validate_table_access(catalog, database, object, UserPrivilegeType::Super, false, false).await?
+                            }
+                            RefreshComponentFilter::StoredColumns { .. } => {
+                                self.validate_table_access(catalog, database, object, UserPrivilegeType::Alter, false, false).await?
+                            }
+                            RefreshComponentFilter::Indexes { .. } => {
+                                self.validate_table_index_access(catalog, database, object).await?
+                            }
+                            RefreshComponentFilter::All => {
+                                let table = self.ctx.get_table(catalog, database, object).await?;
+                                if is_materialized_view_engine(table.engine()) {
+                                    self.validate_mv_source_access(table.as_ref()).await?
+                                } else if databend_common_storages_fuse::FuseTable::try_from_table(table.as_ref()).is_ok() {
+                                    self.validate_table_index_alter_or_super_access(catalog, database, object).await?
+                                } else {
+                                    self.validate_table_access(catalog, database, object, UserPrivilegeType::Alter, false, false).await?
+                                }
+                            }
+                        }
+                        let tbl_after = self.ctx.get_table(catalog, database, object).await?;
+                        if !is_temp {
+                            let cat = self.ctx.get_catalog(catalog).await?;
+                            let db_after = cat.get_database(&tenant, database).await?;
+                            let after_ids = (db_after.get_db_info().database_id.db_id, tbl_after.get_id());
+                            if pre_ids != Some(after_ids) {
+                                return Err(ErrorCode::InvalidOperation(format!(
+                                    "Maintenance target changed during authorization: '{database}.{object}'"
+                                )));
+                            }
+                            pinned_target.set(after_ids);
+                        }
+                        if let Some(expr) = &plan.selection
+                            && !is_materialized_view_engine(tbl_after.engine())
+                            && databend_common_storages_fuse::FuseTable::try_from_table(tbl_after.as_ref()).is_ok()
+                            && !crate::interpreters::refresh::is_pure_location_refresh_selection(
+                                &self.ctx,
+                                tbl_after.as_ref(),
+                                &plan.location_selection,
+                                &plan.selection,
+                            )?
+                        {
+                            self.validate_table_access(catalog, database, object, UserPrivilegeType::Select, false, false).await?;
+                            let scalar = crate::interpreters::refresh::validate_refresh_data_predicate(
+                                &self.ctx,
+                                &tbl_after,
+                                expr,
+                            )?;
+                            if enable_experimental_rbac_check {
+                                let udfs = scalar.get_udf_names()?;
+                                if !udfs.is_empty() {
+                                    self.validate_udf_access(udfs).await?;
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Table.
@@ -3123,10 +3252,6 @@ impl AccessChecker for PrivilegeAccess {
             | Plan::AlterRole(_)
             | Plan::AlterUser(_) => {
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::Alter, false, false)
-                    .await?;
-            }
-            Plan::RefreshTableIndex(plan) => {
-                self.validate_table_index_access(&plan.catalog, &plan.database, &plan.table)
                     .await?;
             }
             Plan::CopyIntoTable(plan) => {

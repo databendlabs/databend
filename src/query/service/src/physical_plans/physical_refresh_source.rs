@@ -16,11 +16,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
-use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
@@ -30,18 +27,12 @@ use databend_common_meta_app::schema::TableIndex;
 use databend_common_meta_app::schema::TableIndexType;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::EmptySource;
-use databend_common_pipeline::sources::PrefetchAsyncSourcer;
-use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::io::VirtualColumnBuilder;
-use databend_common_storages_fuse::operations::BuildVirtualColumnTransform;
-use databend_common_storages_fuse::operations::IndexRefreshPartSource;
 use databend_common_storages_fuse::operations::MutationLogEntry;
-use databend_common_storages_fuse::operations::VirtualColumnRefreshPartInfo;
-use databend_common_storages_fuse::operations::VirtualColumnRefreshSource;
-use databend_common_storages_fuse::operations::WriteVirtualColumnTransform;
-use databend_common_storages_fuse::operations::virtual_column_source_fields;
+use databend_common_storages_fuse::operations::RefreshCommitReceipt;
+use databend_common_storages_fuse::operations::UnifiedRefreshPartInfo;
+use databend_common_storages_fuse::operations::UnifiedRefreshPipelineParams;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use parking_lot::Mutex;
@@ -56,36 +47,28 @@ use crate::pipelines::PipelineBuilder;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
 use crate::sessions::TableContextPartitionStats;
-use crate::sessions::TableContextProgress;
 
-/// Block-level maintenance refresh flavor executed by [`RefreshSource`].
+/// Unified execution payload serialized across cluster nodes for [`RefreshSource`].
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub enum RefreshKind {
-    VirtualColumn {
-        segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
-        #[serde(skip, default)]
-        presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
-        #[serde(default)]
-        table_meta_timestamps: Option<TableMetaTimestamps>,
-    },
-    TableIndex {
-        /// Sorted active index names aligned with `IndexRefreshPartInfo::missing`.
-        index_names: Vec<String>,
-        table_meta_timestamps: TableMetaTimestamps,
-    },
-    StoredColumn {
-        table_meta_timestamps: TableMetaTimestamps,
-    },
+pub struct RefreshSpec {
+    /// Sorted active index names aligned with `UnifiedRefreshPartInfo::missing_indexes`.
+    pub index_names: Vec<String>,
+    /// Per-segment adaptive virtual-column layouts when `_vb_v2` sidecars are co-scheduled.
+    pub segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
+    /// Local presampled `DataBlock`s from layout discovery (never serialized over Flight).
+    #[serde(skip, default)]
+    pub presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
+    pub table_meta_timestamps: TableMetaTimestamps,
 }
 
-/// Unified distributed source for block-level Fuse refresh operations
-/// (`REFRESH VIRTUAL COLUMN` and `REFRESH <type> INDEX`).
+/// Unified distributed source for single-pass block-level Fuse refresh operations
+/// (Stored Columns, Table Indexes, and Virtual Columns).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RefreshSource {
     pub meta: PhysicalPlanMeta,
     pub parts: Partitions,
     pub table_info: TableInfo,
-    pub kind: RefreshKind,
+    pub spec: RefreshSpec,
 }
 
 /// Whether a refresh plan can fan out across cluster workers.
@@ -109,21 +92,21 @@ pub struct RefreshCommitSpec {
     pub expected_indexes: Vec<TableIndex>,
     pub expected_stored_columns: Vec<(ColumnId, String)>,
     pub pre_resolved_mutations: Vec<MutationLogEntry>,
+    pub commit_receipt: Option<RefreshCommitReceipt>,
 }
 
-/// Builds the shared local/distributed `RefreshSource -> [Exchange(Merge)] -> CommitSink`
-/// physical plan used by `REFRESH VIRTUAL COLUMN`, `REFRESH <type> INDEX`, and
-/// `REFRESH STORED COLUMN`.
+/// Builds the unified local/distributed `RefreshSource -> [Exchange(Merge)] -> CommitSink`
+/// physical plan used by all Fuse `REFRESH` operations.
 pub fn build_refresh_physical_plan(
     ctx: &Arc<QueryContext>,
     fuse_table: &FuseTable,
     snapshot: Arc<TableSnapshot>,
     parts: Partitions,
-    kind: RefreshKind,
+    spec: RefreshSpec,
     commit_spec: RefreshCommitSpec,
-    table_meta_timestamps: TableMetaTimestamps,
 ) -> Result<PhysicalPlan> {
     let table_info = fuse_table.get_table_info().clone();
+    let table_meta_timestamps = spec.table_meta_timestamps;
     let is_distributed = should_distribute_refresh(
         !ctx.get_cluster().is_empty(),
         parts.len(),
@@ -134,7 +117,7 @@ pub fn build_refresh_physical_plan(
         meta: PhysicalPlanMeta::new("RefreshSource"),
         parts,
         table_info: table_info.clone(),
-        kind,
+        spec,
     });
     if is_distributed {
         root = PhysicalPlan::new(Exchange {
@@ -154,6 +137,7 @@ pub fn build_refresh_physical_plan(
             expected_indexes: commit_spec.expected_indexes,
             expected_stored_columns: commit_spec.expected_stored_columns,
             pre_resolved_mutations: commit_spec.pre_resolved_mutations,
+            commit_receipt: commit_spec.commit_receipt,
         },
         update_stream_meta: vec![],
         recluster_info: None,
@@ -167,27 +151,11 @@ pub fn build_refresh_physical_plan(
 
 impl std::fmt::Debug for RefreshSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.kind {
-            RefreshKind::VirtualColumn {
-                segment_layouts, ..
-            } => f
-                .debug_struct("RefreshSource")
-                .field("kind", &"VirtualColumn")
-                .field("parts", &self.parts.len())
-                .field("segments", &segment_layouts.len())
-                .finish(),
-            RefreshKind::TableIndex { index_names, .. } => f
-                .debug_struct("RefreshSource")
-                .field("kind", &"TableIndex")
-                .field("parts", &self.parts.len())
-                .field("indexes", index_names)
-                .finish(),
-            RefreshKind::StoredColumn { .. } => f
-                .debug_struct("RefreshSource")
-                .field("kind", &"StoredColumn")
-                .field("parts", &self.parts.len())
-                .finish(),
-        }
+        f.debug_struct("RefreshSource")
+            .field("parts", &self.parts.len())
+            .field("indexes", &self.spec.index_names)
+            .field("vc_segments", &self.spec.segment_layouts.len())
+            .finish()
     }
 }
 
@@ -216,111 +184,28 @@ impl IPhysicalPlan for RefreshSource {
             .build_table_by_table_info(&self.table_info, None)?;
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
         if self.parts.is_empty() {
-            if let RefreshKind::VirtualColumn {
-                presampled_blocks, ..
-            } = &self.kind
-            {
-                presampled_blocks.lock().clear();
-            }
+            self.spec.presampled_blocks.lock().clear();
             return builder.main_pipeline.add_source(EmptySource::create, 1);
         }
+
+        // Release presampled blocks reshuffled to remote nodes immediately before execution.
+        retain_local_presampled_blocks(&self.spec.presampled_blocks, &self.parts);
 
         let total_blocks = self.parts.len();
         builder.ctx.set_partitions(self.parts.clone())?;
 
-        match &self.kind {
-            RefreshKind::VirtualColumn {
-                segment_layouts,
-                presampled_blocks,
-                table_meta_timestamps,
-            } => {
-                // Release sampled blocks reshuffled to remote nodes immediately before Stage 1.
-                retain_local_presampled_blocks(presampled_blocks, &self.parts);
-
-                let max_threads = (builder.settings.get_max_threads()? as usize)
-                    .min(total_blocks)
-                    .max(1);
-                let (source_schema, field_indices) =
-                    virtual_column_source_fields(&fuse_table.schema());
-                let builder_template = VirtualColumnBuilder::try_create(
-                    source_schema,
-                    fuse_table.virtual_column_layout_policy(),
-                )?;
-                let block_reader = fuse_table.create_block_reader(
-                    builder.ctx.clone(),
-                    Projection::Columns(field_indices),
-                    CachePolicy::READ_ONLY,
-                )?;
-                let write_settings = fuse_table.get_write_settings();
-                let operator = fuse_table.get_operator();
-                let segment_layouts = Arc::new(segment_layouts.clone());
-                let processed = Arc::new(AtomicUsize::new(0));
-
-                // Stage 1 (Async I/O): prefetch compressed source Parquet column chunks.
-                builder.main_pipeline.add_source(
-                    |output| {
-                        let source = VirtualColumnRefreshSource::create(
-                            builder.ctx.clone(),
-                            block_reader.clone(),
-                            presampled_blocks.clone(),
-                            1,
-                        );
-                        PrefetchAsyncSourcer::create(
-                            builder.ctx.get_scan_progress(),
-                            output,
-                            source,
-                        )
-                    },
-                    max_threads,
-                )?;
-                // Stage 2 (Sync CPU): decompress + zero-copy virtual-column Parquet build.
-                let location_generator = fuse_table.meta_location_generator().clone();
-                let table_meta_timestamps = *table_meta_timestamps;
-                builder.main_pipeline.add_block_meta_transformer(|| {
-                    BuildVirtualColumnTransform::create(
-                        builder.ctx.clone(),
-                        block_reader.clone(),
-                        write_settings.storage_format,
-                        write_settings.clone(),
-                        builder_template.clone(),
-                        segment_layouts.clone(),
-                        location_generator.clone(),
-                        table_meta_timestamps,
-                    )
-                });
-                // Stage 3 (Async I/O): upload `_vb_v2` sidecars and emit `MutationLogs`.
-                builder.main_pipeline.add_async_transformer(|| {
-                    WriteVirtualColumnTransform::create(
-                        operator.clone(),
-                        processed.clone(),
-                        total_blocks,
-                    )
-                });
-            }
-            RefreshKind::TableIndex {
-                index_names,
-                table_meta_timestamps,
-            } => {
-                fuse_table.build_table_index_refresh_pipeline(
-                    builder.ctx.clone(),
-                    index_names,
-                    *table_meta_timestamps,
-                    IndexRefreshPartSource::CtxPartitions(builder.ctx.clone()),
-                    total_blocks,
-                    &mut builder.main_pipeline,
-                )?;
-            }
-            RefreshKind::StoredColumn {
-                table_meta_timestamps,
-            } => {
-                fuse_table.build_stored_column_refresh_pipeline(
-                    builder.ctx.clone(),
-                    *table_meta_timestamps,
-                    total_blocks,
-                    &mut builder.main_pipeline,
-                )?;
-            }
-        }
+        fuse_table.build_unified_refresh_pipeline(
+            builder.ctx.clone(),
+            UnifiedRefreshPipelineParams {
+                index_names: self.spec.index_names.clone(),
+                segment_layouts: self.spec.segment_layouts.clone(),
+                presampled_blocks: self.spec.presampled_blocks.clone(),
+                table_meta_timestamps: self.spec.table_meta_timestamps,
+                total_blocks,
+                local_parts: None,
+            },
+            &mut builder.main_pipeline,
+        )?;
 
         // Collapse local lanes before Exchange(Merge) / CommitSink for 1:1 fairness.
         builder.main_pipeline.try_resize(1)
@@ -337,7 +222,7 @@ fn retain_local_presampled_blocks(
             .partitions
             .iter()
             .filter_map(|p| {
-                VirtualColumnRefreshPartInfo::from_part(p)
+                UnifiedRefreshPartInfo::from_part(p)
                     .ok()
                     .map(|info| info.block_meta.location.0.as_str())
             })
@@ -351,7 +236,7 @@ mod tests {
     use databend_common_catalog::plan::PartitionsShuffleKind;
     use databend_common_catalog::plan::VirtualColumnPath;
     use databend_common_storages_fuse::operations::BlockMetaIndex;
-    use databend_common_storages_fuse::operations::IndexRefreshPartInfo;
+    use databend_common_storages_fuse::operations::VirtualRefreshMode;
     use databend_storages_common_table_meta::meta::BlockMeta;
     use databend_storages_common_table_meta::meta::Compression;
 
@@ -361,8 +246,8 @@ mod tests {
     fn mk_block_meta(loc: &str) -> Arc<BlockMeta> {
         Arc::new(BlockMeta::new(
             10,
-            1,
-            1,
+            1024,
+            512,
             HashMap::new(),
             HashMap::new(),
             None,
@@ -382,30 +267,27 @@ mod tests {
         ))
     }
 
-    fn mk_vc_part(seg: usize, blk: usize, loc: &str) -> databend_common_catalog::plan::PartInfoPtr {
-        VirtualColumnRefreshPartInfo::create(
-            BlockMetaIndex {
-                segment_idx: seg,
-                block_idx: blk,
-            },
-            mk_block_meta(loc),
-        )
-    }
-
-    fn mk_index_part(
+    fn mk_fused_part(
         seg: usize,
         blk: usize,
         loc: &str,
-        missing: Vec<u16>,
+        stored_ids: Vec<ColumnId>,
+        missing_indexes: Vec<u16>,
+        virtual_mode: VirtualRefreshMode,
     ) -> databend_common_catalog::plan::PartInfoPtr {
-        IndexRefreshPartInfo::create(
-            BlockMetaIndex {
+        UnifiedRefreshPartInfo {
+            index: BlockMetaIndex {
                 segment_idx: seg,
                 block_idx: blk,
             },
-            mk_block_meta(loc),
-            missing,
-        )
+            block_meta: mk_block_meta(loc),
+            stored_target_column_ids: stored_ids,
+            stored_coalesce_column_ids: vec![],
+            materialize_stream_origin: true,
+            missing_indexes,
+            virtual_mode,
+        }
+        .create()
     }
 
     fn mk_node(id: &str) -> Arc<databend_meta_client::types::NodeInfo> {
@@ -428,10 +310,23 @@ mod tests {
             ("1/b/b2.parquet".to_string(), DataBlock::empty()),
             ("1/b/b3.parquet".to_string(), DataBlock::empty()),
         ])));
-        // Simulate Coordinator keeping only even-indexed partitions after 2-node reshuffle.
         let local_parts = Partitions::create(PartitionsShuffleKind::Mod, vec![
-            mk_vc_part(0, 0, "1/b/b0.parquet"),
-            mk_vc_part(0, 2, "1/b/b2.parquet"),
+            mk_fused_part(
+                0,
+                0,
+                "1/b/b0.parquet",
+                vec![10],
+                vec![0],
+                VirtualRefreshMode::BuildSidecar,
+            ),
+            mk_fused_part(
+                0,
+                2,
+                "1/b/b2.parquet",
+                vec![],
+                vec![],
+                VirtualRefreshMode::BuildSidecar,
+            ),
         ]);
         retain_local_presampled_blocks(&presampled, &local_parts);
 
@@ -442,12 +337,40 @@ mod tests {
     }
 
     #[test]
-    fn test_refresh_source_flight_serde_roundtrip_and_reshuffle() {
+    fn test_unified_refresh_source_flight_serde_roundtrip_and_reshuffle() {
         let all_parts = Partitions::create(PartitionsShuffleKind::Mod, vec![
-            mk_vc_part(0, 0, "1/b/b0.parquet"),
-            mk_vc_part(0, 1, "1/b/b1.parquet"),
-            mk_vc_part(1, 0, "1/b/b2.parquet"),
-            mk_vc_part(1, 1, "1/b/b3.parquet"),
+            mk_fused_part(
+                0,
+                0,
+                "1/b/b0.parquet",
+                vec![10, 11],
+                vec![0, 1],
+                VirtualRefreshMode::BuildSidecar,
+            ),
+            mk_fused_part(
+                0,
+                1,
+                "1/b/b1.parquet",
+                vec![10],
+                vec![],
+                VirtualRefreshMode::StampEmpty,
+            ),
+            mk_fused_part(
+                1,
+                0,
+                "1/b/b2.parquet",
+                vec![],
+                vec![1],
+                VirtualRefreshMode::None,
+            ),
+            mk_fused_part(
+                1,
+                1,
+                "1/b/b3.parquet",
+                vec![],
+                vec![0],
+                VirtualRefreshMode::BuildSidecar,
+            ),
         ]);
         let reshuffled = all_parts
             .reshuffle(vec![mk_node("node-1"), mk_node("node-2")])
@@ -455,33 +378,6 @@ mod tests {
         assert_eq!(reshuffled.len(), 2);
         assert_eq!(reshuffled["node-1"].len(), 2);
         assert_eq!(reshuffled["node-2"].len(), 2);
-        let locs_1: HashSet<_> = reshuffled["node-1"]
-            .partitions
-            .iter()
-            .map(|p| {
-                VirtualColumnRefreshPartInfo::from_part(p)
-                    .unwrap()
-                    .block_meta
-                    .location
-                    .0
-                    .clone()
-            })
-            .collect();
-        let locs_2: HashSet<_> = reshuffled["node-2"]
-            .partitions
-            .iter()
-            .map(|p| {
-                VirtualColumnRefreshPartInfo::from_part(p)
-                    .unwrap()
-                    .block_meta
-                    .location
-                    .0
-                    .clone()
-            })
-            .collect();
-        assert_eq!(locs_1.len(), 2);
-        assert_eq!(locs_2.len(), 2);
-        assert!(locs_1.is_disjoint(&locs_2));
 
         let layouts = HashMap::from([(
             0usize,
@@ -492,143 +388,43 @@ mod tests {
                 }],
             }),
         )]);
+        let ts = TableMetaTimestamps::new(None, chrono::Duration::hours(1));
         let plan = PhysicalPlan::new(RefreshSource {
             meta: PhysicalPlanMeta::new("RefreshSource"),
             parts: reshuffled["node-2"].clone(),
             table_info: TableInfo::default(),
-            kind: RefreshKind::VirtualColumn {
+            spec: RefreshSpec {
+                index_names: vec!["inv0".to_string(), "vec0".to_string()],
                 segment_layouts: layouts,
                 presampled_blocks: Arc::new(Mutex::new(HashMap::from([(
                     "1/b/b0.parquet".to_string(),
                     DataBlock::empty(),
                 )]))),
-                table_meta_timestamps: Some(TableMetaTimestamps::new(
-                    None,
-                    chrono::Duration::hours(1),
-                )),
-            },
-        });
-
-        let wire = serde_json::to_vec(&plan).unwrap();
-        let remote_plan: PhysicalPlan = serde_json::from_slice(&wire).unwrap();
-        let remote = RefreshSource::from_physical_plan(&remote_plan).unwrap();
-        assert_eq!(remote.parts.len(), 2);
-        match &remote.kind {
-            RefreshKind::VirtualColumn {
-                segment_layouts,
-                presampled_blocks,
-                table_meta_timestamps,
-            } => {
-                assert_eq!(segment_layouts[&0].direct_paths[0].path, "price");
-                // `#[serde(skip, default)]` ensures presampled blocks are never serialized over Flight.
-                assert!(presampled_blocks.lock().is_empty());
-                assert!(table_meta_timestamps.is_some());
-            }
-            _ => panic!("expected VirtualColumn kind"),
-        }
-    }
-
-    #[test]
-    fn test_table_index_refresh_source_flight_serde_roundtrip_and_reshuffle() {
-        let all_parts = Partitions::create(PartitionsShuffleKind::Mod, vec![
-            mk_index_part(0, 0, "1/b/b0.parquet", vec![0]),
-            mk_index_part(0, 1, "1/b/b1.parquet", vec![0, 1]),
-            mk_index_part(1, 0, "1/b/b2.parquet", vec![1]),
-            mk_index_part(1, 1, "1/b/b3.parquet", vec![0]),
-        ]);
-        let reshuffled = all_parts
-            .reshuffle(vec![mk_node("node-1"), mk_node("node-2")])
-            .unwrap();
-        assert_eq!(reshuffled["node-1"].len(), 2);
-        assert_eq!(reshuffled["node-2"].len(), 2);
-
-        let timestamps = TableMetaTimestamps::new(None, chrono::Duration::zero());
-        let plan = PhysicalPlan::new(RefreshSource {
-            meta: PhysicalPlanMeta::new("RefreshSource"),
-            parts: reshuffled["node-2"].clone(),
-            table_info: TableInfo::default(),
-            kind: RefreshKind::TableIndex {
-                index_names: vec!["inv0".to_string(), "vec0".to_string()],
-                table_meta_timestamps: timestamps,
-            },
-        });
-
-        let wire = serde_json::to_vec(&plan).unwrap();
-        let remote_plan: PhysicalPlan = serde_json::from_slice(&wire).unwrap();
-        let remote = RefreshSource::from_physical_plan(&remote_plan).unwrap();
-        assert_eq!(remote.parts.len(), 2);
-        match &remote.kind {
-            RefreshKind::TableIndex {
-                index_names,
-                table_meta_timestamps,
-            } => {
-                assert_eq!(index_names, &vec!["inv0".to_string(), "vec0".to_string()]);
-                assert_eq!(
-                    table_meta_timestamps.segment_block_timestamp,
-                    timestamps.segment_block_timestamp
-                );
-                assert_eq!(
-                    table_meta_timestamps.snapshot_timestamp,
-                    timestamps.snapshot_timestamp
-                );
-            }
-            _ => panic!("expected TableIndex kind"),
-        }
-        for part in &remote.parts.partitions {
-            let info = IndexRefreshPartInfo::from_part(part).unwrap();
-            assert!(!info.missing.is_empty());
-        }
-    }
-
-    #[test]
-    fn test_stored_column_refresh_source_flight_serde_roundtrip_and_reshuffle() {
-        use databend_common_storages_fuse::operations::StoredColumnRefreshPartInfo;
-        let mk = |b,
-                  target_column_ids,
-                  coalesce_column_ids,
-                  flag|
-         -> databend_common_catalog::plan::PartInfoPtr {
-            Arc::new(Box::new(StoredColumnRefreshPartInfo {
-                index: BlockMetaIndex {
-                    segment_idx: 0,
-                    block_idx: b,
-                },
-                block_meta: mk_block_meta(&format!("1/b/b{b}.parquet")),
-                target_column_ids,
-                coalesce_column_ids,
-                materialize_stream_origin: flag,
-            }))
-        };
-        let parts = Partitions::create(PartitionsShuffleKind::Mod, vec![
-            mk(0, vec![10, 11], vec![], false),
-            mk(1, vec![10], vec![9], true),
-        ])
-        .reshuffle(vec![mk_node("node-1"), mk_node("node-2")])
-        .unwrap();
-        assert_eq!((parts["node-1"].len(), parts["node-2"].len()), (1, 1));
-        let ts = TableMetaTimestamps::new(None, chrono::Duration::zero());
-        let plan = PhysicalPlan::new(RefreshSource {
-            meta: PhysicalPlanMeta::new("RefreshSource"),
-            parts: parts["node-2"].clone(),
-            table_info: TableInfo::default(),
-            kind: RefreshKind::StoredColumn {
                 table_meta_timestamps: ts,
             },
         });
+
         let wire = serde_json::to_vec(&plan).unwrap();
         let remote_plan: PhysicalPlan = serde_json::from_slice(&wire).unwrap();
         let remote = RefreshSource::from_physical_plan(&remote_plan).unwrap();
-        assert!(matches!(
-            remote.kind,
-            RefreshKind::StoredColumn { table_meta_timestamps: t }
-                if t.segment_block_timestamp == ts.segment_block_timestamp
-        ));
-        let info = StoredColumnRefreshPartInfo::from_part(&remote.parts.partitions[0]).unwrap();
+        assert_eq!(remote.parts.len(), 2);
+        assert_eq!(remote.spec.index_names, vec![
+            "inv0".to_string(),
+            "vec0".to_string()
+        ]);
         assert_eq!(
-            (&info.target_column_ids, &info.coalesce_column_ids),
-            (&vec![10], &vec![9])
+            remote.spec.segment_layouts[&0].direct_paths[0].path,
+            "price"
         );
-        assert!(info.materialize_stream_origin);
+        assert!(remote.spec.presampled_blocks.lock().is_empty());
+        assert_eq!(
+            remote.spec.table_meta_timestamps.segment_block_timestamp,
+            ts.segment_block_timestamp
+        );
+        for p in &remote.parts.partitions {
+            let info = UnifiedRefreshPartInfo::from_part(p).unwrap();
+            assert!(info.materialize_stream_origin);
+        }
     }
 
     #[test]

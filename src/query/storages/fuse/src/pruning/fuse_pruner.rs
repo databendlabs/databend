@@ -53,6 +53,7 @@ use databend_storages_common_pruner::RangePrunerCreator;
 use databend_storages_common_pruner::TopNPruner;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
+use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use log::info;
@@ -456,6 +457,13 @@ where
     }
 }
 
+pub(crate) struct PrunedSegmentBlocks {
+    pub location: SegmentLocation,
+    pub segment_info: Arc<CompactSegmentInfo>,
+    pub all_block_metas: Arc<Vec<Arc<BlockMeta>>>,
+    pub surviving_blocks: Vec<(BlockMetaIndex, Arc<BlockMeta>)>,
+}
+
 pub struct FusePruner {
     max_concurrency: usize,
     pub table_schema: TableSchemaRef,
@@ -570,6 +578,119 @@ impl FusePruner {
         segment_locs: Vec<SegmentLocation>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         self.pruning(segment_locs, true).await
+    }
+
+    /// Single-pass segment + block pruning for `REFRESH ... WHERE <expr>`:
+    /// reads each candidate `CompactSegmentInfo` at most once under `policy`, skips
+    /// `BlockMeta` decoding on segments rejected by segment-level pruning, and retains
+    /// the loaded `(CompactSegmentInfo, all_block_metas)` alongside surviving blocks.
+    #[async_backtrace::framed]
+    pub(crate) async fn refresh_pruning(
+        &mut self,
+        mut segment_locs: Vec<SegmentLocation>,
+        policy: CachePolicy,
+    ) -> Result<Vec<PrunedSegmentBlocks>> {
+        if segment_locs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let policy = policy.at_most(self.pruning_ctx.ctx.cache_policy());
+        let segment_pruner = SegmentPruner::create(
+            self.pruning_ctx.clone(),
+            self.table_schema.clone(),
+            Default::default(),
+        )?;
+        let block_pruner = Arc::new(BlockPruner::create(self.pruning_ctx.clone())?);
+        let pruning_runtime = self.pruning_ctx.pruning_runtime()?;
+
+        let mut remain = segment_locs.len() % self.max_concurrency;
+        let batch_size = segment_locs.len() / self.max_concurrency;
+        let mut works = Vec::with_capacity(self.max_concurrency.min(segment_locs.len()));
+
+        while !segment_locs.is_empty() {
+            let gap_size = std::cmp::min(1, remain);
+            let cur_batch_size = batch_size + gap_size;
+            remain -= gap_size;
+
+            let mut batch = segment_locs.drain(0..cur_batch_size).collect::<Vec<_>>();
+            works.push(pruning_runtime.spawn({
+                let block_pruner = block_pruner.clone();
+                let segment_pruner = segment_pruner.clone();
+                let pruning_ctx = self.pruning_ctx.clone();
+                let pruning_cost = self.pruning_ctx.pruning_cost.clone();
+
+                async move {
+                    if let Some(internal_column_pruner) = &pruning_ctx.internal_column_pruner {
+                        batch.retain(|segment| {
+                            internal_column_pruner
+                                .should_keep(SEGMENT_NAME_COL_NAME, &segment.location.0)
+                        });
+                    }
+                    let pruned_segments = segment_pruner.pruning_with_policy(batch, policy).await?;
+                    let mut res = Vec::with_capacity(pruned_segments.len());
+                    for (location, info) in pruned_segments {
+                        pruning_ctx.check_aborting()?;
+                        let all_block_metas = ExtractSegmentTransform::extract_block_metas(
+                            &location.location.0,
+                            &info,
+                            policy,
+                            &pruning_cost,
+                        )?;
+                        let projected_virtual_schema = pruning_ctx.project_virtual_segment_schema(
+                            info.summary.virtual_segment_schema.as_ref(),
+                        );
+                        let mut surviving_blocks = block_pruner
+                            .pruning(
+                                location.clone(),
+                                all_block_metas.clone(),
+                                projected_virtual_schema,
+                            )
+                            .await?;
+                        if surviving_blocks.is_empty() {
+                            continue;
+                        }
+                        surviving_blocks.sort_unstable_by_key(|(idx, _)| idx.block_idx);
+                        res.push(PrunedSegmentBlocks {
+                            location,
+                            segment_info: info,
+                            all_block_metas,
+                            surviving_blocks,
+                        });
+                    }
+                    Result::<_>::Ok(res)
+                }
+            }));
+        }
+
+        let workers = Runtime::try_join_all(works).await?;
+        let mut segments = Vec::new();
+        for worker in workers {
+            segments.extend(worker?);
+        }
+
+        if self
+            .push_down
+            .as_ref()
+            .is_some_and(|p| p.limit.is_some() || p.vector_index.is_some())
+            && !segments.is_empty()
+        {
+            let metas: Vec<(BlockMetaIndex, Arc<BlockMeta>)> = segments
+                .iter()
+                .flat_map(|s| s.surviving_blocks.iter().cloned())
+                .collect();
+            let metas = self.topn_pruning(metas)?;
+            let metas = self.vector_pruning(metas).await?;
+            let keep: HashSet<(usize, usize)> = metas
+                .into_iter()
+                .map(|(idx, _)| (idx.segment_idx, idx.block_idx))
+                .collect();
+            for seg in &mut segments {
+                seg.surviving_blocks
+                    .retain(|(idx, _)| keep.contains(&(idx.segment_idx, idx.block_idx)));
+            }
+            segments.retain(|seg| !seg.surviving_blocks.is_empty());
+        }
+
+        Ok(segments)
     }
 
     // Pruning chain:

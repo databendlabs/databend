@@ -16,8 +16,12 @@ use std::collections::HashMap;
 
 use databend_common_exception::ErrorCode;
 use databend_common_expression::DataBlock;
+use databend_common_expression::ScalarRef;
 use databend_common_meta_api::TableApi;
+use databend_common_meta_app::principal::AuthInfo;
 use databend_common_meta_app::principal::GrantObject;
+use databend_common_meta_app::principal::UserInfo;
+use databend_common_meta_app::principal::UserPrivilegeType;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_COUNT;
 use databend_common_meta_app::schema::OPT_KEY_MATERIALIZED_VIEW_INVALID_REASON;
 use databend_common_meta_app::schema::RenameTableReq;
@@ -295,5 +299,176 @@ async fn test_materialized_view_count_of_source() -> anyhow::Result<()> {
         .execute_command("DROP MATERIALIZED VIEW mv_count.mv")
         .await?;
     assert_eq!(source_mv_count(&fixture, source_id).await?, Some(0));
+    Ok(())
+}
+
+fn decode_refresh_outcomes(blocks: &[DataBlock]) -> Vec<(String, String, Option<String>)> {
+    let mut out = Vec::new();
+    for block in blocks {
+        for r in 0..block.num_rows() {
+            let get_str = |c: usize| {
+                let val = block.get_by_offset(c).value();
+                match unsafe { val.index_unchecked(r) } {
+                    ScalarRef::String(s) => s.to_string(),
+                    other => panic!("expected String at col {c}, got {other:?}"),
+                }
+            };
+            let err_val = block.get_by_offset(9).value();
+            let err = match unsafe { err_val.index_unchecked(r) } {
+                ScalarRef::Null => None,
+                ScalarRef::String(s) => Some(s.to_string()),
+                other => panic!("expected Nullable(String) at col 9, got {other:?}"),
+            };
+            out.push((get_str(1), get_str(7), err));
+        }
+    }
+    out
+}
+
+async fn count_mv_snapshots(fixture: &TestFixture, db: &str, mv: &str) -> anyhow::Result<u64> {
+    let blocks = fixture
+        .execute_query(&format!(
+            "SELECT count(*) FROM fuse_snapshot('{db}', '{mv}')"
+        ))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let val = blocks[0].columns()[0].index(0).unwrap();
+    Ok(val.to_string().parse::<u64>()?)
+}
+
+/// Database-scoped refreshes (`REFRESH DATABASE`) must check `SELECT`
+/// privileges on every MV source table before executing incremental/full MV refresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_batch_refresh_database_enforces_cross_db_mv_source_select() -> anyhow::Result<()> {
+    let meta = LocalMetaService::new_testing::<DatabendRuntime>("mv-batch-refresh-rbac").await?;
+    let mut setup = EESetup::new();
+    setup.config_mut().meta.endpoints = meta.get_cached_endpoints().await?;
+    let fixture = TestFixture::setup_with_custom(setup).await?;
+
+    let session = fixture.default_session();
+    let mut admin = session.get_current_user()?;
+    admin.grants.grant_role("account_admin".to_string());
+    session.set_authed_user(admin.clone(), None).await?;
+    session.set_current_role_checked("account_admin").await?;
+
+    for sql in [
+        "CREATE DATABASE mv_rbac_src",
+        "CREATE DATABASE mv_rbac_dst",
+        "CREATE TABLE mv_rbac_src.source(id INT) CHANGE_TRACKING = true",
+        "INSERT INTO mv_rbac_src.source VALUES (1)",
+        "CREATE MATERIALIZED VIEW mv_rbac_dst.mv AS SELECT id FROM mv_rbac_src.source",
+        "INSERT INTO mv_rbac_src.source VALUES (2)",
+    ] {
+        fixture.execute_command(sql).await?;
+    }
+    assert_eq!(count_mv_snapshots(&fixture, "mv_rbac_dst", "mv").await?, 0);
+
+    let ctx = fixture.new_query_ctx().await?;
+    let tenant = ctx.get_tenant();
+    let catalog = ctx.get_default_catalog()?;
+    let src_db_id = catalog
+        .get_database(&tenant, "mv_rbac_src")
+        .await?
+        .get_db_info()
+        .database_id
+        .db_id;
+    let src_table_id = catalog
+        .get_table(&tenant, "mv_rbac_src", "source")
+        .await?
+        .get_id();
+    let dst_db_id = catalog
+        .get_database(&tenant, "mv_rbac_dst")
+        .await?
+        .get_db_info()
+        .database_id
+        .db_id;
+    let mv_id = catalog
+        .get_table(&tenant, "mv_rbac_dst", "mv")
+        .await?
+        .get_id();
+
+    // Switch to a restricted user with ALTER + SELECT on `mv_rbac_dst` and `mv`,
+    // but NO SELECT on `mv_rbac_src.source`.
+    session.set_current_role_checked("public").await?;
+    session.set_secondary_roles_checked(Some(vec![])).await?;
+    let mut dst_alter = UserInfo::new("mv_dst_alter", "%", AuthInfo::None);
+    let dst_db_grant = GrantObject::DatabaseById("default".into(), dst_db_id);
+    for priv_type in [
+        UserPrivilegeType::Usage,
+        UserPrivilegeType::Alter,
+        UserPrivilegeType::Select,
+    ] {
+        dst_alter
+            .grants
+            .grant_privileges(&dst_db_grant, priv_type.into());
+    }
+    let mv_grant = GrantObject::TableById("default".into(), dst_db_id, mv_id);
+    for priv_type in [UserPrivilegeType::Select, UserPrivilegeType::Alter] {
+        dst_alter
+            .grants
+            .grant_privileges(&mv_grant, priv_type.into());
+    }
+    session.set_authed_user(dst_alter.clone(), None).await?;
+
+    // Direct object refresh fails upfront with PERMISSION_DENIED.
+    let direct_err = fixture
+        .execute_command("REFRESH mv_rbac_dst.mv")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        direct_err.code(),
+        ErrorCode::PERMISSION_DENIED,
+        "{direct_err}"
+    );
+
+    // Batch refreshes isolate `mv` as FAILED with Permission denied without refreshing it.
+    let blocks = fixture
+        .execute_query("REFRESH DATABASE mv_rbac_dst")
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let outcomes = decode_refresh_outcomes(&blocks);
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0].0, "mv");
+    assert_eq!(outcomes[0].1, "FAILED");
+    let msg = outcomes[0].2.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("Permission denied"),
+        "expected Permission denied, got: {msg}"
+    );
+
+    // Verify `mv_rbac_dst.mv` did not advance while unauthorized.
+    session.set_authed_user(admin.clone(), None).await?;
+    session.set_current_role_checked("account_admin").await?;
+    assert_eq!(count_mv_snapshots(&fixture, "mv_rbac_dst", "mv").await?, 0);
+
+    // Grant SELECT on `mv_rbac_src.source` and re-run batch refresh: `mv` now converges!
+    let src_db_grant = GrantObject::DatabaseById("default".into(), src_db_id);
+    dst_alter
+        .grants
+        .grant_privileges(&src_db_grant, UserPrivilegeType::Usage.into());
+    let src_tbl_grant = GrantObject::TableById("default".into(), src_db_id, src_table_id);
+    dst_alter
+        .grants
+        .grant_privileges(&src_tbl_grant, UserPrivilegeType::Select.into());
+    session.set_current_role_checked("public").await?;
+    session.set_secondary_roles_checked(Some(vec![])).await?;
+    session.set_authed_user(dst_alter, None).await?;
+
+    let blocks_ok = fixture
+        .execute_query("REFRESH DATABASE mv_rbac_dst")
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let outcomes_ok = decode_refresh_outcomes(&blocks_ok);
+    assert_eq!(outcomes_ok.len(), 1);
+    assert_eq!(outcomes_ok[0].0, "mv");
+    assert_eq!(outcomes_ok[0].1, "REFRESHED");
+    assert!(outcomes_ok[0].2.is_none());
+
+    session.set_authed_user(admin, None).await?;
+    session.set_current_role_checked("account_admin").await?;
+    assert_eq!(count_mv_snapshots(&fixture, "mv_rbac_dst", "mv").await?, 1);
     Ok(())
 }

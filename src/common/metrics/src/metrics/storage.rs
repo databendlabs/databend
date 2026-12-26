@@ -378,6 +378,26 @@ static BLOCK_VIRTUAL_COLUMN_WRITE_MILLISECONDS: LazyLock<Histogram> = LazyLock::
     register_histogram_in_milliseconds("fuse_block_virtual_column_write_milliseconds")
 });
 
+// Unified refresh maintenance metrics.
+static REFRESH_ACTIVE_JOBS: LazyLock<Gauge> =
+    LazyLock::new(|| register_gauge("fuse_refresh_active_jobs"));
+static REFRESH_DIRTY_OBJECTS: LazyLock<Gauge> =
+    LazyLock::new(|| register_gauge("fuse_refresh_dirty_objects"));
+static REFRESH_FAST_SKIPPED_OBJECTS_TOTAL: LazyLock<Counter> =
+    LazyLock::new(|| register_counter("fuse_refresh_fast_skipped_objects"));
+static REFRESH_BLOCKS_TOTAL: LazyLock<FamilyCounter<VecLabels>> =
+    LazyLock::new(|| register_counter_family("fuse_refresh_blocks"));
+static REFRESH_READ_BYTES_TOTAL: LazyLock<Counter> =
+    LazyLock::new(|| register_counter("fuse_refresh_read_bytes"));
+static REFRESH_WRITE_BYTES_TOTAL: LazyLock<FamilyCounter<VecLabels>> =
+    LazyLock::new(|| register_counter_family("fuse_refresh_write_bytes"));
+static REFRESH_OCC_REBASED_SEGMENTS_TOTAL: LazyLock<Counter> =
+    LazyLock::new(|| register_counter("fuse_refresh_occ_rebased_segments"));
+static REFRESH_ERRORS_TOTAL: LazyLock<Counter> =
+    LazyLock::new(|| register_counter("fuse_refresh_errors"));
+static REFRESH_QUANTUM_DURATION_MS: LazyLock<Histogram> =
+    LazyLock::new(|| register_histogram_in_milliseconds("fuse_refresh_quantum_duration_ms"));
+
 /// Common metrics.
 pub fn metrics_inc_omit_filter_rowgroups(c: u64) {
     OMIT_FILTER_ROWGROUPS.inc_by(c);
@@ -1027,4 +1047,55 @@ pub fn metrics_inc_block_virtual_column_write_bytes(c: u64) {
 
 pub fn metrics_inc_block_virtual_column_write_milliseconds(c: u64) {
     BLOCK_VIRTUAL_COLUMN_WRITE_MILLISECONDS.observe(c as f64);
+}
+
+/// Unified refresh maintenance metrics.
+pub fn metrics_inc_refresh_active_jobs() {
+    REFRESH_ACTIVE_JOBS.inc();
+}
+
+pub fn metrics_dec_refresh_active_jobs() {
+    REFRESH_ACTIVE_JOBS.dec();
+}
+
+pub fn metrics_add_refresh_dirty_objects(delta: i64) {
+    if delta >= 0 {
+        REFRESH_DIRTY_OBJECTS.inc_by(delta);
+    } else {
+        REFRESH_DIRTY_OBJECTS.dec_by(-delta);
+    }
+}
+
+pub fn metrics_inc_refresh_fast_skipped_objects(c: u64) {
+    REFRESH_FAST_SKIPPED_OBJECTS_TOTAL.inc_by(c);
+}
+
+pub fn metrics_inc_refresh_blocks(component: &'static str, c: u64) {
+    if c > 0 {
+        let labels = &vec![("component", component.to_string())];
+        REFRESH_BLOCKS_TOTAL.get_or_create(labels).inc_by(c);
+    }
+}
+
+pub fn metrics_inc_refresh_read_bytes(c: u64) {
+    REFRESH_READ_BYTES_TOTAL.inc_by(c);
+}
+
+pub fn metrics_inc_refresh_write_bytes(component: &'static str, c: u64) {
+    if c > 0 {
+        let labels = &vec![("component", component.to_string())];
+        REFRESH_WRITE_BYTES_TOTAL.get_or_create(labels).inc_by(c);
+    }
+}
+
+pub fn metrics_inc_refresh_occ_rebased_segments(c: u64) {
+    REFRESH_OCC_REBASED_SEGMENTS_TOTAL.inc_by(c);
+}
+
+pub fn metrics_inc_refresh_errors(c: u64) {
+    REFRESH_ERRORS_TOTAL.inc_by(c);
+}
+
+pub fn metrics_observe_refresh_quantum_duration_ms(ms: u64) {
+    REFRESH_QUANTUM_DURATION_MS.observe(ms as f64);
 }

@@ -194,7 +194,10 @@ impl PendingSegmentBlock {
             .collect::<HashSet<_>>();
         let bm = Arc::make_mut(&mut self.block_meta);
         bm.append_rewritten_column_group(group, col_stats)?;
-        if bm.invalidate_virtual_metadata_if_variant_rewritten(schema, &rewritten) {
+        let keep_fresh_virtual_draft = matches!(self.virtual_input, VirtualBlockInput::Draft(_));
+        if bm.invalidate_virtual_metadata_if_variant_rewritten(schema, &rewritten)
+            && !keep_fresh_virtual_draft
+        {
             self.virtual_input = VirtualBlockInput::None;
         }
 
@@ -1389,6 +1392,68 @@ mod tests {
         assert!(matches!(
             s1_idx_refresh.virtual_input,
             VirtualBlockInput::Existing { schema: Some(_) }
+        ));
+
+        // 6. Single-pass fused refresh (`StoredColumn(VARIANT) + VirtualColumn`):
+        //    `append_rewritten_column_group` on a VARIANT column must keep a newly built
+        //    `VirtualBlockInput::Draft(_)` while invalidating stale `VirtualBlockInput::Existing`.
+        use databend_common_expression::TableDataType;
+        use databend_common_expression::TableField;
+        use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
+        use databend_storages_common_table_meta::meta::ColumnMeta;
+        use databend_storages_common_table_meta::meta::SingleColumnMeta;
+
+        let schema = TableSchema::new(vec![
+            TableField::new("id", TableDataType::String),
+            TableField::new("v_stored", TableDataType::Variant),
+        ]);
+        let id_col = schema.fields()[0].column_id();
+        let var_col = schema.fields()[1].column_id();
+        let mk_col_meta = || ColumnMeta::Parquet(SingleColumnMeta::new(4, 64, 10));
+        let mut legacy_bm = (*dummy_block_meta(None)).clone();
+        legacy_bm.col_metas.insert(id_col, mk_col_meta());
+        let mk_var_cg = || RewrittenColumnGroup {
+            group: ColumnGroupFileMeta {
+                location: ("1/_cg/cg1.parquet".to_string(), 0),
+                file_size: 128,
+                leaf_column_metas: HashMap::from([(var_col, mk_col_meta())]),
+                bloom: None,
+                compression: Compression::Lz4,
+            },
+            col_stats: HashMap::new(),
+            column_hlls: None,
+        };
+
+        let mut existing_vc_block = PendingSegmentBlock {
+            block_meta: Arc::new(legacy_bm.clone()),
+            hll: None,
+            top_n: None,
+            virtual_input: VirtualBlockInput::Existing {
+                schema: old_vschema.clone(),
+            },
+            merge_existing_hll: false,
+        };
+        existing_vc_block
+            .append_rewritten_column_group(mk_var_cg(), &schema)
+            .unwrap();
+        assert!(matches!(
+            existing_vc_block.virtual_input,
+            VirtualBlockInput::None
+        ));
+
+        let mut fused_vc_block = PendingSegmentBlock {
+            block_meta: Arc::new(legacy_bm),
+            hll: None,
+            top_n: None,
+            virtual_input: VirtualBlockInput::Draft(DraftVirtualBlockMeta::empty_paths()),
+            merge_existing_hll: false,
+        };
+        fused_vc_block
+            .append_rewritten_column_group(mk_var_cg(), &schema)
+            .unwrap();
+        assert!(matches!(
+            fused_vc_block.virtual_input,
+            VirtualBlockInput::Draft(_)
         ));
     }
 }

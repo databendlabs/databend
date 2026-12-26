@@ -151,10 +151,8 @@ use crate::plans::RefreshDatabaseCachePlan;
 use crate::plans::RefreshDynamicTablePlan;
 use crate::plans::RefreshLineagePlan;
 use crate::plans::RefreshMaterializedViewPlan;
-use crate::plans::RefreshStoredColumnPlan;
+use crate::plans::RefreshPlan;
 use crate::plans::RefreshTableCachePlan;
-use crate::plans::RefreshTableIndexPlan;
-use crate::plans::RefreshVirtualColumnPlan;
 use crate::plans::RemoveStagePlan;
 use crate::plans::RenameDatabasePlan;
 use crate::plans::RenameTableColumnPlan;
@@ -386,14 +384,12 @@ pub enum Plan {
     // Indexes
     CreateTableIndex(Box<CreateTableIndexPlan>),
     DropTableIndex(Box<DropTableIndexPlan>),
-    RefreshTableIndex(Box<RefreshTableIndexPlan>),
 
     // Virtual Columns
-    RefreshVirtualColumn(Box<RefreshVirtualColumnPlan>),
     VacuumVirtualColumn(Box<VacuumVirtualColumnPlan>),
 
-    // Stored Columns
-    RefreshStoredColumn(Box<RefreshStoredColumnPlan>),
+    // Unified Refresh
+    Refresh(Box<RefreshPlan>),
 
     // Account
     AlterUser(Box<AlterUserPlan>),
@@ -627,10 +623,8 @@ impl Plan {
             Plan::CopyIntoLocation(plan) => plan.schema(),
             Plan::CreateTask(plan) => plan.schema(),
             Plan::DescribeTask(plan) => plan.schema(),
-            Plan::RefreshVirtualColumn(plan) => plan.schema(),
             Plan::VacuumVirtualColumn(plan) => plan.schema(),
-            Plan::RefreshStoredColumn(plan) => plan.schema(),
-            Plan::RefreshTableIndex(plan) => plan.schema(),
+            Plan::Refresh(plan) => plan.schema(),
             Plan::ShowTasks(plan) => plan.schema(),
             Plan::ExecuteTask(plan) => plan.schema(),
             Plan::DescRowAccessPolicy(plan) => plan.schema(),

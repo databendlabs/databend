@@ -186,14 +186,12 @@ impl Plan {
             // Indexes
             Plan::CreateTableIndex(_) => Ok("CreateTableIndex".to_string()),
             Plan::DropTableIndex(_) => Ok("DropTableIndex".to_string()),
-            Plan::RefreshTableIndex(_) => Ok("RefreshTableIndex".to_string()),
 
             // Virtual Columns
-            Plan::RefreshVirtualColumn(_) => Ok("RefreshVirtualColumn".to_string()),
             Plan::VacuumVirtualColumn(_) => Ok("VacuumVirtualColumn".to_string()),
 
-            // Stored Columns
-            Plan::RefreshStoredColumn(_) => Ok("RefreshStoredColumn".to_string()),
+            // Unified Refresh
+            Plan::Refresh(_) => Ok("Refresh".to_string()),
 
             // Insert
             Plan::Insert(_) => Ok("Insert".to_string()),

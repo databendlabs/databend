@@ -629,3 +629,59 @@ impl WalkMut for RefreshStoredColumnStmt {
         Ok(VisitControl::Continue)
     }
 }
+
+impl Walk for RefreshStmt {
+    fn walk<V: Visitor + ?Sized>(
+        &self,
+        visitor: &mut V,
+    ) -> Result<VisitControl<V::Break>, V::Error> {
+        match &self.target {
+            RefreshTarget::All => {}
+            RefreshTarget::Database { catalog, database } => {
+                if let Some(c) = catalog {
+                    try_walk!(c.walk(visitor));
+                }
+                try_walk!(database.walk(visitor));
+            }
+            RefreshTarget::Object {
+                catalog,
+                database,
+                name,
+            } => {
+                try_walk!((catalog, database, name).walk(visitor));
+            }
+        }
+        if let Some(sel) = &self.selection {
+            try_walk!(sel.walk(visitor));
+        }
+        Ok(VisitControl::Continue)
+    }
+}
+
+impl WalkMut for RefreshStmt {
+    fn walk_mut<V: VisitorMut + ?Sized>(
+        &mut self,
+        visitor: &mut V,
+    ) -> Result<VisitControl<V::Break>, V::Error> {
+        match &mut self.target {
+            RefreshTarget::All => {}
+            RefreshTarget::Database { catalog, database } => {
+                if let Some(c) = catalog {
+                    try_walk!(c.walk_mut(visitor));
+                }
+                try_walk!(database.walk_mut(visitor));
+            }
+            RefreshTarget::Object {
+                catalog,
+                database,
+                name,
+            } => {
+                try_walk!((catalog, database, name).walk_mut(visitor));
+            }
+        }
+        if let Some(sel) = &mut self.selection {
+            try_walk!(sel.walk_mut(visitor));
+        }
+        Ok(VisitControl::Continue)
+    }
+}

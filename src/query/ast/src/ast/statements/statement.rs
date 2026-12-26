@@ -260,6 +260,9 @@ pub enum Statement {
     // StoredColumns
     RefreshStoredColumn(RefreshStoredColumnStmt),
 
+    // Unified Refresh
+    Refresh(RefreshStmt),
+
     // User
     ShowUsers {
         show_options: Option<ShowOptions>,
@@ -856,6 +859,7 @@ impl Statement {
             | Statement::RefreshTableIndex(..)
             | Statement::RefreshVirtualColumn(..)
             | Statement::RefreshStoredColumn(..)
+            | Statement::Refresh(..)
             | Statement::ShowVirtualColumns(..)
             | Statement::ShowUsers { .. }
             | Statement::DescribeUser { .. }
@@ -1256,6 +1260,7 @@ impl Display for Statement {
             Statement::RefreshTableIndex(stmt) => write!(f, "{stmt}")?,
             Statement::RefreshVirtualColumn(stmt) => write!(f, "{stmt}")?,
             Statement::RefreshStoredColumn(stmt) => write!(f, "{stmt}")?,
+            Statement::Refresh(stmt) => write!(f, "{stmt}")?,
             Statement::ShowVirtualColumns(stmt) => write!(f, "{stmt}")?,
             Statement::ShowUsers { show_options } => {
                 write!(f, "SHOW USERS")?;

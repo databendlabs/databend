@@ -573,6 +573,15 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 // therefore, we can safely proceed.
 
                 if self.snapshot_gen.is_noop_against(&previous) {
+                    if let Some(generator) = self
+                        .snapshot_gen
+                        .as_any()
+                        .downcast_ref::<MutationGenerator>()
+                    {
+                        generator.record_refresh_outcome(
+                            crate::operations::common::RefreshCommitOutcome::SupersededNoop,
+                        );
+                    }
                     info!(
                         event = "commit.refresh_noop",
                         table_id = table_info.ident.table_id,
@@ -725,6 +734,15 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 // Reset the flag so subsequent mutations (or retries) re-evaluate their own no-op status.
                 self.pending_noop_commit = false;
                 if skip_commit {
+                    if let Some(generator) = self
+                        .snapshot_gen
+                        .as_any()
+                        .downcast_ref::<MutationGenerator>()
+                    {
+                        generator.record_refresh_outcome(
+                            crate::operations::common::RefreshCommitOutcome::InPlaceNoSnapshot,
+                        );
+                    }
                     // The target table is unchanged, but consumed streams must still advance.
                     // Otherwise the stream keeps pointing at an old snapshot, which may later be
                     // purged and make the stream unreadable.
@@ -853,6 +871,12 @@ where F: SnapshotGenerator + Send + Sync + 'static
                     None
                 };
 
+                let pending_refresh_receipt = self
+                    .snapshot_gen
+                    .as_any()
+                    .downcast_ref::<MutationGenerator>()
+                    .and_then(|generator| generator.prepare_committed_refresh(&snapshot));
+
                 let commit_result = async {
                     if self.acquire_commit_lock {
                         self.table = self.table.refresh(self.ctx.as_ref()).await?;
@@ -895,6 +919,12 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 let (_, deleted_rows) = logical_delta;
                 match commit_result {
                     Ok(_) => {
+                        if let Some((receipt, committed)) = pending_refresh_receipt {
+                            *receipt.lock() =
+                                Some(crate::operations::common::RefreshCommitOutcome::Committed(
+                                    committed,
+                                ));
+                        }
                         // The deletion is committed even if post-commit cleanup fails.
                         if let Some(ttl) = &self.expected_ttl
                             && deleted_rows > 0
