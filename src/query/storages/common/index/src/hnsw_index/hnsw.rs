@@ -142,7 +142,7 @@ pub struct HNSWIndex {
 }
 
 /// Maximum fraction of non-NULL rows that may pass the filter for ACORN to run.
-/// Above this threshold, the recall gain rarely justifies the extra graph traversal.
+/// Above it, sweeping crosses the rejected points at less cost.
 pub const ACORN_MAX_SELECTIVITY: f64 = 0.4;
 
 /// Fewest candidates the HNSW search keeps without `vector_search_ef`: a small
@@ -156,10 +156,10 @@ pub fn default_search_ef(limit: usize) -> usize {
     limit.saturating_mul(2).max(MIN_DEFAULT_SEARCH_EF)
 }
 
-/// The graph search algorithm for a filter that passes `passing` of the `points`
-/// of the graph: ACORN when it passes at most `max_selectivity` of them, as the
-/// links of the points it rejects are then needed to reach the points it passes.
-/// NULL rows are not points: not linked in the graph, they make no hole.
+/// The graph search for a filter that passes `passing` of the `points` of the
+/// graph: ACORN when it passes at most `max_selectivity` of them, sweeping when it
+/// passes more, the plain search when it passes all. NULL rows are not points:
+/// they are not linked in the graph.
 pub fn filtered_graph_algorithm(
     passing: usize,
     points: usize,
@@ -172,6 +172,8 @@ pub fn filtered_graph_algorithm(
     };
     if selectivity <= max_selectivity {
         SearchAlgorithm::Acorn
+    } else if passing < points {
+        SearchAlgorithm::Sweeping
     } else {
         SearchAlgorithm::Hnsw
     }
@@ -244,13 +246,10 @@ impl HNSWIndex {
     /// found at the distance of the farthest of them: another sort key, such as
     /// `id` in `ORDER BY d, id`, may choose any tied row.
     ///
-    /// With `filter`, one bit per row of the block, only its rows are found: the
-    /// search neither scores nor returns the others. A filter that passes few
-    /// rows leaves the graph with holes, so the search then explores the links
-    /// of the rejected rows too (ACORN, when the filter passes at most
-    /// [`ACORN_MAX_SELECTIVITY`] of the non-NULL rows, see `filtered_graph_algorithm`);
-    /// callers score blocks with very few passing rows with `generate_scores`
-    /// instead. NULL rows are never found, even if `filter` passes them.
+    /// With `filter`, one bit per row of the block, only its rows are returned:
+    /// see `filtered_graph_algorithm` for the graph search it takes. Callers score
+    /// blocks with very few passing rows with `generate_scores` instead. NULL rows
+    /// are never found, even if `filter` passes them.
     pub fn search_with_ef(
         &self,
         limit: usize,
@@ -260,8 +259,8 @@ impl HNSWIndex {
         filter: Option<&Bitmap>,
     ) -> Result<Vec<ScoredPointOffset>> {
         let rows = self.valid_rows(filter);
-        // Only a row filter takes ACORN: NULL rows are not linked in the graph, so
-        // leaving them out makes no hole to cross.
+        // Only a row filter crosses rejected points: NULL rows are not linked in
+        // the graph, so leaving them out makes no hole to cross.
         let algorithm = match (filter, rows.as_deref()) {
             (Some(_), Some(rows)) => {
                 let nulls = self.validity.as_ref().map_or(0, Bitmap::null_count);
@@ -318,9 +317,11 @@ impl HNSWIndex {
     }
 
     /// [`Self::search_with_ef`] with the given search algorithm, on `rows` from
-    /// `valid_rows`, which pass no NULL row. The search scores and returns rows
-    /// of `rows` only, and starts from its first rows when no entry point of the
-    /// graph passes it: a NULL row there would be scored by its placeholder vector.
+    /// `valid_rows`, which pass no NULL row. The search returns rows of `rows` only;
+    /// sweeping also scores rejected rows, which NULL rows never are: they are not
+    /// in the graph. The other searches start from the first rows of `rows` when no
+    /// entry point of the graph passes it, as a NULL row there would be scored by
+    /// its placeholder vector.
     fn search_valid_rows(
         &self,
         limit: usize,
@@ -775,9 +776,9 @@ mod tests {
 
         // Rows 5, 7, 9, ... pass: odd rows from 5. On a line, the graph links a row
         // mostly to its adjacent rows, which the filter rejects: the plain filtered
-        // search cannot leave its entry point, while ACORN crosses one rejected row
-        // to the next passing one. 14 of 32 rows pass, above `ACORN_MAX_SELECTIVITY`,
-        // so `search_with_ef` would take the plain search: the algorithm is given.
+        // search cannot leave its entry point, while ACORN and sweeping cross the
+        // rejected rows. 14 of 32 rows pass, so `search_with_ef` would sweep: the
+        // algorithm is given.
         let filter: Bitmap = (0..vectors.len()).map(|i| i % 2 == 1 && i >= 5).collect();
         let search = |algorithm| {
             index.search_with_algorithm(
@@ -789,11 +790,13 @@ mod tests {
                 algorithm,
             )
         };
-        let found = search(SearchAlgorithm::Acorn)?;
-        let mut ids: Vec<_> = found.iter().map(|point| point.idx).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, [5, 7, 9]);
-        assert!(found.iter().all(|point| filter.get_bit(point.idx as usize)));
+        for algorithm in [SearchAlgorithm::Acorn, SearchAlgorithm::Sweeping] {
+            let found = search(algorithm)?;
+            let mut ids: Vec<_> = found.iter().map(|point| point.idx).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, [5, 7, 9], "{algorithm:?}");
+            assert!(found.iter().all(|point| filter.get_bit(point.idx as usize)));
+        }
         // The plain search returns rows of the filter only, if not the nearest.
         let plain = search(SearchAlgorithm::Hnsw)?;
         assert!(!plain.is_empty());
@@ -862,7 +865,11 @@ mod tests {
         // Only NULL rows pass: no entry point passes, so the search would start
         // from them, and nothing is found.
         let nulls: Bitmap = (0..rows).map(is_null).collect();
-        for algorithm in [SearchAlgorithm::Hnsw, SearchAlgorithm::Acorn] {
+        for algorithm in [
+            SearchAlgorithm::Hnsw,
+            SearchAlgorithm::Acorn,
+            SearchAlgorithm::Sweeping,
+        ] {
             assert!(search(&nulls, algorithm)?.is_empty(), "{algorithm:?}");
         }
         assert!(
@@ -873,7 +880,11 @@ mod tests {
 
         // NULL rows and a few valid rows pass: only the valid ones are found.
         let mixed: Bitmap = (0..rows).map(|row| is_null(row) || row >= 28).collect();
-        for algorithm in [SearchAlgorithm::Hnsw, SearchAlgorithm::Acorn] {
+        for algorithm in [
+            SearchAlgorithm::Hnsw,
+            SearchAlgorithm::Acorn,
+            SearchAlgorithm::Sweeping,
+        ] {
             let found = search(&mixed, algorithm)?;
             assert!(!found.is_empty(), "{algorithm:?}");
             assert!(
@@ -1070,7 +1081,7 @@ mod tests {
         let dense: Bitmap = (0..num_points).map(|i| i % 2 == 0).collect();
         assert_eq!(
             filtered_graph_algorithm(dense.true_count(), num_points, ACORN_MAX_SELECTIVITY),
-            SearchAlgorithm::Hnsw
+            SearchAlgorithm::Sweeping
         );
         assert_eq!(
             filtered_graph_algorithm(dense.true_count(), num_points, 0.5),
@@ -1126,6 +1137,137 @@ mod tests {
             "acorn recall {acorn} <= plain filtered recall {plain}"
         );
         assert_eq!(chosen, acorn, "search_with_ef did not pick ACORN");
+        Ok(())
+    }
+
+    /// A filter that passes half the rows: the plain filtered search gets stuck,
+    /// sweeping finds at least as many of the nearest passing rows, and
+    /// `search_with_ef` picks it.
+    #[test]
+    fn test_sweeping_search_recall_with_dense_filter() -> Result<()> {
+        use rand::Rng as _;
+        use rand::SeedableRng as _;
+        use rand::rngs::StdRng;
+
+        let (dim, num_points, num_queries, limit, ef) = (16, 4000, 50, 10, 16);
+        let mut rng = StdRng::seed_from_u64(13);
+        let mut vector = || -> Vec<f32> { (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect() };
+        let queries: Vec<Vec<f32>> = (0..num_queries).map(|_| vector()).collect();
+        let rows: Vec<Vec<f32>> = (0..num_points).map(|_| vector()).collect();
+        let values: Vec<F32> = rows.iter().flatten().map(|&v| F32::from(v)).collect();
+        let column = Column::Vector(VectorColumn::Float32((values.into(), dim)));
+        let (_, entries) = HNSWIndex::build(8, 64, 0, column, DistanceType::L2)?;
+        let columns: Vec<_> = entries.iter().map(|entry| entry.to_column()).collect();
+        let components: Vec<_> = columns
+            .iter()
+            .map(|column| column.as_binary().unwrap().index(0).unwrap())
+            .collect();
+        let index = HNSWIndex::open(DistanceType::L2, dim, num_points, &components, None)?;
+
+        let filter: Bitmap = (0..num_points).map(|i| i % 2 == 0).collect();
+        let l2 =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
+        let recall = |algorithm: Option<SearchAlgorithm>, ef: usize| -> Result<f64> {
+            let mut hits = 0;
+            for query in &queries {
+                let mut exact: Vec<usize> = (0..num_points).filter(|i| i % 2 == 0).collect();
+                exact.sort_by(|&a, &b| l2(query, &rows[a]).total_cmp(&l2(query, &rows[b])));
+                let found = match algorithm {
+                    Some(algorithm) => index.search_with_algorithm(
+                        limit,
+                        Some(ef),
+                        query,
+                        false,
+                        Some(&filter),
+                        algorithm,
+                    )?,
+                    None => index.search_with_ef(limit, Some(ef), query, false, Some(&filter))?,
+                };
+                assert!(found.iter().all(|point| filter.get_bit(point.idx as usize)));
+                hits += found
+                    .iter()
+                    .filter(|point| exact[..limit].contains(&(point.idx as usize)))
+                    .count();
+            }
+            Ok(hits as f64 / (num_queries * limit) as f64)
+        };
+        let sweeping = recall(Some(SearchAlgorithm::Sweeping), ef)?;
+        let plain = recall(Some(SearchAlgorithm::Hnsw), ef)?;
+        // An absolute floor too: a regression could still tie the plain search.
+        assert!(sweeping >= 0.9, "sweeping recall {sweeping} < 0.9");
+        assert!(
+            sweeping >= plain,
+            "sweeping recall {sweeping} < plain filtered recall {plain}"
+        );
+        let chosen = recall(None, ef)?;
+        assert_eq!(chosen, sweeping, "search_with_ef did not sweep");
+        Ok(())
+    }
+
+    /// A filter that rejects the rows nearest the query and passes the other 60%, so
+    /// sweeping crosses a region of rejected rows, and may stop at its budget, which
+    /// the plain filtered search then completes: it finds only rows that pass, and at
+    /// least what the plain search finds.
+    #[test]
+    fn test_sweeping_with_a_filter_correlated_to_the_query() -> Result<()> {
+        use rand::Rng as _;
+        use rand::SeedableRng as _;
+        use rand::rngs::StdRng;
+
+        let (dim, num_points, num_queries, limit, ef) = (16, 4000, 20, 10, 16);
+        let mut rng = StdRng::seed_from_u64(17);
+        let mut vector = || -> Vec<f32> { (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect() };
+        let queries: Vec<Vec<f32>> = (0..num_queries).map(|_| vector()).collect();
+        let rows: Vec<Vec<f32>> = (0..num_points).map(|_| vector()).collect();
+        let values: Vec<F32> = rows.iter().flatten().map(|&v| F32::from(v)).collect();
+        let column = Column::Vector(VectorColumn::Float32((values.into(), dim)));
+        let (_, entries) = HNSWIndex::build(8, 64, 0, column, DistanceType::L2)?;
+        let columns: Vec<_> = entries.iter().map(|entry| entry.to_column()).collect();
+        let components: Vec<_> = columns
+            .iter()
+            .map(|column| column.as_binary().unwrap().index(0).unwrap())
+            .collect();
+        let index = HNSWIndex::open(DistanceType::L2, dim, num_points, &components, None)?;
+        let l2 =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum() };
+
+        let (mut sweeping_hits, mut plain_hits) = (0, 0);
+        for query in &queries {
+            let mut by_distance: Vec<usize> = (0..num_points).collect();
+            by_distance.sort_by(|&a, &b| l2(query, &rows[a]).total_cmp(&l2(query, &rows[b])));
+            let rejected = num_points * 2 / 5;
+            let mut passes = vec![true; num_points];
+            for &row in &by_distance[..rejected] {
+                passes[row] = false;
+            }
+            let filter: Bitmap = passes.iter().copied().collect();
+            assert_eq!(
+                filtered_graph_algorithm(filter.true_count(), num_points, ACORN_MAX_SELECTIVITY),
+                SearchAlgorithm::Sweeping
+            );
+            let exact = &by_distance[rejected..rejected + limit];
+            let hits = |algorithm| -> Result<usize> {
+                let found = index.search_with_algorithm(
+                    limit,
+                    Some(ef),
+                    query,
+                    false,
+                    Some(&filter),
+                    algorithm,
+                )?;
+                assert!(found.iter().all(|point| passes[point.idx as usize]));
+                Ok(found
+                    .iter()
+                    .filter(|point| exact.contains(&(point.idx as usize)))
+                    .count())
+            };
+            sweeping_hits += hits(SearchAlgorithm::Sweeping)?;
+            plain_hits += hits(SearchAlgorithm::Hnsw)?;
+        }
+        assert!(
+            sweeping_hits >= plain_hits,
+            "sweeping found {sweeping_hits} < plain filtered {plain_hits}"
+        );
         Ok(())
     }
 }
