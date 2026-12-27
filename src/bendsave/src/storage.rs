@@ -30,13 +30,13 @@ use databend_common_config::Config;
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
 use databend_common_license::license::Feature;
-use databend_common_license::license_manager::LicenseManager;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_settings::Settings;
 use databend_common_storage::init_operator;
 use databend_common_users::UserApiProvider;
 use databend_common_users::builtin::BuiltIn;
 use databend_common_version::BUILD_INFO;
+use databend_common_version::DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY;
 use databend_enterprise_license::RealLicenseManager;
 use databend_meta::configs::MetaServiceConfig;
 use databend_meta_cli_config::MetaConfig;
@@ -110,7 +110,10 @@ pub fn init_query(cfg: &InnerConfig) -> Result<()> {
 /// We only need to call it while backup since we can't access metasrv while
 /// restoring.
 pub async fn verify_query_license(cfg: &InnerConfig, version: BuildInfoRef) -> Result<()> {
-    RealLicenseManager::init(cfg.query.tenant_id.tenant_name().to_string())?;
+    RealLicenseManager::init(
+        cfg.query.tenant_id.tenant_name().to_string(),
+        DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY,
+    )?;
     UserApiProvider::init(
         cfg.meta.to_meta_grpc_client_conf(),
         &CacheConfig::default(),

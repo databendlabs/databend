@@ -169,7 +169,7 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
                 let thread_name = std::thread::current().name().unwrap().to_string();
                 GlobalInstance::init_testing(&thread_name);
                 GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
-                LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
+                LiteLicenseManager::init();
                 SecurityPolicyCacheManager::init().unwrap();
             });
         });
@@ -181,7 +181,7 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
         INIT_GLOBALS.call_once(|| {
             GlobalInstance::init_production();
             GlobalConfig::init(&config, &TEST_BUILD_INFO).expect("init global config");
-            LiteLicenseManager::init("default".to_string()).expect("init lite license manager");
+            LiteLicenseManager::init();
             SecurityPolicyCacheManager::init().expect("init security policy cache manager");
         });
     }
@@ -189,12 +189,13 @@ pub fn init_testing_globals_with_config(config: InnerConfig) {
 
 struct LiteLicenseManager;
 
-impl LicenseManager for LiteLicenseManager {
-    fn init(_tenant: String) -> Result<()> {
+impl LiteLicenseManager {
+    fn init() {
         GlobalInstance::set(Arc::new(LicenseManagerSwitch::create(Box::new(Self))));
-        Ok(())
     }
+}
 
+impl LicenseManager for LiteLicenseManager {
     fn instance() -> Arc<Box<dyn LicenseManager>> {
         GlobalInstance::get()
     }

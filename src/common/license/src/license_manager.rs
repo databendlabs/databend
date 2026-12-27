@@ -23,9 +23,6 @@ use crate::license::Feature;
 use crate::license::LicenseClaims;
 
 pub trait LicenseManager: Sync + Send {
-    fn init(tenant: String) -> Result<()>
-    where Self: Sized;
-
     fn instance() -> Arc<Box<dyn LicenseManager>>
     where Self: Sized;
 
@@ -86,13 +83,14 @@ impl Deref for LicenseManagerSwitch {
 
 pub struct OssLicenseManager {}
 
-impl LicenseManager for OssLicenseManager {
-    fn init(_tenant: String) -> Result<()> {
+impl OssLicenseManager {
+    pub fn init() {
         let rm = OssLicenseManager {};
         GlobalInstance::set(Arc::new(LicenseManagerSwitch::create(Box::new(rm))));
-        Ok(())
     }
+}
 
+impl LicenseManager for OssLicenseManager {
     fn instance() -> Arc<Box<dyn LicenseManager>> {
         GlobalInstance::get()
     }
@@ -166,10 +164,6 @@ mod tests {
     }
 
     impl LicenseManager for MockLicenseManager {
-        fn init(_tenant: String) -> Result<()> {
-            unimplemented!()
-        }
-
         fn instance() -> Arc<Box<dyn LicenseManager>> {
             unimplemented!()
         }

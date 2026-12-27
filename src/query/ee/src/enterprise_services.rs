@@ -14,7 +14,7 @@
 
 use databend_common_config::InnerConfig;
 use databend_common_exception::Result;
-use databend_common_license::license_manager::LicenseManager;
+use databend_common_version::DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY;
 use databend_enterprise_license::RealLicenseManager;
 use databend_query::sessions::BuildInfoRef;
 
@@ -34,7 +34,10 @@ pub struct EnterpriseServices;
 impl EnterpriseServices {
     #[async_backtrace::framed]
     pub async fn init(cfg: InnerConfig, version: BuildInfoRef) -> Result<()> {
-        RealLicenseManager::init(cfg.query.tenant_id.tenant_name().to_string())?;
+        RealLicenseManager::init(
+            cfg.query.tenant_id.tenant_name().to_string(),
+            DATABEND_ENTERPRISE_LICENSE_PUBLIC_KEY,
+        )?;
         RealStorageEncryptionHandler::init(&cfg, version)?;
         RealVacuumHandler::init()?;
         RealDatamaskHandler::init()?;

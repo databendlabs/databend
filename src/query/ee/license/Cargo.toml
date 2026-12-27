@@ -13,7 +13,6 @@ dashmap = { workspace = true }
 databend-common-base = { workspace = true }
 databend-common-exception = { workspace = true }
 databend-common-license = { workspace = true }
-databend-common-version = { workspace = true }
 jsonwebtoken = { workspace = true }
 jwt-simple = { workspace = true }
 log = { workspace = true }

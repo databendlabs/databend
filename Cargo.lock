@@ -4532,7 +4532,6 @@ dependencies = [
  "databend-common-base",
  "databend-common-exception",
  "databend-common-license",
- "databend-common-version",
  "jsonwebtoken",
  "jwt-simple",
  "log",
