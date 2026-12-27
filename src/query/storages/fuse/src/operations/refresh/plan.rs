@@ -333,7 +333,7 @@ pub async fn plan_unified_refresh(
         let (mut guaranteed, mut stop_seg) = (0usize, None);
 
         'scan: for (seg_pos, (seg_idx, _, _, blocks)) in loaded_segs.iter().enumerate() {
-            for (block_idx, bm) in blocks {
+            for (b_pos, (block_idx, bm)) in blocks.iter().enumerate() {
                 if let Some(t) = blk_filter {
                     if bm.location.0 != t && !bm.data_files().iter().any(|f| f.location == t) {
                         continue;
@@ -422,14 +422,15 @@ pub async fn plan_unified_refresh(
                 if is_guar {
                     guaranteed += 1;
                     if rem_limit.is_some_and(|rem| guaranteed >= rem) {
-                        exhausted_snapshot = false;
+                        let more = b_pos + 1 < blocks.len()
+                            || loaded_segs[seg_pos + 1..].iter().any(|s| !s.3.is_empty());
+                        exhausted_snapshot &= !more;
                         stop_seg = Some(seg_pos);
                         break 'scan;
                     }
                 }
             }
         }
-
         if let Some(last) = stop_seg {
             loaded_segs.truncate(last + 1);
         }
@@ -612,7 +613,6 @@ pub async fn plan_unified_refresh(
     if parts.is_empty() && pre_resolved_mutations.is_empty() {
         return Ok(None);
     }
-
     let has_vec_idx = table
         .get_table_info()
         .meta

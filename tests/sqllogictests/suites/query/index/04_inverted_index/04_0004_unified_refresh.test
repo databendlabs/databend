@@ -38,7 +38,7 @@ statement ok
 REFRESH TABLE t_all_accel;
 
 query IIIIIIT
-SELECT (SELECT count(*) FROM fuse_snapshot('test_unified_refresh_oss_a', 't_all_accel')), (SELECT count(*) FROM t_all_accel WHERE match(body, 'fusion')), (SELECT count(*) FROM t_all_accel WHERE body LIKE '%unified%'), (SELECT id FROM t_all_accel ORDER BY l2_distance(vec, [0, 1, 0]::VECTOR(3)) LIMIT 1), (SELECT count(*) FROM t_all_accel WHERE ST_INTERSECTS(geom, to_geometry('POINT(1 1)'))), (SELECT count_if(virtual_column_size > 0 AND spatial_index_size > 0 AND inverted_index_size > 0 AND vector_index_size > 0 AND ngram_index_size > 0) FROM fuse_block('test_unified_refresh_oss_a', 't_all_accel')), (SELECT payload['tag']::STRING FROM t_all_accel WHERE payload['k']::INT = 20);
+SELECT (SELECT count(DISTINCT snapshot_id) FROM fuse_snapshot('test_unified_refresh_oss_a', 't_all_accel')), (SELECT count(*) FROM t_all_accel WHERE match(body, 'fusion')), (SELECT count(*) FROM t_all_accel WHERE body LIKE '%unified%'), (SELECT id FROM t_all_accel ORDER BY l2_distance(vec, [0, 1, 0]::VECTOR(3)) LIMIT 1), (SELECT count(*) FROM t_all_accel WHERE ST_INTERSECTS(geom, to_geometry('POINT(1 1)'))), (SELECT count(DISTINCT block_location) FROM fuse_block('test_unified_refresh_oss_a', 't_all_accel') WHERE virtual_column_size > 0 AND spatial_index_size > 0 AND inverted_index_size > 0 AND vector_index_size > 0 AND ngram_index_size > 0), (SELECT payload['tag']::STRING FROM t_all_accel WHERE payload['k']::INT = 20);
 ----
 2 1 1 2 1 2 warm
 

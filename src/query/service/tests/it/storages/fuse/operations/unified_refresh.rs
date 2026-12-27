@@ -296,7 +296,7 @@ async fn run_unified_refresh_suite() -> Res {
     };
     let leg_st = sp_st(&seg0(&lo_fuse).await?.1[0]);
     assert!(leg_st == SpatialStatistics::default() && !leg_st.is_unindexable());
-    sh("ROW:t_lo|index|1|REFRESHED => REFRESH t_lo").await?;
+    sh("ROW:t_lo|index|1|REFRESHED => REFRESH t_lo LIMIT 1").await?;
     let built_bms = seg0(&fuse_of(&f, &db, "t_lo").await?.1).await?.1;
     assert!(built_bms[0].spatial_index_location.is_some() && sp_st(&built_bms[0]).is_valid);
     sh("INSERT INTO t_lo VALUES (1, NULL) ;; ROW:t_lo|-|0|CLEAN => REFRESH t_lo LIMIT 1").await?;
@@ -400,6 +400,7 @@ async fn run_unified_refresh_suite() -> Res {
         "DENY => REFRESH TABLE $D.t_pw WHERE secret = 'topsecret' ;; ROW:t_pw|-|0|CLEAN => REFRESH TABLE $D.t_pw WHERE block_location = '{real_blk}' LIMIT 0 ;; BAD => REFRESH TABLE $D.t_pw WHERE block_location = 'no/such.parquet' ;; ROW:t_pw|-|0|CLEAN => REFRESH TABLE $D.t_pw LIMIT 0"
     );
     ux(&q3).await?;
+    u.name = "sel_alter".into();
     u.grants.grant_privileges(&pw_tbl_g, P::Select.into());
     u.grants.grant_privileges(&ct_tbl_g, p_sa);
     let ni32 = TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::Int32)));
