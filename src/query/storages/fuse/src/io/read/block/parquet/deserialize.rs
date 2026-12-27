@@ -331,7 +331,7 @@ pub fn column_chunks_to_record_batch_with_codecs(
         num_rows,
         column_chunks
             .iter()
-            .filter_map(|(column_id, item)| Some((column_id, item.as_raw_data()?))),
+            .filter_map(|(column_id, item)| Some((column_id, item.chunk()?))),
         default_compression,
         compression_of,
         selection,

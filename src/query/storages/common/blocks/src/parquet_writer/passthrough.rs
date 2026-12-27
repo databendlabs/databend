@@ -369,6 +369,7 @@ fn assemble_with_passthrough_core(
                     &mut payload,
                     &mut file_offset,
                     &mut total_uncompressed,
+                    None,
                 )?);
             }
         }
@@ -383,6 +384,7 @@ fn assemble_with_passthrough_core(
         total_uncompressed,
         num_rows,
         payload,
+        None,
     )
 }
 

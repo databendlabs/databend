@@ -18,6 +18,7 @@
 mod cutter;
 pub mod pipeline;
 mod plan;
+mod progress;
 mod source;
 
 pub use pipeline::has_unmaterialized_stored_column;

@@ -577,7 +577,7 @@ impl pipe::Processor for StoredColumnRefreshProcessor {
             && let Some(sc) = &cfg.stream_ctx
         {
             let n = raw_block.num_columns();
-            let meta = plan::gen_mutation_stream_meta(None, &w.bm.location.0)?;
+            let meta = plan::gen_mutation_stream_meta(None, &w.bm.location.0, 0)?;
             let tail = expr::DataBlock::new(raw_block.columns()[n - 3..].to_vec(), rows);
             let mat = sc.apply(tail, &meta)?;
             let mut cols = raw_block.columns().to_vec();
@@ -610,7 +610,12 @@ impl pipe::Processor for StoredColumnRefreshProcessor {
                 self.state = RefreshState::Build(w, res);
             }
             RefreshState::Write(index, ser) => {
-                let written = io::BlockWriter::write_down(&cfg.table.get_operator(), ser).await?;
+                let written = match ser {
+                    io::BlockSerialization::Pending(pending) => {
+                        io::BlockWriter::write_down(&cfg.table.get_operator(), pending).await?
+                    }
+                    io::BlockSerialization::Written(meta) => meta,
+                };
                 let cg = operations::rewritten_column_group(written);
                 let done = cfg.processed.fetch_add(1, Ordering::Relaxed) + 1;
                 if done == 1 || done == cfg.total_blocks || done.is_multiple_of(10) {

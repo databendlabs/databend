@@ -14,7 +14,7 @@
 
 //! Column-oriented streaming single-row-group Parquet writer.
 //!
-//! Unlike [`super::BlockParquetWriter`] (which receives row-chunks containing all columns at once
+//! Unlike [`super::ParquetFileWriter`] (which receives row-chunks containing all columns at once
 //! and keeps one open `ArrowColumnWriter` per leaf until `finish`), [`ColumnarParquetWriter`]
 //! receives complete top-level columns **one field at a time** in schema order: each field is
 //! configured with its own NDV dictionary heuristics, encoded into compressed Parquet `Bytes`,
@@ -43,6 +43,7 @@ use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterPropertiesPtr;
 use parquet::schema::types::SchemaDescPtr;
 
+use super::LeafPageLayout;
 use super::SerializedParquet;
 use super::block::PARQUET_MAGIC;
 use super::block::finish_single_row_group;
@@ -59,6 +60,9 @@ pub struct ColumnarParquetOptions {
     pub data_page_rows: Option<usize>,
     pub data_page_bytes: Option<usize>,
     pub string_dictionary_page_size: Option<usize>,
+    /// Ends a data page of every leaf each `page_rows` rows, and captures the page layout in
+    /// [`SerializedParquet::page_layout`], to address the rows of granules of that size.
+    pub page_rows: Option<usize>,
 }
 
 /// Encodes a single-row-group Parquet file one top-level [`TableField`] at a time.
@@ -76,6 +80,7 @@ pub struct ColumnarParquetWriter {
     column_chunks: Vec<ColumnChunkMetaData>,
     next_field_idx: usize,
     next_leaf_idx: usize,
+    page_layout: Option<Vec<LeafPageLayout>>,
 }
 
 impl ColumnarParquetWriter {
@@ -83,6 +88,11 @@ impl ColumnarParquetWriter {
         table_schema: &TableSchema,
         mut options: ColumnarParquetOptions,
     ) -> Result<Self> {
+        if options.page_rows == Some(0) {
+            return Err(ErrorCode::BadArguments(
+                "ColumnarParquetWriter page rows must be positive",
+            ));
+        }
         let arrow_schema = Schema::from(table_schema);
         let footer_metadata = options.metadata.take();
         let footer_props = Arc::new(build_parquet_writer_properties(
@@ -112,13 +122,14 @@ impl ColumnarParquetWriter {
             encoded_arrow_schema: encode_arrow_schema(&arrow_schema),
             schema_descr,
             footer_props,
-            options,
             payload,
             file_offset: PARQUET_MAGIC.len() as i64,
             total_uncompressed: 0,
             column_chunks: Vec::with_capacity(num_leaves),
             next_field_idx: 0,
             next_leaf_idx: 0,
+            page_layout: options.page_rows.map(|_| Vec::with_capacity(num_leaves)),
+            options,
         })
     }
 
@@ -161,12 +172,30 @@ impl ColumnarParquetWriter {
         #[allow(deprecated)]
         let mut writers =
             get_column_writers(&single_pq_schema, &field_props, &single_arrow_schema)?;
-        write_single_field_to_writers(
-            &single_arrow_schema,
-            &mut writers,
-            entry,
-            self.options.num_rows,
-        )?;
+        match self.options.page_rows {
+            None => write_single_field_to_writers(
+                &single_arrow_schema,
+                &mut writers,
+                entry,
+                self.options.num_rows,
+            )?,
+            Some(page_rows) => {
+                let mut start = 0;
+                while start < self.options.num_rows {
+                    let end = (start + page_rows).min(self.options.num_rows);
+                    write_single_field_to_writers(
+                        &single_arrow_schema,
+                        &mut writers,
+                        entry.slice(start..end),
+                        end - start,
+                    )?;
+                    for writer in &mut writers {
+                        writer.flush_data_page()?;
+                    }
+                    start = end;
+                }
+            }
+        }
         let leaf_count = writers.len();
         for (local_i, writer) in writers.into_iter().enumerate() {
             self.column_chunks.push(push_closed_writer(
@@ -175,6 +204,7 @@ impl ColumnarParquetWriter {
                 &mut self.payload,
                 &mut self.file_offset,
                 &mut self.total_uncompressed,
+                self.page_layout.as_mut(),
             )?);
         }
         self.next_leaf_idx += leaf_count;
@@ -202,6 +232,7 @@ impl ColumnarParquetWriter {
             self.total_uncompressed,
             self.options.num_rows,
             self.payload,
+            self.page_layout,
         )
     }
 }
@@ -263,6 +294,7 @@ mod tests {
             data_page_rows: page_rows,
             data_page_bytes: None,
             string_dictionary_page_size: Some(1024 * 1024),
+            page_rows: None,
         })
         .unwrap();
         for entry in block.columns() {
@@ -365,6 +397,7 @@ mod tests {
             data_page_rows: None,
             data_page_bytes: None,
             string_dictionary_page_size: None,
+            page_rows: None,
         })
         .unwrap();
         for entry in empty.columns() {
@@ -390,6 +423,7 @@ mod tests {
             data_page_rows: None,
             data_page_bytes: None,
             string_dictionary_page_size: None,
+            page_rows: None,
         })
         .unwrap();
         partial
@@ -408,6 +442,7 @@ mod tests {
             data_page_rows: None,
             data_page_bytes: None,
             string_dictionary_page_size: None,
+            page_rows: None,
         })
         .unwrap();
         big_w

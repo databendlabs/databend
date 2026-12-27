@@ -116,6 +116,7 @@ mod dummy {
             enable_parquet_dictionary,
             data_page_rows: None,
             data_page_bytes: None,
+            index_granularity: None,
             string_dictionary_page_size: None,
             col_stats_truncate_lens: std::collections::BTreeMap::new(),
         };
@@ -398,6 +399,7 @@ mod runtime_bloom {
             enable_parquet_dictionary: false,
             data_page_rows: None,
             data_page_bytes: None,
+            index_granularity: None,
             string_dictionary_page_size: None,
             col_stats_truncate_lens: std::collections::BTreeMap::new(),
         };

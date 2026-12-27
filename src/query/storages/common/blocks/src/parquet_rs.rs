@@ -31,7 +31,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::properties::WriterVersion;
 use parquet::schema::types::ColumnPath;
 
-use crate::parquet_writer::BlockParquetWriter;
+use crate::parquet_writer::ParquetFileWriter;
 use crate::parquet_writer::SerializedParquet;
 
 /// Disable dictionary encoding once the NDV-to-row ratio is greater than this threshold.
@@ -96,18 +96,9 @@ pub fn blocks_to_parquet(
     )
 }
 
-/// Serialize blocks while optionally tuning dictionary behavior via NDV statistics.
-///
-/// * `table_schema` - Logical schema used to build Arrow batches.
-/// * `blocks` - In-memory blocks that will be serialized into a single Parquet file.
-/// * `compression` - Compression algorithm specified by table-level settings.
-/// * `enable_dictionary` - Enables dictionary encoding globally before per-column overrides.
-/// * `metadata` - Additional user metadata embedded into the Parquet footer.
-/// * `column_stats` - Optional NDV stats from the first block, used to configure writer properties
-///   before ArrowWriter instantiation disables further changes.
-///
-/// Returns the serialized parquet bytes together with the file metadata; the caller owns the
-/// buffer directly (no intermediate copy into a borrowed buffer).
+/// Serialize blocks while optionally tuning dictionary behavior via the NDV statistics of the
+/// first block and the page limits, see [`build_parquet_writer_properties`].
+#[allow(clippy::too_many_arguments)]
 pub fn blocks_to_parquet_with_stats(
     table_schema: &TableSchema,
     blocks: Vec<DataBlock>,
@@ -138,9 +129,9 @@ pub fn blocks_to_parquet_with_stats(
         string_dictionary_page_size,
     ));
 
-    // `BlockParquetWriter` encodes each block immediately and splits oversized batches into
+    // `ParquetFileWriter` encodes each block immediately and splits oversized batches into
     // page-bounded chunks internally, so no pre-splitting is needed here.
-    let mut writer = BlockParquetWriter::new(arrow_schema, props);
+    let mut writer = ParquetFileWriter::new(arrow_schema, props);
     writer.write_blocks(blocks)?;
     writer.finish()
 }

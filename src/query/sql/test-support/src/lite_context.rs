@@ -1576,6 +1576,9 @@ impl LiteTableContext {
                     databend_common_ast::ast::TableIndexType::Spatial => {
                         databend_common_meta_app::schema::TableIndexType::Spatial
                     }
+                    databend_common_ast::ast::TableIndexType::Bloom => {
+                        databend_common_meta_app::schema::TableIndexType::Bloom
+                    }
                 };
                 self.default_catalog.add_table_index(CreateTableIndexReq {
                     create_option: p.create_option,

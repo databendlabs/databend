@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -56,6 +57,7 @@ pub const MOCK_S3_REGION: &str = "us-east-1";
 
 pub struct MockS3 {
     endpoint_url: String,
+    objects: Arc<RwLock<BTreeMap<String, StoredObject>>>,
 }
 
 static MOCK_S3: OnceLock<MockS3> = OnceLock::new();
@@ -121,6 +123,18 @@ impl MockS3 {
             .retain(|prefix| prefix != key_prefix);
     }
 
+    /// Sets the last modified time of the object at `key`, `<root>/<path>` without the
+    /// leading `/`, as an old write would have left it.
+    pub fn set_last_modified(&self, key: &str, last_modified: SystemTime) -> bool {
+        match self.objects.write().get_mut(key) {
+            Some(object) => {
+                object.last_modified = last_modified;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// A root that no other caller gets.
     pub fn unique_root() -> String {
         format!("/{}/", GlobalUniq::unique())
@@ -128,7 +142,9 @@ impl MockS3 {
 }
 
 fn start() -> MockS3 {
-    let mut builder = S3ServiceBuilder::new(MemoryS3::default());
+    let memory = MemoryS3::default();
+    let objects = memory.objects.clone();
+    let mut builder = S3ServiceBuilder::new(memory);
     builder.set_auth(SimpleAuth::from_single(
         MOCK_S3_ACCESS_KEY_ID,
         MOCK_S3_SECRET_ACCESS_KEY,
@@ -174,6 +190,7 @@ fn start() -> MockS3 {
 
     MockS3 {
         endpoint_url: format!("http://{addr}"),
+        objects,
     }
 }
 #[derive(Clone)]
@@ -196,7 +213,7 @@ struct Upload {
 /// A single bucket held in memory.
 #[derive(Default)]
 struct MemoryS3 {
-    objects: RwLock<BTreeMap<String, StoredObject>>,
+    objects: Arc<RwLock<BTreeMap<String, StoredObject>>>,
     uploads: Mutex<HashMap<String, Upload>>,
     next_id: AtomicU64,
 }

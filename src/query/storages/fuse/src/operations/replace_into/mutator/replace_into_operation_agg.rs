@@ -284,8 +284,12 @@ impl ReplaceBlockMutationTask {
                 original_rows,
                 logical_deleted_rows,
             } => {
-                let extended_block_meta =
-                    BlockWriter::write_down(&self.context.data_accessor, serialized).await?;
+                let extended_block_meta = match serialized {
+                    BlockSerialization::Pending(pending) => {
+                        BlockWriter::write_down(&self.context.data_accessor, pending).await?
+                    }
+                    BlockSerialization::Written(meta) => meta,
+                };
                 metrics_inc_replace_block_number_write(1);
                 metrics_inc_replace_row_number_write(extended_block_meta.block_meta.row_count);
                 metrics_inc_replace_replaced_blocks_rows(original_rows as u64);
@@ -746,7 +750,7 @@ impl AggregationContext {
                 Column::filter(&UInt64Type::from_data(row_ids), bitmap).wrap_nullable(None);
             new_block.add_column(row_num);
 
-            let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0)?;
+            let stream_meta = gen_mutation_stream_meta(None, &block_meta.location.0, 0)?;
             new_block = stream_ctx.apply(new_block, &stream_meta)?;
         }
 

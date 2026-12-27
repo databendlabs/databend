@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use databend_common_catalog::plan::Filters;
 use databend_common_catalog::table::CompactionLimits;
 
 use crate::plans::Operator;
@@ -34,6 +35,8 @@ pub struct OptimizeCompactBlock {
     /// Automatic maintenance must not follow a name reused by another table.
     pub expected_table_id: Option<u64>,
     pub limit: CompactionLimits,
+    /// `COMPACT WHERE`: compacts only the segments the filter does not prune.
+    pub selection: Option<Filters>,
 }
 
 impl Operator for OptimizeCompactBlock {

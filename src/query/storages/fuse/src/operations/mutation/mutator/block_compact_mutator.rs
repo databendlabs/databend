@@ -49,6 +49,8 @@ use super::compact_planner::PlanBlock;
 use super::compact_planner::PlanSlot;
 use super::compact_planner::UnitPlan;
 use super::compact_planner::plan_unit;
+use crate::FuseTable;
+use crate::SegmentLocation;
 use crate::TableContext;
 use crate::io::SegmentsIO;
 use crate::io::TableFileOwner;
@@ -65,6 +67,8 @@ use crate::operations::mutation::CompactLazyPartInfo;
 use crate::operations::mutation::CompactTaskInfo;
 use crate::operations::mutation::DeletedSegmentInfo;
 use crate::operations::mutation::SegmentIndex;
+use crate::pruning::PruningContext;
+use crate::pruning::SegmentPruner;
 use crate::statistics::ColumnDefaults;
 use crate::statistics::effective_cluster_level;
 use crate::statistics::partition_values;
@@ -82,6 +86,8 @@ pub struct BlockCompactMutator {
     pub partition_key_count: usize,
     pub partition_key_id: Option<u32>,
     pub virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    /// `COMPACT WHERE`: only the segments this pruner keeps are compacted.
+    pub segment_pruner: Option<(Arc<PruningContext>, Arc<SegmentPruner>, usize)>,
     /// Named in the error of a missing segment file.
     file_owner: Arc<TableFileOwner>,
     pub ttl: Option<Arc<TtlDrop>>,
@@ -105,6 +111,7 @@ impl BlockCompactMutator {
             partition_key_count: 0,
             partition_key_id: None,
             virtual_column_layout_policy: Default::default(),
+            segment_pruner: None,
             file_owner,
             ttl: None,
         }
@@ -153,20 +160,43 @@ impl BlockCompactMutator {
 
         let mut segment_idx = 0;
         for chunk in segment_locations.chunks(chunk_size) {
+            let chunk_start = segment_idx;
+            segment_idx += chunk.len();
             // Read the segments information in parallel.
-            let segment_infos = segments_io
-                .read_segments::<Arc<CompactSegmentInfo>>(chunk, CachePolicy::READ_ONLY)
-                .await?
-                .into_iter()
-                .map(|sg| {
-                    sg.map_err(|err| self.file_owner.missing_file_error("Segment file", err))
-                        .map(|v| {
-                            let idx = segment_idx;
-                            segment_idx += 1;
-                            (idx, v)
+            let segment_infos = match &self.segment_pruner {
+                None => segments_io
+                    .read_segments::<Arc<CompactSegmentInfo>>(chunk, CachePolicy::READ_ONLY)
+                    .await?
+                    .into_iter()
+                    .zip(chunk_start..)
+                    .map(|(sg, idx)| {
+                        sg.map_err(|err| self.file_owner.missing_file_error("Segment file", err))
+                            .map(|v| (idx, v))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                // `COMPACT WHERE`: the segment limit counts only the segments kept.
+                Some((pruning_ctx, segment_pruner, max_concurrency)) => {
+                    let locations = chunk
+                        .iter()
+                        .zip(chunk_start..)
+                        .map(|(location, segment_idx)| SegmentLocation {
+                            segment_idx,
+                            location: location.clone(),
+                            snapshot_loc: None,
                         })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                        .collect();
+                    FuseTable::segment_pruning(
+                        pruning_ctx.clone(),
+                        segment_pruner.clone(),
+                        *max_concurrency,
+                        locations,
+                    )
+                    .await?
+                    .into_iter()
+                    .map(|(location, info)| (location.segment_idx, info))
+                    .collect()
+                }
+            };
             collector.add_chunk(segment_infos).await?;
 
             {

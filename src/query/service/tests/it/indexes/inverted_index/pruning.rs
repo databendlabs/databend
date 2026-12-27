@@ -505,6 +505,7 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         block0, block1, block2, block3, block4, block5, block6, block7, block8, block9, block10,
         block11, block12, block13,
     ];
+    let num_blocks = blocks.len();
 
     fixture
         .append_commit_blocks(table.clone(), blocks, false, true)
@@ -785,7 +786,25 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         }),
         ..Default::default()
     };
-    // `WHERE match(..)` requires the match, `WHERE NOT match(..)` does not.
+    // The blocks and the rows the index matches for each search.
+    let extras = vec![
+        (e1, 0, 0),
+        (e2, 2, 2),
+        (e3, 2, 3),
+        (e4, 0, 0),
+        (e5, 2, 2),
+        (e6, 1, 1),
+        (e7, 5, 7),
+        (e8, 4, 4),
+        (e9, 1, 2),
+        (e10, 2, 2),
+        (e11, 9, 15),
+        (e12, 2, 2),
+        (e13, 3, 3),
+        (e14, 2, 2),
+        (e15, 2, 5),
+    ];
+
     let matched = Expr::ColumnRef(ColumnRef {
         span: None,
         id: SEARCH_MATCHED_COL_NAME.to_string(),
@@ -793,89 +812,54 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         display_name: SEARCH_MATCHED_COL_NAME.to_string(),
     });
     let not_matched = check_function(None, "not", &[], vec![matched.clone()], &BUILTIN_FUNCTIONS)?;
-    let requires_match = Filters {
+    // `WHERE match(..)`: a row without a match fails the filter.
+    let match_filter = Filters {
         filter: matched.as_remote_expr(),
         inverted_filter: not_matched.as_remote_expr(),
     };
-    let allows_unmatched = Filters {
+    // `WHERE NOT match(..)`: the rows without a match are the ones that pass the filter.
+    let not_match_filter = Filters {
         filter: not_matched.as_remote_expr(),
         inverted_filter: matched.as_remote_expr(),
     };
-    // No block has a match for the query of `e1`.
-    let unmatched = PushDownInfo {
-        filters: Some(allows_unmatched),
-        ..e1.clone()
-    };
 
-    let extras = vec![
-        (Some(e1), 0, 0),
-        (Some(e2), 2, 2),
-        (Some(e3), 2, 3),
-        (Some(e4), 0, 0),
-        (Some(e5), 2, 2),
-        (Some(e6), 1, 1),
-        (Some(e7), 5, 7),
-        (Some(e8), 4, 4),
-        (Some(e9), 1, 2),
-        (Some(e10), 2, 2),
-        (Some(e11), 9, 15),
-        (Some(e12), 2, 2),
-        (Some(e13), 3, 3),
-        (Some(e14), 2, 2),
-        (Some(e15), 2, 5),
-    ];
+    for (push_down, matched_blocks, matched_rows) in extras {
+        // Only a filter that requires the match prunes the blocks without a matched row.
+        // Otherwise every block is kept, including when the filter is not pushed down
+        // because it stays above another operator, such as a join. The index still
+        // reports the rows it matched.
+        let cases = [
+            (Some(match_filter.clone()), matched_blocks),
+            (Some(not_match_filter.clone()), num_blocks),
+            (None, num_blocks),
+        ];
+        for (filters, expected_blocks) in cases {
+            let push_down = Some(PushDownInfo {
+                filters,
+                ..push_down.clone()
+            });
+            let block_metas = apply_block_pruning(
+                snapshot.clone(),
+                table.get_table_info().schema(),
+                &push_down,
+                ctx.clone(),
+                fuse_table.get_operator(),
+                fuse_table.bloom_index_cols(),
+            )
+            .await?;
 
-    for (extra, expected_blocks, expected_rows) in extras {
-        let extra = extra.map(|extra| PushDownInfo {
-            filters: Some(requires_match.clone()),
-            ..extra
-        });
-        let block_metas = apply_block_pruning(
-            snapshot.clone(),
-            table.get_table_info().schema(),
-            &extra,
-            ctx.clone(),
-            fuse_table.get_operator(),
-            fuse_table.bloom_index_cols(),
-        )
-        .await?;
+            let rows = block_metas
+                .iter()
+                .map(|(v, _)| match &v.inverted_index_matches {
+                    Some(matches) => matches.rows.len(),
+                    None => 0,
+                })
+                .sum::<usize>();
 
-        let rows = block_metas
-            .iter()
-            .map(|(v, _)| match &v.inverted_index_matches {
-                Some(matches) => matches.rows.len(),
-                None => 0,
-            })
-            .sum::<usize>();
-
-        assert_eq!(expected_rows, rows);
-        assert_eq!(expected_blocks, block_metas.len());
+            assert_eq!(matched_rows, rows, "{push_down:?}");
+            assert_eq!(expected_blocks, block_metas.len(), "{push_down:?}");
+        }
     }
-
-    // A filter that does not require the match keeps the blocks without matches.
-    let mut kept = Vec::new();
-    for extra in [None, Some(unmatched)] {
-        let block_metas = apply_block_pruning(
-            snapshot.clone(),
-            table.get_table_info().schema(),
-            &extra,
-            ctx.clone(),
-            fuse_table.get_operator(),
-            fuse_table.bloom_index_cols(),
-        )
-        .await?;
-        kept.push(block_metas);
-    }
-    let [all_blocks, unmatched_blocks] = kept.as_slice() else {
-        unreachable!()
-    };
-    assert_eq!(unmatched_blocks.len(), all_blocks.len());
-    assert!(unmatched_blocks.iter().all(|(index, _)| {
-        index
-            .inverted_index_matches
-            .as_ref()
-            .is_some_and(|matches| matches.rows.is_empty())
-    }));
 
     Ok(())
 }

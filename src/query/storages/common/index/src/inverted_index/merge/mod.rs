@@ -19,6 +19,7 @@ mod output;
 mod plan;
 mod source;
 mod sstable;
+mod stats;
 mod streaming_file;
 mod window;
 

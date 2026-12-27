@@ -137,18 +137,19 @@ impl BlockIndexSpec for InvertedIndexWriteSpec {
             ),
             INVERTED_INDEX_FILE_FORMAT_VERSION,
         );
+        let writer = InvertedIndexWriter::try_create(
+            Arc::new(self.builder.schema.clone()),
+            &self.builder.options,
+            context.operator,
+            location.0.clone(),
+            self.builder.user_dictionary.clone(),
+        )?;
         Ok(Box::new(InvertedIndexBlockWriter {
             index_name: self.builder.name.clone(),
             index_version: self.builder.version.clone(),
-            location: location.clone(),
+            location,
             source_schema: context.physical_schema,
-            writer: InvertedIndexWriter::try_create(
-                Arc::new(self.builder.schema.clone()),
-                &self.builder.options,
-                context.operator,
-                location.0,
-                self.builder.user_dictionary.clone(),
-            )?,
+            writer,
         }))
     }
 }
@@ -340,19 +341,46 @@ impl InvertedIndexWriter {
     }
 
     pub fn add_block(&mut self, source_schema: &TableSchemaRef, block: &DataBlock) -> Result<()> {
-        let mut field_indexes = Vec::with_capacity(self.schema.num_fields());
-        for field in self.schema.fields() {
-            let ty = field.data_type().remove_nullable();
-            let field_index = source_schema.index_of(field.name().as_str())?;
-            field_indexes.push((field_index, ty))
+        let columns = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let field_index = source_schema.index_of(field.name().as_str())?;
+                Ok(block.get_by_offset(field_index).to_column())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.add_columns(&columns)
+    }
+
+    /// Add the indexed columns in this writer's schema order.
+    pub fn add_columns(&mut self, columns: &[databend_common_expression::Column]) -> Result<()> {
+        if columns.len() != self.schema.num_fields() {
+            return Err(ErrorCode::BadArguments(format!(
+                "inverted index column count {} != expected {}",
+                columns.len(),
+                self.schema.num_fields()
+            )));
+        }
+        let rows = columns
+            .first()
+            .map_or(0, databend_common_expression::Column::len);
+        if columns.iter().any(|column| column.len() != rows) {
+            return Err(ErrorCode::BadArguments(
+                "inverted index columns have different row counts",
+            ));
         }
 
-        for i in 0..block.num_rows() {
+        for row in 0..rows {
             let mut doc = TantivyDocument::new();
-            for (field, (field_index, ty)) in self.index_fields.iter().zip(&field_indexes) {
+            for (field, (field_def, column)) in self
+                .index_fields
+                .iter()
+                .zip(self.schema.fields().iter().zip(columns))
+            {
                 let field = *field;
-                let column = block.get_by_offset(*field_index);
-                match unsafe { column.index_unchecked(i) } {
+                let ty = field_def.data_type().remove_nullable();
+                match unsafe { column.index_unchecked(row) } {
                     ScalarRef::String(text) => doc.add_text(field, text),
                     ScalarRef::Variant(jsonb_val) => {
                         let raw_jsonb = RawJsonb::new(jsonb_val);
@@ -361,24 +389,19 @@ impl InvertedIndexWriter {
                                 let owned_value = OwnedValue::from(value);
                                 doc.add_field_value(field, &owned_value);
                             } else {
-                                // tantivy only support object JSON,
-                                // convert other JSON to object with an empty key.
+                                // Tantivy only supports object JSON. Wrap other JSON values with an
+                                // empty key to preserve the existing index representation.
                                 let owned_value = OwnedValue::from(value);
-                                let mut wrap_owned_value = BTreeMap::new();
-                                wrap_owned_value.insert("".to_string(), owned_value);
-                                doc.add_object(field, wrap_owned_value);
+                                let mut wrapped = BTreeMap::new();
+                                wrapped.insert("".to_string(), owned_value);
+                                doc.add_object(field, wrapped);
                             }
                         } else {
                             doc.add_object(field, BTreeMap::new());
                         }
                     }
-                    _ => {
-                        if ty == &DataType::Variant {
-                            doc.add_object(field, BTreeMap::new());
-                        } else {
-                            doc.add_text(field, "");
-                        }
-                    }
+                    _ if ty == DataType::Variant => doc.add_object(field, BTreeMap::new()),
+                    _ => doc.add_text(field, ""),
                 }
             }
             self.index_writer.add_document(doc)?;
@@ -386,6 +409,10 @@ impl InvertedIndexWriter {
         Ok(())
     }
 
+    /// Streams the finished index bundle through a lazily opened blocking upload.
+    ///
+    /// The bundle footer must observe the whole raw region before it can be built, so the
+    /// bundle is assembled in memory first and then handed to `write` in chunks.
     #[async_backtrace::framed]
     pub fn finalize(self) -> Result<BundleSizes> {
         let index = self.index_writer.finalize()?;

@@ -97,6 +97,7 @@ use crate::interpreters::common::table_option_validation::is_valid_analyze_histo
 use crate::interpreters::common::table_option_validation::is_valid_analyze_top_n_size;
 use crate::interpreters::common::table_option_validation::is_valid_approx_distinct_columns;
 use crate::interpreters::common::table_option_validation::is_valid_block_per_segment;
+use crate::interpreters::common::table_option_validation::is_valid_block_thresholds;
 use crate::interpreters::common::table_option_validation::is_valid_bloom_index_columns;
 use crate::interpreters::common::table_option_validation::is_valid_bloom_index_type;
 use crate::interpreters::common::table_option_validation::is_valid_change_tracking;
@@ -107,10 +108,10 @@ use crate::interpreters::common::table_option_validation::is_valid_data_retentio
 use crate::interpreters::common::table_option_validation::is_valid_fuse_parquet_dictionary_opt;
 use crate::interpreters::common::table_option_validation::is_valid_fuse_partial_update_opt;
 use crate::interpreters::common::table_option_validation::is_valid_fuse_virtual_column_opt;
+use crate::interpreters::common::table_option_validation::is_valid_index_granularity;
 use crate::interpreters::common::table_option_validation::is_valid_option_of_type;
 use crate::interpreters::common::table_option_validation::is_valid_random_seed;
 use crate::interpreters::common::table_option_validation::is_valid_recluster_depth;
-use crate::interpreters::common::table_option_validation::is_valid_row_per_block;
 use crate::interpreters::common::table_option_validation::is_valid_s3_storage_class;
 use crate::interpreters::common::table_option_validation::is_valid_string_dictionary_page_size;
 use crate::interpreters::common::table_option_validation::is_valid_vector_block_size;
@@ -1108,7 +1109,7 @@ impl CreateTableInterpreter {
             table_meta.options.contains_key(OPT_KEY_TEMP_PREFIX),
         )?;
         is_valid_block_per_segment(&table_meta.options)?;
-        is_valid_row_per_block(&table_meta.options)?;
+        is_valid_block_thresholds(&table_meta.options)?;
         is_valid_recluster_depth(&table_meta.options)?;
         is_valid_vector_block_size(&table_meta.options)?;
         // check bloom_index_columns.
@@ -1128,6 +1129,7 @@ impl CreateTableInterpreter {
         is_valid_virtual_column_layout_options(&table_meta.options)?;
         is_valid_data_page_rows(&table_meta.options)?;
         is_valid_data_page_bytes(&table_meta.options)?;
+        is_valid_index_granularity(&table_meta.options)?;
         is_valid_string_dictionary_page_size(&table_meta.options)?;
         is_valid_analyze_histogram_algorithm(&table_meta.options)?;
         is_valid_analyze_histogram_kll_relative_error(&table_meta.options)?;

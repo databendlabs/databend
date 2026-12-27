@@ -1610,7 +1610,8 @@ pub fn select_scalar_segments(
             Some(s)
                 if s.cluster_key_id == properties.cluster_key_info.cluster_key_id()
                     && s.min().len() == arity
-                    && s.max().len() == arity =>
+                    && s.max().len() == arity
+                    && ScalarSlice(s.min()) <= ScalarSlice(s.max()) =>
             {
                 s.clone()
             }
@@ -1847,9 +1848,12 @@ impl FuseTable {
             schema.clone(),
             push_down,
             None,
+            None,
+            vec![],
             BloomIndexColumns::None,
             vec![],
             HashSet::new(),
+            BTreeMap::new(),
             max_concurrency,
             None,
         )?;

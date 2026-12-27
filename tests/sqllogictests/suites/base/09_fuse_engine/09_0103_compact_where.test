@@ -1,0 +1,74 @@
+# COMPACT WHERE compacts only the segments the filter does not prune.
+statement ok
+set enable_compact_after_write = 0
+
+statement ok
+create or replace table compact_where(a int, ts timestamp)
+
+statement ok
+insert into compact_where values (1, '2026-11-01 01:00:00')
+
+statement ok
+insert into compact_where values (2, '2026-11-01 02:00:00')
+
+statement ok
+insert into compact_where values (3, '2026-11-01 03:00:00')
+
+statement ok
+insert into compact_where values (4, '2026-11-02 01:00:00')
+
+statement ok
+insert into compact_where values (5, '2026-11-02 02:00:00')
+
+statement ok
+insert into compact_where values (6, '2026-11-02 03:00:00')
+
+query II
+select segment_count, block_count from fuse_snapshot('default', 'compact_where') limit 1
+----
+6 6
+
+# A filter that prunes every segment leaves the table as it is.
+statement ok
+optimize table compact_where compact where ts >= '2026-12-01 00:00:00'
+
+query II
+select segment_count, block_count from fuse_snapshot('default', 'compact_where') limit 1
+----
+6 6
+
+# The three blocks of 2026-11-01 become one; the blocks of 2026-11-02 stay.
+statement ok
+optimize table compact_where compact where ts >= '2026-11-01 00:00:00' and ts < '2026-11-02 00:00:00'
+
+query II
+select segment_count, block_count from fuse_snapshot('default', 'compact_where') limit 1
+----
+4 4
+
+query II
+select count(*), sum(a) from compact_where where ts < '2026-11-02 00:00:00'
+----
+3 6
+
+statement ok
+optimize table compact_where compact
+
+query II
+select segment_count, block_count from fuse_snapshot('default', 'compact_where') limit 1
+----
+1 1
+
+query II
+select count(*), sum(a) from compact_where
+----
+6 21
+
+statement error 1002
+optimize table compact_where compact segment where a > 0
+
+statement ok
+drop table compact_where
+
+statement ok
+unset enable_compact_after_write

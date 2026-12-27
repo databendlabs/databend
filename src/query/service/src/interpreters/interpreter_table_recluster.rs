@@ -22,6 +22,7 @@ use std::time::SystemTime;
 
 use bytesize::ByteSize;
 use databend_common_base::base::ProgressValues;
+use databend_common_base::runtime::MemorySnapshot;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
@@ -218,6 +219,7 @@ impl Interpreter for ReclusterTableInterpreter {
                 }
 
                 rounds += 1;
+                let round_start = Instant::now();
                 let res = self
                     .execute_recluster(
                         rounds,
@@ -227,6 +229,25 @@ impl Interpreter for ReclusterTableInterpreter {
                         ttl.as_ref(),
                     )
                     .await;
+                let round_outcome = match &res {
+                    Ok(outcome) => format!("{outcome:?}"),
+                    Err(e) => format!("error({})", e.code()),
+                };
+                info!(
+                    event = "recluster.round",
+                    table = self.plan.table.as_str(),
+                    is_final,
+                    round = rounds,
+                    committed_rounds,
+                    outcome = round_outcome.as_str(),
+                    round_elapsed :? = round_start.elapsed(),
+                    elapsed :? = SystemTime::now().duration_since(start).unwrap_or_default(),
+                    // The query on every node: what it holds now, and the most it has held.
+                    nodes_memory = self.ctx.get_nodes_memory_usage(),
+                    nodes_peak_memory :? = self.ctx.get_node_peek_memory_usage(),
+                    memory_mib = MemorySnapshot::current().to_string();
+                    "Recluster round finished"
+                );
 
                 match res {
                     Ok(outcome) => {

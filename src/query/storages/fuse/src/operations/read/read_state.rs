@@ -304,6 +304,27 @@ impl BlockScanStats {
     }
 }
 
+/// The rows of a block that one read covers: the whole block, or the `len` rows from `start`
+/// of a sparse-granule-index narrowed read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockRows {
+    pub start: usize,
+    pub len: usize,
+}
+
+impl BlockRows {
+    pub fn whole(part: &FuseBlockPartInfo) -> Self {
+        BlockRows {
+            start: 0,
+            len: part.nums_rows,
+        }
+    }
+
+    fn is_whole(&self, part: &FuseBlockPartInfo) -> bool {
+        self.start == 0 && self.len == part.nums_rows
+    }
+}
+
 /// Result of [`ReadState::deserialize_and_filter`]: the block after prewhere
 /// and runtime filters, the selection still to be applied by the caller, and
 /// the scan statistics measured before any row was filtered out.
@@ -688,37 +709,65 @@ impl ReadState {
 
     pub fn deserialize_and_filter(
         &mut self,
-        mut columns_chunks: HashMap<ColumnId, DataItem>,
+        columns_chunks: HashMap<ColumnId, DataItem>,
         part: &FuseBlockPartInfo,
         no_output_columns: bool,
         condition: Option<&CachedCondition>,
         io_skipped: bool,
     ) -> Result<ReadStateOutput> {
+        self.deserialize_and_filter_rows(
+            columns_chunks,
+            part,
+            BlockRows::whole(part),
+            no_output_columns,
+            condition,
+            io_skipped,
+        )
+    }
+
+    /// Like [`Self::deserialize_and_filter`], but for the `rows` of the block that
+    /// `columns_chunks` hold: sparse-granule-index narrowed reads fetch partial chunks that
+    /// cover fewer rows than `part.nums_rows`.
+    ///
+    /// The returned selection and scan statistics describe these rows, not the whole block.
+    /// A narrowed read neither uses nor records the condition cache, whose entries hold the
+    /// rows of the whole block.
+    pub fn deserialize_and_filter_rows(
+        &mut self,
+        mut columns_chunks: HashMap<ColumnId, DataItem>,
+        part: &FuseBlockPartInfo,
+        block_rows: BlockRows,
+        no_output_columns: bool,
+        condition: Option<&CachedCondition>,
+        io_skipped: bool,
+    ) -> Result<ReadStateOutput> {
+        let whole = block_rows.is_whole(part);
+        debug_assert!(whole || (condition.is_none() && !io_skipped));
         // The condition cache entry of the block, looked up before it was read: the rows where
         // the filter can select rows, or exactly the rows it selects. Without an entry of the
         // filter, its result is recorded, and without an entry of its leading conjunct either,
         // that of the conjunct.
-        let condition = condition.filter(|_| self.condition_key.is_some());
+        let condition = condition.filter(|_| whole && self.condition_key.is_some());
         let record = self
             .condition_key
-            .filter(|_| !matches!(condition, Some(CachedCondition::Whole(_))));
-        let record_leading = self.leading_key.filter(|_| condition.is_none());
+            .filter(|_| whole && !matches!(condition, Some(CachedCondition::Whole(_))));
+        let record_leading = self.leading_key.filter(|_| whole && condition.is_none());
         let exact = condition.is_some_and(CachedCondition::is_exact);
         let cached_rows = condition
-            .and_then(|condition| condition_cache::rows_of(condition.condition(), part.nums_rows));
+            .and_then(|condition| condition_cache::rows_of(condition.condition(), block_rows.len));
         if io_skipped {
             // Nothing is output: the block is read only for the rows it selects, those of an
             // exact entry, or every row without a filter (see `Self::create_all_true`).
             debug_assert!(no_output_columns && (exact || self.prewhere_executor.is_none()));
-            let rows = and_selection(cached_rows, selected_rows(part));
+            let rows = and_selection(cached_rows, selected_rows(part, block_rows));
             let num_rows = rows
                 .as_ref()
-                .map_or(part.nums_rows, |rows| rows.len() - rows.null_count());
+                .map_or(block_rows.len, |rows| rows.len() - rows.null_count());
             return Ok(ReadStateOutput {
                 block: DataBlock::empty_with_rows(num_rows),
                 bitmap_selection: rows,
                 scan_stats: BlockScanStats {
-                    rows: part.nums_rows,
+                    rows: block_rows.len,
                     bytes: 0,
                 },
             });
@@ -729,13 +778,14 @@ impl ReadState {
             ov_pre.as_ref().unwrap_or(&self.pre_column_ids),
             ov_shared.as_ref().unwrap_or(&self.shared_column_ids),
         );
-        if no_output_columns
+        if whole
+            && no_output_columns
             && self.early.is_none()
             && condition.is_none()
             && self.filters_deterministic
             && self.runtime_filters.is_empty()
             && self.remain_column_ids.is_empty()
-            && part.nums_rows > MIN_BATCH_ROWS
+            && block_rows.len > MIN_BATCH_ROWS
             && self.pre_reader.can_parquet_batches()
             && !pre_columns_chunks.is_empty()
         {
@@ -750,8 +800,8 @@ impl ReadState {
                         &mut self.pre_field_levels,
                     )?;
                     let mut bytes = 0;
-                    let mut bits = MutableBitmap::with_capacity(part.nums_rows);
-                    let mut leading_bits = MutableBitmap::with_capacity(part.nums_rows);
+                    let mut bits = MutableBitmap::with_capacity(block_rows.len);
+                    let mut leading_bits = MutableBitmap::with_capacity(block_rows.len);
                     while let Some(batch) = batches.next_block() {
                         let batch = batch?;
                         bytes += block_logical_bytes(&batch);
@@ -773,13 +823,16 @@ impl ReadState {
                         condition_cache::insert(key, part, &leading_bits.into());
                     }
                     // Apply the pruner's selection in original block coordinates.
-                    let bitmap = and_selection(Some(bitmap), selected_rows(part)).unwrap();
+                    let bitmap =
+                        and_selection(Some(bitmap), selected_rows(part, block_rows)).unwrap();
                     return Ok(ReadStateOutput {
                         block: DataBlock::empty_with_rows(bitmap.len() - bitmap.null_count()),
                         bitmap_selection: Some(bitmap),
                         scan_stats: BlockScanStats {
-                            rows: part.nums_rows,
-                            bytes: chunk_bytes.decoded(bytes),
+                            rows: block_rows.len,
+                            bytes: chunk_bytes
+                                .for_rows(block_rows.len, part.nums_rows)
+                                .decoded(bytes),
                         },
                     });
                 }
@@ -788,7 +841,7 @@ impl ReadState {
         }
 
         let mut scan_stats = BlockScanStats {
-            rows: part.nums_rows,
+            rows: block_rows.len,
             bytes: 0,
         };
         // The rows the later prewhere stage decodes and filters: those the early stage selects,
@@ -805,7 +858,14 @@ impl ReadState {
                     selection,
                     retained,
                     bytes,
-                } = filter_early_stage(early, part, chunks, cached_rows.as_ref(), exact)?;
+                } = filter_early_stage(
+                    early,
+                    part,
+                    block_rows,
+                    chunks,
+                    cached_rows.as_ref(),
+                    exact,
+                )?;
                 scan_stats.bytes += bytes;
                 (Some(selection), retained)
             }
@@ -813,13 +873,13 @@ impl ReadState {
         };
         // Without the pruner's selection, the early selection holds the rows the early
         // conjuncts select, so the filter's rows can be recorded.
-        let unpruned = selected_rows(part).is_none();
+        let unpruned = selected_rows(part, block_rows).is_none();
         if let (Some(key), Some(selection), true) = (record_leading, &candidates, unpruned)
             && self.early.is_some()
         {
             condition_cache::insert(key, part, selection);
         }
-        let num_rows = candidates.as_ref().map_or(part.nums_rows, |selection| {
+        let num_rows = candidates.as_ref().map_or(block_rows.len, |selection| {
             selection.len() - selection.null_count()
         });
         if let Some(selection) = &candidates
@@ -850,6 +910,7 @@ impl ReadState {
         let mut preread_block = deserialize_selected(
             &self.pre_reader,
             part,
+            block_rows.len,
             pre_columns_chunks,
             candidates.as_ref(),
             self.prewhere_selectivity_threshold,
@@ -902,7 +963,7 @@ impl ReadState {
         let mut bitmap_selection = and_selection(filter_bitmap, runtime_filter_bitmap);
         // The early stage applied the pruner's selection.
         if self.early.is_none()
-            && let Some(rows) = selected_rows(part)
+            && let Some(rows) = selected_rows(part, block_rows)
         {
             let rows = match &candidates {
                 Some(candidates) => compress(candidates, &rows),
@@ -937,6 +998,7 @@ impl ReadState {
         let remain_block = deserialize_selected(
             &self.remain_reader,
             part,
+            block_rows.len,
             remain_columns_chunks,
             bitmap_selection.as_ref(),
             self.prewhere_selectivity_threshold,
@@ -1020,7 +1082,7 @@ impl ReadState {
             Ok(chunks) => chunks,
             Err(columns_chunks) => return Ok(Err(columns_chunks)),
         };
-        let index_selection = selected_rows(part);
+        let index_selection = selected_rows(part, BlockRows::whole(part));
 
         let take_pre = |chunks: &mut BatchChunks| {
             (
@@ -1317,14 +1379,17 @@ fn run_early_stage_batches(
 fn filter_early_stage(
     early: &mut EarlyStage,
     part: &FuseBlockPartInfo,
+    block_rows: BlockRows,
     mut chunks: HashMap<ColumnId, DataItem>,
     candidates: Option<&Bitmap>,
     exact: bool,
 ) -> Result<EarlyStageOutput> {
     if let Some(candidates) = candidates {
-        let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
-        let block = early.reader.deserialize_part(
+        let chunk_bytes =
+            ChunkBytes::of_chunks(part, &chunks).for_rows(block_rows.len, part.nums_rows);
+        let block = early.reader.deserialize_part_with_num_rows(
             part,
+            block_rows.len,
             chunks,
             Some(&RowSelection::from(candidates)),
             Some(&mut early.field_levels),
@@ -1333,7 +1398,7 @@ fn filter_early_stage(
         let bytes = estimate_block_bytes(
             block_logical_bytes(&block),
             block.num_rows(),
-            part.nums_rows,
+            block_rows.len,
             chunk_bytes,
         );
         let bitmap: Bitmap = if exact {
@@ -1343,7 +1408,7 @@ fn filter_early_stage(
         };
         let bitmap = and_selection(
             Some(bitmap),
-            selected_rows(part).map(|rows| compress(candidates, &rows)),
+            selected_rows(part, block_rows).map(|rows| compress(candidates, &rows)),
         )
         .unwrap();
         let retained = (!early.retained_indices.is_empty() && bitmap.null_count() < bitmap.len())
@@ -1359,8 +1424,13 @@ fn filter_early_stage(
             bytes,
         });
     }
-    let pruned = selected_rows(part);
-    if part.nums_rows > MIN_BATCH_ROWS && early.reader.can_parquet_batches() && !chunks.is_empty() {
+    let pruned = selected_rows(part, block_rows);
+    // Batches decode whole column chunks.
+    if block_rows.is_whole(part)
+        && block_rows.len > MIN_BATCH_ROWS
+        && early.reader.can_parquet_batches()
+        && !chunks.is_empty()
+    {
         match into_raw_chunks(chunks) {
             Ok(raw) => {
                 let EarlyBatchesOutput {
@@ -1388,10 +1458,14 @@ fn filter_early_stage(
             Err(whole) => chunks = whole,
         }
     }
-    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
-    let block = early
-        .reader
-        .deserialize_part(part, chunks, None, Some(&mut early.field_levels))?;
+    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks).for_rows(block_rows.len, part.nums_rows);
+    let block = early.reader.deserialize_part_with_num_rows(
+        part,
+        block_rows.len,
+        chunks,
+        None,
+        Some(&mut early.field_levels),
+    )?;
     let bytes = chunk_bytes.decoded(block.memory_size());
     let bitmap: Bitmap = early.filter.select_to_bitmap(&block)?.into();
     let bitmap = and_selection(Some(bitmap), pruned).unwrap();
@@ -1427,9 +1501,18 @@ fn runtime_filter_column_is_read(reader: &BlockReader, name: &str) -> bool {
 }
 
 /// The rows of the block that index pruning selected for output (see
-/// `BlockMetaIndex::selected_rows`). `None` when every row is output.
-fn selected_rows(part: &FuseBlockPartInfo) -> Option<Bitmap> {
-    part.block_meta_index()?.selected_rows(part.nums_rows)
+/// `BlockMetaIndex::selected_rows`) among the `rows` read. `None` when every row of them is
+/// output.
+fn selected_rows(part: &FuseBlockPartInfo, rows: BlockRows) -> Option<Bitmap> {
+    let selected = part.block_meta_index()?.selected_rows(part.nums_rows)?;
+    let selected = match rows.is_whole(part) {
+        true => selected,
+        false => selected.sliced(rows.start, rows.len),
+    };
+    if selected.null_count() == 0 {
+        return None;
+    }
+    Some(selected)
 }
 
 /// Decodes `chunks` for the rows `selection` sets and adds the bytes of the whole block to
@@ -1438,6 +1521,7 @@ fn selected_rows(part: &FuseBlockPartInfo) -> Option<Bitmap> {
 fn deserialize_selected(
     reader: &BlockReader,
     part: &FuseBlockPartInfo,
+    block_rows: usize,
     chunks: HashMap<ColumnId, DataItem>,
     selection: Option<&Bitmap>,
     threshold: u64,
@@ -1447,9 +1531,10 @@ fn deserialize_selected(
     if let Some(selection) =
         selection.filter(|selection| should_push_down_row_selection(selection, threshold))
     {
-        let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
-        let block = reader.deserialize_part(
+        let chunk_bytes = ChunkBytes::of_chunks(part, &chunks).for_rows(block_rows, part.nums_rows);
+        let block = reader.deserialize_part_with_num_rows(
             part,
+            block_rows,
             chunks,
             Some(&RowSelection::from(selection)),
             Some(field_levels),
@@ -1458,13 +1543,19 @@ fn deserialize_selected(
         *bytes += estimate_block_bytes(
             block_logical_bytes(&block),
             block.num_rows(),
-            part.nums_rows,
+            block_rows,
             chunk_bytes,
         );
         return Ok(block);
     }
-    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks);
-    let block = reader.deserialize_part(part, chunks, None, Some(field_levels))?;
+    let chunk_bytes = ChunkBytes::of_chunks(part, &chunks).for_rows(block_rows, part.nums_rows);
+    let block = reader.deserialize_part_with_num_rows(
+        part,
+        block_rows,
+        chunks,
+        None,
+        Some(field_levels),
+    )?;
     *bytes += chunk_bytes.decoded(block.memory_size());
     match selection {
         Some(selection) => block.filter_with_bitmap(selection),
@@ -1510,12 +1601,13 @@ fn shared_column_ids<'a>(stages: impl Iterator<Item = &'a HashSet<ColumnId>>) ->
     shared
 }
 
-/// The raw chunks of `chunks` to decode in batches, or `chunks` back when one of them is a
-/// deserialized column of the column array cache.
+/// The raw chunks of `chunks` to decode in batches, or `chunks` back when one of them is not a
+/// whole chunk to decode: a deserialized column of the column array cache, or the pages of a
+/// narrowed granule read, which hold fewer rows than the block.
 fn into_raw_chunks(
     chunks: HashMap<ColumnId, DataItem>,
 ) -> std::result::Result<BatchChunks, HashMap<ColumnId, DataItem>> {
-    if chunks.values().any(DataItem::is_column_array) {
+    if !chunks.values().all(DataItem::is_raw_data) {
         return Err(chunks);
     }
     Ok(chunks
@@ -1535,7 +1627,7 @@ fn raw_bytes_of_buffers(chunks: &BatchChunks) -> usize {
 
 fn raw_bytes_of_item(item: &DataItem) -> usize {
     match item {
-        DataItem::RawData(buffer) => buffer.len(),
+        DataItem::RawData(buffer) | DataItem::GranuleData(buffer, _) => buffer.len(),
         DataItem::ColumnArray(array) => array.1,
     }
 }
@@ -1566,6 +1658,18 @@ impl ChunkBytes {
 
     fn of_buffers(part: &FuseBlockPartInfo, chunks: &BatchChunks) -> Self {
         Self::new(part, chunks.keys(), raw_bytes_of_buffers(chunks))
+    }
+
+    /// The bytes of `rows` of the `total_rows` rows of the block, for a read narrowed to some
+    /// granules: the statistics describe the whole block.
+    fn for_rows(self, rows: usize, total_rows: usize) -> Self {
+        if rows >= total_rows || total_rows == 0 {
+            return self;
+        }
+        let stats = self
+            .stats
+            .map(|stats| ((stats as u128 * rows as u128) / total_rows as u128) as usize);
+        ChunkBytes { stats, ..self }
     }
 
     fn undecoded(&self) -> usize {

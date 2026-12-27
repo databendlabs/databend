@@ -55,6 +55,8 @@ use databend_common_storages_fuse::operations::ReclusterScanner;
 use databend_common_storages_fuse::operations::SelectedReclusterSegment;
 use databend_common_storages_fuse::operations::build_task_selection;
 use databend_common_storages_fuse::operations::recluster::CandidateScore;
+use databend_common_storages_fuse::operations::recluster::ReclusterBlockStats;
+use databend_common_storages_fuse::operations::recluster::range::planner::HotspotScan;
 use databend_common_storages_fuse::operations::recluster::range::planner::can_reuse_scalar_stats;
 use databend_common_storages_fuse::operations::recluster::select_scalar_segments;
 use databend_common_storages_fuse::operations::recluster::vector::VectorReclusterPlanner;
@@ -523,6 +525,57 @@ async fn test_repack_window_and_conservative_unordered_repack() -> anyhow::Resul
         .await?;
     assert!(!agg_scanner.window_needs_repack(&agg_win[0], &agg_blocks));
     assert!(con_scanner.window_needs_repack(&agg_win[0], &agg_blocks));
+    Ok(())
+}
+
+/// A range with min > max was written by an unsorted block: it is rebuilt from the column
+/// statistics, so the block is sorted again and its window keeps a valid depth scan.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_inverted_block_range_is_not_reused() -> anyhow::Result<()> {
+    let fixture = ReclusterFixture::setup(1000).await?;
+    let thresholds = BlockThresholds::new(1000, 100, 100, 10);
+    let blocks = [(100, 1), (1, 100), (1, 100)].map(|(min, max)| {
+        let mut block = make_recluster_block(0, min, max, 0, 1000, 100, 100);
+        Arc::make_mut(&mut block).col_stats.insert(
+            0,
+            ColumnStatistics::new(Scalar::from(1i32), Scalar::from(100i32), 0, 4, None),
+        );
+        vec![block]
+    });
+    let segments = fixture
+        .write_and_prune(TestFixture::default_table_schema(), blocks, thresholds, 0)
+        .await?;
+    let scanner = fixture.scalar_scanner(thresholds, 0, 0, 1, Aggressive)?;
+    let windows = select_scalar_segments(&scanner, &segments, 8)?;
+    assert_window_coverage(&windows, 0..3);
+    let rt = Arc::new(Runtime::with_worker_threads(2, None)?);
+    let decoded = scanner
+        .gather_blocks(
+            &windows[0],
+            rt,
+            Arc::new(Semaphore::new(4)),
+            can_reuse_scalar_stats,
+        )
+        .await?;
+    let candidates = scanner.candidate_blocks(&decoded);
+    let normalized = candidates
+        .iter()
+        .filter(|block| matches!(block.stats, ReclusterBlockStats::Normalized(_)))
+        .count();
+    assert_eq!(normalized, 1);
+    for block in &candidates {
+        assert_eq!(block.stats().min(), &vec![Scalar::from(1i32)]);
+        assert_eq!(block.stats().max(), &vec![Scalar::from(100i32)]);
+    }
+    let indices = (0..candidates.len()).collect::<Vec<_>>();
+    let scan = HotspotScan::scan_hotspots(
+        &scanner.properties,
+        ReclusterGroup::Level(0),
+        &indices,
+        &candidates,
+    )
+    .expect("the window has a depth hotspot");
+    assert_eq!(scan.peaks.iter().map(|peak| peak.1).max(), Some(3));
     Ok(())
 }
 

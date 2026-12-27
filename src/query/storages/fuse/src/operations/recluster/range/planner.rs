@@ -198,10 +198,16 @@ impl RangeReclusterPlan {
     }
 }
 
+/// Whether `stats` certifies row order under the current cluster key.
+///
+/// A sorted block stores its first and last rows as its range, so a block whose range is
+/// inverted was written unsorted: it is sorted again, with a range rebuilt from its column
+/// statistics, instead of failing the depth calculation of every window that holds it.
 pub fn can_reuse_scalar_stats(properties: &ReclusterProperties, stats: &ClusterStatistics) -> bool {
     stats.cluster_key_id == properties.cluster_key_info.cluster_key_id()
         && stats.min().len() == properties.scalar_cluster_key_types.len()
         && stats.max().len() == properties.scalar_cluster_key_types.len()
+        && ScalarSlice(stats.min()) <= ScalarSlice(stats.max())
 }
 
 /// 1D interval sweep geometry for hotspot identification and wave block ordering.
