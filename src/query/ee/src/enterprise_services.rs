@@ -15,13 +15,13 @@
 use databend_common_config::InnerConfig;
 use databend_common_exception::Result;
 use databend_common_license::license_manager::LicenseManager;
+use databend_enterprise_license::RealLicenseManager;
 use databend_query::sessions::BuildInfoRef;
 
 use crate::attach_table::RealAttachTableHandler;
 use crate::data_mask::RealDatamaskHandler;
 use crate::data_sharing::RealDataSharingHandler;
 use crate::fail_safe::RealFailSafeHandler;
-use crate::license::license_mgr::RealLicenseManager;
 use crate::materialized_view::RealMaterializedViewHandler;
 use crate::resource_management::init_resources_management;
 use crate::row_access_policy::row_access_policy_handler::RealRowAccessPolicyHandler;

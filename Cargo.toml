@@ -120,6 +120,7 @@ databend-common-users = { path = "src/query/users" }
 databend-common-vector = { path = "src/common/vector" }
 databend-common-version = { path = "src/common/version" }
 databend-enterprise-features = { path = "src/query/ee_features" }
+databend-enterprise-license = { path = "src/query/ee/license" }
 databend-enterprise-query = { path = "src/query/ee" }
 databend-functions-scalar-arithmetic = { path = "src/query/functions/src/scalars/arithmetic" }
 databend-functions-scalar-datetime = { path = "src/query/functions/src/scalars/timestamp" }

@@ -129,6 +129,12 @@ fn is_hot_native_crate(name: &str) -> bool {
         .any(|prefix| name == *prefix || name.starts_with(prefix))
 }
 
+/// Binaries that link the execution crates but never run queries, so the ThinLTO backend only has
+/// to lower their bitcode. Optimizing it again costs about as much as for `databend-query`.
+fn is_auxiliary_bin(name: &str) -> bool {
+    matches!(name, "databend_bendsave" | "databend_planner_replay")
+}
+
 struct WrapperEnv {
     disable_selective_lto: bool,
     thinlto_cache_dir: String,
@@ -421,6 +427,14 @@ where
         "-C".into(),
         "link-arg=-Wl,--thinlto-cache-policy=cache_size_bytes=8g".into(),
     ]);
+    if is_auxiliary_bin(&cname) {
+        args.extend([
+            "-C".into(),
+            "link-arg=-Wl,--lto-O0".into(),
+            "-C".into(),
+            "link-arg=-Wl,--lto-CGO0".into(),
+        ]);
+    }
 
     PlannedAction::Rewrite {
         args,
@@ -805,5 +819,38 @@ mod tests {
         assert!(!link_out
             .iter()
             .any(|x| x.contains("--compress-debug-sections")));
+        assert!(!link_out.iter().any(|x| x.contains("--lto-")));
+    }
+
+    #[test]
+    fn links_auxiliary_bins_without_lto_optimization() {
+        let env_cfg = test_env();
+        for (name, auxiliary) in [
+            ("databend_bendsave", true),
+            ("databend_planner_replay", true),
+            ("databend_meta", false),
+            ("databend_metactl", false),
+        ] {
+            let bin_in = to_vec(&[
+                "--crate-name",
+                name,
+                "--crate-type",
+                "bin",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "lto=thin",
+            ]);
+            let PlannedAction::Rewrite { args, .. } =
+                plan_invocation("rustc", &bin_in, &env_cfg, || {
+                    Some("/sysroot/gcc-ld".to_string())
+                })
+            else {
+                panic!("expected Rewrite for {name}");
+            };
+            for flag in ["link-arg=-Wl,--lto-O0", "link-arg=-Wl,--lto-CGO0"] {
+                assert_eq!(args.contains(&flag.to_string()), auxiliary, "{name} {flag}");
+            }
+        }
     }
 }

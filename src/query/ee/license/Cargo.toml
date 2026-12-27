@@ -1,0 +1,25 @@
+[package]
+name = "databend-enterprise-license"
+description = "Verification of Databend Enterprise licenses"
+version = { workspace = true }
+authors = { workspace = true }
+license = "Elastic-2.0"
+publish = { workspace = true }
+edition = { workspace = true }
+
+[dependencies]
+base64 = { workspace = true }
+dashmap = { workspace = true }
+databend-common-base = { workspace = true }
+databend-common-exception = { workspace = true }
+databend-common-license = { workspace = true }
+databend-common-version = { workspace = true }
+jsonwebtoken = { workspace = true }
+jwt-simple = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
