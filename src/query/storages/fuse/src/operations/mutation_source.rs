@@ -178,7 +178,6 @@ impl FuseTable {
         is_delete: bool,
     ) -> Result<(PartStatistics, Partitions)> {
         if is_lazy {
-            let segment_len = snapshot.segments.len();
             let mut segments = Vec::with_capacity(snapshot.segments.len());
             for (idx, segment_location) in snapshot.segments.iter().enumerate() {
                 segments.push(FuseLazyPartInfo::create(idx, segment_location.clone()));
@@ -188,8 +187,8 @@ impl FuseTable {
                     None,
                     snapshot.summary.row_count as usize,
                     snapshot.summary.compressed_byte_size as usize,
-                    segment_len,
-                    segment_len,
+                    snapshot.summary.block_count as usize,
+                    snapshot.summary.block_count as usize,
                 ),
                 Partitions::create(PartitionsShuffleKind::Mod, segments),
             ))
@@ -361,6 +360,7 @@ impl FuseTable {
         ctx: Arc<dyn TableContext>,
         filters: Option<Filters>,
         segment_locations: Vec<SegmentLocation>,
+        plan_id: u32,
     ) -> Result<(Pipeline, Receiver<Result<PartInfoPtr>>)> {
         let pruner = self.create_mutation_pruner(ctx.clone(), filters)?;
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
@@ -430,14 +430,18 @@ impl FuseTable {
         // Only the sinks may hold the senders, otherwise the channel is never closed.
         drop(part_info_tx);
 
-        let data_metrics = self.data_metrics.clone();
         prune_pipeline.set_on_finished(move |info: &ExecutionInfo| {
             if info.res.is_ok() {
                 let partitions_scanned = stats.partitions_scanned.load(Ordering::Relaxed);
                 let num_whole_block_mutation = stats.num_whole_block_mutation.load(Ordering::Relaxed);
                 let num_whole_segment_mutation =
                     stats.num_whole_segment_mutation.load(Ordering::Relaxed);
-                data_metrics.inc_partitions_scanned(partitions_scanned as u64);
+                ctx.set_pruned_partitions_stats(plan_id, PartStatistics {
+                    partitions_scanned,
+                    read_rows: stats.read_rows.load(Ordering::Relaxed),
+                    read_bytes: stats.read_bytes.load(Ordering::Relaxed),
+                    ..Default::default()
+                });
                 metrics_inc_deletion_block_range_pruned_whole_block_nums(
                     num_whole_block_mutation as u64,
                 );

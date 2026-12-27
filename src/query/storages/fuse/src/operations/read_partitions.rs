@@ -439,8 +439,10 @@ impl FuseTable {
                         Some(snapshot_location),
                         read_info.row_count,
                         read_info.compressed_byte_size,
+                        // The planning read budget uses the number of lazy tasks.
+                        // Pruning replaces this estimate with the surviving blocks.
                         segment_len,
-                        segment_len,
+                        read_info.block_count,
                     );
                     // Carried to the prune pipeline through the plan, see
                     // `do_build_prune_pipeline`.
@@ -534,7 +536,11 @@ impl FuseTable {
         };
 
         if enable_prune_cache {
-            if let Some((stat, part)) = Self::check_prune_cache(&derterministic_cache_key) {
+            if let Some((mut stat, part)) = Self::check_prune_cache(&derterministic_cache_key) {
+                // Cache entries are shared with eager pruning. The coordinator
+                // already counted the snapshot, regardless of who filled it.
+                stat.partitions_total = 0;
+                stat.pruning_stats = plan.statistics.pruning_stats.clone();
                 ctx.set_pruned_partitions_stats(plan_id, stat);
                 let sender = part_info_tx.clone();
                 info!("Retrieved pruning result from cache");
@@ -561,9 +567,8 @@ impl FuseTable {
             Arc::new(self.build_fuse_pruner(ctx.clone(), push_downs, table_schema.clone(), dal)?);
         // Segment zone map pruning ran in `do_read_partitions`, before the lazy
         // parts were created; its numbers travel in the plan statistics. The
-        // reported total stays the segment count before that step.
+        // snapshot's block count is already recorded by the coordinator.
         let plan_stats = &plan.statistics.pruning_stats;
-        let mut partitions_total = lazy_init_segments.len();
         if plan_stats.segments_zone_map_pruning_before > 0 {
             pruner
                 .pruning_ctx
@@ -573,7 +578,6 @@ impl FuseTable {
                     plan_stats.segments_zone_map_pruning_after as u64,
                     plan_stats.segments_zone_map_pruning_cost,
                 );
-            partitions_total = plan_stats.segments_zone_map_pruning_before;
         }
 
         match segment_format {
@@ -586,7 +590,6 @@ impl FuseTable {
                     lazy_init_segments,
                     part_info_tx,
                     derterministic_cache_key,
-                    partitions_total,
                     plan_id,
                 )?;
             }
@@ -598,7 +601,7 @@ impl FuseTable {
                     plan.scan_id,
                     lazy_init_segments,
                     part_info_tx,
-                    derterministic_cache_key,
+                    plan_id,
                     table_schema,
                     internal_column_names,
                 )?;
@@ -645,10 +648,13 @@ impl FuseTable {
             _ => None,
         };
         if enable_prune_cache
-            && let Some(cached_result) = Self::check_prune_cache(&derterministic_cache_key)
+            && let Some((mut stats, parts)) = Self::check_prune_cache(&derterministic_cache_key)
         {
             info!("Retrieved snapshot block pruning result from cache");
-            return Ok((cached_result.0, cached_result.1, None));
+            // The caller owns the total: snapshot blocks for eager scans,
+            // zero for a worker pruning a subset of lazy segments.
+            stats.partitions_total = summary;
+            return Ok((stats, parts, None));
         }
 
         let mut pruner = self.build_fuse_pruner(
@@ -772,7 +778,6 @@ impl FuseTable {
         segments: Vec<SegmentLocation>,
         part_info_tx: Sender<Result<PartInfoPtr>>,
         derterministic_cache_key: Option<String>,
-        partitions_total: usize,
         plan_id: u32,
     ) -> Result<()> {
         // Every stage of this pipeline works on whole segments, so there is no
@@ -937,8 +942,6 @@ impl FuseTable {
             derterministic_cache_key,
             limit,
             pruner.clone(),
-            self.data_metrics.clone(),
-            partitions_total,
         ));
         prune_pipeline.add_sink(|input| {
             SendPartInfoSink::create(
@@ -1012,7 +1015,7 @@ impl FuseTable {
         scan_id: usize,
         segments: Vec<SegmentLocation>,
         part_info_tx: Sender<Result<PartInfoPtr>>,
-        _derterministic_cache_key: Option<String>,
+        plan_id: u32,
         table_schema: TableSchemaRef,
         internal_column_names: HashSet<String>,
     ) -> Result<()> {
@@ -1138,6 +1141,7 @@ impl FuseTable {
         )?;
         // TODO(Sky): deal with sample
         let dry_run = matches!(ctx.get_query_kind(), QueryKind::Explain);
+        let stats = Arc::new(parking_lot::Mutex::new(PartStatistics::default_exact()));
         prune_pipeline.add_sink(|input| {
             ColumnOrientedBlockPruneSink::create(
                 input,
@@ -1147,8 +1151,17 @@ impl FuseTable {
                 runtime_filter_prune_context.clone(),
                 runtime_scan_filters.clone(),
                 dry_run,
+                stats.clone(),
             )
         })?;
+        prune_pipeline.set_on_finished(move |info: &ExecutionInfo| {
+            if info.res.is_ok() {
+                let mut stats = stats.lock().clone();
+                stats.pruning_stats = pruner.pruning_stats();
+                ctx.set_pruned_partitions_stats(plan_id, stats);
+            }
+            Ok(())
+        });
         // TODO(Sky): populate prune cache , deal with topn prune
         Ok(())
     }
@@ -1311,12 +1324,6 @@ impl FuseTable {
             partitions_scanned,
             pruning_stats,
         );
-
-        // Update context statistics.
-        self.data_metrics
-            .inc_partitions_total(partitions_total as u64);
-        self.data_metrics
-            .inc_partitions_scanned(partitions_scanned as u64);
 
         Ok((statistics, parts))
     }

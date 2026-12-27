@@ -61,6 +61,8 @@ pub struct MutationPruneStats {
     /// Blocks left by the pruning, like `partitions_scanned` of `read_partitions_with_metas`;
     /// the segments deleted as a whole are not scanned.
     pub partitions_scanned: AtomicUsize,
+    pub read_rows: AtomicUsize,
+    pub read_bytes: AtomicUsize,
     pub num_whole_block_mutation: AtomicUsize,
     pub num_whole_segment_mutation: AtomicUsize,
 }
@@ -262,7 +264,10 @@ impl MutationBlockPruneTransform {
         }
 
         let mut parts = Vec::with_capacity(block_metas.len());
+        let (mut rows, mut bytes) = (0, 0);
         for (index, block_meta) in block_metas {
+            rows += block_meta.row_count as usize;
+            bytes += block_meta.block_size as usize;
             let whole_block_mutation = self
                 .full_deletion_matcher
                 .matches_block(&index, &block_meta);
@@ -286,6 +291,8 @@ impl MutationBlockPruneTransform {
                 })));
             parts.push(part);
         }
+        self.stats.read_rows.fetch_add(rows, Ordering::Relaxed);
+        self.stats.read_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.stats
             .partitions_scanned
             .fetch_add(parts.len(), Ordering::Relaxed);

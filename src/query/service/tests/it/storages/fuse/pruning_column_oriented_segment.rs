@@ -67,7 +67,7 @@ async fn apply_snapshot_pruning(
     op: Operator,
     bloom_index_cols: BloomIndexColumns,
     fuse_table: &FuseTable,
-    cache_key: Option<String>,
+    plan_id: u32,
 ) -> Result<Vec<PartInfoPtr>> {
     let ctx: Arc<dyn TableContext> = ctx;
     let segment_locs = table_snapshot.segments.clone();
@@ -94,7 +94,7 @@ async fn apply_snapshot_pruning(
         0,
         segment_locs,
         res_tx,
-        cache_key,
+        plan_id,
         schema.clone(),
         HashSet::new(),
     )?;
@@ -117,6 +117,9 @@ async fn apply_snapshot_pruning(
         got.push(segment);
     }
 
+    let stats = ctx.get_pruned_partitions_stats();
+    assert_eq!(stats[&plan_id].partitions_scanned, got.len());
+    assert_eq!(stats[&plan_id].partitions_total, 0);
     Ok(got)
 }
 
@@ -301,7 +304,6 @@ async fn test_snapshot_pruner() -> anyhow::Result<()> {
     ];
 
     for (id, (extra, expected_blocks, expected_rows)) in extras.into_iter().enumerate().take(3) {
-        let cache_key = Some(format!("test_block_pruner_{}", id));
         let parts = apply_snapshot_pruning(
             snapshot.clone(),
             table.get_table_info().schema(),
@@ -310,7 +312,7 @@ async fn test_snapshot_pruner() -> anyhow::Result<()> {
             fuse_table.get_operator(),
             fuse_table.bloom_index_cols(),
             fuse_table,
-            cache_key.clone(),
+            id as u32,
         )
         .await?;
         let rows = parts

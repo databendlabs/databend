@@ -51,6 +51,26 @@ select_session_id=$(echo $response | jq -r '.session_id')
 echo "Select Query ID: $select_query_id"
 echo "Select Session ID: $select_session_id"
 
+# Four segments exceed the cluster size. Keep the DELETE predicate inside
+# the first block so the entire segment cannot be dropped from metadata.
+for base in 10 20 30; do
+  execute_query_silent "insert into t values ($base)"
+done
+partition_query_ids=()
+for sql in \
+    "settings (enable_distributed_pruning=1, enable_prune_cache=1) select sum(a) from t where a < 3" \
+    "settings (enable_distributed_pruning=1, enable_prune_cache=1) select sum(a) from t where a < 3" \
+    "settings (enable_distributed_pruning=0, enable_prune_cache=1) select sum(a) from t where a < 3" \
+    "settings (enable_distributed_pruning=1, enable_prune_pipeline=0) select sum(a) from t where a < 3" \
+    "update t set a = a + 1 where a = 1" \
+    "delete from t where a = 3"; do
+  response=$(execute_query "$sql")
+  id=$(echo "$response" | jq -er 'select(.state == "Succeeded") | .id') || { echo "$response"; exit 1; }
+  partition_query_ids+=("'$id'")
+done
+PARTITION_QUERY_IDS=$(IFS=,; echo "${partition_query_ids[*]}")
+export PARTITION_QUERY_IDS
+
 execute_query_silent "drop user if exists wrong_pass_user"
 
 execute_query_silent "create user wrong_pass_user identified by 'secure_password'"
@@ -69,13 +89,13 @@ done
 # above to cover every runner.
 history_ready=false
 for _ in {1..30}; do
-  history_response=$(execute_query "SELECT (SELECT count(*) FROM system_history.query_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.profile_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.access_history WHERE query_id = '$select_query_id'), (SELECT count(*) FROM system_history.login_history WHERE session_id = '$select_session_id')")
+  history_response=$(execute_query "SELECT (SELECT count(*) FROM system_history.query_history WHERE query_id IN ('$query_id', $PARTITION_QUERY_IDS)), (SELECT count(*) FROM system_history.profile_history WHERE query_id = '$query_id'), (SELECT count(*) FROM system_history.access_history WHERE query_id = '$select_query_id'), (SELECT count(*) FROM system_history.login_history WHERE session_id = '$select_session_id')")
   if [ "$(echo "$history_response" | jq -r '.state')" = "Succeeded" ]; then
     query_count=$(echo "$history_response" | jq -r '.data[0][0] // 0')
     profile_count=$(echo "$history_response" | jq -r '.data[0][1] // 0')
     access_count=$(echo "$history_response" | jq -r '.data[0][2] // 0')
     login_count=$(echo "$history_response" | jq -r '.data[0][3] // 0')
-    if [ "$query_count" -eq 1 ] 2>/dev/null \
+    if [ "$query_count" -eq $((1 + ${#partition_query_ids[@]})) ] 2>/dev/null \
         && [ "$profile_count" -eq 1 ] 2>/dev/null \
         && [ "$access_count" -eq 1 ] 2>/dev/null \
         && [ "$login_count" -ge 1 ] 2>/dev/null; then

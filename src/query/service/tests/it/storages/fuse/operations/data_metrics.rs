@@ -69,11 +69,11 @@ async fn run_and_observe(fixture: &TestFixture, sql: &str) -> Result<Observed> {
     let stream = interpreter.execute(ctx.clone()).await?;
     stream.try_collect::<Vec<DataBlock>>().await?;
 
-    let data_metrics = ctx.get_data_metrics();
+    let (partitions_scanned, partitions_total) = ctx.partition_counts();
     Ok(Observed {
         io_stats: ctx.get_io_stats(),
-        partitions_scanned: data_metrics.get_partitions_scanned(),
-        partitions_total: data_metrics.get_partitions_total(),
+        partitions_scanned,
+        partitions_total,
         scan_bytes: ctx.get_scan_progress_value().bytes,
         write_bytes: ctx.get_write_progress_value().bytes,
     })

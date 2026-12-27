@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_exception::ErrorCode;
@@ -32,9 +33,13 @@ use databend_common_sql::optimizer::ir::RelExpr;
 use databend_common_sql::optimizer::ir::StatContext;
 use databend_common_sql::plans::PhysicalRelOperator;
 use databend_common_storages_fuse::FuseLazyPartInfo;
+use databend_common_storages_stream::stream_table::STREAM_ENGINE;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use databend_storages_common_table_meta::table::FUSE_ENGINE;
 
+use crate::physical_plans::MutationSource;
+use crate::physical_plans::PhysicalPlanCast;
 use crate::physical_plans::explain::PlanStatsInfo;
 use crate::physical_plans::finalize_broadcast_right_joins;
 use crate::physical_plans::optimize_distributed_fuse_pruning;
@@ -140,21 +145,44 @@ impl PhysicalPlanBuilder {
         Ok(plan)
     }
 
+    #[recursive::recursive]
     fn publish_synchronous_pruning_stats(&self, plan: &PhysicalPlan) {
-        let mut sources = Vec::new();
-        plan.get_all_data_source(&mut sources);
-
-        for (plan_id, source) in sources {
-            // Lazy sources are pruned by a pipeline later, which publishes the
-            // complete statistics then; what they carry now (such as zone map
-            // pruning numbers) is an input to that pipeline, not a result.
-            let first = source.parts.partitions.first();
-            let is_lazy = first.is_some_and(|p| p.as_any().is::<FuseLazyPartInfo>());
-            if !is_lazy && source.statistics.pruning_stats != Default::default() {
-                self.ctx
-                    .set_pruned_partitions_stats(plan_id, source.statistics);
+        // Only leaves own pruning results. In particular, a FuseBlockRead and
+        // its FusePrune refer to the same scan on either side of an exchange.
+        let mut children = plan.children().peekable();
+        if children.peek().is_some() {
+            for child in children {
+                self.publish_synchronous_pruning_stats(child);
             }
+            return;
         }
+        let (parts, stats) = if let Some(source) = MutationSource::from_physical_plan(plan) {
+            (&source.partitions, &source.statistics)
+        } else if let Some(source) = plan.try_find_single_data_source() {
+            let is_fuse = matches!(&source.source_info, DataSourceInfo::TableSource(t)
+                if matches!(t.engine(), FUSE_ENGINE | STREAM_ENGINE));
+            if !is_fuse && source.statistics.pruning_stats == Default::default() {
+                return;
+            }
+            (&source.parts, &source.statistics)
+        } else {
+            return;
+        };
+        // The snapshot block count belongs to the coordinator. Workers publish
+        // only what survived pruning on their own subset of segments.
+        let stats = if parts
+            .partitions
+            .first()
+            .is_some_and(|p| p.as_any().is::<FuseLazyPartInfo>())
+        {
+            PartStatistics {
+                partitions_total: stats.partitions_total,
+                ..PartStatistics::default_exact()
+            }
+        } else {
+            stats.clone()
+        };
+        self.ctx.set_pruned_partitions_stats(plan.get_id(), stats);
     }
 
     #[async_recursion::async_recursion(#[recursive::recursive])]

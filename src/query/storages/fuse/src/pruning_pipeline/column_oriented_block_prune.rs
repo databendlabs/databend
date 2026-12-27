@@ -18,6 +18,7 @@ use std::sync::Arc;
 use async_channel::Sender;
 use chrono::DateTime;
 use databend_common_catalog::plan::PartInfoPtr;
+use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::block_id_in_segment;
 use databend_common_catalog::runtime_filter_info::RuntimeScanFilters;
 use databend_common_catalog::runtime_filter_info::RuntimeScanStatistics;
@@ -40,6 +41,7 @@ use databend_storages_common_table_meta::meta::ColumnMetaV0;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Compression;
 use databend_storages_common_table_meta::meta::column_oriented_segment::*;
+use parking_lot::Mutex;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::PrunedColumnOrientedSegmentMeta;
@@ -58,6 +60,7 @@ pub struct ColumnOrientedBlockPruneSink {
     /// statistics are the product, so pruning must run to completion instead
     /// of stopping when the receiver disconnects.
     dry_run: bool,
+    stats: Arc<Mutex<PartStatistics>>,
 }
 
 impl ColumnOrientedBlockPruneSink {
@@ -69,6 +72,7 @@ impl ColumnOrientedBlockPruneSink {
         runtime_filter_prune_context: Option<RuntimeFilterPruneContext>,
         runtime_scan_filters: RuntimeScanFilters,
         dry_run: bool,
+        stats: Arc<Mutex<PartStatistics>>,
     ) -> Result<ProcessorPtr> {
         Ok(ProcessorPtr::create(AsyncSinker::create(
             input,
@@ -79,6 +83,7 @@ impl ColumnOrientedBlockPruneSink {
                 runtime_filter_prune_context,
                 runtime_scan_filters,
                 dry_run,
+                stats,
             },
         )))
     }
@@ -156,6 +161,7 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
             let inverted_index_pruner = inverted_index_pruner.clone();
             let inverted_index_metas = segment.inverted_index_metas(block_idx)?;
             let sender = self.sender.as_ref().unwrap().clone();
+            let stats = self.stats.clone();
             let compression_col = compression_col.clone();
             let block_size_col = block_size_col.clone();
             let row_count_col = row_count_col.clone();
@@ -349,6 +355,12 @@ impl AsyncSink for ColumnOrientedBlockPruneSink {
                         vec![],
                     );
 
+                    {
+                        let mut stats = stats.lock();
+                        stats.partitions_scanned += 1;
+                        stats.read_rows += row_count as usize;
+                        stats.read_bytes += block_size as usize;
+                    }
                     let _ = sender.send(Ok(part_info)).await;
                     Ok(())
                 })

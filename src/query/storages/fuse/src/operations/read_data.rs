@@ -26,6 +26,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::TableDataType;
 use databend_common_pipeline::core::Pipeline;
+use databend_common_pipeline::core::PlanScope;
 use databend_common_pipeline::sources::EmptySource;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::TableSnapshot;
@@ -257,6 +258,7 @@ impl FuseTable {
             let table_schema = self.schema_with_stream();
             let push_downs = plan.push_downs.clone();
             let ctx = ctx.clone();
+            let plan_id = PlanScope::get_plan_scope().map(|scope| scope.id);
             let (tx, rx) = async_channel::bounded(max_io_requests);
             pipeline.set_on_init(move || {
                 // We cannot use the runtime associated with the query to avoid increasing its lifetime.
@@ -267,7 +269,7 @@ impl FuseTable {
                     let handler = runtime.spawn(async move {
                         match table
                             .prune_snapshot_blocks(
-                                ctx,
+                                ctx.clone(),
                                 push_downs,
                                 table_schema,
                                 lazy_init_segments,
@@ -277,7 +279,10 @@ impl FuseTable {
                             )
                             .await
                         {
-                            Ok((_, partitions, _)) => {
+                            Ok((stats, partitions, _)) => {
+                                if let Some(id) = plan_id {
+                                    ctx.set_pruned_partitions_stats(id, stats);
+                                }
                                 for part in partitions.partitions {
                                     // the sql may be killed or early stop, ignore the error
                                     if let Err(_e) = tx.send(Ok(part)).await {

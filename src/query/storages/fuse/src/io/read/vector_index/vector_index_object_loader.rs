@@ -43,7 +43,7 @@ use crate::io::FuseCaches;
 
 // OpenDAL's scheme/name/root do not identify the endpoint (e.g. S3 name is just the bucket).
 // Assign a non-reused identity to each live backend info instead. Unlike the outer accessor,
-// this identity survives per-table StorageMetricsLayer wrappers. Replacing a backend cannot
+// this identity survives operator layering. Replacing a backend cannot
 // accidentally reuse an old cache namespace.
 type StorageNamespace = (Weak<AccessorInfo>, Uuid);
 static STORAGE_NAMESPACES: LazyLock<Mutex<Vec<StorageNamespace>>> =
