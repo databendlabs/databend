@@ -26,6 +26,7 @@ use super::ParquetTable;
 use crate::ParquetPart;
 use crate::ParquetPruner;
 use crate::ParquetSourceType;
+use crate::RowGroupQueue;
 use crate::parquet_reader::ParquetReaderBuilder;
 use crate::source::ParquetSource;
 use crate::utils::calc_parallelism;
@@ -111,6 +112,7 @@ impl ParquetTable {
         };
 
         let topk = Arc::new(topk);
+        let row_group_queue = Arc::new(RowGroupQueue::default());
         pipeline.add_source(
             |output| {
                 ParquetSource::create(
@@ -124,6 +126,8 @@ impl ParquetTable {
                     plan.push_downs.clone(),
                     table_schema.clone(),
                     op.clone(),
+                    row_group_queue.clone(),
+                    None,
                 )
             },
             num_threads,

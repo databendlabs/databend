@@ -44,6 +44,7 @@ use databend_common_storages_parquet::ParquetPart;
 use databend_common_storages_parquet::ParquetReaderBuilder;
 use databend_common_storages_parquet::ParquetSource;
 use databend_common_storages_parquet::ParquetSourceType;
+use databend_common_storages_parquet::RowGroupQueue;
 
 const RESULT_SCAN: &str = "result_scan";
 
@@ -176,6 +177,8 @@ impl Table for ResultScan {
                     plan.push_downs.clone(),
                     table_schema.clone(),
                     op.clone(),
+                    Arc::new(RowGroupQueue::default()),
+                    None,
                 )
             },
             1,

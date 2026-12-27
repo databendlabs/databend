@@ -24,7 +24,6 @@ use databend_common_catalog::cache_policy::CachePolicy;
 use databend_common_catalog::catalog::StorageDescription;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::InternalColumnType;
-use databend_common_catalog::plan::ParquetReadOptions;
 use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
@@ -59,6 +58,8 @@ use databend_common_storages_parquet::ParquetReaderBuilder;
 use databend_common_storages_parquet::ParquetSchemaResolver;
 use databend_common_storages_parquet::ParquetSource;
 use databend_common_storages_parquet::ParquetSourceType;
+use databend_common_storages_parquet::RowGroupPruner;
+use databend_common_storages_parquet::RowGroupQueue;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::table::ChangeType;
@@ -423,16 +424,21 @@ impl IcebergTable {
                 .push_downs
                 .as_ref()
                 .and_then(|p| p.top_k(&self.schema()));
-            let read_options = ParquetReadOptions::default()
-                .with_prune_row_groups(true)
-                .with_prune_pages(false);
+            let row_group_pruner = RowGroupPruner::try_create(
+                ctx.clone(),
+                plan.scan_id,
+                &table_schema,
+                &schema_resolver.read_schema(),
+                plan.push_downs.as_ref(),
+            )?
+            .map(Arc::new);
+            let row_group_queue = Arc::new(RowGroupQueue::default());
             let mut builder = ParquetReaderBuilder::create(
                 ctx.clone(),
                 op.clone(),
                 table_schema.clone(),
                 arrow_schema,
             )?
-            .with_options(read_options)
             .with_schema_resolver(schema_resolver)
             .with_push_downs(plan.push_downs.as_ref());
 
@@ -459,6 +465,8 @@ impl IcebergTable {
                         plan.push_downs.clone(),
                         table_schema.clone(),
                         op.clone(),
+                        row_group_queue.clone(),
+                        row_group_pruner.clone(),
                     )
                 },
                 max_threads,

@@ -24,10 +24,10 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransform;
 use databend_common_pipeline_transforms::AsyncAccumulatingTransformer;
 use databend_storages_common_pruner::BlockMetaIndex;
+use databend_storages_common_pruner::RuntimeFilterPruneContext;
 use databend_storages_common_table_meta::meta::BlockMeta;
 
 use crate::pruning::BlockPruner;
-use crate::pruning_pipeline::RuntimeFilterPruneContext;
 use crate::pruning_pipeline::block_metas_meta::BlockMetasMeta;
 use crate::pruning_pipeline::block_prune_result_meta::BlockPruneResult;
 

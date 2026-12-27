@@ -21,13 +21,12 @@ use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_pipeline::core::OutputPort;
-use databend_common_sql::IndexType;
 
 const RUNTIME_FILTER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const RUNTIME_FILTER_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub async fn wait_runtime_filters(
-    scan_id: IndexType,
+    scan_id: usize,
     output: &Arc<OutputPort>,
     abort_notify: Arc<WatchNotify>,
     runtime_filter_ready: &[Arc<RuntimeFilterReady>],
@@ -36,7 +35,7 @@ pub async fn wait_runtime_filters(
 }
 
 pub async fn wait_runtime_filters_for_pruning(
-    scan_id: IndexType,
+    scan_id: usize,
     abort_notify: Arc<WatchNotify>,
     runtime_filter_ready: &[Arc<RuntimeFilterReady>],
 ) -> Result<()> {
@@ -44,7 +43,7 @@ pub async fn wait_runtime_filters_for_pruning(
 }
 
 async fn wait_runtime_filters_inner(
-    scan_id: IndexType,
+    scan_id: usize,
     output: Option<&Arc<OutputPort>>,
     abort_notify: Arc<WatchNotify>,
     runtime_filter_ready: &[Arc<RuntimeFilterReady>],

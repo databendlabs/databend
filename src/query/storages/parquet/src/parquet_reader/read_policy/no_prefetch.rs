@@ -18,6 +18,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::TopKSorter;
+use parking_lot::Mutex;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
@@ -48,7 +49,7 @@ impl ReadPolicyBuilder for NoPretchPolicyBuilder {
         &self,
         mut row_group: InMemoryRowGroup<'_>,
         mut row_selection: Option<RowSelection>,
-        _sorter: &mut Option<TopKSorter>,
+        _sorter: Option<&Mutex<TopKSorter>>,
         batch_size: usize,
         filter: Option<Arc<ParquetPredicate>>,
     ) -> Result<Option<ReadPolicyImpl>> {

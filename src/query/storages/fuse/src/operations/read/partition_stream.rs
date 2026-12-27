@@ -33,9 +33,9 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_pipeline::core::SyncTaskHandle;
 use databend_common_pipeline::core::SyncTaskSet;
 use databend_common_sql::IndexType;
+use databend_storages_common_pruner::wait_runtime_filters;
 
 use crate::operations::read::block_partition_meta::BlockPartitionMeta;
-use crate::operations::read::runtime_filter_wait::wait_runtime_filters;
 
 #[async_trait::async_trait]
 pub trait PartitionStream: Send + Sync {

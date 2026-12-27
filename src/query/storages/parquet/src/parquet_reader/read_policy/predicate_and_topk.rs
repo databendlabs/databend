@@ -23,6 +23,7 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TopKSorter;
+use parking_lot::Mutex;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
@@ -167,7 +168,7 @@ impl ReadPolicyBuilder for PredicateAndTopkPolicyBuilder {
         &self,
         mut row_group: InMemoryRowGroup<'_>,
         mut selection: Option<RowSelection>,
-        sorter: &mut Option<TopKSorter>,
+        sorter: Option<&Mutex<TopKSorter>>,
         batch_size: usize,
         _filter: Option<Arc<ParquetPredicate>>,
     ) -> Result<Option<ReadPolicyImpl>> {
@@ -179,7 +180,7 @@ impl ReadPolicyBuilder for PredicateAndTopkPolicyBuilder {
 
         // Fetch topk columns and check if this row group can be filtered out.
         // Note: we can only check but cannot update the sorter heap because we should evaluate predicate first.
-        if let Some((topk, sorter)) = self.topk.as_ref().zip(sorter.as_ref()) {
+        if let Some((topk, sorter)) = self.topk.as_ref().zip(sorter) {
             row_group
                 .fetch(topk.projection(), selection.as_ref())
                 .await?;
@@ -193,7 +194,7 @@ impl ReadPolicyBuilder for PredicateAndTopkPolicyBuilder {
             )?;
             debug_assert_eq!(block.num_columns(), 1);
             let topk_col = block.columns()[0].as_column().unwrap();
-            if sorter.never_match_any(topk_col) {
+            if sorter.lock().never_match_any(topk_col) {
                 // All rows in current row group are filtered out.
                 return Ok(None);
             }
@@ -234,8 +235,10 @@ impl ReadPolicyBuilder for PredicateAndTopkPolicyBuilder {
         }
 
         // Evaluate topk
-        if let Some((topk, sorter)) = self.topk.as_ref().zip(sorter.as_mut()) {
-            if let Some(block) = evaluate_topk(prefetched, topk, &mut selection, sorter)? {
+        if let Some((topk, sorter)) = self.topk.as_ref().zip(sorter) {
+            if let Some(block) =
+                evaluate_topk(prefetched, topk, &mut selection, &mut sorter.lock())?
+            {
                 prefetched = block;
                 num_rows = prefetched.num_rows();
             } else {

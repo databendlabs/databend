@@ -24,6 +24,7 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TopKSorter;
+use parking_lot::Mutex;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
@@ -139,12 +140,12 @@ impl ReadPolicyBuilder for TopkOnlyPolicyBuilder {
         &self,
         mut row_group: InMemoryRowGroup<'_>,
         mut selection: Option<RowSelection>,
-        sorter: &mut Option<TopKSorter>,
+        sorter: Option<&Mutex<TopKSorter>>,
         batch_size: usize,
         _filter: Option<Arc<ParquetPredicate>>,
     ) -> Result<Option<ReadPolicyImpl>> {
-        debug_assert!(sorter.is_some());
-        let sorter = sorter.as_mut().unwrap();
+        let sorter = sorter
+            .ok_or_else(|| ErrorCode::Internal("the TopK read policy requires a TopK sorter"))?;
         let mut num_rows = selection
             .as_ref()
             .map(|x| x.row_count())
@@ -162,13 +163,14 @@ impl ReadPolicyBuilder for TopkOnlyPolicyBuilder {
             self.topk.read_plan(),
             num_rows,
         )?;
-        let prefetched =
-            if let Some(block) = evaluate_topk(block, &self.topk, &mut selection, sorter)? {
-                block
-            } else {
-                // All rows are filtered out.
-                return Ok(None);
-            };
+        let prefetched = if let Some(block) =
+            evaluate_topk(block, &self.topk, &mut selection, &mut sorter.lock())?
+        {
+            block
+        } else {
+            // All rows are filtered out.
+            return Ok(None);
+        };
 
         // Only store the topk column when we need to output it.
         let prefetched_cols = if self.topk_in_output {

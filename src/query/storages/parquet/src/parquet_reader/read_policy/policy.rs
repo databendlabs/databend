@@ -17,6 +17,7 @@ use std::sync::Arc;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::TopKSorter;
+use parking_lot::Mutex;
 use parquet::arrow::arrow_reader::RowSelection;
 
 use crate::parquet_reader::predicate::ParquetPredicate;
@@ -59,13 +60,15 @@ pub fn default_policy_builders() -> PolicyBuilders {
     ]
 }
 
+/// Row groups of one source are fetched concurrently and share its `sorter`, which is only
+/// locked while evaluating a decoded TopK column, never across an await.
 #[async_trait::async_trait]
 pub trait ReadPolicyBuilder: Send + Sync {
     async fn fetch_and_build(
         &self,
         _row_group: InMemoryRowGroup<'_>,
         _row_selection: Option<RowSelection>,
-        _sorter: &mut Option<TopKSorter>,
+        _sorter: Option<&Mutex<TopKSorter>>,
         _batch_size: usize,
         _filter: Option<Arc<ParquetPredicate>>,
     ) -> Result<Option<ReadPolicyImpl>> {

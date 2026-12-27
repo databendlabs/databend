@@ -52,9 +52,8 @@ impl RowGroupReaderForCopy {
     ) -> Result<Option<ReadPolicyImpl>> {
         let row_group =
             InMemoryRowGroup::new(&part.location, op.clone(), &part.meta, None, *read_settings);
-        let mut _sorter = None;
         self.row_group_reader_builder
-            .fetch_and_build(row_group, None, &mut _sorter, batch_size, None)
+            .fetch_and_build(row_group, None, None, batch_size, None)
             .await
     }
 

@@ -40,8 +40,11 @@ use databend_common_pipeline::core::ProcessorPtr;
 use databend_common_storage::CopyStatus;
 use databend_common_storage::FileStatus;
 use databend_common_storage::OperatorRegistry;
+use databend_storages_common_pruner::RuntimeStatsPruner;
 use databend_storages_common_stage::add_internal_columns_with_meta;
 use parquet::arrow::parquet_to_arrow_schema;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::schema::types::SchemaDescPtr;
 
 use crate::ParquetFileMeta;
 use crate::ParquetFilePart;
@@ -55,24 +58,44 @@ use crate::parquet_reader::DataBlockIterator;
 use crate::parquet_reader::ParquetWholeFileReader;
 use crate::parquet_reader::RowGroupReader;
 use crate::parquet_reader::cached_range_full_read;
-use crate::parquet_reader::policy::ReadPolicyImpl;
+use crate::parquet_reader::reader::DeleteFilter;
 use crate::partition::ParquetRowGroupPart;
 use crate::read_schema::same_read_schema;
 use crate::read_settings::ReadSettings;
+use crate::row_group_pruner::RowGroupPruner;
+use crate::row_group_queue::FetchedRowGroup;
+use crate::row_group_queue::OpenGuard;
+use crate::row_group_queue::RowGroupPrefetcher;
+use crate::row_group_queue::RowGroupQueue;
+use crate::row_group_queue::RowGroupTask;
 
 enum State {
     Init,
-    // Reader, start row, location
-    ReadRowGroup {
-        readers: VecDeque<(ReadPolicyImpl, u64)>,
-        location: String,
-        meta: ParquetFileMeta,
+    /// Prune the row groups of an opened file and hand the rest out to all sources.
+    PruneFile {
+        file: OpenedFile,
+        guard: OpenGuard,
     },
+    ReadRowGroup(FetchedRowGroup),
+    /// All rows of a file were added to `file_order`.
+    FinishFile,
     ReadFiles {
         // Compressed files are fetched concurrently, then decoded one at a time.
         buffers: VecDeque<(Bytes, String, ParquetFileMeta)>,
         reader: Option<SmallFileReader>,
     },
+}
+
+struct OpenedFile {
+    location: String,
+    file_meta: ParquetFileMeta,
+    bucket_option: Option<(usize, usize)>,
+    parquet_meta: Arc<ParquetMetaData>,
+    /// The schema of the file with the field IDs of the table.
+    schema_desc: SchemaDescPtr,
+    reader: Arc<RowGroupReader>,
+    deletes: Option<DeleteFilter>,
+    runtime_pruner: Option<Arc<RuntimeStatsPruner>>,
 }
 
 struct SmallFileReader {
@@ -155,8 +178,10 @@ pub struct ParquetSource {
     // (Because we cannot collect copy status of small parquet files during `read_partition`).
     is_copy: bool,
     copy_status: Arc<CopyStatus>,
-    /// Pushed-down topk sorter.
-    topk_sorter: Option<TopKSorter>,
+
+    row_group_queue: Arc<RowGroupQueue>,
+    row_group_pruner: Option<Arc<RowGroupPruner>>,
+    prefetcher: RowGroupPrefetcher,
 
     internal_columns: Vec<InternalColumnType>,
     table_schema: TableSchemaRef,
@@ -166,6 +191,8 @@ pub struct ParquetSource {
     op_registry: Arc<dyn OperatorRegistry>,
     /// COPY with `SORTED_BY_CLUSTER_KEY`: build blocks from consecutive rows of one file.
     file_order: Option<FileOrder>,
+    /// Whether `file_order` holds a file that is not finished.
+    file_order_reading: bool,
 }
 
 impl ParquetSource {
@@ -181,6 +208,8 @@ impl ParquetSource {
         push_downs: Option<PushDownInfo>,
         table_schema: TableSchemaRef,
         op_registry: Arc<dyn OperatorRegistry>,
+        row_group_queue: Arc<RowGroupQueue>,
+        row_group_pruner: Option<Arc<RowGroupPruner>>,
     ) -> Result<ProcessorPtr> {
         let scan_progress = ctx.get_scan_progress();
         let is_copy = matches!(ctx.get_query_kind(), QueryKind::CopyIntoTable);
@@ -206,6 +235,25 @@ impl ParquetSource {
             _ => None,
         };
 
+        // A file read in order stays in one source.
+        let row_group_queue = if file_order.is_some() {
+            Arc::new(RowGroupQueue::default())
+        } else {
+            row_group_queue
+        };
+
+        let settings = ctx.get_settings();
+        // From Copy Table from Stage, we don't enable cache
+        let read_settings = ReadSettings::from_settings(&settings)?
+            .with_enable_cache(source_type != ParquetSourceType::StageTable);
+        let max_fetches = settings.get_max_storage_io_requests()? / settings.get_max_threads()?;
+        let prefetcher = RowGroupPrefetcher::new(
+            row_group_queue.clone(),
+            read_settings,
+            topk_sorter,
+            max_fetches.max(1) as usize,
+        );
+
         Ok(ProcessorPtr::create(Box::new(Self {
             source_type,
             output,
@@ -219,13 +267,16 @@ impl ParquetSource {
             state: State::Init,
             is_copy,
             copy_status,
-            topk_sorter,
+            row_group_queue,
+            row_group_pruner,
+            prefetcher,
             internal_columns,
             table_schema,
             push_downs,
             topk,
             op_registry,
             file_order,
+            file_order_reading: false,
         })))
     }
 }
@@ -247,6 +298,10 @@ impl Processor for ParquetSource {
         }
 
         if self.output.is_finished() {
+            // Other sources wait for the tasks of a file this one opened, and nobody takes the
+            // row groups it fetched.
+            self.state = State::Init;
+            self.prefetcher.clear();
             return Ok(Event::Finished);
         }
 
@@ -257,8 +312,10 @@ impl Processor for ParquetSource {
         match self.generated_data.take() {
             None => match &self.state {
                 State::Init => Ok(Event::Async),
-                State::ReadRowGroup { .. } => Ok(Event::Sync),
-                State::ReadFiles { .. } => Ok(Event::Sync),
+                State::PruneFile { .. }
+                | State::ReadRowGroup(_)
+                | State::FinishFile
+                | State::ReadFiles { .. } => Ok(Event::Sync),
             },
             Some(data_block) => {
                 let progress_values = ProgressValues {
@@ -278,48 +335,37 @@ impl Processor for ParquetSource {
 
     fn process(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Init) {
-            State::ReadRowGroup {
-                readers: mut vs,
-                location,
-                meta,
-            } => {
-                if let Some((reader, start_row)) = vs.front_mut() {
-                    if let Some(mut block) = reader.as_mut().read_block()? {
-                        add_internal_columns_with_meta(
-                            &self.internal_columns,
-                            location.clone(),
-                            &mut block,
-                            start_row,
-                            meta.content_key.as_deref(),
-                            meta.last_modified,
-                        );
+            State::PruneFile { file, guard } => guard.push(self.prune_file(file)),
+            State::ReadRowGroup(mut row_group) => {
+                if let Some(mut block) = row_group.policy.read_block()? {
+                    let location = row_group.location.as_str();
+                    add_internal_columns_with_meta(
+                        &self.internal_columns,
+                        location.to_string(),
+                        &mut block,
+                        &mut row_group.start_row,
+                        row_group.file_meta.content_key.as_deref(),
+                        row_group.file_meta.last_modified,
+                    );
 
-                        if self.is_copy {
-                            self.copy_status.add_chunk(location.as_str(), FileStatus {
-                                num_rows_loaded: block.num_rows(),
-                                error: None,
-                            });
-                        }
-                        self.generated_data = match &mut self.file_order {
-                            Some(file_order) => file_order.add(&location, block)?,
-                            None => Some(block),
-                        };
-                    } else {
-                        vs.pop_front();
-                        if vs.is_empty()
-                            && let Some(file_order) = &mut self.file_order
-                        {
-                            // The part holds the whole file: its last rows end here.
-                            self.generated_data = file_order.finish_file()?;
-                        }
+                    if self.is_copy {
+                        self.copy_status.add_chunk(location, FileStatus {
+                            num_rows_loaded: block.num_rows(),
+                            error: None,
+                        });
                     }
-                    self.state = State::ReadRowGroup {
-                        readers: vs,
-                        location,
-                        meta,
+                    self.generated_data = match &mut self.file_order {
+                        Some(file_order) => file_order.add(location, block)?,
+                        None => Some(block),
                     };
+                    self.state = State::ReadRowGroup(row_group);
                 }
-                // Else: The reader is finished. We should try to build another reader.
+                // Else: The row group is finished. We should read the next one.
+            }
+            State::FinishFile => {
+                if let Some(file_order) = &mut self.file_order {
+                    self.generated_data = file_order.finish_file()?;
+                }
             }
             State::ReadFiles {
                 mut buffers,
@@ -366,106 +412,84 @@ impl Processor for ParquetSource {
 
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
-        match std::mem::replace(&mut self.state, State::Init) {
-            State::Init => {
-                if let Some(part) = self.ctx.get_partition() {
-                    match ParquetPart::from_part(&part)? {
-                        // From Copy Table from Stage, we don't enable cache
-                        ParquetPart::RowGroup(part) => {
-                            if let Some(reader) = self
-                                .row_group_reader
-                                .create_read_policy(
-                                    &ReadSettings::from_settings(&self.ctx.get_settings())?
-                                        .with_enable_cache(!matches!(
-                                            self.source_type,
-                                            ParquetSourceType::StageTable
-                                        )),
-                                    part,
-                                    &mut self.topk_sorter,
-                                    None,
-                                    &mut None,
-                                )
-                                .await?
-                            {
-                                self.state = State::ReadRowGroup {
-                                    readers: vec![(reader, part.start_row)].into(),
-                                    location: part.location.clone(),
-                                    meta: ParquetFileMeta::default(),
-                                };
-                            }
-                            // Else: keep in init state.
-                        }
-                        ParquetPart::SmallFiles(parts) => {
-                            // read the small file on parallel
-                            let mut handlers = Vec::with_capacity(parts.len());
-                            for part in parts {
-                                let (op, path) =
-                                    self.row_group_reader.operator(part.file.as_str())?;
-                                let meta = part.meta.clone();
+        while !self.output.is_finished() {
+            if let Some(row_group) = self.prefetcher.next().await? {
+                self.state = State::ReadRowGroup(row_group);
+                return Ok(());
+            }
+            if std::mem::take(&mut self.file_order_reading) {
+                self.state = State::FinishFile;
+                return Ok(());
+            }
 
-                                handlers.push(async move {
-                                    let bs = cached_range_full_read(
-                                        &op,
-                                        path,
-                                        part.compressed_size as _,
-                                        false,
-                                    )
+            let guard = self.row_group_queue.start_open();
+            let Some(part) = self.ctx.get_partition() else {
+                drop(guard);
+                if self.row_group_queue.wait_task().await {
+                    continue;
+                }
+                self.is_finished = true;
+                return Ok(());
+            };
+            match ParquetPart::from_part(&part)? {
+                ParquetPart::RowGroup(part) => guard.push([RowGroupTask {
+                    reader: self.row_group_reader.clone(),
+                    part: part.clone(),
+                    deletes: None,
+                    file_meta: ParquetFileMeta::default(),
+                }]),
+                ParquetPart::SmallFiles(parts) => {
+                    // read the small file on parallel
+                    let mut handlers = Vec::with_capacity(parts.len());
+                    for part in parts {
+                        let (op, path) = self.row_group_reader.operator(part.file.as_str())?;
+                        let meta = part.meta.clone();
+
+                        handlers.push(async move {
+                            let bs =
+                                cached_range_full_read(&op, path, part.compressed_size as _, false)
                                     .await?;
-                                    Ok::<_, ErrorCode>((bs, path.to_owned(), meta))
-                                });
-                            }
-                            let results = futures::future::try_join_all(handlers).await?;
-                            self.state = State::ReadFiles {
-                                buffers: results.into(),
-                                reader: None,
-                            };
-                        }
-                        ParquetPart::File(part) => {
-                            if self.is_copy && self.file_order.is_some() {
-                                // The part holds the whole file: list it in the COPY result
-                                // even if it has no rows, as small files are.
-                                self.copy_status.add_chunk(part.file.as_str(), FileStatus {
-                                    num_rows_loaded: 0,
-                                    error: None,
-                                });
-                            }
-                            let readers = self.get_rows_readers(part, None).await?;
-                            if !readers.is_empty() {
-                                self.state = State::ReadRowGroup {
-                                    readers,
-                                    location: part.file.clone(),
-                                    meta: part.meta.clone(),
-                                };
-                            }
-                        }
-                        ParquetPart::FileWithDeletes { inner, deletes } => {
-                            let readers = self.get_rows_readers(inner, Some(deletes)).await?;
-                            if !readers.is_empty() {
-                                self.state = State::ReadRowGroup {
-                                    readers,
-                                    location: inner.file.clone(),
-                                    meta: inner.meta.clone(),
-                                };
-                            }
-                        }
+                            Ok::<_, ErrorCode>((bs, path.to_owned(), meta))
+                        });
                     }
-                } else {
-                    self.is_finished = true;
+                    let results = futures::future::try_join_all(handlers).await?;
+                    self.state = State::ReadFiles {
+                        buffers: results.into(),
+                        reader: None,
+                    };
+                    return Ok(());
+                }
+                ParquetPart::File(part) => {
+                    if self.file_order.is_some() {
+                        // The part holds the whole file: list it in the COPY result
+                        // even if it has no rows, as small files are.
+                        self.copy_status.add_chunk(part.file.as_str(), FileStatus {
+                            num_rows_loaded: 0,
+                            error: None,
+                        });
+                        self.file_order_reading = true;
+                    }
+                    let file = self.open_file(part, None).await?;
+                    self.state = State::PruneFile { file, guard };
+                    return Ok(());
+                }
+                ParquetPart::FileWithDeletes { inner, deletes } => {
+                    let file = self.open_file(inner, Some(deletes)).await?;
+                    self.state = State::PruneFile { file, guard };
+                    return Ok(());
                 }
             }
-            _ => unreachable!(),
         }
-
         Ok(())
     }
 }
 
 impl ParquetSource {
-    async fn get_rows_readers(
+    async fn open_file(
         &mut self,
         part: &ParquetFilePart,
         delete_files: Option<&[DeleteTask]>,
-    ) -> Result<VecDeque<(ReadPolicyImpl, u64)>> {
+    ) -> Result<OpenedFile> {
         // Let's read the small file directly
         let (op, path) = self.row_group_reader.operator(part.file.as_str())?;
         // We should read the file with row group reader.
@@ -522,7 +546,7 @@ impl ParquetSource {
                 self.ctx.clone(),
                 self.op_registry.clone(),
                 self.table_schema.clone(),
-                schema_desc,
+                schema_desc.clone(),
                 Some(arrow_schema),
                 None,
                 false,
@@ -543,56 +567,80 @@ impl ParquetSource {
             reader
         };
 
-        let should_read = |rowgroup_idx: usize, bucket_option: Option<(usize, usize)>| -> bool {
-            if let Some((bucket, bucket_num)) = bucket_option {
-                return rowgroup_idx % bucket_num == bucket;
-            }
-            true
+        let deletes = match delete_files {
+            Some(delete_files) => Some(
+                reader
+                    .load_deletes(&meta, part.file.as_str(), delete_files)
+                    .await?,
+            ),
+            None => None,
+        };
+        let runtime_pruner = match &self.row_group_pruner {
+            Some(pruner) => pruner.runtime_stats_pruner().await?,
+            None => None,
         };
 
-        let mut start_row = 0;
-        let mut readers = VecDeque::with_capacity(meta.num_row_groups());
-        // Deleted files only belong to the same Parquet, so they only need to be loaded once
-        let mut buf_delete_selection = None;
-        let delete_info = delete_files.as_ref().map(|tasks| (meta.as_ref(), *tasks));
+        Ok(OpenedFile {
+            location: part.file.clone(),
+            file_meta: part.meta.clone(),
+            bucket_option: part.bucket_option,
+            parquet_meta: meta,
+            schema_desc,
+            reader,
+            deletes,
+            runtime_pruner,
+        })
+    }
 
-        for (rowgroup_idx, rg) in meta.row_groups().iter().enumerate() {
+    fn prune_file(&self, file: OpenedFile) -> Vec<RowGroupTask> {
+        let OpenedFile {
+            location,
+            file_meta,
+            bucket_option,
+            parquet_meta,
+            schema_desc,
+            reader,
+            mut deletes,
+            runtime_pruner,
+        } = file;
+        let row_groups = parquet_meta.row_groups();
+        let keeps = self
+            .row_group_pruner
+            .as_ref()
+            .map(|pruner| pruner.prune(&schema_desc, row_groups, runtime_pruner.as_deref()));
+
+        let mut start_row = 0;
+        let mut tasks = Vec::with_capacity(row_groups.len());
+        for (idx, rg) in row_groups.iter().enumerate() {
             let row_group_start = start_row;
-            // filter by bucket option
-            if !should_read(rowgroup_idx, part.bucket_option) {
-                start_row += rg.num_rows() as u64;
+            start_row += rg.num_rows() as u64;
+            let deletes = deletes
+                .as_mut()
+                .map(|deletes| deletes.split_off(rg.num_rows() as usize));
+            if bucket_option.is_some_and(|(bucket, bucket_num)| idx % bucket_num != bucket)
+                || keeps.as_ref().is_some_and(|keeps| !keeps[idx])
+            {
                 continue;
             }
 
-            let part = ParquetRowGroupPart {
-                location: part.file.clone(),
-                start_row: row_group_start,
-                meta: rg.clone(),
-                schema_index: 0,
-                uncompressed_size: rg.total_byte_size() as u64,
-                compressed_size: rg.compressed_size() as u64,
-                sort_min_max: None,
-                omit_filter: false,
-                page_locations: None,
-                selectors: None,
-            };
-
-            let reader = reader
-                .create_read_policy(
-                    &ReadSettings::from_settings(&self.ctx.get_settings())?
-                        .with_enable_cache(!from_stage_table),
-                    &part,
-                    &mut self.topk_sorter,
-                    delete_info,
-                    &mut buf_delete_selection,
-                )
-                .await?;
-
-            if let Some(reader) = reader {
-                readers.push_back((reader, part.start_row));
-            }
-            start_row += rg.num_rows() as u64;
+            tasks.push(RowGroupTask {
+                reader: reader.clone(),
+                part: ParquetRowGroupPart {
+                    location: location.clone(),
+                    start_row: row_group_start,
+                    meta: rg.clone(),
+                    schema_index: 0,
+                    uncompressed_size: rg.total_byte_size() as u64,
+                    compressed_size: rg.compressed_size() as u64,
+                    sort_min_max: None,
+                    omit_filter: false,
+                    page_locations: None,
+                    selectors: None,
+                },
+                deletes,
+                file_meta: file_meta.clone(),
+            });
         }
-        Ok(readers)
+        tasks
     }
 }

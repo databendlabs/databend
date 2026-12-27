@@ -20,5 +20,6 @@ mod streaming_load_reader;
 pub use builder::ParquetReaderBuilder;
 pub use full_reader::ParquetFileReader;
 pub use full_reader::ParquetWholeFileReader;
+pub(crate) use row_group_reader::DeleteFilter;
 pub use row_group_reader::RowGroupReader;
 pub use streaming_load_reader::InmMemoryFile;
