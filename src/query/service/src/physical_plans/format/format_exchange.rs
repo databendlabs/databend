@@ -20,6 +20,7 @@ use databend_common_sql::executor::physical_plans::FragmentKind;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::IPhysicalPlan;
 use crate::physical_plans::PhysicalPlanMeta;
+use crate::physical_plans::ReclusterRangeSource;
 use crate::physical_plans::format::FormatContext;
 use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::format::format_output_columns;
@@ -59,15 +60,36 @@ impl<'a> PhysicalFormat for ExchangeFormatter<'a> {
                 ),
                 FragmentKind::Expansive => "Broadcast".to_string(),
                 FragmentKind::Merge => "Merge".to_string(),
-                FragmentKind::GlobalShuffle => format!(
-                    "Hash({})",
-                    self.inner
-                        .keys
-                        .iter()
-                        .map(|key| { key.as_expr(&BUILTIN_FUNCTIONS).sql_display() })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                FragmentKind::GlobalShuffle => {
+                    if let Some(src) = self
+                        .inner
+                        .input
+                        .as_any()
+                        .downcast_ref::<ReclusterRangeSource>()
+                    {
+                        if src.total_phase_a_blocks == 0 {
+                            "SliceDispatch(zero_network_shuffle)".to_string()
+                        } else if src.fallback_global_sort {
+                            "GlobalSortCollect".to_string()
+                        } else {
+                            format!(
+                                "RangeShuffle(split_keys: {}, buckets: {}, pass_through: fast_zstd)",
+                                src.split_keys.len(),
+                                src.num_buckets
+                            )
+                        }
+                    } else {
+                        format!(
+                            "Hash({})",
+                            self.inner
+                                .keys
+                                .iter()
+                                .map(|key| { key.as_expr(&BUILTIN_FUNCTIONS).sql_display() })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                }
             })),
         ];
 

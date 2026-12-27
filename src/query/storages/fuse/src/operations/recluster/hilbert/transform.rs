@@ -35,9 +35,9 @@ use databend_storages_common_table_meta::table::HILBERT_CLUSTER_DIMENSIONS;
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
 
-use super::hilbert_range_exchange::HilbertRangeExchange;
-use super::hilbert_range_exchange::HilbertSample;
-use super::hilbert_range_exchange::mix64;
+use super::exchange::HilbertRangeExchange;
+use super::exchange::HilbertSample;
+use super::exchange::mix64;
 
 enum HilbertWorkerPhase {
     Sampling(FixedSizeSampler<HilbertSample, SmallRng>),

@@ -3537,8 +3537,6 @@ dependencies = [
  "prost 0.14.3",
  "rand 0.8.5",
  "seq-marked",
- "serde",
- "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tonic",

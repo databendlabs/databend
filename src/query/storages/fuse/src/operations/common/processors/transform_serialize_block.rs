@@ -47,9 +47,6 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use opendal::Operator;
 
-use super::recluster_inverted_index_merge::ReclusterIndexInput;
-use super::recluster_inverted_index_merge::ReclusterIndexOutput;
-use super::recluster_inverted_index_merge::ReclusterIndexRowRange;
 use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::BlockSerialization;
@@ -65,6 +62,9 @@ use crate::operations::common::RewrittenColumnGroup;
 use crate::operations::mutation::ClusterStatsGenType;
 use crate::operations::mutation::CompactIndexTarget;
 use crate::operations::mutation::SerializeDataMeta;
+use crate::operations::recluster::ReclusterIndexInput;
+use crate::operations::recluster::ReclusterIndexOutput;
+use crate::operations::recluster::ReclusterIndexRowRange;
 use crate::statistics::ClusterStatsGenerator;
 
 #[allow(clippy::large_enum_variant)]
