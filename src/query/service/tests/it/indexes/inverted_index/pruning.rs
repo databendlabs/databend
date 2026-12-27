@@ -557,7 +557,6 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         test_tbl_name.to_string(),
         index_name.clone(),
         None,
-        None,
     );
     let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter

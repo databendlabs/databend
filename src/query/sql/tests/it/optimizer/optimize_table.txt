@@ -85,3 +85,17 @@ status: error
 code: 1006
 message: OPTIMIZE TABLE takes COMPACT at most once
 
+=== duplicate_recluster_stage_rejected ===
+description: Specifying RECLUSTER twice fails during binding.
+sql: OPTIMIZE TABLE t_clustered RECLUSTER, REFRESH, RECLUSTER FINAL
+status: error
+code: 1006
+message: OPTIMIZE TABLE takes RECLUSTER at most once
+
+=== duplicate_refresh_stage_rejected ===
+description: Specifying REFRESH twice fails during binding.
+sql: OPTIMIZE TABLE t_plain REFRESH INDEX, REFRESH VIRTUAL COLUMN
+status: error
+code: 1006
+message: OPTIMIZE TABLE takes REFRESH at most once
+

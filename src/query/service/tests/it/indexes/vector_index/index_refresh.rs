@@ -127,36 +127,34 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     let res = catalog.create_table_index(req2).await;
     assert!(res.is_ok());
 
-    let mk_plan = |idx: &str| {
-        RefreshPlan::legacy_table_index(
+    let refresh = |ctx: Arc<QueryContext>, idx: &str| {
+        let plan = RefreshPlan::legacy_table_index(
             databend_common_ast::ast::TableIndexType::Vector,
             fixture.default_catalog_name(),
             fixture.default_db_name(),
             fixture.default_table_name(),
             idx.to_string(),
             None,
-            None,
-        )
+        );
+        async move {
+            let interpreter = RefreshInterpreter::try_create(ctx.clone(), plan)?;
+            interpreter
+                .execute(ctx)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        }
     };
 
     // Refresh the first vector index
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name1))?;
-    let _ = interpreter
-        .execute(ctx.clone())
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
+    refresh(ctx.clone(), &index_name1).await?;
 
     let index_names = vec![index_name1.clone()];
     check_index_data(ctx.clone(), table.clone(), index_names).await?;
 
     let ctx = fixture.new_query_ctx().await?;
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name2))?;
-    let _ = interpreter
-        .execute(ctx.clone())
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
+    refresh(ctx.clone(), &index_name2).await?;
 
     let index_names = vec![index_name1.clone(), index_name2.clone()];
     check_index_data(ctx.clone(), table.clone(), index_names).await?;
@@ -183,12 +181,7 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     // Refresh the first vector index again
     let ctx = fixture.new_query_ctx().await?;
     let table = table.refresh(ctx.as_ref()).await?;
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name1))?;
-    let _ = interpreter
-        .execute(ctx.clone())
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
+    refresh(ctx.clone(), &index_name1).await?;
 
     let index_names = vec![index_name1, index_name2];
     check_index_data(ctx.clone(), table.clone(), index_names).await?;

@@ -12,20 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Virtual column sidecar maintenance helpers (`plan`, `processors`, and `vacuum`).
+//! Virtual column sidecar maintenance helpers (`sampler`, `sidecar`, and `vacuum`).
 
-mod plan;
-mod processors;
+mod sampler;
+mod sidecar;
 mod vacuum;
 
-pub(crate) use plan::SegmentPlanner;
-pub(crate) use plan::VirtualColumnRefreshPartInfo;
-pub(crate) use plan::empty_virtual_paths_mutation;
-pub(crate) use plan::needs_sidecar_refresh;
-pub(crate) use plan::plan_refresh_virtual_column;
-pub use plan::virtual_column_source_fields;
-pub(crate) use processors::build_virtual_column_state;
-pub(crate) use processors::write_virtual_column_sidecar;
+pub(crate) use sampler::SegmentPlanner;
+pub(crate) use sampler::VcLayoutJob;
+pub(crate) use sampler::empty_virtual_paths_mutation;
+pub(crate) use sampler::exceeds_segment_limit;
+pub(crate) use sampler::needs_sidecar_refresh;
+pub use sampler::virtual_column_source_fields;
+pub(crate) use sidecar::build_virtual_column_state;
+pub(crate) use sidecar::write_virtual_column_sidecar;
 pub use vacuum::VirtualColumnVacuumResult;
 pub use vacuum::cleanup_vacuum_virtual_column_files;
 pub use vacuum::do_vacuum_virtual_column;

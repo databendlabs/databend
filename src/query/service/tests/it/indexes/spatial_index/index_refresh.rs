@@ -146,33 +146,31 @@ async fn test_fuse_do_refresh_spatial_index() -> anyhow::Result<()> {
     };
     catalog.create_table_index(req2).await?;
 
-    let mk_plan = |idx: &str| {
-        RefreshPlan::legacy_table_index(
+    let refresh = |ctx: Arc<QueryContext>, idx: &str| {
+        let plan = RefreshPlan::legacy_table_index(
             databend_common_ast::ast::TableIndexType::Spatial,
             fixture.default_catalog_name(),
             fixture.default_db_name(),
             fixture.default_table_name(),
             idx.to_string(),
             None,
-            None,
-        )
+        );
+        async move {
+            let interpreter = RefreshInterpreter::try_create(ctx.clone(), plan)?;
+            interpreter
+                .execute(ctx)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        }
     };
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name1))?;
-    let _ = interpreter
-        .execute(ctx.clone())
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
+    refresh(ctx.clone(), &index_name1).await?;
 
     check_index_data(ctx.clone(), table.clone(), vec![index_name1.clone()]).await?;
 
     let ctx = fixture.new_query_ctx().await?;
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name2))?;
-    let _ = interpreter
-        .execute(ctx.clone())
-        .await?
-        .try_collect::<Vec<_>>()
-        .await?;
+    refresh(ctx.clone(), &index_name2).await?;
 
     check_index_data(ctx.clone(), table.clone(), vec![index_name1, index_name2]).await?;
 

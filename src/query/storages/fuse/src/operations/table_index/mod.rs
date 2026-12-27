@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Table-index refresh entry points, dirty-state helpers, and artifact builders.
+//! Table-index definitions, dirty-state predicates, and artifact builders.
 
+mod assemble;
+mod build;
 mod inverted_index;
 mod meta;
 mod plan;
-mod processors;
-mod refresh;
 
+pub(crate) use assemble::IndexArtifactAssembler;
 pub(crate) use meta::IndexArtifact;
 pub(crate) use meta::IndexSpec;
 pub(crate) use plan::IndexPresence;
@@ -28,7 +29,3 @@ pub(crate) use plan::load_existing_bloom_meta;
 pub(crate) use plan::load_existing_spatial_meta;
 pub(crate) use plan::needs_ngram_refresh;
 pub(crate) use plan::needs_spatial_refresh;
-pub(crate) use processors::IndexArtifactAssembler;
-pub(crate) use refresh::check_index_schema;
-pub use refresh::do_refresh_table_index;
-pub(crate) use refresh::get_refresh_index;

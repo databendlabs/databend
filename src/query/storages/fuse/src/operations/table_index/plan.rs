@@ -45,7 +45,6 @@ use crate::FuseTable;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::read::bloom::block_filter_reader::load_index_meta;
 use crate::io::read::load_spatial_index_meta;
-use crate::operations::table_index::get_refresh_index;
 use crate::operations::table_index::inverted_index::RefreshInvertedIndex;
 use crate::operations::table_index::meta::IndexSpec;
 
@@ -66,7 +65,12 @@ pub(crate) fn build_index_specs(
     let operator = table.get_operator();
     let mut specs = Vec::with_capacity(index_names.len());
     for name in index_names.iter().collect::<BTreeSet<_>>() {
-        let index = get_refresh_index(table, name)?;
+        let index = table
+            .get_table_info()
+            .meta
+            .indexes
+            .get(name)
+            .ok_or_else(|| ErrorCode::RefreshIndexError(format!("Index: {name} not found")))?;
         if index.index_type == TableIndexType::Bloom {
             return Err(ErrorCode::RefreshIndexError(format!(
                 "BLOOM index {name} is not supported by this release and cannot be refreshed"

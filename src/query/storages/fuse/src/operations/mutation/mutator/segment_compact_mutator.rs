@@ -340,16 +340,13 @@ impl<'a> SegmentCompactor<'a> {
         'chunks: for locations in segments.rchunks(chunk_size) {
             let chunk_start = chunk_end - locations.len();
             chunk_end = chunk_start;
-            let mut to_read = Vec::with_capacity(locations.len());
-            let mut to_read_indices = Vec::with_capacity(locations.len());
-            for (offset, loc) in locations.iter().enumerate() {
-                if self.claimed_segments.contains(&loc.0) {
-                    self.compacted_state.skipped_claimed_segments = true;
-                    continue;
-                }
-                to_read.push(loc.clone());
-                to_read_indices.push(chunk_start + offset);
-            }
+            let (to_read, to_read_indices, skipped) =
+                crate::operations::filter_unclaimed_segment_chunk(
+                    locations,
+                    chunk_start,
+                    &self.claimed_segments,
+                );
+            self.compacted_state.skipped_claimed_segments |= skipped;
             if to_read.is_empty() {
                 continue;
             }

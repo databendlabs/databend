@@ -15,42 +15,58 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::Expr;
-use databend_common_ast::ast::*;
-use databend_common_ast::visit::*;
-use databend_common_catalog::plan as cplan;
+use databend_common_ast::visit::VisitControl;
+use databend_common_ast::visit::Visitor;
+use databend_common_ast::visit::Walk;
+use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
-use databend_common_exception::*;
-use databend_common_expression::*;
-use databend_common_sql as sql;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::ComputedExpr;
+use databend_common_expression::TableField;
 use databend_common_sql::ColumnEntry;
+use databend_common_sql::NameResolutionContext;
 use databend_common_sql::ScalarBinder;
+use databend_common_sql::bind_table;
+use databend_common_sql::normalize_identifier;
+use databend_common_sql::parse_computed_table_field_index_expr;
 use databend_common_sql::plans::RefreshSelection;
 use databend_common_sql::plans::ScalarExpr;
 
-use crate::sessions::*;
+use crate::interpreters::common::table_maintenance::scalar_to_push_down;
+use crate::sessions::QueryContext;
+use crate::sessions::TableContextSettings;
 
 pub(crate) fn is_pure_location_refresh_selection(
     ctx: &Arc<QueryContext>,
     table: &dyn Table,
-    loc_sel: &Option<RefreshSelection>,
-    sel: &Option<Expr>,
+    location_selection: &Option<RefreshSelection>,
+    selection: &Option<Expr>,
 ) -> Result<bool> {
-    let (Some(_), Some(sel)) = (loc_sel, sel) else {
+    let (Some(_), Some(selection)) = (location_selection, selection) else {
         return Ok(false);
     };
-    let Expr::BinaryOp { left, right, .. } = sel else {
+    let Expr::BinaryOp { left, right, .. } = selection else {
         return Ok(true);
     };
-    let nc = sql::NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
+    let name_ctx = NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
     let schema = table.schema();
-    let is_col = |e: &Expr| match e {
-        Expr::ColumnRef { column: c, .. } if c.database.is_none() && c.table.is_none() => {
-            matches!(&c.column, ColumnID::Name(id) if schema.column_with_name(&sql::normalize_identifier(id, &nc).name).is_some())
+    let references_table_column = |expr: &Expr| match expr {
+        Expr::ColumnRef { column, .. } if column.database.is_none() && column.table.is_none() => {
+            matches!(
+                &column.column,
+                ColumnID::Name(ident)
+                    if schema
+                        .column_with_name(&normalize_identifier(ident, &name_ctx).name)
+                        .is_some()
+            )
         }
         _ => false,
     };
-    Ok(!is_col(left) && !is_col(right))
+    Ok(!references_table_column(left) && !references_table_column(right))
 }
 
 pub(crate) fn validate_refresh_data_predicate(
@@ -58,13 +74,14 @@ pub(crate) fn validate_refresh_data_predicate(
     table: &Arc<dyn Table>,
     expr: &Expr,
 ) -> Result<ScalarExpr> {
-    struct AstGuard;
-    impl Visitor for AstGuard {
+    struct PredicateGuard;
+    impl Visitor for PredicateGuard {
         type Error = ErrorCode;
         type Break = ();
-        fn visit_expr(&mut self, e: &Expr) -> Result<VisitControl<()>> {
+
+        fn visit_expr(&mut self, expr: &Expr) -> Result<VisitControl<()>> {
             if matches!(
-                e,
+                expr,
                 Expr::Exists { .. }
                     | Expr::Subquery { .. }
                     | Expr::InSubquery { .. }
@@ -78,65 +95,73 @@ pub(crate) fn validate_refresh_data_predicate(
             Ok(VisitControl::Continue)
         }
     }
-    let _ = expr.walk(&mut AstGuard)?;
+    let _ = expr.walk(&mut PredicateGuard)?;
 
-    let tm = &table.get_table_info().meta;
-    if tm.row_access_policy_columns_ids.is_some() || tm.row_access_policy.is_some() {
+    let table_meta = &table.get_table_info().meta;
+    if table_meta.row_access_policy_columns_ids.is_some() || table_meta.row_access_policy.is_some()
+    {
         return Err(ErrorCode::PermissionDenied(
             "Filtered REFRESH with a data predicate is not allowed on tables protected by a row access policy",
         ));
     }
 
-    let nc = sql::NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
-    let (mut bctx, meta) = sql::bind_table(table.clone())?;
-    let mut binder = ScalarBinder::new(&mut bctx, ctx.clone(), &nc, meta.clone(), &[]);
+    let name_ctx = NameResolutionContext::try_from(ctx.get_settings().as_ref())?;
+    let (mut bind_context, metadata) = bind_table(table.clone())?;
+    let mut binder = ScalarBinder::new(
+        &mut bind_context,
+        ctx.clone(),
+        &name_ctx,
+        metadata.clone(),
+        &[],
+    );
     binder.without_masking_policy();
     let (scalar, _) = binder.bind(expr)?;
 
-    let mask_ids = &tm.column_mask_policy_columns_ids;
-    if mask_ids.is_empty() {
+    let masked_column_ids = &table_meta.column_mask_policy_columns_ids;
+    if masked_column_ids.is_empty() {
         return Ok(scalar);
     }
 
     let schema = table.schema_with_stream();
-    let non_virtual_top: Vec<_> = schema
+    let non_virtual_fields: Vec<_> = schema
         .fields()
         .iter()
-        .filter(|f| !matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_))))
+        .filter(|field| !matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))))
         .collect();
-    let mut masked: HashMap<ColumnId, String> = HashMap::new();
-    fn mark(m: &mut HashMap<ColumnId, String>, f: &TableField, name: &str) {
-        m.insert(f.column_id(), name.into());
-        for leaf in f.leaf_column_ids() {
-            m.insert(leaf, name.into());
+    let mut masked_columns: HashMap<ColumnId, String> = HashMap::new();
+    let mark_field = |map: &mut HashMap<ColumnId, String>, field: &TableField, name: &str| {
+        map.insert(field.column_id(), name.to_string());
+        for leaf in field.leaf_column_ids() {
+            map.insert(leaf, name.to_string());
         }
-    }
-    for f in schema.fields() {
-        if mask_ids.contains_key(&f.column_id()) {
-            mark(&mut masked, f, f.name());
+    };
+    for field in schema.fields() {
+        if masked_column_ids.contains_key(&field.column_id()) {
+            mark_field(&mut masked_columns, field, field.name());
         }
     }
     loop {
         let mut changed = false;
-        for f in schema.fields() {
-            if masked.contains_key(&f.column_id()) {
+        for field in schema.fields() {
+            if masked_columns.contains_key(&field.column_id()) {
                 continue;
             }
-            let Some(ComputedExpr::Stored(stored_sql)) = f.computed_expr() else {
+            let Some(ComputedExpr::Stored(stored_sql)) = field.computed_expr() else {
                 continue;
             };
-            let src = sql::parse_computed_table_field_index_expr(ctx.clone(), &schema, stored_sql)
-                .map_or_else(
-                    |_| Some(f.name().clone()),
-                    |dep| {
-                        dep.column_refs()
-                            .keys()
-                            .filter_map(|&i| schema.fields().get(i))
-                            .find_map(|inp| masked.get(&inp.column_id()).cloned())
-                    },
-                );
-            if let Some(name) = src {
-                mark(&mut masked, f, &name);
+            let masked_source =
+                parse_computed_table_field_index_expr(ctx.clone(), &schema, stored_sql)
+                    .map_or_else(
+                        |_| Some(field.name().clone()),
+                        |dep| {
+                            dep.column_refs()
+                                .keys()
+                                .filter_map(|&idx| schema.fields().get(idx))
+                                .find_map(|input| masked_columns.get(&input.column_id()).cloned())
+                        },
+                    );
+            if let Some(name) = masked_source {
+                mark_field(&mut masked_columns, field, &name);
                 changed = true;
             }
         }
@@ -145,26 +170,27 @@ pub(crate) fn validate_refresh_data_predicate(
         }
     }
 
-    let hit_id = |id: ColumnId, fb: &str| {
-        masked
-            .get(&id)
-            .cloned()
-            .or_else(|| mask_ids.contains_key(&id).then(|| fb.to_string()))
+    let find_masked = |id: ColumnId, fallback: &str| {
+        masked_columns.get(&id).cloned().or_else(|| {
+            masked_column_ids
+                .contains_key(&id)
+                .then(|| fallback.to_string())
+        })
     };
-    let mg = meta.read();
+    let metadata_guard = metadata.read();
     for col_idx in scalar.used_columns() {
-        let hit = match mg.column(col_idx) {
-            ColumnEntry::BaseTableColumn(b) => b
+        let masked_name = match metadata_guard.column(col_idx) {
+            ColumnEntry::BaseTableColumn(col) => col
                 .path_indices
                 .as_ref()
-                .and_then(|p| p.first())
-                .and_then(|&i| non_virtual_top.get(i))
-                .and_then(|f| masked.get(&f.column_id()).cloned())
-                .or_else(|| hit_id(b.column_id, &b.column_name)),
-            ColumnEntry::VirtualColumn(vc) => hit_id(vc.source_column_id, &vc.column_name),
+                .and_then(|path| path.first())
+                .and_then(|&idx| non_virtual_fields.get(idx))
+                .and_then(|field| masked_columns.get(&field.column_id()).cloned())
+                .or_else(|| find_masked(col.column_id, &col.column_name)),
+            ColumnEntry::VirtualColumn(vc) => find_masked(vc.source_column_id, &vc.column_name),
             _ => None,
         };
-        if let Some(col_name) = hit {
+        if let Some(col_name) = masked_name {
             return Err(ErrorCode::PermissionDenied(format!(
                 "Filtered REFRESH with a data predicate cannot reference column '{col_name}' protected by a masking policy"
             )));
@@ -176,27 +202,15 @@ pub(crate) fn validate_refresh_data_predicate(
 pub(super) fn resolve_refresh_filter(
     ctx: &Arc<QueryContext>,
     table: &Arc<dyn Table>,
-    loc_sel: &Option<RefreshSelection>,
-    sel: &Option<Expr>,
-) -> Result<(Option<RefreshSelection>, Option<cplan::PushDownInfo>)> {
-    if is_pure_location_refresh_selection(ctx, table.as_ref(), loc_sel, sel)? {
-        return Ok((loc_sel.clone(), None));
+    location_selection: &Option<RefreshSelection>,
+    selection: &Option<Expr>,
+) -> Result<(Option<RefreshSelection>, Option<PushDownInfo>)> {
+    if is_pure_location_refresh_selection(ctx, table.as_ref(), location_selection, selection)? {
+        return Ok((location_selection.clone(), None));
     }
-    let Some(expr) = sel else {
+    let Some(expr) = selection else {
         return Ok((None, None));
     };
     let scalar = validate_refresh_data_predicate(ctx, table, expr)?;
-    let f = sql::executor::cast_expr_to_non_null_boolean(
-        scalar.as_expr_with(&|c| c.column_name.clone())?,
-    )?;
-    let inv = databend_common_functions::local_fn!("not").call(vec![f.clone()])?;
-    let filters = Some(cplan::Filters {
-        filter: f.as_remote_expr(),
-        inverted_filter: inv.as_remote_expr(),
-    });
-    let pd = cplan::PushDownInfo {
-        filters,
-        ..Default::default()
-    };
-    Ok((None, Some(pd)))
+    Ok((None, Some(scalar_to_push_down(&scalar)?)))
 }

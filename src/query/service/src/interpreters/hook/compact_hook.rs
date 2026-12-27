@@ -23,14 +23,11 @@ use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::CompactionLimits;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::is_materialized_view_engine;
-use databend_common_sql::optimizer::ir::SExpr;
 use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::OptimizeCompactBlock;
 use databend_common_sql::plans::ReclusterPlan;
-use databend_common_sql::plans::RelOperator;
 use log::info;
 
-use crate::interpreters::Interpreter;
 use crate::interpreters::OptimizeCompactBlockInterpreter;
 use crate::interpreters::ReclusterTableInterpreter;
 use crate::interpreters::common::metrics_inc_compact_hook_compact_time_ms;
@@ -165,19 +162,19 @@ async fn compact_table(
 
     let compact_start = Instant::now();
     let compact_result: Result<()> = async {
-        // do compact.
-        let compact_block = RelOperator::CompactBlock(OptimizeCompactBlock {
+        let compact_block = OptimizeCompactBlock {
             catalog: compact_target.catalog.clone(),
             database: compact_target.database.clone(),
             table: compact_target.table.clone(),
             expected_table_id: Some(compact_target.table_id),
             limit: compaction_limits.clone(),
-        });
-        let s_expr = SExpr::create_leaf(Arc::new(compact_block));
-        let compact_interpreter =
-            OptimizeCompactBlockInterpreter::try_create(ctx.clone(), s_expr, lock_opt.clone())?;
-        let build_res = compact_interpreter.execute2().await?;
-        debug_assert!(build_res.main_pipeline.is_empty());
+        };
+        let compact_interpreter = OptimizeCompactBlockInterpreter::try_create(
+            ctx.clone(),
+            compact_block,
+            lock_opt.clone(),
+        )?;
+        compact_interpreter.run_compact().await?;
         Ok(())
     }
     .await;
@@ -249,10 +246,7 @@ async fn compact_table(
                     recluster,
                     allow_segment_claims,
                 )?;
-                // Recluster will be done in `ReclusterTableInterpreter::execute2` directly,
-                // we do not need to use `PipelineCompleteExecutor` to execute it.
-                let build_res = recluster_interpreter.execute2().await?;
-                debug_assert!(build_res.main_pipeline.is_empty());
+                recluster_interpreter.run_recluster().await?;
                 Ok(())
             }
             .await;

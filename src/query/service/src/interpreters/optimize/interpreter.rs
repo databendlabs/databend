@@ -18,12 +18,14 @@ use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_sql::plans::OptimizeCompactBlock;
 use databend_common_sql::plans::OptimizePlan;
 use databend_common_sql::plans::Plan;
 use futures::future::BoxFuture;
 
 use super::OptimizeCompactBlockInterpreter;
 use super::OptimizeCompactSegmentInterpreter;
+use super::explain::stage_action_name;
 use crate::interpreters::Interpreter;
 use crate::interpreters::ReclusterTableInterpreter;
 use crate::interpreters::RefreshInterpreter;
@@ -113,12 +115,12 @@ impl Interpreter for OptimizeInterpreter {
     }
 
     #[async_backtrace::framed]
-    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+    fn execute2(&self) -> BoxFuture<'_, Result<PipelineBuildResult>> {
         Box::pin(async move {
             let stages = &self.plan.stages;
             let mut reports = Vec::with_capacity(stages.len());
             for (index, stage) in stages.iter().enumerate() {
-                let action = action_name(stage)?;
+                let action = stage_action_name(stage)?;
                 let _scope = self.ctx.enter_status_scope(format!(
                     "OPTIMIZE {}/{} {action}",
                     index + 1,
@@ -133,9 +135,11 @@ impl Interpreter for OptimizeInterpreter {
                         reports.extend(refresh.refresh().await?);
                     }
                     Plan::OptimizeCompactBlock { s_expr } => {
+                        let compact_plan: OptimizeCompactBlock =
+                            s_expr.plan().clone().try_into()?;
                         let compact = OptimizeCompactBlockInterpreter::try_create(
                             self.ctx.clone(),
-                            *s_expr.clone(),
+                            compact_plan,
                             LockTableOption::LockWithRetry,
                         )?;
                         reports.push(self.run_stage(action, compact.run_compact()).await?);
@@ -167,17 +171,5 @@ impl Interpreter for OptimizeInterpreter {
             }
             PipelineBuildResult::from_blocks(vec![MaintenanceReport::to_block(&reports)])
         })
-    }
-}
-
-fn action_name(stage: &Plan) -> Result<&'static str> {
-    match stage {
-        Plan::OptimizeCompactBlock { .. } => Ok("COMPACT"),
-        Plan::OptimizeCompactSegment(_) => Ok("COMPACT SEGMENT"),
-        Plan::ReclusterTable(_) => Ok("RECLUSTER"),
-        Plan::Refresh(_) => Ok("REFRESH"),
-        _ => Err(ErrorCode::Internal(format!(
-            "OPTIMIZE has no stage for the plan {stage:?}"
-        ))),
     }
 }

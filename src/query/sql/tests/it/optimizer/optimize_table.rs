@@ -109,6 +109,18 @@ async fn test_optimize_table_plans() -> Result<()> {
             setup_sqls: setup,
             sql: "OPTIMIZE TABLE t_plain COMPACT, COMPACT SEGMENT",
         },
+        SqlTestCase {
+            name: "duplicate_recluster_stage_rejected",
+            description: "Specifying RECLUSTER twice fails during binding.",
+            setup_sqls: setup,
+            sql: "OPTIMIZE TABLE t_clustered RECLUSTER, REFRESH, RECLUSTER FINAL",
+        },
+        SqlTestCase {
+            name: "duplicate_refresh_stage_rejected",
+            description: "Specifying REFRESH twice fails during binding.",
+            setup_sqls: setup,
+            sql: "OPTIMIZE TABLE t_plain REFRESH INDEX, REFRESH VIRTUAL COLUMN",
+        },
     ];
 
     let mut file = open_golden_file("optimizer", "optimize_table.txt")?;

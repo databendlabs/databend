@@ -68,7 +68,6 @@ use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::clusters::ClusterHelper;
-use crate::physical_plans::format::FormatContext;
 use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
@@ -371,11 +370,13 @@ impl IPhysicalPlan for ReclusterRangeSource {
                 FormatTreeNode::new(format!("pipeline: [{}]", stages.join(" -> "))),
             ]
         };
-        Ok(Box::new(ReclusterCustomFormatter {
-            meta: &self.meta,
-            nodes,
-            child: None,
-        }))
+        Ok(
+            crate::physical_plans::format::SimplePhysicalFormat::with_nodes(
+                &self.meta,
+                nodes,
+                vec![],
+            ),
+        )
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
@@ -672,11 +673,13 @@ impl IPhysicalPlan for ReclusterRangeSink {
                 slice_children,
             ));
         }
-        Ok(Box::new(ReclusterCustomFormatter {
-            meta: &self.meta,
-            nodes,
-            child: Some(self.input.formatter()?),
-        }))
+        Ok(
+            crate::physical_plans::format::SimplePhysicalFormat::with_nodes(
+                &self.meta,
+                nodes,
+                vec![self.input.formatter()?],
+            ),
+        )
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
@@ -918,11 +921,13 @@ impl IPhysicalPlan for Recluster {
                 out
             }
         };
-        Ok(Box::new(ReclusterCustomFormatter {
-            meta: &self.meta,
-            nodes,
-            child: None,
-        }))
+        Ok(
+            crate::physical_plans::format::SimplePhysicalFormat::with_nodes(
+                &self.meta,
+                nodes,
+                vec![],
+            ),
+        )
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
@@ -1048,44 +1053,4 @@ fn format_vkr_key_ranges(slices: &[NodeTightBlocks]) -> Vec<String> {
             }
         })
         .collect()
-}
-
-struct ReclusterCustomFormatter<'a> {
-    meta: &'a PhysicalPlanMeta,
-    nodes: Vec<FormatTreeNode<String>>,
-    child: Option<Box<dyn PhysicalFormat + 'a>>,
-}
-
-impl PhysicalFormat for ReclusterCustomFormatter<'_> {
-    fn get_meta(&self) -> &PhysicalPlanMeta {
-        self.meta
-    }
-
-    #[recursive::recursive]
-    fn format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
-        let mut children = self.nodes.clone();
-        if let Some(child) = &self.child {
-            children.push(child.dispatch(ctx)?);
-        }
-        Ok(FormatTreeNode::with_children(
-            self.meta.name.clone(),
-            children,
-        ))
-    }
-
-    #[recursive::recursive]
-    fn format_join(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
-        if let Some(child) = &self.child {
-            return child.format_join(ctx);
-        }
-        Ok(FormatTreeNode::new(self.meta.name.clone()))
-    }
-
-    #[recursive::recursive]
-    fn partial_format(&self, ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
-        if let Some(child) = &self.child {
-            return child.partial_format(ctx);
-        }
-        Ok(FormatTreeNode::new(self.meta.name.clone()))
-    }
 }

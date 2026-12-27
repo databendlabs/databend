@@ -49,22 +49,44 @@ pub(crate) enum SegmentClaimAttempt {
 /// releases them before the next round.
 #[derive(Clone, Copy)]
 pub(crate) struct SegmentClaimCoordinator {
-    enabled: bool,
+    max_segments_per_round: Option<usize>,
 }
 
 impl SegmentClaimCoordinator {
     pub(crate) fn new(ctx: &QueryContext, allow_claims: bool, is_temp_table: bool) -> Result<Self> {
         let enabled =
             allow_claims && !is_temp_table && ctx.get_settings().get_enable_table_lock()?;
-        Ok(Self { enabled })
+        Ok(Self {
+            max_segments_per_round: enabled.then_some(MAX_SEGMENT_LOCATIONS_PER_CLAIM),
+        })
+    }
+
+    pub(crate) fn with_segment_cap(mut self, cap: usize) -> Self {
+        self.max_segments_per_round = self.max_segments_per_round.map(|max| max.min(cap));
+        self
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
-        self.enabled
+        self.max_segments_per_round.is_some()
     }
 
     pub(crate) fn max_segments_per_round(&self) -> Option<usize> {
-        self.enabled.then_some(MAX_SEGMENT_LOCATIONS_PER_CLAIM)
+        self.max_segments_per_round
+    }
+
+    pub(crate) fn round_segment_limit(&self, remaining: Option<usize>) -> Option<usize> {
+        match (self.max_segments_per_round, remaining) {
+            (Some(cap), Some(rem)) => Some(rem.min(cap)),
+            (Some(cap), None) => Some(cap),
+            (None, rem) => rem,
+        }
+    }
+
+    pub(crate) fn explain_coordination(&self) -> String {
+        match self.max_segments_per_round {
+            Some(cap) => format!("segment_claims (max_segments_per_round: {cap})"),
+            None => "none".to_string(),
+        }
     }
 
     pub(crate) async fn claimed_segments(
@@ -72,7 +94,7 @@ impl SegmentClaimCoordinator {
         ctx: &QueryContext,
         table_id: u64,
     ) -> Result<HashSet<String>> {
-        if !self.enabled {
+        if !self.is_enabled() {
             return Ok(HashSet::new());
         }
         CoordinationManager::instance()
@@ -86,7 +108,9 @@ impl SegmentClaimCoordinator {
         table_id: u64,
         segments: Vec<String>,
     ) -> Result<SegmentClaimAttempt> {
-        if !self.enabled || segments.is_empty() || segments.len() > MAX_SEGMENT_LOCATIONS_PER_CLAIM
+        if !self.is_enabled()
+            || segments.is_empty()
+            || segments.len() > MAX_SEGMENT_LOCATIONS_PER_CLAIM
         {
             return Ok(SegmentClaimAttempt::Acquired(None));
         }
@@ -103,7 +127,7 @@ impl SegmentClaimCoordinator {
     }
 
     pub(crate) async fn wait_released(&self, ctx: &QueryContext, table_id: u64) {
-        if self.enabled {
+        if self.is_enabled() {
             CoordinationManager::instance()
                 .wait_query_segment_claims_released(ctx, table_id)
                 .await;

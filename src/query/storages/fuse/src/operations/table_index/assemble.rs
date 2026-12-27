@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Async helper that uploads built table-index artifacts and merges metadata into `BlockMeta`.
+//! Async uploader that writes built table-index artifacts and merges metadata into `BlockMeta`.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -24,7 +24,6 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
-use databend_common_expression::DataBlock;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
@@ -37,6 +36,7 @@ use databend_storages_common_index::filters::BlockFilter;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::StatisticsOfVectorColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::Versioned;
 use futures::future::try_join_all;
@@ -44,7 +44,6 @@ use log::info;
 use opendal::Operator;
 use parquet::file::metadata::KeyValue;
 
-use super::transform_build_index::build_index_artifacts_for_block;
 use crate::FuseTable;
 use crate::io::BlockWriter;
 use crate::io::BloomIndexState;
@@ -57,22 +56,50 @@ use crate::io::read::load_vector_index_meta;
 use crate::operations::table_index::inverted_index::write_pending_inverted_index;
 use crate::operations::table_index::meta::BuiltSpatialIndex;
 use crate::operations::table_index::meta::IndexArtifact;
-use crate::operations::table_index::meta::IndexSpec;
-use crate::operations::table_index::meta::WrittenVectorIndex;
 use crate::operations::table_index::plan::bloom_index_path;
 use crate::operations::table_index::plan::load_existing_bloom_meta;
 use crate::operations::table_index::plan::load_existing_spatial_meta;
 
+struct WrittenVectorIndex {
+    metas: Vec<BlockIndexMeta>,
+    statistics: Option<StatisticsOfVectorColumns>,
+}
+
 #[derive(Clone)]
 pub(crate) struct IndexArtifactAssembler {
-    ctx: Arc<dyn TableContext>,
-    operator: Operator,
-    locations: TableMetaLocationGenerator,
-    table_meta_timestamps: TableMetaTimestamps,
+    pub(super) ctx: Arc<dyn TableContext>,
+    pub(super) operator: Operator,
+    pub(super) locations: TableMetaLocationGenerator,
+    pub(super) read_settings: ReadSettings,
+    pub(super) table_meta_timestamps: TableMetaTimestamps,
     active_vector_versions: BTreeMap<String, String>,
 }
 
 impl IndexArtifactAssembler {
+    pub(crate) fn create(
+        ctx: Arc<dyn TableContext>,
+        table: &FuseTable,
+        read_settings: ReadSettings,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Self {
+        let active_vector_versions = table
+            .get_table_info()
+            .meta
+            .indexes
+            .iter()
+            .filter(|(_, index)| index.index_type == TableIndexType::Vector)
+            .map(|(name, index)| (name.clone(), index.version.clone()))
+            .collect();
+        Self {
+            ctx,
+            operator: table.get_operator(),
+            locations: table.meta_location_generator().clone(),
+            read_settings,
+            table_meta_timestamps,
+            active_vector_versions,
+        }
+    }
+
     #[async_backtrace::framed]
     pub(crate) async fn upload_and_apply_artifacts(
         &self,
@@ -131,8 +158,6 @@ impl IndexArtifactAssembler {
         if !inverted.is_empty() {
             let mut metas = updated.inverted_index_metas.take().unwrap_or_default();
             metas.retain(|old| !inverted.iter().any(|new| new.index_name == old.index_name));
-            // Preserve the existing accounting: retained bundle sizes plus the
-            // newly written bundles and their siblings.
             let retained_size: u64 = metas.iter().map(|meta| meta.size).sum();
             let total = retained_size + inverted.iter().map(|index| index.total_size).sum::<u64>();
             metas.extend(
@@ -154,49 +179,6 @@ impl IndexArtifactAssembler {
             written += self.merge_spatial(updated, spatial).await?;
         }
         Ok(written)
-    }
-
-    pub(crate) fn create(
-        ctx: Arc<dyn TableContext>,
-        table: &FuseTable,
-        table_meta_timestamps: TableMetaTimestamps,
-    ) -> Self {
-        let active_vector_versions = table
-            .get_table_info()
-            .meta
-            .indexes
-            .iter()
-            .filter(|(_, index)| index.index_type == TableIndexType::Vector)
-            .map(|(name, index)| (name.clone(), index.version.clone()))
-            .collect();
-        Self {
-            ctx,
-            operator: table.get_operator(),
-            locations: table.meta_location_generator().clone(),
-            table_meta_timestamps,
-            active_vector_versions,
-        }
-    }
-
-    pub(crate) fn build_for_block(
-        &self,
-        specs: &[Arc<IndexSpec>],
-        missing: &[u16],
-        proj: &[usize],
-        loc: &str,
-        blk: &DataBlock,
-    ) -> Result<Vec<IndexArtifact>> {
-        build_index_artifacts_for_block(
-            &self.ctx,
-            specs,
-            missing,
-            proj,
-            loc,
-            blk,
-            &self.operator,
-            &self.locations,
-            self.table_meta_timestamps,
-        )
     }
 
     async fn merge_vectors(
@@ -254,8 +236,6 @@ impl IndexArtifactAssembler {
     }
 
     async fn merge_blooms(&self, block: &mut BlockMeta, results: Vec<BloomIndex>) -> Result<u64> {
-        // Only combine contributions here: ordinary Bloom filters are copied from the file
-        // that this one replaces, never rebuilt or migrated as part of refresh.
         let path = bloom_index_path(block);
         let existing_bloom =
             load_existing_bloom_meta(&self.operator, block, self.ctx.cache_policy()).await?;
@@ -287,7 +267,7 @@ impl IndexArtifactAssembler {
             if !names.is_empty() {
                 let old = load_bloom_filter_by_columns(
                     self.operator.clone(),
-                    &ReadSettings::from_ctx(&self.ctx)?,
+                    &self.read_settings,
                     &names,
                     &path,
                     block.bloom_filter_index_size,
@@ -299,15 +279,8 @@ impl IndexArtifactAssembler {
             }
         }
         for result in results {
-            for (field, filter) in result
-                .filter_schema
-                .fields()
-                .iter()
-                .zip(result.filters.iter())
-            {
-                fields.push(field.clone());
-                filters.push(filter.clone());
-            }
+            fields.extend(result.filter_schema.fields().iter().cloned());
+            filters.extend(result.filters);
         }
         let bloom = BloomIndex::from_filter_block(
             self.ctx.get_function_context()?,
@@ -319,12 +292,12 @@ impl IndexArtifactAssembler {
             .locations
             .gen_bloom_index_location(self.table_meta_timestamps);
         let state = BloomIndexState::from_bloom_index(&bloom, location)?;
-        let sz = state.size();
+        let size = state.size();
         block.bloom_filter_index_location = Some(state.location.clone());
-        block.bloom_filter_index_size = sz;
+        block.bloom_filter_index_size = size;
         block.ngram_filter_index_size = state.ngram_size();
         BlockWriter::write_down_bloom_index_state(&self.operator, Some(state)).await?;
-        Ok(sz)
+        Ok(size)
     }
 
     async fn merge_spatial(
@@ -381,7 +354,7 @@ impl IndexArtifactAssembler {
             if !names.is_empty() {
                 let kept = load_spatial_index_files(
                     self.operator.clone(),
-                    &ReadSettings::from_ctx(&self.ctx)?,
+                    &self.read_settings,
                     &names,
                     &location.0,
                     self.ctx.cache_policy(),
@@ -428,7 +401,7 @@ impl IndexArtifactAssembler {
                     .block_spatial_index_location(self.table_meta_timestamps),
             )?)
         };
-        let sz = state.as_ref().map_or(0, |s| s.size);
+        let size = state.as_ref().map_or(0, |s| s.size);
         block.spatial_index_size = state.as_ref().map(|state| state.size);
         block.spatial_index_location = state.as_ref().map(|state| state.location.clone());
         block.spatial_stats = (!stats.is_empty()).then_some(stats);
@@ -438,7 +411,7 @@ impl IndexArtifactAssembler {
             start.elapsed().as_millis()
         );
         BlockWriter::write_down_spatial_index_state(&self.operator, state).await?;
-        Ok(sz)
+        Ok(size)
     }
 }
 
@@ -451,18 +424,14 @@ async fn legacy_serves_other_index(
     metas: &[BlockIndexMeta],
     policy: CachePolicy,
 ) -> Result<bool> {
-    let unmigrated = {
-        let mut indexes = Vec::new();
-        for (name, version) in active_versions {
-            if !metas
+    let unmigrated: Vec<_> = active_versions
+        .iter()
+        .filter(|(name, version)| {
+            !metas
                 .iter()
-                .any(|meta| &meta.index_name == name && &meta.index_version == version)
-            {
-                indexes.push((name.clone(), version.clone()));
-            }
-        }
-        indexes
-    };
+                .any(|meta| &meta.index_name == *name && &meta.index_version == *version)
+        })
+        .collect();
     if unmigrated.is_empty() {
         return Ok(false);
     }
@@ -472,5 +441,5 @@ async fn legacy_serves_other_index(
     };
     Ok(unmigrated
         .into_iter()
-        .any(|(name, version)| meta.metadata.get(&name) == Some(&version)))
+        .any(|(name, version)| meta.metadata.get(name) == Some(version)))
 }

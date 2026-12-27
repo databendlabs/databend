@@ -18,10 +18,8 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::TableIndex;
 use databend_storages_common_index::BloomIndex;
-use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::StatisticsOfSpatialColumns;
-use databend_storages_common_table_meta::meta::StatisticsOfVectorColumns;
 
 use crate::io::SpatialIndexResult;
 use crate::io::block_index::PendingVectorIndex;
@@ -49,11 +47,6 @@ pub(crate) struct BuiltSpatialIndex {
     pub stats: Option<StatisticsOfSpatialColumns>,
     pub ids: Vec<ColumnId>,
     pub name: String,
-}
-
-pub(crate) struct WrittenVectorIndex {
-    pub metas: Vec<BlockIndexMeta>,
-    pub statistics: Option<StatisticsOfVectorColumns>,
 }
 
 pub(crate) enum IndexArtifact {

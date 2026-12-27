@@ -13,37 +13,48 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::*;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::FormatTreeNode;
-use databend_common_catalog::plan::*;
+use databend_common_catalog::plan::Partitions;
+use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_meta_app::schema::*;
+use databend_common_meta_app::schema::TableIndex;
+use databend_common_meta_app::schema::TableIndexType;
+use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::EmptySource;
-use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::operations::*;
-use databend_storages_common_table_meta::meta::*;
+use databend_common_storages_fuse::operations::ComponentBlockCounts;
+use databend_common_storages_fuse::operations::PlannedUnifiedRefresh;
+use databend_common_storages_fuse::operations::RefreshCommitReceipt;
+use databend_common_storages_fuse::operations::UnifiedRefreshPartInfo;
+use databend_common_storages_fuse::operations::UnifiedRefreshPipelineParams;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use parking_lot::Mutex;
 
+use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::physical_plans::CommitSink;
-use crate::physical_plans::format::FormatContext;
+use crate::physical_plans::CommitType;
+use crate::physical_plans::Exchange;
 use crate::physical_plans::format::PhysicalFormat;
-use crate::physical_plans::physical_plan::*;
-use crate::physical_plans::*;
+use crate::physical_plans::format::SimplePhysicalFormat;
+use crate::physical_plans::physical_plan::IPhysicalPlan;
+use crate::physical_plans::physical_plan::PhysicalPlan;
+use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
-use crate::sessions::*;
+use crate::sessions::QueryContext;
+use crate::sessions::TableContextCluster;
+use crate::sessions::TableContextPartitionStats;
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct RefreshExplainInfo {
+#[derive(Clone, Default)]
+pub(crate) struct RefreshExplainInfo {
     pub segment_count: usize,
     pub exhausted_snapshot: bool,
-    pub stored_blocks: u64,
-    pub index_blocks: u64,
-    pub virtual_blocks: u64,
+    pub components: ComponentBlockCounts,
     pub active_index_names: Vec<String>,
     pub stored_column_names: Vec<String>,
     pub pre_resolved_mutations: usize,
@@ -59,8 +70,8 @@ pub struct RefreshSpec {
     #[serde(skip, default)]
     pub presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
     pub table_meta_timestamps: TableMetaTimestamps,
-    #[serde(default)]
-    pub explain: RefreshExplainInfo,
+    #[serde(skip, default)]
+    pub(crate) explain: RefreshExplainInfo,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -71,28 +82,36 @@ pub struct RefreshSource {
     pub spec: RefreshSpec,
 }
 
-fn should_distribute_refresh(clustered: bool, part_count: usize, idxs: &[TableIndex]) -> bool {
-    clustered && part_count > 1 && !idxs.iter().any(|i| i.index_type == TableIndexType::Ngram)
+fn should_distribute_refresh(clustered: bool, part_count: usize, indexes: &[TableIndex]) -> bool {
+    clustered
+        && part_count > 1
+        && !indexes
+            .iter()
+            .any(|index| index.index_type == TableIndexType::Ngram)
 }
 
 pub fn build_refresh_physical_plan(
     ctx: &Arc<QueryContext>,
     fuse_table: &FuseTable,
-    p: PlannedUnifiedRefresh,
+    plan: PlannedUnifiedRefresh,
     commit_receipt: Option<RefreshCommitReceipt>,
 ) -> Result<PhysicalPlan> {
-    let (table_info, ts) = (fuse_table.get_table_info().clone(), p.table_meta_timestamps);
+    let claims = SegmentClaimCoordinator::new(ctx.as_ref(), true, fuse_table.is_temp())?;
+    let table_info = fuse_table.get_table_info().clone();
+    let table_meta_timestamps = plan.table_meta_timestamps;
     let cluster_nodes = ctx.get_cluster().nodes.len().max(1);
-    let dist = should_distribute_refresh(
+    let distributed = should_distribute_refresh(
         !ctx.get_cluster().is_empty(),
-        p.parts.len(),
-        &p.active_indexes,
+        plan.parts.len(),
+        &plan.active_indexes,
     );
-    let components = p.components();
-    let mut active_index_names: Vec<String> =
-        p.active_indexes.iter().map(|i| i.name.clone()).collect();
-    active_index_names.sort();
-    let stored_column_names: Vec<String> = p
+    let components = plan.components();
+    let active_index_names: Vec<String> = plan
+        .active_indexes
+        .iter()
+        .map(|index| index.name.clone())
+        .collect();
+    let stored_column_names: Vec<String> = plan
         .expected_stored_columns
         .iter()
         .filter_map(|(id, _)| {
@@ -100,73 +119,55 @@ pub fn build_refresh_physical_plan(
                 .schema()
                 .fields()
                 .iter()
-                .find(|f| f.column_id() == *id)
-                .map(|f| f.name().to_string())
+                .find(|field| field.column_id() == *id)
+                .map(|field| field.name().to_string())
         })
         .collect();
-    let claims_enabled =
-        !fuse_table.is_temp() && ctx.get_settings().get_enable_table_lock().unwrap_or(false);
-    let coordination = if claims_enabled {
-        format!(
-            "segment_claims (max_segments_per_round: {})",
-            MAX_SEGMENT_LOCATIONS_PER_CLAIM
-        )
-    } else {
-        "none".to_string()
-    };
     let explain = RefreshExplainInfo {
-        segment_count: p.seg_stats.len(),
-        exhausted_snapshot: p.exhausted_snapshot,
-        stored_blocks: components.stored_blocks,
-        index_blocks: components.index_blocks,
-        virtual_blocks: components.virtual_blocks,
-        active_index_names,
+        segment_count: plan.seg_stats.len(),
+        exhausted_snapshot: plan.exhausted_snapshot,
+        components,
+        active_index_names: active_index_names.clone(),
         stored_column_names,
-        pre_resolved_mutations: p.pre_resolved_mutations.len(),
-        execution_nodes: if dist { cluster_nodes } else { 1 },
-        distributed: dist,
-        coordination,
+        pre_resolved_mutations: plan.pre_resolved_mutations.len(),
+        execution_nodes: if distributed { cluster_nodes } else { 1 },
+        distributed,
+        coordination: claims.explain_coordination(),
     };
+
     let mut root = PhysicalPlan::new(RefreshSource {
         meta: PhysicalPlanMeta::new("RefreshSource"),
-        parts: p.parts,
+        parts: plan.parts,
         table_info: table_info.clone(),
         spec: RefreshSpec {
-            index_names: p.spec_index_names,
-            segment_layouts: p.segment_layouts,
-            presampled_blocks: p.presampled_blocks,
-            table_meta_timestamps: ts,
+            index_names: active_index_names,
+            segment_layouts: plan.segment_layouts,
+            presampled_blocks: plan.presampled_blocks,
+            table_meta_timestamps,
             explain,
         },
     });
-    if dist {
-        root = PhysicalPlan::new(Exchange {
-            input: root,
-            kind: FragmentKind::Merge,
-            keys: vec![],
-            allow_adjust_parallelism: true,
-            ignore_exchange: false,
-            meta: PhysicalPlanMeta::new("Exchange"),
-        });
+    if distributed {
+        root = Exchange::merge(root);
     }
-    let mut plan = PhysicalPlan::new(CommitSink {
+    let mut physical = PhysicalPlan::new(CommitSink {
         input: root,
         table_info,
-        snapshot: Some(p.snapshot),
+        snapshot: Some(plan.snapshot),
         commit_type: CommitType::Refresh {
-            expected_indexes: p.active_indexes,
-            expected_stored_columns: p.expected_stored_columns,
-            pre_resolved_mutations: p.pre_resolved_mutations,
+            expected_indexes: plan.active_indexes,
+            expected_stored_columns: plan.expected_stored_columns,
+            pre_resolved_mutations: plan.pre_resolved_mutations,
             commit_receipt,
         },
         update_stream_meta: vec![],
         recluster_info: None,
-        table_meta_timestamps: ts,
+        table_meta_timestamps,
         meta: PhysicalPlanMeta::new("CommitSink"),
         expected_ttl: None,
     });
-    plan.adjust_plan_id(&mut 0);
-    Ok(plan)
+    physical.adjust_plan_id(&mut 0);
+    Ok(physical)
 }
 
 impl std::fmt::Debug for RefreshSource {
@@ -182,12 +183,15 @@ impl IPhysicalPlan for RefreshSource {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
     fn get_meta(&self) -> &PhysicalPlanMeta {
         &self.meta
     }
+
     fn get_meta_mut(&mut self) -> &mut PhysicalPlanMeta {
         &mut self.meta
     }
+
     fn derive(&self, children: Vec<PhysicalPlan>) -> PhysicalPlan {
         assert!(children.is_empty());
         PhysicalPlan::new(self.clone())
@@ -210,14 +214,14 @@ impl IPhysicalPlan for RefreshSource {
             )),
         ];
         let mut comp_parts = Vec::new();
-        if info.stored_blocks > 0 {
-            comp_parts.push(format!("stored: {}", info.stored_blocks));
+        if info.components.stored_blocks > 0 {
+            comp_parts.push(format!("stored: {}", info.components.stored_blocks));
         }
-        if info.index_blocks > 0 {
-            comp_parts.push(format!("index: {}", info.index_blocks));
+        if info.components.index_blocks > 0 {
+            comp_parts.push(format!("index: {}", info.components.index_blocks));
         }
-        if info.virtual_blocks > 0 {
-            comp_parts.push(format!("virtual: {}", info.virtual_blocks));
+        if info.components.virtual_blocks > 0 {
+            comp_parts.push(format!("virtual: {}", info.components.virtual_blocks));
         }
         if !comp_parts.is_empty() {
             nodes.push(FormatTreeNode::new(format!(
@@ -255,10 +259,7 @@ impl IPhysicalPlan for RefreshSource {
                 info.coordination
             )));
         }
-        Ok(Box::new(RefreshSourceFormatter {
-            meta: &self.meta,
-            nodes,
-        }))
+        Ok(SimplePhysicalFormat::with_nodes(&self.meta, nodes, vec![]))
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
@@ -289,32 +290,6 @@ impl IPhysicalPlan for RefreshSource {
     }
 }
 
-struct RefreshSourceFormatter<'a> {
-    meta: &'a PhysicalPlanMeta,
-    nodes: Vec<FormatTreeNode<String>>,
-}
-
-impl PhysicalFormat for RefreshSourceFormatter<'_> {
-    fn get_meta(&self) -> &PhysicalPlanMeta {
-        self.meta
-    }
-
-    fn format(&self, _ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
-        Ok(FormatTreeNode::with_children(
-            self.meta.name.clone(),
-            self.nodes.clone(),
-        ))
-    }
-
-    fn format_join(&self, _ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
-        Ok(FormatTreeNode::new(self.meta.name.clone()))
-    }
-
-    fn partial_format(&self, _ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
-        Ok(FormatTreeNode::new(self.meta.name.clone()))
-    }
-}
-
 fn retain_local_presampled_blocks(
     presampled: &Mutex<HashMap<String, DataBlock>>,
     local_parts: &Partitions,
@@ -336,7 +311,14 @@ fn retain_local_presampled_blocks(
 
 #[cfg(test)]
 mod tests {
+    use databend_common_catalog::plan::PartitionsShuffleKind;
+    use databend_common_catalog::plan::VirtualColumnPath;
+    use databend_common_storages_fuse::operations::BlockMetaIndex;
+    use databend_common_storages_fuse::operations::VirtualRefreshMode;
+    use databend_storages_common_table_meta::meta::BlockMeta;
+
     use super::*;
+    use crate::physical_plans::physical_plan::PhysicalPlanCast;
 
     #[test]
     fn test_unified_refresh_source_flight_serde_and_distribution() {
@@ -344,13 +326,18 @@ mod tests {
             r#"{"row_count":10,"block_size":1024,"file_size":512,"col_stats":{},"col_metas":{},"location":["1/b0.parquet",0],"bloom_filter_index_size":0,"compression":"Lz4"}"#,
         )
         .unwrap();
-        let p0 = UnifiedRefreshPartInfo::legacy_vc(
-            BlockMetaIndex {
+        let p0 = UnifiedRefreshPartInfo {
+            index: BlockMetaIndex {
                 segment_idx: 0,
                 block_idx: 0,
             },
-            Arc::new(bm),
-        )
+            block_meta: Arc::new(bm),
+            stored_target_column_ids: Vec::new(),
+            stored_coalesce_column_ids: Vec::new(),
+            materialize_stream_origin: false,
+            missing_indexes: Vec::new(),
+            virtual_mode: VirtualRefreshMode::BuildSidecar,
+        }
         .create();
         let parts = Partitions::create(PartitionsShuffleKind::Mod, vec![p0]);
         let pre = Arc::new(Mutex::new(HashMap::from([

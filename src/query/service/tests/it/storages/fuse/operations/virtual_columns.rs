@@ -484,6 +484,14 @@ async fn test_fuse_refresh_and_vacuum_abort_on_concurrent_table_rename_replaceme
             .write(&rep_orphan, vec![0u8; 8])
             .await?;
 
+        let swap_tables = || async {
+            fixture
+                .execute_command(&format!("RENAME TABLE {db}.{target} TO {db}.{moved}"))
+                .await?;
+            fixture
+                .execute_command(&format!("RENAME TABLE {db}.{replacement} TO {db}.{target}"))
+                .await
+        };
         let sql = sql_template.replace("{tbl}", &format!("{db}.{target}"));
         let err = if idx == 0 {
             // REFRESH VIRTUAL COLUMN does not acquire a table lock; authorize first so its
@@ -491,12 +499,7 @@ async fn test_fuse_refresh_and_vacuum_abort_on_concurrent_table_rename_replaceme
             let maint_ctx = fixture.new_query_ctx().await?;
             let (plan, _) = Planner::new(maint_ctx.clone()).plan_sql(&sql).await?;
             let interp = InterpreterFactory::get(maint_ctx.clone(), &plan).await?;
-            fixture
-                .execute_command(&format!("RENAME TABLE {db}.{target} TO {db}.{moved}"))
-                .await?;
-            fixture
-                .execute_command(&format!("RENAME TABLE {db}.{replacement} TO {db}.{target}"))
-                .await?;
+            swap_tables().await?;
             interp
                 .execute(maint_ctx)
                 .await
@@ -517,13 +520,7 @@ async fn test_fuse_refresh_and_vacuum_abort_on_concurrent_table_rename_replaceme
                 .spawn(async move { execute_command(maint_ctx, &sql).await });
 
             wait_for_table_lock_waiter(&holder_ctx, target_id, &maint_qid).await?;
-
-            fixture
-                .execute_command(&format!("RENAME TABLE {db}.{target} TO {db}.{moved}"))
-                .await?;
-            fixture
-                .execute_command(&format!("RENAME TABLE {db}.{replacement} TO {db}.{target}"))
-                .await?;
+            swap_tables().await?;
             drop(guard);
 
             maint_handle

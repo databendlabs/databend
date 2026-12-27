@@ -14,11 +14,15 @@
 
 use std::any::Any;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::*;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 
-use databend_common_catalog::plan::*;
-use databend_common_exception::*;
+use databend_common_catalog::plan::PartInfo;
+use databend_common_catalog::plan::PartInfoPtr;
+use databend_common_catalog::plan::PartInfoType;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_storages_common_table_meta::meta::BlockMeta;
 
@@ -37,39 +41,45 @@ pub struct ComponentBlockCounts {
     pub stored_blocks: u64,
     pub index_blocks: u64,
     pub virtual_blocks: u64,
-    pub fused_blocks: u64,
 }
 
 impl ComponentBlockCounts {
-    pub fn record(&mut self, stored: bool, index: bool, vc: bool) {
+    pub fn record(&mut self, stored: bool, index: bool, virtual_col: bool) {
         self.stored_blocks += u64::from(stored);
         self.index_blocks += u64::from(index);
-        self.virtual_blocks += u64::from(vc);
-        self.fused_blocks += u64::from(u8::from(stored) + u8::from(index) + u8::from(vc) > 1);
+        self.virtual_blocks += u64::from(virtual_col);
     }
-    pub fn merge(&mut self, o: Self) {
-        self.stored_blocks += o.stored_blocks;
-        self.index_blocks += o.index_blocks;
-        self.virtual_blocks += o.virtual_blocks;
-        self.fused_blocks += o.fused_blocks;
+
+    pub fn merge(&mut self, other: Self) {
+        self.stored_blocks += other.stored_blocks;
+        self.index_blocks += other.index_blocks;
+        self.virtual_blocks += other.virtual_blocks;
     }
+
     pub fn format_components(&self) -> String {
-        let mut v = Vec::with_capacity(3);
-        for (n, s) in [
+        let mut names = Vec::with_capacity(3);
+        for (count, label) in [
             (self.stored_blocks, "stored"),
             (self.index_blocks, "index"),
             (self.virtual_blocks, "virtual"),
         ] {
-            if n > 0 {
-                v.push(s);
+            if count > 0 {
+                names.push(label);
             }
         }
-        if v.is_empty() {
+        if names.is_empty() {
             "-".into()
         } else {
-            v.join("+")
+            names.join("+")
         }
     }
+}
+
+/// Per-segment refresh workload summary used for reporting and partial-conflict accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentRefreshStats {
+    pub blocks: u64,
+    pub components: ComponentBlockCounts,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Clone, Debug)]
@@ -90,42 +100,37 @@ impl PartInfo for UnifiedRefreshPartInfo {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
     fn equals(&self, info: &Box<dyn PartInfo>) -> bool {
         info.as_any().downcast_ref::<Self>() == Some(self)
     }
+
     fn hash(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        (self.index.segment_idx, self.index.block_idx).hash(&mut h);
-        h.finish()
+        let mut hasher = DefaultHasher::new();
+        (self.index.segment_idx, self.index.block_idx).hash(&mut hasher);
+        hasher.finish()
     }
+
     fn part_type(&self) -> PartInfoType {
         PartInfoType::BlockLevel
     }
 }
 
 impl UnifiedRefreshPartInfo {
-    pub fn legacy_vc(index: BlockMetaIndex, block_meta: Arc<BlockMeta>) -> Self {
-        Self {
-            index,
-            block_meta,
-            stored_target_column_ids: Vec::new(),
-            stored_coalesce_column_ids: Vec::new(),
-            materialize_stream_origin: false,
-            missing_indexes: Vec::new(),
-            virtual_mode: VirtualRefreshMode::BuildSidecar,
-        }
-    }
     pub fn create(self) -> PartInfoPtr {
         Arc::new(Box::new(self))
     }
+
     pub fn from_part(info: &PartInfoPtr) -> Result<&Self> {
         info.as_any().downcast_ref::<Self>().ok_or_else(|| {
             ErrorCode::Internal("Cannot downcast PartInfo to UnifiedRefreshPartInfo")
         })
     }
+
     pub fn has_stored(&self) -> bool {
         !self.stored_target_column_ids.is_empty()
     }
+
     pub fn has_index(&self) -> bool {
         !self.missing_indexes.is_empty()
     }

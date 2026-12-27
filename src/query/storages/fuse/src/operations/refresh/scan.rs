@@ -17,93 +17,109 @@ use std::sync::Arc;
 
 use databend_common_ast::ast;
 use databend_common_catalog::table::Table;
-use databend_common_exception::*;
-use databend_common_expression as expr;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
+use databend_common_expression::TableField;
+use databend_common_expression::TableSchema;
 use databend_common_meta_app::schema::TableIndexType;
-use databend_common_sql::plans::*;
+use databend_common_sql::plans::RefreshComponentFilter;
+use databend_common_sql::plans::RefreshSelection;
 use databend_storages_common_table_meta::meta::BlockMeta;
 
 use crate::FuseTable;
 use crate::operations::stored_column;
 use crate::operations::table_index;
 
-pub(super) fn loc_err(component: &RefreshComponentFilter, kind: &str, val: &str) -> ErrorCode {
-    let msg = format!("{kind} '{val}' not found");
+pub(super) fn location_not_found_error(
+    component: &RefreshComponentFilter,
+    kind: &str,
+    value: &str,
+) -> ErrorCode {
+    let msg = format!("{kind} '{value}' not found");
     match component {
         RefreshComponentFilter::VirtualColumns { .. } => ErrorCode::VirtualColumnError(msg),
         _ => ErrorCode::BadArguments(msg),
     }
 }
 
-pub(super) fn sel_err(component: &RefreshComponentFilter, sel: &RefreshSelection) -> ErrorCode {
-    match sel {
-        RefreshSelection::SegmentLocation(l) => loc_err(component, "segment_location", l),
-        RefreshSelection::BlockLocation(l) => loc_err(component, "block_location", l),
+pub(super) fn selection_not_found_error(
+    component: &RefreshComponentFilter,
+    selection: &RefreshSelection,
+) -> ErrorCode {
+    match selection {
+        RefreshSelection::SegmentLocation(loc) => {
+            location_not_found_error(component, "segment_location", loc)
+        }
+        RefreshSelection::BlockLocation(loc) => {
+            location_not_found_error(component, "block_location", loc)
+        }
     }
 }
 
-pub(super) fn unscheduled_stored<'a>(
-    schema: &'a expr::TableSchema,
-    bm: &BlockMeta,
+pub(super) fn unscheduled_stored_dependency<'a>(
+    schema: &'a TableSchema,
+    block_meta: &BlockMeta,
     spec: &table_index::IndexSpec,
-    scheduled: &[ColumnId],
+    scheduled_stored_ids: &[ColumnId],
 ) -> (bool, Option<&'a str>) {
-    let (mut on_stored, mut unsched) = (false, None);
-    for &id in &spec.index.column_ids {
-        if let Some(f) = schema.fields().iter().find(|f| f.column_id() == id)
-            && stored_column::has_unmaterialized_stored_column_in_block(bm, f)
+    let mut depends_on_unmaterialized_stored = false;
+    let mut unscheduled_column = None;
+    for &column_id in &spec.index.column_ids {
+        if let Some(field) = schema.fields().iter().find(|f| f.column_id() == column_id)
+            && stored_column::has_unmaterialized_stored_column_in_block(block_meta, field)
         {
-            on_stored = true;
-            if !scheduled.contains(&id) {
-                unsched = Some(f.name().as_str());
+            depends_on_unmaterialized_stored = true;
+            if !scheduled_stored_ids.contains(&column_id) {
+                unscheduled_column = Some(field.name().as_str());
             }
         }
     }
-    (on_stored, unsched)
+    (depends_on_unmaterialized_stored, unscheduled_column)
 }
 
 pub(super) fn resolve_stored_targets(
     table: &FuseTable,
     component: &RefreshComponentFilter,
-) -> Result<Vec<expr::TableField>> {
+) -> Result<Vec<TableField>> {
     let schema = table.schema_with_stream();
-    let ok_fmt = table.storage_format_as_parquet() && !table.is_column_oriented();
-    let all = || {
+    let supports_stored = table.storage_format_as_parquet() && !table.is_column_oriented();
+    let all_stored = || {
         schema
             .fields()
             .iter()
-            .filter(|f| stored_column::stored_sql(f).is_some())
+            .filter(|field| stored_column::stored_sql(field).is_some())
             .cloned()
             .collect()
     };
     match component {
-        RefreshComponentFilter::All if ok_fmt => Ok(all()),
+        RefreshComponentFilter::All if supports_stored => Ok(all_stored()),
         RefreshComponentFilter::StoredColumns { columns } => {
-            if !ok_fmt {
+            if !supports_stored {
                 return Err(ErrorCode::Unimplemented(
                     "REFRESH STORED COLUMN is only supported on Parquet Fuse tables",
                 ));
             }
             if columns.is_empty() {
-                return Ok(all());
+                return Ok(all_stored());
             }
-            let (mut seen, mut out) = (HashSet::new(), Vec::with_capacity(columns.len()));
+            let mut seen = HashSet::new();
+            let mut targets = Vec::with_capacity(columns.len());
             for name in columns {
-                let f = schema.field_with_name(name).map_err(|_| {
+                let field = schema.field_with_name(name).map_err(|_| {
                     ErrorCode::UnknownColumn(format!("Column '{name}' does not exist"))
                 })?;
-                if stored_column::stored_sql(f).is_none() {
+                if stored_column::stored_sql(field).is_none() {
                     return Err(ErrorCode::BadArguments(format!(
                         "Column '{}' is not a stored computed column",
-                        f.name()
+                        field.name()
                     )));
                 }
-                if seen.insert(f.column_id()) {
-                    out.push(f.clone());
+                if seen.insert(field.column_id()) {
+                    targets.push(field.clone());
                 }
             }
-            Ok(out)
+            Ok(targets)
         }
         _ => Ok(Vec::new()),
     }
@@ -114,15 +130,18 @@ pub(super) fn resolve_index_specs(
     component: &RefreshComponentFilter,
 ) -> Result<Vec<Arc<table_index::IndexSpec>>> {
     let meta = &table.get_table_info().meta;
-    let live: HashSet<_> = meta.schema.fields.iter().map(|f| f.column_id).collect();
+    let live_column_ids: HashSet<_> = meta.schema.fields.iter().map(|f| f.column_id).collect();
     let all_names = || {
         meta.indexes
             .values()
-            .filter(|i| {
-                i.index_type != TableIndexType::Bloom
-                    && i.column_ids.iter().all(|id| live.contains(id))
+            .filter(|index| {
+                index.index_type != TableIndexType::Bloom
+                    && index
+                        .column_ids
+                        .iter()
+                        .all(|id| live_column_ids.contains(id))
             })
-            .map(|i| i.name.clone())
+            .map(|index| index.name.clone())
             .collect()
     };
     let names: Vec<String> = match component {
@@ -131,23 +150,22 @@ pub(super) fn resolve_index_specs(
         RefreshComponentFilter::Indexes {
             names,
             expected_type,
-            ..
         } => {
-            let pfx = expected_type.map_or_else(|| "Index".into(), |t| format!("{t} index"));
+            let prefix = expected_type.map_or_else(|| "Index".into(), |ty| format!("{ty} index"));
             for name in names {
-                let idx = meta.indexes.get(name).ok_or_else(|| {
-                    ErrorCode::RefreshIndexError(format!("{pfx} {name} does not exist"))
+                let index = meta.indexes.get(name).ok_or_else(|| {
+                    ErrorCode::RefreshIndexError(format!("{prefix} {name} does not exist"))
                 })?;
-                if let Some(t) = expected_type {
-                    let exp = match t {
+                if let Some(expected_ast_type) = expected_type {
+                    let expected = match expected_ast_type {
                         ast::TableIndexType::Inverted => TableIndexType::Inverted,
                         ast::TableIndexType::Ngram => TableIndexType::Ngram,
                         ast::TableIndexType::Vector => TableIndexType::Vector,
                         ast::TableIndexType::Spatial => TableIndexType::Spatial,
                     };
-                    if idx.index_type != exp && idx.index_type != TableIndexType::Bloom {
+                    if index.index_type != expected && index.index_type != TableIndexType::Bloom {
                         return Err(ErrorCode::RefreshIndexError(format!(
-                            "Index {name} is not a {exp} index"
+                            "Index {name} is not a {expected} index"
                         )));
                     }
                 }

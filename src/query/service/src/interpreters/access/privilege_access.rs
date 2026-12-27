@@ -59,9 +59,6 @@ use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::ModifyColumnAction;
 use databend_common_sql::plans::OptimizeCompactBlock;
 use databend_common_sql::plans::PresignAction;
-use databend_common_sql::plans::RefreshComponentFilter;
-use databend_common_sql::plans::RefreshPlan;
-use databend_common_sql::plans::RefreshScope;
 use databend_common_sql::plans::RewriteKind;
 use databend_common_sql::plans::SetScalarsOrQuery;
 use databend_common_sql::plans::ShareGrantObject;
@@ -82,8 +79,6 @@ use parking_lot::Mutex;
 use crate::ee_features::ResourcesManagement;
 use crate::history_tables::session::get_history_log_user;
 use crate::interpreters::access::AccessChecker;
-use crate::interpreters::refresh::is_pure_location_refresh_selection;
-use crate::interpreters::refresh::validate_refresh_data_predicate;
 use crate::meta_service_error;
 use crate::sessions::QueryContext;
 use crate::sessions::Session;
@@ -95,7 +90,7 @@ use crate::share::share_mgr;
 use crate::sql::plans::Plan;
 
 pub struct PrivilegeAccess {
-    ctx: Arc<QueryContext>,
+    pub(super) ctx: Arc<QueryContext>,
     cache: QueryAccessCache,
 }
 
@@ -314,39 +309,6 @@ pub(crate) async fn validate_share_management_for_connection(
         .await
 }
 
-fn maintenance_target_changed(name: &str) -> ErrorCode {
-    ErrorCode::InvalidOperation(format!(
-        "Maintenance target changed during authorization: '{name}'"
-    ))
-}
-
-pub(crate) async fn check_refresh_mv_source_access(
-    ctx: Arc<QueryContext>,
-    mv_table: &dyn Table,
-) -> Result<()> {
-    PrivilegeAccess::new(ctx)
-        .validate_mv_source_access(mv_table)
-        .await
-}
-
-pub(crate) async fn check_refresh_virtual_column_access(
-    ctx: Arc<QueryContext>,
-    catalog: &str,
-    database: &str,
-    table: &str,
-) -> Result<()> {
-    PrivilegeAccess::new(ctx)
-        .validate_table_access(
-            catalog,
-            database,
-            table,
-            UserPrivilegeType::Super,
-            false,
-            false,
-        )
-        .await
-}
-
 pub(crate) async fn validate_share_object_by_id(
     ctx: Arc<QueryContext>,
     database_id: u64,
@@ -403,7 +365,7 @@ pub(crate) async fn validate_share_object_by_id(
 }
 
 impl PrivilegeAccess {
-    fn new(ctx: Arc<QueryContext>) -> Self {
+    pub(super) fn new(ctx: Arc<QueryContext>) -> Self {
         PrivilegeAccess {
             ctx,
             cache: QueryAccessCache::default(),
@@ -653,7 +615,7 @@ impl PrivilegeAccess {
         )))
     }
 
-    async fn validate_db_access(
+    pub(super) async fn validate_db_access(
         &self,
         catalog_name: &str,
         db_name: &str,
@@ -749,7 +711,7 @@ impl PrivilegeAccess {
     /// The queries of a session share its temporary tables, so the session may hold one under
     /// the name of the permanent table this query resolved. Only the resolved table decides the
     /// exemption, and resolving it here keeps the name on that table for the rest of the query.
-    async fn is_resolved_temp_table(
+    pub(super) async fn is_resolved_temp_table(
         &self,
         catalog_name: &str,
         db_name: &str,
@@ -763,7 +725,7 @@ impl PrivilegeAccess {
                 .is_ok_and(|table| table.is_temp())
     }
 
-    async fn validate_table_access(
+    pub(super) async fn validate_table_access(
         &self,
         catalog_name: &str,
         db_name: &str,
@@ -1300,7 +1262,7 @@ impl PrivilegeAccess {
         Ok(())
     }
 
-    async fn validate_mv_source_access(&self, mv_table: &dyn Table) -> Result<()> {
+    pub(super) async fn validate_mv_source_access(&self, mv_table: &dyn Table) -> Result<()> {
         if !is_materialized_view_engine(mv_table.engine()) {
             return Err(ErrorCode::TableEngineNotSupported(format!(
                 "'{}' is not a materialized view",
@@ -1355,143 +1317,7 @@ impl PrivilegeAccess {
         .await
     }
 
-    /// Checks a refresh and pins the objects that were checked, for the execution to verify.
-    async fn validate_refresh_access(&self, plan: &RefreshPlan, check_udfs: bool) -> Result<()> {
-        match &plan.scope {
-            // The same privileges as VACUUM TABLES.
-            RefreshScope::Tables { database: None, .. } => {
-                self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, false, false)
-                    .await
-            }
-            RefreshScope::Tables {
-                catalog,
-                database: Some(database),
-                pinned_db_id,
-            } => {
-                let before = self.current_database_id(catalog, database).await;
-                self.validate_db_access(catalog, database, UserPrivilegeType::Super, false)
-                    .await?;
-                let after = self.current_database_id(catalog, database).await?;
-                if before.ok() != Some(after) {
-                    return Err(maintenance_target_changed(database));
-                }
-                pinned_db_id.set(after);
-                Ok(())
-            }
-            RefreshScope::Table {
-                catalog,
-                database,
-                table: name,
-                component,
-                pinned_target,
-            } => {
-                let is_temp = self.is_resolved_temp_table(catalog, database, name).await;
-                let before = self.current_table_ids(catalog, database, name).await;
-                self.validate_refresh_component_access(catalog, database, name, component)
-                    .await?;
-                let table = self.ctx.get_table(catalog, database, name).await?;
-                if !is_temp {
-                    let after = self.current_table_ids(catalog, database, name).await?;
-                    if before.ok() != Some(after) {
-                        return Err(maintenance_target_changed(&format!("{database}.{name}")));
-                    }
-                    pinned_target.set(after);
-                }
-
-                let Some(selection) = &plan.selection else {
-                    return Ok(());
-                };
-                if FuseTable::try_from_table(table.as_ref()).is_err()
-                    || is_pure_location_refresh_selection(
-                        &self.ctx,
-                        table.as_ref(),
-                        &plan.location_selection,
-                        &plan.selection,
-                    )?
-                {
-                    return Ok(());
-                }
-                // The number of refreshed blocks tells which rows match the predicate.
-                self.validate_table_access(
-                    catalog,
-                    database,
-                    name,
-                    UserPrivilegeType::Select,
-                    false,
-                    false,
-                )
-                .await?;
-                let predicate = validate_refresh_data_predicate(&self.ctx, &table, selection)?;
-                let udfs = if check_udfs {
-                    predicate.get_udf_names()?
-                } else {
-                    Default::default()
-                };
-                if udfs.is_empty() {
-                    return Ok(());
-                }
-                self.validate_udf_access(udfs).await
-            }
-        }
-    }
-
-    /// A refresh of all components takes the privileges of each component the table has.
-    async fn validate_refresh_component_access(
-        &self,
-        catalog: &str,
-        database: &str,
-        table: &str,
-        component: &RefreshComponentFilter,
-    ) -> Result<()> {
-        let validate = |privilege| {
-            self.validate_table_access(catalog, database, table, privilege, false, false)
-        };
-        match component {
-            RefreshComponentFilter::Indexes { .. } => {
-                self.validate_table_index_access(catalog, database, table)
-                    .await
-            }
-            RefreshComponentFilter::StoredColumns { .. } => {
-                validate(UserPrivilegeType::Alter).await
-            }
-            RefreshComponentFilter::VirtualColumns { .. } => {
-                validate(UserPrivilegeType::Super).await
-            }
-            RefreshComponentFilter::All => {
-                self.validate_table_index_access(catalog, database, table)
-                    .await?;
-                let resolved = self.ctx.get_table(catalog, database, table).await?;
-                let has_virtual_columns = FuseTable::try_from_table(resolved.as_ref())
-                    .is_ok_and(|table| table.enable_virtual_column());
-                if has_virtual_columns {
-                    validate(UserPrivilegeType::Super).await?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    async fn current_database_id(&self, catalog: &str, database: &str) -> Result<u64> {
-        let catalog = self.ctx.get_catalog(catalog).await?;
-        let database = catalog
-            .get_database(&self.ctx.get_tenant(), database)
-            .await?;
-        Ok(database.get_db_info().database_id.db_id)
-    }
-
-    /// The database ID and the table ID.
-    async fn current_table_ids(
-        &self,
-        catalog: &str,
-        database: &str,
-        table: &str,
-    ) -> Result<(u64, u64)> {
-        let database_id = self.current_database_id(catalog, database).await?;
-        let table = self.ctx.get_table(catalog, database, table).await?;
-        Ok((database_id, table.get_id()))
-    }
-
-    async fn validate_table_index_access(
+    pub(super) async fn validate_table_index_access(
         &self,
         catalog_name: &str,
         db_name: &str,
@@ -1949,7 +1775,7 @@ impl PrivilegeAccess {
         Ok(false)
     }
 
-    async fn validate_access(
+    pub(super) async fn validate_access(
         &self,
         grant_object: &GrantObject,
         privilege: UserPrivilegeType,
@@ -2189,7 +2015,7 @@ impl PrivilegeAccess {
         )))
     }
 
-    async fn validate_udf_access(&self, udf_names: HashSet<&String>) -> Result<()> {
+    pub(super) async fn validate_udf_access(&self, udf_names: HashSet<&String>) -> Result<()> {
         // Note: validate_udf_access is not used for validate Create UDF
         for udf in udf_names {
             self.validate_access(

@@ -17,6 +17,8 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::plan::Filters;
+use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_catalog::table_context::TableContextCluster;
@@ -25,14 +27,17 @@ use databend_common_exception::Result;
 use databend_common_exception::StackTrace;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
+use databend_common_functions::local_fn;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::DefaultExprBinder;
 use databend_common_sql::Planner;
 use databend_common_sql::RewriteItem;
+use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::plans::Mutation;
 use databend_common_sql::plans::Plan;
+use databend_common_sql::plans::ScalarExpr;
 use databend_common_storages_fuse::FuseTable;
 use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -59,7 +64,7 @@ pub(crate) async fn execute_pipeline(
     ctx: &Arc<QueryContext>,
     mut build_res: PipelineBuildResult,
 ) -> Result<()> {
-    build_res.set_max_threads(ctx.get_settings().get_max_threads()? as usize);
+    build_res.set_max_threads((ctx.get_settings().get_max_threads()? as usize).max(1));
     let executor_settings = ExecutorSettings::try_create(ctx.clone())?;
     build_res.main_pipeline.set_on_finished(always_callback(
         QueryFinishHooks::nested_with_hooks().into_callback(ctx.clone()),
@@ -67,8 +72,28 @@ pub(crate) async fn execute_pipeline(
     let mut pipelines = build_res.sources_pipelines;
     pipelines.push(build_res.main_pipeline);
     let executor = PipelineCompleteExecutor::from_pipelines(pipelines, executor_settings)?;
-    ctx.set_executor(executor.get_inner())?;
-    executor.execute().await
+    let result = match ctx.set_executor(executor.get_inner()) {
+        Ok(()) => executor.execute().await,
+        Err(err) => Err(err),
+    };
+    drop(executor);
+    ctx.clear_pending_round_error();
+    result
+}
+
+/// Converts a bound boolean scalar predicate into a [`PushDownInfo`] filter pair for
+/// storage-level pruning.
+pub(crate) fn scalar_to_push_down(scalar: &ScalarExpr) -> Result<PushDownInfo> {
+    let filter =
+        cast_expr_to_non_null_boolean(scalar.as_expr_with(&|col| col.column_name.clone())?)?;
+    let inverted_filter = local_fn!("not").call(vec![filter.clone()])?;
+    Ok(PushDownInfo {
+        filters: Some(Filters {
+            filter: filter.as_remote_expr(),
+            inverted_filter: inverted_filter.as_remote_expr(),
+        }),
+        ..PushDownInfo::default()
+    })
 }
 
 /// The error to return for a rewrite of `table` from the snapshot `base` that failed with

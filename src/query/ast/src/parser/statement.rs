@@ -1451,9 +1451,9 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     ));
     let optimize_tables = map(
         rule! {
-            OPTIMIZE ~ TABLES ~ ( FROM ~ ^#dot_separated_idents_1_to_2 )? ~ ^REFRESH ~ ( LIMIT ~ ^#literal_u64 )?
+            OPTIMIZE ~ TABLES ~ ( FROM ~ ^#dot_separated_idents_1_to_2 )? ~ ^REFRESH ~ #opt_limit_u64
         },
-        |(_, _, opt_database, _, opt_limit)| {
+        |(_, _, opt_database, _, limit)| {
             let (catalog, database) = match opt_database {
                 Some((_, (catalog, database))) => (catalog, Some(database)),
                 None => (None, None),
@@ -1461,7 +1461,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
             Statement::OptimizeTables(OptimizeTablesStmt {
                 catalog,
                 database,
-                limit: opt_limit.map(|(_, limit)| limit),
+                limit,
             })
         },
     );
@@ -5653,32 +5653,39 @@ fn recluster_table(i: Input) -> IResult<OptimizeTableStmt> {
     .parse(i)
 }
 
+fn opt_limit_u64(i: Input) -> IResult<Option<u64>> {
+    map(rule! { ( LIMIT ~ ^#literal_u64 )? }, |opt| {
+        opt.map(|(_, limit)| limit)
+    })
+    .parse(i)
+}
+
 fn recluster_action(i: Input) -> IResult<OptimizeTableAction> {
     map(
-        rule! { RECLUSTER ~ FINAL? ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ #literal_u64 )? },
-        |(_, is_final, opt_selection, opt_limit)| OptimizeTableAction::Recluster {
+        rule! { RECLUSTER ~ FINAL? ~ ( WHERE ~ ^#expr )? ~ #opt_limit_u64 },
+        |(_, is_final, opt_selection, limit)| OptimizeTableAction::Recluster {
             is_final: is_final.is_some(),
             selection: opt_selection.map(|(_, selection)| Box::new(selection)),
-            limit: opt_limit.map(|(_, limit)| limit),
+            limit,
         },
     )
     .parse(i)
 }
 
-pub fn optimize_table_action(i: Input) -> IResult<OptimizeTableAction> {
+fn optimize_table_action(i: Input) -> IResult<OptimizeTableAction> {
     let compact = map(
-        rule! { COMPACT ~ SEGMENT? ~ ( LIMIT ~ #literal_u64 )? },
-        |(_, opt_segment, opt_limit)| OptimizeTableAction::Compact {
+        rule! { COMPACT ~ SEGMENT? ~ #opt_limit_u64 },
+        |(_, opt_segment, limit)| OptimizeTableAction::Compact {
             target: opt_segment.map_or(CompactTarget::Block, |_| CompactTarget::Segment),
-            limit: opt_limit.map(|(_, limit)| limit),
+            limit,
         },
     );
     let refresh = map(
-        rule! { REFRESH ~ #refresh_target? ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? },
-        |(_, opt_target, opt_selection, opt_limit)| OptimizeTableAction::Refresh {
+        rule! { REFRESH ~ #refresh_target? ~ ( WHERE ~ ^#expr )? ~ #opt_limit_u64 },
+        |(_, opt_target, opt_selection, limit)| OptimizeTableAction::Refresh {
             target: opt_target.unwrap_or(RefreshTarget::All),
             selection: opt_selection.map(|(_, selection)| Box::new(selection)),
-            limit: opt_limit.map(|(_, limit)| limit),
+            limit,
         },
     );
     rule!(#compact | #recluster_action | #refresh).parse(i)

@@ -1935,6 +1935,45 @@ async fn assert_vacuum2_keeps_column_group_files(dual_write: bool) -> anyhow::Re
     Ok(())
 }
 
+async fn table_blocks(
+    ctx: &Arc<QueryContext>,
+    tenant: &databend_common_meta_app::tenant::Tenant,
+    db_name: &str,
+    table_name: &str,
+) -> Result<Vec<Arc<databend_storages_common_table_meta::meta::BlockMeta>>> {
+    let table = ctx
+        .get_default_catalog()?
+        .get_table(tenant, db_name, table_name)
+        .await?;
+    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+    let snapshot = fuse_table.read_table_snapshot().await?.unwrap();
+    let segments = SegmentsIO::create(ctx.clone(), fuse_table.get_operator(), table.schema())
+        .read_segments::<Arc<CompactSegmentInfo>>(&snapshot.segments, CachePolicy::READ_ONLY)
+        .await?;
+    let mut blocks = Vec::new();
+    for segment in segments {
+        blocks.extend(segment?.block_metas()?);
+    }
+    Ok(blocks)
+}
+
+async fn assert_query_pretty(
+    fixture: &TestFixture,
+    sql: &str,
+    expected: &[&str],
+) -> anyhow::Result<()> {
+    let rows = fixture
+        .execute_query(sql)
+        .await?
+        .try_collect::<Vec<DataBlock>>()
+        .await?;
+    assert_eq!(
+        databend_common_expression::block_debug::pretty_format_blocks(&rows)?,
+        expected.join("\n")
+    );
+    Ok(())
+}
+
 /// A legacy block whose ngram index was refreshed (`h..._v4.parquet`) and then split by
 /// STORED-column materialization stores that Bloom file in `column_groups[0].bloom` with
 /// `bloom_filter_index_location == None`. VACUUM must protect it (and any clone referencing
@@ -1991,50 +2030,30 @@ async fn test_vacuum2_keeps_refreshed_bloom_for_split_block() -> anyhow::Result<
     }
 
     let ctx = fixture.new_query_ctx().await?;
+    let tenant = fixture.default_tenant();
     let file_name = |path: &str| path.rsplit('/').next().unwrap().to_string();
-    let collect_refreshed_blooms = |table_name: &str, expect_split: bool| {
-        let ctx = ctx.clone();
-        let db_name = db_name.clone();
-        let tenant = fixture.default_tenant();
-        let table_name = table_name.to_string();
-        async move {
-            let table = ctx
-                .get_default_catalog()?
-                .get_table(&tenant, &db_name, &table_name)
-                .await?;
-            let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-            let snapshot = fuse_table.read_table_snapshot().await?.unwrap();
-            let segments =
-                SegmentsIO::create(ctx.clone(), fuse_table.get_operator(), table.schema())
-                    .read_segments::<Arc<CompactSegmentInfo>>(
-                        &snapshot.segments,
-                        CachePolicy::READ_ONLY,
-                    )
-                    .await?;
-            let mut refreshed = HashSet::new();
-            for segment in segments {
-                for block in segment?.block_metas()? {
-                    assert_eq!(block.is_split(), expect_split);
-                    assert_eq!(block.bloom_filter_index_location.is_none(), expect_split);
-                    for loc in block.bloom_index_locations() {
-                        let name = file_name(&loc.0);
-                        if name.starts_with('h') {
-                            refreshed.insert(name);
-                        }
-                    }
-                }
-            }
-            Ok::<_, ErrorCode>(refreshed)
+    let mut refreshed_blooms = Vec::with_capacity(2);
+    for (table_name, expect_split) in [(tbl_name, true), (clone_name, false)] {
+        let mut names = HashSet::new();
+        for block in table_blocks(&ctx, &tenant, &db_name, table_name).await? {
+            assert_eq!(block.is_split(), expect_split);
+            assert_eq!(block.bloom_filter_index_location.is_none(), expect_split);
+            names.extend(
+                block
+                    .bloom_index_locations()
+                    .map(|loc| file_name(&loc.0))
+                    .filter(|name| name.starts_with('h')),
+            );
         }
-    };
+        assert_eq!(names.len(), 1);
+        refreshed_blooms.push(names);
+    }
+    assert_ne!(refreshed_blooms[0], refreshed_blooms[1]);
 
-    let split_blooms = collect_refreshed_blooms(tbl_name, true).await?;
-    let clone_blooms = collect_refreshed_blooms(clone_name, false).await?;
-    assert_eq!(split_blooms.len(), 1);
-    assert_eq!(clone_blooms.len(), 1);
-    assert_ne!(split_blooms, clone_blooms);
-
-    let expected_live: HashSet<_> = split_blooms.union(&clone_blooms).cloned().collect();
+    let expected_live: HashSet<_> = refreshed_blooms[0]
+        .union(&refreshed_blooms[1])
+        .cloned()
+        .collect();
     let files = table_storage_files(&ctx, &db_name, tbl_name).await?;
     let stored_refreshed_blooms: HashSet<_> = files
         .iter()
@@ -2046,42 +2065,29 @@ async fn test_vacuum2_keeps_refreshed_bloom_for_split_block() -> anyhow::Result<
     // Bloom file was purged.
     assert_eq!(stored_refreshed_blooms, expected_live);
 
-    let rows = fixture
-        .execute_query(&format!(
-            "select id, tag from {db_name}.{tbl_name} where body like '%fusion%'"
-        ))
-        .await?
-        .try_collect::<Vec<DataBlock>>()
-        .await?;
-    assert_eq!(
-        databend_common_expression::block_debug::pretty_format_blocks(&rows)?,
-        [
+    assert_query_pretty(
+        &fixture,
+        &format!("select id, tag from {db_name}.{tbl_name} where body like '%fusion%'"),
+        &[
             "+----------+----------+",
             "| Column 0 | Column 1 |",
             "+----------+----------+",
             "| 2        | 't_2'    |",
             "+----------+----------+",
-        ]
-        .join("\n")
-    );
-
-    let clone_rows = fixture
-        .execute_query(&format!(
-            "select id from {db_name}.{clone_name} where body like '%storage%'"
-        ))
-        .await?
-        .try_collect::<Vec<DataBlock>>()
-        .await?;
-    assert_eq!(
-        databend_common_expression::block_debug::pretty_format_blocks(&clone_rows)?,
-        [
+        ],
+    )
+    .await?;
+    assert_query_pretty(
+        &fixture,
+        &format!("select id from {db_name}.{clone_name} where body like '%storage%'"),
+        &[
             "+----------+",
             "| Column 0 |",
             "+----------+",
             "| 1        |",
             "+----------+",
-        ]
-        .join("\n")
-    );
+        ],
+    )
+    .await?;
     Ok(())
 }

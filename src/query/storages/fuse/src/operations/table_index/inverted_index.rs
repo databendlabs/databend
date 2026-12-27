@@ -12,66 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use databend_common_catalog::table_context::TableContext;
-use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_meta_app::schema::TableIndex;
-use databend_common_meta_app::schema::TableIndexType;
 use databend_common_metrics::storage::metrics_inc_block_inverted_index_generate_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_inverted_index_write_bytes;
 use databend_common_metrics::storage::metrics_inc_block_inverted_index_write_milliseconds;
 use databend_common_metrics::storage::metrics_inc_block_inverted_index_write_nums;
-use databend_common_pipeline::core::Pipeline;
 use databend_storages_common_index::INVERTED_INDEX_FILE_FORMAT_VERSION;
-use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use lindera::dictionary::UserDictionary;
 use opendal::Operator;
 
-use crate::FuseTable;
 use crate::io::InvertedIndexWriter;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::block_index::WrittenInvertedIndex;
 use crate::io::resolve_inverted_index_user_dictionary_blocking;
 use crate::io::write_data;
-use crate::operations::table_index::check_index_schema;
-use crate::operations::table_index::get_refresh_index;
 use crate::operations::table_index::meta::PendingInvertedIndex;
-
-impl FuseTable {
-    pub async fn do_refresh_inverted_index(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        index_name: String,
-        index_version: String,
-        index_options: &BTreeMap<String, String>,
-        index_schema: TableSchemaRef,
-        segment_locs: Option<Vec<Location>>,
-        pipeline: &mut Pipeline,
-    ) -> Result<u64> {
-        let index = get_refresh_index(self, &index_name)?;
-        if index.index_type != TableIndexType::Inverted {
-            return Err(ErrorCode::RefreshIndexError(format!(
-                "Index {index_name} is not an INVERTED index"
-            )));
-        }
-        if index.version != index_version || &index.options != index_options {
-            return Err(ErrorCode::RefreshIndexError(format!(
-                "Index {index_name} definition changed before refresh"
-            )));
-        }
-        check_index_schema(&index_name, index, &index_schema)?;
-        self.do_refresh_indexes(ctx, &[index_name], segment_locs, pipeline)
-            .await
-    }
-}
 
 pub struct RefreshInvertedIndex {
     index: TableIndex,

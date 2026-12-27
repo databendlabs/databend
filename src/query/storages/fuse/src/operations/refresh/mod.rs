@@ -22,3 +22,4 @@ pub use ledger::*;
 pub use part::*;
 pub use plan::*;
 pub use processor::UnifiedRefreshPipelineParams;
+pub(crate) use processor::project_columns;

@@ -119,7 +119,7 @@ impl FuseTable {
         dry_run: bool,
     ) -> Result<PlanOutcome<CompactSegmentsPlan>> {
         let compact_options = if let Some(v) = self
-            .compact_options_with_segment_limit(num_segment_limit, ctx.cache_policy())
+            .compact_options(num_segment_limit, None, ctx.cache_policy(), 2)
             .await?
         {
             v
@@ -297,15 +297,6 @@ impl FuseTable {
             },
             skipped_claimed,
         ))
-    }
-
-    async fn compact_options_with_segment_limit(
-        &self,
-        num_segment_limit: Option<usize>,
-        policy: CachePolicy,
-    ) -> Result<Option<CompactOptions>> {
-        self.compact_options(num_segment_limit, None, policy, 2)
-            .await
     }
 
     #[async_backtrace::framed]

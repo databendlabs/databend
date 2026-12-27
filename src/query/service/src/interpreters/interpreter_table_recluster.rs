@@ -25,7 +25,6 @@ use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::BlockMetaOptions;
 use databend_common_catalog::plan::DataSourceInfo;
 use databend_common_catalog::plan::DataSourcePlan;
-use databend_common_catalog::plan::Filters;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::ReclusterInfoSideCar;
 use databend_common_catalog::table::Table;
@@ -34,7 +33,6 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRefExt;
-use databend_common_functions::local_fn;
 use databend_common_license::license::Feature::Vacuum;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_pipeline::core::ExecutionInfo;
@@ -43,7 +41,6 @@ use databend_common_sql::MetadataRef;
 use databend_common_sql::NameResolutionContext;
 use databend_common_sql::TypeChecker;
 use databend_common_sql::bind_table;
-use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_common_sql::plans::ReclusterPlan;
@@ -972,14 +969,7 @@ impl ReclusterTableInterpreter {
         };
 
         if is_distributed {
-            input = PhysicalPlan::new(Exchange {
-                input,
-                kind: FragmentKind::Merge,
-                keys: vec![],
-                allow_adjust_parallelism: true,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("Exchange"),
-            });
+            input = Exchange::merge(input);
         }
 
         Ok(PhysicalPlan::new(CommitSink {
@@ -1025,17 +1015,8 @@ impl ReclusterTableInterpreter {
                 true,
             )?;
             let (scalar, _) = *type_checker.resolve(expr)?;
-            let filter = cast_expr_to_non_null_boolean(
-                scalar.as_expr_with(&|col| col.column_name.clone())?,
-            )?;
-            let inverted_filter = local_fn!("not").call(vec![filter.clone()])?;
-            *push_downs = Some(PushDownInfo {
-                filters: Some(Filters {
-                    filter: filter.as_remote_expr(),
-                    inverted_filter: inverted_filter.as_remote_expr(),
-                }),
-                ..PushDownInfo::default()
-            });
+            *push_downs =
+                Some(crate::interpreters::common::table_maintenance::scalar_to_push_down(&scalar)?);
         }
         Ok(())
     }

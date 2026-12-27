@@ -73,7 +73,6 @@ pub use refresh::*;
 pub use replace_into::*;
 pub use snapshot_hint::*;
 pub use stored_column::*;
-pub use table_index::do_refresh_table_index;
 pub use ttl_drop::TransformTtlFilter;
 pub use ttl_drop::TtlDrop;
 pub use util::*;

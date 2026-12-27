@@ -192,18 +192,14 @@ impl BlockCompactMutator {
         let mut segment_idx = 0;
         let mut skipped_claimed_segments = false;
         for chunk in segment_locations.chunks(chunk_size) {
-            let mut to_read = Vec::with_capacity(chunk.len());
-            let mut to_read_indices = Vec::with_capacity(chunk.len());
-            for loc in chunk {
-                let idx = segment_idx;
-                segment_idx += 1;
-                if self.claimed_segments.contains(&loc.0) {
-                    skipped_claimed_segments = true;
-                    continue;
-                }
-                to_read.push(loc.clone());
-                to_read_indices.push(idx);
-            }
+            let (to_read, to_read_indices, skipped) =
+                crate::operations::filter_unclaimed_segment_chunk(
+                    chunk,
+                    segment_idx,
+                    &self.claimed_segments,
+                );
+            segment_idx += chunk.len();
+            skipped_claimed_segments |= skipped;
             if to_read.is_empty() {
                 continue;
             }

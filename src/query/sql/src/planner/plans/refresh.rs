@@ -22,10 +22,14 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
-use databend_storages_common_table_meta::meta::Location;
 
-use crate::plans::RefreshSelection;
 use crate::plans::maintenance_report_schema;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshSelection {
+    SegmentLocation(String),
+    BlockLocation(String),
+}
 
 /// The derived data that a refresh builds for the blocks that miss it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +43,6 @@ pub enum RefreshComponentFilter {
     Indexes {
         names: Vec<String>,
         expected_type: Option<TableIndexType>,
-        segment_locs: Option<Vec<Location>>,
     },
     VirtualColumns {
         overwrite: bool,
@@ -79,6 +82,29 @@ pub enum RefreshScope {
     },
 }
 
+impl RefreshScope {
+    pub fn display_target(&self) -> String {
+        match self {
+            Self::Table {
+                catalog,
+                database,
+                table,
+                ..
+            } => format!("{catalog}.{database}.{table}"),
+            Self::Tables {
+                catalog,
+                database: Some(db),
+                ..
+            } => format!("{catalog}.{db}"),
+            Self::Tables {
+                catalog,
+                database: None,
+                ..
+            } => format!("{catalog}.*"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RefreshPlan {
     pub scope: RefreshScope,
@@ -97,7 +123,6 @@ impl RefreshPlan {
         database: String,
         table: String,
         index_name: String,
-        segment_locs: Option<Vec<Location>>,
         limit: Option<u64>,
     ) -> Self {
         Self {
@@ -108,7 +133,6 @@ impl RefreshPlan {
                 component: RefreshComponentFilter::Indexes {
                     names: vec![index_name],
                     expected_type: Some(index_type),
-                    segment_locs,
                 },
                 pinned_target: Default::default(),
             },

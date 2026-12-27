@@ -17,23 +17,22 @@ use std::sync::Arc;
 
 use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::CompactionLimits;
+use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
+use databend_common_pipeline::core::LockGuard;
 use databend_common_sql::MetadataRef;
 use databend_common_sql::bind_table;
-use databend_common_sql::optimizer::ir::SExpr;
 use databend_common_sql::plans::OptimizeCompactBlock;
-use log::warn;
+use databend_common_storages_fuse::operations::CompactBlocksPlan;
+use futures::future::BoxFuture;
 
+use super::CompactionDriver;
+use super::RoundPlanResult;
+use super::load_maintenance_table;
+use super::run_compaction_rounds;
 use crate::interpreters::Interpreter;
-use crate::interpreters::common::check_expected_table_id;
-use crate::interpreters::common::segment_claim::MAX_CONFLICT_RETRIES;
-use crate::interpreters::common::segment_claim::MAX_SEGMENT_CLAIM_RETRIES;
-use crate::interpreters::common::segment_claim::SegmentClaimAttempt;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
-use crate::interpreters::common::segment_claim::is_retryable_maintenance_conflict;
-use crate::interpreters::common::segment_claim::sleep_claim_backoff;
-use crate::interpreters::common::segment_claim::sleep_conflict_backoff;
 use crate::interpreters::common::table_maintenance::execute_pipeline;
 use crate::physical_plans::CompactSource;
 use crate::physical_plans::PhysicalPlan;
@@ -43,10 +42,7 @@ use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContext;
 use crate::sessions::TableContextCluster;
-use crate::sessions::TableContextQueryState;
 use crate::sessions::TableContextSettings;
-use crate::sessions::TableContextTableAccess;
-use crate::sessions::TableContextTableManagement;
 
 /// Half of `MAX_SEGMENT_LOCATIONS_PER_CLAIM` so each non-stable unit can borrow a stable
 /// neighbor without exceeding the Meta claim cap.
@@ -54,243 +50,170 @@ const COMPACT_ROUND_SEGMENT_CAP: usize = MAX_SEGMENT_LOCATIONS_PER_CLAIM / 2;
 
 pub struct OptimizeCompactBlockInterpreter {
     ctx: Arc<QueryContext>,
-    s_expr: SExpr,
+    plan: OptimizeCompactBlock,
     lock_opt: LockTableOption,
 }
 
 impl OptimizeCompactBlockInterpreter {
     pub fn try_create(
         ctx: Arc<QueryContext>,
-        s_expr: SExpr,
+        plan: OptimizeCompactBlock,
         lock_opt: LockTableOption,
     ) -> Result<Self> {
-        Ok(OptimizeCompactBlockInterpreter {
+        Ok(Self {
             ctx,
-            s_expr,
+            plan,
             lock_opt,
         })
+    }
+
+    fn coordinator(&self, table: &dyn Table) -> Result<SegmentClaimCoordinator> {
+        let allow_claims = self.lock_opt != LockTableOption::NoLock;
+        Ok(
+            SegmentClaimCoordinator::new(&self.ctx, allow_claims, table.is_temp())?
+                .with_segment_cap(COMPACT_ROUND_SEGMENT_CAP),
+        )
+    }
+
+    fn initial_block_limit(&self) -> Result<usize> {
+        Ok(self
+            .plan
+            .limit
+            .block_limit
+            .unwrap_or(self.ctx.get_settings().get_compact_max_block_selection()? as usize))
     }
 
     /// Plans round 1 without acquiring segment claims or mutating state, for `EXPLAIN`.
     pub(crate) async fn explain_physical_plan(
         &self,
     ) -> Result<Option<(PhysicalPlan, MetadataRef)>> {
-        let base_plan: OptimizeCompactBlock = self.s_expr.plan().clone().try_into()?;
-        let compact_max_block_selection =
-            self.ctx.get_settings().get_compact_max_block_selection()? as usize;
-        let allow_segment_claims = self.lock_opt != LockTableOption::NoLock;
-
-        self.ctx.evict_table_from_cache(
-            &base_plan.catalog,
-            &base_plan.database,
-            &base_plan.table,
-        )?;
-        self.ctx.clear_table_meta_timestamps_cache();
-
-        let tbl = self
-            .ctx
-            .get_table(&base_plan.catalog, &base_plan.database, &base_plan.table)
-            .await?;
-        check_expected_table_id(tbl.get_id(), base_plan.expected_table_id)?;
-        let claims = SegmentClaimCoordinator::new(&self.ctx, allow_segment_claims, tbl.is_temp())?;
-        let block_limit = base_plan
-            .limit
-            .block_limit
-            .unwrap_or(compact_max_block_selection);
-        let segment_limit = if claims.is_enabled() {
-            Some(
-                base_plan
-                    .limit
-                    .segment_limit
-                    .map_or(COMPACT_ROUND_SEGMENT_CAP, |r| {
-                        r.min(COMPACT_ROUND_SEGMENT_CAP)
-                    }),
-            )
-        } else {
-            base_plan.limit.segment_limit
-        };
-        let round_plan = OptimizeCompactBlock {
-            limit: CompactionLimits {
-                segment_limit,
-                block_limit: Some(block_limit),
-            },
-            ..base_plan
+        let table = load_maintenance_table(
+            &self.ctx,
+            &self.plan.catalog,
+            &self.plan.database,
+            &self.plan.table,
+            self.plan.expected_table_id,
+        )
+        .await?;
+        let claims = self.coordinator(table.as_ref())?;
+        let limit = CompactionLimits {
+            segment_limit: claims.round_segment_limit(self.plan.limit.segment_limit),
+            block_limit: Some(self.initial_block_limit()?),
         };
         let table_ctx: Arc<dyn TableContext> = self.ctx.clone();
         let Some((physical_plan, _)) =
-            build_compact_block_plan(&table_ctx, &round_plan, &HashSet::new())
+            build_compact_block_plan(&table_ctx, &table, limit, claims, &HashSet::new())
                 .await?
                 .plan
         else {
             return Ok(None);
         };
-        let (_, metadata) = bind_table(tbl)?;
+        let (_, metadata) = bind_table(table)?;
         Ok(Some((physical_plan, metadata)))
     }
 
     /// Runs lock-free bounded compaction rounds and returns whether at least one round committed.
     #[async_backtrace::framed]
-    pub(crate) fn run_compact(&self) -> futures::future::BoxFuture<'_, Result<bool>> {
+    pub(crate) fn run_compact(&self) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
-            let base_plan: OptimizeCompactBlock = self.s_expr.plan().clone().try_into()?;
-            let compact_max_block_selection =
-                self.ctx.get_settings().get_compact_max_block_selection()? as usize;
-            let allow_segment_claims = self.lock_opt != LockTableOption::NoLock;
-            let single_pass_hook = self.lock_opt == LockTableOption::LockNoRetry;
-
-            let mut remaining_blocks = base_plan
-                .limit
-                .block_limit
-                .unwrap_or(compact_max_block_selection);
-            let mut remaining_segments = base_plan.limit.segment_limit;
-            let mut conflict_retries = 0usize;
-            let mut executed_rounds = 0usize;
-            let mut committed_rounds = 0usize;
-
-            loop {
-                self.ctx
-                    .check_aborting()
-                    .map_err(|e| e.with_context("compacting table blocks"))?;
-                if remaining_blocks == 0 || remaining_segments == Some(0) {
-                    break;
-                }
-
-                let mut claim_retries = 0usize;
-                let planned = loop {
-                    self.ctx.evict_table_from_cache(
-                        &base_plan.catalog,
-                        &base_plan.database,
-                        &base_plan.table,
-                    )?;
-                    self.ctx.clear_table_meta_timestamps_cache();
-
-                    let tbl = self
-                        .ctx
-                        .get_table(&base_plan.catalog, &base_plan.database, &base_plan.table)
-                        .await?;
-                    check_expected_table_id(tbl.get_id(), base_plan.expected_table_id)?;
-                    let table_id = tbl.get_id();
-                    let claims = SegmentClaimCoordinator::new(
-                        &self.ctx,
-                        allow_segment_claims,
-                        tbl.is_temp(),
-                    )?;
-                    let claimed_segments =
-                        claims.claimed_segments(self.ctx.as_ref(), table_id).await?;
-
-                    let round_seg_limit = if claims.is_enabled() {
-                        Some(remaining_segments.map_or(COMPACT_ROUND_SEGMENT_CAP, |r| {
-                            r.min(COMPACT_ROUND_SEGMENT_CAP)
-                        }))
-                    } else {
-                        remaining_segments
-                    };
-                    let round_plan = OptimizeCompactBlock {
-                        limit: CompactionLimits {
-                            segment_limit: round_seg_limit,
-                            block_limit: Some(remaining_blocks),
-                        },
-                        ..base_plan.clone()
-                    };
-
-                    let table_ctx: Arc<dyn TableContext> = self.ctx.clone();
-                    let outcome =
-                        build_compact_block_plan(&table_ctx, &round_plan, &claimed_segments)
-                            .await?;
-                    let Some((physical_plan, compact_plan)) = outcome.plan else {
-                        if outcome.skipped_claimed
-                            && !single_pass_hook
-                            && claim_retries < MAX_SEGMENT_CLAIM_RETRIES
-                        {
-                            claim_retries += 1;
-                            sleep_claim_backoff().await;
-                            continue;
-                        }
-                        break None;
-                    };
-
-                    let claim_guard = match claims
-                        .try_claim(
-                            self.ctx.clone(),
-                            table_id,
-                            compact_plan.touched_segments.clone(),
-                        )
-                        .await?
-                    {
-                        SegmentClaimAttempt::Acquired(guard) => guard,
-                        SegmentClaimAttempt::Contended => {
-                            if single_pass_hook || claim_retries >= MAX_SEGMENT_CLAIM_RETRIES {
-                                break None;
-                            }
-                            claim_retries += 1;
-                            sleep_claim_backoff().await;
-                            continue;
-                        }
-                    };
-
-                    break Some((table_id, claims, physical_plan, compact_plan, claim_guard));
-                };
-
-                let Some((table_id, claims, physical_plan, compact_plan, claim_guard)) = planned
-                else {
-                    break;
-                };
-
-                let had_claim = claim_guard.is_some();
-                if executed_rounds > 0 && !self.ctx.get_cluster().is_empty() {
-                    self.ctx.next_exchange_generation();
-                }
-                let mut build_res =
-                    build_query_pipeline_without_render_result_set(&self.ctx, &physical_plan)
-                        .await?;
-                build_res.main_pipeline.add_lock_guard(claim_guard);
-                let (blocks, total) = CompactSource::workload(&physical_plan);
-                let _work = self.ctx.track_work(blocks, total);
-                let exec_res = execute_pipeline(&self.ctx, build_res).await;
-                drop(_work);
-                executed_rounds += 1;
-                if had_claim {
-                    claims.wait_released(self.ctx.as_ref(), table_id).await;
-                }
-
-                match exec_res {
-                    Ok(()) => {
-                        committed_rounds += 1;
-                        conflict_retries = 0;
-                        let _ = self.ctx.evict_table_from_cache(
-                            &base_plan.catalog,
-                            &base_plan.database,
-                            &base_plan.table,
-                        );
-                        remaining_blocks = remaining_blocks
-                            .saturating_sub(compact_plan.stats.taken_imperfect_blocks as usize);
-                        remaining_segments = remaining_segments
-                            .map(|r| r.saturating_sub(compact_plan.stats.taken_segments));
-                        if single_pass_hook
-                            || !compact_plan.stats.stopped_at_limit
-                            || compact_plan.stats.taken_segments == 0
-                        {
-                            break;
-                        }
-                    }
-                    Err(err)
-                        if !single_pass_hook
-                            && is_retryable_maintenance_conflict(&err)
-                            && conflict_retries < MAX_CONFLICT_RETRIES =>
-                    {
-                        conflict_retries += 1;
-                        warn!(
-                            "block compact round conflicted on table_id={}, retry {}/{}: {}",
-                            table_id, conflict_retries, MAX_CONFLICT_RETRIES, err
-                        );
-                        sleep_conflict_backoff().await;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-
-            Ok(committed_rounds > 0)
+            let driver = CompactBlockDriver {
+                interpreter: self,
+                remaining_blocks: self.initial_block_limit()?,
+                remaining_segments: self.plan.limit.segment_limit,
+            };
+            run_compaction_rounds(driver).await
         })
+    }
+}
+
+struct CompactBlockDriver<'a> {
+    interpreter: &'a OptimizeCompactBlockInterpreter,
+    remaining_blocks: usize,
+    remaining_segments: Option<usize>,
+}
+
+#[async_trait::async_trait]
+impl CompactionDriver for CompactBlockDriver<'_> {
+    type RoundPlan = (PhysicalPlan, CompactBlocksPlan);
+
+    fn ctx(&self) -> &Arc<QueryContext> {
+        &self.interpreter.ctx
+    }
+
+    fn target(&self) -> (&str, &str, &str, Option<u64>) {
+        let plan = &self.interpreter.plan;
+        (
+            &plan.catalog,
+            &plan.database,
+            &plan.table,
+            plan.expected_table_id,
+        )
+    }
+
+    fn abort_context(&self) -> &'static str {
+        "compacting table blocks"
+    }
+
+    fn conflict_label(&self) -> &'static str {
+        "block compact"
+    }
+
+    fn single_pass(&self) -> bool {
+        self.interpreter.lock_opt == LockTableOption::LockNoRetry
+    }
+
+    fn has_remaining_budget(&self) -> bool {
+        self.remaining_blocks > 0 && self.remaining_segments != Some(0)
+    }
+
+    fn coordinator(&self, table: &dyn Table) -> Result<SegmentClaimCoordinator> {
+        self.interpreter.coordinator(table)
+    }
+
+    async fn plan_round(
+        &mut self,
+        table: &Arc<dyn Table>,
+        claims: SegmentClaimCoordinator,
+        claimed_segments: &HashSet<String>,
+    ) -> Result<RoundPlanResult<Self::RoundPlan>> {
+        let limit = CompactionLimits {
+            segment_limit: claims.round_segment_limit(self.remaining_segments),
+            block_limit: Some(self.remaining_blocks),
+        };
+        let table_ctx: Arc<dyn TableContext> = self.interpreter.ctx.clone();
+        Ok(RoundPlanResult::Planned(
+            build_compact_block_plan(&table_ctx, table, limit, claims, claimed_segments).await?,
+        ))
+    }
+
+    fn touched_segments(plan: &Self::RoundPlan) -> Vec<String> {
+        plan.1.touched_segments.clone()
+    }
+
+    async fn execute_round(
+        &mut self,
+        _table: Arc<dyn Table>,
+        (physical_plan, compact_plan): Self::RoundPlan,
+        claim_guard: Option<Arc<LockGuard>>,
+        round_index: usize,
+    ) -> Result<bool> {
+        let ctx = &self.interpreter.ctx;
+        if round_index > 0 && !ctx.get_cluster().is_empty() {
+            ctx.next_exchange_generation();
+        }
+        let mut build_res =
+            build_query_pipeline_without_render_result_set(ctx, &physical_plan).await?;
+        build_res.main_pipeline.add_lock_guard(claim_guard);
+        let (blocks, total) = CompactSource::workload(&physical_plan);
+        let _work = ctx.track_work(blocks, total);
+        execute_pipeline(ctx, build_res).await?;
+        self.remaining_blocks = self
+            .remaining_blocks
+            .saturating_sub(compact_plan.stats.taken_imperfect_blocks as usize);
+        self.remaining_segments = self
+            .remaining_segments
+            .map(|r| r.saturating_sub(compact_plan.stats.taken_segments));
+        Ok(compact_plan.stats.stopped_at_limit && compact_plan.stats.taken_segments > 0)
     }
 }
 
@@ -309,7 +232,7 @@ impl Interpreter for OptimizeCompactBlockInterpreter {
     }
 
     #[async_backtrace::framed]
-    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+    fn execute2(&self) -> BoxFuture<'_, Result<PipelineBuildResult>> {
         Box::pin(async move {
             self.run_compact().await?;
             Ok(PipelineBuildResult::create())

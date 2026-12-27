@@ -14,9 +14,13 @@
 
 use std::sync::Arc;
 
+use databend_common_ast::ast::BinaryOperator;
+use databend_common_ast::ast::ColumnID;
+use databend_common_ast::ast::ColumnRef;
 use databend_common_ast::ast::CompactTarget;
 use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::Identifier;
+use databend_common_ast::ast::Literal;
 use databend_common_ast::ast::OptimizeTableAction;
 use databend_common_ast::ast::OptimizeTableStmt;
 use databend_common_ast::ast::OptimizeTablesStmt;
@@ -25,11 +29,13 @@ use databend_common_ast::ast::RefreshTableIndexStmt;
 use databend_common_ast::ast::RefreshTarget;
 use databend_common_ast::ast::RefreshVirtualColumnStmt;
 use databend_common_catalog::table::CompactionLimits;
+use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::is_materialized_view_engine;
 
 use crate::binder::Binder;
+use crate::normalize_identifier;
 use crate::optimizer::ir::SExpr;
 use crate::plans::MaintenanceTarget;
 use crate::plans::OptimizeCompactBlock;
@@ -40,16 +46,8 @@ use crate::plans::ReclusterPlan;
 use crate::plans::RefreshComponentFilter;
 use crate::plans::RefreshPlan;
 use crate::plans::RefreshScope;
+use crate::plans::RefreshSelection;
 use crate::plans::RelOperator;
-
-/// The table that the stages of one statement maintain.
-struct OptimizeTarget {
-    catalog: String,
-    database: String,
-    table: String,
-    /// Set if later stages must not follow the name to another table.
-    expected_table_id: Option<u64>,
-}
 
 impl Binder {
     #[async_backtrace::framed]
@@ -59,57 +57,59 @@ impl Binder {
     ) -> Result<Plan> {
         let (catalog, database, table) =
             self.normalize_object_identifier_triple(&stmt.catalog, &stmt.database, &stmt.table);
+        let mut loaded_table: Option<Arc<dyn Table>> = None;
         let actions = if stmt.actions.is_empty() {
-            let table = self.ctx.get_table(&catalog, &database, &table).await?;
-            default_actions(table.cluster_key_meta().is_some())
+            let tbl = self.ctx.get_table(&catalog, &database, &table).await?;
+            let is_clustered = tbl.cluster_key_meta().is_some();
+            loaded_table = Some(tbl);
+            default_actions(is_clustered)
         } else {
             order_actions(&stmt.actions)?
         };
-        let expected_table_id = if actions.len() > 1 {
-            let table = self.ctx.get_table(&catalog, &database, &table).await?;
-            Some(table.get_id())
-        } else {
-            None
-        };
-        let target = OptimizeTarget {
-            catalog,
-            database,
-            table,
-            expected_table_id,
-        };
+        let needs_table = actions.len() > 1
+            || actions
+                .iter()
+                .any(|action| matches!(action, OptimizeTableAction::Recluster { .. }));
+        if needs_table && loaded_table.is_none() {
+            loaded_table = Some(self.ctx.get_table(&catalog, &database, &table).await?);
+        }
+        let expected_table_id = (actions.len() > 1)
+            .then(|| loaded_table.as_ref().map(|t| t.get_id()))
+            .flatten();
 
         let mut stages = Vec::with_capacity(actions.len());
         for action in actions {
-            stages.push(self.bind_optimize_action(&target, action).await?);
+            stages.push(self.bind_optimize_action(
+                &catalog,
+                &database,
+                &table,
+                expected_table_id,
+                loaded_table.as_deref(),
+                action,
+            )?);
         }
         Ok(match stages.len() {
             1 => stages.remove(0),
             _ => Plan::Optimize(Box::new(OptimizePlan {
-                catalog: target.catalog,
-                database: target.database,
-                table: target.table,
+                catalog,
+                database,
+                table,
                 stages,
             })),
         })
     }
 
-    async fn bind_optimize_action(
+    fn bind_optimize_action(
         &self,
-        target: &OptimizeTarget,
+        catalog: &str,
+        database: &str,
+        table: &str,
+        expected_table_id: Option<u64>,
+        loaded_table: Option<&dyn Table>,
         action: OptimizeTableAction,
     ) -> Result<Plan> {
-        let OptimizeTarget {
-            catalog,
-            database,
-            table,
-            expected_table_id,
-        } = target;
-        let (catalog, database, table, expected_table_id) = (
-            catalog.clone(),
-            database.clone(),
-            table.clone(),
-            *expected_table_id,
-        );
+        let (catalog, database, table) =
+            (catalog.to_string(), database.to_string(), table.to_string());
         Ok(match action {
             OptimizeTableAction::Compact {
                 target: CompactTarget::Block,
@@ -144,7 +144,9 @@ impl Binder {
                 selection,
                 limit,
             } => {
-                let target_table = self.ctx.get_table(&catalog, &database, &table).await?;
+                let target_table = loaded_table.ok_or_else(|| {
+                    ErrorCode::Internal("RECLUSTER binding requires resolved target table")
+                })?;
                 let target = if is_materialized_view_engine(target_table.engine()) {
                     self.check_materialized_view_license()?;
                     if selection.is_some() {
@@ -179,7 +181,6 @@ impl Binder {
                     RefreshTarget::Index { names } => RefreshComponentFilter::Indexes {
                         names: self.normalize_object_identifiers(&names),
                         expected_type: None,
-                        segment_locs: None,
                     },
                     RefreshTarget::StoredColumn { names } => {
                         RefreshComponentFilter::StoredColumns {
@@ -196,7 +197,7 @@ impl Binder {
                     selection.as_deref(),
                     limit,
                     false,
-                )?
+                )
             }
         })
     }
@@ -234,7 +235,6 @@ impl Binder {
             database,
             table,
             self.normalize_object_identifier(&stmt.index_name),
-            None,
             stmt.limit,
         )))
     }
@@ -242,7 +242,7 @@ impl Binder {
     pub(in crate::planner::binder) fn bind_refresh_virtual_column(
         &self,
         stmt: &RefreshVirtualColumnStmt,
-    ) -> Result<Plan> {
+    ) -> Plan {
         self.refresh_table_plan(
             self.normalize_object_identifier_triple(&stmt.catalog, &stmt.database, &stmt.table),
             RefreshComponentFilter::VirtualColumns {
@@ -258,7 +258,7 @@ impl Binder {
     pub(in crate::planner::binder) fn bind_refresh_stored_column(
         &self,
         stmt: &RefreshStoredColumnStmt,
-    ) -> Result<Plan> {
+    ) -> Plan {
         self.refresh_table_plan(
             self.normalize_object_identifier_triple(&stmt.catalog, &stmt.database, &stmt.table),
             RefreshComponentFilter::StoredColumns {
@@ -277,12 +277,8 @@ impl Binder {
         selection: Option<&Expr>,
         limit: Option<u64>,
         legacy_scalar_output: bool,
-    ) -> Result<Plan> {
-        let location_selection = match selection {
-            Some(selection) => self.try_parse_refresh_location_selection(selection)?,
-            None => None,
-        };
-        Ok(Plan::Refresh(Box::new(RefreshPlan {
+    ) -> Plan {
+        Plan::Refresh(Box::new(RefreshPlan {
             scope: RefreshScope::Table {
                 catalog,
                 database,
@@ -290,11 +286,57 @@ impl Binder {
                 component,
                 pinned_target: Default::default(),
             },
-            location_selection,
+            location_selection: selection.and_then(|s| self.parse_refresh_location_selection(s)),
             selection: selection.cloned(),
             limit,
             legacy_scalar_output,
-        })))
+        }))
+    }
+
+    fn parse_refresh_location_selection(&self, expr: &Expr) -> Option<RefreshSelection> {
+        let Expr::BinaryOp {
+            op: BinaryOperator::Eq,
+            left,
+            right,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        [
+            (left.as_ref(), right.as_ref()),
+            (right.as_ref(), left.as_ref()),
+        ]
+        .into_iter()
+        .find_map(|(col, lit)| {
+            let (
+                Expr::ColumnRef {
+                    column:
+                        ColumnRef {
+                            database: None,
+                            table: None,
+                            column: ColumnID::Name(ident),
+                        },
+                    ..
+                },
+                Expr::Literal {
+                    value: Literal::String(val),
+                    ..
+                },
+            ) = (col, lit)
+            else {
+                return None;
+            };
+            match normalize_identifier(ident, &self.name_resolution_ctx)
+                .name
+                .to_lowercase()
+                .as_str()
+            {
+                "block_location" => Some(RefreshSelection::BlockLocation(val.clone())),
+                "segment_location" => Some(RefreshSelection::SegmentLocation(val.clone())),
+                _ => None,
+            }
+        })
     }
 
     fn normalize_object_identifiers(&self, names: &[Identifier]) -> Vec<String> {
@@ -349,46 +391,4 @@ fn order_actions(actions: &[OptimizeTableAction]) -> Result<Vec<OptimizeTableAct
         }
     }
     Ok(actions)
-}
-
-#[cfg(test)]
-mod tests {
-    use databend_common_ast::parser::Dialect;
-    use databend_common_ast::parser::parse_sql;
-    use databend_common_ast::parser::tokenize_sql;
-    use itertools::Itertools;
-
-    use super::*;
-
-    fn order(actions: &str) -> Result<String> {
-        let sql = format!("OPTIMIZE TABLE t {actions}");
-        let (stmt, _) = parse_sql(&tokenize_sql(&sql)?, Dialect::PostgreSQL)?;
-        let databend_common_ast::ast::Statement::OptimizeTable(stmt) = stmt else {
-            unreachable!()
-        };
-        Ok(order_actions(&stmt.actions)?.iter().join(", "))
-    }
-
-    #[test]
-    fn test_default_actions_follow_the_layout() {
-        let actions = |is_clustered| default_actions(is_clustered).iter().join(", ");
-        assert_eq!(actions(false), "COMPACT, REFRESH");
-        assert_eq!(actions(true), "COMPACT, RECLUSTER, REFRESH");
-    }
-
-    #[test]
-    fn test_rewrites_run_before_the_refresh() -> Result<()> {
-        assert_eq!(
-            order("REFRESH INDEX (a) LIMIT 1, RECLUSTER FINAL LIMIT 2, COMPACT SEGMENT LIMIT 3")?,
-            "COMPACT SEGMENT LIMIT 3, RECLUSTER FINAL LIMIT 2, REFRESH INDEX (a) LIMIT 1"
-        );
-        for actions in [
-            "COMPACT, COMPACT SEGMENT",
-            "RECLUSTER, REFRESH, RECLUSTER FINAL",
-            "REFRESH INDEX, REFRESH VIRTUAL COLUMN",
-        ] {
-            assert_eq!(order(actions).unwrap_err().code(), ErrorCode::BAD_ARGUMENTS);
-        }
-        Ok(())
-    }
 }

@@ -24,9 +24,7 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::types::UInt64Type;
-use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_meta_app::schema::is_materialized_view_engine;
-use databend_common_sql::MetadataRef;
 use databend_common_sql::plans::RefreshPlan;
 use databend_common_sql::plans::RefreshScope;
 use databend_common_storages_fuse::FuseTable;
@@ -47,7 +45,7 @@ use crate::interpreters::common::MaintenanceReport;
 use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::check_expected_table_id;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
-use crate::physical_plans::PhysicalPlan;
+use crate::interpreters::optimize::MaintenanceExplain;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextQueryState;
@@ -93,48 +91,35 @@ impl Interpreter for RefreshInterpreter {
     }
 }
 
-pub(crate) enum RefreshExplainPlan {
-    Physical(PhysicalPlan, MetadataRef),
-    Tree(FormatTreeNode<String>),
-}
-
 impl RefreshInterpreter {
     /// Plans round 1 without acquiring segment claims or mutating state, for `EXPLAIN`.
-    pub(crate) async fn explain_plan(&self) -> Result<RefreshExplainPlan> {
+    pub(crate) async fn explain_plan(&self) -> Result<MaintenanceExplain> {
         match &self.plan.scope {
             RefreshScope::Table { .. } => {
                 let (target, request) = self.resolve_table_request().await?;
                 match explain_table_refresh(&self.ctx, &target, &request).await? {
                     Some((physical_plan, metadata)) => {
-                        Ok(RefreshExplainPlan::Physical(physical_plan, metadata))
+                        Ok(MaintenanceExplain::Physical(physical_plan, metadata))
                     }
-                    None => Ok(RefreshExplainPlan::Tree(FormatTreeNode::new(
+                    None => Ok(MaintenanceExplain::Tree(FormatTreeNode::new(
                         "RefreshNoOp".to_string(),
                     ))),
                 }
             }
-            RefreshScope::Tables {
-                catalog, database, ..
-            } => {
-                let scope = match database {
-                    Some(db) => format!("{catalog}.{db}"),
-                    None => format!("{catalog}.*"),
-                };
+            RefreshScope::Tables { .. } => {
                 let claims = SegmentClaimCoordinator::new(&self.ctx, true, false)?;
-                let coordination = if claims.is_enabled() {
-                    format!(
-                        "segment_claims (max_segments_per_round: {})",
-                        MAX_SEGMENT_LOCATIONS_PER_CLAIM
-                    )
-                } else {
-                    "none".to_string()
-                };
-                let mut children = vec![FormatTreeNode::new(format!("scope: {scope}"))];
+                let mut children = vec![FormatTreeNode::new(format!(
+                    "scope: {}",
+                    self.plan.scope.display_target()
+                ))];
                 if let Some(limit) = self.plan.limit {
                     children.push(FormatTreeNode::new(format!("limit: {limit}")));
                 }
-                children.push(FormatTreeNode::new(format!("coordination: {coordination}")));
-                Ok(RefreshExplainPlan::Tree(FormatTreeNode::with_children(
+                children.push(FormatTreeNode::new(format!(
+                    "coordination: {}",
+                    claims.explain_coordination()
+                )));
+                Ok(MaintenanceExplain::Tree(FormatTreeNode::with_children(
                     "RefreshTables".to_string(),
                     children,
                 )))

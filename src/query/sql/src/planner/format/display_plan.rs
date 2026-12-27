@@ -21,18 +21,17 @@ use super::display::FormatOptions;
 use super::display::IdHumanizer;
 use super::display::MetadataIdHumanizer;
 use super::display::TreeHumanizer;
+use super::display_maintenance::format_compact_block_plan;
+use super::display_maintenance::format_compact_segment_plan;
+use super::display_maintenance::format_optimize_plan;
+use super::display_maintenance::format_recluster_plan;
+use super::display_maintenance::format_refresh_plan;
 use crate::optimizer::ir::PExpr;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::StatContext;
 use crate::plans::CreateTablePlan;
 use crate::plans::OptimizeCompactBlock;
-use crate::plans::OptimizeCompactSegmentPlan;
 use crate::plans::Plan;
-use crate::plans::ReclusterPlan;
-use crate::plans::RefreshComponentFilter;
-use crate::plans::RefreshPlan;
-use crate::plans::RefreshScope;
-use crate::plans::RefreshSelection;
 
 impl SExpr {
     pub(crate) fn to_format_tree<I: IdHumanizer>(&self, ids: &I) -> Result<FormatTreeNode> {
@@ -152,30 +151,7 @@ impl Plan {
             Plan::RefreshTableCache(_) => Ok("RefreshTableCache".to_string()),
             Plan::ReclusterTable(plan) => Ok(format_recluster_plan(plan)),
             Plan::TruncateTable(_) => Ok("TruncateTable".to_string()),
-            Plan::Optimize(plan) => {
-                let verbose = options.verbose;
-                let total = plan.stages.len();
-                let children = plan
-                    .stages
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, stage)| {
-                        let desc = stage.format_indent(FormatOptions { verbose }, stat_context)?;
-                        Ok(FormatTreeNode::new(format!(
-                            "Stage {}/{total}: {desc}",
-                            idx + 1
-                        )))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let root = FormatTreeNode::with_children(
-                    format!(
-                        "OptimizeTable: {}.{}.{}",
-                        plan.catalog, plan.database, plan.table
-                    ),
-                    children,
-                );
-                Ok(root.format_pretty()?.trim_end().to_string())
-            }
+            Plan::Optimize(plan) => format_optimize_plan(plan, options, stat_context),
             Plan::OptimizeCompactSegment(plan) => Ok(format_compact_segment_plan(plan)),
             Plan::OptimizeCompactBlock { s_expr } => {
                 let compact: OptimizeCompactBlock = s_expr.plan().clone().try_into()?;
@@ -400,128 +376,5 @@ fn format_create_table(
             _ => Err(ErrorCode::Internal("Invalid create table plan")),
         },
         None => Ok("CreateTable".to_string()),
-    }
-}
-
-fn format_compact_block_plan(plan: &OptimizeCompactBlock) -> String {
-    let mut parts = Vec::new();
-    if let Some(limit) = plan.limit.segment_limit {
-        parts.push(format!("segment_limit={limit}"));
-    }
-    if let Some(limit) = plan.limit.block_limit {
-        parts.push(format!("block_limit={limit}"));
-    }
-    let target = format!("{}.{}.{}", plan.catalog, plan.database, plan.table);
-    if parts.is_empty() {
-        format!("OptimizeCompactBlock: {target}")
-    } else {
-        format!("OptimizeCompactBlock: {target} ({})", parts.join(", "))
-    }
-}
-
-fn format_compact_segment_plan(plan: &OptimizeCompactSegmentPlan) -> String {
-    let target = format!("{}.{}.{}", plan.catalog, plan.database, plan.table);
-    match plan.num_segment_limit {
-        Some(limit) => format!("OptimizeCompactSegment: {target} (limit={limit})"),
-        None => format!("OptimizeCompactSegment: {target}"),
-    }
-}
-
-fn format_recluster_plan(plan: &ReclusterPlan) -> String {
-    let mut parts = vec![format!("final={}", plan.is_final)];
-    if let Some(selection) = &plan.selection {
-        parts.push(format!("where={selection}"));
-    }
-    if let Some(limit) = plan.limit {
-        parts.push(format!("limit={limit}"));
-    }
-    format!(
-        "ReclusterTable: {}.{}.{} ({})",
-        plan.catalog,
-        plan.database,
-        plan.table,
-        parts.join(", ")
-    )
-}
-
-fn format_refresh_component(component: &RefreshComponentFilter) -> String {
-    match component {
-        RefreshComponentFilter::All => "ALL".to_string(),
-        RefreshComponentFilter::StoredColumns { columns } if columns.is_empty() => {
-            "STORED COLUMN (ALL)".to_string()
-        }
-        RefreshComponentFilter::StoredColumns { columns } => {
-            format!("STORED COLUMN ({})", columns.join(", "))
-        }
-        RefreshComponentFilter::Indexes {
-            names,
-            expected_type,
-            ..
-        } => {
-            let prefix = match expected_type {
-                Some(index_type) => format!("{index_type} INDEX"),
-                None => "INDEX".to_string(),
-            };
-            if names.is_empty() {
-                format!("{prefix} (ALL)")
-            } else {
-                format!("{prefix} ({})", names.join(", "))
-            }
-        }
-        RefreshComponentFilter::VirtualColumns { overwrite: true } => {
-            "VIRTUAL COLUMN (overwrite=true)".to_string()
-        }
-        RefreshComponentFilter::VirtualColumns { overwrite: false } => "VIRTUAL COLUMN".to_string(),
-    }
-}
-
-fn format_refresh_plan(plan: &RefreshPlan) -> String {
-    match &plan.scope {
-        RefreshScope::Table {
-            catalog,
-            database,
-            table,
-            component,
-            ..
-        } => {
-            let mut parts = vec![format!(
-                "components={}",
-                format_refresh_component(component)
-            )];
-            if let Some(loc) = &plan.location_selection {
-                match loc {
-                    RefreshSelection::SegmentLocation(s) => {
-                        parts.push(format!("location=segment('{s}')"));
-                    }
-                    RefreshSelection::BlockLocation(b) => {
-                        parts.push(format!("location=block('{b}')"));
-                    }
-                }
-            } else if let Some(selection) = &plan.selection {
-                parts.push(format!("where={selection}"));
-            }
-            if let Some(limit) = plan.limit {
-                parts.push(format!("limit={limit}"));
-            }
-            if plan.legacy_scalar_output {
-                parts.push("output=legacy_scalar".to_string());
-            }
-            format!(
-                "Refresh: {catalog}.{database}.{table} ({})",
-                parts.join(", ")
-            )
-        }
-        RefreshScope::Tables {
-            catalog, database, ..
-        } => {
-            let scope = match database {
-                Some(db) => format!("{catalog}.{db}"),
-                None => format!("{catalog}.*"),
-            };
-            match plan.limit {
-                Some(limit) => format!("RefreshTables: {scope} (limit={limit})"),
-                None => format!("RefreshTables: {scope}"),
-            }
-        }
     }
 }

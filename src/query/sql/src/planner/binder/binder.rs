@@ -481,14 +481,14 @@ impl Binder {
             Statement::RefreshTableIndex(stmt) => self.bind_refresh_table_index(stmt),
 
             // Virtual Columns
-            Statement::RefreshVirtualColumn(stmt) => self.bind_refresh_virtual_column(stmt)?,
+            Statement::RefreshVirtualColumn(stmt) => self.bind_refresh_virtual_column(stmt),
             Statement::VacuumVirtualColumn(stmt) => self.bind_vacuum_virtual_column(stmt).await?,
             Statement::ShowVirtualColumns(stmt) => {
                 self.bind_show_virtual_columns(bind_context, stmt).await?
             }
 
             // Stored Columns
-            Statement::RefreshStoredColumn(stmt) => self.bind_refresh_stored_column(stmt)?,
+            Statement::RefreshStoredColumn(stmt) => self.bind_refresh_stored_column(stmt),
 
             // Users
             Statement::CreateUser(stmt) => self.bind_create_user(stmt).await?,

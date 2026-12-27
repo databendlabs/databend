@@ -17,7 +17,6 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use databend_common_ast::ast::BinaryOperator;
 use databend_common_ast::ast::CTE;
 use databend_common_ast::ast::ColumnID;
 use databend_common_ast::ast::ColumnRef;
@@ -49,7 +48,6 @@ use crate::SelectBuilder;
 use crate::binder::Binder;
 use crate::normalize_identifier;
 use crate::plans::Plan;
-use crate::plans::RefreshSelection;
 use crate::plans::RewriteKind;
 use crate::plans::VacuumVirtualColumnPlan;
 
@@ -144,63 +142,6 @@ impl Binder {
                 table,
             },
         )))
-    }
-
-    pub(super) fn try_parse_refresh_location_selection(
-        &self,
-        expr: &Expr,
-    ) -> Result<Option<RefreshSelection>> {
-        let Expr::BinaryOp {
-            op: BinaryOperator::Eq,
-            left,
-            right,
-            ..
-        } = expr
-        else {
-            return Ok(None);
-        };
-        if let Some(sel) = self.try_build_selection_from_operands(left, right)? {
-            return Ok(Some(sel));
-        }
-        self.try_build_selection_from_operands(right, left)
-    }
-
-    fn try_build_selection_from_operands(
-        &self,
-        column_expr: &Expr,
-        literal_expr: &Expr,
-    ) -> Result<Option<RefreshSelection>> {
-        let column_name = match column_expr {
-            Expr::ColumnRef {
-                column:
-                    ColumnRef {
-                        database: None,
-                        table: None,
-                        column: ColumnID::Name(ident),
-                    },
-                ..
-            } => normalize_identifier(ident, &self.name_resolution_ctx).name,
-            _ => {
-                return Ok(None);
-            }
-        };
-
-        let literal_value = match literal_expr {
-            Expr::Literal {
-                value: Literal::String(value),
-                ..
-            } => value.clone(),
-            _ => {
-                return Ok(None);
-            }
-        };
-
-        let column_name_lower = column_name.to_lowercase();
-        match column_name_lower.as_str() {
-            "block_location" => Ok(Some(RefreshSelection::BlockLocation(literal_value))),
-            "segment_location" => Ok(Some(RefreshSelection::SegmentLocation(literal_value))),
-            _ => Ok(None),
-        }
     }
 
     /// Rewrites JSON path accesses on materialized CTE outputs back into the CTE producer.

@@ -339,6 +339,8 @@ async fn test_optimize_tables_checks_materialized_view_source() -> anyhow::Resul
                 .get_by_offset(column)
                 .index(0)
                 .unwrap()
+                .into_string()
+                .unwrap_or_default()
                 .to_string()
         };
         Ok::<_, anyhow::Error>((text(1), text(3), text(11)))
@@ -356,7 +358,7 @@ async fn test_optimize_tables_checks_materialized_view_source() -> anyhow::Resul
     );
     set_meta_user(&session, user.clone()).await?;
     let (table, status, error) = optimize().await?;
-    assert_eq!((table.as_str(), status.as_str()), ("'mv'", "'FAILED'"));
+    assert_eq!((table.as_str(), status.as_str()), ("mv", "FAILED"));
     assert!(error.contains("Permission denied"), "{error}");
 
     user.grants.grant_privileges(
@@ -365,7 +367,7 @@ async fn test_optimize_tables_checks_materialized_view_source() -> anyhow::Resul
     );
     set_meta_user(&session, user).await?;
     let (table, status, _) = optimize().await?;
-    assert_eq!((table.as_str(), status.as_str()), ("'mv'", "'DONE'"));
+    assert_eq!((table.as_str(), status.as_str()), ("mv", "DONE"));
     let view = catalog.get_table(&tenant, "mv_dst", "mv").await?;
     assert_eq!(view.get_table_info().meta.statistics.number_of_rows, 1);
     Ok(())

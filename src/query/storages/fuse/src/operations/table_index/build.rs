@@ -18,7 +18,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -26,58 +25,43 @@ use databend_common_meta_app::schema::TableIndexType;
 use databend_common_metrics::storage::metrics_inc_block_spatial_index_generate_milliseconds;
 use databend_storages_common_index::BloomIndexBuilder;
 use databend_storages_common_index::BloomIndexType;
-use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use log::info;
-use opendal::Operator;
 
+use super::assemble::IndexArtifactAssembler;
+use super::meta::BuiltSpatialIndex;
+use super::meta::IndexArtifact;
+use super::meta::IndexSpec;
 use crate::FuseTable;
 use crate::io::SpatialIndexBuilder;
-use crate::io::TableMetaLocationGenerator;
 use crate::io::VectorIndexBuilder;
-use crate::operations::table_index::meta::BuiltSpatialIndex;
-use crate::operations::table_index::meta::IndexArtifact;
-use crate::operations::table_index::meta::IndexSpec;
+use crate::operations::refresh::project_columns;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_index_artifacts_for_block(
-    ctx: &Arc<dyn TableContext>,
-    specs: &[Arc<IndexSpec>],
-    missing: &[u16],
-    projection: &[usize],
-    block_location: &str,
-    block: &DataBlock,
-    operator: &Operator,
-    locations: &TableMetaLocationGenerator,
-    table_meta_timestamps: TableMetaTimestamps,
-) -> Result<Vec<IndexArtifact>> {
-    let mut artifacts = Vec::with_capacity(missing.len());
-    for &spec_idx in missing {
-        let spec = specs
-            .get(spec_idx as usize)
-            .ok_or_else(|| ErrorCode::Internal("Missing refresh index spec"))?;
-        let columns = spec
-            .fields
-            .iter()
-            .map(|field| {
-                let offset = projection
-                    .binary_search(field)
-                    .map_err(|_| ErrorCode::Internal("Missing refresh projection"))?;
-                Ok(block.get_by_offset(offset).clone())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let index_block = DataBlock::new(columns, block.num_rows());
-        let indexes = BTreeMap::from([(spec.index.name.clone(), spec.index.clone())]);
+impl IndexArtifactAssembler {
+    pub(crate) fn build_for_block(
+        &self,
+        specs: &[Arc<IndexSpec>],
+        missing: &[u16],
+        projection: &[usize],
+        block_location: &str,
+        block: &DataBlock,
+    ) -> Result<Vec<IndexArtifact>> {
+        let mut artifacts = Vec::with_capacity(missing.len());
+        for &spec_idx in missing {
+            let spec = specs
+                .get(spec_idx as usize)
+                .ok_or_else(|| ErrorCode::Internal("Missing refresh index spec"))?;
+            let index_block = project_columns(block, projection, &spec.fields)?;
+            let indexes = BTreeMap::from([(spec.index.name.clone(), spec.index.clone())]);
 
-        let artifact =
-            match spec.index.index_type {
+            let artifact = match spec.index.index_type {
                 TableIndexType::Inverted => IndexArtifact::PendingInverted(
                     spec.inverted
                         .as_ref()
                         .ok_or_else(|| ErrorCode::Internal("Missing inverted index builder"))?
                         .build_pending(
-                            operator,
-                            locations,
-                            table_meta_timestamps,
+                            &self.operator,
+                            &self.locations,
+                            self.table_meta_timestamps,
                             &spec.schema,
                             &index_block,
                         )?,
@@ -90,15 +74,15 @@ pub(crate) fn build_index_artifacts_for_block(
                             })?;
                     builder.add_block(&index_block)?;
                     IndexArtifact::PendingVector(builder.finalize_block(
-                        locations,
-                        table_meta_timestamps,
+                        &self.locations,
+                        self.table_meta_timestamps,
                         |_| true,
                     )?)
                 }
                 TableIndexType::Ngram => {
                     let args = FuseTable::create_ngram_index_args(&indexes, &spec.schema, false)?;
                     let mut builder = BloomIndexBuilder::create(
-                        ctx.get_function_context()?,
+                        self.ctx.get_function_context()?,
                         BloomIndexType::default(),
                         BTreeMap::new(),
                         &args,
@@ -141,7 +125,8 @@ pub(crate) fn build_index_artifacts_for_block(
                     )));
                 }
             };
-        artifacts.push(artifact);
+            artifacts.push(artifact);
+        }
+        Ok(artifacts)
     }
-    Ok(artifacts)
 }

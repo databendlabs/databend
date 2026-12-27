@@ -570,6 +570,7 @@ impl Plan {
             | Plan::Optimize(_)
             | Plan::OptimizeCompactSegment(_)
             | Plan::OptimizeCompactBlock { .. } => QueryKind::Update,
+            Plan::Refresh(p) if !p.legacy_scalar_output => QueryKind::Update,
             _ => QueryKind::Other,
         }
     }

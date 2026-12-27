@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::Expr;
 use databend_common_catalog::database::Database;
+use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
@@ -48,14 +49,14 @@ use crate::interpreters::common::MaintenanceReport;
 use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::block_count;
 use crate::interpreters::common::check_expected_table_id;
+use crate::interpreters::common::segment_claim::MAX_CONFLICT_RETRIES;
 use crate::interpreters::common::segment_claim::MAX_SEGMENT_CLAIM_RETRIES;
 use crate::interpreters::common::segment_claim::SegmentClaimAttempt;
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
 use crate::interpreters::common::segment_claim::sleep_claim_backoff;
+use crate::interpreters::common::table_maintenance::execute_pipeline;
 use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::build_refresh_physical_plan;
-use crate::pipelines::executor::ExecutorSettings;
-use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::schedulers::build_query_pipeline_without_render_result_set;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
@@ -68,9 +69,6 @@ use crate::sessions::TableContextTelemetry;
 
 /// The name of the action in the report.
 pub(super) const REFRESH: &str = "REFRESH";
-
-/// Plans again this often if other statements replace the segments being refreshed without progress.
-const MAX_REPLANS: usize = 3;
 
 /// A table as resolved when the statement started. Later loads must find the same IDs.
 #[derive(Clone)]
@@ -149,6 +147,12 @@ impl RefreshRequest {
         }
     }
 
+    fn is_vc_overwrite(&self) -> bool {
+        matches!(self.component, RefreshComponentFilter::VirtualColumns {
+            overwrite: true
+        })
+    }
+
     /// Whether a refresh that finds nothing more to do proves that the table misses nothing.
     fn covers_table(&self) -> bool {
         self.component == RefreshComponentFilter::All
@@ -172,6 +176,24 @@ impl RefreshRequest {
                 .check_enterprise_enabled(ctx.get_license_key(), Feature::ComputedColumn)?;
         }
         Ok(())
+    }
+
+    fn round_bounds(
+        &self,
+        remaining: Option<u64>,
+        batch_block_limit: u64,
+        claims: SegmentClaimCoordinator,
+    ) -> (Option<u64>, Option<usize>) {
+        if self.is_vc_overwrite() {
+            (remaining, None)
+        } else {
+            let blocks = match remaining {
+                Some(0) => Some(0),
+                Some(rem) => Some(rem.min(batch_block_limit)),
+                None => Some(batch_block_limit),
+            };
+            (blocks, claims.max_segments_per_round())
+        }
     }
 }
 
@@ -219,13 +241,22 @@ pub(super) fn is_known_clean(ctx: &QueryContext, catalog: &str, table: &FuseTabl
     ))
 }
 
-/// Plans round 1 of a table refresh without acquiring segment claims, writing to storage, or
-/// updating the clean ledger, for `EXPLAIN`.
-pub(super) async fn explain_table_refresh(
+struct PreparedRefreshRound {
+    table: Arc<dyn Table>,
+    location: Option<RefreshSelection>,
+    push_down: Option<PushDownInfo>,
+    claims: SegmentClaimCoordinator,
+    round_block_limit: Option<u64>,
+    round_seg_limit: Option<usize>,
+}
+
+async fn prepare_refresh_round(
     ctx: &Arc<QueryContext>,
     target: &RefreshTarget,
     request: &RefreshRequest,
-) -> Result<Option<(PhysicalPlan, MetadataRef)>> {
+    remaining: Option<u64>,
+    batch_block_limit: u64,
+) -> Result<PreparedRefreshRound> {
     ctx.clear_table_meta_timestamps_cache();
     let table = target.load(ctx).await?;
     let (location, push_down) =
@@ -244,32 +275,40 @@ pub(super) async fn explain_table_refresh(
         .await?;
     }
     request.check_license(ctx, fuse_table)?;
-
-    let batch_block_limit = ctx.get_settings().get_compact_max_block_selection()?.max(1);
-    let is_vc_overwrite = matches!(request.component, RefreshComponentFilter::VirtualColumns {
-        overwrite: true
-    });
     let claims = SegmentClaimCoordinator::new(ctx.as_ref(), true, fuse_table.is_temp())?;
-    let (round_block_limit, round_seg_limit) = if is_vc_overwrite {
-        (request.limit, None)
-    } else {
-        let blocks = match request.limit {
-            Some(0) => Some(0),
-            Some(rem) => Some(rem.min(batch_block_limit)),
-            None => Some(batch_block_limit),
-        };
-        (blocks, claims.max_segments_per_round())
-    };
+    let (round_block_limit, round_seg_limit) =
+        request.round_bounds(remaining, batch_block_limit, claims);
+    Ok(PreparedRefreshRound {
+        table,
+        location,
+        push_down,
+        claims,
+        round_block_limit,
+        round_seg_limit,
+    })
+}
 
+/// Plans round 1 of a table refresh without acquiring segment claims, writing to storage, or
+/// updating the clean ledger, for `EXPLAIN`.
+pub(super) async fn explain_table_refresh(
+    ctx: &Arc<QueryContext>,
+    target: &RefreshTarget,
+    request: &RefreshRequest,
+) -> Result<Option<(PhysicalPlan, MetadataRef)>> {
+    let batch_block_limit = ctx.get_settings().get_compact_max_block_selection()?.max(1);
+    let round =
+        prepare_refresh_round(ctx, target, request, request.limit, batch_block_limit).await?;
+    let fuse_table = FuseTable::try_from_table(round.table.as_ref())?;
     let Some(plan) = plan_unified_refresh(
         ctx.clone(),
         fuse_table,
         &request.component,
         RefreshPlanOptions {
-            push_down,
-            location_selection: location,
-            block_limit: round_block_limit,
-            max_segments: round_seg_limit,
+            push_down: round.push_down,
+            location_selection: round.location,
+            segment_locs: None,
+            block_limit: round.round_block_limit,
+            max_segments: round.round_seg_limit,
             claimed_segments: None,
         },
     )
@@ -280,41 +319,15 @@ pub(super) async fn explain_table_refresh(
     };
 
     let phys_plan = build_refresh_physical_plan(ctx, fuse_table, plan, None)?;
-    let (_, metadata) = bind_table(table)?;
+    let (_, metadata) = bind_table(round.table)?;
     Ok(Some((phys_plan, metadata)))
 }
 
-/// Refreshes one table without taking a table lock: reads each block that misses something once
-/// and commits in bounded rounds using segment claims so long-running refreshes never block DML
-/// and never lose committed progress on conflict or cancellation.
-///
-/// If other statements replace some of the segments meanwhile, the refresh of the others is
-/// kept and the rest is planned again.
-pub(super) async fn refresh_table(
+async fn run_refresh_report(
     ctx: &Arc<QueryContext>,
     target: &RefreshTarget,
     request: &RefreshRequest,
-) -> Result<MaintenanceReport> {
-    let meter = MaintenanceMeter::start(ctx);
-    let mut report = target.report(MaintenanceStatus::Clean);
-    refresh_table_rounds(ctx, target, request, &mut report).await?;
-    let did_work = report.refreshed_blocks > 0 || report.components.virtual_blocks > 0;
-    if did_work && report.status == MaintenanceStatus::Clean {
-        report.status = MaintenanceStatus::Done;
-    }
-    meter.stop(ctx, &mut report);
-    report.log();
-    Ok(report)
-}
-
-/// Refreshes one table as part of a batch (`OPTIMIZE TABLES REFRESH`), preserving any blocks
-/// already committed in earlier bounded rounds in the returned `FAILED` report when a later
-/// round errors (non-cancellation).
-pub(super) async fn refresh_table_for_batch(
-    ctx: &Arc<QueryContext>,
-    target: &RefreshTarget,
-    request: &RefreshRequest,
-    is_canceled: impl Fn(&ErrorCode) -> bool,
+    capture_failure: Option<&(dyn Fn(&ErrorCode) -> bool + Sync)>,
 ) -> Result<MaintenanceReport> {
     let meter = MaintenanceMeter::start(ctx);
     let mut report = target.report(MaintenanceStatus::Clean);
@@ -325,15 +338,40 @@ pub(super) async fn refresh_table_for_batch(
                 report.status = MaintenanceStatus::Done;
             }
         }
-        Err(err) if is_canceled(&err) => return Err(err),
-        Err(err) => {
-            report.status = MaintenanceStatus::Failed;
-            report.error = Some(err.message());
-        }
+        Err(err) => match capture_failure {
+            Some(is_canceled) if !is_canceled(&err) => {
+                report.status = MaintenanceStatus::Failed;
+                report.error = Some(err.message());
+            }
+            _ => return Err(err),
+        },
     }
     meter.stop(ctx, &mut report);
     report.log();
     Ok(report)
+}
+
+/// Refreshes one table without taking a table lock: reads each block that misses something once
+/// and commits in bounded rounds using segment claims so long-running refreshes never block DML
+/// and never lose committed progress on conflict or cancellation.
+pub(super) async fn refresh_table(
+    ctx: &Arc<QueryContext>,
+    target: &RefreshTarget,
+    request: &RefreshRequest,
+) -> Result<MaintenanceReport> {
+    run_refresh_report(ctx, target, request, None).await
+}
+
+/// Refreshes one table as part of a batch (`OPTIMIZE TABLES REFRESH`), preserving any blocks
+/// already committed in earlier bounded rounds in the returned `FAILED` report when a later
+/// round errors (non-cancellation).
+pub(super) async fn refresh_table_for_batch(
+    ctx: &Arc<QueryContext>,
+    target: &RefreshTarget,
+    request: &RefreshRequest,
+    is_canceled: impl Fn(&ErrorCode) -> bool + Sync,
+) -> Result<MaintenanceReport> {
+    run_refresh_report(ctx, target, request, Some(&is_canceled)).await
 }
 
 async fn refresh_table_rounds(
@@ -345,16 +383,14 @@ async fn refresh_table_rounds(
     let mut remaining = request.limit;
     let mut first_digest = None;
     let batch_block_limit = ctx.get_settings().get_compact_max_block_selection()?.max(1);
-    let is_vc_overwrite = matches!(request.component, RefreshComponentFilter::VirtualColumns {
-        overwrite: true
-    });
+    let is_vc_overwrite = request.is_vc_overwrite();
     let mut conflict_retries = 0usize;
     let mut claim_retries = 0usize;
     let mut any_skipped_claimed = false;
     let mut started = false;
 
     loop {
-        if conflict_retries > MAX_REPLANS {
+        if conflict_retries > MAX_CONFLICT_RETRIES {
             return Err(ErrorCode::StorageOther(format!(
                 "Concurrent statements kept replacing the segments of '{}' during {} refreshes",
                 target.label(),
@@ -363,61 +399,36 @@ async fn refresh_table_rounds(
         }
         ctx.check_aborting()
             .map_err(|e| e.with_context("refreshing table"))?;
-        ctx.clear_table_meta_timestamps_cache();
         ctx.clear_pending_round_error();
 
-        let table = target.load(ctx).await?;
-        let (location, push_down) =
-            resolve_refresh_filter(ctx, &table, &request.location_selection, &request.selection)?;
-        let fuse_table = FuseTable::try_from_table(table.as_ref())?;
-        if request.recheck_virtual_column_access
-            && request.component == RefreshComponentFilter::All
-            && fuse_table.enable_virtual_column()
-        {
-            check_refresh_virtual_column_access(
-                ctx.clone(),
-                &target.catalog,
-                &target.database,
-                &target.table,
-            )
-            .await?;
-        }
-        request.check_license(ctx, fuse_table)?;
+        let round =
+            prepare_refresh_round(ctx, target, request, remaining, batch_block_limit).await?;
+        let fuse_table = FuseTable::try_from_table(round.table.as_ref())?;
         if !started {
-            report.blocks_before = block_count(&table);
+            report.blocks_before = block_count(&round.table);
             started = true;
         }
-        report.blocks_after = block_count(&table);
+        report.blocks_after = block_count(&round.table);
         let proof = CleanProof::of(ctx, fuse_table)?;
         // Blocks refreshed by an earlier round prove nothing about other definitions.
         let can_certify =
             request.covers_table() && *first_digest.get_or_insert(proof.digest) == proof.digest;
 
-        let claims = SegmentClaimCoordinator::new(ctx.as_ref(), true, fuse_table.is_temp())?;
-        let claimed_segments = claims
+        let claimed_segments = round
+            .claims
             .claimed_segments(ctx.as_ref(), target.table_id)
             .await?;
-
-        let (round_block_limit, round_seg_limit) = if is_vc_overwrite {
-            (remaining, None)
-        } else {
-            let blocks = match remaining {
-                Some(0) => Some(0),
-                Some(rem) => Some(rem.min(batch_block_limit)),
-                None => Some(batch_block_limit),
-            };
-            (blocks, claims.max_segments_per_round())
-        };
 
         let outcome = plan_unified_refresh(
             ctx.clone(),
             fuse_table,
             &request.component,
             RefreshPlanOptions {
-                push_down,
-                location_selection: location,
-                block_limit: round_block_limit,
-                max_segments: round_seg_limit,
+                push_down: round.push_down,
+                location_selection: round.location,
+                segment_locs: None,
+                block_limit: round.round_block_limit,
+                max_segments: round.round_seg_limit,
                 claimed_segments: Some(&claimed_segments),
             },
         )
@@ -444,7 +455,8 @@ async fn refresh_table_rounds(
             .into_iter()
             .filter_map(|idx| plan.snapshot.segments.get(idx).map(|loc| loc.0.clone()))
             .collect();
-        let claim_guard = match claims
+        let claim_guard = match round
+            .claims
             .try_claim(ctx.clone(), target.table_id, target_segments)
             .await?
         {
@@ -466,7 +478,10 @@ async fn refresh_table_rounds(
         let had_claim = claim_guard.is_some();
         let exec_res = execute(ctx, target, fuse_table, plan, claim_guard).await;
         if had_claim {
-            claims.wait_released(ctx.as_ref(), target.table_id).await;
+            round
+                .claims
+                .wait_released(ctx.as_ref(), target.table_id)
+                .await;
         }
         let outcome = exec_res?;
         let (superseded, committed) = match outcome {
@@ -482,13 +497,13 @@ async fn refresh_table_rounds(
         };
         let mut round_blocks = 0u64;
         let mut round_virtual = 0u64;
-        for (segment, (blocks, components)) in segments {
+        for (segment, stats) in segments {
             if !superseded.contains(&segment) {
-                round_blocks += blocks;
-                round_virtual += components.virtual_blocks;
-                report.refreshed_blocks += blocks;
-                report.components.merge(components);
-                remaining = remaining.map(|limit| limit.saturating_sub(blocks));
+                round_blocks += stats.blocks;
+                round_virtual += stats.components.virtual_blocks;
+                report.refreshed_blocks += stats.blocks;
+                report.components.merge(stats.components);
+                remaining = remaining.map(|limit| limit.saturating_sub(stats.blocks));
             }
         }
         let progressed = round_blocks > 0 || round_virtual > 0;
@@ -546,21 +561,7 @@ async fn execute(
             info.res.clone()
         }
     }));
-    build_res.set_max_threads((ctx.get_settings().get_max_threads()? as usize).max(1));
-    let mut pipelines = build_res.sources_pipelines;
-    pipelines.push(build_res.main_pipeline);
-
-    let executor = PipelineCompleteExecutor::from_pipelines(
-        pipelines,
-        ExecutorSettings::try_create(ctx.clone())?,
-    )?;
-    let result = match ctx.set_executor(executor.get_inner()) {
-        Ok(()) => executor.execute().await,
-        Err(e) => Err(e),
-    };
-    drop(executor);
-    ctx.clear_pending_round_error();
-    result?;
+    execute_pipeline(ctx, build_res).await?;
     let outcome = receipt.lock().take();
     outcome.ok_or_else(|| {
         ErrorCode::Internal(format!(

@@ -470,6 +470,13 @@ pub struct FusePruner {
     pub(crate) block_thresholds: BlockThresholds,
 }
 
+pub(crate) struct PrunedRefreshSegment {
+    pub segment_idx: usize,
+    pub virtual_segment_schema: Option<VirtualSegmentSchema>,
+    pub all_blocks: Arc<Vec<Arc<BlockMeta>>>,
+    pub surviving_blocks: Vec<(usize, Arc<BlockMeta>)>,
+}
+
 impl FusePruner {
     // Create normal fuse pruner.
     #[allow(clippy::too_many_arguments)]
@@ -577,14 +584,7 @@ impl FusePruner {
         &mut self,
         segment_locs: Vec<SegmentLocation>,
         policy: CachePolicy,
-    ) -> Result<
-        Vec<(
-            usize,
-            Option<VirtualSegmentSchema>,
-            Arc<Vec<Arc<BlockMeta>>>,
-            Vec<(usize, Arc<BlockMeta>)>,
-        )>,
-    > {
+    ) -> Result<Vec<PrunedRefreshSegment>> {
         if segment_locs.is_empty() {
             return Ok(Vec::new());
         }
@@ -625,7 +625,12 @@ impl FusePruner {
                         if !surv.is_empty() {
                             surv.sort_unstable_by_key(|(idx, _)| idx.block_idx);
                             let blks = surv.into_iter().map(|(i, bm)| (i.block_idx, bm)).collect();
-                            res.push((loc.segment_idx, vschema, bms, blks));
+                            res.push(PrunedRefreshSegment {
+                                segment_idx: loc.segment_idx,
+                                virtual_segment_schema: vschema,
+                                all_blocks: bms,
+                                surviving_blocks: blks,
+                            });
                         }
                     }
                     Result::<_>::Ok(res)
