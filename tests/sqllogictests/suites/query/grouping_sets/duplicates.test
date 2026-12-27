@@ -41,3 +41,26 @@ SELECT count(*) OVER () GROUP BY GROUPING SETS ((), ())
 ----
 2
 2
+
+# Queries without FROM or over VALUES stay serial. A real table reaches the
+# aggregate exchange in cluster mode, where key-less grouping sets must still
+# merge on one node.
+statement ok
+CREATE OR REPLACE TABLE t(a INT, b INT)
+
+statement ok
+INSERT INTO t VALUES (1, 2), (1, 2), (NULL, 2)
+
+query I
+SELECT count(*) FROM t GROUP BY GROUPING SETS ((), ())
+----
+3
+3
+
+query I
+SELECT count(*) FROM t GROUP BY GROUPING SETS (())
+----
+3
+
+statement ok
+DROP TABLE t
