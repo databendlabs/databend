@@ -21,3 +21,8 @@ global drop ok
 1
 1
 1
+=== every action of a statement is authorized before the first one runs ===
+1
+1
+alter recluster and refresh ok
+1

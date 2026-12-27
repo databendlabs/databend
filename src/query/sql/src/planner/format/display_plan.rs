@@ -145,6 +145,15 @@ impl Plan {
             Plan::RefreshTableCache(_) => Ok("RefreshTableCache".to_string()),
             Plan::ReclusterTable(_) => Ok("ReclusterTable".to_string()),
             Plan::TruncateTable(_) => Ok("TruncateTable".to_string()),
+            Plan::Optimize(plan) => {
+                let verbose = options.verbose;
+                let stages = plan
+                    .stages
+                    .iter()
+                    .map(|stage| stage.format_indent(FormatOptions { verbose }, stat_context))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("Optimize: [{}]", stages.join(", ")))
+            }
             Plan::OptimizeCompactSegment(_) => Ok("OptimizeCompactSegment".to_string()),
             Plan::OptimizeCompactBlock { .. } => Ok("OptimizeCompactBlock".to_string()),
             Plan::VacuumTable(_) => Ok("VacuumTable".to_string()),
@@ -190,7 +199,7 @@ impl Plan {
             // Virtual Columns
             Plan::VacuumVirtualColumn(_) => Ok("VacuumVirtualColumn".to_string()),
 
-            // Unified Refresh
+            // Refresh
             Plan::Refresh(_) => Ok("Refresh".to_string()),
 
             // Insert

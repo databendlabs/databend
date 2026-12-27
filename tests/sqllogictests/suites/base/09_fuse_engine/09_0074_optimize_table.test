@@ -1,0 +1,521 @@
+# OPTIMIZE TABLE <table> [COMPACT | RECLUSTER | REFRESH, ...] and OPTIMIZE TABLES REFRESH.
+
+statement ok
+CREATE OR REPLACE DATABASE test_optimize_table
+
+statement ok
+CREATE OR REPLACE DATABASE test_optimize_table_other
+
+statement ok
+USE test_optimize_table
+
+statement ok
+SET enable_compact_after_write = 0
+
+# The blocks are far smaller than the default build threshold.
+statement ok
+SET vector_index_build_threshold = 0
+
+## 1. A rewrite builds every index and the virtual columns of the blocks it writes, so nothing
+## is left to a refresh.
+
+statement ok
+CREATE TABLE t_compact (id INT, body STRING, vec VECTOR(3), geom GEOMETRY, v VARIANT) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_compact VALUES (1, 'alpha storage', [1, 0, 0], to_geometry('POINT(0 0)'), '{"k": 10}')
+
+statement ok
+INSERT INTO t_compact VALUES (2, 'beta fusion', [0, 1, 0], to_geometry('POINT(1 1)'), '{"k": 20}')
+
+statement ok
+INSERT INTO t_compact VALUES (3, 'gamma fusion', [0, 0, 1], to_geometry('POINT(5 5)'), '{"k": 30}')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON t_compact(body)
+
+statement ok
+CREATE ASYNC NGRAM INDEX ngram_body ON t_compact(body)
+
+statement ok
+CREATE ASYNC VECTOR INDEX vec_vec ON t_compact(vec) distance = 'l2'
+
+statement ok
+CREATE ASYNC SPATIAL INDEX geo_geom ON t_compact(geom)
+
+statement ok
+OPTIMIZE TABLE t_compact COMPACT
+
+query IIIIIII
+SELECT count(), count_if(inverted_index_size > 0), count_if(ngram_index_size > 0), count_if(vector_index_size > 0), count_if(spatial_index_size > 0), count_if(virtual_column_size > 0), sum(row_count) FROM fuse_block('test_optimize_table', 't_compact')
+----
+1 1 1 1 1 1 3
+
+query I
+REFRESH INVERTED INDEX inv_body ON t_compact
+----
+0
+
+query I
+REFRESH NGRAM INDEX ngram_body ON t_compact
+----
+0
+
+query I
+REFRESH VECTOR INDEX vec_vec ON t_compact
+----
+0
+
+query I
+REFRESH SPATIAL INDEX geo_geom ON t_compact
+----
+0
+
+query I
+REFRESH VIRTUAL COLUMN FOR t_compact
+----
+0
+
+query I
+SELECT id FROM t_compact WHERE match(body, 'fusion') ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM t_compact WHERE body LIKE '%storage%'
+----
+1
+
+query I
+SELECT id FROM t_compact ORDER BY l2_distance(vec, [0, 1, 0]::VECTOR(3)) LIMIT 1
+----
+2
+
+query I
+SELECT id FROM t_compact WHERE ST_INTERSECTS(geom, to_geometry('POINT(5 5)'))
+----
+3
+
+# Recluster by a scalar key. Only one of the two sources has the index, so that it is built
+# again. A write refreshes the ASYNC indexes of its own blocks: create the index last.
+statement ok
+CREATE TABLE t_range (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 1000
+
+statement ok
+INSERT INTO t_range SELECT number * 2, concat('even word', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_range SELECT number * 2 + 1, concat('odd word', to_string(number)) FROM numbers(1000)
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON t_range(body)
+
+query I
+REFRESH INVERTED INDEX inv_body ON t_range LIMIT 1
+----
+1
+
+statement ok
+OPTIMIZE TABLE t_range RECLUSTER FINAL
+
+query BB
+SELECT count() = count_if(inverted_index_size > 0), sum(row_count) = 2000 FROM fuse_block('test_optimize_table', 't_range')
+----
+1 1
+
+query I
+REFRESH INVERTED INDEX inv_body ON t_range
+----
+0
+
+query I
+SELECT id FROM t_range WHERE match(body, 'word7') ORDER BY id
+----
+14
+15
+
+query I
+SELECT count() FROM t_range WHERE match(body, 'even')
+----
+1000
+
+# All sources have the index now, so that it is merged.
+statement ok
+INSERT INTO t_range SELECT number * 2, concat('third word', to_string(number)) FROM numbers(1000)
+
+statement ok
+OPTIMIZE TABLE t_range RECLUSTER FINAL
+
+query I
+REFRESH INVERTED INDEX inv_body ON t_range
+----
+0
+
+query IT
+SELECT id, body FROM t_range WHERE match(body, 'word7') ORDER BY id, body
+----
+14 even word7
+14 third word7
+15 odd word7
+
+# Recluster by Hilbert and by vector keys.
+statement ok
+CREATE TABLE t_hilbert (a INT, b INT, body STRING) CLUSTER BY HILBERT(a, b) ROW_PER_BLOCK = 1000
+
+statement ok
+INSERT INTO t_hilbert SELECT number, 1000 - number, concat('first word', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_hilbert SELECT number, 1000 - number, concat('second word', to_string(number)) FROM numbers(1000)
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON t_hilbert(body)
+
+statement ok
+OPTIMIZE TABLE t_hilbert RECLUSTER FINAL, REFRESH INDEX
+
+query BB
+SELECT count() = count_if(inverted_index_size > 0), sum(row_count) = 2000 FROM fuse_block('test_optimize_table', 't_hilbert')
+----
+1 1
+
+query IT
+SELECT a, body FROM t_hilbert WHERE match(body, 'word7') ORDER BY body
+----
+7 first word7
+7 second word7
+
+## 2. Without an action, a table is compacted, reclustered if it has a cluster key, and
+## refreshed where the rewrites left it alone.
+
+statement ok
+CREATE TABLE t_auto (id INT, body STRING) ROW_PER_BLOCK = 2
+
+statement ok
+INSERT INTO t_auto VALUES (1, 'full one'), (2, 'full two')
+
+statement ok
+INSERT INTO t_auto VALUES (3, 'small three')
+
+statement ok
+INSERT INTO t_auto VALUES (4, 'small four')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON t_auto(body)
+
+statement ok
+OPTIMIZE TABLE t_auto
+
+query III
+SELECT count(), count_if(inverted_index_size > 0), sum(row_count) FROM fuse_block('test_optimize_table', 't_auto')
+----
+2 2 4
+
+query I
+SELECT id FROM t_auto WHERE match(body, 'full four') ORDER BY id
+----
+1
+2
+4
+
+# Nothing is left to do: no snapshot is written.
+query I
+SELECT count() FROM fuse_snapshot('test_optimize_table', 't_auto')
+----
+5
+
+statement ok
+OPTIMIZE TABLE t_auto
+
+query I
+SELECT count() FROM fuse_snapshot('test_optimize_table', 't_auto')
+----
+5
+
+statement ok
+CREATE TABLE t_auto_clustered (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 1000
+
+statement ok
+INSERT INTO t_auto_clustered SELECT number, concat('word', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_auto_clustered SELECT number, concat('word', to_string(number)) FROM numbers(1000)
+
+# A full block that overlaps no other: the rewrites leave it to the refresh.
+statement ok
+INSERT INTO t_auto_clustered SELECT number + 5000, concat('word', to_string(number + 5000)) FROM numbers(1000)
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON t_auto_clustered(body)
+
+statement ok
+OPTIMIZE TABLE t_auto_clustered
+
+query BBB
+SELECT count() = count_if(inverted_index_size > 0), sum(row_count) = 3000, (SELECT max(level) > 0 FROM clustering_statistics('test_optimize_table', 't_auto_clustered')) FROM fuse_block('test_optimize_table', 't_auto_clustered')
+----
+1 1 1
+
+query I
+SELECT id FROM t_auto_clustered WHERE match(body, 'word7 word5007') ORDER BY id
+----
+7
+7
+5007
+
+# Small blocks written in key order do not overlap, so that only the compaction merges them.
+statement ok
+CREATE TABLE t_auto_ordered (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 1000
+
+statement ok
+INSERT INTO t_auto_ordered SELECT number, concat('word', to_string(number)) FROM numbers(300)
+
+statement ok
+INSERT INTO t_auto_ordered SELECT number + 300, concat('word', to_string(number + 300)) FROM numbers(300)
+
+statement ok
+INSERT INTO t_auto_ordered SELECT number + 600, concat('word', to_string(number + 600)) FROM numbers(300)
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON t_auto_ordered(body)
+
+statement ok
+OPTIMIZE TABLE t_auto_ordered
+
+query III
+SELECT count(), count_if(inverted_index_size > 0), sum(row_count) FROM fuse_block('test_optimize_table', 't_auto_ordered')
+----
+1 1 900
+
+statement ok
+CREATE TABLE t_auto_vector (id INT, body STRING, vec VECTOR(2), VECTOR INDEX vec_vec(vec) distance = 'l2') CLUSTER BY (vec) ROW_PER_BLOCK = 100
+
+statement ok
+INSERT INTO t_auto_vector VALUES (1, 'first', [0, 0]), (2, 'second', [9, 9])
+
+statement ok
+INSERT INTO t_auto_vector VALUES (3, 'third', [0, 1]), (4, 'fourth', [9, 8])
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON t_auto_vector(body)
+
+statement ok
+OPTIMIZE TABLE t_auto_vector
+
+query IBBI
+SELECT count(), count() = count_if(inverted_index_size > 0), count() = count_if(vector_index_size > 0), sum(row_count) FROM fuse_block('test_optimize_table', 't_auto_vector')
+----
+1 1 1 4
+
+query I
+SELECT id FROM t_auto_vector WHERE match(body, 'third')
+----
+3
+
+## 3. REFRESH leaves the blocks as they are and takes a selection of what to build.
+
+statement ok
+CREATE TABLE t_refresh (id INT, a STRING, b STRING, v VARIANT) ROW_PER_BLOCK = 1 ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_refresh VALUES (1, 'a1', 'b1', '{"k": 1}'), (2, 'a2', 'b2', '{"k": 2}'), (3, 'a3', 'b3', '{"k": 3}')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_a ON t_refresh(a)
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_b ON t_refresh(b)
+
+statement ok
+OPTIMIZE TABLE t_refresh REFRESH INDEX (inv_a)
+
+query I
+REFRESH INVERTED INDEX inv_a ON t_refresh
+----
+0
+
+query II
+SELECT count(), count_if(virtual_column_size > 0) FROM fuse_block('test_optimize_table', 't_refresh')
+----
+3 0
+
+statement ok
+OPTIMIZE TABLE t_refresh REFRESH VIRTUAL COLUMN WHERE id >= 3
+
+query I
+SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_optimize_table', 't_refresh')
+----
+1
+
+statement ok
+OPTIMIZE TABLE t_refresh REFRESH INDEX LIMIT 2
+
+query I
+REFRESH INVERTED INDEX inv_b ON t_refresh LIMIT 0
+----
+0
+
+query I
+REFRESH INVERTED INDEX inv_b ON t_refresh
+----
+1
+
+statement ok
+OPTIMIZE TABLE t_refresh REFRESH LIMIT 0
+
+query I
+SELECT count_if(virtual_column_size > 0) FROM fuse_block('test_optimize_table', 't_refresh')
+----
+1
+
+# The insert, and one commit for each refresh that had something to do.
+query I
+SELECT count() FROM fuse_snapshot('test_optimize_table', 't_refresh')
+----
+5
+
+statement ok
+INSERT INTO t_refresh VALUES (4, 'a4', 'b4', '{"k": 4}')
+
+statement ok
+OPTIMIZE TABLE t_refresh REFRESH
+
+query II
+SELECT count_if(inverted_index_size > 0), count_if(virtual_column_size > 0) FROM fuse_block('test_optimize_table', 't_refresh')
+----
+4 4
+
+# The insert, the refresh of the ASYNC indexes after it, and one commit for the rest.
+query I
+SELECT count() FROM fuse_snapshot('test_optimize_table', 't_refresh')
+----
+8
+
+query I
+SELECT id FROM t_refresh WHERE match(b, 'b4') AND v['k']::INT = 4
+----
+4
+
+## 4. The written order of the actions does not matter: a refresh before the compaction would
+## write a snapshot of its own.
+
+statement ok
+CREATE TABLE t_order (id INT, body STRING)
+
+statement ok
+INSERT INTO t_order VALUES (1, 'one')
+
+statement ok
+INSERT INTO t_order VALUES (2, 'two')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON t_order(body)
+
+statement ok
+OPTIMIZE TABLE t_order REFRESH, COMPACT
+
+query II
+SELECT count(), count_if(inverted_index_size > 0) FROM fuse_block('test_optimize_table', 't_order')
+----
+1 1
+
+query I
+SELECT count() FROM fuse_snapshot('test_optimize_table', 't_order')
+----
+3
+
+statement ok
+OPTIMIZE TABLE t_order COMPACT SEGMENT, REFRESH INDEX
+
+statement error 1006.*COMPACT at most once
+OPTIMIZE TABLE t_order COMPACT, COMPACT SEGMENT
+
+statement error 1006.*REFRESH at most once
+OPTIMIZE TABLE t_order REFRESH INDEX, REFRESH VIRTUAL COLUMN
+
+statement error 1118
+OPTIMIZE TABLE t_order RECLUSTER, REFRESH
+
+statement error 1602
+OPTIMIZE TABLE t_order REFRESH INDEX (no_such_index)
+
+statement error 1005
+OPTIMIZE TABLE t_order REFRESH LIMIT 1, LIMIT 2
+
+statement error 1005
+REFRESH TABLE t_order
+
+statement error 1025
+OPTIMIZE TABLE no_such_table
+
+statement ok
+CREATE VIEW v_order AS SELECT id FROM t_order
+
+statement error 1302|1002
+OPTIMIZE TABLE v_order
+
+statement error 1302
+OPTIMIZE TABLE v_order REFRESH
+
+## 5. OPTIMIZE TABLES refreshes many tables. It never rewrites their blocks.
+
+statement ok
+CREATE TABLE test_optimize_table_other.t (id INT, body STRING) ROW_PER_BLOCK = 1
+
+statement ok
+INSERT INTO test_optimize_table_other.t VALUES (1, 'one'), (2, 'two')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON test_optimize_table_other.t(body)
+
+statement ok
+INSERT INTO t_order VALUES (3, 'three')
+
+statement ok
+CREATE ASYNC NGRAM INDEX ngram_body ON t_order(body)
+
+statement ok
+OPTIMIZE TABLES FROM test_optimize_table REFRESH
+
+query II
+SELECT count(), count_if(ngram_index_size > 0) FROM fuse_block('test_optimize_table', 't_order')
+----
+2 2
+
+query I
+SELECT count_if(inverted_index_size > 0) FROM fuse_block('test_optimize_table_other', 't')
+----
+0
+
+# Tables that miss nothing are left out of the result.
+query TTTIIITIT
+OPTIMIZE TABLES FROM test_optimize_table REFRESH
+----
+
+query TTTIIITIT
+OPTIMIZE TABLES FROM test_optimize_table_other REFRESH LIMIT 0
+----
+
+statement ok
+OPTIMIZE TABLES REFRESH
+
+query II
+SELECT count(), count_if(inverted_index_size > 0) FROM fuse_block('test_optimize_table_other', 't')
+----
+2 2
+
+statement error 1003
+OPTIMIZE TABLES FROM no_such_database REFRESH
+
+statement ok
+UNSET (enable_compact_after_write, vector_index_build_threshold)
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_optimize_table
+
+statement ok
+DROP DATABASE test_optimize_table_other

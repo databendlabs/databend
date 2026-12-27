@@ -66,7 +66,6 @@ pub(super) fn unscheduled_stored<'a>(
 pub(super) fn resolve_stored_targets(
     table: &FuseTable,
     component: &RefreshComponentFilter,
-    allow_all: bool,
 ) -> Result<Vec<expr::TableField>> {
     let schema = table.schema_with_stream();
     let ok_fmt = table.storage_format_as_parquet() && !table.is_column_oriented();
@@ -79,7 +78,7 @@ pub(super) fn resolve_stored_targets(
             .collect()
     };
     match component {
-        RefreshComponentFilter::All if allow_all && ok_fmt => Ok(all()),
+        RefreshComponentFilter::All if ok_fmt => Ok(all()),
         RefreshComponentFilter::StoredColumns { columns } => {
             if !ok_fmt {
                 return Err(ErrorCode::Unimplemented(
@@ -116,16 +115,19 @@ pub(super) fn resolve_index_specs(
 ) -> Result<Vec<Arc<table_index::IndexSpec>>> {
     let meta = &table.get_table_info().meta;
     let live: HashSet<_> = meta.schema.fields.iter().map(|f| f.column_id).collect();
-    let names: Vec<String> = match component {
-        RefreshComponentFilter::All => meta
-            .indexes
+    let all_names = || {
+        meta.indexes
             .values()
             .filter(|i| {
                 i.index_type != TableIndexType::Bloom
                     && i.column_ids.iter().all(|id| live.contains(id))
             })
             .map(|i| i.name.clone())
-            .collect(),
+            .collect()
+    };
+    let names: Vec<String> = match component {
+        RefreshComponentFilter::All => all_names(),
+        RefreshComponentFilter::Indexes { names, .. } if names.is_empty() => all_names(),
         RefreshComponentFilter::Indexes {
             names,
             expected_type,

@@ -160,6 +160,7 @@ impl Walk for Statement {
             Statement::AlterTable(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::RenameTable(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::OptimizeTable(stmt) => try_walk!(stmt.walk(visitor)),
+            Statement::OptimizeTables(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::VacuumTable(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::VacuumTables(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::VacuumAll(_) => {}
@@ -189,7 +190,6 @@ impl Walk for Statement {
             Statement::RefreshTableIndex(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::RefreshVirtualColumn(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::RefreshStoredColumn(stmt) => try_walk!(stmt.walk(visitor)),
-            Statement::Refresh(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::ShowVirtualColumns(stmt) => try_walk!(stmt.walk(visitor)),
             Statement::DescribeUser { .. }
             | Statement::DropUser { .. }
@@ -388,6 +388,7 @@ impl WalkMut for Statement {
             Statement::AlterTable(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::RenameTable(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::OptimizeTable(stmt) => try_walk!(stmt.walk_mut(visitor)),
+            Statement::OptimizeTables(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::VacuumTable(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::VacuumTables(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::VacuumAll(_) => {}
@@ -417,7 +418,6 @@ impl WalkMut for Statement {
             Statement::RefreshTableIndex(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::RefreshVirtualColumn(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::RefreshStoredColumn(stmt) => try_walk!(stmt.walk_mut(visitor)),
-            Statement::Refresh(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::ShowVirtualColumns(stmt) => try_walk!(stmt.walk_mut(visitor)),
             Statement::DescribeUser { .. }
             | Statement::DropUser { .. }

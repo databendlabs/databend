@@ -2005,10 +2005,15 @@ pub async fn plan_range_round(
         && !table.table_info.meta.indexes.is_empty()
     {
         let vector_build_threshold = settings.get_vector_index_build_threshold()? as usize;
-        create_block_index_specs(table, table.schema_with_stream(), vector_build_threshold)?
-            .into_iter()
-            .filter(|spec| spec.index_name().is_some())
-            .collect()
+        create_block_index_specs(
+            table,
+            table.schema_with_stream(),
+            vector_build_threshold,
+            false,
+        )?
+        .into_iter()
+        .filter(|spec| spec.index_name().is_some())
+        .collect()
     } else {
         Vec::new()
     };

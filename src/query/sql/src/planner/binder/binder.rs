@@ -432,7 +432,8 @@ impl Binder {
             Statement::AlterTable(stmt) => self.bind_alter_table(bind_context, stmt).await?,
             Statement::RenameTable(stmt) => self.bind_rename_table(stmt).await?,
             Statement::TruncateTable(stmt) => self.bind_truncate_table(stmt).await?,
-            Statement::OptimizeTable(stmt) => self.bind_optimize_table(bind_context, stmt).await?,
+            Statement::OptimizeTable(stmt) => self.bind_optimize_table(stmt).await?,
+            Statement::OptimizeTables(stmt) => self.bind_optimize_tables(stmt),
             Statement::VacuumTable(stmt) => self.bind_vacuum_table(bind_context, stmt).await?,
             Statement::VacuumTables(stmt) => self.bind_vacuum_tables(bind_context, stmt).await?,
             Statement::VacuumAll(stmt) => self.bind_vacuum_all(bind_context, stmt).await?,
@@ -477,22 +478,17 @@ impl Binder {
             Statement::DropTableIndex(stmt) => {
                 self.bind_drop_table_index(bind_context, stmt).await?
             }
-            Statement::RefreshTableIndex(stmt) => self.bind_legacy_refresh_table_index(stmt),
+            Statement::RefreshTableIndex(stmt) => self.bind_refresh_table_index(stmt),
 
             // Virtual Columns
-            Statement::RefreshVirtualColumn(stmt) => {
-                self.bind_legacy_refresh_virtual_column(stmt)?
-            }
+            Statement::RefreshVirtualColumn(stmt) => self.bind_refresh_virtual_column(stmt)?,
             Statement::VacuumVirtualColumn(stmt) => self.bind_vacuum_virtual_column(stmt).await?,
             Statement::ShowVirtualColumns(stmt) => {
                 self.bind_show_virtual_columns(bind_context, stmt).await?
             }
 
             // Stored Columns
-            Statement::RefreshStoredColumn(stmt) => self.bind_legacy_refresh_stored_column(stmt)?,
-
-            // Unified Refresh
-            Statement::Refresh(stmt) => self.bind_refresh(stmt).await?,
+            Statement::RefreshStoredColumn(stmt) => self.bind_refresh_stored_column(stmt)?,
 
             // Users
             Statement::CreateUser(stmt) => self.bind_create_user(stmt).await?,

@@ -57,7 +57,6 @@ pub struct PlannedUnifiedRefresh {
 const VC_DISABLED_MSG: &str =
     "Virtual column write is disabled for table, set table option enable_virtual_column=true first";
 
-#[allow(clippy::too_many_arguments)]
 #[async_backtrace::framed]
 pub async fn plan_unified_refresh(
     ctx: Arc<dyn TableContext>,
@@ -66,8 +65,6 @@ pub async fn plan_unified_refresh(
     push_down: Option<cplan::PushDownInfo>,
     location_selection: Option<RefreshSelection>,
     user_block_limit: Option<u64>,
-    allow_stored_in_all: bool,
-    allow_virtual_in_all: bool,
 ) -> Result<Option<PlannedUnifiedRefresh>> {
     if let RefreshComponentFilter::VirtualColumns { overwrite } = component
         && push_down.is_none()
@@ -126,7 +123,7 @@ pub async fn plan_unified_refresh(
         }));
     }
 
-    let stored_targets = resolve_stored_targets(table, component, allow_stored_in_all)?;
+    let stored_targets = resolve_stored_targets(table, component)?;
     let index_specs = resolve_index_specs(table, component)?;
     if matches!(component, RefreshComponentFilter::Indexes { segment_locs: Some(l), .. } if l.is_empty())
     {
@@ -166,8 +163,7 @@ pub async fn plan_unified_refresh(
             Some(*overwrite)
         }
         RefreshComponentFilter::All
-            if allow_virtual_in_all
-                && table.enable_virtual_column()
+            if table.enable_virtual_column()
                 && table.storage_format_as_parquet()
                 && !table.is_column_oriented()
                 && !vc_fields.is_empty() =>
@@ -256,6 +252,8 @@ pub async fn plan_unified_refresh(
         .transpose()?;
 
     let strict_idx = matches!(component, RefreshComponentFilter::Indexes { .. });
+    let named_idx =
+        matches!(component, RefreshComponentFilter::Indexes { names, .. } if !names.is_empty());
     let (thresholds, ct) = (
         table.get_block_thresholds(),
         table.change_tracking_enabled(),
@@ -504,14 +502,14 @@ pub async fn plan_unified_refresh(
                     if strict_idx && strict_err.is_none() {
                         let idx_name = &spec.index.name;
                         strict_err = Some(ErrorCode::BadArguments(format!(
-                            "Cannot refresh index '{idx_name}' on unmaterialized STORED column '{col}'; run `REFRESH STORED COLUMN {col} ON {tbl_name}` first"
+                            "Cannot refresh index '{idx_name}' on unmaterialized STORED column '{col}'; run `OPTIMIZE TABLE {tbl_name} REFRESH STORED COLUMN ({col})` first"
                         )));
                     }
                     return false;
                 }
                 !(spec.index.index_type == TableIndexType::Ngram
                     && (part.block_meta.is_split() || on_stored))
-                    || strict_idx
+                    || named_idx
             });
             if part.has_stored() || part.has_index() || needs_vc || strict_err.is_some() {
                 segs[seg_pos].3.push((part, needs_vc, rw_var, strict_err));

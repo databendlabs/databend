@@ -145,6 +145,7 @@ use crate::plans::KillPlan;
 use crate::plans::ModifyTableColumnPlan;
 use crate::plans::ModifyTableCommentPlan;
 use crate::plans::OptimizeCompactSegmentPlan;
+use crate::plans::OptimizePlan;
 use crate::plans::PresignPlan;
 use crate::plans::ReclusterPlan;
 use crate::plans::RefreshDatabaseCachePlan;
@@ -346,6 +347,7 @@ pub enum Plan {
     DropTableTag(Box<DropTableTagPlan>),
 
     // Optimize
+    Optimize(Box<OptimizePlan>),
     OptimizeCompactSegment(Box<OptimizeCompactSegmentPlan>),
     OptimizeCompactBlock {
         s_expr: Box<SExpr>,
@@ -388,7 +390,7 @@ pub enum Plan {
     // Virtual Columns
     VacuumVirtualColumn(Box<VacuumVirtualColumnPlan>),
 
-    // Unified Refresh
+    // Refresh of derived data: STORED columns, indexes, virtual columns
     Refresh(Box<RefreshPlan>),
 
     // Account
@@ -565,6 +567,7 @@ impl Plan {
             Plan::Replace(_)
             | Plan::ReclusterTable(_)
             | Plan::DataMutation { .. }
+            | Plan::Optimize(_)
             | Plan::OptimizeCompactSegment(_)
             | Plan::OptimizeCompactBlock { .. } => QueryKind::Update,
             _ => QueryKind::Other,
@@ -624,6 +627,7 @@ impl Plan {
             Plan::CreateTask(plan) => plan.schema(),
             Plan::DescribeTask(plan) => plan.schema(),
             Plan::VacuumVirtualColumn(plan) => plan.schema(),
+            Plan::Optimize(plan) => plan.schema(),
             Plan::Refresh(plan) => plan.schema(),
             Plan::ShowTasks(plan) => plan.schema(),
             Plan::ExecuteTask(plan) => plan.schema(),

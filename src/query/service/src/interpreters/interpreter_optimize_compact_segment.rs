@@ -20,6 +20,7 @@ use databend_common_exception::Result;
 use databend_common_sql::plans::OptimizeCompactSegmentPlan;
 
 use crate::interpreters::Interpreter;
+use crate::interpreters::common::check_expected_table_id;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextTableAccess;
@@ -71,6 +72,7 @@ impl Interpreter for OptimizeCompactSegmentInterpreter {
                     &self.plan.table,
                 )
                 .await?;
+            check_expected_table_id(table.get_id(), self.plan.expected_table_id)?;
             table.check_mutable_for_maintenance()?;
 
             let mut build_res = PipelineBuildResult::create();

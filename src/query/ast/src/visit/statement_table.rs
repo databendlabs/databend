@@ -559,28 +559,6 @@ impl WalkMut for RefreshTableIndexStmt {
     }
 }
 
-impl Walk for OptimizeTableStmt {
-    fn walk<V: Visitor + ?Sized>(
-        &self,
-        visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!((&self.catalog, &self.database, &self.table).walk(visitor));
-        try_walk!(self.action.walk(visitor));
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl WalkMut for OptimizeTableStmt {
-    fn walk_mut<V: VisitorMut + ?Sized>(
-        &mut self,
-        visitor: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        try_walk!((&mut self.catalog, &mut self.database, &mut self.table).walk_mut(visitor));
-        try_walk!(self.action.walk_mut(visitor));
-        Ok(VisitControl::Continue)
-    }
-}
-
 impl Walk for RefreshVirtualColumnStmt {
     fn walk<V: Visitor + ?Sized>(
         &self,
@@ -625,55 +603,6 @@ impl WalkMut for RefreshStoredColumnStmt {
         try_walk!((&mut self.catalog, &mut self.database, &mut self.table).walk_mut(v));
         if let Some(s) = &mut self.selection {
             try_walk!(s.walk_mut(v));
-        }
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl Walk for RefreshStmt {
-    fn walk<V: Visitor + ?Sized>(&self, v: &mut V) -> Result<VisitControl<V::Break>, V::Error> {
-        match &self.target {
-            RefreshTarget::All => {}
-            RefreshTarget::Database { catalog, database } => {
-                if let Some(c) = catalog {
-                    try_walk!(c.walk(v));
-                }
-                try_walk!(database.walk(v));
-            }
-            RefreshTarget::Object {
-                catalog,
-                database,
-                name,
-            } => try_walk!((catalog, database, name).walk(v)),
-        }
-        if let Some(sel) = &self.selection {
-            try_walk!(sel.walk(v));
-        }
-        Ok(VisitControl::Continue)
-    }
-}
-
-impl WalkMut for RefreshStmt {
-    fn walk_mut<V: VisitorMut + ?Sized>(
-        &mut self,
-        v: &mut V,
-    ) -> Result<VisitControl<V::Break>, V::Error> {
-        match &mut self.target {
-            RefreshTarget::All => {}
-            RefreshTarget::Database { catalog, database } => {
-                if let Some(c) = catalog {
-                    try_walk!(c.walk_mut(v));
-                }
-                try_walk!(database.walk_mut(v));
-            }
-            RefreshTarget::Object {
-                catalog,
-                database,
-                name,
-            } => try_walk!((catalog, database, name).walk_mut(v)),
-        }
-        if let Some(sel) = &mut self.selection {
-            try_walk!(sel.walk_mut(v));
         }
         Ok(VisitControl::Continue)
     }

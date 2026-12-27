@@ -1,0 +1,278 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use databend_common_catalog::catalog_kind::CATALOG_DEFAULT;
+use databend_common_catalog::database::Database;
+use databend_common_catalog::database::is_system_database;
+use databend_common_catalog::table::TableExt;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_meta_app::schema::is_materialized_view_engine;
+use databend_common_sql::plans::RefreshPlan;
+use databend_common_sql::plans::RefreshScope;
+use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::operations::RefreshCleanLedger;
+
+use super::report::RefreshProgress;
+use super::report::RefreshStatus;
+use super::report::TableReport;
+use super::report::report_block;
+use super::report::scalar_block;
+use super::table_refresh::RefreshRequest;
+use super::table_refresh::RefreshTarget;
+use super::table_refresh::is_known_clean;
+use super::table_refresh::refresh_table;
+use super::table_refresh::resolve_database;
+use crate::interpreters::Interpreter;
+use crate::interpreters::access::check_refresh_mv_source_access;
+use crate::interpreters::common::check_expected_table_id;
+use crate::pipelines::PipelineBuildResult;
+use crate::sessions::QueryContext;
+use crate::sessions::TableContextQueryState;
+use crate::sessions::TableContextTableAccess;
+
+pub struct RefreshInterpreter {
+    ctx: Arc<QueryContext>,
+    plan: RefreshPlan,
+}
+
+impl RefreshInterpreter {
+    pub fn try_create(ctx: Arc<QueryContext>, plan: RefreshPlan) -> Result<Self> {
+        Ok(Self { ctx, plan })
+    }
+}
+
+#[async_trait::async_trait]
+impl Interpreter for RefreshInterpreter {
+    fn name(&self) -> &str {
+        "RefreshInterpreter"
+    }
+
+    fn is_maintenance(&self) -> bool {
+        true
+    }
+
+    fn is_ddl(&self) -> bool {
+        false
+    }
+
+    #[async_backtrace::framed]
+    fn execute2(&self) -> futures::future::BoxFuture<'_, Result<PipelineBuildResult>> {
+        Box::pin(async move {
+            let progress = RefreshProgress::default();
+            let reports = match &self.plan.scope {
+                RefreshScope::Table { .. } => vec![self.refresh_one(&progress).await?],
+                RefreshScope::Tables { .. } => self.refresh_many(&progress).await?,
+            };
+            let block = if self.plan.legacy_scalar_output {
+                scalar_block(reports.iter().map(|report| report.blocks).sum())
+            } else {
+                report_block(&reports)
+            };
+            PipelineBuildResult::from_blocks(vec![block])
+        })
+    }
+}
+
+impl RefreshInterpreter {
+    async fn refresh_one(&self, progress: &RefreshProgress) -> Result<TableReport> {
+        let RefreshScope::Table {
+            catalog,
+            database,
+            table: name,
+            component,
+            pinned_target,
+        } = &self.plan.scope
+        else {
+            return Err(ErrorCode::Internal("refresh_one requires a table scope"));
+        };
+        let ctx = &self.ctx;
+        let pinned = pinned_target.get();
+        let table = ctx.get_table(catalog, database, name).await?;
+        check_expected_table_id(table.get_id(), pinned.map(|(_, table_id)| table_id))?;
+        FuseTable::try_from_table(table.as_ref()).map_err(|_| {
+            ErrorCode::TableEngineNotSupported(format!(
+                "REFRESH is not supported for the table '{database}.{name}'. Table engine: '{}'",
+                table.engine()
+            ))
+        })?;
+        let database_id = if table.is_temp() {
+            None
+        } else {
+            let expected = pinned.map(|(database_id, _)| database_id);
+            let resolved = resolve_database(ctx, catalog, database, expected).await?;
+            Some(resolved.get_db_info().database_id.db_id)
+        };
+
+        let target = RefreshTarget {
+            catalog: catalog.clone(),
+            database: database.clone(),
+            database_id,
+            table: name.clone(),
+            table_id: table.get_id(),
+        };
+        let request = RefreshRequest {
+            component: component.clone(),
+            location_selection: self.plan.location_selection.clone(),
+            selection: self.plan.selection.clone(),
+            limit: self.plan.limit,
+        };
+        progress.discovered(1, 0);
+        let report = refresh_table(ctx, &target, &request, progress).await?;
+        progress.finish(&report);
+        Ok(report)
+    }
+
+    /// Refreshes the tables one after another, the small ones first. A table that fails is
+    /// reported and does not keep the others from being refreshed. Tables that miss nothing
+    /// are left out of the result.
+    async fn refresh_many(&self, progress: &RefreshProgress) -> Result<Vec<TableReport>> {
+        let ctx = &self.ctx;
+        let _round_scope = ctx.enter_round_scoped_remote_errors();
+        let (targets, mut reports) = self.discover(progress).await?;
+        let ledger = RefreshCleanLedger::instance();
+        let tenant = ctx.get_tenant().tenant;
+        let mut remaining = self.plan.limit;
+
+        for target in targets {
+            if remaining == Some(0) {
+                break;
+            }
+            let claim = ledger.try_claim_table(&tenant, &target.catalog, target.table_id);
+            let report = if claim.is_none() {
+                TableReport::new(&target.database, &target.table, RefreshStatus::SkippedBusy)
+            } else {
+                match self.refresh_discovered(&target, remaining, progress).await {
+                    Ok(report) => report,
+                    Err(e) if self.is_canceled(&e) => return Err(e),
+                    Err(e) => TableReport::failed(&target.database, &target.table, e.message()),
+                }
+            };
+            progress.finish(&report);
+            remaining = remaining.map(|limit| limit.saturating_sub(report.blocks));
+            if report.status != RefreshStatus::Clean {
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
+
+    async fn refresh_discovered(
+        &self,
+        target: &RefreshTarget,
+        limit: Option<u64>,
+        progress: &RefreshProgress,
+    ) -> Result<TableReport> {
+        let ctx = &self.ctx;
+        let table = ctx
+            .get_table(&target.catalog, &target.database, &target.table)
+            .await?;
+        if is_materialized_view_engine(table.engine()) {
+            check_refresh_mv_source_access(ctx.clone(), table.as_ref()).await?;
+        }
+        refresh_table(ctx, target, &RefreshRequest::all(limit), progress).await
+    }
+
+    fn is_canceled(&self, error: &ErrorCode) -> bool {
+        self.ctx.check_aborting().is_err()
+            || self.ctx.get_abort_notify().has_notified()
+            || (error.is_abort() && !error.is_abort_propagation())
+    }
+
+    /// The tables that may miss something, and the databases that cannot be listed.
+    async fn discover(
+        &self,
+        progress: &RefreshProgress,
+    ) -> Result<(Vec<RefreshTarget>, Vec<TableReport>)> {
+        let RefreshScope::Tables {
+            catalog,
+            database,
+            pinned_db_id,
+        } = &self.plan.scope
+        else {
+            return Err(ErrorCode::Internal("discover requires a tables scope"));
+        };
+        let ctx = &self.ctx;
+        let databases = match database {
+            Some(name) => vec![resolve_database(ctx, catalog, name, pinned_db_id.get()).await?],
+            None => list_user_databases(ctx, catalog).await?,
+        };
+
+        let (mut found, mut failures, mut clean) = (Vec::new(), Vec::new(), 0);
+        for db in databases {
+            ctx.check_aborting()
+                .map_err(|e| e.with_context("discovering tables to refresh"))?;
+            let tables = match db.list_tables().await {
+                Ok(tables) => tables,
+                Err(e) if database.is_some() || self.is_canceled(&e) => return Err(e),
+                Err(e) => {
+                    failures.push(TableReport::failed(db.name(), "*", e.message()));
+                    continue;
+                }
+            };
+            for table in tables {
+                let Ok(fuse_table) = FuseTable::try_from_table(table.as_ref()) else {
+                    continue;
+                };
+                if table.check_mutable_for_maintenance().is_err() {
+                    continue;
+                }
+                if is_known_clean(ctx, catalog, fuse_table)? {
+                    clean += 1;
+                    continue;
+                }
+                let info = table.get_table_info();
+                found.push((info.meta.statistics.compressed_data_bytes, RefreshTarget {
+                    catalog: catalog.clone(),
+                    database: db.name().to_string(),
+                    database_id: Some(db.get_db_info().database_id.db_id),
+                    table: info.name.clone(),
+                    table_id: table.get_id(),
+                }));
+            }
+        }
+        found.sort_by(|(left_size, left), (right_size, right)| {
+            (left_size, &left.database, &left.table).cmp(&(
+                right_size,
+                &right.database,
+                &right.table,
+            ))
+        });
+        progress.discovered(found.len(), clean);
+        Ok((
+            found.into_iter().map(|(_, target)| target).collect(),
+            failures,
+        ))
+    }
+}
+
+async fn list_user_databases(
+    ctx: &Arc<QueryContext>,
+    catalog: &str,
+) -> Result<Vec<Arc<dyn Database>>> {
+    let databases = ctx
+        .get_catalog(catalog)
+        .await?
+        .list_databases(&ctx.get_tenant())
+        .await?;
+    Ok(databases
+        .into_iter()
+        .filter(|db| {
+            !db.engine().eq_ignore_ascii_case("SYSTEM")
+                && !(catalog == CATALOG_DEFAULT && is_system_database(db.name()))
+        })
+        .collect())
+}

@@ -59,6 +59,9 @@ use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::ModifyColumnAction;
 use databend_common_sql::plans::OptimizeCompactBlock;
 use databend_common_sql::plans::PresignAction;
+use databend_common_sql::plans::RefreshComponentFilter;
+use databend_common_sql::plans::RefreshPlan;
+use databend_common_sql::plans::RefreshScope;
 use databend_common_sql::plans::RewriteKind;
 use databend_common_sql::plans::SetScalarsOrQuery;
 use databend_common_sql::plans::ShareGrantObject;
@@ -79,6 +82,8 @@ use parking_lot::Mutex;
 use crate::ee_features::ResourcesManagement;
 use crate::history_tables::session::get_history_log_user;
 use crate::interpreters::access::AccessChecker;
+use crate::interpreters::refresh::is_pure_location_refresh_selection;
+use crate::interpreters::refresh::validate_refresh_data_predicate;
 use crate::meta_service_error;
 use crate::sessions::QueryContext;
 use crate::sessions::Session;
@@ -309,6 +314,12 @@ pub(crate) async fn validate_share_management_for_connection(
         .await
 }
 
+fn maintenance_target_changed(name: &str) -> ErrorCode {
+    ErrorCode::InvalidOperation(format!(
+        "Maintenance target changed during authorization: '{name}'"
+    ))
+}
+
 pub(crate) async fn check_refresh_mv_source_access(
     ctx: Arc<QueryContext>,
     mv_table: &dyn Table,
@@ -316,18 +327,6 @@ pub(crate) async fn check_refresh_mv_source_access(
     PrivilegeAccess::new(ctx)
         .validate_mv_source_access(mv_table)
         .await
-}
-
-pub(crate) async fn has_refresh_virtual_column_privilege(
-    ctx: Arc<QueryContext>,
-    cat: &str,
-    db: &str,
-    tbl: &str,
-) -> bool {
-    PrivilegeAccess::new(ctx)
-        .validate_table_access(cat, db, tbl, UserPrivilegeType::Super, false, false)
-        .await
-        .is_ok()
 }
 
 pub(crate) async fn validate_share_object_by_id(
@@ -1336,6 +1335,142 @@ impl PrivilegeAccess {
             },
         )
         .await
+    }
+
+    /// Checks a refresh and pins the objects that were checked, for the execution to verify.
+    async fn validate_refresh_access(&self, plan: &RefreshPlan, check_udfs: bool) -> Result<()> {
+        match &plan.scope {
+            // The same privileges as VACUUM TABLES.
+            RefreshScope::Tables { database: None, .. } => {
+                self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, false, false)
+                    .await
+            }
+            RefreshScope::Tables {
+                catalog,
+                database: Some(database),
+                pinned_db_id,
+            } => {
+                let before = self.current_database_id(catalog, database).await;
+                self.validate_db_access(catalog, database, UserPrivilegeType::Super, false)
+                    .await?;
+                let after = self.current_database_id(catalog, database).await?;
+                if before.ok() != Some(after) {
+                    return Err(maintenance_target_changed(database));
+                }
+                pinned_db_id.set(after);
+                Ok(())
+            }
+            RefreshScope::Table {
+                catalog,
+                database,
+                table: name,
+                component,
+                pinned_target,
+            } => {
+                let is_temp = self.is_resolved_temp_table(catalog, database, name).await;
+                let before = self.current_table_ids(catalog, database, name).await;
+                self.validate_refresh_component_access(catalog, database, name, component)
+                    .await?;
+                let table = self.ctx.get_table(catalog, database, name).await?;
+                if !is_temp {
+                    let after = self.current_table_ids(catalog, database, name).await?;
+                    if before.ok() != Some(after) {
+                        return Err(maintenance_target_changed(&format!("{database}.{name}")));
+                    }
+                    pinned_target.set(after);
+                }
+
+                let Some(selection) = &plan.selection else {
+                    return Ok(());
+                };
+                if FuseTable::try_from_table(table.as_ref()).is_err()
+                    || is_pure_location_refresh_selection(
+                        &self.ctx,
+                        table.as_ref(),
+                        &plan.location_selection,
+                        &plan.selection,
+                    )?
+                {
+                    return Ok(());
+                }
+                // The number of refreshed blocks tells which rows match the predicate.
+                self.validate_table_access(
+                    catalog,
+                    database,
+                    name,
+                    UserPrivilegeType::Select,
+                    false,
+                    false,
+                )
+                .await?;
+                let predicate = validate_refresh_data_predicate(&self.ctx, &table, selection)?;
+                let udfs = if check_udfs {
+                    predicate.get_udf_names()?
+                } else {
+                    Default::default()
+                };
+                if udfs.is_empty() {
+                    return Ok(());
+                }
+                self.validate_udf_access(udfs).await
+            }
+        }
+    }
+
+    /// A refresh of all components takes the privileges of each component the table has.
+    async fn validate_refresh_component_access(
+        &self,
+        catalog: &str,
+        database: &str,
+        table: &str,
+        component: &RefreshComponentFilter,
+    ) -> Result<()> {
+        let validate = |privilege| {
+            self.validate_table_access(catalog, database, table, privilege, false, false)
+        };
+        match component {
+            RefreshComponentFilter::Indexes { .. } => {
+                self.validate_table_index_access(catalog, database, table)
+                    .await
+            }
+            RefreshComponentFilter::StoredColumns { .. } => {
+                validate(UserPrivilegeType::Alter).await
+            }
+            RefreshComponentFilter::VirtualColumns { .. } => {
+                validate(UserPrivilegeType::Super).await
+            }
+            RefreshComponentFilter::All => {
+                self.validate_table_index_access(catalog, database, table)
+                    .await?;
+                let resolved = self.ctx.get_table(catalog, database, table).await?;
+                let has_virtual_columns = FuseTable::try_from_table(resolved.as_ref())
+                    .is_ok_and(|table| table.enable_virtual_column());
+                if has_virtual_columns {
+                    validate(UserPrivilegeType::Super).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn current_database_id(&self, catalog: &str, database: &str) -> Result<u64> {
+        let catalog = self.ctx.get_catalog(catalog).await?;
+        let database = catalog
+            .get_database(&self.ctx.get_tenant(), database)
+            .await?;
+        Ok(database.get_db_info().database_id.db_id)
+    }
+
+    /// The database ID and the table ID.
+    async fn current_table_ids(
+        &self,
+        catalog: &str,
+        database: &str,
+        table: &str,
+    ) -> Result<(u64, u64)> {
+        let database_id = self.current_database_id(catalog, database).await?;
+        let table = self.ctx.get_table(catalog, database, table).await?;
+        Ok((database_id, table.get_id()))
     }
 
     async fn validate_table_index_access(
@@ -2573,72 +2708,8 @@ impl AccessChecker for PrivilegeAccess {
             Plan::VacuumVirtualColumn(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?
             }
-            // Unified Refresh.
-            Plan::Refresh(plan) => {
-                use databend_common_sql::plans::*;
-                let tenant = self.ctx.get_tenant();
-                match &plan.scope {
-                    RefreshScope::All { .. } => self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, false, false).await?,
-                    RefreshScope::Database { catalog, database: db, pinned_db_id } => {
-                        self.access_system_history(Some(catalog), Some(db), None, UserPrivilegeType::Alter)?;
-                        let cat = self.ctx.get_catalog(catalog).await?;
-                        let pre = cat.get_database(&tenant, db).await.ok().map(|d| d.get_db_info().database_id.db_id);
-                        self.validate_db_access(catalog, db, UserPrivilegeType::Alter, false).await?;
-                        let after = cat.get_database(&tenant, db).await?.get_db_info().database_id.db_id;
-                        if pre != Some(after) {
-                            return Err(ErrorCode::InvalidOperation(format!("Database maintenance target changed during authorization: '{db}'")));
-                        }
-                        pinned_db_id.set(after);
-                    }
-                    RefreshScope::Object { catalog, database, object, component, pinned_target } => {
-                        let is_vc = matches!(component, RefreshComponentFilter::VirtualColumns { .. });
-                        let sys_priv = if is_vc { UserPrivilegeType::Super } else { UserPrivilegeType::Alter };
-                        self.access_system_history(Some(catalog), Some(database), None, sys_priv)?;
-                        let is_temp = self.is_resolved_temp_table(catalog, database, object).await;
-                        let cat = self.ctx.get_catalog(catalog).await?;
-                        let pre = (!is_temp).then_some(()).and(
-                            cat.get_database(&tenant, database).await.ok().map(|d| d.get_db_info().database_id.db_id)
-                                .zip(self.ctx.get_table(catalog, database, object).await.ok().map(|t| t.get_id())),
-                        );
-                        match component {
-                            RefreshComponentFilter::VirtualColumns { .. } | RefreshComponentFilter::StoredColumns { .. } => {
-                                self.validate_table_access(catalog, database, object, sys_priv, false, false).await?
-                            }
-                            RefreshComponentFilter::Indexes { .. } => self.validate_table_index_access(catalog, database, object).await?,
-                            RefreshComponentFilter::All => {
-                                let tbl = self.ctx.get_table(catalog, database, object).await?;
-                                if is_materialized_view_engine(tbl.engine()) {
-                                    self.validate_mv_source_access(tbl.as_ref()).await?
-                                } else if FuseTable::try_from_table(tbl.as_ref()).is_ok() {
-                                    self.validate_table_index_alter_or_super_access(catalog, database, object).await?
-                                } else {
-                                    self.validate_table_access(catalog, database, object, UserPrivilegeType::Alter, false, false).await?
-                                }
-                            }
-                        }
-                        let tbl_after = self.ctx.get_table(catalog, database, object).await?;
-                        if !is_temp {
-                            let after = (cat.get_database(&tenant, database).await?.get_db_info().database_id.db_id, tbl_after.get_id());
-                            if pre != Some(after) {
-                                return Err(ErrorCode::InvalidOperation(format!("Maintenance target changed during authorization: '{database}.{object}'")));
-                            }
-                            pinned_target.set(after);
-                        }
-                        if let Some(expr) = &plan.selection
-                            && !(matches!(component, RefreshComponentFilter::All) && is_materialized_view_engine(tbl_after.engine()))
-                            && FuseTable::try_from_table(tbl_after.as_ref()).is_ok()
-                            && !crate::interpreters::refresh::is_pure_location_refresh_selection(&self.ctx, tbl_after.as_ref(), &plan.location_selection, &plan.selection)?
-                        {
-                            self.validate_table_access(catalog, database, object, UserPrivilegeType::Select, false, false).await?;
-                            let scalar = crate::interpreters::refresh::validate_refresh_data_predicate(&self.ctx, &tbl_after, expr)?;
-                            let udfs = if enable_experimental_rbac_check { scalar.get_udf_names()? } else { Default::default() };
-                            if !udfs.is_empty() {
-                                self.validate_udf_access(udfs).await?;
-                            }
-                        }
-                    }
-                }
-            }
+            // Refresh.
+            Plan::Refresh(plan) => self.validate_refresh_access(plan, enable_experimental_rbac_check).await?,
 
             // Table.
             Plan::ShowCreateTable(plan) => {
@@ -2896,6 +2967,11 @@ impl AccessChecker for PrivilegeAccess {
             }
             Plan::TruncateTable(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Delete, false, false).await?
+            }
+            Plan::Optimize(plan) => {
+                for stage in &plan.stages {
+                    self.check(ctx, stage).await?;
+                }
             }
             Plan::OptimizeCompactSegment(plan) => {
                 self.validate_table_access(&plan.catalog, &plan.database, &plan.table, UserPrivilegeType::Super, false, false).await?

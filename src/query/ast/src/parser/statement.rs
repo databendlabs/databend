@@ -1437,19 +1437,34 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ),
         map(
             rule! {
-                OPTIMIZE ~ TABLE ~ #dot_separated_idents_1_to_3 ~ #optimize_table_action ~ ( LIMIT ~ #literal_u64 )?
+                OPTIMIZE ~ TABLE ~ #dot_separated_idents_1_to_3 ~ #comma_separated_list0(optimize_table_action)
             },
-            |(_, _, (catalog, database, table), action, opt_limit)| {
+            |(_, _, (catalog, database, table), actions)| {
                 Statement::OptimizeTable(OptimizeTableStmt {
                     catalog,
                     database,
                     table,
-                    action,
-                    limit: opt_limit.map(|(_, limit)| limit),
+                    actions,
                 })
             },
         ),
     ));
+    let optimize_tables = map(
+        rule! {
+            OPTIMIZE ~ TABLES ~ ( FROM ~ ^#dot_separated_idents_1_to_2 )? ~ ^REFRESH ~ ( LIMIT ~ ^#literal_u64 )?
+        },
+        |(_, _, opt_database, _, opt_limit)| {
+            let (catalog, database) = match opt_database {
+                Some((_, (catalog, database))) => (catalog, Some(database)),
+                None => (None, None),
+            };
+            Statement::OptimizeTables(OptimizeTablesStmt {
+                catalog,
+                database,
+                limit: opt_limit.map(|(_, limit)| limit),
+            })
+        },
+    );
     let vacuum_temp_files = map(
         rule! {
             VACUUM ~ TEMPORARY ~ FILES ~ (RETAIN ~ #literal_duration)? ~ (LIMIT ~ #literal_u64)?
@@ -1762,7 +1777,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     );
     let refresh_materialized_view = map(
         rule! {
-            REFRESH ~ MATERIALIZED ~ VIEW ~ ^#dot_separated_idents_1_to_3 ~ ( LIMIT ~ ^#literal_u64 )?
+            REFRESH ~ MATERIALIZED ~ ^VIEW ~ #dot_separated_idents_1_to_3 ~ ( LIMIT ~ #literal_u64 )?
         },
         |(_, _, _, (catalog, database, view), limit)| {
             Statement::RefreshMaterializedView(RefreshMaterializedViewStmt {
@@ -1775,7 +1790,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     );
     let refresh_dynamic_table = map(
         rule! {
-            REFRESH ~ DYNAMIC ~ TABLE ~ ^#dot_separated_idents_1_to_3
+            REFRESH ~ DYNAMIC ~ TABLE ~ #dot_separated_idents_1_to_3
         },
         |(_, _, _, (catalog, database, table))| {
             Statement::RefreshDynamicTable(RefreshDynamicTableStmt {
@@ -1787,7 +1802,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     );
     let refresh_lineage = map(
         rule! {
-            REFRESH ~ LINEAGE ~ FOR ~ ^ALL ~ ^VIEWS ~ ( DRY ~ ^RUN )?
+            REFRESH ~ LINEAGE ~ ^FOR ~ ^ALL ~ ^VIEWS ~ ( DRY ~ ^RUN )?
         },
         |(_, _, _, _, _, dry_run)| {
             Statement::RefreshLineage(RefreshLineageStmt {
@@ -1887,7 +1902,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
 
     let refresh_table_index = map(
         rule! {
-            REFRESH ~ #index_type ~ INDEX ~ ^#ident ~ ^ON ~ ^#dot_separated_idents_1_to_3 ~ ( LIMIT ~ ^#literal_u64 )?
+            REFRESH ~ #index_type ~ ^INDEX ~ #ident ~ ON ~ #dot_separated_idents_1_to_3 ~ ( LIMIT ~ #literal_u64 )?
         },
         |(_, index_type, _, index_name, _, (catalog, database, table), opt_limit)| {
             Statement::RefreshTableIndex(RefreshTableIndexStmt {
@@ -1903,7 +1918,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
 
     let refresh_virtual_column = map(
         rule! {
-            REFRESH ~ VIRTUAL ~ COLUMN ~ ^( FOR | ON ) ~ ^#dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? ~ OVERWRITE?
+            REFRESH ~ VIRTUAL ~ ^COLUMN ~ ^( FOR | ON ) ~ ^#dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? ~ OVERWRITE?
         },
         |(_, _, _, _, (catalog, database, table), opt_selection, opt_limit, opt_overwrite)| {
             Statement::RefreshVirtualColumn(RefreshVirtualColumnStmt {
@@ -1929,7 +1944,7 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
     ));
     let refresh_stored_column = map(
         rule! {
-            REFRESH ~ STORED ~ ( COLUMN | COLUMNS ) ~ ^#refresh_stored_target ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
+            REFRESH ~ STORED ~ ^( COLUMN | COLUMNS ) ~ #refresh_stored_target ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
         },
         |(_, _, _, (columns, (catalog, database, table)), sel, lim)| {
             Statement::RefreshStoredColumn(RefreshStoredColumnStmt {
@@ -1941,43 +1956,6 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
                 limit: lim.map(|(_, l)| l),
             })
         },
-    );
-
-    let mk_refresh = |target, sel: Option<(_, Expr)>, lim: Option<(_, u64)>| {
-        Statement::Refresh(RefreshStmt {
-            target,
-            selection: sel.map(|(_, s)| Box::new(s)),
-            limit: lim.map(|(_, l)| l),
-        })
-    };
-    let mk_obj = |(catalog, database, name), sel, lim| {
-        mk_refresh(
-            RefreshTarget::Object {
-                catalog,
-                database,
-                name,
-            },
-            sel,
-            lim,
-        )
-    };
-    let refresh_all = map(
-        rule! { REFRESH ~ ALL ~ ( LIMIT ~ ^#literal_u64 )? },
-        |(_, _, lim)| mk_refresh(RefreshTarget::All, None, lim),
-    );
-    let refresh_database = map(
-        rule! { REFRESH ~ DATABASE ~ #dot_separated_idents_1_to_2 ~ ( LIMIT ~ ^#literal_u64 )? },
-        |(_, _, (catalog, database), lim)| {
-            mk_refresh(RefreshTarget::Database { catalog, database }, None, lim)
-        },
-    );
-    let refresh_table = map(
-        rule! { REFRESH ~ TABLE ~ ^#dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? },
-        |(_, _, idents, sel, lim)| mk_obj(idents, sel, lim),
-    );
-    let refresh_object_shorthand = map(
-        rule! { REFRESH ~ #dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? },
-        |(_, idents, sel, lim)| mk_obj(idents, sel, lim),
     );
 
     let show_virtual_columns = map(
@@ -3275,7 +3253,9 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ABORT | ROLLBACK => rule!(#abort).parse(i),
         TRUNCATE => rule!(#truncate_table : "`TRUNCATE TABLE [<database>.]<table>`"
             ).parse(i),
-        OPTIMIZE => rule!(#optimize_table : "`OPTIMIZE TABLE <table> (PURGE | (COMPACT [SEGMENT] | RECLUSTER [FINAL] [WHERE <expr>]) [LIMIT <n>])`"
+        OPTIMIZE => rule!(
+            #optimize_table : "`OPTIMIZE TABLE <table> [PURGE | COMPACT [SEGMENT] [LIMIT <n>] | RECLUSTER [FINAL] [WHERE <expr>] [LIMIT <n>] | REFRESH [INDEX [(<index>, ...)] | STORED COLUMN [(<column>, ...)] | VIRTUAL COLUMN [OVERWRITE]] [WHERE <expr>] [LIMIT <n>]] [, ...]`"
+            | #optimize_tables : "`OPTIMIZE TABLES [FROM <database>] REFRESH [LIMIT <n>]`"
             ).parse(i),
         VACUUM => rule!(
             #vacuum_all : "`VACUUM ALL`"
@@ -3297,16 +3277,12 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         ATTACH => rule!(#attach_table : "`ATTACH TABLE [<database>.]<table> <uri>`"
             ).parse(i),
         REFRESH => rule!(
-            #refresh_all: "`REFRESH ALL [LIMIT <n>]`"
-            | #refresh_lineage: "`REFRESH LINEAGE FOR ALL VIEWS [DRY RUN]`"
+            #refresh_lineage: "`REFRESH LINEAGE FOR ALL VIEWS [DRY RUN]`"
             | #refresh_materialized_view: "`REFRESH MATERIALIZED VIEW [<database>.]<view> [LIMIT <rows>]`"
             | #refresh_dynamic_table: "`REFRESH DYNAMIC TABLE [<database>.]<table>`"
             | #refresh_table_index: "`REFRESH <index_type> INDEX <index> ON [<database>.]<table> [LIMIT <limit>]`"
             | #refresh_virtual_column: "`REFRESH VIRTUAL COLUMN FOR [<database>.]<table>`"
             | #refresh_stored_column: "`REFRESH STORED COLUMN [<col>, ...] ON [<database>.]<table> [WHERE <expr>] [LIMIT <n>]`"
-            | #refresh_database: "`REFRESH DATABASE [<catalog>.]<database> [LIMIT <n>]`"
-            | #refresh_table: "`REFRESH [TABLE] [<database>.]<table> [WHERE <expr>] [LIMIT <n>]`"
-            | #refresh_object_shorthand: "`REFRESH [<database>.]<object> [WHERE <expr>] [LIMIT <n>]`"
         ).parse(i),
         LIST => rule!(#list_stage: "`LIST @<stage_name> [pattern = '<pattern>']`"
             ).parse(i),
@@ -5665,43 +5641,70 @@ pub fn add_column_option(i: Input) -> IResult<AddColumnOption> {
 fn recluster_table(i: Input) -> IResult<OptimizeTableStmt> {
     map(
         rule! {
-            #dot_separated_idents_1_to_3 ~ #recluster_clause ~ ( LIMIT ~ #literal_u64 )?
+            #dot_separated_idents_1_to_3 ~ #recluster_action
         },
-        |((catalog, database, table), (is_final, selection), opt_limit)| OptimizeTableStmt {
+        |((catalog, database, table), action)| OptimizeTableStmt {
             catalog,
             database,
             table,
-            action: OptimizeTableAction::Recluster {
-                is_final,
-                selection: selection.map(Box::new),
-            },
+            actions: vec![action],
+        },
+    )
+    .parse(i)
+}
+
+fn recluster_action(i: Input) -> IResult<OptimizeTableAction> {
+    map(
+        rule! { RECLUSTER ~ FINAL? ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ #literal_u64 )? },
+        |(_, is_final, opt_selection, opt_limit)| OptimizeTableAction::Recluster {
+            is_final: is_final.is_some(),
+            selection: opt_selection.map(|(_, selection)| Box::new(selection)),
             limit: opt_limit.map(|(_, limit)| limit),
         },
     )
     .parse(i)
 }
 
-fn recluster_clause(i: Input) -> IResult<(bool, Option<Expr>)> {
-    map(
-        rule! { RECLUSTER ~ FINAL? ~ ( WHERE ~ ^#expr )? },
-        |(_, is_final, selection)| (is_final.is_some(), selection.map(|(_, expr)| expr)),
-    )
-    .parse(i)
+pub fn optimize_table_action(i: Input) -> IResult<OptimizeTableAction> {
+    let compact = map(
+        rule! { COMPACT ~ SEGMENT? ~ ( LIMIT ~ #literal_u64 )? },
+        |(_, opt_segment, opt_limit)| OptimizeTableAction::Compact {
+            target: opt_segment.map_or(CompactTarget::Block, |_| CompactTarget::Segment),
+            limit: opt_limit.map(|(_, limit)| limit),
+        },
+    );
+    let refresh = map(
+        rule! { REFRESH ~ #refresh_target? ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? },
+        |(_, opt_target, opt_selection, opt_limit)| OptimizeTableAction::Refresh {
+            target: opt_target.unwrap_or(RefreshTarget::All),
+            selection: opt_selection.map(|(_, selection)| Box::new(selection)),
+            limit: opt_limit.map(|(_, limit)| limit),
+        },
+    );
+    rule!(#compact | #recluster_action | #refresh).parse(i)
 }
 
-pub fn optimize_table_action(i: Input) -> IResult<OptimizeTableAction> {
+fn refresh_target(i: Input) -> IResult<RefreshTarget> {
+    let names = |i| {
+        map(
+            rule! { ( "(" ~ ^#comma_separated_list1(ident) ~ ^")" )? },
+            |opt_names| opt_names.map_or_else(Vec::new, |(_, names, _)| names),
+        )
+        .parse(i)
+    };
     alt((
-        map(rule! { COMPACT ~ SEGMENT? }, |(_, opt_segment)| {
-            OptimizeTableAction::Compact {
-                target: opt_segment.map_or(CompactTarget::Block, |_| CompactTarget::Segment),
-            }
+        map(rule! { INDEX ~ #names }, |(_, names)| {
+            RefreshTarget::Index { names }
         }),
-        map(recluster_clause, |(is_final, selection)| {
-            OptimizeTableAction::Recluster {
-                is_final,
-                selection: selection.map(Box::new),
-            }
+        map(rule! { STORED ~ ^COLUMN ~ #names }, |(_, _, names)| {
+            RefreshTarget::StoredColumn { names }
         }),
+        map(
+            rule! { VIRTUAL ~ ^COLUMN ~ OVERWRITE? },
+            |(_, _, opt_overwrite)| RefreshTarget::VirtualColumn {
+                overwrite: opt_overwrite.is_some(),
+            },
+        ),
     ))
     .parse(i)
 }

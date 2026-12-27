@@ -227,29 +227,31 @@ pub trait BlockIndexMerge: Send + Sync {
     fn apply_output(&self, block: &mut BlockMeta, output: WrittenBlockIndexOutput) -> Result<()>;
 }
 
-/// `vector_build_threshold` is the `vector_index_build_threshold` setting.
+/// `vector_build_threshold` is the `vector_index_build_threshold` setting. `sync_only` leaves
+/// out the `ASYNC` indexes.
 pub fn create_block_index_specs(
     table: &FuseTable,
     schema: TableSchemaRef,
     vector_build_threshold: usize,
+    sync_only: bool,
 ) -> Result<Vec<Arc<dyn BlockIndexSpec>>> {
     let columns = table
         .bloom_index_cols
         .bloom_index_fields(schema.clone(), BloomIndex::supported_type)?;
     let indexes = &table.table_info.meta.indexes;
-    let ngram_args = FuseTable::create_ngram_index_args(indexes, &table.schema(), true)?;
+    let ngram_args = FuseTable::create_ngram_index_args(indexes, &table.schema(), sync_only)?;
     let mut specs: Vec<Arc<dyn BlockIndexSpec>> =
         vec![Arc::new(BloomIndexWriteSpec::new(columns, ngram_args))];
-    for builder in create_inverted_index_builders(table)? {
+    for builder in create_inverted_index_builders(table, sync_only)? {
         specs.push(Arc::new(builder.into_write_spec()));
     }
-    if let Some(builder) = VectorIndexBuilder::try_create(indexes, schema.clone(), true)? {
+    if let Some(builder) = VectorIndexBuilder::try_create(indexes, schema.clone(), sync_only)? {
         specs.push(Arc::new(builder.into_write_spec(
             table.get_block_thresholds(),
             vector_build_threshold,
         )));
     }
-    if let Some(builder) = SpatialIndexBuilder::try_create(indexes, schema, true) {
+    if let Some(builder) = SpatialIndexBuilder::try_create(indexes, schema, sync_only) {
         specs.push(Arc::new(builder.into_write_spec()));
     }
     Ok(specs)

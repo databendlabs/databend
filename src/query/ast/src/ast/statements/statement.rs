@@ -213,6 +213,7 @@ pub enum Statement {
     RenameTable(RenameTableStmt),
     TruncateTable(TruncateTableStmt),
     OptimizeTable(OptimizeTableStmt),
+    OptimizeTables(OptimizeTablesStmt),
     VacuumTable(VacuumTableStmt),
     VacuumTables(VacuumTablesStmt),
     VacuumAll(VacuumAllStmt),
@@ -259,9 +260,6 @@ pub enum Statement {
 
     // StoredColumns
     RefreshStoredColumn(RefreshStoredColumnStmt),
-
-    // Unified Refresh
-    Refresh(RefreshStmt),
 
     // User
     ShowUsers {
@@ -789,7 +787,7 @@ impl Statement {
     pub fn allowed_in_multi_statement(&self) -> bool {
         match self {
             Statement::OptimizeTable(stmt) => {
-                matches!(stmt.action, OptimizeTableAction::Compact { .. })
+                matches!(stmt.actions[..], [OptimizeTableAction::Compact { .. }])
             }
             Statement::Query(..)
             | Statement::Explain { .. }
@@ -842,6 +840,7 @@ impl Statement {
             | Statement::ShowTablesStatus(..)
             | Statement::ShowDropTables(..)
             | Statement::VacuumTable(..)
+            | Statement::OptimizeTables(..)
             | Statement::VacuumTables(..)
             | Statement::VacuumAll(..)
             | Statement::VacuumDropTable(..)
@@ -859,7 +858,6 @@ impl Statement {
             | Statement::RefreshTableIndex(..)
             | Statement::RefreshVirtualColumn(..)
             | Statement::RefreshStoredColumn(..)
-            | Statement::Refresh(..)
             | Statement::ShowVirtualColumns(..)
             | Statement::ShowUsers { .. }
             | Statement::DescribeUser { .. }
@@ -1231,6 +1229,7 @@ impl Display for Statement {
             Statement::RenameTable(stmt) => write!(f, "{stmt}")?,
             Statement::TruncateTable(stmt) => write!(f, "{stmt}")?,
             Statement::OptimizeTable(stmt) => write!(f, "{stmt}")?,
+            Statement::OptimizeTables(stmt) => write!(f, "{stmt}")?,
             Statement::VacuumTable(stmt) => write!(f, "{stmt}")?,
             Statement::VacuumTables(stmt) => write!(f, "{stmt}")?,
             Statement::VacuumAll(stmt) => write!(f, "{stmt}")?,
@@ -1260,7 +1259,6 @@ impl Display for Statement {
             Statement::RefreshTableIndex(stmt) => write!(f, "{stmt}")?,
             Statement::RefreshVirtualColumn(stmt) => write!(f, "{stmt}")?,
             Statement::RefreshStoredColumn(stmt) => write!(f, "{stmt}")?,
-            Statement::Refresh(stmt) => write!(f, "{stmt}")?,
             Statement::ShowVirtualColumns(stmt) => write!(f, "{stmt}")?,
             Statement::ShowUsers { show_options } => {
                 write!(f, "SHOW USERS")?;

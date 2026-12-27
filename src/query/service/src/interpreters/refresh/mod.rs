@@ -12,12 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod dag;
+//! Builds the derived data that blocks miss: `STORED` columns, table indexes, and virtual
+//! columns. A refresh never changes the rows or the layout of a table.
+//!
+//! - [`interpreter`]: the statement, over one table or many.
+//! - [`table_refresh`]: one table, in one read of each block and one commit.
+//! - [`filter`]: the `WHERE` clause, and what it may read.
+//! - [`report`]: the result rows and the progress.
+
 mod filter;
-mod fuse_job;
-mod scheduler;
-mod telemetry;
+mod interpreter;
+mod report;
+mod table_refresh;
 
 pub(crate) use filter::is_pure_location_refresh_selection;
 pub(crate) use filter::validate_refresh_data_predicate;
-pub use scheduler::RefreshInterpreter;
+pub use interpreter::RefreshInterpreter;

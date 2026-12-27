@@ -490,6 +490,10 @@ impl InterpreterFactory {
             Plan::TruncateTable(truncate_table) => Ok(Arc::new(
                 TruncateTableInterpreter::try_create(ctx, *truncate_table.clone())?,
             )),
+            Plan::Optimize(optimize) => Ok(Arc::new(OptimizeInterpreter::try_create(
+                ctx,
+                *optimize.clone(),
+            )?)),
             Plan::OptimizeCompactSegment(compact_segment) => Ok(Arc::new(
                 OptimizeCompactSegmentInterpreter::try_create(ctx, *compact_segment.clone())?,
             )),
@@ -610,7 +614,7 @@ impl InterpreterFactory {
             Plan::VacuumVirtualColumn(vacuum_virtual_column) => Ok(Arc::new(
                 VacuumVirtualColumnInterpreter::try_create(ctx, *vacuum_virtual_column.clone())?,
             )),
-            // Unified Refresh
+            // Refresh
             Plan::Refresh(refresh) => Ok(Arc::new(RefreshInterpreter::try_create(
                 ctx,
                 *refresh.clone(),

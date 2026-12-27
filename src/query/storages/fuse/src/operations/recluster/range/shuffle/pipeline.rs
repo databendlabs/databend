@@ -58,7 +58,7 @@ use crate::operations::recluster::base::ReclusterSortRunner;
 use crate::operations::recluster::base::append_recluster_serialize_and_index_merge;
 use crate::operations::recluster::base::current_node_memory_budget;
 use crate::operations::recluster::base::recommended_recluster_serializers;
-use crate::operations::recluster::base::table_has_sync_inverted_index;
+use crate::operations::recluster::base::table_has_inverted_index;
 use crate::operations::recluster::range::lineage::mount_recluster_lineage_source;
 use crate::operations::recluster::range::planner::NodeTightBlocks;
 use crate::statistics::ClusterStatsGenerator;
@@ -253,7 +253,7 @@ pub fn build_range_sort_sink_pipeline<C: ShuffleFrameCodec>(
             shared.bytes_per_block,
             num_workers,
             virtual_column_layout.is_some(),
-            table_has_sync_inverted_index(table),
+            table_has_inverted_index(table),
         );
         if num_workers != num_ser {
             pipeline.add_pipe(Pipe::create(num_workers, num_ser, vec![

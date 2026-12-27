@@ -137,27 +137,43 @@ echo "REFRESH NGRAM INDEX idx_priv_sys ON system_history.idx_priv_sys" |
 	$SUPER_USER_CONNECT 2>&1 |
 	grep 'sensitive system resource' |
 	wc -l
-echo "REFRESH TABLE system_history.idx_priv_sys" |
+echo "OPTIMIZE TABLE system_history.idx_priv_sys REFRESH" |
 	$SUPER_USER_CONNECT 2>&1 |
 	grep 'sensitive system resource' |
 	wc -l
-echo "REFRESH DATABASE system_history" |
+echo "OPTIMIZE TABLES FROM system_history REFRESH" |
 	$SUPER_USER_CONNECT 2>&1 |
 	grep 'sensitive system resource' |
 	wc -l
 
 echo "=== alter-only filtered refresh requires select ==="
-echo "REFRESH TABLE idx_priv.t_alter WHERE content = 'secret row'" |
+echo "OPTIMIZE TABLE idx_priv.t_alter REFRESH WHERE content = 'secret row'" |
 	$ALTER_USER_CONNECT 2>&1 |
 	grep 'privilege \[Select\]' |
 	wc -l
-echo "REFRESH TABLE idx_priv.t_alter WHERE block_location = 'no/such/block.parquet'" |
+echo "OPTIMIZE TABLE idx_priv.t_alter REFRESH WHERE block_location = 'no/such/block.parquet'" |
 	$ALTER_USER_CONNECT 2>&1 |
 	grep 'not found' |
 	wc -l
 run_user_alter "
-REFRESH TABLE idx_priv.t_alter LIMIT 0;
+OPTIMIZE TABLE idx_priv.t_alter REFRESH LIMIT 0;
 " | wc -l
+
+echo "=== every action of a statement is authorized before the first one runs ==="
+echo "OPTIMIZE TABLE idx_priv.t_alter COMPACT, REFRESH" |
+	$ALTER_USER_CONNECT 2>&1 |
+	grep 'privilege \[Super\]' |
+	wc -l
+echo "OPTIMIZE TABLE idx_priv.t_alter" |
+	$ALTER_USER_CONNECT 2>&1 |
+	grep 'privilege \[Super\]' |
+	wc -l
+run_root_sql "alter table idx_priv.t_alter cluster by (id);"
+run_user_alter "optimize table idx_priv.t_alter recluster, refresh;" >/dev/null && echo "alter recluster and refresh ok"
+echo "OPTIMIZE TABLES FROM idx_priv REFRESH" |
+	$ALTER_USER_CONNECT 2>&1 |
+	grep 'privilege \[Super\]' |
+	wc -l
 
 run_root_sql "
 drop user if exists idx_alter;

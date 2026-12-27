@@ -45,7 +45,6 @@ mod presign;
 mod project;
 mod project_set;
 mod qualify;
-mod refresh;
 mod replace;
 mod report;
 mod scalar;

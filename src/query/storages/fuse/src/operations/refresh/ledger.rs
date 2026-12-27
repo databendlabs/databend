@@ -29,20 +29,15 @@ use crate::operations::virtual_column::virtual_column_source_fields;
 const DEFAULT_CAPACITY: usize = 65_536;
 type TableKey = (String, String, u64);
 
-pub fn compute_refresh_digest(
-    table: &FuseTable,
-    vector_threshold: usize,
-    allow_stored: bool,
-    allow_virtual: bool,
-) -> Option<u64> {
+/// Identifies the derived data that a refresh of all components builds for `table`; `None` if
+/// it has none.
+pub fn compute_refresh_digest(table: &FuseTable, vector_threshold: usize) -> Option<u64> {
     let schema = table.schema();
     let (mut h, mut any, mut has_vec) = (DefaultHasher::new(), false, false);
-    if allow_stored {
-        for f in schema.fields() {
-            if let Some(sql) = stored_sql(f) {
-                any = true;
-                (1u8, f.column_id(), f.data_type().to_string(), sql).hash(&mut h);
-            }
+    for f in schema.fields() {
+        if let Some(sql) = stored_sql(f) {
+            any = true;
+            (1u8, f.column_id(), f.data_type().to_string(), sql).hash(&mut h);
         }
     }
     for (name, idx) in &table.get_table_info().meta.indexes {
@@ -67,7 +62,7 @@ pub fn compute_refresh_digest(
         (t.max_bytes_per_block, t.min_bytes_per_block).hash(&mut h);
         (t.max_compressed_per_block, t.min_compressed_per_block).hash(&mut h);
     }
-    if allow_virtual && table.enable_virtual_column() {
+    if table.enable_virtual_column() {
         let (_, vars) = virtual_column_source_fields(&schema);
         if !vars.is_empty() {
             any = true;

@@ -1,0 +1,201 @@
+# OPTIMIZE TABLE on tables with STORED columns, materialized views, and dynamic tables.
+
+statement ok
+CREATE OR REPLACE DATABASE test_optimize_table_ee
+
+statement ok
+USE test_optimize_table_ee
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET enable_stored_column_rewrite = 0
+
+statement ok
+SET vector_index_build_threshold = 0
+
+## 1. A refresh builds STORED columns and the indexes and virtual columns on them together.
+
+statement ok
+CREATE TABLE t_fused (id INT NOT NULL, vec VECTOR(3), base_v VARIANT) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_fused VALUES (1, [1, 0, 0], '[1, 2]'), (2, [0, 1, 0], '{}')
+
+statement ok
+ALTER TABLE t_fused ADD COLUMN s_tag STRING NOT NULL AS (concat('item_', id::STRING, '_ searchable')) STORED
+
+statement ok
+ALTER TABLE t_fused ADD COLUMN s_var VARIANT NOT NULL AS (object_construct('score', id * 100, 'tier', 'gold')) STORED
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_tag ON t_fused(s_tag)
+
+statement ok
+CREATE ASYNC VECTOR INDEX vec_vec ON t_fused(vec) distance = 'l2'
+
+statement error unmaterialized STORED column
+OPTIMIZE TABLE t_fused REFRESH INDEX
+
+statement error unmaterialized STORED column
+REFRESH INVERTED INDEX inv_tag ON t_fused
+
+statement error 1058
+OPTIMIZE TABLE t_fused REFRESH STORED COLUMN (no_such_column)
+
+statement error 1006
+OPTIMIZE TABLE t_fused REFRESH STORED COLUMN (id)
+
+# The second statement builds the vector index that depends on the size of the block.
+statement ok
+OPTIMIZE TABLE t_fused REFRESH
+
+statement ok
+OPTIMIZE TABLE t_fused REFRESH
+
+query IIIII
+SELECT (SELECT count_if(block_location LIKE '%/_cg/%') FROM fuse_column('test_optimize_table_ee', 't_fused') WHERE column_name IN ('s_tag', 's_var')), count(), count_if(inverted_index_size > 0), count_if(vector_index_size > 0), count_if(virtual_column_size > 0) FROM fuse_block('test_optimize_table_ee', 't_fused')
+----
+2 1 1 1 1
+
+query ITI
+SELECT id, s_tag, s_var['score']::INT FROM t_fused WHERE match(s_tag, 'item_2_')
+----
+2 item_2_ searchable 200
+
+statement ok
+CREATE TABLE t_columns (id INT NOT NULL)
+
+statement ok
+INSERT INTO t_columns VALUES (1)
+
+statement ok
+ALTER TABLE t_columns ADD COLUMN s1 BIGINT NOT NULL AS (id + 1) STORED
+
+statement ok
+ALTER TABLE t_columns ADD COLUMN s2 BIGINT NOT NULL AS (id + 2) STORED
+
+statement ok
+OPTIMIZE TABLE t_columns REFRESH STORED COLUMN (s1)
+
+query T
+SELECT column_name FROM fuse_column('test_optimize_table_ee', 't_columns') WHERE column_name IN ('s1', 's2')
+----
+s1
+
+query I
+REFRESH STORED COLUMN ON t_columns
+----
+1
+
+query III
+SELECT id, s1, s2 FROM t_columns
+----
+1 2 3
+
+## 2. A rewrite computes the STORED columns that blocks miss and builds the ASYNC indexes on
+## them, without a refresh in between.
+
+statement ok
+CREATE TABLE t_rewrite (id INT NOT NULL, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 1000
+
+statement ok
+INSERT INTO t_rewrite SELECT number, concat('word', to_string(number)) FROM numbers(1000)
+
+statement ok
+INSERT INTO t_rewrite SELECT number, concat('word', to_string(number)) FROM numbers(1000)
+
+statement ok
+ALTER TABLE t_rewrite ADD COLUMN s_body STRING AS (concat('stored ', body)) STORED
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_s_body ON t_rewrite(s_body)
+
+statement ok
+OPTIMIZE TABLE t_rewrite
+
+query BB
+SELECT count() = count_if(inverted_index_size > 0), sum(row_count) = 2000 FROM fuse_block('test_optimize_table_ee', 't_rewrite')
+----
+1 1
+
+query I
+REFRESH STORED COLUMN ON t_rewrite
+----
+0
+
+query I
+REFRESH INVERTED INDEX inv_s_body ON t_rewrite
+----
+0
+
+query IT
+SELECT id, s_body FROM t_rewrite WHERE match(s_body, 'word7')
+----
+7 stored word7
+7 stored word7
+
+## 3. Only derived data is refreshed: the rows of materialized views and dynamic tables stay
+## those of their last own refresh.
+
+statement ok
+CREATE TABLE t_events (id INT NOT NULL, category STRING NOT NULL) CHANGE_TRACKING = TRUE
+
+statement ok
+INSERT INTO t_events VALUES (1, 'alpha'), (2, 'beta')
+
+statement ok
+CREATE MATERIALIZED VIEW mv_events AS SELECT id, category FROM t_events WHERE id >= 2
+
+statement ok
+CREATE DYNAMIC TABLE dt_events AS SELECT id, category FROM t_events
+
+statement ok
+REFRESH MATERIALIZED VIEW mv_events
+
+statement ok
+CREATE INVERTED INDEX inv_category ON mv_events(category)
+
+statement ok
+INSERT INTO t_events VALUES (3, 'gamma')
+
+statement ok
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+
+query II
+SELECT sum(row_count), count_if(inverted_index_size > 0) FROM fuse_block('test_optimize_table_ee', 'mv_events')
+----
+1 1
+
+query I
+SELECT count() FROM dt_events
+----
+2
+
+statement ok
+REFRESH MATERIALIZED VIEW mv_events
+
+statement ok
+OPTIMIZE TABLE mv_events
+
+query IB
+SELECT sum(row_count), count_if(inverted_index_size > 0) = count() FROM fuse_block('test_optimize_table_ee', 'mv_events')
+----
+2 1
+
+statement ok
+OPTIMIZE TABLE dt_events
+
+query TTTIIITIT
+OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
+----
+
+statement ok
+UNSET (enable_compact_after_write, enable_stored_column_rewrite, vector_index_build_threshold)
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_optimize_table_ee

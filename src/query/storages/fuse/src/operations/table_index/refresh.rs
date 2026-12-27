@@ -135,9 +135,7 @@ impl FuseTable {
             expected_type: None,
             segment_locs,
         };
-        let Some(p) =
-            plan_unified_refresh(ctx.clone(), self, &filter, None, None, None, false, false)
-                .await?
+        let Some(p) = plan_unified_refresh(ctx.clone(), self, &filter, None, None, None).await?
         else {
             return Ok(0);
         };

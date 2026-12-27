@@ -36,7 +36,7 @@ use crate::FuseTable;
 use crate::operations::TransformTtlFilter;
 use crate::operations::recluster::base::ReclusterIndexMergeState;
 use crate::operations::recluster::base::recommended_recluster_serializers;
-use crate::operations::recluster::base::table_has_sync_inverted_index;
+use crate::operations::recluster::base::table_has_inverted_index;
 use crate::operations::stored_leaf_column_ids;
 use crate::statistics::ClusterStatsGenerator;
 
@@ -96,7 +96,7 @@ pub fn mount_recluster_lineage_source(
     ttl: Option<TransformTtlFilter>,
     key_range: Option<LineageKeyRange>,
 ) -> Result<()> {
-    let rebuilds_inverted = index_merge.is_none() && table_has_sync_inverted_index(table);
+    let rebuilds_inverted = index_merge.is_none() && table_has_inverted_index(table);
     let effective_budget = lineage_budget.max(1);
     let num_serializers = recommended_recluster_serializers(
         effective_budget,
