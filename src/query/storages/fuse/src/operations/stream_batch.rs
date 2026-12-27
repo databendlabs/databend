@@ -46,6 +46,7 @@ const V5_SNAPSHOT_SUFFIX: &str = "_v5.mpk";
 struct StreamBatchCandidate {
     snapshot_id: SnapshotId,
     prev_snapshot_id: Option<(SnapshotId, FormatVersion)>,
+    prev_table_seq: Option<u64>,
     change_rows: u64,
     location: String,
     format_version: FormatVersion,
@@ -61,6 +62,7 @@ impl StreamBatchCandidate {
         Self {
             snapshot_id: snapshot.snapshot_id,
             prev_snapshot_id: snapshot.prev_snapshot_id,
+            prev_table_seq: snapshot.prev_table_seq,
             change_rows,
             location,
             format_version,
@@ -110,14 +112,20 @@ impl StreamBatchSelector {
         let prev_snapshot_id = candidate.prev_snapshot_id;
         self.scanned.insert(snapshot_id, candidate.clone());
 
-        // Every snapshot written by Databend is based on a committed previous snapshot.
-        // Thus, seeing a child proves that its previous snapshot is a legal batch boundary,
-        // even when the child itself is an orphan left by a failed optimistic commit.
+        // A child normally proves that its parent was committed, even if the child
+        // itself is an orphan left by a failed optimistic commit.
         // This assumes the table has not been FLASHBACKed: flashback can leave committed
         // snapshots on an abandoned branch. Detecting that history is intentionally out of
         // scope for this optimization; keep the setting disabled for tables using flashback.
         if let Some((prev_snapshot_id, _)) = prev_snapshot_id {
             if let Some(previous) = self.scanned.get(&prev_snapshot_id).cloned() {
+                // ANALYZE can link two snapshots in one transaction. Only the chain
+                // from the source can confirm that the parent is visible in this case.
+                if previous.prev_table_seq.is_some()
+                    && previous.prev_table_seq == candidate.prev_table_seq
+                {
+                    return ObserveResult::Fallback;
+                }
                 let result = self.consider_committed(previous);
                 if result != ObserveResult::Continue {
                     return result;
@@ -221,6 +229,7 @@ impl FuseTable {
             None
         };
 
+        let mut seq_limit = self.table_info.ident.seq;
         let selected = match selected {
             Some(selected) => Some(selected),
             None => {
@@ -250,7 +259,13 @@ impl FuseTable {
                         snapshot_with_version.0.as_ref(),
                         mode,
                     )?;
-                    selected = Some(snapshot_with_version);
+                    // The next snapshot may have been written in the same transaction.
+                    // Its pre-write seq still bounds the offset after the transaction commits.
+                    if let Some((child, _)) = selected.replace(snapshot_with_version)
+                        && let Some(seq) = child.prev_table_seq
+                    {
+                        seq_limit = seq_limit.min(seq);
+                    }
                     if change_rows <= batch_limit {
                         break;
                     }
@@ -273,8 +288,7 @@ impl FuseTable {
 
         let mut table = self.load_snapshot_table(&snapshot, location, s3_storage_class, schema)?;
         if let Some(prev_seq) = snapshot.prev_table_seq {
-            // Snapshots written in the same transaction share the source's seq.
-            table.table_info.ident.seq = (prev_seq + 1).min(self.table_info.ident.seq);
+            table.table_info.ident.seq = prev_seq.saturating_add(1).min(seq_limit);
         }
         Ok(Some(table))
     }
@@ -413,6 +427,7 @@ mod tests {
         StreamBatchCandidate {
             snapshot_id: id,
             prev_snapshot_id: prev_millis.map(|prev| (snapshot_id(prev), TableSnapshot::VERSION)),
+            prev_table_seq: prev_millis,
             change_rows,
             location: id.to_string(),
             format_version: TableSnapshot::VERSION,

@@ -299,8 +299,8 @@ select a from s order by a;
 statement error 2735
 select a from s with (xx = 2);
 
-# Both streams consume the first snapshot at the same transaction version,
-# once as the latest snapshot and once as a historical batch.
+# Consume the first snapshot while it is current, later in the transaction,
+# and after commit. All three streams must see the same remaining rows.
 statement ok
 create or replace table t (a int);
 
@@ -309,6 +309,9 @@ create or replace stream s on table t append_only = true;
 
 statement ok
 create stream s_history on table t append_only = true;
+
+statement ok
+create stream s_after_commit on table t append_only = true;
 
 statement ok
 begin;
@@ -348,6 +351,17 @@ select a from s order by a;
 
 query I
 select a from s_history order by a;
+----
+2
+3
+
+query I
+select a from s_after_commit with (consume = true, max_batch_size = 1);
+----
+1
+
+query I
+select a from s_after_commit order by a;
 ----
 2
 3
