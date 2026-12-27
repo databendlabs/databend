@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use databend_common_exception::Result;
+use databend_common_expression::conversion::common_super_type_with_conversion;
 
 use crate::ScalarExpr;
 use crate::optimizer::Optimizer;
@@ -22,6 +23,7 @@ use crate::optimizer::ir::ExprVisitor;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::ir::VisitAction;
 use crate::plans::Join;
+use crate::plans::JoinEquiCondition;
 use crate::plans::JoinType;
 use crate::plans::RelOperator;
 
@@ -74,13 +76,21 @@ use crate::plans::RelOperator;
 //       /  \
 //      t1  t2
 //
+// NULL-safe conditions (`IS NOT DISTINCT FROM`) accept a pair of NULLs that `=` rejects. So `=`
+// implies the NULL-safe condition, but not the reverse, and they are tracked in separate groups:
+// - `equal_group` merges the sides of `=` conditions only. It decides whether `=` is redundant.
+// - `null_safe_group` merges the sides of all conditions that compare the values themselves. It
+//   decides whether a NULL-safe condition is redundant. A lossy comparison is left out: the
+//   strings '1' and '1.0' both equal the number 1, but not each other.
+//
+#[derive(Clone)]
 pub struct DeduplicateJoinConditionOptimizer {
     /// Maps scalar expressions to unique indices
     expr_to_index: HashMap<ScalarExpr, usize>,
-    /// Maps each column index to its group representative index
-    /// If column_group[x] = x, then x is a group representative
-    /// Otherwise, column_group[x] points to another column in the same group
-    column_group: HashMap<usize, usize>,
+    /// Columns that are equal and not NULL
+    equal_group: ColumnGroup,
+    /// Columns that are equal or all NULL
+    null_safe_group: ColumnGroup,
     /// Next available index
     next_index: usize,
 }
@@ -95,7 +105,8 @@ impl DeduplicateJoinConditionOptimizer {
     pub fn new() -> Self {
         Self {
             expr_to_index: HashMap::new(),
-            column_group: HashMap::new(),
+            equal_group: ColumnGroup::default(),
+            null_safe_group: ColumnGroup::default(),
             next_index: 0,
         }
     }
@@ -115,7 +126,7 @@ impl DeduplicateJoinConditionOptimizer {
             join.join_type,
             JoinType::LeftAnti | JoinType::RightAnti | JoinType::LeftSemi | JoinType::RightSemi
         ) {
-            Some(self.snapshot())
+            Some(self.clone())
         } else {
             None
         };
@@ -125,23 +136,20 @@ impl DeduplicateJoinConditionOptimizer {
             let left_idx = self.get_or_create_index(&condition.left);
             let right_idx = self.get_or_create_index(&condition.right);
 
-            // Find the group representatives for both columns
-            let left_group = self.find(left_idx);
-            let right_group = self.find(right_idx);
-
-            // If columns are not in the same group, this condition is not redundant
-            let is_redundant = left_group == right_group;
-            if !is_redundant {
-                // Merge the two groups
-                self.union(left_group, right_group);
-            }
-            // If already in the same group, the condition is redundant and can be skipped
-            keep.push(!is_redundant);
+            // If columns are already in the same group, the condition is redundant and can be
+            // skipped. Otherwise, merge the two groups.
+            let is_new_null_safe =
+                !compares_values(condition) || self.null_safe_group.union(left_idx, right_idx);
+            keep.push(if condition.is_null_equal {
+                is_new_null_safe
+            } else {
+                self.equal_group.union(left_idx, right_idx)
+            });
         }
 
         // Restore union-find state for anti joins to avoid leaking equivalence upward.
         if let Some(snapshot) = snapshot {
-            self.restore(snapshot);
+            *self = snapshot;
         }
 
         if keep.iter().all(|keep| *keep) {
@@ -167,8 +175,28 @@ impl DeduplicateJoinConditionOptimizer {
         self.next_index += 1;
         idx
     }
+}
 
-    /// Union-Find: Find the group representative for a column
+/// Whether the casts of a comparison keep distinct values distinct on both sides.
+fn compares_values(condition: &JoinEquiCondition) -> bool {
+    common_super_type_with_conversion(
+        condition.left.data_type().as_ref(),
+        condition.right.data_type().as_ref(),
+    )
+    .is_some_and(|conversion| conversion.is_safe_for_equality_inference())
+}
+
+/// Union-Find over column indices
+#[derive(Clone, Default)]
+struct ColumnGroup {
+    /// Maps each column index to its group representative index
+    /// If column_group[x] = x, then x is a group representative
+    /// Otherwise, column_group[x] points to another column in the same group
+    column_group: HashMap<usize, usize>,
+}
+
+impl ColumnGroup {
+    /// Find the group representative for a column
     ///
     /// This function follows the chain of group pointers until it finds the
     /// representative (root) of the group. It also performs path compression,
@@ -198,36 +226,23 @@ impl DeduplicateJoinConditionOptimizer {
         }
     }
 
-    /// Union-Find: Merge two groups by making one representative the parent of the other
-    ///
-    /// After union(a, b), columns in group b will have a as their representative.
-    /// This effectively merges the equivalence groups.
+    /// Merge the groups of two columns by making one representative the parent of the other.
+    /// Return false if they were in the same group already.
     ///
     /// For example, if we have:
     ///   column_group = {t2.id → t1.id} (t2.id belongs to t1.id's group)
     ///   column_group = {t4.id → t3.id} (t4.id belongs to t3.id's group)
-    /// Then union(t1.id, t3.id) would:
+    /// Then union(t2.id, t4.id) would:
     ///   1. Set column_group[t3.id] = t1.id
     ///   2. Result in column_group = {t2.id → t1.id, t3.id → t1.id, t4.id → t3.id}
     ///   3. After path compression, it would become: {t2.id → t1.id, t3.id → t1.id, t4.id → t1.id}
-    fn union(&mut self, idx1: usize, idx2: usize) {
-        self.column_group.insert(idx2, idx1);
-    }
-
-    /// Snapshot the current union-find state so we can rollback after
-    /// optimizing an anti join.
-    fn snapshot(&self) -> UfSnapshot {
-        UfSnapshot {
-            expr_to_index: self.expr_to_index.clone(),
-            column_group: self.column_group.clone(),
-            next_index: self.next_index,
+    fn union(&mut self, idx1: usize, idx2: usize) -> bool {
+        let (group1, group2) = (self.find(idx1), self.find(idx2));
+        if group1 == group2 {
+            return false;
         }
-    }
-
-    fn restore(&mut self, snapshot: UfSnapshot) {
-        self.expr_to_index = snapshot.expr_to_index;
-        self.column_group = snapshot.column_group;
-        self.next_index = snapshot.next_index;
+        self.column_group.insert(group2, group1);
+        true
     }
 }
 
@@ -245,12 +260,6 @@ impl ExprVisitor for DeduplicateJoinConditionOptimizer {
         }
         Ok(VisitAction::Continue)
     }
-}
-
-struct UfSnapshot {
-    expr_to_index: HashMap<ScalarExpr, usize>,
-    column_group: HashMap<usize, usize>,
-    next_index: usize,
 }
 
 #[async_trait::async_trait]

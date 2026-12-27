@@ -143,8 +143,7 @@ impl SubqueryDecorrelatorOptimizer {
 
         // Second, we will check if the filter only contains equi-predicates.
         // This is not necessary, but it is a good heuristic for most cases.
-        let mut left_conditions = vec![];
-        let mut right_conditions = vec![];
+        let mut equi_conditions = vec![];
         let mut non_equi_conditions = vec![];
         let mut left_filters = vec![];
         let mut right_filters = vec![];
@@ -172,28 +171,15 @@ impl SubqueryDecorrelatorOptimizer {
                     non_equi_conditions.push(pred.clone());
                 }
 
-                JoinPredicate::Both {
-                    left,
-                    right,
-                    is_equal_op,
-                    ..
-                } => {
-                    if is_equal_op {
-                        left_conditions.push(left.into_owned());
-                        right_conditions.push(right.into_owned());
-                    } else {
-                        non_equi_conditions.push(pred.clone());
-                    }
-                }
+                JoinPredicate::Both { .. } => match join_condition.equi_condition() {
+                    Some(condition) => equi_conditions.push(condition),
+                    None => non_equi_conditions.push(pred.clone()),
+                },
             }
         }
 
         let join = Join {
-            equi_conditions: JoinEquiCondition::new_conditions(
-                left_conditions,
-                right_conditions,
-                vec![],
-            ),
+            equi_conditions,
             non_equi_conditions,
             join_type: match &subquery.typ {
                 SubqueryType::Any | SubqueryType::All | SubqueryType::Scalar => {

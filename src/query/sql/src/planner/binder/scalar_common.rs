@@ -21,11 +21,13 @@ use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 
 use crate::ColumnSet;
+use crate::binder::NullSafeEquality;
 use crate::optimizer::ir::RelationalProperty;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
 use crate::plans::ConstantExpr;
 use crate::plans::FunctionCall;
+use crate::plans::JoinEquiCondition;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::Visitor;
@@ -216,7 +218,7 @@ fn satisfied_by_columns(columns: &ColumnSet, prop: &RelationalProperty) -> bool 
 /// - ALL: `true`, `false`: SELECT * FROM t(a), t1(b) ON a = b AND true
 /// - Left: `a = 1`
 /// - Right: `b = 1`
-/// - Both: `a = b`
+/// - Both: `a = b`, `a IS NOT DISTINCT FROM b`
 /// - Other: `a+b = 1`
 #[derive(Clone, Debug)]
 pub enum JoinPredicate<'a> {
@@ -226,9 +228,20 @@ pub enum JoinPredicate<'a> {
     Both {
         left: Box<Cow<'a, ScalarExpr>>,
         right: Box<Cow<'a, ScalarExpr>>,
-        is_equal_op: bool,
+        comparison: JoinComparison,
     },
     Other(&'a ScalarExpr),
+}
+
+/// How a `JoinPredicate::Both` compares the two sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinComparison {
+    /// `left = right`
+    Equal,
+    /// `left IS NOT DISTINCT FROM right` that can be a join key
+    NullSafeEqual { matches_nulls: bool },
+    /// Any other comparison, which can't be a join key
+    Other,
 }
 
 fn fold_or_arguments(mut iter: impl Iterator<Item = ScalarExpr>) -> Result<ScalarExpr> {
@@ -286,8 +299,26 @@ impl<'a> JoinPredicate<'a> {
                 return Self::Both {
                     left: Box::new(Cow::Owned(left)),
                     right: Box::new(Cow::Owned(right)),
-                    is_equal_op: false,
+                    comparison: JoinComparison::Other,
                 };
+            }
+
+            if let Some(equality) = NullSafeEquality::match_scalar(scalar) {
+                let comparison = if equality.is_join_key() {
+                    JoinComparison::NullSafeEqual {
+                        matches_nulls: equality.matches_nulls,
+                    }
+                } else {
+                    JoinComparison::Other
+                };
+                return Self::both_sides(
+                    equality.left,
+                    equality.right,
+                    comparison,
+                    left_prop,
+                    right_prop,
+                )
+                .unwrap_or(Self::Other(scalar));
             }
 
             // Most join predicates are binary functions. `st_dwithin(left_geom, right_geom, d)`
@@ -298,35 +329,73 @@ impl<'a> JoinPredicate<'a> {
                     && func.func_name == "st_dwithin"
                     && func.arguments[2].used_columns().is_empty())
             {
-                let is_equal_op = func.func_name.as_str() == "eq";
-                let left = &func.arguments[0];
-                let right = &func.arguments[1];
-                let left_used_columns = left.used_columns();
-                let right_used_columns = right.used_columns();
-
-                if satisfied_by_columns(&left_used_columns, left_prop)
-                    && satisfied_by_columns(&right_used_columns, right_prop)
-                {
-                    return Self::Both {
-                        left: Box::new(Cow::Borrowed(left)),
-                        right: Box::new(Cow::Borrowed(right)),
-                        is_equal_op,
-                    };
-                }
-
-                if satisfied_by_columns(&right_used_columns, left_prop)
-                    && satisfied_by_columns(&left_used_columns, right_prop)
-                {
-                    return Self::Both {
-                        left: Box::new(Cow::Borrowed(right)),
-                        right: Box::new(Cow::Borrowed(left)),
-                        is_equal_op,
-                    };
+                let comparison = if func.func_name == "eq" {
+                    JoinComparison::Equal
+                } else {
+                    JoinComparison::Other
+                };
+                if let Some(predicate) = Self::both_sides(
+                    &func.arguments[0],
+                    &func.arguments[1],
+                    comparison,
+                    left_prop,
+                    right_prop,
+                ) {
+                    return predicate;
                 }
             }
         }
 
         Self::Other(scalar)
+    }
+
+    /// Orient the operands of a comparison to the join sides, if each side provides one of them.
+    fn both_sides(
+        a: &'a ScalarExpr,
+        b: &'a ScalarExpr,
+        comparison: JoinComparison,
+        left_prop: &RelationalProperty,
+        right_prop: &RelationalProperty,
+    ) -> Option<Self> {
+        let (a_columns, b_columns) = (a.used_columns(), b.used_columns());
+        let (left, right) = if satisfied_by_columns(&a_columns, left_prop)
+            && satisfied_by_columns(&b_columns, right_prop)
+        {
+            (a, b)
+        } else if satisfied_by_columns(&b_columns, left_prop)
+            && satisfied_by_columns(&a_columns, right_prop)
+        {
+            (b, a)
+        } else {
+            return None;
+        };
+        Some(Self::Both {
+            left: Box::new(Cow::Borrowed(left)),
+            right: Box::new(Cow::Borrowed(right)),
+            comparison,
+        })
+    }
+
+    /// The join key that is equivalent to the predicate.
+    pub fn equi_condition(&self) -> Option<JoinEquiCondition> {
+        let Self::Both {
+            left,
+            right,
+            comparison,
+        } = self
+        else {
+            return None;
+        };
+        let is_null_equal = match comparison {
+            JoinComparison::Equal => false,
+            JoinComparison::NullSafeEqual { matches_nulls } => *matches_nulls,
+            JoinComparison::Other => return None,
+        };
+        Some(JoinEquiCondition::new(
+            left.as_ref().as_ref().clone(),
+            right.as_ref().as_ref().clone(),
+            is_null_equal,
+        ))
     }
 }
 

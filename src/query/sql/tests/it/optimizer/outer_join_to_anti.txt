@@ -465,7 +465,7 @@ EvalScalar
 
 
 === null_safe_condition_keeps_left_outer ===
-description: A null-safe condition is not a regular equi-key in the raw plan and must remain a left outer join.
+description: A null-safe key also matches NULLs, so the join must remain a left outer join.
 sql: SELECT l.k, r.k
 FROM outer_to_anti_left AS l
 LEFT JOIN outer_to_anti_right AS r ON l.k IS NOT DISTINCT FROM r.k
@@ -476,9 +476,9 @@ EvalScalar
 └── Filter
     ├── filters: [not(is_not_null(outer_to_anti_right.k (#3)))]
     └── Join(Left)
-        ├── build keys: []
-        ├── probe keys: []
-        ├── other filters: [assume_not_null(if(and(not(is_not_null(outer_to_anti_left.k (#0))), not(is_not_null(outer_to_anti_right.k (#3)))), true, is_true(eq(outer_to_anti_left.k (#0), outer_to_anti_right.k (#3)))))]
+        ├── build keys: [outer_to_anti_right.k (#3)]
+        ├── probe keys: [outer_to_anti_left.k (#0)]
+        ├── other filters: []
         ├── Scan
         │   ├── table: default.outer_to_anti_right (#1)
         │   ├── filters: []
@@ -494,9 +494,9 @@ optimized_plan:
 Filter
 ├── filters: [not(is_not_null(outer_to_anti_right.k (#3)))]
 └── Join(Left)
-    ├── build keys: []
-    ├── probe keys: []
-    ├── other filters: [assume_not_null(if(and(not(is_not_null(outer_to_anti_left.k (#0))), not(is_not_null(outer_to_anti_right.k (#3)))), true, is_true(eq(outer_to_anti_left.k (#0), outer_to_anti_right.k (#3)))))]
+    ├── build keys: [outer_to_anti_right.k (#3)]
+    ├── probe keys: [outer_to_anti_left.k (#0)]
+    ├── other filters: []
     ├── Scan
     │   ├── table: default.outer_to_anti_right (#1)
     │   ├── filters: []

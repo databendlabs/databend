@@ -33,6 +33,7 @@ use crate::MetadataRef;
 use crate::Symbol;
 use crate::binder::Any;
 use crate::binder::JoinPredicate;
+use crate::binder::NullSafeEquality;
 use crate::binder::Visibility;
 use crate::binder::reject_grouping_functions;
 use crate::binder::wrap_nullable;
@@ -590,7 +591,7 @@ impl Binder {
                 .add_non_lazy_columns(join_condition_columns);
         }
 
-        let logical_join = Join {
+        let mut logical_join = Join {
             equi_conditions: JoinEquiCondition::new_conditions(
                 left_conditions,
                 right_conditions,
@@ -611,6 +612,9 @@ impl Binder {
         let s_expr = if logical_join.join_type.is_asof_join() {
             self.rewrite_asof(logical_join, left_child, (right_child, right_context))?
         } else {
+            if logical_join.build_side_cache_info.is_none() {
+                add_null_safe_keys(&mut logical_join, &left_child, &right_child)?;
+            }
             SExpr::create_binary(
                 Arc::new(logical_join.into()),
                 Arc::new(left_child),
@@ -752,6 +756,27 @@ impl Binder {
 
         Ok(())
     }
+}
+
+/// Make `left IS NOT DISTINCT FROM right` conditions join keys, like `left = right`.
+fn add_null_safe_keys(join: &mut Join, left_child: &SExpr, right_child: &SExpr) -> Result<()> {
+    if !join
+        .non_equi_conditions
+        .iter()
+        .any(|condition| NullSafeEquality::match_scalar(condition).is_some())
+    {
+        return Ok(());
+    }
+    let left_prop = left_child.derive_relational_prop()?;
+    let right_prop = right_child.derive_relational_prop()?;
+    for condition in std::mem::take(&mut join.non_equi_conditions) {
+        let predicate = JoinPredicate::new(&condition, &left_prop, &right_prop);
+        match predicate.equi_condition() {
+            Some(equi_condition) => join.equi_conditions.push(equi_condition),
+            None => join.non_equi_conditions.push(condition),
+        }
+    }
+    Ok(())
 }
 
 // add left and right columns to bind context

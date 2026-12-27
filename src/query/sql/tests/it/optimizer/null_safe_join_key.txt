@@ -1,0 +1,110 @@
+=== equality_implies_null_safe_equality ===
+description: `=` implies the NULL-safe condition on the same columns, so only `=` is kept.
+sql: SELECT a.v FROM ns_a a JOIN ns_b b
+ON a.k IS NOT DISTINCT FROM b.k AND a.g = b.g AND a.k = b.k
+Inner join
+  key: a.g (#1) = b.g (#5)
+  key: a.k (#0) = b.k (#4)
+  scan ns_a
+  scan ns_b
+
+=== where_condition ===
+description: In WHERE, across a comma join. The other condition stays a filter.
+sql: SELECT a.v FROM ns_a a, ns_b b WHERE b.k IS NOT DISTINCT FROM a.k AND a.v < b.v
+Inner join
+  key: a.k (#0) <=> b.k (#4)
+  filter: a.v (#2) < b.v (#6)
+  scan ns_a
+  scan ns_b
+
+=== side_without_null ===
+description: A side without NULL makes it an ordinary key.
+sql: SELECT a.v FROM ns_a a JOIN ns_b b ON a.k IS NOT DISTINCT FROM b.id
+Inner join
+  key: a.k (#0) = b.id (#8)
+  scan ns_a
+  scan ns_b
+
+=== full_join ===
+description: An outer join uses the key too.
+sql: SELECT a.v FROM ns_a a FULL JOIN ns_b b ON a.k IS NOT DISTINCT FROM b.k
+Full join
+  key: a.k (#0) <=> b.k (#4)
+  scan ns_a
+  scan ns_b
+
+=== not_exists ===
+description: The condition of a correlated NOT EXISTS is a key.
+sql: SELECT a.v FROM ns_a a
+WHERE NOT EXISTS (SELECT 1 FROM ns_b b WHERE b.k IS NOT DISTINCT FROM a.k)
+LeftAnti join
+  key: a.k (#0) <=> b.k (#4)
+  scan ns_a
+  scan ns_b
+
+=== insert_only_merge ===
+description: The ON condition of MERGE is a key.
+sql: MERGE INTO ns_a a USING ns_b b
+ON a.k IS NOT DISTINCT FROM b.k AND a.g IS NOT DISTINCT FROM b.g
+WHEN NOT MATCHED THEN INSERT (k) VALUES (b.k)
+LeftAnti join
+  key: b.k (#0) <=> a.k (#5)
+  key: b.g (#1) <=> a.g (#6)
+  scan ns_b
+  scan ns_a
+
+=== variant_stays_filter ===
+description: Equal variants can be encoded differently, so a variant is not a key.
+sql: SELECT a.v FROM ns_a a JOIN ns_b b ON a.j IS NOT DISTINCT FROM b.j
+Inner join
+  filter: assume_not_null(CAST(if(CAST((NOT is_not_null(a.j (#3)) AND NOT is_not_null(b.j (#7))) AS Boolean NULL), true, is_true(a.j (#3) = b.j (#7))) AS Boolean NULL))
+  scan ns_a
+  scan ns_b
+
+=== distinct_from_stays_filter ===
+description: A negated comparison is not a key.
+sql: SELECT a.v FROM ns_a a JOIN ns_b b ON a.k IS DISTINCT FROM b.k
+Cross join
+  scan ns_a
+  scan ns_b
+
+=== constant_on_equal_key ===
+description: A NULL-safe key does not stop a constant from reaching both sides of the `=` key.
+sql: SELECT a.v FROM ns_a a JOIN ns_b b
+ON a.k IS NOT DISTINCT FROM b.k AND a.g = b.g WHERE a.g = 5
+Inner join
+  key: a.g (#1) = b.g (#5)
+  key: a.k (#0) <=> b.k (#4)
+  scan ns_a
+  scan ns_b
+
+=== constant_side ===
+description: A join with a constant row becomes a filter.
+sql: SELECT a.v FROM ns_a a JOIN (SELECT 5 AS k) x ON a.k IS NOT DISTINCT FROM x.k
+scan ns_a
+
+=== correlated_intersect ===
+description: The key of INTERSECT stays NULL-safe when its subquery is decorrelated.
+sql: SELECT a.v, (
+    SELECT count(*) FROM (SELECT k FROM ns_b b WHERE b.g = a.g INTERSECT SELECT g FROM ns_c) x
+) FROM ns_a a
+Right join
+  key: g (#5) <=> g (#1)
+  LeftSemi join
+    key: b.k (#4) <=> ns_c.g (#9)
+    scan ns_b
+    scan ns_c
+  scan ns_a
+
+=== join_order ===
+description: Join reordering sees the keys, so the small tables b and c are not cross joined.
+sql: SELECT a.v FROM ns_b b, ns_c c, ns_a a
+WHERE a.k IS NOT DISTINCT FROM b.k AND a.g IS NOT DISTINCT FROM c.g
+Inner join
+  key: b.k (#0) <=> a.k (#6)
+  scan ns_b
+  Inner join
+    key: c.g (#5) <=> a.g (#7)
+    scan ns_c
+    scan ns_a
+
