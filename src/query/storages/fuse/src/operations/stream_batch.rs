@@ -273,7 +273,8 @@ impl FuseTable {
 
         let mut table = self.load_snapshot_table(&snapshot, location, s3_storage_class, schema)?;
         if let Some(prev_seq) = snapshot.prev_table_seq {
-            table.table_info.ident.seq = prev_seq + 1;
+            // Snapshots written in the same transaction share the source's seq.
+            table.table_info.ident.seq = (prev_seq + 1).min(self.table_info.ident.seq);
         }
         Ok(Some(table))
     }

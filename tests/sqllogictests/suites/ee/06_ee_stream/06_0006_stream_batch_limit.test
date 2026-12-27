@@ -299,13 +299,16 @@ select a from s order by a;
 statement error 2735
 select a from s with (xx = 2);
 
-# All writes in this transaction share the same source version. Compaction must
-# not make rows inserted after the first batch look already consumed.
+# Both streams consume the first snapshot at the same transaction version,
+# once as the latest snapshot and once as a historical batch.
 statement ok
 create or replace table t (a int);
 
 statement ok
 create or replace stream s on table t append_only = true;
+
+statement ok
+create stream s_history on table t append_only = true;
 
 statement ok
 begin;
@@ -316,8 +319,17 @@ insert into t values (1);
 statement ok
 insert into t1 select a from s with (max_batch_size = 1);
 
+# Without ANALYZE, the second insert skips the first snapshot in the history chain.
+statement ok
+analyze table t;
+
 statement ok
 insert into t values (2);
+
+query I
+select a from s_history with (consume = true, max_batch_size = 1);
+----
+1
 
 statement ok
 insert into t values (3);
@@ -330,6 +342,12 @@ commit;
 
 query I
 select a from s order by a;
+----
+2
+3
+
+query I
+select a from s_history order by a;
 ----
 2
 3
