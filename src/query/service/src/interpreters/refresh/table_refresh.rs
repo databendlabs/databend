@@ -297,6 +297,51 @@ pub(super) async fn refresh_table(
 ) -> Result<MaintenanceReport> {
     let meter = MaintenanceMeter::start(ctx);
     let mut report = target.report(MaintenanceStatus::Clean);
+    refresh_table_rounds(ctx, target, request, &mut report).await?;
+    let did_work = report.refreshed_blocks > 0 || report.components.virtual_blocks > 0;
+    if did_work && report.status == MaintenanceStatus::Clean {
+        report.status = MaintenanceStatus::Done;
+    }
+    meter.stop(ctx, &mut report);
+    report.log();
+    Ok(report)
+}
+
+/// Refreshes one table as part of a batch (`OPTIMIZE TABLES REFRESH`), preserving any blocks
+/// already committed in earlier bounded rounds in the returned `FAILED` report when a later
+/// round errors (non-cancellation).
+pub(super) async fn refresh_table_for_batch(
+    ctx: &Arc<QueryContext>,
+    target: &RefreshTarget,
+    request: &RefreshRequest,
+    is_canceled: impl Fn(&ErrorCode) -> bool,
+) -> Result<MaintenanceReport> {
+    let meter = MaintenanceMeter::start(ctx);
+    let mut report = target.report(MaintenanceStatus::Clean);
+    match refresh_table_rounds(ctx, target, request, &mut report).await {
+        Ok(()) => {
+            let did_work = report.refreshed_blocks > 0 || report.components.virtual_blocks > 0;
+            if did_work && report.status == MaintenanceStatus::Clean {
+                report.status = MaintenanceStatus::Done;
+            }
+        }
+        Err(err) if is_canceled(&err) => return Err(err),
+        Err(err) => {
+            report.status = MaintenanceStatus::Failed;
+            report.error = Some(err.message());
+        }
+    }
+    meter.stop(ctx, &mut report);
+    report.log();
+    Ok(report)
+}
+
+async fn refresh_table_rounds(
+    ctx: &Arc<QueryContext>,
+    target: &RefreshTarget,
+    request: &RefreshRequest,
+    report: &mut MaintenanceReport,
+) -> Result<()> {
     let mut remaining = request.limit;
     let mut first_digest = None;
     let batch_block_limit = ctx.get_settings().get_compact_max_block_selection()?.max(1);
@@ -469,13 +514,7 @@ pub(super) async fn refresh_table(
         break;
     }
 
-    let did_work = report.refreshed_blocks > 0 || report.components.virtual_blocks > 0;
-    if did_work && report.status == MaintenanceStatus::Clean {
-        report.status = MaintenanceStatus::Done;
-    }
-    meter.stop(ctx, &mut report);
-    report.log();
-    Ok(report)
+    Ok(())
 }
 
 async fn execute(

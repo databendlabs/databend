@@ -78,6 +78,46 @@ impl FuseTable {
         max_touched_segments: Option<usize>,
         claimed_segments: &HashSet<String>,
     ) -> Result<PlanOutcome<CompactSegmentsPlan>> {
+        self.plan_compact_segments_with_mode(
+            ctx,
+            num_segment_limit,
+            max_touched_segments,
+            claimed_segments,
+            false,
+        )
+        .await
+    }
+
+    /// Selects mergeable segments for `EXPLAIN` without writing segment/stats objects or
+    /// populating caches.
+    #[async_backtrace::framed]
+    pub async fn explain_compact_segments(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        num_segment_limit: Option<usize>,
+        max_touched_segments: Option<usize>,
+    ) -> Result<Option<CompactSegmentsPlan>> {
+        Ok(self
+            .plan_compact_segments_with_mode(
+                ctx,
+                num_segment_limit,
+                max_touched_segments,
+                &HashSet::new(),
+                true,
+            )
+            .await?
+            .plan)
+    }
+
+    #[async_backtrace::framed]
+    async fn plan_compact_segments_with_mode(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        num_segment_limit: Option<usize>,
+        max_touched_segments: Option<usize>,
+        claimed_segments: &HashSet<String>,
+        dry_run: bool,
+    ) -> Result<PlanOutcome<CompactSegmentsPlan>> {
         let compact_options = if let Some(v) = self
             .compact_options_with_segment_limit(num_segment_limit, ctx.cache_policy())
             .await?
@@ -102,6 +142,7 @@ impl FuseTable {
         segment_compactor.partition_key_id = self.partition_key_id();
         segment_compactor.claimed_segments = claimed_segments.clone();
         segment_compactor.max_touched_segments = max_touched_segments;
+        segment_compactor.dry_run = dry_run;
 
         let has_work = segment_compactor.target_select().await?;
         let base_snapshot = segment_compactor.base_snapshot().clone();

@@ -39,6 +39,7 @@ use super::table_refresh::RefreshTarget;
 use super::table_refresh::explain_table_refresh;
 use super::table_refresh::is_known_clean;
 use super::table_refresh::refresh_table;
+use super::table_refresh::refresh_table_for_batch;
 use super::table_refresh::resolve_database;
 use crate::interpreters::Interpreter;
 use crate::interpreters::access::check_refresh_mv_source_access;
@@ -258,7 +259,10 @@ impl RefreshInterpreter {
         if is_materialized_view_engine(table.engine()) {
             check_refresh_mv_source_access(ctx.clone(), table.as_ref()).await?;
         }
-        refresh_table(ctx, target, &RefreshRequest::all(limit)).await
+        refresh_table_for_batch(ctx, target, &RefreshRequest::all(limit), |e| {
+            self.is_canceled(e)
+        })
+        .await
     }
 
     fn is_canceled(&self, error: &ErrorCode) -> bool {

@@ -108,6 +108,7 @@ pub struct SegmentCompactMutator {
     table_meta_timestamps: TableMetaTimestamps,
     pub(crate) claimed_segments: HashSet<String>,
     pub(crate) max_touched_segments: Option<usize>,
+    pub(crate) dry_run: bool,
 }
 
 impl SegmentCompactMutator {
@@ -133,6 +134,7 @@ impl SegmentCompactMutator {
             table_meta_timestamps,
             claimed_segments: HashSet::new(),
             max_touched_segments: None,
+            dry_run: false,
         })
     }
 
@@ -175,6 +177,7 @@ impl SegmentCompactMutator {
         compactor.partition_key_id = self.partition_key_id;
         compactor.claimed_segments = self.claimed_segments.clone();
         compactor.max_touched_segments = self.max_touched_segments;
+        compactor.dry_run = self.dry_run;
 
         self.compaction = compactor
             .compact(
@@ -188,7 +191,7 @@ impl SegmentCompactMutator {
 
         metrics_set_compact_segments_select_duration_second(select_begin.elapsed());
 
-        Ok(!self.compaction.new_segment_paths.is_empty())
+        Ok(!self.compaction.replaced_segments.is_empty())
     }
 }
 
@@ -225,6 +228,7 @@ pub struct SegmentCompactor<'a> {
     claimed_segments: HashSet<String>,
     max_touched_segments: Option<usize>,
     submitted_segments: usize,
+    dry_run: bool,
 }
 
 impl<'a> SegmentCompactor<'a> {
@@ -276,6 +280,7 @@ impl<'a> SegmentCompactor<'a> {
             claimed_segments: HashSet::new(),
             max_touched_segments: None,
             submitted_segments: 0,
+            dry_run: false,
         }
     }
 
@@ -466,6 +471,32 @@ impl<'a> SegmentCompactor<'a> {
                 .column_defaults
                 .is_complete(&fragments[0].1.summary)
         {
+            return Ok(());
+        }
+
+        if self.dry_run {
+            let indexes: Vec<usize> = fragments.iter().map(|(idx, _, _)| *idx).collect();
+            if fragments.len() == 1 {
+                let decoded = MergeTasks::decode_fragments(
+                    fragments,
+                    self.cluster_key_info.clone(),
+                    self.merge_tasks.column_defaults.clone(),
+                    self.merge_tasks.decode_permits.clone(),
+                )
+                .await?;
+                if !decoded.completed {
+                    return Ok(());
+                }
+            }
+            self.submitted_segments += indexes.len();
+            self.compacted_state.num_fragments_compacted += indexes.len();
+            let replace_idx = *indexes.iter().min().expect("nonempty merge group");
+            self.compacted_state
+                .replaced_segments
+                .insert(replace_idx, (String::new(), 0));
+            self.compacted_state
+                .removed_segment_indexes
+                .extend(indexes.into_iter().filter(|idx| *idx != replace_idx));
             return Ok(());
         }
 

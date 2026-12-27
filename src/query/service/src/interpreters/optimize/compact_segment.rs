@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::FormatTreeNode;
@@ -76,14 +75,12 @@ impl OptimizeCompactSegmentInterpreter {
         };
         let claims = SegmentClaimCoordinator::new(&self.ctx, true, table.is_temp())?;
         let Some(plan) = fuse_table
-            .plan_compact_segments(
+            .explain_compact_segments(
                 self.ctx.clone(),
                 self.plan.num_segment_limit,
                 claims.max_segments_per_round(),
-                &HashSet::new(),
             )
             .await?
-            .plan
         else {
             return Ok(FormatTreeNode::new("CompactSegmentNoOp".to_string()));
         };
