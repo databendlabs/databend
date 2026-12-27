@@ -159,7 +159,7 @@ pub struct QueryContextShared {
     pub(super) catalog_manager: Arc<CatalogManager>,
     pub(super) data_operator: DataOperator,
     executor: Arc<RwLock<Weak<QueryPipelineExecutor>>>,
-    /// Round-scoped retryable abort (e.g. `RECLUSTER_RANGE_BUCKET_OVERFLOW`)
+    /// Round-scoped retryable abort (e.g. `RECLUSTER_LINEAGE_FALLBACK`)
     /// delivered before `set_executor` attaches; never poisons `aborting`.
     pending_round_error: Arc<Mutex<Option<ErrorCode>>>,
     /// Monotonic generation for isolating distributed exchange rounds under one query.

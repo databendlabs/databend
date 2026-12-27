@@ -30,9 +30,9 @@ use databend_common_meta_app::schema::HiveCatalogOption;
 use databend_common_meta_app::schema::TableId;
 use databend_common_meta_app::tenant::Tenant;
 use databend_meta_client::kvapi::StructKey;
-use databend_meta_client::types::KVMeta;
 use databend_meta_client::types::SeqV;
 use databend_meta_client::types::TxnCondition;
+use state_machine_api::KVMeta;
 
 use super::KvApiOrUserError;
 use super::MetaTxn;

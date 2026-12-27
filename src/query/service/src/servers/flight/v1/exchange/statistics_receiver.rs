@@ -21,14 +21,14 @@ use databend_common_base::JoinHandle;
 use databend_common_base::runtime::Runtime;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_storages_fuse::operations::RECLUSTER_LINEAGE_FALLBACK;
+use databend_common_storages_fuse::operations::RECLUSTER_RANGE_BUCKET_OVERFLOW;
 use databend_storages_common_index::INVERTED_INDEX_MERGE_SCHEMA_MISMATCH;
 use futures_util::future::Either;
 use futures_util::future::select;
 use tokio::sync::broadcast::Sender;
 use tokio::sync::broadcast::channel;
 
-use crate::physical_plans::RECLUSTER_RANGE_BUCKET_OVERFLOW;
-use crate::pipelines::processors::recluster_lineage::RECLUSTER_LINEAGE_FALLBACK;
 use crate::servers::flight::FlightExchange;
 use crate::servers::flight::v1::packets::DataPacket;
 use crate::servers::flight::v1::packets::ProgressInfo;
@@ -163,8 +163,8 @@ impl StatisticsReceiver {
         round_overflowed: &AtomicBool,
         shutdown_tx: &Sender<bool>,
     ) {
-        if cause.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
-            || cause.message().contains(RECLUSTER_LINEAGE_FALLBACK)
+        if cause.message().contains(RECLUSTER_LINEAGE_FALLBACK)
+            || cause.message().contains(RECLUSTER_RANGE_BUCKET_OVERFLOW)
             || cause
                 .message()
                 .contains(INVERTED_INDEX_MERGE_SCHEMA_MISMATCH)

@@ -20,7 +20,6 @@ use databend_common_catalog::plan::CacheAffinity;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
-use databend_common_catalog::plan::ReclusterTask;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
@@ -29,6 +28,7 @@ use databend_common_expression::ColumnBuilder;
 use databend_common_expression::DataBlock;
 use databend_common_settings::ReplaceIntoShuffleStrategy;
 use databend_common_storages_fuse::FuseBlockPartInfo;
+use databend_common_storages_fuse::operations::NodeTaskPlan;
 use databend_common_storages_fuse::operations::NodeTightBlocks;
 use databend_storages_common_table_meta::meta::BlockSlotDescription;
 use databend_storages_common_table_meta::meta::Location;
@@ -449,20 +449,16 @@ impl PlanFragment {
         fragment_actions: &mut QueryFragmentActions,
     ) -> Result<()> {
         struct TasksCollector {
-            tasks: Vec<ReclusterTask>,
-            batches: Option<Vec<Vec<usize>>>,
+            tasks: Vec<NodeTaskPlan>,
         }
 
         impl TasksCollector {
             pub fn create() -> Box<dyn PhysicalPlanVisitor> {
-                Box::new(TasksCollector {
-                    tasks: Vec::new(),
-                    batches: None,
-                })
+                Box::new(TasksCollector { tasks: Vec::new() })
             }
 
-            pub fn take(&mut self) -> (Vec<ReclusterTask>, Option<Vec<Vec<usize>>>) {
-                (std::mem::take(&mut self.tasks), self.batches.take())
+            pub fn take(&mut self) -> Vec<NodeTaskPlan> {
+                std::mem::take(&mut self.tasks)
             }
         }
 
@@ -478,7 +474,6 @@ impl PlanFragment {
                     }
 
                     self.tasks = recluster.tasks.clone();
-                    self.batches = recluster.task_batches.clone();
                 }
 
                 Ok(())
@@ -488,59 +483,23 @@ impl PlanFragment {
         let mut visitor = TasksCollector::create();
         self.plan.visit(&mut visitor)?;
 
-        let (tasks, batches) = visitor
+        let tasks = visitor
             .as_any()
             .downcast_mut::<TasksCollector>()
             .map(|visitor| visitor.take())
             .unwrap_or_default();
 
-        let mut executors = Fragmenter::get_executors(ctx.clone());
-        let batched = batches.is_some();
-        let task_reshuffle = if let Some(batches) = batches {
-            if batches.len() > executors.len() {
-                return Err(ErrorCode::Internal(
-                    "Recluster placement exceeds available executors",
-                ));
-            }
-            // Preserve the planning-time placement witness. Round-robin task
-            // redistribution could combine full batches and exceed a node's budget.
-            executors.sort();
-            // Prefer the coordinator without pinning small plans from every
-            // coordinator to the same executor prefix. Only rotate whole batches.
-            let local_executor = Fragmenter::get_local_executor(ctx);
-            if let Some(index) = executors.iter().position(|id| id == &local_executor) {
-                executors.rotate_left(index);
-            }
-            let mut placement = executors
-                .iter()
-                .map(|id| (id.clone(), Vec::new()))
-                .collect::<HashMap<_, _>>();
-            let mut seen = vec![false; tasks.len()];
-            for (executor, batch) in executors.into_iter().zip(batches) {
-                let assigned = placement.get_mut(&executor).unwrap();
-                for task_idx in batch {
-                    if task_idx >= tasks.len() || std::mem::replace(&mut seen[task_idx], true) {
-                        return Err(ErrorCode::Internal("Invalid recluster task placement"));
-                    }
-                    assigned.push(tasks[task_idx].clone());
-                }
-            }
-            if seen.iter().any(|seen| !seen) {
-                return Err(ErrorCode::Internal("Recluster placement omitted a task"));
-            }
-            placement
-        } else {
-            if tasks.len() > executors.len() {
-                return Err(ErrorCode::Internal(format!(
-                    "Cannot recluster {} tasks to {} executors",
-                    tasks.len(),
-                    executors.len()
-                )));
-            }
-            Self::reshuffle(executors, tasks)?
-        };
-        for (executor, tasks) in task_reshuffle.into_iter() {
-            let mut handle = ReclusterDeriveHandle::create(tasks, batched);
+        let executors = Fragmenter::get_executors(ctx);
+        if tasks.len() > executors.len() {
+            return Err(ErrorCode::Internal(format!(
+                "Cannot recluster {} tasks to {} executors",
+                tasks.len(),
+                executors.len()
+            )));
+        }
+        let partition_reshuffle = Self::reshuffle(executors, tasks)?;
+        for (executor, tasks) in partition_reshuffle {
+            let mut handle = ReclusterDeriveHandle::create(tasks);
             let plan = self.plan.derive_with(&mut handle);
             fragment_actions.add_action(QueryFragmentAction::create(executor, plan));
         }
@@ -551,7 +510,7 @@ impl PlanFragment {
     fn reshuffle<T: Clone>(
         executors: Vec<String>,
         partitions: Vec<T>,
-    ) -> Result<HashMap<String, Vec<T>>> {
+    ) -> Result<Vec<(String, Vec<T>)>> {
         let num_parts = partitions.len();
         let num_executors = executors.len();
         let mut executors_sorted = executors;
@@ -572,7 +531,7 @@ impl PlanFragment {
         // ------------------------------------------------------
         // num_executors - remain |   parts_per_executor
         //     remain             |   parts_per_executor + 1
-        let mut executor_part = HashMap::default();
+        let mut executor_part = Vec::with_capacity(num_executors);
         for (idx, executor) in executors_sorted.into_iter().enumerate() {
             let begin = num_parts * idx / num_executors;
             let end = num_parts * (idx + 1) / num_executors;
@@ -582,7 +541,7 @@ impl PlanFragment {
             } else {
                 partitions[begin..end].to_vec()
             };
-            executor_part.insert(executor, parts);
+            executor_part.push((executor, parts));
         }
 
         Ok(executor_part)
@@ -782,13 +741,12 @@ impl DeriveHandle for ReadSourceDeriveHandle {
 }
 
 struct ReclusterDeriveHandle {
-    tasks: Vec<ReclusterTask>,
-    batched: bool,
+    tasks: Vec<NodeTaskPlan>,
 }
 
 impl ReclusterDeriveHandle {
-    pub fn create(tasks: Vec<ReclusterTask>, batched: bool) -> Box<dyn DeriveHandle> {
-        Box::new(ReclusterDeriveHandle { tasks, batched })
+    pub fn create(tasks: Vec<NodeTaskPlan>) -> Box<dyn DeriveHandle> {
+        Box::new(ReclusterDeriveHandle { tasks })
     }
 }
 
@@ -808,12 +766,7 @@ impl DeriveHandle for ReclusterDeriveHandle {
 
         Ok(PhysicalPlan::new(Recluster {
             tasks: self.tasks.clone(),
-            task_batches: self.batched.then(|| vec![(0..self.tasks.len()).collect()]),
-            meta: recluster.meta.clone(),
-            table_info: recluster.table_info.clone(),
-            table_meta_timestamps: recluster.table_meta_timestamps,
-            ttl: recluster.ttl.clone(),
-            disable_lineage: recluster.disable_lineage,
+            ..recluster.clone()
         }))
     }
 }

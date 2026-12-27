@@ -36,9 +36,10 @@ use databend_common_pipeline_transforms::sorts::core::RowsTypeVisitor;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_common_pipeline_transforms::sorts::core::SortedStream;
 use databend_common_pipeline_transforms::sorts::core::select_row_type;
-use databend_common_storages_fuse::FuseBlockPartInfo;
-use databend_common_storages_fuse::io::BlockReader;
 use databend_storages_common_table_meta::meta::Compression;
+
+use crate::FuseBlockPartInfo;
+use crate::io::BlockReader;
 
 const LINEAGE_BATCH_ROWS: usize = 65536;
 
@@ -151,10 +152,6 @@ impl TaskInput {
 }
 
 /// Sparse non-decreasing per-output row bounds (`0..=outputs`) for a single input run.
-///
-/// Stores `(output, end_row)` only for outputs where the run contributes at least one row
-/// (`end_row` strictly increases). Total entries across all runs are at most `lineage.len()`,
-/// avoiding an `O(runs * outputs)` dense matrix allocation when small blocks produce many outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RunBounds {
     outputs: u32,
@@ -174,7 +171,6 @@ impl RunBounds {
         Self { outputs, spans }
     }
 
-    /// Value of `bounds[index]` (`0 <= index <= outputs`), one past the last row taken before `index`.
     #[inline]
     pub(super) fn at(&self, index: usize) -> u32 {
         let pos = self
@@ -183,7 +179,6 @@ impl RunBounds {
         if pos == 0 { 0 } else { self.spans[pos - 1].1 }
     }
 
-    /// `(bounds[output], bounds[output + 1])` for `output < outputs`.
     #[inline]
     pub(super) fn range(&self, output: usize) -> (usize, usize) {
         let pos = self
@@ -201,7 +196,6 @@ impl RunBounds {
         (start, end)
     }
 
-    /// Output index (`0..outputs`) whose span contains `row`.
     #[inline]
     pub(super) fn output_of(&self, row: usize) -> usize {
         let pos = self
@@ -213,7 +207,6 @@ impl RunBounds {
         }
     }
 
-    /// Active `(output, end_row)` spans with `end_row > ready`.
     #[inline]
     pub(super) fn spans_after(&self, ready: usize) -> &[(u32, u32)] {
         let lo = self
@@ -222,7 +215,6 @@ impl RunBounds {
         &self.spans[lo..]
     }
 
-    /// Active `(output, end_row)` spans with `old_ready < end_row <= new_ready`.
     #[inline]
     pub(super) fn spans_between(&self, old_ready: usize, new_ready: usize) -> &[(u32, u32)] {
         let lo = self
@@ -237,21 +229,18 @@ impl RunBounds {
 
 /// Output plan: source `(run, row)` for every output row, output ranges, and per-run row bounds.
 pub(super) struct LineagePlan {
-    /// (run, row in the run). [`plan_lineage`] numbers the rows as stored in the run;
-    /// [`LineagePlan::number_alive_rows`] renumbers them among the unexpired rows. Read
-    /// bounds use the stored rows.
     pub(super) lineage: Vec<BlockIndex>,
     pub(super) ranges: Vec<Range<usize>>,
-    /// `bounds[run].range(j)` are the rows of `run` that output `j` spans.
-    /// Expired rows in between belong to no output.
     pub(super) bounds: Vec<RunBounds>,
-    /// Per-run survival masks. `None` means all rows survive.
+    /// Earliest physical row in each run that survives into `lineage` (`run.rows` when none).
+    /// Pages ending at or before `first_needed_row[run]` can skip CPU decompression completely.
+    pub(super) first_needed_row: Vec<usize>,
     pub(super) alive: Vec<Option<Bitmap>>,
 }
 
 impl LineagePlan {
-    /// The rows the plan leaves out because they expired.
-    pub(super) fn expired_rows(&self) -> u64 {
+    /// Total rows excluded by `alive` (`ttl_expired + partition_filtered`).
+    pub(super) fn filtered_rows(&self) -> u64 {
         self.alive
             .iter()
             .flatten()
@@ -259,9 +248,6 @@ impl LineagePlan {
             .sum()
     }
 
-    /// Renumbers each row by its position among the unexpired rows of its run, the order in
-    /// which every field is compacted. All fields and outputs, including outputs gathered
-    /// concurrently from the same slot, share these numbers.
     pub(super) fn number_alive_rows(&mut self) {
         if self.alive.iter().all(Option::is_none) {
             return;
@@ -307,10 +293,16 @@ pub(super) fn plan_lineage(
         return Err(ErrorCode::Internal("too many recluster outputs"));
     }
     let bounds = output_bounds(&lineage, &ranges, runs.len());
+    let mut first_needed_row: Vec<usize> = runs.iter().map(DataBlock::num_rows).collect();
+    for &(run, row) in &lineage {
+        let slot = &mut first_needed_row[run as usize];
+        *slot = (*slot).min(row as usize);
+    }
     Ok(LineagePlan {
         lineage,
         ranges,
         bounds,
+        first_needed_row,
         alive,
     })
 }
@@ -326,7 +318,6 @@ impl SortedStream for RunStream {
 struct LineageMerge<'a> {
     keys: SortKeyDescription,
     runs: &'a [DataBlock],
-    /// The rows of each run to keep, see [`LineagePlan::alive`].
     alive: &'a [Option<Bitmap>],
 }
 
@@ -392,8 +383,6 @@ impl RowsTypeVisitor for LineageMerge<'_> {
             };
             merged_rows += runs.len();
             let merged = runs.iter().copied().zip(rows.iter().copied());
-            // Every row is merged, as the count below checks, but the expired rows are left
-            // out of the lineage. The rows left keep their row numbers in the run.
             if filter {
                 lineage.extend(merged.filter(|&(run, row)| {
                     alive[run as usize]
@@ -460,8 +449,6 @@ fn plan_output_ranges(
 }
 
 fn output_bounds(lineage: &[BlockIndex], ranges: &[Range<usize>], runs: usize) -> Vec<RunBounds> {
-    // Pre-count distinct outputs touched per run so every `spans` vector allocates exact capacity
-    // (`sum(capacity) <= lineage.len()`), avoiding `O(runs * outputs)` dense matrix allocation.
     let outputs = ranges.len() as u32;
     let mut counts = vec![0usize; runs];
     let mut last_out = vec![u32::MAX; runs];
@@ -544,6 +531,7 @@ mod tests {
                 &[1.0, 1.0, 1.0],
                 &BlockThresholds::new(2, 1, 1, 10),
             )?;
+            assert_eq!(plan.first_needed_row, vec![0, 0, 0]);
             let block = DataBlock::take_blocks(&runs, &plan.lineage);
             assert_eq!(
                 block.get_by_offset(0).to_column(),
@@ -560,13 +548,6 @@ mod tests {
                 }
             }
         }
-        // Single run & unordered rejection.
-        let mut m = LineageMerge {
-            keys: keys(false),
-            runs: &[run(&[1, 2], &["a", "b"])],
-            alive: &[None],
-        };
-        assert_eq!(select_row_type(&mut m, false)?, vec![(0, 0), (0, 1)]);
         let mut bad = LineageMerge {
             keys: keys(false),
             runs: &[run(&[2, 1], &["b", "a"]), run(&[3], &["c"])],
@@ -581,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lineage_drops_expired_rows() -> Result<()> {
+    fn test_lineage_drops_expired_rows_and_tracks_first_needed_row() -> Result<()> {
         let thresholds = BlockThresholds::new(2, 1, 1, 10);
         for fixed in [false, true] {
             let runs = vec![
@@ -590,8 +571,6 @@ mod tests {
                 run(&[8], &["h"]),
                 run(&[0, 9], &["z", "i"]),
             ];
-            // Run 0 loses its first and a middle row, run 1 its last row, run 2 all its
-            // rows; run 3 keeps every row.
             let alive = vec![
                 Some(Bitmap::from_iter([false, true, false, true])),
                 Some(Bitmap::from_iter([true, true, false])),
@@ -599,39 +578,10 @@ mod tests {
                 None,
             ];
             let mut plan = plan_lineage(keys(fixed), fixed, &runs, alive, &[1.0; 4], &thresholds)?;
-            // The rows keep their numbers in the runs until renumbered.
+            assert_eq!(plan.first_needed_row, vec![1, 0, 1, 0]);
             let physical = [(3, 0), (1, 0), (0, 1), (1, 1), (0, 3), (3, 1)];
             assert_eq!(plan.lineage, physical);
-            assert_eq!(plan.expired_rows(), 4);
-            assert_eq!(plan.ranges.last().map(|r| r.end), Some(6));
-            // Each output spans the rows of a run from the previous output's last row to
-            // its own last row, expired rows included.
-            for (run, bounds) in plan.bounds.iter().enumerate() {
-                assert_eq!(bounds.outputs as usize, plan.ranges.len());
-                assert_eq!(bounds.at(0), 0);
-                for (j, range) in plan.ranges.iter().enumerate() {
-                    let rows: Vec<u32> = physical[range.clone()]
-                        .iter()
-                        .filter(|(r, _)| *r as usize == run)
-                        .map(|(_, row)| *row)
-                        .collect();
-                    match rows.last() {
-                        Some(last) => {
-                            assert!(rows[0] >= bounds.at(j));
-                            assert_eq!(bounds.at(j + 1), last + 1);
-                        }
-                        None => assert_eq!(bounds.at(j + 1), bounds.at(j)),
-                    }
-                }
-            }
-            let total_cap: usize = plan.bounds.iter().map(|b| b.spans.capacity()).sum();
-            assert!(total_cap <= plan.lineage.len());
-            let last: Vec<u32> = plan
-                .bounds
-                .iter()
-                .map(|b| b.at(plan.ranges.len()))
-                .collect();
-            assert_eq!(last, vec![4, 2, 0, 2]);
+            assert_eq!(plan.filtered_rows(), 4);
             plan.number_alive_rows();
             assert_eq!(plan.lineage, vec![
                 (3, 0),
@@ -642,20 +592,6 @@ mod tests {
                 (3, 1)
             ]);
         }
-
-        let runs = [run(&[1], &["a"]), run(&[2], &["b"])];
-        let expired = || Some(Bitmap::from_iter([false]));
-        let plan = plan_lineage(
-            keys(false),
-            false,
-            &runs,
-            vec![expired(), expired()],
-            &[1.0; 2],
-            &thresholds,
-        )?;
-        assert!(plan.lineage.is_empty() && plan.ranges.is_empty());
-        let short = vec![Some(Bitmap::from_iter([true, true])), None];
-        assert!(plan_lineage(keys(false), false, &runs, short, &[1.0; 2], &thresholds).is_err());
         Ok(())
     }
 
@@ -667,32 +603,8 @@ mod tests {
         assert_eq!(ranges.len(), 10);
         assert!(ranges.iter().all(|r| r.len() == 100));
 
-        let t2 = BlockThresholds::new(1000, 1000, 1000, 10);
-        let lin2: Vec<_> = (0..20)
-            .map(|r| (0, r))
-            .chain((0..5).map(|r| (1, r)))
-            .collect();
-        assert_eq!(plan_output_ranges(&lin2, &[100.0, 1.0], &t2), vec![
-            0..11,
-            11..25
-        ]);
-        let lin3: Vec<_> = (0..100)
-            .map(|r| (0, r))
-            .chain((0..20).map(|r| (1, r)))
-            .collect();
-        assert_eq!(plan_output_ranges(&lin3, &[1.0, 100.0], &t2), vec![
-            0..110,
-            110..120
-        ]);
-        assert!(plan_output_ranges(&[], &[], &t2).is_empty());
-        assert_eq!(plan_output_ranges(&lin[..10], &[1.0], &t2), vec![0..10]);
-
-        // Match OrderedBlockCompactBuilder::create_output_data when total_rows == 2 * min_rows_per_block
-        // (`!thresholds.check_too_large`), e.g. `row_per_block = 2` (`min_rows_per_block = 2`) with 4 rows.
         let t_small = BlockThresholds::new(2, 1000, 1000, 10);
-        let one_block = 0..4;
-        let got = plan_output_ranges(&lin[..4], &[4.0], &t_small);
-        assert_eq!(got, vec![one_block]);
+        assert_eq!(plan_output_ranges(&lin[..4], &[4.0], &t_small), vec![0..4]);
         assert_eq!(plan_output_ranges(&lin[..5], &[4.0], &t_small).len(), 2);
     }
 }

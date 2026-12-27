@@ -13,7 +13,7 @@ All test cases are defined in `test_cases.yaml`. Each entry specifies:
 |------------|--------------------------------------------------------------------|
 | `writer`   | Query version that writes data (`"current"` = latest build)       |
 | `reader`   | Query version that reads data (`"current"` = latest build)        |
-| `meta`     | Meta-service versions to run in order (upgrades on-disk meta data) |
+| `meta`     | Pinned Meta bundle versions to run in order (upgrades on-disk data) |
 | `suite`    | sqllogictest sub-directory under `compat-logictest/`               |
 
 To add a test case, append an entry to `test_cases.yaml`.
@@ -98,15 +98,18 @@ Dry run (print cases without executing):
 python3 tests/compat_fuse/test_compat_fuse.py --run-all --dry-run
 ```
 
-Run a single case (local debugging):
+Run a single case with a pinned Meta upgrade chain (local debugging):
 
 ```shell
 python3 tests/compat_fuse/test_compat_fuse.py \
     --writer-version 1.2.46 \
     --reader-version current \
-    --meta-versions 1.2.527 1.2.677 1.2.833 \
+    --meta-versions 1.2.527 1.2.677 1.2.890 \
     --logictest-path base
 ```
+
+This is the chain used by the `base` case in CI. `1.2.890` is the first
+bundle whose Meta meets the current Query's protocol floor.
 
 ## Prerequisites
 

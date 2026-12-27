@@ -8,9 +8,6 @@ statement ok
 set enable_experimental_virtual_column=1
 
 statement ok
-set enable_recluster_multiway_merge=1
-
-statement ok
 set enable_recluster_inverted_index_merge=1
 
 statement ok
@@ -73,9 +70,6 @@ unset force_sort_data_spill
 
 statement ok
 unset recluster_timeout_secs
-
-statement ok
-unset enable_recluster_multiway_merge
 
 statement ok
 unset enable_recluster_inverted_index_merge

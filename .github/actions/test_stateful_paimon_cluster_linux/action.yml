@@ -7,7 +7,7 @@ runs:
 
     - uses: actions/setup-java@v5
       with:
-        distribution: "temurin"
+        distribution: "corretto"
         java-version: "17"
 
     - name: Prefer Java 17 for Spark / Paimon prepare
