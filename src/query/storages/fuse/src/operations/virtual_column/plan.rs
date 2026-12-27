@@ -14,7 +14,6 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
@@ -22,12 +21,10 @@ use std::hash::Hasher;
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
-use databend_common_base::base::GlobalInstance;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::base::WatchNotify;
 use databend_common_base::runtime::CatchUnwindFuture;
@@ -91,7 +88,7 @@ use crate::operations::MutationLogEntry;
 /// Retained in memory (up to `MAX_PRESAMPLED_BYTES`) so local workers build
 /// `_vb_v2` without re-reading S3.
 const LEGACY_LAYOUT_SAMPLE_BLOCKS: usize = 8;
-pub(crate) const MAX_PRESAMPLED_BYTES: usize = 512 * 1024 * 1024;
+const MAX_PRESAMPLED_BYTES: usize = 512 * 1024 * 1024;
 /// Sample bytes all planning tasks may hold at once; see `SampleBudget`.
 const MAX_SAMPLE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
@@ -147,12 +144,7 @@ pub struct PlannedVirtualColumnRefresh {
     /// Metadata-only `ReplacedBlock` entries stamping `S1` (`DraftVirtualBlockMeta::empty_paths`)
     /// on blocks already proven pathless during planning, committed directly on the coordinator.
     pub empty_path_mutations: Vec<MutationLogEntry>,
-    /// Per-segment count of sampled pathless blocks bypassed within mixed (`layout.is_some()`)
-    /// segments, preserving legacy selected-block accounting on committed segments.
     pub bypassed_blocks_by_segment: HashMap<usize, u64>,
-    /// SQL-visible count of refreshed blocks (excludes whole-segment pathless blocks
-    /// so `LIMIT` and `REFRESH` return counts stay unchanged).
-    pub refreshed_blocks: u64,
 }
 
 pub fn virtual_column_source_fields(table_schema: &TableSchemaRef) -> (TableSchemaRef, Vec<usize>) {
@@ -304,14 +296,14 @@ fn sample_workers_per_segment(max_threads: usize, window: usize) -> usize {
 
 /// Decoded sample blocks kept so the local workers do not read them from S3 again.
 /// All segment planning tasks share one byte budget.
-pub(crate) struct PresampleCache {
-    pub(crate) blocks: HashMap<String, DataBlock>,
+struct PresampleCache {
+    blocks: HashMap<String, DataBlock>,
     bytes: usize,
     max_bytes: usize,
 }
 
 impl PresampleCache {
-    pub(crate) fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize) -> Self {
         Self {
             blocks: HashMap::new(),
             bytes: 0,
@@ -338,7 +330,7 @@ impl PresampleCache {
 /// all of it and proceeds alone. Permits are granted in request order, and each
 /// task requests its samples in the order it consumes them, so holders always
 /// make progress.
-pub(crate) struct SampleBudget {
+struct SampleBudget {
     permits: Semaphore,
     max_mib: usize,
 }
@@ -353,7 +345,7 @@ impl SampleBudget {
     }
 
     /// At most `MAX_SAMPLE_BYTES`, and a quarter of the query's memory limit.
-    pub(crate) fn for_query(max_query_memory_usage: u64) -> Self {
+    fn for_query(max_query_memory_usage: u64) -> Self {
         let limit = match max_query_memory_usage as usize {
             0 => MAX_SAMPLE_BYTES,
             limit => MAX_SAMPLE_BYTES.min(limit / 4),
@@ -612,6 +604,9 @@ impl<T> OrderedTasks<T> {
         abort: &WatchNotify,
         aborted: impl FnOnce() -> ErrorCode,
     ) -> Result<Option<T>> {
+        if abort.has_notified() {
+            return Err(aborted());
+        }
         let notified = pin!(abort.notified());
         match futures::future::select(notified, pin!(self.next())).await {
             Either::Left(((), _)) => Err(aborted()),
@@ -631,10 +626,7 @@ impl<T> Drop for OrderedTasks<T> {
 /// Turns a panic in `fut` into an error, on the thread that panicked, so a memory
 /// limit panic stays `MemoryExceedsLimit` as it is when planning runs on the query
 /// task itself.
-pub(crate) async fn catch_unwind<T>(
-    fut: impl Future<Output = Result<T>>,
-    context: &'static str,
-) -> Result<T> {
+async fn catch_unwind<T>(fut: impl Future<Output = Result<T>>, context: &'static str) -> Result<T> {
     match CatchUnwindFuture::create(fut).await {
         Ok(res) => res,
         Err(cause) => Err(cause.with_context(context)),
@@ -670,46 +662,24 @@ fn create_planning_runtime(workers: usize, name: &str) -> Result<Runtime> {
     Runtime::with_worker_threads(workers, Some(name.to_owned()))
 }
 
-#[derive(Default)]
-struct PlanningRuntimeHolder {
-    runtime: OnceLock<Arc<Runtime>>,
-    init_lock: Mutex<()>,
-}
-
-impl PlanningRuntimeHolder {
-    fn get_or_try_init(&self) -> Result<Arc<Runtime>> {
-        if let Some(runtime) = self.runtime.get() {
-            return Ok(runtime.clone());
-        }
-        let _init = self.init_lock.lock();
-        if let Some(runtime) = self.runtime.get() {
-            return Ok(runtime.clone());
-        }
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let runtime = Arc::new(create_planning_runtime(
-            workers,
-            "refresh-virtual-column-plan",
-        )?);
-        Ok(self.runtime.get_or_init(|| runtime).clone())
-    }
-}
-
-pub(crate) fn init_planning_runtime_holder() {
-    GlobalInstance::set(Arc::new(PlanningRuntimeHolder::default()));
-}
-
 /// The runtime planning tasks of all refreshes share. Sampling is CPU bound, so it
 /// runs off the query task; a shared pool keeps concurrent refreshes from each
 /// starting threads, and each refresh still keeps at most its window of tasks in
-/// flight. Scoped to `GlobalInstance` so `SingletonType::Testing` threads never
-/// cross-talk across `TestFixture`s.
-pub(crate) fn planning_runtime() -> Result<Arc<Runtime>> {
-    if let Some(holder) = GlobalInstance::try_get::<Arc<PlanningRuntimeHolder>>() {
-        return holder.get_or_try_init();
+/// flight. Nothing is shut down per refresh, so a killed refresh returns at once
+/// while an aborted decode finishes its current poll in the background.
+fn planning_runtime() -> Result<&'static Runtime> {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
     }
-    static FALLBACK: LazyLock<Arc<PlanningRuntimeHolder>> =
-        LazyLock::new(|| Arc::new(PlanningRuntimeHolder::default()));
-    FALLBACK.get_or_try_init()
+    static INIT: Mutex<()> = Mutex::new(());
+    let _init = INIT.lock();
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let runtime = create_planning_runtime(workers, "refresh-virtual-column-plan")?;
+    Ok(RUNTIME.get_or_init(|| runtime))
 }
 
 /// Segments to plan, in snapshot order. Locations are borrowed, and only copied
@@ -717,37 +687,34 @@ pub(crate) fn planning_runtime() -> Result<Arc<Runtime>> {
 fn candidate_segments<'a>(
     segments: &'a [Location],
     seg_filter: Option<&'a str>,
-    skip_segments: Option<&'a HashSet<Location>>,
-    baseline_segments: Option<&'a HashSet<Location>>,
 ) -> impl Iterator<Item = (usize, &'a Location)> + 'a {
-    segments.iter().enumerate().filter(move |(_, loc)| {
-        seg_filter.is_none_or(|target| loc.0 == target)
-            && skip_segments.is_none_or(|skip| !skip.contains(*loc))
-            && baseline_segments.is_none_or(|base| base.contains(*loc))
-    })
+    segments
+        .iter()
+        .enumerate()
+        .filter(move |(_, (loc, _))| seg_filter.is_none_or(|target| loc == target))
 }
 
 /// State shared by the segment planning tasks.
 pub(crate) struct SegmentPlanner {
-    pub(crate) operator: Operator,
-    pub(crate) table_schema: TableSchemaRef,
-    pub(crate) file_owner: Arc<TableFileOwner>,
-    pub(crate) cache_policy: CachePolicy,
-    pub(crate) source_schema: TableSchemaRef,
-    pub(crate) layout_policy: VirtualColumnLayoutPolicy,
+    operator: Operator,
+    table_schema: TableSchemaRef,
+    file_owner: Arc<TableFileOwner>,
+    cache_policy: CachePolicy,
+    source_schema: TableSchemaRef,
+    layout_policy: VirtualColumnLayoutPolicy,
     /// Created when a segment is first sampled: it binds every column's default,
     /// which a refresh that samples nothing must not depend on.
-    pub(crate) reader: Mutex<Option<Arc<BlockReader>>>,
-    pub(crate) ctx: Arc<dyn TableContext>,
-    pub(crate) reader_schema: TableSchemaRef,
-    pub(crate) field_indices: Vec<usize>,
-    pub(crate) read_settings: ReadSettings,
-    pub(crate) storage_format: FuseStorageFormat,
+    reader: Mutex<Option<Arc<BlockReader>>>,
+    ctx: Arc<dyn TableContext>,
+    reader_schema: TableSchemaRef,
+    field_indices: Vec<usize>,
+    read_settings: ReadSettings,
+    storage_format: FuseStorageFormat,
     /// Column ids of the VARIANT sources, to estimate a sample's bytes.
-    pub(crate) source_column_ids: Vec<ColumnId>,
-    pub(crate) overwrite: bool,
-    pub(crate) sample_budget: SampleBudget,
-    pub(crate) presample: Mutex<PresampleCache>,
+    source_column_ids: Vec<ColumnId>,
+    overwrite: bool,
+    sample_budget: SampleBudget,
+    presample: Mutex<PresampleCache>,
 }
 
 /// A segment's metadata, read ahead of the decision about it. It stays compact
@@ -757,7 +724,99 @@ struct LoadedSegment {
     info: Arc<CompactSegmentInfo>,
 }
 
+pub(crate) type VcLayoutJob = (
+    usize,
+    Option<VirtualSegmentSchema>,
+    Arc<Vec<Arc<BlockMeta>>>,
+    Option<Vec<Arc<BlockMeta>>>,
+    bool,
+);
+
 impl SegmentPlanner {
+    pub(crate) fn try_create(
+        ctx: Arc<dyn TableContext>,
+        fuse_table: &FuseTable,
+        cache_policy: CachePolicy,
+        source_schema: TableSchemaRef,
+        field_indices: Vec<usize>,
+        overwrite: bool,
+    ) -> Result<Arc<Self>> {
+        let source_column_ids = source_schema.fields().iter().map(|f| f.column_id).collect();
+        Ok(Arc::new(Self {
+            operator: fuse_table.get_operator(),
+            table_schema: fuse_table.schema(),
+            file_owner: fuse_table.file_owner(),
+            cache_policy,
+            source_schema,
+            layout_policy: fuse_table.virtual_column_layout_policy(),
+            reader: Mutex::new(None),
+            read_settings: ReadSettings::from_ctx(&ctx)?,
+            sample_budget: SampleBudget::for_query(
+                ctx.get_settings().get_max_query_memory_usage()?,
+            ),
+            ctx,
+            reader_schema: fuse_table.schema_with_stream(),
+            field_indices,
+            storage_format: fuse_table.get_write_settings().storage_format,
+            source_column_ids,
+            overwrite,
+            presample: Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES)),
+        }))
+    }
+
+    pub(crate) fn take_presampled(&self) -> HashMap<String, DataBlock> {
+        std::mem::take(&mut self.presample.lock().blocks)
+    }
+
+    pub(crate) async fn plan_batch(
+        self: &Arc<Self>,
+        jobs: Vec<VcLayoutJob>,
+        max_threads: usize,
+    ) -> Result<HashMap<usize, (Option<VirtualColumnLayout>, HashMap<String, ProgressValues>)>>
+    {
+        if jobs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let aborted = || abort_error(self.ctx.check_aborting());
+        let abort_notify = self.ctx.get_abort_notify();
+        if self.ctx.check_aborting().is_err() || abort_notify.has_notified() {
+            return Err(aborted());
+        }
+        let runtime = planning_runtime()?;
+        let seg_conc = jobs.len().clamp(1, max_threads.clamp(2, 16));
+        let workers = (max_threads / seg_conc).max(1);
+        let (mut tasks, mut pending, mut out) =
+            (OrderedTasks::default(), jobs.into_iter(), HashMap::new());
+        loop {
+            while tasks.len() < seg_conc
+                && let Some((seg_idx, vschema, all_bms, pool, ov)) = pending.next()
+            {
+                let p = self.clone();
+                let fut = async move {
+                    let r = p
+                        .build_layout(
+                            seg_idx,
+                            vschema.as_ref(),
+                            &all_bms,
+                            pool.as_deref(),
+                            workers,
+                            ov,
+                        )
+                        .await?;
+                    Ok((seg_idx, r))
+                };
+                tasks
+                    .push(runtime.spawn(catch_unwind(fut, "unified refresh vc planning panicked")));
+            }
+            let Some((seg_idx, res)) = tasks.next_unless_aborted(&abort_notify, aborted).await?
+            else {
+                break;
+            };
+            out.insert(seg_idx, res);
+        }
+        Ok(out)
+    }
+
     async fn read_segment(
         self: Arc<Self>,
         segment_idx: usize,
@@ -875,8 +934,6 @@ pub async fn plan_refresh_virtual_column(
     limit: Option<u64>,
     overwrite: bool,
     selection: Option<RefreshSelection>,
-    skip_segments: Option<&HashSet<Location>>,
-    baseline_segments: Option<&HashSet<Location>>,
 ) -> Result<Option<PlannedVirtualColumnRefresh>> {
     if !fuse_table.enable_virtual_column() {
         return Err(ErrorCode::VirtualColumnError(
@@ -909,26 +966,11 @@ pub async fn plan_refresh_virtual_column(
         None => (None, None),
     };
 
-    if let Some(target) = seg_filter.as_deref()
-        && !snapshot.segments.iter().any(|(loc, _)| loc == target)
-    {
-        if let Some(sel) = selection.as_ref() {
-            return Err(unmatched_selection_error(sel));
-        }
-        return Ok(None);
-    }
-
-    let num_candidates = candidate_segments(
-        &snapshot.segments,
-        seg_filter.as_deref(),
-        skip_segments,
-        baseline_segments,
-    )
-    .count();
+    let num_candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref()).count();
     if num_candidates == 0 {
         return match selection.as_ref() {
-            Some(sel @ RefreshSelection::BlockLocation(_)) => Err(unmatched_selection_error(sel)),
-            _ => Ok(None),
+            Some(sel) => Err(unmatched_selection_error(sel)),
+            None => Ok(None),
         };
     }
 
@@ -942,25 +984,14 @@ pub async fn plan_refresh_virtual_column(
     );
     let meta_window =
         metadata_window(user_limit, block_filter.is_some(), max_threads).min(num_candidates);
-    let source_column_ids = source_schema.fields().iter().map(|f| f.column_id).collect();
-    let planner = Arc::new(SegmentPlanner {
-        operator: fuse_table.get_operator(),
-        table_schema: table_schema.clone(),
-        file_owner: fuse_table.file_owner(),
-        cache_policy: policy,
+    let planner = SegmentPlanner::try_create(
+        ctx.clone(),
+        fuse_table,
+        policy,
         source_schema,
-        layout_policy,
-        reader: Mutex::new(None),
-        ctx: ctx.clone(),
-        reader_schema: fuse_table.schema_with_stream(),
         field_indices,
-        read_settings: ReadSettings::from_ctx(&ctx)?,
-        storage_format: fuse_table.get_write_settings().storage_format,
-        source_column_ids,
         overwrite,
-        sample_budget: SampleBudget::for_query(ctx.get_settings().get_max_query_memory_usage()?),
-        presample: Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES)),
-    });
+    )?;
     // Sampling decodes VARIANT blocks and is CPU bound, so segments are sampled
     // `window` at a time on their own runtime instead of one by one on this task.
     let runtime = planning_runtime()?;
@@ -975,12 +1006,7 @@ pub async fn plan_refresh_virtual_column(
     );
     let abort_notify = ctx.get_abort_notify();
     let aborted = || abort_error(ctx.check_aborting());
-    let mut candidates = candidate_segments(
-        &snapshot.segments,
-        seg_filter.as_deref(),
-        skip_segments,
-        baseline_segments,
-    );
+    let mut candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref());
     let mut deciding = true;
     loop {
         if ctx.check_aborting().is_err() || abort_notify.has_notified() {
@@ -1042,7 +1068,6 @@ pub async fn plan_refresh_virtual_column(
 
     let RefreshPlanCollector {
         matched_selection,
-        selected_blocks,
         part_infos,
         segment_layouts,
         empty_path_mutations,
@@ -1076,7 +1101,6 @@ pub async fn plan_refresh_virtual_column(
         presampled_blocks: Arc::new(Mutex::new(presampled_blocks)),
         empty_path_mutations,
         bypassed_blocks_by_segment,
-        refreshed_blocks: selected_blocks as u64,
     }))
 }
 
@@ -2032,35 +2056,22 @@ mod tests {
     #[test]
     fn test_candidate_segments_borrow_locations() {
         let segments: Vec<Location> = (0..1000).map(|i| (format!("1/_sg/{i}.json"), 2)).collect();
-        let first = candidate_segments(&segments, None, None, None)
-            .next()
-            .unwrap();
+        let first = candidate_segments(&segments, None).next().unwrap();
         assert_eq!(first.0, 0);
         assert!(
             std::ptr::eq(first.1, &segments[0]),
             "candidates must not copy locations"
         );
-        assert_eq!(
-            candidate_segments(&segments, None, None, None).count(),
-            1000
-        );
+        assert_eq!(candidate_segments(&segments, None).count(), 1000);
 
-        let only: Vec<_> =
-            candidate_segments(&segments, Some("1/_sg/417.json"), None, None).collect();
+        let only: Vec<_> = candidate_segments(&segments, Some("1/_sg/417.json")).collect();
         assert_eq!(only.len(), 1);
         assert_eq!(only[0].0, 417);
         assert!(std::ptr::eq(only[0].1, &segments[417]));
         assert_eq!(
-            candidate_segments(&segments, Some("1/_sg/missing.json"), None, None).count(),
+            candidate_segments(&segments, Some("1/_sg/missing.json")).count(),
             0
         );
-
-        let skip = HashSet::from([segments[0].clone()]);
-        let base = HashSet::from([segments[0].clone(), segments[5].clone()]);
-        let filtered: Vec<_> =
-            candidate_segments(&segments, None, Some(&skip), Some(&base)).collect();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].0, 5);
     }
 
     #[test]
@@ -2317,7 +2328,7 @@ mod tests {
         use std::time::Duration;
 
         // All refreshes share one planning pool; nothing is started per refresh.
-        assert!(Arc::ptr_eq(&planning_runtime()?, &planning_runtime()?));
+        assert!(std::ptr::eq(planning_runtime()?, planning_runtime()?));
 
         let runtime = planning_runtime()?;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();

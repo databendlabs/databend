@@ -1943,64 +1943,41 @@ pub fn statement_body(i: Input) -> IResult<Statement> {
         },
     );
 
+    let mk_refresh = |target, sel: Option<(_, Expr)>, lim: Option<(_, u64)>| {
+        Statement::Refresh(RefreshStmt {
+            target,
+            selection: sel.map(|(_, s)| Box::new(s)),
+            limit: lim.map(|(_, l)| l),
+        })
+    };
+    let mk_obj = |(catalog, database, name), sel, lim| {
+        mk_refresh(
+            RefreshTarget::Object {
+                catalog,
+                database,
+                name,
+            },
+            sel,
+            lim,
+        )
+    };
     let refresh_all = map(
-        rule! {
-            REFRESH ~ ALL ~ ( LIMIT ~ ^#literal_u64 )?
-        },
-        |(_, _, opt_limit)| {
-            Statement::Refresh(RefreshStmt {
-                target: RefreshTarget::All,
-                selection: None,
-                limit: opt_limit.map(|(_, l)| l),
-            })
-        },
+        rule! { REFRESH ~ ALL ~ ( LIMIT ~ ^#literal_u64 )? },
+        |(_, _, lim)| mk_refresh(RefreshTarget::All, None, lim),
     );
-
     let refresh_database = map(
-        rule! {
-            REFRESH ~ DATABASE ~ #dot_separated_idents_1_to_2 ~ ( LIMIT ~ ^#literal_u64 )?
-        },
-        |(_, _, (catalog, database), opt_limit)| {
-            Statement::Refresh(RefreshStmt {
-                target: RefreshTarget::Database { catalog, database },
-                selection: None,
-                limit: opt_limit.map(|(_, l)| l),
-            })
+        rule! { REFRESH ~ DATABASE ~ #dot_separated_idents_1_to_2 ~ ( LIMIT ~ ^#literal_u64 )? },
+        |(_, _, (catalog, database), lim)| {
+            mk_refresh(RefreshTarget::Database { catalog, database }, None, lim)
         },
     );
-
     let refresh_table = map(
-        rule! {
-            REFRESH ~ TABLE ~ ^#dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
-        },
-        |(_, _, (catalog, database, name), opt_sel, opt_limit)| {
-            Statement::Refresh(RefreshStmt {
-                target: RefreshTarget::Object {
-                    catalog,
-                    database,
-                    name,
-                },
-                selection: opt_sel.map(|(_, s)| Box::new(s)),
-                limit: opt_limit.map(|(_, l)| l),
-            })
-        },
+        rule! { REFRESH ~ TABLE ~ ^#dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? },
+        |(_, _, idents, sel, lim)| mk_obj(idents, sel, lim),
     );
-
     let refresh_object_shorthand = map(
-        rule! {
-            REFRESH ~ #dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )?
-        },
-        |(_, (catalog, database, name), opt_sel, opt_limit)| {
-            Statement::Refresh(RefreshStmt {
-                target: RefreshTarget::Object {
-                    catalog,
-                    database,
-                    name,
-                },
-                selection: opt_sel.map(|(_, s)| Box::new(s)),
-                limit: opt_limit.map(|(_, l)| l),
-            })
-        },
+        rule! { REFRESH ~ #dot_separated_idents_1_to_3 ~ ( WHERE ~ ^#expr )? ~ ( LIMIT ~ ^#literal_u64 )? },
+        |(_, idents, sel, lim)| mk_obj(idents, sel, lim),
     );
 
     let show_virtual_columns = map(

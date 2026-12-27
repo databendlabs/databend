@@ -29,7 +29,6 @@ use databend_common_metrics::storage::*;
 use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::Location;
-use databend_storages_common_table_meta::meta::SnapshotId;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
@@ -42,27 +41,11 @@ use crate::statistics::TableStatsGenerator;
 use crate::statistics::merge_statistics;
 use crate::statistics::reducers::deduct_statistics_mut;
 
-/// Snapshot identity and surviving segment replacements published by [`CommitSink`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RefreshCommittedSnapshot {
-    pub snapshot_id: SnapshotId,
-    pub prev_snapshot_id: Option<SnapshotId>,
-    pub committed_base_segment_indices: HashSet<usize>,
-    pub superseded_base_segment_indices: HashSet<usize>,
-    pub replacement_segments: HashSet<Location>,
-    pub committed_replacements: Vec<(usize, Location)>,
-}
-
-/// Authoritative commit outcome populated by [`CommitSink`] for a refresh pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefreshCommitOutcome {
-    /// In-place artifact refresh (e.g. Ngram `_i_b/` bloom files) that required no new snapshot.
     InPlaceNoSnapshot,
-    /// Every segment replacement produced by this quantum was superseded by concurrent commits
-    /// (`SnapshotGenerator::is_noop_against` skipped snapshot publication).
     SupersededNoop,
-    /// A new [`TableSnapshot`] was published to Meta.
-    Committed(RefreshCommittedSnapshot),
+    Committed(String, bool, HashSet<usize>),
 }
 
 pub type RefreshCommitReceipt = Arc<Mutex<Option<RefreshCommitOutcome>>>;
@@ -119,46 +102,35 @@ impl MutationGenerator {
     pub fn prepare_committed_refresh(
         &self,
         snapshot: &TableSnapshot,
-    ) -> Option<(RefreshCommitReceipt, RefreshCommittedSnapshot)> {
+        snapshot_location: &str,
+    ) -> Option<(RefreshCommitReceipt, RefreshCommitOutcome)> {
         let receipt = self.refresh_commit_receipt.as_ref()?.clone();
         let snap_segs: HashSet<&Location> = snapshot.segments.iter().collect();
-        let mut committed_base_segment_indices = HashSet::new();
-        let mut superseded_base_segment_indices = HashSet::new();
-        let mut replacement_segments = HashSet::new();
-        let mut committed_replacements = Vec::new();
+        let mut sup = HashSet::new();
         match &self.conflict_resolve_ctx {
-            ConflictResolveContext::RefreshSegments(replaced) => {
-                for (&base_idx, change) in replaced {
-                    if snap_segs.contains(&change.location) {
-                        committed_base_segment_indices.insert(base_idx);
-                        replacement_segments.insert(change.location.clone());
-                        committed_replacements.push((base_idx, change.location.clone()));
-                    } else {
-                        superseded_base_segment_indices.insert(base_idx);
-                    }
-                }
+            ConflictResolveContext::RefreshSegments(r) => {
+                sup.extend(
+                    r.iter()
+                        .filter(|(_, c)| !snap_segs.contains(&c.location))
+                        .map(|(&i, _)| i),
+                );
             }
-            ConflictResolveContext::ModifiedSegmentExistsInLatest(changes) => {
-                for (&base_idx, loc) in &changes.replaced_segments {
-                    if snap_segs.contains(loc) {
-                        committed_base_segment_indices.insert(base_idx);
-                        replacement_segments.insert(loc.clone());
-                        committed_replacements.push((base_idx, loc.clone()));
-                    } else {
-                        superseded_base_segment_indices.insert(base_idx);
-                    }
-                }
+            ConflictResolveContext::ModifiedSegmentExistsInLatest(c) => {
+                sup.extend(
+                    c.replaced_segments
+                        .iter()
+                        .filter(|(_, l)| !snap_segs.contains(l))
+                        .map(|(&i, _)| i),
+                );
             }
             _ => return None,
         }
-        Some((receipt, RefreshCommittedSnapshot {
-            snapshot_id: snapshot.snapshot_id,
-            prev_snapshot_id: snapshot.prev_snapshot_id.map(|(id, _)| id),
-            committed_base_segment_indices,
-            superseded_base_segment_indices,
-            replacement_segments,
-            committed_replacements,
-        }))
+        let direct = snapshot.prev_snapshot_id == self.base_snapshot.snapshot_id()
+            && snapshot.segments.len() == self.base_snapshot.segments().len();
+        Some((
+            receipt,
+            RefreshCommitOutcome::Committed(snapshot_location.into(), direct, sup),
+        ))
     }
 }
 
@@ -248,7 +220,6 @@ impl SnapshotGenerator for MutationGenerator {
                 }
                 let skipped = replaced.len() - surviving.len();
                 if snapshot_changed || skipped > 0 {
-                    metrics_inc_refresh_occ_rebased_segments(surviving.len() as u64);
                     info!(
                         event = "commit.refresh_segments_rebased",
                         table_id = table_info.ident.table_id,

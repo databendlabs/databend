@@ -27,7 +27,6 @@ pub use conflict_resolve_context::SnapshotMerged;
 pub use mutation_generator::MutationGenerator;
 pub use mutation_generator::RefreshCommitOutcome;
 pub use mutation_generator::RefreshCommitReceipt;
-pub use mutation_generator::RefreshCommittedSnapshot;
 pub use snapshot_generator::SnapshotGenerator;
 pub use snapshot_generator::decorate_snapshot;
 pub(crate) use snapshot_generator::set_compaction_num_block_hint;

@@ -14,35 +14,24 @@
 
 databend_common_tracing::register_module_tag!("[FUSE-REFRESH]");
 
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 use std::time::Instant;
 
-use databend_common_expression::Column;
-use databend_common_expression::DataBlock;
-use databend_common_expression::FromData;
-use databend_common_expression::types::StringType;
-use databend_common_expression::types::UInt64Type;
+use databend_common_expression::types::*;
+use databend_common_expression::*;
 use databend_common_storages_fuse::operations::ComponentBlockCounts;
-use log::info;
-use log::warn;
+use log::*;
 use parking_lot::Mutex;
 
-use crate::sessions::QueryContext;
-use crate::sessions::TableContextProgress;
-use crate::sessions::TableContextTelemetry;
+use crate::sessions::*;
 
-pub(super) const REFRESH_STATUS_TICK_INTERVAL: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct RefreshRowSummary {
     pub database: String,
     pub object: String,
     pub kind: &'static str,
     pub components: String,
     pub refreshed_blocks: u64,
+    pub counts: ComponentBlockCounts,
     pub read_bytes: u64,
     pub written_bytes: u64,
     pub status: &'static str,
@@ -50,238 +39,150 @@ pub(super) struct RefreshRowSummary {
     pub error: Option<String>,
 }
 
-pub(super) fn build_scalar_data_block(refreshed_blocks: u64) -> DataBlock {
-    DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![refreshed_blocks])])
+impl RefreshRowSummary {
+    pub fn row(db: &str, obj: &str, kind: &'static str, comp: String, st: &'static str) -> Self {
+        Self {
+            database: db.into(),
+            object: obj.into(),
+            kind,
+            components: comp,
+            status: st,
+            ..Default::default()
+        }
+    }
+    pub fn fail(db: &str, obj: &str, kind: &'static str, comp: &'static str, err: String) -> Self {
+        let mut r = Self::row(db, obj, kind, comp.into(), "FAILED");
+        r.error = Some(err);
+        r
+    }
+    pub fn ms(mut self, t0: Instant) -> Self {
+        self.duration_ms = t0.elapsed().as_millis() as u64;
+        self
+    }
+    pub fn stats(
+        mut self,
+        blks: u64,
+        cnts: ComponentBlockCounts,
+        rw: (u64, u64),
+        t0: Instant,
+    ) -> Self {
+        self.refreshed_blocks = blks;
+        self.counts = cnts;
+        (self.read_bytes, self.written_bytes) = rw;
+        self.ms(t0)
+    }
+}
+
+pub(super) fn progress_bytes(ctx: &QueryContext) -> (u64, u64) {
+    let r = ctx.get_scan_progress().get_values().bytes as u64;
+    let w = ctx.get_write_progress().get_values().bytes as u64;
+    (r, w)
+}
+
+pub(super) fn build_scalar_data_block(blocks: u64) -> DataBlock {
+    DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![blocks])])
 }
 
 pub(super) fn build_summary_data_block(rows: &[RefreshRowSummary]) -> DataBlock {
-    let databases: Vec<&str> = rows.iter().map(|r| r.database.as_str()).collect();
-    let objects: Vec<&str> = rows.iter().map(|r| r.object.as_str()).collect();
-    let kinds: Vec<&str> = rows.iter().map(|r| r.kind).collect();
-    let components: Vec<&str> = rows.iter().map(|r| r.components.as_str()).collect();
-    let blocks: Vec<u64> = rows.iter().map(|r| r.refreshed_blocks).collect();
-    let read_bytes: Vec<u64> = rows.iter().map(|r| r.read_bytes).collect();
-    let written_bytes: Vec<u64> = rows.iter().map(|r| r.written_bytes).collect();
-    let statuses: Vec<&str> = rows.iter().map(|r| r.status).collect();
-    let durations: Vec<u64> = rows.iter().map(|r| r.duration_ms).collect();
-    let errors: Vec<Option<&str>> = rows.iter().map(|r| r.error.as_deref()).collect();
-
-    let cols: Vec<Column> = vec![
-        StringType::from_data(databases),
-        StringType::from_data(objects),
-        StringType::from_data(kinds),
-        StringType::from_data(components),
-        UInt64Type::from_data(blocks),
-        UInt64Type::from_data(read_bytes),
-        UInt64Type::from_data(written_bytes),
-        StringType::from_data(statuses),
-        UInt64Type::from_data(durations),
-        StringType::from_opt_data(errors),
-    ];
-    DataBlock::new_from_columns(cols)
+    let s = |f: fn(&RefreshRowSummary) -> &str| {
+        StringType::from_data(rows.iter().map(f).collect::<Vec<_>>())
+    };
+    let u = |f: fn(&RefreshRowSummary) -> u64| {
+        UInt64Type::from_data(rows.iter().map(f).collect::<Vec<_>>())
+    };
+    let errs: Vec<_> = rows.iter().map(|r| r.error.as_deref()).collect();
+    DataBlock::new_from_columns(vec![
+        s(|r| &r.database),
+        s(|r| &r.object),
+        s(|r| r.kind),
+        s(|r| &r.components),
+        u(|r| r.refreshed_blocks),
+        u(|r| r.read_bytes),
+        u(|r| r.written_bytes),
+        s(|r| r.status),
+        u(|r| r.duration_ms),
+        StringType::from_opt_data(errs),
+    ])
 }
 
-/// Live refresh execution state shared between the scheduler and the 5s `SHOW PROCESSLIST` ticker.
+#[derive(Default)]
+pub(super) struct TelemetryState {
+    pub tier: &'static str,
+    pub current: String,
+    pub targets: usize,
+    pub fast_skipped: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub blocks: u64,
+    pub counts: ComponentBlockCounts,
+}
+
 pub(super) struct RefreshTelemetry {
-    scope_label: String,
-    tier_label: Mutex<&'static str>,
-    wave: AtomicUsize,
-    active_targets: AtomicUsize,
-    fast_skipped_objects: AtomicUsize,
-    completed_objects: AtomicUsize,
-    failed_objects: AtomicUsize,
-    current_object: Mutex<String>,
-    total_blocks: AtomicU64,
-    stored_blocks: AtomicU64,
-    index_blocks: AtomicU64,
-    virtual_blocks: AtomicU64,
-    fused_blocks: AtomicU64,
+    scope: String,
     started_at: Instant,
+    st: Mutex<TelemetryState>,
 }
 
 impl RefreshTelemetry {
-    pub fn new(scope_label: String) -> Self {
+    pub fn new(scope: String) -> Self {
+        let init = TelemetryState {
+            tier: "discover",
+            current: "-".into(),
+            ..Default::default()
+        };
         Self {
-            scope_label,
-            tier_label: Mutex::new("discover"),
-            wave: AtomicUsize::new(0),
-            active_targets: AtomicUsize::new(0),
-            fast_skipped_objects: AtomicUsize::new(0),
-            completed_objects: AtomicUsize::new(0),
-            failed_objects: AtomicUsize::new(0),
-            current_object: Mutex::new("-".to_string()),
-            total_blocks: AtomicU64::new(0),
-            stored_blocks: AtomicU64::new(0),
-            index_blocks: AtomicU64::new(0),
-            virtual_blocks: AtomicU64::new(0),
-            fused_blocks: AtomicU64::new(0),
+            scope,
             started_at: Instant::now(),
+            st: Mutex::new(init),
         }
     }
-
-    pub fn set_phase(&self, tier: &'static str, wave: usize, current: String) {
-        *self.tier_label.lock() = tier;
-        self.wave.store(wave, Ordering::Relaxed);
-        *self.current_object.lock() = current;
+    pub fn update(&self, f: impl FnOnce(&mut TelemetryState)) {
+        f(&mut self.st.lock());
     }
-
-    pub fn add_targets(&self, count: usize) {
-        self.active_targets.fetch_add(count, Ordering::Relaxed);
+    pub fn set_phase(&self, tier: &'static str, current: String) {
+        self.update(|s| (s.tier, s.current) = (tier, current));
     }
-
-    pub fn inc_fast_skipped(&self, count: usize) {
-        self.fast_skipped_objects
-            .fetch_add(count, Ordering::Relaxed);
-    }
-
-    pub fn inc_completed(&self) {
-        self.completed_objects.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_failed(&self) {
-        self.failed_objects.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_quantum_counts(&self, refreshed_blocks: u64, counts: ComponentBlockCounts) {
-        self.total_blocks
-            .fetch_add(refreshed_blocks, Ordering::Relaxed);
-        self.stored_blocks
-            .fetch_add(counts.stored_blocks, Ordering::Relaxed);
-        self.index_blocks
-            .fetch_add(counts.index_blocks, Ordering::Relaxed);
-        self.virtual_blocks
-            .fetch_add(counts.virtual_blocks, Ordering::Relaxed);
-        self.fused_blocks
-            .fetch_add(counts.fused_blocks, Ordering::Relaxed);
-    }
-
-    pub fn format_status(&self, ctx: &QueryContext) -> String {
-        let scan = ctx.get_scan_progress().get_values();
-        let write = ctx.get_write_progress().get_values();
-        let tier = *self.tier_label.lock();
-        let cur = self.current_object.lock().clone();
+    fn status_line(&self, ctx: &QueryContext) -> String {
+        let (scan, write) = progress_bytes(ctx);
+        let ms = self.started_at.elapsed().as_millis();
+        let s = self.st.lock();
+        let (scope, tier, cur) = (&self.scope, s.tier, &s.current);
+        let (done, tot, skip, fail, blks) =
+            (s.completed, s.targets, s.fast_skipped, s.failed, s.blocks);
+        let (sb, ib) = (s.counts.stored_blocks, s.counts.index_blocks);
+        let (vb, fb) = (s.counts.virtual_blocks, s.counts.fused_blocks);
         format!(
-            "[FUSE-REFRESH] scope={} tier={} wave={} objects={}/{}(fast_skip={},fail={}) cur={} blocks={}(stored={},idx={},vc={},fused={}) read_bytes={} write_bytes={} elapsed_ms={}",
-            self.scope_label,
-            tier,
-            self.wave.load(Ordering::Relaxed),
-            self.completed_objects.load(Ordering::Relaxed),
-            self.active_targets.load(Ordering::Relaxed),
-            self.fast_skipped_objects.load(Ordering::Relaxed),
-            self.failed_objects.load(Ordering::Relaxed),
-            cur,
-            self.total_blocks.load(Ordering::Relaxed),
-            self.stored_blocks.load(Ordering::Relaxed),
-            self.index_blocks.load(Ordering::Relaxed),
-            self.virtual_blocks.load(Ordering::Relaxed),
-            self.fused_blocks.load(Ordering::Relaxed),
-            scan.bytes,
-            write.bytes,
-            self.started_at.elapsed().as_millis(),
+            "[FUSE-REFRESH] scope={scope} tier={tier} objects={done}/{tot}(fast_skip={skip},fail={fail}) cur={cur} blocks={blks}(stored={sb},idx={ib},vc={vb},fused={fb}) read_bytes={scan} write_bytes={write} elapsed_ms={ms}"
         )
     }
-
     pub fn emit_status(&self, ctx: &QueryContext) {
-        ctx.set_status_info(&self.format_status(ctx));
+        ctx.set_status_info(&self.status_line(ctx));
     }
-
-    pub fn log_discovery(
-        &self,
-        total_scanned: usize,
-        base_candidates: usize,
-        mv_candidates: usize,
-        external_candidates: usize,
-        fast_skipped: usize,
-    ) {
+    pub fn log_discovery(&self, scanned: usize, t1: usize, t2: usize, t3: usize, skipped: usize) {
+        let scope = &self.scope;
         info!(
-            event = "refresh.discovery",
-            scope = self.scope_label.as_str(),
-            scanned_objects = total_scanned,
-            tier1_tables = base_candidates,
-            tier2_mvs = mv_candidates,
-            tier3_external = external_candidates,
-            fast_skipped_objects = fast_skipped;
-            "Unified refresh discovery finished"
+            "scope={scope} discovery scanned={scanned} tier1={t1} tier2_mv={t2} tier3_ext={t3} fast_skip={skipped}"
         );
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn log_quantum_committed(
-        &self,
-        database: &str,
-        object: &str,
-        wave: usize,
-        blocks: u64,
-        counts: ComponentBlockCounts,
-        read_bytes: u64,
-        write_bytes: u64,
-        duration_ms: u64,
-    ) {
-        info!(
-            event = "refresh.quantum_committed",
-            scope = self.scope_label.as_str(),
-            database = database,
-            object = object,
-            wave = wave,
-            refreshed_blocks = blocks,
-            stored_blocks = counts.stored_blocks,
-            index_blocks = counts.index_blocks,
-            virtual_blocks = counts.virtual_blocks,
-            fused_blocks = counts.fused_blocks,
-            read_bytes = read_bytes,
-            written_bytes = write_bytes,
-            duration_ms = duration_ms;
-            "Refresh quantum committed"
-        );
+    pub fn finish_object(&self, r: &RefreshRowSummary) {
+        let (scope, db, obj, kind) = (&self.scope, &r.database, &r.object, r.kind);
+        if let Some(err) = &r.error {
+            self.update(|s| s.failed += 1);
+            warn!("scope={scope} failed {db}.{obj} kind={kind} err={err}");
+        } else {
+            self.update(|s| {
+                s.completed += 1;
+                s.blocks += r.refreshed_blocks;
+                s.counts.merge(r.counts);
+            });
+            let (comp, blks, st) = (&r.components, r.refreshed_blocks, r.status);
+            let (rb, wb, ms) = (r.read_bytes, r.written_bytes, r.duration_ms);
+            info!(
+                "scope={scope} converged {db}.{obj} kind={kind} comp={comp} blocks={blks} read_bytes={rb} write_bytes={wb} status={st} ms={ms}"
+            );
+        }
     }
-
-    pub fn log_object_converged(&self, row: &RefreshRowSummary) {
-        info!(
-            event = "refresh.object_converged",
-            scope = self.scope_label.as_str(),
-            database = row.database.as_str(),
-            object = row.object.as_str(),
-            kind = row.kind,
-            components = row.components.as_str(),
-            refreshed_blocks = row.refreshed_blocks,
-            read_bytes = row.read_bytes,
-            written_bytes = row.written_bytes,
-            status = row.status,
-            duration_ms = row.duration_ms;
-            "Refresh object converged"
-        );
-    }
-
-    pub fn log_object_failed(&self, database: &str, object: &str, kind: &str, err_msg: &str) {
-        warn!(
-            event = "refresh.object_failed",
-            scope = self.scope_label.as_str(),
-            database = database,
-            object = object,
-            kind = kind,
-            error = err_msg;
-            "Refresh object failed (isolated)"
-        );
-    }
-
     pub fn log_summary(&self, ctx: &QueryContext) {
-        let scan = ctx.get_scan_progress().get_values();
-        let write = ctx.get_write_progress().get_values();
-        info!(
-            event = "refresh.summary",
-            scope = self.scope_label.as_str(),
-            completed_objects = self.completed_objects.load(Ordering::Relaxed),
-            fast_skipped_objects = self.fast_skipped_objects.load(Ordering::Relaxed),
-            failed_objects = self.failed_objects.load(Ordering::Relaxed),
-            refreshed_blocks = self.total_blocks.load(Ordering::Relaxed),
-            stored_blocks = self.stored_blocks.load(Ordering::Relaxed),
-            index_blocks = self.index_blocks.load(Ordering::Relaxed),
-            virtual_blocks = self.virtual_blocks.load(Ordering::Relaxed),
-            fused_blocks = self.fused_blocks.load(Ordering::Relaxed),
-            read_bytes = scan.bytes,
-            written_bytes = write.bytes,
-            elapsed_ms = self.started_at.elapsed().as_millis() as u64;
-            "Unified refresh finished"
-        );
+        info!("{}", self.status_line(ctx));
     }
 }

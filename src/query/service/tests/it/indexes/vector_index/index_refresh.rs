@@ -127,18 +127,20 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     let res = catalog.create_table_index(req2).await;
     assert!(res.is_ok());
 
-    // Refresh the first vector index
-    let refresh_index_plan1 = RefreshPlan::legacy_table_index(
-        databend_common_ast::ast::TableIndexType::Vector,
-        fixture.default_catalog_name(),
-        fixture.default_db_name(),
-        fixture.default_table_name(),
-        index_name1.clone(),
-        None,
-        None,
-    );
+    let mk_plan = |idx: &str| {
+        RefreshPlan::legacy_table_index(
+            databend_common_ast::ast::TableIndexType::Vector,
+            fixture.default_catalog_name(),
+            fixture.default_db_name(),
+            fixture.default_table_name(),
+            idx.to_string(),
+            None,
+            None,
+        )
+    };
 
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan1)?;
+    // Refresh the first vector index
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name1))?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?
@@ -149,17 +151,7 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     check_index_data(ctx.clone(), table.clone(), index_names).await?;
 
     let ctx = fixture.new_query_ctx().await?;
-    let refresh_index_plan2 = RefreshPlan::legacy_table_index(
-        databend_common_ast::ast::TableIndexType::Vector,
-        fixture.default_catalog_name(),
-        fixture.default_db_name(),
-        fixture.default_table_name(),
-        index_name2.clone(),
-        None,
-        None,
-    );
-
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan2)?;
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name2))?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?
@@ -191,17 +183,7 @@ async fn test_fuse_do_refresh_vector_index() -> anyhow::Result<()> {
     // Refresh the first vector index again
     let ctx = fixture.new_query_ctx().await?;
     let table = table.refresh(ctx.as_ref()).await?;
-    let refresh_index_plan3 = RefreshPlan::legacy_table_index(
-        databend_common_ast::ast::TableIndexType::Vector,
-        fixture.default_catalog_name(),
-        fixture.default_db_name(),
-        fixture.default_table_name(),
-        index_name1.clone(),
-        None,
-        None,
-    );
-
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan3)?;
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name1))?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?

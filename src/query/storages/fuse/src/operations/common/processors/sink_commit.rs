@@ -573,12 +573,12 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 // therefore, we can safely proceed.
 
                 if self.snapshot_gen.is_noop_against(&previous) {
-                    if let Some(generator) = self
+                    if let Some(g) = self
                         .snapshot_gen
                         .as_any()
                         .downcast_ref::<MutationGenerator>()
                     {
-                        generator.record_refresh_outcome(
+                        g.record_refresh_outcome(
                             crate::operations::common::RefreshCommitOutcome::SupersededNoop,
                         );
                     }
@@ -734,12 +734,12 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 // Reset the flag so subsequent mutations (or retries) re-evaluate their own no-op status.
                 self.pending_noop_commit = false;
                 if skip_commit {
-                    if let Some(generator) = self
+                    if let Some(g) = self
                         .snapshot_gen
                         .as_any()
                         .downcast_ref::<MutationGenerator>()
                     {
-                        generator.record_refresh_outcome(
+                        g.record_refresh_outcome(
                             crate::operations::common::RefreshCommitOutcome::InPlaceNoSnapshot,
                         );
                     }
@@ -875,7 +875,7 @@ where F: SnapshotGenerator + Send + Sync + 'static
                     .snapshot_gen
                     .as_any()
                     .downcast_ref::<MutationGenerator>()
-                    .and_then(|generator| generator.prepare_committed_refresh(&snapshot));
+                    .and_then(|g| g.prepare_committed_refresh(&snapshot, &location));
 
                 let commit_result = async {
                     if self.acquire_commit_lock {
@@ -919,11 +919,8 @@ where F: SnapshotGenerator + Send + Sync + 'static
                 let (_, deleted_rows) = logical_delta;
                 match commit_result {
                     Ok(_) => {
-                        if let Some((receipt, committed)) = pending_refresh_receipt {
-                            *receipt.lock() =
-                                Some(crate::operations::common::RefreshCommitOutcome::Committed(
-                                    committed,
-                                ));
+                        if let Some((receipt, outcome)) = pending_refresh_receipt {
+                            *receipt.lock() = Some(outcome);
                         }
                         // The deletion is committed even if post-commit cleanup fails.
                         if let Some(ttl) = &self.expected_ttl

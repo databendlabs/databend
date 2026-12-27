@@ -12,26 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Unified single-pass block refresh kernel for Fuse tables.
-//!
-//! Coalesces Stored Computed Column materialization (`_cg/`), Table Index rebuilds
-//! (`Inverted`, `Vector`, `Ngram`, `Spatial`), and Virtual Column sidecar generation (`_vb_v2/`)
-//! into a single metadata scan, single Parquet Merge-IO read, single CPU decode, concurrent
-//! sidecar uploads, and a single `SegmentInfo` + `TableSnapshot` OCC publication.
-
 mod ledger;
 mod part;
 mod plan;
 mod processor;
+mod scan;
 
-pub use ledger::RefreshCleanLedger;
-pub use ledger::TableRefreshClaimGuard;
-pub use ledger::compute_refresh_digest;
-pub use part::ComponentBlockCounts;
-pub use part::UnifiedRefreshPartInfo;
-pub use part::VirtualRefreshMode;
-pub use plan::DeferredRefreshPlanCache;
-pub use plan::PlannedUnifiedRefresh;
-pub use plan::RefreshPlanBudget;
-pub use plan::plan_unified_refresh;
+pub use ledger::*;
+pub use part::*;
+pub use plan::*;
 pub use processor::UnifiedRefreshPipelineParams;

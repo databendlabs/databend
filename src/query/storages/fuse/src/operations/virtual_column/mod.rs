@@ -18,18 +18,11 @@ mod plan;
 mod processors;
 mod vacuum;
 
-pub(crate) use plan::MAX_PRESAMPLED_BYTES;
-pub(crate) use plan::PlannedVirtualColumnRefresh;
-pub(crate) use plan::PresampleCache;
-pub(crate) use plan::SampleBudget;
 pub(crate) use plan::SegmentPlanner;
 pub(crate) use plan::VirtualColumnRefreshPartInfo;
-pub(crate) use plan::catch_unwind;
 pub(crate) use plan::empty_virtual_paths_mutation;
-pub(crate) use plan::init_planning_runtime_holder;
 pub(crate) use plan::needs_sidecar_refresh;
 pub(crate) use plan::plan_refresh_virtual_column;
-pub(crate) use plan::planning_runtime;
 pub use plan::virtual_column_source_fields;
 pub(crate) use processors::build_virtual_column_state;
 pub(crate) use processors::write_virtual_column_sidecar;

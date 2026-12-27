@@ -146,16 +146,18 @@ async fn test_fuse_do_refresh_spatial_index() -> anyhow::Result<()> {
     };
     catalog.create_table_index(req2).await?;
 
-    let refresh_index_plan1 = RefreshPlan::legacy_table_index(
-        databend_common_ast::ast::TableIndexType::Spatial,
-        fixture.default_catalog_name(),
-        fixture.default_db_name(),
-        fixture.default_table_name(),
-        index_name1.clone(),
-        None,
-        None,
-    );
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan1)?;
+    let mk_plan = |idx: &str| {
+        RefreshPlan::legacy_table_index(
+            databend_common_ast::ast::TableIndexType::Spatial,
+            fixture.default_catalog_name(),
+            fixture.default_db_name(),
+            fixture.default_table_name(),
+            idx.to_string(),
+            None,
+            None,
+        )
+    };
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name1))?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?
@@ -165,16 +167,7 @@ async fn test_fuse_do_refresh_spatial_index() -> anyhow::Result<()> {
     check_index_data(ctx.clone(), table.clone(), vec![index_name1.clone()]).await?;
 
     let ctx = fixture.new_query_ctx().await?;
-    let refresh_index_plan2 = RefreshPlan::legacy_table_index(
-        databend_common_ast::ast::TableIndexType::Spatial,
-        fixture.default_catalog_name(),
-        fixture.default_db_name(),
-        fixture.default_table_name(),
-        index_name2.clone(),
-        None,
-        None,
-    );
-    let interpreter = RefreshInterpreter::try_create(ctx.clone(), refresh_index_plan2)?;
+    let interpreter = RefreshInterpreter::try_create(ctx.clone(), mk_plan(&index_name2))?;
     let _ = interpreter
         .execute(ctx.clone())
         .await?

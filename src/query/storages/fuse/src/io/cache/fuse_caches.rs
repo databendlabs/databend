@@ -190,7 +190,6 @@ impl FuseCaches {
     pub fn init(manager: &CacheManager) {
         GlobalInstance::set(Self::new(manager));
         crate::operations::RefreshCleanLedger::init_global();
-        crate::operations::init_planning_runtime_holder();
     }
 
     /// The caches read under `policy` too (`MemCache::with_policy`): with

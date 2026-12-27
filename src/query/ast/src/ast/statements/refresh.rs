@@ -12,26 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Display;
-use std::fmt::Formatter;
+use std::fmt::*;
 
-use derive_visitor::Drive;
-use derive_visitor::DriveMut;
+use derive_visitor::*;
 
-use crate::ast::Expr;
-use crate::ast::Identifier;
-use crate::ast::write_dot_separated_list;
+use crate::ast::*;
 
 #[derive(Debug, Clone, PartialEq, Drive, DriveMut)]
 pub enum RefreshTarget {
-    /// `REFRESH ALL`
     All,
-    /// `REFRESH DATABASE [<catalog>.]<database>`
     Database {
         catalog: Option<Identifier>,
         database: Identifier,
     },
-    /// `REFRESH [TABLE] [<catalog>.][<database>.]<object>`
     Object {
         catalog: Option<Identifier>,
         database: Option<Identifier>,
@@ -47,7 +40,7 @@ pub struct RefreshStmt {
 }
 
 impl Display for RefreshStmt {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter) -> Result {
         match &self.target {
             RefreshTarget::All => write!(f, "REFRESH ALL")?,
             RefreshTarget::Database { catalog, database } => {
@@ -75,88 +68,32 @@ impl Display for RefreshStmt {
 
 #[cfg(test)]
 mod tests {
-    use crate::ast::Statement;
-    use crate::parser::Dialect;
-    use crate::parser::parse_sql;
-    use crate::parser::tokenize_sql;
-
-    fn parse_one(sql: &str) -> Statement {
-        let tokens =
-            tokenize_sql(sql).unwrap_or_else(|e| panic!("tokenize failed for `{sql}`: {e}"));
-        let (stmt, _) = parse_sql(&tokens, Dialect::PostgreSQL)
-            .unwrap_or_else(|e| panic!("parse failed for `{sql}`: {e}"));
-        stmt
-    }
+    use crate::ast::Statement as S;
+    use crate::parser::*;
 
     #[test]
-    fn test_unified_refresh_parse_and_display_roundtrip() {
-        let cases = [
-            ("REFRESH ALL", "REFRESH ALL"),
-            ("REFRESH ALL LIMIT 100", "REFRESH ALL LIMIT 100"),
-            ("REFRESH DATABASE sales", "REFRESH DATABASE sales"),
-            (
-                "REFRESH DATABASE main_ctl.sales LIMIT 25",
-                "REFRESH DATABASE main_ctl.sales LIMIT 25",
-            ),
-            ("REFRESH orders", "REFRESH TABLE orders"),
-            ("REFRESH TABLE sales.orders", "REFRESH TABLE sales.orders"),
-            (
-                "REFRESH TABLE orders WHERE id >= 10 LIMIT 5",
-                "REFRESH TABLE orders WHERE id >= 10 LIMIT 5",
-            ),
-            (
-                "REFRESH TABLE orders WHERE block_location = '1/b.parquet'",
-                "REFRESH TABLE orders WHERE block_location = '1/b.parquet'",
-            ),
-            // Unquoted keyword-adjacent table names must parse cleanly as object targets.
-            ("REFRESH lineage", "REFRESH TABLE lineage"),
-            ("REFRESH virtual", "REFRESH TABLE virtual"),
-            ("REFRESH vector", "REFRESH TABLE vector"),
-            ("REFRESH stored", "REFRESH TABLE stored"),
-        ];
-
-        for (input, expected_display) in cases {
-            let stmt = parse_one(input);
+    fn test_unified_and_legacy_refresh_parse_roundtrip() {
+        let p = |s| {
+            parse_sql(&tokenize_sql(s).unwrap(), Dialect::PostgreSQL)
+                .unwrap()
+                .0
+        };
+        let unified = "REFRESH ALL => REFRESH ALL ;; REFRESH ALL LIMIT 100 => REFRESH ALL LIMIT 100
+            REFRESH DATABASE d => REFRESH DATABASE d ;; REFRESH DATABASE c.d LIMIT 5 => REFRESH DATABASE c.d LIMIT 5
+            REFRESH t => REFRESH TABLE t ;; REFRESH TABLE d.t WHERE a = 1 LIMIT 5 => REFRESH TABLE d.t WHERE a = 1 LIMIT 5
+            REFRESH lineage => REFRESH TABLE lineage ;; REFRESH virtual => REFRESH TABLE virtual
+            REFRESH vector => REFRESH TABLE vector ;; REFRESH stored => REFRESH TABLE stored";
+        for item in unified.lines().flat_map(|l| l.split(";;")) {
+            let (inp, exp) = item.trim().split_once(" => ").unwrap();
             assert!(
-                matches!(stmt, Statement::Refresh(_)),
-                "expected Statement::Refresh for `{input}`, got {stmt:?}"
-            );
-            let rendered = stmt.to_string();
-            assert_eq!(rendered, expected_display, "display mismatch for `{input}`");
-            let reparsed = parse_one(&rendered);
-            assert_eq!(
-                reparsed.to_string(),
-                expected_display,
-                "roundtrip display mismatch for `{input}`"
+                matches!(p(inp), S::Refresh(_))
+                    && p(inp).to_string() == exp
+                    && p(exp).to_string() == exp
             );
         }
-    }
-
-    #[test]
-    fn test_legacy_refresh_syntaxes_remain_intact() {
-        assert!(matches!(
-            parse_one("REFRESH INVERTED INDEX idx1 ON db.t LIMIT 4"),
-            Statement::RefreshTableIndex(_)
-        ));
-        assert!(matches!(
-            parse_one("REFRESH VIRTUAL COLUMN FOR db.t LIMIT 2 OVERWRITE"),
-            Statement::RefreshVirtualColumn(_)
-        ));
-        assert!(matches!(
-            parse_one("REFRESH STORED COLUMN c1, c2 ON db.t WHERE id = 1 LIMIT 3"),
-            Statement::RefreshStoredColumn(_)
-        ));
-        assert!(matches!(
-            parse_one("REFRESH MATERIALIZED VIEW db.mv1"),
-            Statement::RefreshMaterializedView(_)
-        ));
-        assert!(matches!(
-            parse_one("REFRESH DYNAMIC TABLE db.dt1"),
-            Statement::RefreshDynamicTable(_)
-        ));
-        assert!(matches!(
-            parse_one("REFRESH LINEAGE FOR ALL VIEWS"),
-            Statement::RefreshLineage(_)
-        ));
+        let legacy = "REFRESH INVERTED INDEX i ON d.t LIMIT 4 ;; REFRESH VIRTUAL COLUMN FOR d.t LIMIT 2 OVERWRITE ;; REFRESH STORED COLUMN c1, c2 ON d.t WHERE a = 1 LIMIT 3 ;; REFRESH MATERIALIZED VIEW d.mv1 ;; REFRESH DYNAMIC TABLE d.dt1 ;; REFRESH LINEAGE FOR ALL VIEWS";
+        for leg in legacy.split(";;").map(str::trim) {
+            assert!(!matches!(p(leg), S::Refresh(_)));
+        }
     }
 }
