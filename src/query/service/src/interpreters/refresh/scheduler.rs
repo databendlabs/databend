@@ -104,9 +104,12 @@ async fn refresh_mv_object(
     if limit == Some(0) {
         return Ok((false, t.ok_row("MATERIALIZED VIEW", "-", "CLEAN").ms(t0)));
     }
-
     let (before_seq, (r0, w0)) = (mv_table.get_table_info().ident.seq, progress_bytes(ctx));
-    get_materialized_view_handler()
+    if !ctx.get_cluster().is_empty() {
+        ctx.next_exchange_generation();
+    }
+    let mv_h = get_materialized_view_handler();
+    let mv_res = mv_h
         .do_refresh_materialized_view(
             ctx.clone(),
             mv_table,
@@ -115,12 +118,12 @@ async fn refresh_mv_object(
             &t.name,
             None,
         )
-        .await?;
-
+        .await;
+    ctx.clear_pending_round_error();
+    mv_res?;
     let refreshed_mv = t.reload(ctx).await?;
     verify_mv_target(refreshed_mv.as_ref(), t)?;
     let mv_changed = refreshed_mv.get_table_info().ident.seq != before_seq;
-
     let (mut idx_blocks, mut idx_counts, mut hit_limit) =
         (0u64, fuse_ops::ComponentBlockCounts::default(), false);
     if let Ok(fuse_mv) = FuseTable::try_from_table(refreshed_mv.as_ref()) {
@@ -132,7 +135,6 @@ async fn refresh_mv_object(
             refresh_fuse_table(ctx, t, "MATERIALIZED VIEW", opts, "2/3(mvs)", telemetry).await?;
         (idx_blocks, idx_counts, hit_limit) = (row.refreshed_blocks, row.counts, hl);
     }
-
     let did_work = mv_changed || idx_blocks > 0 || idx_counts.virtual_blocks > 0;
     let phys = idx_counts.format_components();
     let comp = match (mv_changed, phys.as_str()) {
@@ -210,7 +212,6 @@ async fn execute_single_object(
     let (pinned, t0) = (pinned_target.get(), Instant::now());
     telemetry.set_phase("object", format!("{database}.{object}"));
     telemetry.emit_status(ctx);
-
     let table = ctx.get_table(catalog, database, object).await?;
     let db_id = if table.is_temp() {
         None
@@ -221,7 +222,6 @@ async fn execute_single_object(
     check_expected_table_id(table.get_id(), pinned.map(|(_, t)| t))?;
     let target = TargetIdent::new(catalog, database, db_id, object, table.get_id());
     let eng = table.engine();
-
     if is_dynamic_table_engine(eng) {
         return Err(ErrorCode::BadArguments(format!(
             "DYNAMIC TABLE '{database}.{object}' alters query-visible data and is excluded from unified REFRESH; run `REFRESH DYNAMIC TABLE {database}.{object}` explicitly"
@@ -259,7 +259,6 @@ async fn execute_single_object(
         }
         return refresh_external_cache(ctx, &target).await;
     }
-
     table.check_mutable_for_maintenance()?;
     let allow_stored = check_feature(ctx, Feature::ComputedColumn).is_ok();
     if matches!(component, RefreshComponentFilter::StoredColumns { .. }) && !allow_stored {
@@ -301,6 +300,7 @@ async fn execute_multi_object(
     global_limit: Option<u64>,
     telemetry: &RefreshTelemetry,
 ) -> Result<Vec<RefreshRowSummary>> {
+    let _round_scope = ctx.enter_round_scoped_remote_errors();
     let (catalog_obj, tenant) = (ctx.get_catalog(catalog).await?, ctx.get_tenant());
     let db_list = match target_db {
         Some((db_name, pinned_id)) => {
@@ -319,16 +319,13 @@ async fn execute_multi_object(
             })
             .collect(),
     };
-
     let v_thresh = ctx.get_settings().get_vector_index_build_threshold()? as usize;
     let allow_stored = check_feature(ctx, Feature::ComputedColumn).is_ok();
     let allow_mv = check_feature(ctx, Feature::MaterializedView).is_ok();
     let ledger = fuse_ops::RefreshCleanLedger::instance();
-
     let (mut rem_blocks, mut rows) = (global_limit, Vec::new());
     let (mut scanned, mut skipped) = (0usize, 0usize);
     let (mut tier1, mut tier2_mvs, mut tier3_ext) = (Vec::new(), Vec::new(), Vec::new());
-
     for db in &db_list {
         ctx.check_aborting()
             .map_err(|e| e.with_context("discovering refresh targets"))?;
@@ -348,7 +345,6 @@ async fn execute_multi_object(
                 continue;
             }
         };
-
         for tbl in tables {
             scanned += 1;
             let info = tbl.get_table_info();
@@ -394,27 +390,17 @@ async fn execute_multi_object(
             }
         }
     }
-
     tier1.sort_by(|a, b| (a.0, &a.1.database, &a.1.name).cmp(&(b.0, &b.1.database, &b.1.name)));
     let ordered_mvs = topological_sort_mvs(tier2_mvs);
     tier3_ext.sort_by(|a, b| (&a.database, &a.name).cmp(&(&b.database, &b.name)));
-
-    let tot = tier1.len() + ordered_mvs.len() + tier3_ext.len();
+    let (t1_n, t2_n, t3_n) = (tier1.len(), ordered_mvs.len(), tier3_ext.len());
     telemetry.update(|s| {
-        s.fast_skipped += skipped;
-        s.targets += tot;
+        (s.fast_skipped, s.targets) = (s.fast_skipped + skipped, s.targets + t1_n + t2_n + t3_n);
     });
-    telemetry.log_discovery(
-        scanned,
-        tier1.len(),
-        ordered_mvs.len(),
-        tier3_ext.len(),
-        skipped,
-    );
+    telemetry.log_discovery(scanned, t1_n, t2_n, t3_n, skipped);
     if global_limit == Some(0) {
         return Ok(rows);
     }
-
     for (_, t, allow_vc) in tier1 {
         if rem_blocks == Some(0) {
             break;
@@ -428,20 +414,11 @@ async fn execute_multi_object(
             Instant::now(),
             RefreshOpts::all(rem_blocks, allow_stored, allow_vc),
         );
-        let res = refresh_fuse_table(ctx, &t, "TABLE", opts, "1/3(tables)", telemetry)
-            .await
-            .map(|(did, row, _)| did.then_some(row));
-        record_batch_row(
-            ctx,
-            telemetry,
-            &mut rows,
-            &mut rem_blocks,
-            (&t, "TABLE", "-"),
-            t0,
-            res,
-        )?;
+        let r = refresh_fuse_table(ctx, &t, "TABLE", opts, "1/3(tables)", telemetry).await;
+        let res = r.map(|(did, row, _)| did.then_some(row));
+        let meta = (&t, "TABLE", "-");
+        record_batch_row(ctx, telemetry, &mut rows, &mut rem_blocks, meta, t0, res)?;
     }
-
     for mv_node in ordered_mvs {
         if rem_blocks == Some(0) {
             break;
@@ -460,7 +437,6 @@ async fn execute_multi_object(
         let meta = (&t, "MATERIALIZED VIEW", "-");
         record_batch_row(ctx, telemetry, &mut rows, &mut rem_blocks, meta, t0, res)?;
     }
-
     for t in tier3_ext {
         if rem_blocks == Some(0) {
             break;
@@ -500,7 +476,13 @@ fn record_batch_row(
             s.fast_skipped += 1;
             s.completed += 1;
         }),
-        Err(e) if e.is_abort() || ctx.check_aborting().is_err() => return Err(e),
+        Err(e)
+            if ctx.check_aborting().is_err()
+                || ctx.get_abort_notify().has_notified()
+                || (e.is_abort() && !e.is_abort_propagation()) =>
+        {
+            return Err(e);
+        }
         Err(e) => {
             let row =
                 RefreshRowSummary::fail(&t.database, &t.name, kind, fcomp, e.message()).ms(t0);

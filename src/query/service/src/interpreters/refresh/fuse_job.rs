@@ -181,14 +181,12 @@ pub(super) async fn refresh_fuse_table(
         fuse_ops::RefreshCleanLedger::instance(),
         ctx.get_tenant().tenant,
     );
-
     for attempt in 0..=MAX_OCC_REPLANS {
         ctx.check_aborting()
             .map_err(|e| e.with_context("refreshing table"))?;
         telemetry.set_phase(phase, label.clone());
         ctx.clear_table_meta_timestamps_cache();
         ctx.clear_pending_round_error();
-
         let mut table = target.load_verified(ctx).await?;
         let v_thresh = ctx.get_settings().get_vector_index_build_threshold()? as usize;
         if attempt == 0 && fast_skip {
@@ -224,7 +222,6 @@ pub(super) async fn refresh_fuse_table(
         } else {
             None
         };
-
         let (loc_sel, pd) = resolve_refresh_filter(ctx, &table, &opts.filter.0, &opts.filter.1)?;
         let fuse = FuseTable::try_from_table(table.as_ref())?;
         let digest = fuse_ops::compute_refresh_digest(fuse, v_thresh, allow_stored, allow_vc);
@@ -234,7 +231,6 @@ pub(super) async fn refresh_fuse_table(
             Some(prev) if prev != digest => drifted = true,
             _ => {}
         }
-
         let Some(p) = fuse_ops::plan_unified_refresh(
             ctx.clone(),
             fuse,
@@ -255,16 +251,16 @@ pub(super) async fn refresh_fuse_table(
             }
             break;
         };
-
         let (exhausted, deferred_vec) = (p.exhausted_snapshot, p.deferred_vector_after_stored);
         let seg_stats = p.seg_stats.clone();
         let receipt: fuse_ops::RefreshCommitReceipt = Arc::new(Mutex::new(None));
         let plan = build_refresh_physical_plan(ctx, fuse, p, Some(receipt.clone()))?;
-
         if !ctx.get_cluster().is_empty() {
             ctx.next_exchange_generation();
         }
-        let mut br = build_query_pipeline_without_render_result_set(ctx, &plan).await?;
+        let mut br = build_query_pipeline_without_render_result_set(ctx, &plan)
+            .await
+            .inspect_err(|_| ctx.clear_pending_round_error())?;
         if !br.main_pipeline.is_empty() {
             br.main_pipeline.add_lock_guard(lock_guard);
             let (cb_ctx, t) = (ctx.clone(), target.clone());
@@ -291,7 +287,6 @@ pub(super) async fn refresh_fuse_table(
             ctx.clear_pending_round_error();
             res?;
         }
-
         let outcome = receipt.lock().clone();
         if matches!(
             outcome,
@@ -309,7 +304,6 @@ pub(super) async fn refresh_fuse_table(
             }
             _ => return Err(occ_err(&label)),
         };
-
         for (&seg_idx, &(blks, cnts)) in &seg_stats {
             if !sup_segs.contains(&seg_idx) {
                 total_blocks += blks;
@@ -325,7 +319,6 @@ pub(super) async fn refresh_fuse_table(
             }
             return Err(occ_err(&label));
         }
-
         hit_limit = rem_limit == Some(0) && (!exhausted || !sup_segs.is_empty());
         if exhausted
             && sup_segs.is_empty()
@@ -339,7 +332,6 @@ pub(super) async fn refresh_fuse_table(
         }
         break;
     }
-
     let did = total_blocks > 0 || total_counts.virtual_blocks > 0;
     let st = match (did, hit_limit) {
         (false, _) => "CLEAN",

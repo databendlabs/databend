@@ -615,6 +615,28 @@ impl QueryContext {
         self.shared.next_exchange_generation()
     }
 
+    pub fn enter_round_scoped_remote_errors(&self) -> impl Drop + Send + use<> {
+        struct Guard(Arc<QueryContextShared>, bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0
+                    .round_scoped_remote_errors
+                    .store(self.1, Ordering::Release);
+            }
+        }
+        let prev = self
+            .shared
+            .round_scoped_remote_errors
+            .swap(true, Ordering::AcqRel);
+        Guard(self.shared.clone(), prev)
+    }
+
+    pub fn is_round_scoped_remote_errors(&self) -> bool {
+        self.shared
+            .round_scoped_remote_errors
+            .load(Ordering::Acquire)
+    }
+
     pub fn reset_remote_nodes_memory_usage(&self) {
         self.shared.reset_remote_nodes_memory_usage()
     }

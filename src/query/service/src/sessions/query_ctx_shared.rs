@@ -164,6 +164,7 @@ pub struct QueryContextShared {
     pending_round_error: Arc<Mutex<Option<ErrorCode>>>,
     /// Monotonic generation for isolating distributed exchange rounds under one query.
     exchange_generation: AtomicUsize,
+    pub(super) round_scoped_remote_errors: AtomicBool,
     stage_attachment: Arc<RwLock<Option<StageAttachment>>>,
     /// Local context creation time.
     pub(super) created_time: SystemTime,
@@ -312,6 +313,7 @@ impl QueryContextShared {
             executor: Arc::new(RwLock::new(Weak::new())),
             pending_round_error: Arc::new(Mutex::new(None)),
             exchange_generation: AtomicUsize::new(0),
+            round_scoped_remote_errors: AtomicBool::new(false),
             stage_attachment: Arc::new(RwLock::new(None)),
             created_time,
             query_created_time,
