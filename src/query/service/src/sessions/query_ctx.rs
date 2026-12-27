@@ -785,6 +785,18 @@ impl QueryContext {
         w.insert(location, layout);
     }
 
+    /// The store all operators of the query spill to on this node.
+    pub fn spill_store(self: &Arc<Self>) -> spillers::SpillStore {
+        let mut shared = self.shared.spill_store.lock();
+        if let Some(inner) = shared.upgrade() {
+            return spillers::SpillStore::from_inner(inner);
+        }
+        let store =
+            spillers::SpillStore::create(self.query_id_spill_prefix(), Arc::new(self.clone()));
+        *shared = Arc::downgrade(store.inner());
+        store
+    }
+
     pub fn set_cluster_spill_progress(&self, source_target: &str, stats: SpillProgress) {
         if stats.file_nums != 0 {
             let _ = self

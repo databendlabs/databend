@@ -40,6 +40,10 @@ impl SpillAdapter for Arc<QueryContext> {
         self.as_ref().add_spill_file(location, layout);
     }
 
+    fn incr_spill_bytes(&self, bytes: usize) {
+        self.incr_spill_progress(0, bytes);
+    }
+
     fn get_spill_layout(&self, location: &Location) -> Option<Layout> {
         self.as_ref().get_spill_layout(location)
     }
@@ -104,6 +108,8 @@ impl SpillAdapter for LiteAdapter {
     fn add_spill_file(&self, location: Location, layout: Layout, _: usize) {
         self.files.write().unwrap().insert(location, layout);
     }
+
+    fn incr_spill_bytes(&self, _: usize) {}
 
     fn get_spill_layout(&self, location: &Location) -> Option<Layout> {
         self.files.read().unwrap().get(location).cloned()

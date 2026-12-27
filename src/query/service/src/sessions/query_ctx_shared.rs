@@ -203,6 +203,8 @@ pub struct QueryContextShared {
 
     pub(super) cluster_spill_progress: Arc<RwLock<HashMap<String, SpillProgress>>>,
     pub(super) spilled_files: Arc<RwLock<HashMap<spillers::Location, spillers::Layout>>>,
+    /// Held by the operators that spill, so that it ends with them.
+    pub(super) spill_store: Mutex<Weak<spillers::StoreInner>>,
     pub(super) unload_callbacked: AtomicBool,
     pub(super) mem_stat: Arc<RwLock<Option<Arc<MemStat>>>>,
     pub(super) node_memory_usage: Arc<RwLock<HashMap<String, Arc<MemoryUpdater>>>>,
@@ -337,6 +339,7 @@ impl QueryContextShared {
             table_meta_timestamps: Arc::new(Mutex::new(HashMap::new())),
             cluster_spill_progress: Default::default(),
             spilled_files: Default::default(),
+            spill_store: Default::default(),
             unload_callbacked: AtomicBool::new(false),
             warehouse_cache: Arc::new(RwLock::new(None)),
             mem_stat: Arc::new(RwLock::new(None)),

@@ -474,6 +474,10 @@ impl Settings {
         Ok(self.try_get_u64("spill_writer_memory_pool_size_mb")? as usize)
     }
 
+    pub fn get_enable_experimental_spill_store(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_experimental_spill_store")? != 0)
+    }
+
     pub fn get_spilling_file_format(&self) -> Result<SpillFileFormat> {
         self.try_get_string("spilling_file_format")?.parse()
     }

@@ -67,6 +67,8 @@ impl SpillerDiskConfig {
 
 pub trait SpillAdapter: Send + Sync + 'static {
     fn add_spill_file(&self, location: Location, layout: Layout, size: usize);
+    /// Counts bytes added to a file that was recorded before.
+    fn incr_spill_bytes(&self, bytes: usize);
     fn get_spill_layout(&self, location: &Location) -> Option<Layout>;
 }
 

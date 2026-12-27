@@ -562,6 +562,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(1..=u64::MAX)),
                 }),
+                ("enable_experimental_spill_store", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Spills through the new spill store, which packs data into large objects uploaded in parallel. No operator uses it yet.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("spilling_file_format", DefaultSettingValue {
                     value: UserSettingValue::String("parquet".to_string()),
                     desc: "Set the storage file format for spilling.",
