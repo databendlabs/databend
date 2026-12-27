@@ -40,12 +40,12 @@ SELECT info:average_depth FROM clustering_information('compat_granule_mixed','gi
 statement ok
 ALTER TABLE gi_sort_merge RECLUSTER FINAL
 
-# FINAL keeps the current mature block separate from the old writer's level-0
-# append. Compaction rewrites only blocks of level 0, so it leaves them apart too.
+# FINAL merges overlapping blocks across levels: the current mature block and the old
+# writer's level-0 append become one ordered block, which compaction leaves as it is.
 query II
 SELECT count(),count(DISTINCT _block_name) FROM gi_sort_merge
 ----
-16 2
+16 1
 
 statement ok
 OPTIMIZE TABLE gi_sort_merge COMPACT
@@ -53,7 +53,7 @@ OPTIMIZE TABLE gi_sort_merge COMPACT
 query II
 SELECT count(),count(DISTINCT _block_name) FROM gi_sort_merge
 ----
-16 2
+16 1
 
 query I
 SELECT count_if(previous_k > k) FROM (SELECT k,lag(k) OVER (PARTITION BY _block_name ORDER BY _row_id) AS previous_k FROM gi_sort_merge)
