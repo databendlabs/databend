@@ -83,6 +83,38 @@ pub fn ensure_legacy_block(block_meta: &BlockMeta, operation: &str) -> Result<()
     Ok(())
 }
 
+/// Result of planning a bounded maintenance round while skipping segments claimed by
+/// concurrent maintenance tasks.
+pub struct PlanOutcome<T> {
+    pub plan: Option<T>,
+    /// True if at least one candidate segment was skipped because another maintenance job
+    /// currently holds a segment claim on it.
+    pub skipped_claimed: bool,
+}
+
+impl<T> PlanOutcome<T> {
+    pub fn empty(skipped_claimed: bool) -> Self {
+        Self {
+            plan: None,
+            skipped_claimed,
+        }
+    }
+
+    pub fn planned(plan: T, skipped_claimed: bool) -> Self {
+        Self {
+            plan: Some(plan),
+            skipped_claimed,
+        }
+    }
+
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> PlanOutcome<U> {
+        PlanOutcome {
+            plan: self.plan.map(f),
+            skipped_claimed: self.skipped_claimed,
+        }
+    }
+}
+
 /// Check the shared access gate for table-ref operations.
 pub fn check_table_ref_access(ctx: &dyn TableContext) -> Result<()> {
     if !ctx

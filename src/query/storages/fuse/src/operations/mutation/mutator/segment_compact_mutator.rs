@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
@@ -73,6 +75,23 @@ pub struct SegmentCompactionState {
     pub num_fragments_compacted: usize,
     // statistics of segments that were consumed by compaction
     pub removed_statistics: Statistics,
+    // true if compaction stopped early because `max_touched_segments` was reached
+    pub stopped_at_touched_limit: bool,
+    // true if any candidate segment was skipped because it was claimed concurrently
+    pub skipped_claimed_segments: bool,
+}
+
+impl SegmentCompactionState {
+    /// Unique segment locations in `base_snapshot` modified or removed by this compaction.
+    pub fn touched_segment_locations(&self, base_snapshot: &TableSnapshot) -> Vec<String> {
+        let mut indices = BTreeSet::new();
+        indices.extend(self.replaced_segments.keys().copied());
+        indices.extend(self.removed_segment_indexes.iter().copied());
+        indices
+            .into_iter()
+            .filter_map(|idx| base_snapshot.segments.get(idx).map(|loc| loc.0.clone()))
+            .collect()
+    }
 }
 
 pub struct SegmentCompactMutator {
@@ -87,6 +106,8 @@ pub struct SegmentCompactMutator {
     /// Named in the error of a missing segment file.
     file_owner: Arc<TableFileOwner>,
     table_meta_timestamps: TableMetaTimestamps,
+    pub(crate) claimed_segments: HashSet<String>,
+    pub(crate) max_touched_segments: Option<usize>,
 }
 
 impl SegmentCompactMutator {
@@ -110,6 +131,8 @@ impl SegmentCompactMutator {
             partition_key_id: None,
             file_owner,
             table_meta_timestamps,
+            claimed_segments: HashSet::new(),
+            max_touched_segments: None,
         })
     }
 
@@ -150,6 +173,8 @@ impl SegmentCompactMutator {
         );
         compactor.partition_key_count = self.partition_key_count;
         compactor.partition_key_id = self.partition_key_id;
+        compactor.claimed_segments = self.claimed_segments.clone();
+        compactor.max_touched_segments = self.max_touched_segments;
 
         self.compaction = compactor
             .compact(
@@ -197,6 +222,9 @@ pub struct SegmentCompactor<'a> {
     // accumulated compaction state
     compacted_state: SegmentCompactionState,
     table_meta_timestamps: TableMetaTimestamps,
+    claimed_segments: HashSet<String>,
+    max_touched_segments: Option<usize>,
+    submitted_segments: usize,
 }
 
 impl<'a> SegmentCompactor<'a> {
@@ -245,6 +273,9 @@ impl<'a> SegmentCompactor<'a> {
             location_generator,
             compacted_state: Default::default(),
             table_meta_timestamps,
+            claimed_segments: HashSet::new(),
+            max_touched_segments: None,
+            submitted_segments: 0,
         }
     }
 
@@ -301,23 +332,36 @@ impl<'a> SegmentCompactor<'a> {
             .as_ref()
             .map(|key| key.cluster_key_id());
         let mut chunk_end = selected;
-        for locations in segments.rchunks(chunk_size) {
+        'chunks: for locations in segments.rchunks(chunk_size) {
             let chunk_start = chunk_end - locations.len();
             chunk_end = chunk_start;
+            let mut to_read = Vec::with_capacity(locations.len());
+            let mut to_read_indices = Vec::with_capacity(locations.len());
+            for (offset, loc) in locations.iter().enumerate() {
+                if self.claimed_segments.contains(&loc.0) {
+                    self.compacted_state.skipped_claimed_segments = true;
+                    continue;
+                }
+                to_read.push(loc.clone());
+                to_read_indices.push(chunk_start + offset);
+            }
+            if to_read.is_empty() {
+                continue;
+            }
             let mut chunk = SegmentsIO::read_segments_with_semaphore(
                 self.operator.clone(),
                 self.schema.clone(),
-                locations,
+                &to_read,
                 CachePolicy::READ_ONLY.at_most(self.merge_tasks.cache_policy),
                 self.merge_tasks.io_permits.clone(),
             )
             .await?
             .into_iter()
-            .enumerate()
+            .zip(to_read_indices)
             .rev()
-            .map(|(idx, segment)| {
+            .map(|(segment, idx)| {
                 segment
-                    .map(|segment| (chunk_start + idx, segment))
+                    .map(|segment| (idx, segment))
                     .map_err(|err| self.file_owner.missing_file_error("Segment file", err))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -331,6 +375,15 @@ impl<'a> SegmentCompactor<'a> {
                 });
             }
             for (idx, segment) in chunk {
+                if let Some(cap) = self.max_touched_segments
+                    && self.submitted_segments + self.fragmented_segments.len() + 1 > cap
+                {
+                    self.compact_fragments().await?;
+                    if self.submitted_segments + 1 > cap {
+                        self.compacted_state.stopped_at_touched_limit = true;
+                        break 'chunks;
+                    }
+                }
                 self.add(idx, segment, &segments[idx]).await?;
                 self.num_planned += 1;
             }
@@ -419,6 +472,7 @@ impl<'a> SegmentCompactor<'a> {
         let location = self
             .location_generator
             .gen_segment_info_location(self.table_meta_timestamps, false);
+        self.submitted_segments += fragments.len();
         if let Some(result) = self.merge_tasks.submit(fragments, location).await? {
             self.apply_merge_result(result);
         }

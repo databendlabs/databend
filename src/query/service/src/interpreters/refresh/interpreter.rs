@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use databend_common_ast::ast::FormatTreeNode;
 use databend_common_catalog::catalog_kind::CATALOG_DEFAULT;
 use databend_common_catalog::database::Database;
 use databend_common_catalog::database::is_system_database;
@@ -23,7 +24,9 @@ use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::types::UInt64Type;
+use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_meta_app::schema::is_materialized_view_engine;
+use databend_common_sql::MetadataRef;
 use databend_common_sql::plans::RefreshPlan;
 use databend_common_sql::plans::RefreshScope;
 use databend_common_storages_fuse::FuseTable;
@@ -33,6 +36,7 @@ use log::info;
 use super::table_refresh::REFRESH;
 use super::table_refresh::RefreshRequest;
 use super::table_refresh::RefreshTarget;
+use super::table_refresh::explain_table_refresh;
 use super::table_refresh::is_known_clean;
 use super::table_refresh::refresh_table;
 use super::table_refresh::resolve_database;
@@ -41,6 +45,8 @@ use crate::interpreters::access::check_refresh_mv_source_access;
 use crate::interpreters::common::MaintenanceReport;
 use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::check_expected_table_id;
+use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
+use crate::physical_plans::PhysicalPlan;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextQueryState;
@@ -86,15 +92,65 @@ impl Interpreter for RefreshInterpreter {
     }
 }
 
+pub(crate) enum RefreshExplainPlan {
+    Physical(PhysicalPlan, MetadataRef),
+    Tree(FormatTreeNode<String>),
+}
+
 impl RefreshInterpreter {
-    pub(crate) async fn refresh(&self) -> Result<Vec<MaintenanceReport>> {
+    /// Plans round 1 without acquiring segment claims or mutating state, for `EXPLAIN`.
+    pub(crate) async fn explain_plan(&self) -> Result<RefreshExplainPlan> {
         match &self.plan.scope {
-            RefreshScope::Table { .. } => Ok(vec![self.refresh_one().await?]),
-            RefreshScope::Tables { .. } => self.refresh_many().await,
+            RefreshScope::Table { .. } => {
+                let (target, request) = self.resolve_table_request().await?;
+                match explain_table_refresh(&self.ctx, &target, &request).await? {
+                    Some((physical_plan, metadata)) => {
+                        Ok(RefreshExplainPlan::Physical(physical_plan, metadata))
+                    }
+                    None => Ok(RefreshExplainPlan::Tree(FormatTreeNode::new(
+                        "RefreshNoOp".to_string(),
+                    ))),
+                }
+            }
+            RefreshScope::Tables {
+                catalog, database, ..
+            } => {
+                let scope = match database {
+                    Some(db) => format!("{catalog}.{db}"),
+                    None => format!("{catalog}.*"),
+                };
+                let claims = SegmentClaimCoordinator::new(&self.ctx, true, false)?;
+                let coordination = if claims.is_enabled() {
+                    format!(
+                        "segment_claims (max_segments_per_round: {})",
+                        MAX_SEGMENT_LOCATIONS_PER_CLAIM
+                    )
+                } else {
+                    "none".to_string()
+                };
+                let mut children = vec![FormatTreeNode::new(format!("scope: {scope}"))];
+                if let Some(limit) = self.plan.limit {
+                    children.push(FormatTreeNode::new(format!("limit: {limit}")));
+                }
+                children.push(FormatTreeNode::new(format!("coordination: {coordination}")));
+                Ok(RefreshExplainPlan::Tree(FormatTreeNode::with_children(
+                    "RefreshTables".to_string(),
+                    children,
+                )))
+            }
         }
     }
 
-    async fn refresh_one(&self) -> Result<MaintenanceReport> {
+    pub(crate) fn refresh(&self) -> futures::future::BoxFuture<'_, Result<Vec<MaintenanceReport>>> {
+        Box::pin(async move {
+            match &self.plan.scope {
+                RefreshScope::Table { .. } => Ok(vec![self.refresh_one().await?]),
+                RefreshScope::Tables { .. } => self.refresh_many().await,
+            }
+        })
+    }
+
+    async fn resolve_table_request(&self) -> Result<(RefreshTarget, RefreshRequest)> {
         let RefreshScope::Table {
             catalog,
             database,
@@ -135,8 +191,14 @@ impl RefreshInterpreter {
             location_selection: self.plan.location_selection.clone(),
             selection: self.plan.selection.clone(),
             limit: self.plan.limit,
+            recheck_virtual_column_access: true,
         };
-        refresh_table(ctx, &target, &request).await
+        Ok((target, request))
+    }
+
+    async fn refresh_one(&self) -> Result<MaintenanceReport> {
+        let (target, request) = self.resolve_table_request().await?;
+        refresh_table(&self.ctx, &target, &request).await
     }
 
     /// Refreshes the tables one after another, the small ones first. A table that fails is

@@ -694,6 +694,10 @@ impl QueryEntry {
             | Plan::TruncateTable(_) => {
                 return true;
             }
+            // The `REFRESH <kind>` statements are not queued.
+            Plan::Refresh(v) if !v.legacy_scalar_output => {
+                return true;
+            }
             Plan::CreateTable(v) if v.as_select.is_some() => {
                 return true;
             }

@@ -14,6 +14,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
@@ -83,6 +84,7 @@ use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::operations::BlockMetaIndex;
 use crate::operations::MutationLogEntry;
+use crate::operations::PlanOutcome;
 
 /// Equidistant blocks sampled per legacy segment lacking persisted path stats.
 /// Retained in memory (up to `MAX_PRESAMPLED_BYTES`) so local workers build
@@ -145,6 +147,7 @@ pub struct PlannedVirtualColumnRefresh {
     /// on blocks already proven pathless during planning, committed directly on the coordinator.
     pub empty_path_mutations: Vec<MutationLogEntry>,
     pub bypassed_blocks_by_segment: HashMap<usize, u64>,
+    pub exhausted_snapshot: bool,
 }
 
 pub fn virtual_column_source_fields(table_schema: &TableSchemaRef) -> (TableSchemaRef, Vec<usize>) {
@@ -453,10 +456,13 @@ struct PlannedSegment {
 /// decided.
 struct RefreshPlanCollector {
     user_limit: usize,
+    max_segments: Option<usize>,
     overwrite: bool,
     block_filter: Option<String>,
     matched_selection: bool,
     selected_blocks: usize,
+    selected_segments: usize,
+    stopped_early: bool,
     part_infos: Vec<PartInfoPtr>,
     segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
     empty_path_mutations: Vec<MutationLogEntry>,
@@ -467,16 +473,20 @@ struct RefreshPlanCollector {
 impl RefreshPlanCollector {
     fn new(
         user_limit: usize,
+        max_segments: Option<usize>,
         overwrite: bool,
         block_filter: Option<String>,
         matched_selection: bool,
     ) -> Self {
         Self {
             user_limit,
+            max_segments,
             overwrite,
             block_filter,
             matched_selection,
             selected_blocks: 0,
+            selected_segments: 0,
+            stopped_early: false,
             part_infos: Vec::new(),
             segment_layouts: HashMap::new(),
             empty_path_mutations: Vec::new(),
@@ -486,6 +496,13 @@ impl RefreshPlanCollector {
     }
 
     fn decide(&mut self, block_metas: &[Arc<BlockMeta>]) -> SegmentDecision {
+        if self
+            .max_segments
+            .is_some_and(|cap| self.selected_segments >= cap)
+        {
+            self.stopped_early = true;
+            return SegmentDecision::Stop;
+        }
         let selection = select_segment_blocks(
             block_metas,
             self.overwrite,
@@ -495,7 +512,10 @@ impl RefreshPlanCollector {
         );
         let selected = match selection {
             SegmentSelection::Unmatched => return SegmentDecision::Skip,
-            SegmentSelection::OverLimit => return SegmentDecision::Stop,
+            SegmentSelection::OverLimit => {
+                self.stopped_early = true;
+                return SegmentDecision::Stop;
+            }
             SegmentSelection::Selected(selected) => selected,
         };
         if self.block_filter.is_some() {
@@ -516,6 +536,7 @@ impl RefreshPlanCollector {
             layout,
         } = planned;
         let Some(layout) = layout else {
+            let mut mutated = false;
             for (block_idx, bm) in selected {
                 if let Some(progress) = sampled_empty.get(&bm.location.0) {
                     self.bypassed_progress.rows += progress.rows;
@@ -526,16 +547,27 @@ impl RefreshPlanCollector {
                     };
                     if let Some(entry) = empty_virtual_paths_mutation(index, bm) {
                         self.empty_path_mutations.push(entry);
+                        mutated = true;
                     }
                 }
             }
-            return if self.block_filter.is_some() {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            };
+            if mutated {
+                self.selected_segments += 1;
+            }
+            if self.block_filter.is_some() {
+                return ControlFlow::Break(());
+            }
+            if self
+                .max_segments
+                .is_some_and(|cap| self.selected_segments >= cap)
+            {
+                self.stopped_early = true;
+                return ControlFlow::Break(());
+            }
+            return ControlFlow::Continue(());
         };
         self.segment_layouts.insert(segment_idx, Arc::new(layout));
+        self.selected_segments += 1;
         self.selected_blocks += selected.len();
         for (block_idx, bm) in selected {
             let index = BlockMetaIndex {
@@ -557,9 +589,15 @@ impl RefreshPlanCollector {
                     .push(VirtualColumnRefreshPartInfo::create(index, bm));
             }
         }
-        if self.block_filter.is_some()
-            || (self.user_limit > 0 && self.selected_blocks >= self.user_limit)
+        if self.block_filter.is_some() {
+            return ControlFlow::Break(());
+        }
+        if (self.user_limit > 0 && self.selected_blocks >= self.user_limit)
+            || self
+                .max_segments
+                .is_some_and(|cap| self.selected_segments >= cap)
         {
+            self.stopped_early = true;
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
@@ -934,7 +972,9 @@ pub async fn plan_refresh_virtual_column(
     limit: Option<u64>,
     overwrite: bool,
     selection: Option<RefreshSelection>,
-) -> Result<Option<PlannedVirtualColumnRefresh>> {
+    claimed_segments: &HashSet<String>,
+    max_segments: Option<usize>,
+) -> Result<PlanOutcome<PlannedVirtualColumnRefresh>> {
     if !fuse_table.enable_virtual_column() {
         return Err(ErrorCode::VirtualColumnError(
             "Virtual column write is disabled for table, set table option enable_virtual_column=true first",
@@ -947,7 +987,7 @@ pub async fn plan_refresh_virtual_column(
         if let Some(sel) = selection.as_ref() {
             return Err(unmatched_selection_error(sel));
         }
-        return Ok(None);
+        return Ok(PlanOutcome::empty(false));
     };
 
     let table_schema = fuse_table.schema();
@@ -966,11 +1006,26 @@ pub async fn plan_refresh_virtual_column(
         None => (None, None),
     };
 
-    let num_candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref()).count();
+    let mut matched_seg_filter = false;
+    let mut skipped_claimed = false;
+    let mut filtered_candidates = Vec::new();
+    for (segment_idx, location) in candidate_segments(&snapshot.segments, seg_filter.as_deref()) {
+        matched_seg_filter = true;
+        if claimed_segments.contains(&location.0) {
+            skipped_claimed = true;
+            continue;
+        }
+        filtered_candidates.push((segment_idx, location));
+    }
+    if seg_filter.is_some() && !matched_seg_filter {
+        return Err(unmatched_selection_error(selection.as_ref().unwrap()));
+    }
+    let num_candidates = filtered_candidates.len();
     if num_candidates == 0 {
-        return match selection.as_ref() {
-            Some(sel) => Err(unmatched_selection_error(sel)),
-            None => Ok(None),
+        return match (selection.as_ref(), skipped_claimed) {
+            (Some(_), true) => Ok(PlanOutcome::empty(true)),
+            (Some(sel), false) => Err(unmatched_selection_error(sel)),
+            (None, _) => Ok(PlanOutcome::empty(skipped_claimed)),
         };
     }
 
@@ -1000,13 +1055,14 @@ pub async fn plan_refresh_virtual_column(
     let mut samples = OrderedTasks::default();
     let mut collector = RefreshPlanCollector::new(
         user_limit,
+        max_segments,
         overwrite,
         block_filter.map(str::to_owned),
         seg_filter.is_some(),
     );
     let abort_notify = ctx.get_abort_notify();
     let aborted = || abort_error(ctx.check_aborting());
-    let mut candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref());
+    let mut candidates = filtered_candidates.into_iter();
     let mut deciding = true;
     loop {
         if ctx.check_aborting().is_err() || abort_notify.has_notified() {
@@ -1062,12 +1118,15 @@ pub async fn plan_refresh_virtual_column(
             break;
         }
     }
+    let has_more_candidates =
+        candidates.next().is_some() || !segments.pending.is_empty() || !samples.pending.is_empty();
     drop(samples);
     drop(segments);
     drop(candidates);
 
     let RefreshPlanCollector {
         matched_selection,
+        stopped_early,
         part_infos,
         segment_layouts,
         empty_path_mutations,
@@ -1076,10 +1135,13 @@ pub async fn plan_refresh_virtual_column(
         ..
     } = collector;
     if let (Some(sel), false) = (selection.as_ref(), matched_selection) {
+        if skipped_claimed {
+            return Ok(PlanOutcome::empty(true));
+        }
         return Err(unmatched_selection_error(sel));
     }
     if part_infos.is_empty() && empty_path_mutations.is_empty() {
-        return Ok(None);
+        return Ok(PlanOutcome::empty(skipped_claimed));
     }
     if bypassed_progress.rows > 0 || bypassed_progress.bytes > 0 {
         ctx.get_scan_progress().incr(&bypassed_progress);
@@ -1094,14 +1156,18 @@ pub async fn plan_refresh_virtual_column(
         window
     );
     let presampled_blocks = std::mem::take(&mut planner.presample.lock().blocks);
-    Ok(Some(PlannedVirtualColumnRefresh {
-        snapshot,
-        parts: Partitions::create(PartitionsShuffleKind::Mod, part_infos),
-        segment_layouts,
-        presampled_blocks: Arc::new(Mutex::new(presampled_blocks)),
-        empty_path_mutations,
-        bypassed_blocks_by_segment,
-    }))
+    Ok(PlanOutcome::planned(
+        PlannedVirtualColumnRefresh {
+            snapshot,
+            parts: Partitions::create(PartitionsShuffleKind::Mod, part_infos),
+            segment_layouts,
+            presampled_blocks: Arc::new(Mutex::new(presampled_blocks)),
+            empty_path_mutations,
+            bypassed_blocks_by_segment,
+            exhausted_snapshot: !(stopped_early && has_more_candidates) && !skipped_claimed,
+        },
+        skipped_claimed,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1949,7 +2015,7 @@ mod tests {
 
     #[test]
     fn test_collector_keeps_snapshot_order_and_stops_at_limit() {
-        let mut c = RefreshPlanCollector::new(0, false, None, false);
+        let mut c = RefreshPlanCollector::new(0, None, false, None, false);
         for planned_segment in [
             planned(0, 2, some_layout()),
             // No JSON paths: neither its blocks nor its layout are planned.
@@ -1974,7 +2040,7 @@ mod tests {
         // LIMIT 3: segment 0 takes 2 blocks; a pathless segment uses none of the
         // limit; a 2-block segment no longer fits and stops planning before it is
         // sampled.
-        let mut c = RefreshPlanCollector::new(3, false, None, false);
+        let mut c = RefreshPlanCollector::new(3, None, false, None, false);
         let SegmentDecision::Sample(selected) = c.decide(&legacy_segment(2)) else {
             panic!("segment 0 must be sampled");
         };
@@ -1996,7 +2062,7 @@ mod tests {
         assert_eq!(collected_indices(&c), vec![(0, 0), (0, 1), (2, 0)]);
 
         // The first segment is taken even when larger than LIMIT.
-        let mut c = RefreshPlanCollector::new(1, false, None, false);
+        let mut c = RefreshPlanCollector::new(1, None, false, None, false);
         assert!(matches!(
             c.decide(&legacy_segment(4)),
             SegmentDecision::Sample(_)
@@ -2006,7 +2072,7 @@ mod tests {
     #[test]
     fn test_collector_block_selection_stops_at_matching_segment() {
         let target = Some("1/b/1.parquet".to_string());
-        let mut c = RefreshPlanCollector::new(0, false, target.clone(), false);
+        let mut c = RefreshPlanCollector::new(0, None, false, target.clone(), false);
         let mut other = test_block_meta(None);
         other.location = ("1/b/other.parquet".to_string(), 0);
         assert_eq!(c.decide(&[Arc::new(other)]), SegmentDecision::Skip);
@@ -2020,7 +2086,7 @@ mod tests {
         assert_eq!(collected_indices(&c), vec![(4, 0), (4, 1)]);
 
         // The matching segment without paths: matched, no parts.
-        let mut c = RefreshPlanCollector::new(0, false, target.clone(), false);
+        let mut c = RefreshPlanCollector::new(0, None, false, target.clone(), false);
         assert!(matches!(
             c.decide(&legacy_segment(2)),
             SegmentDecision::Sample(_)
@@ -2037,12 +2103,12 @@ mod tests {
             virtual_columns_complete: true,
         }));
         fresh.location = ("1/b/1.parquet".to_string(), 0);
-        let mut c = RefreshPlanCollector::new(0, false, target, false);
+        let mut c = RefreshPlanCollector::new(0, None, false, target, false);
         assert_eq!(c.decide(&[Arc::new(fresh)]), SegmentDecision::Stop);
         assert!(c.matched_selection);
 
         // A segment selection matched up front stays matched.
-        assert!(RefreshPlanCollector::new(0, false, None, true).matched_selection);
+        assert!(RefreshPlanCollector::new(0, None, false, None, true).matched_selection);
     }
 
     #[test]
@@ -2589,7 +2655,7 @@ mod tests {
             virtual_columns_complete: true,
         }));
         unsampled_sidecar.location = ("1/b/unsampled.parquet".to_string(), 0);
-        let mut c = RefreshPlanCollector::new(2, true, None, false);
+        let mut c = RefreshPlanCollector::new(2, None, true, None, false);
         assert!(
             c.accept(PlannedSegment {
                 segment_idx: 0,

@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_ast::ast::Expr;
 use databend_common_catalog::database::Database;
-use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
@@ -25,10 +25,11 @@ use databend_common_exception::Result;
 use databend_common_expression::ComputedExpr;
 use databend_common_license::license::Feature;
 use databend_common_license::license_manager::LicenseManagerSwitch;
-use databend_common_meta_app::schema::TableIndexType;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::LockGuard;
 use databend_common_pipeline::core::always_callback;
+use databend_common_sql::MetadataRef;
+use databend_common_sql::bind_table;
 use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_sql::plans::RefreshSelection;
 use databend_common_storages_fuse::FuseTable;
@@ -36,16 +37,22 @@ use databend_common_storages_fuse::operations::PlannedUnifiedRefresh;
 use databend_common_storages_fuse::operations::RefreshCleanLedger;
 use databend_common_storages_fuse::operations::RefreshCommitOutcome;
 use databend_common_storages_fuse::operations::RefreshCommitReceipt;
+use databend_common_storages_fuse::operations::RefreshPlanOptions;
 use databend_common_storages_fuse::operations::compute_refresh_digest;
 use databend_common_storages_fuse::operations::plan_unified_refresh;
-use databend_common_storages_fuse::operations::virtual_column_source_fields;
 
 use super::filter::resolve_refresh_filter;
+use crate::interpreters::access::check_refresh_virtual_column_access;
 use crate::interpreters::common::MaintenanceMeter;
 use crate::interpreters::common::MaintenanceReport;
 use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::block_count;
 use crate::interpreters::common::check_expected_table_id;
+use crate::interpreters::common::segment_claim::MAX_SEGMENT_CLAIM_RETRIES;
+use crate::interpreters::common::segment_claim::SegmentClaimAttempt;
+use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
+use crate::interpreters::common::segment_claim::sleep_claim_backoff;
+use crate::physical_plans::PhysicalPlan;
 use crate::physical_plans::build_refresh_physical_plan;
 use crate::pipelines::executor::ExecutorSettings;
 use crate::pipelines::executor::PipelineCompleteExecutor;
@@ -62,7 +69,7 @@ use crate::sessions::TableContextTelemetry;
 /// The name of the action in the report.
 pub(super) const REFRESH: &str = "REFRESH";
 
-/// Plans again this often if other statements replace the segments being refreshed.
+/// Plans again this often if other statements replace the segments being refreshed without progress.
 const MAX_REPLANS: usize = 3;
 
 /// A table as resolved when the statement started. Later loads must find the same IDs.
@@ -126,6 +133,9 @@ pub(super) struct RefreshRequest {
     pub location_selection: Option<RefreshSelection>,
     pub selection: Option<Expr>,
     pub limit: Option<u64>,
+    /// Table-scoped `REFRESH` only checks `SUPER` at authorization time when virtual columns are
+    /// enabled then. Recheck on reload in case `enable_virtual_column` was turned on meanwhile.
+    pub recheck_virtual_column_access: bool,
 }
 
 impl RefreshRequest {
@@ -135,6 +145,7 @@ impl RefreshRequest {
             location_selection: None,
             selection: None,
             limit,
+            recheck_virtual_column_access: false,
         }
     }
 
@@ -161,36 +172,6 @@ impl RefreshRequest {
                 .check_enterprise_enabled(ctx.get_license_key(), Feature::ComputedColumn)?;
         }
         Ok(())
-    }
-
-    /// Refreshes of ngram indexes and virtual columns wait for each other and for a vacuum of
-    /// the virtual columns, instead of building the same files twice. Correctness does not
-    /// depend on it: a refresh only adds files, and conflicts are resolved at commit.
-    fn needs_table_lock(&self, table: &FuseTable) -> bool {
-        if table.is_temp() {
-            return false;
-        }
-        let indexes = &table.get_table_info().meta.indexes;
-        let any_ngram = || {
-            indexes
-                .values()
-                .any(|index| index.index_type == TableIndexType::Ngram)
-        };
-        match &self.component {
-            RefreshComponentFilter::All => {
-                any_ngram()
-                    || (table.enable_virtual_column()
-                        && !virtual_column_source_fields(&table.schema()).1.is_empty())
-            }
-            RefreshComponentFilter::Indexes { names, .. } if names.is_empty() => any_ngram(),
-            RefreshComponentFilter::Indexes { names, .. } => names.iter().any(|name| {
-                indexes
-                    .get(name)
-                    .is_some_and(|index| index.index_type == TableIndexType::Ngram)
-            }),
-            RefreshComponentFilter::VirtualColumns { .. } => true,
-            RefreshComponentFilter::StoredColumns { .. } => false,
-        }
     }
 }
 
@@ -238,7 +219,74 @@ pub(super) fn is_known_clean(ctx: &QueryContext, catalog: &str, table: &FuseTabl
     ))
 }
 
-/// Refreshes one table: reads each block that misses something once, and commits once.
+/// Plans round 1 of a table refresh without acquiring segment claims, writing to storage, or
+/// updating the clean ledger, for `EXPLAIN`.
+pub(super) async fn explain_table_refresh(
+    ctx: &Arc<QueryContext>,
+    target: &RefreshTarget,
+    request: &RefreshRequest,
+) -> Result<Option<(PhysicalPlan, MetadataRef)>> {
+    ctx.clear_table_meta_timestamps_cache();
+    let table = target.load(ctx).await?;
+    let (location, push_down) =
+        resolve_refresh_filter(ctx, &table, &request.location_selection, &request.selection)?;
+    let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+    if request.recheck_virtual_column_access
+        && request.component == RefreshComponentFilter::All
+        && fuse_table.enable_virtual_column()
+    {
+        check_refresh_virtual_column_access(
+            ctx.clone(),
+            &target.catalog,
+            &target.database,
+            &target.table,
+        )
+        .await?;
+    }
+    request.check_license(ctx, fuse_table)?;
+
+    let batch_block_limit = ctx.get_settings().get_compact_max_block_selection()?.max(1);
+    let is_vc_overwrite = matches!(request.component, RefreshComponentFilter::VirtualColumns {
+        overwrite: true
+    });
+    let claims = SegmentClaimCoordinator::new(ctx.as_ref(), true, fuse_table.is_temp())?;
+    let (round_block_limit, round_seg_limit) = if is_vc_overwrite {
+        (request.limit, None)
+    } else {
+        let blocks = match request.limit {
+            Some(0) => Some(0),
+            Some(rem) => Some(rem.min(batch_block_limit)),
+            None => Some(batch_block_limit),
+        };
+        (blocks, claims.max_segments_per_round())
+    };
+
+    let Some(plan) = plan_unified_refresh(
+        ctx.clone(),
+        fuse_table,
+        &request.component,
+        RefreshPlanOptions {
+            push_down,
+            location_selection: location,
+            block_limit: round_block_limit,
+            max_segments: round_seg_limit,
+            claimed_segments: None,
+        },
+    )
+    .await?
+    .plan
+    else {
+        return Ok(None);
+    };
+
+    let phys_plan = build_refresh_physical_plan(ctx, fuse_table, plan, None)?;
+    let (_, metadata) = bind_table(table)?;
+    Ok(Some((phys_plan, metadata)))
+}
+
+/// Refreshes one table without taking a table lock: reads each block that misses something once
+/// and commits in bounded rounds using segment claims so long-running refreshes never block DML
+/// and never lose committed progress on conflict or cancellation.
 ///
 /// If other statements replace some of the segments meanwhile, the refresh of the others is
 /// kept and the rest is planned again.
@@ -251,12 +299,21 @@ pub(super) async fn refresh_table(
     let mut report = target.report(MaintenanceStatus::Clean);
     let mut remaining = request.limit;
     let mut first_digest = None;
+    let batch_block_limit = ctx.get_settings().get_compact_max_block_selection()?.max(1);
+    let is_vc_overwrite = matches!(request.component, RefreshComponentFilter::VirtualColumns {
+        overwrite: true
+    });
+    let mut conflict_retries = 0usize;
+    let mut claim_retries = 0usize;
+    let mut any_skipped_claimed = false;
+    let mut started = false;
 
-    for attempt in 0.. {
-        if attempt > MAX_REPLANS {
+    loop {
+        if conflict_retries > MAX_REPLANS {
             return Err(ErrorCode::StorageOther(format!(
-                "Concurrent statements kept replacing the segments of '{}' during {attempt} refreshes",
+                "Concurrent statements kept replacing the segments of '{}' during {} refreshes",
                 target.label(),
+                conflict_retries,
             )));
         }
         ctx.check_aborting()
@@ -264,61 +321,149 @@ pub(super) async fn refresh_table(
         ctx.clear_table_meta_timestamps_cache();
         ctx.clear_pending_round_error();
 
-        let (table, lock_guard) = load_and_lock(ctx, target, request).await?;
+        let table = target.load(ctx).await?;
         let (location, push_down) =
             resolve_refresh_filter(ctx, &table, &request.location_selection, &request.selection)?;
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
+        if request.recheck_virtual_column_access
+            && request.component == RefreshComponentFilter::All
+            && fuse_table.enable_virtual_column()
+        {
+            check_refresh_virtual_column_access(
+                ctx.clone(),
+                &target.catalog,
+                &target.database,
+                &target.table,
+            )
+            .await?;
+        }
         request.check_license(ctx, fuse_table)?;
-        if attempt == 0 {
+        if !started {
             report.blocks_before = block_count(&table);
+            started = true;
         }
         report.blocks_after = block_count(&table);
         let proof = CleanProof::of(ctx, fuse_table)?;
-        // Blocks refreshed by an earlier attempt prove nothing about other definitions.
+        // Blocks refreshed by an earlier round prove nothing about other definitions.
         let can_certify =
             request.covers_table() && *first_digest.get_or_insert(proof.digest) == proof.digest;
 
-        let Some(plan) = plan_unified_refresh(
+        let claims = SegmentClaimCoordinator::new(ctx.as_ref(), true, fuse_table.is_temp())?;
+        let claimed_segments = claims
+            .claimed_segments(ctx.as_ref(), target.table_id)
+            .await?;
+
+        let (round_block_limit, round_seg_limit) = if is_vc_overwrite {
+            (remaining, None)
+        } else {
+            let blocks = match remaining {
+                Some(0) => Some(0),
+                Some(rem) => Some(rem.min(batch_block_limit)),
+                None => Some(batch_block_limit),
+            };
+            (blocks, claims.max_segments_per_round())
+        };
+
+        let outcome = plan_unified_refresh(
             ctx.clone(),
             fuse_table,
             &request.component,
-            push_down,
-            location,
-            remaining,
+            RefreshPlanOptions {
+                push_down,
+                location_selection: location,
+                block_limit: round_block_limit,
+                max_segments: round_seg_limit,
+                claimed_segments: Some(&claimed_segments),
+            },
         )
-        .await?
-        else {
-            if can_certify {
+        .await?;
+        any_skipped_claimed |= outcome.skipped_claimed;
+
+        let Some(plan) = outcome.plan else {
+            if outcome.skipped_claimed && claim_retries < MAX_SEGMENT_CLAIM_RETRIES {
+                claim_retries += 1;
+                sleep_claim_backoff().await;
+                continue;
+            }
+            if can_certify && !any_skipped_claimed {
                 proof.certify(ctx, target, proof.snapshot.clone());
             }
             break;
         };
 
+        let target_segments: Vec<String> = plan
+            .seg_stats
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|idx| plan.snapshot.segments.get(idx).map(|loc| loc.0.clone()))
+            .collect();
+        let claim_guard = match claims
+            .try_claim(ctx.clone(), target.table_id, target_segments)
+            .await?
+        {
+            SegmentClaimAttempt::Acquired(guard) => guard,
+            SegmentClaimAttempt::Contended => {
+                any_skipped_claimed = true;
+                if claim_retries >= MAX_SEGMENT_CLAIM_RETRIES {
+                    break;
+                }
+                claim_retries += 1;
+                sleep_claim_backoff().await;
+                continue;
+            }
+        };
+
         let exhausted = plan.exhausted_snapshot;
         let deferred = plan.deferred_vector_after_stored;
         let segments = plan.seg_stats.clone();
-        let outcome = execute(ctx, target, fuse_table, plan, lock_guard).await?;
+        let had_claim = claim_guard.is_some();
+        let exec_res = execute(ctx, target, fuse_table, plan, claim_guard).await;
+        if had_claim {
+            claims.wait_released(ctx.as_ref(), target.table_id).await;
+        }
+        let outcome = exec_res?;
         let (superseded, committed) = match outcome {
-            RefreshCommitOutcome::SupersededNoop => continue,
+            RefreshCommitOutcome::SupersededNoop => {
+                conflict_retries += 1;
+                continue;
+            }
             RefreshCommitOutcome::InPlaceNoSnapshot => (HashSet::new(), proof.snapshot.clone()),
             // A commit onto a snapshot this refresh did not plan certifies nothing.
             RefreshCommitOutcome::Committed(snapshot, direct, superseded) => {
                 (superseded, direct.then_some(snapshot))
             }
         };
+        let mut round_blocks = 0u64;
+        let mut round_virtual = 0u64;
         for (segment, (blocks, components)) in segments {
             if !superseded.contains(&segment) {
+                round_blocks += blocks;
+                round_virtual += components.virtual_blocks;
                 report.refreshed_blocks += blocks;
                 report.components.merge(components);
                 remaining = remaining.map(|limit| limit.saturating_sub(blocks));
             }
         }
-        if !superseded.is_empty() && remaining != Some(0) {
+        let progressed = round_blocks > 0 || round_virtual > 0;
+        if progressed {
+            conflict_retries = 0;
+            claim_retries = 0;
+        } else if !superseded.is_empty() {
+            conflict_retries += 1;
+        }
+
+        if remaining != Some(0)
+            && !is_vc_overwrite
+            && (!exhausted || !superseded.is_empty())
+            && (progressed || !superseded.is_empty())
+        {
             continue;
         }
         if remaining == Some(0) && (!exhausted || !superseded.is_empty()) {
             report.status = MaintenanceStatus::PartialLimit;
-        } else if can_certify && exhausted && !deferred {
+        } else if can_certify && exhausted && !deferred && !any_skipped_claimed {
             proof.certify(ctx, target, committed);
         }
         break;
@@ -331,27 +476,6 @@ pub(super) async fn refresh_table(
     meter.stop(ctx, &mut report);
     report.log();
     Ok(report)
-}
-
-/// Loads the table, again after waiting for its lock if the refresh needs that.
-async fn load_and_lock(
-    ctx: &Arc<QueryContext>,
-    target: &RefreshTarget,
-    request: &RefreshRequest,
-) -> Result<(Arc<dyn Table>, Option<Arc<LockGuard>>)> {
-    let table = target.load(ctx).await?;
-    if !request.needs_table_lock(FuseTable::try_from_table(table.as_ref())?) {
-        return Ok((table, None));
-    }
-    let guard = ctx
-        .clone()
-        .acquire_table_lock_by_id(
-            &target.catalog,
-            target.table_id,
-            &LockTableOption::LockWithRetry,
-        )
-        .await?;
-    Ok((target.load(ctx).await?, guard))
 }
 
 async fn execute(

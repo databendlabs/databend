@@ -25,4 +25,5 @@ mod table_refresh;
 
 pub(crate) use filter::is_pure_location_refresh_selection;
 pub(crate) use filter::validate_refresh_data_predicate;
+pub(crate) use interpreter::RefreshExplainPlan;
 pub use interpreter::RefreshInterpreter;

@@ -75,6 +75,16 @@ impl PlannedUnifiedRefresh {
     }
 }
 
+/// Optional scoping, bounds, and concurrency filters for planning a unified refresh round.
+#[derive(Default)]
+pub struct RefreshPlanOptions<'a> {
+    pub push_down: Option<cplan::PushDownInfo>,
+    pub location_selection: Option<RefreshSelection>,
+    pub block_limit: Option<u64>,
+    pub max_segments: Option<usize>,
+    pub claimed_segments: Option<&'a HashSet<String>>,
+}
+
 const VC_DISABLED_MSG: &str =
     "Virtual column write is disabled for table, set table option enable_virtual_column=true first";
 
@@ -83,29 +93,39 @@ pub async fn plan_unified_refresh(
     ctx: Arc<dyn TableContext>,
     table: &FuseTable,
     component: &RefreshComponentFilter,
-    push_down: Option<cplan::PushDownInfo>,
-    location_selection: Option<RefreshSelection>,
-    user_block_limit: Option<u64>,
-) -> Result<Option<PlannedUnifiedRefresh>> {
+    options: RefreshPlanOptions<'_>,
+) -> Result<PlanOutcome<PlannedUnifiedRefresh>> {
+    let RefreshPlanOptions {
+        push_down,
+        location_selection,
+        block_limit: user_block_limit,
+        max_segments,
+        claimed_segments,
+    } = options;
+    let empty_claims = HashSet::new();
+    let claimed_segments = claimed_segments.unwrap_or(&empty_claims);
+
     if let RefreshComponentFilter::VirtualColumns { overwrite } = component
         && push_down.is_none()
     {
         if user_block_limit == Some(0) {
             return table
                 .enable_virtual_column()
-                .then_some(None)
+                .then_some(PlanOutcome::empty(false))
                 .ok_or_else(|| ErrorCode::VirtualColumnError(VC_DISABLED_MSG));
         }
-        let Some(vp) = vc_ops::plan_refresh_virtual_column(
+        let outcome = vc_ops::plan_refresh_virtual_column(
             ctx.clone(),
             table,
             user_block_limit,
             *overwrite,
             location_selection,
+            claimed_segments,
+            max_segments,
         )
-        .await?
-        else {
-            return Ok(None);
+        .await?;
+        let Some(vp) = outcome.plan else {
+            return Ok(PlanOutcome::empty(outcome.skipped_claimed));
         };
         let ts = ctx.get_table_meta_timestamps(table, Some(vp.snapshot.clone()))?;
         let mut parts = Vec::with_capacity(vp.parts.len());
@@ -128,27 +148,30 @@ pub async fn plan_unified_refresh(
                 st.0 += cnt;
             }
         }
-        return Ok(Some(PlannedUnifiedRefresh {
-            snapshot: vp.snapshot,
-            parts: cplan::Partitions::create(cplan::PartitionsShuffleKind::Mod, parts),
-            spec_index_names: Vec::new(),
-            active_indexes: Vec::new(),
-            expected_stored_columns: Vec::new(),
-            segment_layouts: vp.segment_layouts,
-            presampled_blocks: vp.presampled_blocks,
-            pre_resolved_mutations: vp.empty_path_mutations,
-            table_meta_timestamps: ts,
-            seg_stats,
-            exhausted_snapshot: user_block_limit.is_none(),
-            deferred_vector_after_stored: false,
-        }));
+        return Ok(PlanOutcome::planned(
+            PlannedUnifiedRefresh {
+                snapshot: vp.snapshot,
+                parts: cplan::Partitions::create(cplan::PartitionsShuffleKind::Mod, parts),
+                spec_index_names: Vec::new(),
+                active_indexes: Vec::new(),
+                expected_stored_columns: Vec::new(),
+                segment_layouts: vp.segment_layouts,
+                presampled_blocks: vp.presampled_blocks,
+                pre_resolved_mutations: vp.empty_path_mutations,
+                table_meta_timestamps: ts,
+                seg_stats,
+                exhausted_snapshot: vp.exhausted_snapshot,
+                deferred_vector_after_stored: false,
+            },
+            outcome.skipped_claimed,
+        ));
     }
 
     let stored_targets = resolve_stored_targets(table, component)?;
     let index_specs = resolve_index_specs(table, component)?;
     if matches!(component, RefreshComponentFilter::Indexes { segment_locs: Some(l), .. } if l.is_empty())
     {
-        return Ok(None);
+        return Ok(PlanOutcome::empty(false));
     }
     if matches!(component, RefreshComponentFilter::VirtualColumns { .. })
         && !table.enable_virtual_column()
@@ -156,7 +179,7 @@ pub async fn plan_unified_refresh(
         return Err(ErrorCode::VirtualColumnError(VC_DISABLED_MSG));
     }
     if user_block_limit == Some(0) {
-        return Ok(None);
+        return Ok(PlanOutcome::empty(false));
     }
 
     let ctx_policy = ctx.cache_policy();
@@ -167,7 +190,7 @@ pub async fn plan_unified_refresh(
         {
             return Err(sel_err(component, sel));
         }
-        return Ok(None);
+        return Ok(PlanOutcome::empty(false));
     };
 
     let (table_schema, sws) = (table.schema(), table.schema_with_stream());
@@ -197,12 +220,14 @@ pub async fn plan_unified_refresh(
     };
 
     if stored_targets.is_empty() && index_specs.is_empty() && vc_active.is_none() {
-        return Ok(None);
+        return Ok(PlanOutcome::empty(false));
     }
     if snapshot.segments.is_empty() {
         return location_selection
             .as_ref()
-            .map_or(Ok(None), |sel| Err(sel_err(component, sel)));
+            .map_or(Ok(PlanOutcome::empty(false)), |sel| {
+                Err(sel_err(component, sel))
+            });
     }
 
     let (seg_filter, blk_filter) = match &location_selection {
@@ -215,7 +240,7 @@ pub async fn plan_unified_refresh(
         _ => None,
     };
 
-    let (mut matched_seg, mut cand_segs) = (false, Vec::new());
+    let (mut matched_seg, mut skipped_claimed, mut cand_segs) = (false, false, Vec::new());
     for (seg_idx, loc) in snapshot.segments.iter().enumerate() {
         if let Some(target) = seg_filter {
             if loc.0 != target {
@@ -224,6 +249,10 @@ pub async fn plan_unified_refresh(
             matched_seg = true;
         }
         if seg_allow.is_none_or(|s| s.contains(loc)) {
+            if claimed_segments.contains(&loc.0) {
+                skipped_claimed = true;
+                continue;
+            }
             cand_segs.push((seg_idx, loc.clone()));
         }
     }
@@ -233,7 +262,7 @@ pub async fn plan_unified_refresh(
         return Err(loc_err(component, "segment_location", target));
     }
     if cand_segs.is_empty() {
-        return Ok(None);
+        return Ok(PlanOutcome::empty(skipped_claimed));
     }
 
     let max_threads = (ctx.get_settings().get_max_threads()? as usize).max(1);
@@ -570,6 +599,13 @@ pub async fn plan_unified_refresh(
 
         let mut seg_iter = segs.into_iter();
         while let Some((seg_idx, _, _, cs)) = seg_iter.next() {
+            if let Some(cap) = max_segments
+                && !seg_stats.contains_key(&seg_idx)
+                && seg_stats.len() >= cap
+            {
+                exhausted_snapshot = false;
+                break 'seg_batches;
+            }
             let (seg_layout, sampled_empty) = vc_layouts.remove(&seg_idx).unwrap_or_default();
             if let Some(layout) = &seg_layout {
                 segment_layouts.insert(seg_idx, Arc::new(layout.clone()));
@@ -630,13 +666,16 @@ pub async fn plan_unified_refresh(
     if let Some(t) = blk_filter
         && !matched_blk_filter
     {
+        if skipped_claimed {
+            return Ok(PlanOutcome::empty(true));
+        }
         return Err(loc_err(component, "block_location", t));
     }
     if bypassed.rows > 0 || bypassed.bytes > 0 {
         ctx.get_scan_progress().incr(&bypassed);
     }
     if parts.is_empty() && pre_resolved_mutations.is_empty() {
-        return Ok(None);
+        return Ok(PlanOutcome::empty(skipped_claimed));
     }
     let has_vec_idx = table
         .get_table_info()
@@ -652,24 +691,24 @@ pub async fn plan_unified_refresh(
         .filter_map(|f| stored_column::stored_sql(f).map(|s| (f.column_id(), s.to_string())))
         .collect();
     let presampled = vc_planner.map(|p| p.take_presampled()).unwrap_or_default();
-    Ok(Some(PlannedUnifiedRefresh {
-        snapshot,
-        parts: cplan::Partitions::create(cplan::PartitionsShuffleKind::Mod, parts),
-        spec_index_names: index_specs.iter().map(|s| s.index.name.clone()).collect(),
-        active_indexes: touched_idx
-            .into_iter()
-            .map(|s| index_specs[s as usize].index.clone())
-            .collect(),
-        expected_stored_columns,
-        segment_layouts,
-        presampled_blocks: Arc::new(Mutex::new(presampled)),
-        pre_resolved_mutations,
-        table_meta_timestamps,
-        seg_stats,
-        exhausted_snapshot: exhausted_snapshot
-            && !has_pruner
-            && blk_filter.is_none()
-            && seg_allow.is_none(),
-        deferred_vector_after_stored: has_vec_idx && !touched_stored.is_empty(),
-    }))
+    Ok(PlanOutcome::planned(
+        PlannedUnifiedRefresh {
+            snapshot,
+            parts: cplan::Partitions::create(cplan::PartitionsShuffleKind::Mod, parts),
+            spec_index_names: index_specs.iter().map(|s| s.index.name.clone()).collect(),
+            active_indexes: touched_idx
+                .into_iter()
+                .map(|s| index_specs[s as usize].index.clone())
+                .collect(),
+            expected_stored_columns,
+            segment_layouts,
+            presampled_blocks: Arc::new(Mutex::new(presampled)),
+            pre_resolved_mutations,
+            table_meta_timestamps,
+            seg_stats,
+            exhausted_snapshot,
+            deferred_vector_after_stored: has_vec_idx && !touched_stored.is_empty(),
+        },
+        skipped_claimed,
+    ))
 }

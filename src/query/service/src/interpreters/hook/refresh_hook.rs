@@ -18,7 +18,6 @@ databend_common_tracing::register_module_tag!("[REFRESH-HOOK]");
 use std::sync::Arc;
 
 use databend_common_catalog::cache_policy::CachePolicy;
-use databend_common_catalog::lock::LockTableOption;
 use databend_common_exception::Result;
 use databend_common_pipeline::core::ExecutionInfo;
 use databend_common_pipeline::core::Pipeline;
@@ -83,19 +82,11 @@ impl TableHookTask {
             return Ok(());
         }
         let mut pipeline = Pipeline::create();
-        let refresh_lock_opt =
-            if self.lock_guard.is_some() || self.lock_opt == LockTableOption::NoLock {
-                // Reuse the handed-over statement lock (or outer MV lifecycle lock).
-                LockTableOption::NoLock
-            } else {
-                LockTableOption::LockWithRetry
-            };
         FuseTable::try_from_table(table.as_ref())?
-            .do_refresh_indexes_with_lock_opt(
+            .do_refresh_indexes(
                 ctx.clone(),
                 &names,
                 Some(ctx.written_segment_locations().list()),
-                &refresh_lock_opt,
                 &mut pipeline,
             )
             .await?;

@@ -15,6 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use databend_common_ast::ast::FormatTreeNode;
 use databend_common_base::base::ProgressValues;
 use databend_common_base::runtime::Runtime;
 use databend_common_catalog::cache_policy::CachePolicy;
@@ -27,6 +28,7 @@ use databend_common_catalog::table::TableExt;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::RemoteExpr;
+use databend_common_meta_app::schema::MAX_SEGMENT_LOCATIONS_PER_CLAIM;
 use databend_common_meta_app::schema::TableInfo;
 use databend_common_pipeline::sources::EmptySource;
 use databend_common_pipeline::sources::PrefetchAsyncSourcer;
@@ -41,6 +43,7 @@ use databend_common_storages_fuse::operations::CompactIndexMerger;
 use databend_common_storages_fuse::operations::CompactLazyPartInfo;
 use databend_common_storages_fuse::operations::CompactSource as FuseCompactSource;
 use databend_common_storages_fuse::operations::CompactTransform;
+use databend_common_storages_fuse::operations::PlanOutcome;
 use databend_common_storages_fuse::operations::TableMutationAggregator;
 use databend_common_storages_fuse::operations::TransformCompactIndexJoin;
 use databend_common_storages_fuse::operations::TransformSerializeBlock;
@@ -56,14 +59,24 @@ use crate::physical_plans::CommitSink;
 use crate::physical_plans::CommitType;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::PhysicalPlanBuilder;
+use crate::physical_plans::format::FormatContext;
+use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::physical_plan::IPhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlan;
 use crate::physical_plans::physical_plan::PhysicalPlanCast;
 use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::pipelines::PipelineBuilder;
+use crate::sessions::TableContext;
 use crate::sessions::TableContextPartitionStats;
 use crate::sessions::TableContextProgress;
 use crate::sessions::TableContextSettings;
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct CompactExplainInfo {
+    pub touched_segments: usize,
+    pub stopped_at_limit: bool,
+    pub coordination: String,
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CompactSource {
@@ -72,6 +85,8 @@ pub struct CompactSource {
     pub table_info: TableInfo,
     pub table_meta_timestamps: TableMetaTimestamps,
     pub ttl: Option<RemoteExpr<String>>,
+    #[serde(default)]
+    pub explain: CompactExplainInfo,
 }
 
 impl CompactSource {
@@ -122,7 +137,60 @@ impl IPhysicalPlan for CompactSource {
             table_info: self.table_info.clone(),
             table_meta_timestamps: self.table_meta_timestamps,
             ttl: self.ttl.clone(),
+            explain: self.explain.clone(),
         })
+    }
+
+    fn formatter(&self) -> Result<Box<dyn PhysicalFormat + '_>> {
+        let is_lazy = self.parts.partitions_type() == PartInfoType::LazyLevel;
+        let mut nodes = vec![
+            FormatTreeNode::new(format!("table: {}", self.table_info.desc.replace('\'', ""))),
+            FormatTreeNode::new(format!("mode: {}", if is_lazy { "lazy" } else { "eager" })),
+        ];
+        if is_lazy {
+            nodes.push(FormatTreeNode::new(format!("units: {}", self.parts.len())));
+        } else {
+            let mut blocks = 0usize;
+            let mut rows = 0usize;
+            for part in &self.parts.partitions {
+                if let Ok(CompactBlockPartInfo::CompactTaskInfo(task)) =
+                    CompactBlockPartInfo::from_part(part)
+                {
+                    blocks += task.blocks.len();
+                    rows += task
+                        .blocks
+                        .iter()
+                        .map(|b| b.row_count as usize)
+                        .sum::<usize>();
+                }
+            }
+            nodes.push(FormatTreeNode::new(format!(
+                "parts: {}, input_blocks: {}, rows: {}",
+                self.parts.len(),
+                blocks,
+                rows
+            )));
+        }
+        if self.explain.touched_segments > 0 {
+            nodes.push(FormatTreeNode::new(format!(
+                "touched_segments: {}, stopped_at_limit: {}",
+                self.explain.touched_segments, self.explain.stopped_at_limit
+            )));
+        }
+        nodes.push(FormatTreeNode::new(format!(
+            "ttl_filter: {}",
+            self.ttl.is_some()
+        )));
+        if !self.explain.coordination.is_empty() {
+            nodes.push(FormatTreeNode::new(format!(
+                "coordination: {}",
+                self.explain.coordination
+            )));
+        }
+        Ok(Box::new(CompactSourceFormatter {
+            meta: &self.meta,
+            nodes,
+        }))
     }
 
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
@@ -318,84 +386,150 @@ impl PhysicalPlanBuilder {
         &mut self,
         compact_block: &databend_common_sql::plans::OptimizeCompactBlock,
     ) -> Result<PhysicalPlan> {
-        let databend_common_sql::plans::OptimizeCompactBlock {
-            catalog,
-            database,
-            table,
-            expected_table_id,
-            limit,
-        } = compact_block;
-
-        let tenant = self.ctx.get_tenant();
-        let catalog = self.ctx.get_catalog(catalog).await?;
-        let tbl = catalog.get_table(&tenant, database, table).await?;
-        check_expected_table_id(tbl.get_id(), *expected_table_id)?;
-        tbl.check_mutable_for_maintenance()?;
-        let fuse_table = FuseTable::try_from_table(tbl.as_ref()).map_err(|_| {
-            ErrorCode::Unimplemented(format!(
-                "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",
-                tbl.name(),
-                tbl.engine(),
-            ))
-        })?;
-
-        let table_info = tbl.get_table_info().clone();
-
-        let ttl = MaintenanceTtl::bind(&self.ctx, &tbl);
-        let Some((parts, snapshot)) = fuse_table
-            .compact_blocks(
-                self.ctx.clone(),
-                limit.clone(),
-                ttl.as_ref().map(|ttl| ttl.drop.clone()),
-            )
-            .await?
+        let Some((physical_plan, _)) =
+            build_compact_block_plan(&self.ctx, compact_block, &std::collections::HashSet::new())
+                .await?
+                .plan
         else {
             return Err(ErrorCode::NoNeedToCompact(format!(
-                "No need to do compact for '{database}'.'{table}'"
+                "No need to do compact for '{}'.'{}'",
+                compact_block.database, compact_block.table
             )));
         };
+        Ok(physical_plan)
+    }
+}
 
-        let table_meta_timestamps = self
-            .ctx
-            .get_table_meta_timestamps(tbl.as_ref(), Some(snapshot.clone()))?;
+pub(crate) async fn build_compact_block_plan(
+    ctx: &Arc<dyn TableContext>,
+    compact_block: &databend_common_sql::plans::OptimizeCompactBlock,
+    claimed_segments: &std::collections::HashSet<String>,
+) -> Result<
+    PlanOutcome<(
+        PhysicalPlan,
+        databend_common_storages_fuse::operations::CompactBlocksPlan,
+    )>,
+> {
+    let databend_common_sql::plans::OptimizeCompactBlock {
+        catalog,
+        database,
+        table,
+        expected_table_id,
+        limit,
+    } = compact_block;
 
-        let merge_meta = parts.partitions_type() == PartInfoType::LazyLevel;
-        let mut root: PhysicalPlan = PhysicalPlan::new(CompactSource {
-            parts,
-            table_info: table_info.clone(),
-            table_meta_timestamps,
-            ttl: ttl.as_ref().map(|ttl| ttl.predicate.clone()),
-            meta: PhysicalPlanMeta::new("ConstantTableScan"),
-        });
+    let tenant = ctx.get_tenant();
+    let catalog = ctx.get_catalog(catalog).await?;
+    let tbl = catalog.get_table(&tenant, database, table).await?;
+    check_expected_table_id(tbl.get_id(), *expected_table_id)?;
+    tbl.check_mutable_for_maintenance()?;
+    let fuse_table = FuseTable::try_from_table(tbl.as_ref()).map_err(|_| {
+        ErrorCode::Unimplemented(format!(
+            "The 'compact_blocks' operation is not supported for the table '{}'. Table engine: '{}'.",
+            tbl.name(),
+            tbl.engine(),
+        ))
+    })?;
 
-        let is_distributed = !self.ctx.get_cluster().is_empty();
-        if is_distributed {
-            root = PhysicalPlan::new(Exchange {
-                input: root,
-                kind: FragmentKind::Merge,
-                keys: vec![],
-                allow_adjust_parallelism: true,
-                ignore_exchange: false,
-                meta: PhysicalPlanMeta::new("ConstantTableScan"),
-            });
-        }
+    let table_info = tbl.get_table_info().clone();
+    let ttl = MaintenanceTtl::bind(ctx, &tbl);
+    let outcome = fuse_table
+        .compact_blocks(
+            ctx.clone(),
+            limit.clone(),
+            ttl.as_ref().map(|ttl| ttl.drop.clone()),
+            claimed_segments,
+        )
+        .await?;
+    let Some(compact_plan) = outcome.plan else {
+        return Ok(PlanOutcome::empty(outcome.skipped_claimed));
+    };
 
-        root = PhysicalPlan::new(CommitSink {
+    let table_meta_timestamps =
+        ctx.get_table_meta_timestamps(tbl.as_ref(), Some(compact_plan.base_snapshot.clone()))?;
+
+    let claims_enabled =
+        !tbl.is_temp() && ctx.get_settings().get_enable_table_lock().unwrap_or(false);
+    let coordination = if claims_enabled {
+        format!(
+            "segment_claims (max_segments_per_round: {})",
+            MAX_SEGMENT_LOCATIONS_PER_CLAIM / 2
+        )
+    } else {
+        "none".to_string()
+    };
+    let explain = CompactExplainInfo {
+        touched_segments: compact_plan.touched_segments.len(),
+        stopped_at_limit: compact_plan.stats.stopped_at_limit,
+        coordination,
+    };
+
+    let merge_meta = compact_plan.partitions.partitions_type() == PartInfoType::LazyLevel;
+    let mut root: PhysicalPlan = PhysicalPlan::new(CompactSource {
+        parts: compact_plan.partitions.clone(),
+        table_info: table_info.clone(),
+        table_meta_timestamps,
+        ttl: ttl.as_ref().map(|ttl| ttl.predicate.clone()),
+        explain,
+        meta: PhysicalPlanMeta::new("CompactSource"),
+    });
+
+    let is_distributed = !ctx.get_cluster().is_empty();
+    if is_distributed {
+        root = PhysicalPlan::new(Exchange {
             input: root,
-            table_info,
-            snapshot: Some(snapshot),
-            commit_type: CommitType::Mutation {
-                kind: MutationKind::Compact,
-                merge_meta,
-            },
-            update_stream_meta: vec![],
-            recluster_info: None,
-            table_meta_timestamps,
-            meta: PhysicalPlanMeta::new("CommitSink"),
-            expected_ttl: ttl.map(|ttl| ttl.binding.definition),
+            kind: FragmentKind::Merge,
+            keys: vec![],
+            allow_adjust_parallelism: true,
+            ignore_exchange: false,
+            meta: PhysicalPlanMeta::new("Exchange"),
         });
+    }
 
-        root.adjust_plan_id(&mut 0);
-        Ok(root)
+    root = PhysicalPlan::new(CommitSink {
+        input: root,
+        table_info,
+        snapshot: Some(compact_plan.base_snapshot.clone()),
+        commit_type: CommitType::Mutation {
+            kind: MutationKind::Compact,
+            merge_meta,
+        },
+        update_stream_meta: vec![],
+        recluster_info: None,
+        table_meta_timestamps,
+        meta: PhysicalPlanMeta::new("CommitSink"),
+        expected_ttl: ttl.map(|ttl| ttl.binding.definition),
+    });
+
+    root.adjust_plan_id(&mut 0);
+    Ok(PlanOutcome::planned(
+        (root, compact_plan),
+        outcome.skipped_claimed,
+    ))
+}
+
+struct CompactSourceFormatter<'a> {
+    meta: &'a PhysicalPlanMeta,
+    nodes: Vec<FormatTreeNode<String>>,
+}
+
+impl PhysicalFormat for CompactSourceFormatter<'_> {
+    fn get_meta(&self) -> &PhysicalPlanMeta {
+        self.meta
+    }
+
+    fn format(&self, _ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        Ok(FormatTreeNode::with_children(
+            self.meta.name.clone(),
+            self.nodes.clone(),
+        ))
+    }
+
+    fn format_join(&self, _ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        Ok(FormatTreeNode::new(self.meta.name.clone()))
+    }
+
+    fn partial_format(&self, _ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        Ok(FormatTreeNode::new(self.meta.name.clone()))
     }
 }

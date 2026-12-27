@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,6 +42,7 @@ use databend_storages_common_table_meta::meta::PartitionStatistics;
 use databend_storages_common_table_meta::meta::RawBlockHLL;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
 use databend_storages_common_table_meta::meta::Statistics;
+use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use log::info;
 use opendal::Operator;
@@ -71,6 +74,38 @@ use crate::statistics::partition_values;
 use crate::statistics::reducers::merge_statistics_mut;
 use crate::statistics::sort_by_cluster_stats;
 
+/// Selection metadata returned by block compaction planning.
+pub struct CompactSelectionStats {
+    pub taken_segments: usize,
+    pub taken_imperfect_blocks: u64,
+    pub stopped_at_limit: bool,
+    pub skipped_claimed_segments: bool,
+}
+
+/// Unique segment locations in `snapshot` touched by planned compaction `parts`.
+pub fn compact_part_segment_locations(parts: &Partitions, snapshot: &TableSnapshot) -> Vec<String> {
+    let mut indices = BTreeSet::new();
+    for part in &parts.partitions {
+        if let Some(lazy) = part.as_any().downcast_ref::<CompactLazyPartInfo>() {
+            indices.extend(lazy.segment_indices.iter().copied());
+        } else if let Some(block_part) = part.as_any().downcast_ref::<CompactBlockPartInfo>() {
+            match block_part {
+                CompactBlockPartInfo::CompactExtraInfo(extra) => {
+                    indices.insert(extra.segment_index);
+                    indices.extend(extra.removed_segment_indexes.iter().copied());
+                }
+                CompactBlockPartInfo::CompactTaskInfo(task) => {
+                    indices.extend(task.outputs.iter().map(|output| output.segment_idx));
+                }
+            }
+        }
+    }
+    indices
+        .into_iter()
+        .filter_map(|idx| snapshot.segments.get(idx).map(|loc| loc.0.clone()))
+        .collect()
+}
+
 /// Collects segments from the latest snapshot and plans each unit independently.
 pub struct BlockCompactMutator {
     pub ctx: Arc<dyn TableContext>,
@@ -85,6 +120,8 @@ pub struct BlockCompactMutator {
     /// Named in the error of a missing segment file.
     file_owner: Arc<TableFileOwner>,
     pub ttl: Option<Arc<TtlDrop>>,
+    /// Segments actively claimed by concurrent maintenance tasks; skipped without reading.
+    pub claimed_segments: HashSet<String>,
 }
 
 impl BlockCompactMutator {
@@ -107,11 +144,12 @@ impl BlockCompactMutator {
             virtual_column_layout_policy: Default::default(),
             file_owner,
             ttl: None,
+            claimed_segments: HashSet::new(),
         }
     }
 
     #[async_backtrace::framed]
-    pub async fn target_select(&mut self) -> Result<Partitions> {
+    pub async fn target_select(&mut self) -> Result<(Partitions, CompactSelectionStats)> {
         let start = Instant::now();
         let snapshot = self.compact_params.base_snapshot.clone();
         let segment_locations = &snapshot.segments;
@@ -152,19 +190,32 @@ impl BlockCompactMutator {
         );
 
         let mut segment_idx = 0;
+        let mut skipped_claimed_segments = false;
         for chunk in segment_locations.chunks(chunk_size) {
+            let mut to_read = Vec::with_capacity(chunk.len());
+            let mut to_read_indices = Vec::with_capacity(chunk.len());
+            for loc in chunk {
+                let idx = segment_idx;
+                segment_idx += 1;
+                if self.claimed_segments.contains(&loc.0) {
+                    skipped_claimed_segments = true;
+                    continue;
+                }
+                to_read.push(loc.clone());
+                to_read_indices.push(idx);
+            }
+            if to_read.is_empty() {
+                continue;
+            }
             // Read the segments information in parallel.
             let segment_infos = segments_io
-                .read_segments::<Arc<CompactSegmentInfo>>(chunk, CachePolicy::READ_ONLY)
+                .read_segments::<Arc<CompactSegmentInfo>>(&to_read, CachePolicy::READ_ONLY)
                 .await?
                 .into_iter()
-                .map(|sg| {
+                .zip(to_read_indices)
+                .map(|(sg, idx)| {
                     sg.map_err(|err| self.file_owner.missing_file_error("Segment file", err))
-                        .map(|v| {
-                            let idx = segment_idx;
-                            segment_idx += 1;
-                            (idx, v)
-                        })
+                        .map(|v| (idx, v))
                 })
                 .collect::<Result<Vec<_>>>()?;
             collector.add_chunk(segment_infos).await?;
@@ -183,7 +234,14 @@ impl BlockCompactMutator {
             }
         }
         let taken_segments = collector.taken_segments;
+        let taken_imperfect_blocks = collector.taken_imperfect_blocks;
         let stopped_at_limit = collector.done;
+        let stats = CompactSelectionStats {
+            taken_segments,
+            taken_imperfect_blocks,
+            stopped_at_limit,
+            skipped_claimed_segments,
+        };
         let units = collector.finish().await?;
 
         let elapsed_time = start.elapsed();
@@ -201,7 +259,10 @@ impl BlockCompactMutator {
                 "[BLOCK-COMPACT] Nothing to compact: {} of {} segments read, {} not stable, each a single block alone in its unit; stopped at the limit: {}",
                 segment_idx, number_segments, taken_segments, stopped_at_limit
             );
-            return Ok(Partitions::create(PartitionsShuffleKind::Mod, Vec::new()));
+            return Ok((
+                Partitions::create(PartitionsShuffleKind::Mod, Vec::new()),
+                stats,
+            ));
         }
 
         let cluster = self.ctx.get_cluster();
@@ -232,7 +293,7 @@ impl BlockCompactMutator {
                     .collect(),
             )
         };
-        Ok(partitions)
+        Ok((partitions, stats))
     }
 
     /// Plans `units` into the parts of the compaction: the rewrite tasks, and the layout

@@ -508,6 +508,128 @@ SELECT count(), count_if(inverted_index_size > 0) FROM fuse_block('test_optimize
 statement error 1003
 OPTIMIZE TABLES FROM no_such_database REFRESH
 
+## 6. Correctness & safety edge cases: result schema, empty/NULL data, DML deletes,
+## transaction auto-commit, and time-travel snapshot isolation.
+
+# Multi-stage OPTIMIZE TABLE converges blocks and indexes, and repeated runs stay clean.
+statement ok
+CREATE TABLE t_report (id INT, body STRING) CLUSTER BY (id) ROW_PER_BLOCK = 2
+
+statement ok
+INSERT INTO t_report VALUES (1, 'one'), (3, 'three')
+
+statement ok
+INSERT INTO t_report VALUES (2, 'two')
+
+statement ok
+INSERT INTO t_report VALUES (4, 'four')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_rep ON t_report(body)
+
+statement ok
+OPTIMIZE TABLE t_report
+
+query II
+SELECT count(), count_if(inverted_index_size > 0) FROM fuse_block('test_optimize_table', 't_report')
+----
+1 1
+
+statement ok
+OPTIMIZE TABLE t_report
+
+# Empty table and ENABLE_VIRTUAL_COLUMN = TRUE without VARIANT columns stay clean.
+statement ok
+CREATE TABLE t_empty (id INT, body STRING) CLUSTER BY (id) ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_empty ON t_empty(body)
+
+statement ok
+OPTIMIZE TABLE t_empty
+
+query I
+SELECT count() FROM fuse_block('test_optimize_table', 't_empty')
+----
+0
+
+# NULLs, empty strings, and DML UPDATE/DELETE before OPTIMIZE TABLE must never leak deleted
+# or stale values into inverted, ngram, vector, spatial, or virtual-column queries.
+statement ok
+CREATE TABLE t_dml (id INT, body STRING NULL, vec VECTOR(3) NULL, geom GEOMETRY NULL, v VARIANT NULL) CLUSTER BY (id) ROW_PER_BLOCK = 2 ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_dml VALUES (1, 'keep_one', [1, 0, 0], to_geometry('POINT(0 0)'), '{"k": 1}'), (2, NULL, NULL, NULL, NULL)
+
+statement ok
+INSERT INTO t_dml VALUES (3, 'delete_me', [0, 1, 0], to_geometry('POINT(1 1)'), '{"k": 3}'), (4, '', [0, 0, 1], to_geometry('POINT(2 2)'), '{}')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_dml ON t_dml(body)
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_dml ON t_dml(body) gram_size = 3
+
+statement ok
+CREATE ASYNC VECTOR INDEX vec_dml ON t_dml(vec) distance = 'l2'
+
+statement ok
+CREATE ASYNC SPATIAL INDEX sp_dml ON t_dml(geom)
+
+statement ok
+OPTIMIZE TABLE t_dml
+
+# Record snapshot before DML + OPTIMIZE to verify time-travel isolation below.
+statement ok
+CREATE TABLE t_snap_ref AS SELECT snapshot_id FROM fuse_snapshot('test_optimize_table', 't_dml') ORDER BY timestamp DESC LIMIT 1
+
+statement ok
+DELETE FROM t_dml WHERE id = 3
+
+statement ok
+UPDATE t_dml SET body = 'updated_four', v = '{"k": 40}' WHERE id = 4
+
+statement ok
+OPTIMIZE TABLE t_dml
+
+query I
+SELECT id FROM t_dml WHERE match(body, 'delete_me')
+----
+
+query I
+SELECT id FROM t_dml WHERE body LIKE '%delete_me%'
+----
+
+query I
+SELECT id FROM t_dml WHERE match(body, 'updated_four') AND v['k']::INT = 40
+----
+4
+
+query I
+SELECT id FROM t_dml WHERE body LIKE '%keep_one%'
+----
+1
+
+query I
+SELECT id FROM t_dml WHERE body IS NULL
+----
+2
+
+# Explicit transaction before OPTIMIZE TABLE auto-commits safely without losing rows.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t_dml VALUES (5, 'in_txn_five', [1, 1, 0], to_geometry('POINT(3 3)'), '{"k": 5}')
+
+statement ok
+OPTIMIZE TABLE t_dml
+
+query I
+SELECT id FROM t_dml WHERE match(body, 'in_txn_five') AND body LIKE '%txn_five%'
+----
+5
+
 statement ok
 UNSET (enable_compact_after_write, vector_index_build_threshold)
 

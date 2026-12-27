@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::Partitions;
@@ -32,6 +33,7 @@ use crate::FUSE_OPT_KEY_BLOCK_PER_SEGMENT;
 use crate::FuseTable;
 use crate::Table;
 use crate::TableContext;
+use crate::operations::PlanOutcome;
 use crate::operations::TtlDrop;
 use crate::operations::common::CommitMeta;
 use crate::operations::common::CommitSink;
@@ -39,8 +41,24 @@ use crate::operations::common::ConflictResolveContext;
 use crate::operations::common::MutationGenerator;
 use crate::operations::common::SnapshotChanges;
 use crate::operations::mutation::BlockCompactMutator;
+use crate::operations::mutation::CompactSelectionStats;
 use crate::operations::mutation::SegmentCompactMutator;
 use crate::operations::mutation::SegmentCompactionState;
+use crate::operations::mutation::compact_part_segment_locations;
+
+pub struct CompactBlocksPlan {
+    pub partitions: Partitions,
+    pub base_snapshot: Arc<TableSnapshot>,
+    pub touched_segments: Vec<String>,
+    pub stats: CompactSelectionStats,
+}
+
+pub struct CompactSegmentsPlan {
+    pub compaction: SegmentCompactionState,
+    pub base_snapshot: Arc<TableSnapshot>,
+    pub table_meta_timestamps: databend_storages_common_table_meta::meta::TableMetaTimestamps,
+    pub touched_segments: Vec<String>,
+}
 
 #[derive(Clone)]
 pub struct CompactOptions {
@@ -53,19 +71,20 @@ pub struct CompactOptions {
 
 impl FuseTable {
     #[async_backtrace::framed]
-    pub(crate) async fn do_compact_segments(
+    pub async fn plan_compact_segments(
         &self,
         ctx: Arc<dyn TableContext>,
-        pipeline: &mut Pipeline,
         num_segment_limit: Option<usize>,
-    ) -> Result<()> {
+        max_touched_segments: Option<usize>,
+        claimed_segments: &HashSet<String>,
+    ) -> Result<PlanOutcome<CompactSegmentsPlan>> {
         let compact_options = if let Some(v) = self
             .compact_options_with_segment_limit(num_segment_limit, ctx.cache_policy())
             .await?
         {
             v
         } else {
-            return Ok(());
+            return Ok(PlanOutcome::empty(false));
         };
 
         let table_meta_timestamps =
@@ -81,19 +100,49 @@ impl FuseTable {
         )?;
         segment_compactor.partition_key_count = self.partition_key_count();
         segment_compactor.partition_key_id = self.partition_key_id();
+        segment_compactor.claimed_segments = claimed_segments.clone();
+        segment_compactor.max_touched_segments = max_touched_segments;
 
-        if !segment_compactor.target_select().await? {
-            return Ok(());
-        }
-
+        let has_work = segment_compactor.target_select().await?;
         let base_snapshot = segment_compactor.base_snapshot().clone();
         let compaction = segment_compactor.into_compaction_state();
+        let skipped_claimed = compaction.skipped_claimed_segments;
+        if !has_work {
+            return Ok(PlanOutcome::empty(skipped_claimed));
+        }
+
+        let touched_segments = compaction.touched_segment_locations(&base_snapshot);
+        Ok(PlanOutcome::planned(
+            CompactSegmentsPlan {
+                compaction,
+                base_snapshot,
+                table_meta_timestamps,
+                touched_segments,
+            },
+            skipped_claimed,
+        ))
+    }
+
+    #[async_backtrace::framed]
+    pub(crate) async fn do_compact_segments(
+        &self,
+        ctx: Arc<dyn TableContext>,
+        pipeline: &mut Pipeline,
+        num_segment_limit: Option<usize>,
+    ) -> Result<()> {
+        let Some(plan) = self
+            .plan_compact_segments(ctx.clone(), num_segment_limit, None, &HashSet::new())
+            .await?
+            .plan
+        else {
+            return Ok(());
+        };
         self.build_compact_segment_pipeline(
             ctx,
             pipeline,
-            compaction,
-            base_snapshot,
-            table_meta_timestamps,
+            plan.compaction,
+            plan.base_snapshot,
+            plan.table_meta_timestamps,
         )
     }
 
@@ -153,10 +202,11 @@ impl FuseTable {
         ctx: Arc<dyn TableContext>,
         limits: CompactionLimits,
         ttl: Option<Arc<TtlDrop>>,
-    ) -> Result<Option<(Partitions, Arc<TableSnapshot>)>> {
+        claimed_segments: &HashSet<String>,
+    ) -> Result<PlanOutcome<CompactBlocksPlan>> {
         self.check_format_supported()?;
         if limits.segment_limit == Some(0) {
-            return Ok(None);
+            return Ok(PlanOutcome::empty(false));
         }
         // A single block needs no compaction, but may still have expired.
         let min_blocks = if ttl.is_some() { 1 } else { 2 };
@@ -171,7 +221,7 @@ impl FuseTable {
         {
             v
         } else {
-            return Ok(None);
+            return Ok(PlanOutcome::empty(false));
         };
 
         let thresholds = self.get_block_thresholds();
@@ -187,16 +237,25 @@ impl FuseTable {
         mutator.partition_key_id = self.partition_key_id();
         mutator.virtual_column_layout_policy = self.virtual_column_layout_policy();
         mutator.ttl = ttl;
+        mutator.claimed_segments = claimed_segments.clone();
 
-        let partitions = mutator.target_select().await?;
+        let (partitions, stats) = mutator.target_select().await?;
+        let skipped_claimed = stats.skipped_claimed_segments;
         if partitions.is_empty() {
-            return Ok(None);
+            return Ok(PlanOutcome::empty(skipped_claimed));
         }
 
-        Ok(Some((
-            partitions,
-            mutator.compact_params.base_snapshot.clone(),
-        )))
+        let base_snapshot = mutator.compact_params.base_snapshot.clone();
+        let touched_segments = compact_part_segment_locations(&partitions, &base_snapshot);
+        Ok(PlanOutcome::planned(
+            CompactBlocksPlan {
+                partitions,
+                base_snapshot,
+                touched_segments,
+                stats,
+            },
+            skipped_claimed,
+        ))
     }
 
     async fn compact_options_with_segment_limit(

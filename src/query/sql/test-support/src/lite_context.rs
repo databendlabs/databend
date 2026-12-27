@@ -280,6 +280,18 @@ impl DummyCatalog {
         }
     }
 
+    fn set_table_cluster_key(&self, database: &str, table_name: &str, cluster_key: String) {
+        let mut tables = self.tables.write().unwrap();
+        let key = (database.to_string(), table_name.to_string());
+        if let Some(table) = tables.get(&key)
+            && let Some(fake) = table.as_any().downcast_ref::<FakeTable>()
+        {
+            let mut fake = fake.clone();
+            fake.table_info.meta.cluster_key_v2 = Some((0, cluster_key));
+            tables.insert(key, Arc::new(fake));
+        }
+    }
+
     fn add_table_index(&self, req: CreateTableIndexReq) -> Result<()> {
         let mut tables = self.tables.write().unwrap();
         for table in tables.values_mut() {
@@ -408,6 +420,10 @@ impl Table for FakeTable {
 
     fn support_index(&self) -> bool {
         self.table_info.engine().eq_ignore_ascii_case("FUSE")
+    }
+
+    fn cluster_key_meta(&self) -> Option<(u32, String)> {
+        self.table_info.meta.cluster_key_meta()
     }
 
     fn change_tracking_enabled(&self) -> bool {
@@ -1555,6 +1571,21 @@ impl LiteTableContext {
                 if matches!(stmt.engine, Some(Engine::Fuse)) {
                     self.default_catalog
                         .set_table_engine(&database, &table_name, "FUSE");
+                }
+                if let Some(cluster_by) = stmt.cluster_by
+                    && !cluster_by.cluster_exprs.is_empty()
+                {
+                    let cluster_key = format!(
+                        "({})",
+                        cluster_by
+                            .cluster_exprs
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    self.default_catalog
+                        .set_table_cluster_key(&database, &table_name, cluster_key);
                 }
                 Ok(())
             }

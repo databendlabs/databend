@@ -329,6 +329,24 @@ pub(crate) async fn check_refresh_mv_source_access(
         .await
 }
 
+pub(crate) async fn check_refresh_virtual_column_access(
+    ctx: Arc<QueryContext>,
+    catalog: &str,
+    database: &str,
+    table: &str,
+) -> Result<()> {
+    PrivilegeAccess::new(ctx)
+        .validate_table_access(
+            catalog,
+            database,
+            table,
+            UserPrivilegeType::Super,
+            false,
+            false,
+        )
+        .await
+}
+
 pub(crate) async fn validate_share_object_by_id(
     ctx: Arc<QueryContext>,
     database_id: u64,

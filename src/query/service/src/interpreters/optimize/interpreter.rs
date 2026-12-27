@@ -14,21 +14,23 @@
 
 use std::sync::Arc;
 
+use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_sql::plans::OptimizePlan;
 use databend_common_sql::plans::Plan;
-use databend_common_storages_fuse::FuseTable;
+use futures::future::BoxFuture;
 
+use super::OptimizeCompactBlockInterpreter;
+use super::OptimizeCompactSegmentInterpreter;
 use crate::interpreters::Interpreter;
-use crate::interpreters::InterpreterFactory;
+use crate::interpreters::ReclusterTableInterpreter;
 use crate::interpreters::RefreshInterpreter;
 use crate::interpreters::common::MaintenanceMeter;
 use crate::interpreters::common::MaintenanceReport;
 use crate::interpreters::common::MaintenanceStatus;
 use crate::interpreters::common::block_count;
-use crate::interpreters::common::table_maintenance::execute_pipeline;
 use crate::pipelines::PipelineBuildResult;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCluster;
@@ -70,26 +72,21 @@ impl OptimizeInterpreter {
         self.ctx.get_table(catalog, database, table).await
     }
 
-    async fn rewrite(&self, action: &'static str, stage: &Plan) -> Result<MaintenanceReport> {
+    async fn run_stage(
+        &self,
+        action: &'static str,
+        execute: BoxFuture<'_, Result<bool>>,
+    ) -> Result<MaintenanceReport> {
         let ctx = &self.ctx;
         let meter = MaintenanceMeter::start(ctx);
         let before = self.load_table().await?;
-        // The statement was authorized for all stages before the first one runs.
-        let build_res = InterpreterFactory::get_inner(ctx.clone(), stage)?
-            .execute2()
-            .await?;
-        if !build_res.main_pipeline.is_empty() {
-            execute_pipeline(ctx, build_res).await?;
-        }
+        let did_work = execute.await?;
         let after = self.load_table().await?;
 
-        let snapshot = |table: &Arc<dyn Table>| {
-            FuseTable::try_from_table(table.as_ref()).map(FuseTable::snapshot_loc)
-        };
-        let status = if snapshot(&before)? == snapshot(&after)? {
-            MaintenanceStatus::Clean
-        } else {
+        let status = if did_work {
             MaintenanceStatus::Done
+        } else {
+            MaintenanceStatus::Clean
         };
         let mut report =
             MaintenanceReport::new(&self.plan.database, &self.plan.table, action, status);
@@ -128,13 +125,44 @@ impl Interpreter for OptimizeInterpreter {
                     stages.len()
                 ));
                 self.prepare_stage()?;
+                // The statement was authorized for all stages before the first one runs.
                 match stage {
                     Plan::Refresh(plan) => {
                         let refresh =
                             RefreshInterpreter::try_create(self.ctx.clone(), *plan.clone())?;
                         reports.extend(refresh.refresh().await?);
                     }
-                    _ => reports.push(self.rewrite(action, stage).await?),
+                    Plan::OptimizeCompactBlock { s_expr } => {
+                        let compact = OptimizeCompactBlockInterpreter::try_create(
+                            self.ctx.clone(),
+                            *s_expr.clone(),
+                            LockTableOption::LockWithRetry,
+                        )?;
+                        reports.push(self.run_stage(action, compact.run_compact()).await?);
+                    }
+                    Plan::OptimizeCompactSegment(plan) => {
+                        let compact = OptimizeCompactSegmentInterpreter::try_create(
+                            self.ctx.clone(),
+                            *plan.clone(),
+                        )?;
+                        reports.push(
+                            self.run_stage(action, compact.run_compact_segments())
+                                .await?,
+                        );
+                    }
+                    Plan::ReclusterTable(plan) => {
+                        let recluster = ReclusterTableInterpreter::try_create(
+                            self.ctx.clone(),
+                            *plan.clone(),
+                            true,
+                        )?;
+                        reports.push(self.run_stage(action, recluster.run_recluster()).await?);
+                    }
+                    _ => {
+                        return Err(ErrorCode::Internal(format!(
+                            "OPTIMIZE has no stage for the plan {stage:?}"
+                        )));
+                    }
                 }
             }
             PipelineBuildResult::from_blocks(vec![MaintenanceReport::to_block(&reports)])

@@ -1,0 +1,229 @@
+# Pin (`EXPLAIN` and `EXPLAIN (LOGICAL)`) standalone OPTIMIZE TABLE / OPTIMIZE TABLES / REFRESH
+# execution shapes: stage ordering, single-pass unified RefreshSource, CompactSource,
+# CompactSegment, Recluster, lock-free segment_claims coordination, and post-optimize NoOp.
+
+statement ok
+DROP DATABASE IF EXISTS db_explain_optimize
+
+statement ok
+CREATE DATABASE db_explain_optimize
+
+statement ok
+USE db_explain_optimize
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+SET compact_newest_data_wait_secs = 0
+
+statement ok
+SET vector_index_build_threshold = 0
+
+statement ok
+SET max_threads = 4
+
+# 1. Unclustered table: default OPTIMIZE TABLE expands to COMPACT -> single-pass REFRESH.
+statement ok
+CREATE TABLE t_plain (
+    id INT NOT NULL,
+    body STRING NOT NULL,
+    vec VECTOR(3) NOT NULL,
+    geom GEOMETRY NOT NULL,
+    v VARIANT NOT NULL
+) ROW_PER_BLOCK = 2 BLOCK_PER_SEGMENT = 4 ENABLE_VIRTUAL_COLUMN = TRUE
+
+statement ok
+INSERT INTO t_plain VALUES (1, 'alpha one', [1, 0, 0], to_geometry('POINT(0 0)'), '{"k": 1}')
+
+statement ok
+INSERT INTO t_plain VALUES (2, 'beta two', [0, 1, 0], to_geometry('POINT(1 1)'), '{"k": 2}')
+
+statement ok
+INSERT INTO t_plain VALUES (3, 'gamma three', [0, 0, 1], to_geometry('POINT(2 2)'), '{"k": 3}'), (4, 'delta four', [1, 1, 0], to_geometry('POINT(3 3)'), '{"k": 4}')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_body ON t_plain(body)
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_body ON t_plain(body) gram_size = 3
+
+statement ok
+CREATE ASYNC VECTOR INDEX vec_idx ON t_plain(vec) distance = 'l2'
+
+statement ok
+CREATE ASYNC SPATIAL INDEX sp_idx ON t_plain(geom)
+
+query T
+EXPLAIN (LOGICAL) OPTIMIZE TABLE t_plain
+----
+OptimizeTable: default.db_explain_optimize.t_plain
+├── Stage 1/2: OptimizeCompactBlock: default.db_explain_optimize.t_plain
+└── Stage 2/2: Refresh: default.db_explain_optimize.t_plain (components=ALL)
+
+query T
+EXPLAIN OPTIMIZE TABLE t_plain
+----
+OptimizeTable: db_explain_optimize.t_plain
+├── Stage 1/2: COMPACT
+│   └── CommitSink
+│       └── CompactSource
+│           ├── table: db_explain_optimize.t_plain
+│           ├── mode: eager
+│           ├── parts: 2, input_blocks: 2, rows: 2
+│           ├── touched_segments: 3, stopped_at_limit: false
+│           ├── ttl_filter: false
+│           └── coordination: segment_claims (max_segments_per_round: 64)
+└── Stage 2/2: REFRESH
+    └── CommitSink
+        └── RefreshSource
+            ├── table: db_explain_optimize.t_plain
+            ├── execution: local (nodes: 1)
+            ├── round_blocks: 3 (segments: 3, exhausted: true)
+            ├── components: [index: 3, virtual: 3]
+            ├── indexes: [inv_body, ng_body, sp_idx, vec_idx]
+            ├── virtual_segments: 3
+            └── coordination: segment_claims (max_segments_per_round: 128)
+
+# Bounded round limit reflects `compact_max_block_selection` cleanly in EXPLAIN.
+statement ok
+SET compact_max_block_selection = 2
+
+query T
+EXPLAIN OPTIMIZE TABLE t_plain REFRESH
+----
+CommitSink
+└── RefreshSource
+    ├── table: db_explain_optimize.t_plain
+    ├── execution: local (nodes: 1)
+    ├── round_blocks: 2 (segments: 2, exhausted: false)
+    ├── components: [index: 2, virtual: 2]
+    ├── indexes: [inv_body, ng_body, sp_idx, vec_idx]
+    ├── virtual_segments: 2
+    └── coordination: segment_claims (max_segments_per_round: 128)
+
+statement ok
+UNSET compact_max_block_selection
+
+# Running OPTIMIZE TABLE converges both stages to NoOp.
+statement ok
+OPTIMIZE TABLE t_plain
+
+query T
+EXPLAIN OPTIMIZE TABLE t_plain
+----
+OptimizeTable: db_explain_optimize.t_plain
+├── Stage 1/2: COMPACT
+│   └── CompactBlockNoOp
+└── Stage 2/2: REFRESH
+    └── RefreshNoOp
+
+# 2. COMPACT SEGMENT physical plan shape and NoOp transition.
+statement ok
+INSERT INTO t_plain VALUES (5, 'eps five', [0, 1, 1], to_geometry('POINT(4 4)'), '{"k": 5}'), (6, 'zeta six', [1, 0, 1], to_geometry('POINT(5 5)'), '{"k": 6}')
+
+statement ok
+INSERT INTO t_plain VALUES (7, 'eta seven', [1, 1, 1], to_geometry('POINT(6 6)'), '{"k": 7}'), (8, 'theta eight', [0, 0, 0], to_geometry('POINT(7 7)'), '{"k": 8}')
+
+query T
+EXPLAIN OPTIMIZE TABLE t_plain COMPACT SEGMENT
+----
+CommitSink
+└── CompactSegment
+    ├── table: db_explain_optimize.t_plain
+    ├── removed_segments: 2, replaced_segments: 1, touched_segments: 3
+    ├── stopped_at_limit: false
+    └── coordination: segment_claims (max_segments_per_round: 128)
+
+statement ok
+OPTIMIZE TABLE t_plain COMPACT SEGMENT
+
+query T
+EXPLAIN OPTIMIZE TABLE t_plain COMPACT SEGMENT
+----
+CompactSegmentNoOp
+
+# 3. Clustered table: default OPTIMIZE TABLE expands to COMPACT -> RECLUSTER -> REFRESH,
+#    and out-of-order explicit actions reorder canonically.
+statement ok
+CREATE TABLE t_clustered (
+    id INT NOT NULL,
+    body STRING NOT NULL
+) CLUSTER BY (id) ROW_PER_BLOCK = 2 BLOCK_PER_SEGMENT = 4
+
+statement ok
+INSERT INTO t_clustered VALUES (1, 'one'), (3, 'three')
+
+statement ok
+INSERT INTO t_clustered VALUES (2, 'two')
+
+statement ok
+INSERT INTO t_clustered VALUES (4, 'four')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_cl ON t_clustered(body)
+
+query T
+EXPLAIN (LOGICAL) OPTIMIZE TABLE t_clustered REFRESH INDEX (inv_cl) LIMIT 10, RECLUSTER FINAL LIMIT 5, COMPACT LIMIT 2
+----
+OptimizeTable: default.db_explain_optimize.t_clustered
+├── Stage 1/3: OptimizeCompactBlock: default.db_explain_optimize.t_clustered (segment_limit=2)
+├── Stage 2/3: ReclusterTable: default.db_explain_optimize.t_clustered (final=true, limit=5)
+└── Stage 3/3: Refresh: default.db_explain_optimize.t_clustered (components=INDEX (inv_cl), limit=10)
+
+query T
+EXPLAIN OPTIMIZE TABLE t_clustered
+----
+OptimizeTable: db_explain_optimize.t_clustered
+├── Stage 1/3: COMPACT
+│   └── CommitSink
+│       └── CompactSource
+│           ├── table: db_explain_optimize.t_clustered
+│           ├── mode: eager
+│           ├── parts: 2, input_blocks: 2, rows: 2
+│           ├── touched_segments: 3, stopped_at_limit: false
+│           ├── ttl_filter: false
+│           └── coordination: segment_claims (max_segments_per_round: 64)
+├── Stage 2/3: RECLUSTER
+│   └── CommitSink
+│       └── ReclusterRangeSink
+│           ├── table: db_explain_optimize.t_clustered, cluster_key: (id), target_level: 1
+│           ├── mode: lineage_single
+│           ├── execution: local (nodes: 1)
+│           ├── input_blocks: 2, rows: 3, commit: [removed_segments: 2, retained_blocks: 0]
+│           ├── pipeline: [KeyScan -> StreamingPageGather -> BlockSerialize]
+│           ├── features: [index_merge: false, virtual_column: false, ttl_filter: false]
+│           └── ReclusterRangeSource
+│               └── phase_a_blocks: 0 (bypassed)
+└── Stage 3/3: REFRESH
+    └── CommitSink
+        └── RefreshSource
+            ├── table: db_explain_optimize.t_clustered
+            ├── execution: local (nodes: 1)
+            ├── round_blocks: 3 (segments: 3, exhausted: true)
+            ├── components: [index: 3]
+            ├── indexes: [inv_cl]
+            └── coordination: segment_claims (max_segments_per_round: 128)
+
+# 4. Database-scoped and global OPTIMIZE TABLES REFRESH shapes.
+query T
+EXPLAIN OPTIMIZE TABLES FROM db_explain_optimize REFRESH LIMIT 50
+----
+RefreshTables
+├── scope: default.db_explain_optimize
+├── limit: 50
+└── coordination: segment_claims (max_segments_per_round: 128)
+
+query T
+EXPLAIN (LOGICAL) OPTIMIZE TABLES REFRESH
+----
+RefreshTables: default.*
+
+statement ok
+UNSET (enable_compact_after_write, compact_newest_data_wait_secs, vector_index_build_threshold, max_threads)
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE db_explain_optimize

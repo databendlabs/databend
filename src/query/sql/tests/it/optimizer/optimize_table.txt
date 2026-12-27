@@ -1,0 +1,87 @@
+=== default_unclustered_expands_to_compact_then_refresh ===
+description: Default OPTIMIZE TABLE on an unclustered table runs COMPACT followed by single-pass REFRESH.
+sql: OPTIMIZE TABLE t_plain
+status: ok
+OptimizeTable: default.default.t_plain
+├── Stage 1/2: OptimizeCompactBlock: default.default.t_plain
+└── Stage 2/2: Refresh: default.default.t_plain (components=ALL)
+
+=== default_clustered_expands_to_compact_recluster_refresh ===
+description: Default OPTIMIZE TABLE on a clustered table runs COMPACT, RECLUSTER, then single-pass REFRESH.
+sql: OPTIMIZE TABLE t_clustered
+status: ok
+OptimizeTable: default.default.t_clustered
+├── Stage 1/3: OptimizeCompactBlock: default.default.t_clustered
+├── Stage 2/3: ReclusterTable: default.default.t_clustered (final=false)
+└── Stage 3/3: Refresh: default.default.t_clustered (components=ALL)
+
+=== explicit_actions_reordered_rewrites_before_refresh ===
+description: Explicit multi-stage actions are canonically ordered COMPACT -> RECLUSTER -> REFRESH regardless of SQL order.
+sql: OPTIMIZE TABLE t_clustered REFRESH INDEX (inv_body, ng_body) LIMIT 20, RECLUSTER FINAL WHERE id > 10 LIMIT 5, COMPACT SEGMENT LIMIT 8
+status: ok
+OptimizeTable: default.default.t_clustered
+├── Stage 1/3: OptimizeCompactSegment: default.default.t_clustered (limit=8)
+├── Stage 2/3: ReclusterTable: default.default.t_clustered (final=true, where=id > 10, limit=5)
+└── Stage 3/3: Refresh: default.default.t_clustered (components=INDEX (inv_body, ng_body), limit=20)
+
+=== single_compact_block_with_limit ===
+description: Single COMPACT action binds directly to OptimizeCompactBlock with segment limit.
+sql: OPTIMIZE TABLE t_plain COMPACT LIMIT 4
+status: ok
+OptimizeCompactBlock: default.default.t_plain (segment_limit=4)
+
+=== single_compact_segment_with_limit ===
+description: Single COMPACT SEGMENT action binds directly to OptimizeCompactSegment with limit.
+sql: OPTIMIZE TABLE t_plain COMPACT SEGMENT LIMIT 12
+status: ok
+OptimizeCompactSegment: default.default.t_plain (limit=12)
+
+=== single_refresh_all_with_where_and_limit ===
+description: Table-scoped REFRESH ALL carries filter predicate and block limit.
+sql: OPTIMIZE TABLE t_plain REFRESH WHERE id >= 100 LIMIT 50
+status: ok
+Refresh: default.default.t_plain (components=ALL, where=id >= 100, limit=50)
+
+=== single_refresh_stored_columns_subset ===
+description: REFRESH STORED COLUMN narrows the component filter to specific stored columns.
+sql: OPTIMIZE TABLE t_plain REFRESH STORED COLUMN (label)
+status: ok
+Refresh: default.default.t_plain (components=STORED COLUMN (label))
+
+=== single_refresh_virtual_column_overwrite_with_segment_location ===
+description: REFRESH VIRTUAL COLUMN OVERWRITE parses segment_location selector cleanly.
+sql: OPTIMIZE TABLE t_plain REFRESH VIRTUAL COLUMN OVERWRITE WHERE segment_location = '1/seg0.json'
+status: ok
+Refresh: default.default.t_plain (components=VIRTUAL COLUMN (overwrite=true), location=segment('1/seg0.json'))
+
+=== optimize_tables_database_scoped ===
+description: OPTIMIZE TABLES FROM <db> REFRESH binds to RefreshTables scoped to that database.
+sql: OPTIMIZE TABLES FROM default REFRESH LIMIT 100
+status: ok
+RefreshTables: default.default (limit=100)
+
+=== optimize_tables_global_scoped ===
+description: OPTIMIZE TABLES REFRESH binds to RefreshTables across all user databases.
+sql: OPTIMIZE TABLES REFRESH
+status: ok
+RefreshTables: default.*
+
+=== legacy_refresh_inverted_index_preserves_scalar_output ===
+description: Legacy REFRESH INVERTED INDEX routes through unified RefreshPlan with legacy_scalar output.
+sql: REFRESH INVERTED INDEX inv_body ON t_clustered LIMIT 10
+status: ok
+Refresh: default.default.t_clustered (components=INVERTED INDEX (inv_body), limit=10, output=legacy_scalar)
+
+=== legacy_refresh_virtual_column_zero_limit_means_unbounded ===
+description: Legacy REFRESH VIRTUAL COLUMN treats LIMIT 0 as unbounded and preserves legacy_scalar output.
+sql: REFRESH VIRTUAL COLUMN FOR t_plain LIMIT 0
+status: ok
+Refresh: default.default.t_plain (components=VIRTUAL COLUMN, output=legacy_scalar)
+
+=== duplicate_stage_rejected ===
+description: Specifying the same stage category twice fails during binding.
+sql: OPTIMIZE TABLE t_plain COMPACT, COMPACT SEGMENT
+status: error
+code: 1006
+message: OPTIMIZE TABLE takes COMPACT at most once
+

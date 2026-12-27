@@ -16,6 +16,7 @@ use std::any::Any;
 use std::collections::*;
 use std::sync::Arc;
 
+use databend_common_ast::ast::FormatTreeNode;
 use databend_common_catalog::plan::*;
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
@@ -29,10 +30,27 @@ use databend_storages_common_table_meta::meta::*;
 use parking_lot::Mutex;
 
 use crate::physical_plans::CommitSink;
+use crate::physical_plans::format::FormatContext;
+use crate::physical_plans::format::PhysicalFormat;
 use crate::physical_plans::physical_plan::*;
 use crate::physical_plans::*;
 use crate::pipelines::PipelineBuilder;
 use crate::sessions::*;
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct RefreshExplainInfo {
+    pub segment_count: usize,
+    pub exhausted_snapshot: bool,
+    pub stored_blocks: u64,
+    pub index_blocks: u64,
+    pub virtual_blocks: u64,
+    pub active_index_names: Vec<String>,
+    pub stored_column_names: Vec<String>,
+    pub pre_resolved_mutations: usize,
+    pub execution_nodes: usize,
+    pub distributed: bool,
+    pub coordination: String,
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RefreshSpec {
@@ -41,6 +59,8 @@ pub struct RefreshSpec {
     #[serde(skip, default)]
     pub presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
     pub table_meta_timestamps: TableMetaTimestamps,
+    #[serde(default)]
+    pub explain: RefreshExplainInfo,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -62,11 +82,51 @@ pub fn build_refresh_physical_plan(
     commit_receipt: Option<RefreshCommitReceipt>,
 ) -> Result<PhysicalPlan> {
     let (table_info, ts) = (fuse_table.get_table_info().clone(), p.table_meta_timestamps);
+    let cluster_nodes = ctx.get_cluster().nodes.len().max(1);
     let dist = should_distribute_refresh(
         !ctx.get_cluster().is_empty(),
         p.parts.len(),
         &p.active_indexes,
     );
+    let components = p.components();
+    let mut active_index_names: Vec<String> =
+        p.active_indexes.iter().map(|i| i.name.clone()).collect();
+    active_index_names.sort();
+    let stored_column_names: Vec<String> = p
+        .expected_stored_columns
+        .iter()
+        .filter_map(|(id, _)| {
+            fuse_table
+                .schema()
+                .fields()
+                .iter()
+                .find(|f| f.column_id() == *id)
+                .map(|f| f.name().to_string())
+        })
+        .collect();
+    let claims_enabled =
+        !fuse_table.is_temp() && ctx.get_settings().get_enable_table_lock().unwrap_or(false);
+    let coordination = if claims_enabled {
+        format!(
+            "segment_claims (max_segments_per_round: {})",
+            MAX_SEGMENT_LOCATIONS_PER_CLAIM
+        )
+    } else {
+        "none".to_string()
+    };
+    let explain = RefreshExplainInfo {
+        segment_count: p.seg_stats.len(),
+        exhausted_snapshot: p.exhausted_snapshot,
+        stored_blocks: components.stored_blocks,
+        index_blocks: components.index_blocks,
+        virtual_blocks: components.virtual_blocks,
+        active_index_names,
+        stored_column_names,
+        pre_resolved_mutations: p.pre_resolved_mutations.len(),
+        execution_nodes: if dist { cluster_nodes } else { 1 },
+        distributed: dist,
+        coordination,
+    };
     let mut root = PhysicalPlan::new(RefreshSource {
         meta: PhysicalPlanMeta::new("RefreshSource"),
         parts: p.parts,
@@ -76,6 +136,7 @@ pub fn build_refresh_physical_plan(
             segment_layouts: p.segment_layouts,
             presampled_blocks: p.presampled_blocks,
             table_meta_timestamps: ts,
+            explain,
         },
     });
     if dist {
@@ -132,6 +193,74 @@ impl IPhysicalPlan for RefreshSource {
         PhysicalPlan::new(self.clone())
     }
 
+    fn formatter(&self) -> Result<Box<dyn PhysicalFormat + '_>> {
+        let info = &self.spec.explain;
+        let mut nodes = vec![
+            FormatTreeNode::new(format!("table: {}", self.table_info.desc.replace('\'', ""))),
+            FormatTreeNode::new(if info.distributed {
+                format!("execution: distributed (nodes: {})", info.execution_nodes)
+            } else {
+                format!("execution: local (nodes: {})", info.execution_nodes.max(1))
+            }),
+            FormatTreeNode::new(format!(
+                "round_blocks: {} (segments: {}, exhausted: {})",
+                self.parts.len(),
+                info.segment_count,
+                info.exhausted_snapshot
+            )),
+        ];
+        let mut comp_parts = Vec::new();
+        if info.stored_blocks > 0 {
+            comp_parts.push(format!("stored: {}", info.stored_blocks));
+        }
+        if info.index_blocks > 0 {
+            comp_parts.push(format!("index: {}", info.index_blocks));
+        }
+        if info.virtual_blocks > 0 {
+            comp_parts.push(format!("virtual: {}", info.virtual_blocks));
+        }
+        if !comp_parts.is_empty() {
+            nodes.push(FormatTreeNode::new(format!(
+                "components: [{}]",
+                comp_parts.join(", ")
+            )));
+        }
+        if !info.stored_column_names.is_empty() {
+            nodes.push(FormatTreeNode::new(format!(
+                "stored_columns: [{}]",
+                info.stored_column_names.join(", ")
+            )));
+        }
+        if !info.active_index_names.is_empty() {
+            nodes.push(FormatTreeNode::new(format!(
+                "indexes: [{}]",
+                info.active_index_names.join(", ")
+            )));
+        }
+        if !self.spec.segment_layouts.is_empty() {
+            nodes.push(FormatTreeNode::new(format!(
+                "virtual_segments: {}",
+                self.spec.segment_layouts.len()
+            )));
+        }
+        if info.pre_resolved_mutations > 0 {
+            nodes.push(FormatTreeNode::new(format!(
+                "pre_resolved_mutations: {}",
+                info.pre_resolved_mutations
+            )));
+        }
+        if !info.coordination.is_empty() {
+            nodes.push(FormatTreeNode::new(format!(
+                "coordination: {}",
+                info.coordination
+            )));
+        }
+        Ok(Box::new(RefreshSourceFormatter {
+            meta: &self.meta,
+            nodes,
+        }))
+    }
+
     fn build_pipeline2(&self, builder: &mut PipelineBuilder) -> Result<()> {
         let table = builder
             .ctx
@@ -157,6 +286,32 @@ impl IPhysicalPlan for RefreshSource {
             &mut builder.main_pipeline,
         )?;
         builder.main_pipeline.try_resize(1)
+    }
+}
+
+struct RefreshSourceFormatter<'a> {
+    meta: &'a PhysicalPlanMeta,
+    nodes: Vec<FormatTreeNode<String>>,
+}
+
+impl PhysicalFormat for RefreshSourceFormatter<'_> {
+    fn get_meta(&self) -> &PhysicalPlanMeta {
+        self.meta
+    }
+
+    fn format(&self, _ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        Ok(FormatTreeNode::with_children(
+            self.meta.name.clone(),
+            self.nodes.clone(),
+        ))
+    }
+
+    fn format_join(&self, _ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        Ok(FormatTreeNode::new(self.meta.name.clone()))
+    }
+
+    fn partial_format(&self, _ctx: &mut FormatContext<'_>) -> Result<FormatTreeNode<String>> {
+        Ok(FormatTreeNode::new(self.meta.name.clone()))
     }
 }
 
@@ -219,6 +374,7 @@ mod tests {
             )]),
             presampled_blocks: pre,
             table_meta_timestamps: TableMetaTimestamps::new(None, chrono::Duration::hours(1)),
+            explain: RefreshExplainInfo::default(),
         };
         let plan = PhysicalPlan::new(RefreshSource {
             meta: PhysicalPlanMeta::new("RefreshSource"),

@@ -38,6 +38,7 @@ mod materialized_cte_distribution;
 mod mutation;
 mod non_broadcast;
 mod normalize_scalar;
+mod optimize_table;
 mod outer_join_to_anti;
 mod physical_planner;
 mod plan_cache_query_specific;

@@ -212,8 +212,86 @@ query TTTTIIITIIIT
 OPTIMIZE TABLES FROM test_optimize_table_ee REFRESH
 ----
 
+## 4. Split blocks (partial UPDATE & STORED materialization) and clone isolation safety.
+
 statement ok
-UNSET (enable_compact_after_write, enable_stored_column_rewrite, vector_index_build_threshold)
+SET enable_experimental_clone_table = 1
+
+statement ok
+CREATE TABLE t_split_safe (id INT NOT NULL, a INT, body STRING) ENABLE_PARTIAL_UPDATE = TRUE ROW_PER_BLOCK = 2
+
+statement ok
+INSERT INTO t_split_safe VALUES (1, 10, 'alpha needle'), (2, 20, 'beta stone')
+
+statement ok
+INSERT INTO t_split_safe VALUES (3, 30, 'gamma needle'), (4, 40, 'delta stone')
+
+statement ok
+CREATE ASYNC INVERTED INDEX inv_sp ON t_split_safe(body)
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_sp ON t_split_safe(body) gram_size = 3
+
+# Refresh ngram while blocks are still legacy, then clone before splitting/rewriting.
+statement ok
+OPTIMIZE TABLE t_split_safe REFRESH
+
+statement ok
+CREATE TABLE t_split_clone CLONE t_split_safe
+
+# Partial UPDATE splits blocks; explicit ngram refresh on a split block succeeds on column-group
+# bloom files and full OPTIMIZE TABLE converges cleanly while preserving every updated value.
+statement ok
+UPDATE t_split_safe SET a = a + 100 WHERE id IN (1, 3)
+
+statement ok
+CREATE OR REPLACE ASYNC NGRAM INDEX ng_sp ON t_split_safe(body) gram_size = 4
+
+statement ok
+OPTIMIZE TABLE t_split_safe REFRESH INDEX (ng_sp)
+
+statement ok
+OPTIMIZE TABLE t_split_safe
+
+query IIT
+SELECT id, a, body FROM t_split_safe WHERE match(body, 'needle') AND body LIKE '%needle%' ORDER BY id
+----
+1 110 alpha needle
+3 130 gamma needle
+
+# Clone keeps its original rows and gram_size = 3 ngram index untouched.
+query II
+SELECT id, a FROM t_split_clone WHERE body LIKE '%needle%' ORDER BY id
+----
+1 10
+3 30
+
+# Ngram refresh followed by STORED column split preserves both STORED values and ngram queries.
+statement ok
+CREATE TABLE t_ngram_then_stored (id INT NOT NULL, body STRING) ROW_PER_BLOCK = 2
+
+statement ok
+INSERT INTO t_ngram_then_stored VALUES (1, 'first fusion'), (2, 'second vector')
+
+statement ok
+CREATE ASYNC NGRAM INDEX ng_ns ON t_ngram_then_stored(body) gram_size = 3
+
+statement ok
+OPTIMIZE TABLE t_ngram_then_stored REFRESH
+
+statement ok
+ALTER TABLE t_ngram_then_stored ADD COLUMN label STRING AS (concat('L_', id::STRING)) STORED
+
+statement ok
+OPTIMIZE TABLE t_ngram_then_stored REFRESH STORED COLUMN
+
+query IT
+SELECT id, label FROM t_ngram_then_stored WHERE body LIKE '%fusion%'
+----
+1 L_1
+
+statement ok
+UNSET (enable_compact_after_write, enable_stored_column_rewrite, vector_index_build_threshold, enable_experimental_clone_table)
 
 statement ok
 USE default

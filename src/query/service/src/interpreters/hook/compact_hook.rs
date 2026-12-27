@@ -23,8 +23,6 @@ use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::CompactionLimits;
 use databend_common_exception::Result;
 use databend_common_meta_app::schema::is_materialized_view_engine;
-use databend_common_pipeline::core::ExecutionInfo;
-use databend_common_pipeline::core::always_callback;
 use databend_common_sql::optimizer::ir::SExpr;
 use databend_common_sql::plans::MaintenanceTarget;
 use databend_common_sql::plans::OptimizeCompactBlock;
@@ -40,11 +38,6 @@ use crate::interpreters::common::metrics_inc_compact_hook_main_operation_time_ms
 use crate::interpreters::hook::table_hook_task::TableHookTarget;
 use crate::interpreters::hook::table_hook_task::TableHookTask;
 use crate::interpreters::hook::table_id_matches_target;
-use crate::interpreters::hook::vacuum_hook::hook_clear_m_cte_temp_table;
-use crate::interpreters::hook::vacuum_hook::hook_disk_temp_dir;
-use crate::interpreters::hook::vacuum_hook::hook_vacuum_temp_files;
-use crate::pipelines::executor::ExecutorSettings;
-use crate::pipelines::executor::PipelineCompleteExecutor;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextCachePolicy;
 use crate::sessions::TableContextPartitionStats;
@@ -183,34 +176,8 @@ async fn compact_table(
         let s_expr = SExpr::create_leaf(Arc::new(compact_block));
         let compact_interpreter =
             OptimizeCompactBlockInterpreter::try_create(ctx.clone(), s_expr, lock_opt.clone())?;
-        let mut build_res = compact_interpreter.execute2().await?;
-        // execute the compact pipeline
-        if build_res.main_pipeline.is_complete_pipeline()? {
-            let query_ctx = ctx.clone();
-            build_res.main_pipeline.set_on_finished(always_callback(
-                move |_info: &ExecutionInfo| {
-                    hook_clear_m_cte_temp_table(&query_ctx)?;
-                    hook_vacuum_temp_files(&query_ctx)?;
-                    hook_disk_temp_dir(&query_ctx)?;
-                    Ok(())
-                },
-            ));
-
-            build_res.set_max_threads(settings.get_max_threads()? as usize);
-            let executor_settings = ExecutorSettings::try_create(ctx.clone())?;
-
-            let mut pipelines = build_res.sources_pipelines;
-            pipelines.push(build_res.main_pipeline);
-
-            let complete_executor =
-                PipelineCompleteExecutor::from_pipelines(pipelines, executor_settings)?;
-
-            // Preserve parent-write hints for untouched segments and failed compaction.
-            // CommitSink adds published outputs; refresh filters out no-longer-live sources.
-            ctx.set_executor(complete_executor.get_inner())?;
-            complete_executor.execute().await?;
-            drop(complete_executor);
-        }
+        let build_res = compact_interpreter.execute2().await?;
+        debug_assert!(build_res.main_pipeline.is_empty());
         Ok(())
     }
     .await;

@@ -343,11 +343,13 @@ pub async fn do_vacuum2(
                 {
                     protected_spatial_locations.insert(path.clone());
                 }
-                if let Some((path, _)) = block.bloom_filter_index_location.as_ref()
-                    && path.starts_with(target_bloom_index_prefix)
-                {
-                    protected_bloom_locations.insert(path.clone());
-                }
+                protected_bloom_locations.extend(
+                    block
+                        .bloom_index_locations()
+                        .map(|location| &location.0)
+                        .filter(|path| path.starts_with(target_bloom_index_prefix))
+                        .cloned(),
+                );
                 if let Some(virtual_block_meta) = block.virtual_block_meta.as_ref() {
                     let path = virtual_block_meta
                         .virtual_location

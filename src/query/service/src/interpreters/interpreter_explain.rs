@@ -21,6 +21,7 @@ use databend_common_ast::ast::FormatTreeNode;
 use databend_common_base::runtime::profile::ProfileDesc;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_base::runtime::profile::get_statistics_desc;
+use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -50,11 +51,15 @@ use serde_json;
 use super::InsertMultiTableInterpreter;
 use super::InterpreterFactory;
 use crate::interpreters::Interpreter;
+use crate::interpreters::OptimizeCompactBlockInterpreter;
+use crate::interpreters::OptimizeCompactSegmentInterpreter;
 use crate::interpreters::QueryFinishHooks;
 use crate::interpreters::ReclusterTableInterpreter;
+use crate::interpreters::RefreshInterpreter;
 use crate::interpreters::common::result_cache_key;
 use crate::interpreters::interpreter_mutation::MutationInterpreter;
 use crate::interpreters::interpreter_mutation::build_mutation_info;
+use crate::interpreters::refresh::RefreshExplainPlan;
 use crate::physical_plans::FormatContext;
 use crate::physical_plans::MutationBuildInfo;
 use crate::physical_plans::PhysicalPlan;
@@ -203,6 +208,56 @@ impl Interpreter for ExplainInterpreter {
                                 vec!["ReclusterNoOp"],
                             )])],
                         }
+                    }
+                    Plan::OptimizeCompactBlock { s_expr } => {
+                        let interpreter = OptimizeCompactBlockInterpreter::try_create(
+                            self.ctx.clone(),
+                            (**s_expr).clone(),
+                            LockTableOption::LockWithRetry,
+                        )?;
+                        match interpreter.explain_physical_plan().await? {
+                            Some((physical_plan, metadata)) => {
+                                self.explain_physical_plan(&physical_plan, &metadata, &None)
+                                    .await?
+                            }
+                            None => vec![DataBlock::new_from_columns(vec![StringType::from_data(
+                                vec!["CompactBlockNoOp"],
+                            )])],
+                        }
+                    }
+                    Plan::OptimizeCompactSegment(plan) => {
+                        let interpreter = OptimizeCompactSegmentInterpreter::try_create(
+                            self.ctx.clone(),
+                            (**plan).clone(),
+                        )?;
+                        Self::format_tree_to_blocks(&interpreter.explain_tree().await?)?
+                    }
+                    Plan::Refresh(plan) => {
+                        let interpreter =
+                            RefreshInterpreter::try_create(self.ctx.clone(), (**plan).clone())?;
+                        match interpreter.explain_plan().await? {
+                            RefreshExplainPlan::Physical(physical_plan, metadata) => {
+                                self.explain_physical_plan(&physical_plan, &metadata, &None)
+                                    .await?
+                            }
+                            RefreshExplainPlan::Tree(tree) => Self::format_tree_to_blocks(&tree)?,
+                        }
+                    }
+                    Plan::Optimize(plan) => {
+                        let total = plan.stages.len();
+                        let mut stage_nodes = Vec::with_capacity(total);
+                        for (index, stage) in plan.stages.iter().enumerate() {
+                            let (label, node) = self.explain_optimize_stage(stage).await?;
+                            stage_nodes.push(FormatTreeNode::with_children(
+                                format!("Stage {}/{total}: {label}", index + 1),
+                                vec![node],
+                            ));
+                        }
+                        let root = FormatTreeNode::with_children(
+                            format!("OptimizeTable: {}.{}", plan.database, plan.table),
+                            stage_nodes,
+                        );
+                        Self::format_tree_to_blocks(&root)?
                     }
                     _ => self.explain_plan(&self.plan)?,
                 },
@@ -356,6 +411,33 @@ impl Interpreter for ExplainInterpreter {
                             )])],
                         }
                     }
+                    Plan::OptimizeCompactBlock { s_expr } => {
+                        let interpreter = OptimizeCompactBlockInterpreter::try_create(
+                            self.ctx.clone(),
+                            (**s_expr).clone(),
+                            LockTableOption::LockWithRetry,
+                        )?;
+                        match interpreter.explain_physical_plan().await? {
+                            Some((physical_plan, metadata)) => {
+                                self.explain_physical_fragments(physical_plan, metadata)
+                                    .await?
+                            }
+                            None => vec![DataBlock::new_from_columns(vec![StringType::from_data(
+                                vec!["CompactBlockNoOp"],
+                            )])],
+                        }
+                    }
+                    Plan::Refresh(plan) => {
+                        let interpreter =
+                            RefreshInterpreter::try_create(self.ctx.clone(), (**plan).clone())?;
+                        match interpreter.explain_plan().await? {
+                            RefreshExplainPlan::Physical(physical_plan, metadata) => {
+                                self.explain_physical_fragments(physical_plan, metadata)
+                                    .await?
+                            }
+                            RefreshExplainPlan::Tree(tree) => Self::format_tree_to_blocks(&tree)?,
+                        }
+                    }
                     _ => {
                         return Err(ErrorCode::Unimplemented("Unsupported EXPLAIN statement"));
                     }
@@ -465,6 +547,75 @@ impl ExplainInterpreter {
         let line_split_result: Vec<&str> = result.lines().collect();
         let formatted_plan = StringType::from_data(line_split_result);
         Ok(vec![DataBlock::new_from_columns(vec![formatted_plan])])
+    }
+
+    fn format_tree_to_blocks(tree: &FormatTreeNode<String>) -> Result<Vec<DataBlock>> {
+        let result = tree.format_pretty()?;
+        let line_split_result: Vec<&str> = result.lines().collect();
+        let formatted_plan = StringType::from_data(line_split_result);
+        Ok(vec![DataBlock::new_from_columns(vec![formatted_plan])])
+    }
+
+    fn explain_optimize_stage<'a>(
+        &'a self,
+        stage: &'a Plan,
+    ) -> futures::future::BoxFuture<'a, Result<(&'static str, FormatTreeNode<String>)>> {
+        Box::pin(async move {
+            match stage {
+                Plan::OptimizeCompactBlock { s_expr } => {
+                    let interpreter = OptimizeCompactBlockInterpreter::try_create(
+                        self.ctx.clone(),
+                        (**s_expr).clone(),
+                        LockTableOption::LockWithRetry,
+                    )?;
+                    let node = match interpreter.explain_physical_plan().await? {
+                        Some((physical_plan, metadata)) => {
+                            let metadata = metadata.read();
+                            physical_plan.format(&metadata, Default::default())?
+                        }
+                        None => FormatTreeNode::new("CompactBlockNoOp".to_string()),
+                    };
+                    Ok(("COMPACT", node))
+                }
+                Plan::OptimizeCompactSegment(plan) => {
+                    let interpreter = OptimizeCompactSegmentInterpreter::try_create(
+                        self.ctx.clone(),
+                        (**plan).clone(),
+                    )?;
+                    Ok(("COMPACT SEGMENT", interpreter.explain_tree().await?))
+                }
+                Plan::ReclusterTable(plan) => {
+                    let interpreter = ReclusterTableInterpreter::try_create(
+                        self.ctx.clone(),
+                        (**plan).clone(),
+                        false,
+                    )?;
+                    let node = match interpreter.explain_physical_plan().await? {
+                        Some((physical_plan, metadata)) => {
+                            let metadata = metadata.read();
+                            physical_plan.format(&metadata, Default::default())?
+                        }
+                        None => FormatTreeNode::new("ReclusterNoOp".to_string()),
+                    };
+                    Ok(("RECLUSTER", node))
+                }
+                Plan::Refresh(plan) => {
+                    let interpreter =
+                        RefreshInterpreter::try_create(self.ctx.clone(), (**plan).clone())?;
+                    let node = match interpreter.explain_plan().await? {
+                        RefreshExplainPlan::Physical(physical_plan, metadata) => {
+                            let metadata = metadata.read();
+                            physical_plan.format(&metadata, Default::default())?
+                        }
+                        RefreshExplainPlan::Tree(tree) => tree,
+                    };
+                    Ok(("REFRESH", node))
+                }
+                _ => Err(ErrorCode::Internal(format!(
+                    "OPTIMIZE has no stage for the plan {stage:?}"
+                ))),
+            }
+        })
     }
 
     fn format_pipeline(build_res: &PipelineBuildResult) -> Vec<DataBlock> {

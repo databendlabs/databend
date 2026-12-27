@@ -15,7 +15,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use databend_common_catalog::lock::LockTableOption;
 use databend_common_catalog::table::*;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::*;
@@ -98,44 +97,19 @@ impl FuseTable {
         segment_locs: Option<Vec<Location>>,
         pipeline: &mut Pipeline,
     ) -> Result<u64> {
-        let opt = LockTableOption::LockWithRetry;
-        self.do_refresh_indexes_with_lock_opt(ctx, index_names, segment_locs, &opt, pipeline)
-            .await
-    }
-
-    pub async fn do_refresh_indexes_with_lock_opt(
-        &self,
-        ctx: Arc<dyn TableContext>,
-        index_names: &[String],
-        segment_locs: Option<Vec<Location>>,
-        lock_opt: &LockTableOption,
-        pipeline: &mut Pipeline,
-    ) -> Result<u64> {
         self.check_mutable_for_maintenance()?;
         if index_names.is_empty() || segment_locs.as_ref().is_some_and(Vec::is_empty) {
             return Ok(0);
         }
-        let idxs = &self.table_info.meta.indexes;
-        let has_ng = !self.is_temp()
-            && index_names.iter().any(|n| {
-                idxs.get(n)
-                    .is_some_and(|i| i.index_type == TableIndexType::Ngram)
-            });
-        let lock_guard = if has_ng && *lock_opt != LockTableOption::NoLock {
-            let (cat, tid) = (self.table_info.catalog(), self.table_info.ident.table_id);
-            ctx.clone()
-                .acquire_table_lock_by_id(cat, tid, lock_opt)
-                .await?
-        } else {
-            None
-        };
-
         let filter = RefreshComponentFilter::Indexes {
             names: index_names.to_vec(),
             expected_type: None,
             segment_locs,
         };
-        let Some(p) = plan_unified_refresh(ctx.clone(), self, &filter, None, None, None).await?
+        let Some(p) =
+            plan_unified_refresh(ctx.clone(), self, &filter, RefreshPlanOptions::default())
+                .await?
+                .plan
         else {
             return Ok(0);
         };
@@ -182,7 +156,6 @@ impl FuseTable {
                 None,
             )
         })?;
-        pipeline.add_lock_guard(lock_guard);
         Ok(count as u64)
     }
 }
