@@ -23,6 +23,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
+use databend_common_expression::types::DataType;
 use databend_common_expression::types::DecimalDataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_storages_common_pruner::RangeIndexInput;
@@ -194,7 +195,14 @@ fn column_statistics(
         return None;
     }
     if !matches!(data_type, TableDataType::Timestamp) {
-        return convert_column_statistics(stats, data_type);
+        // The conversion of some physical types ignores the type of the column, such as of a
+        // decimal stored as BYTE_ARRAY.
+        let expected = DataType::from(data_type);
+        return convert_column_statistics(stats, data_type).filter(|stats| {
+            [&stats.min, &stats.max]
+                .into_iter()
+                .all(|scalar| scalar.as_ref().infer_data_type() == expected)
+        });
     }
     // `convert_column_statistics` guesses the unit of timestamps from their magnitude, as staged
     // files may not tell it. Only trust the unit written in the file here.
@@ -221,6 +229,7 @@ mod tests {
     use databend_common_expression::types::DecimalSize;
     use databend_common_expression::types::NumberDataType;
     use parquet::basic::Type as PhysicalType;
+    use parquet::data_type::ByteArray;
     use parquet::file::statistics::ValueStatistics;
     use parquet::schema::parser::parse_message_type;
 
@@ -283,6 +292,34 @@ mod tests {
         let data_type = TableDataType::Number(NumberDataType::Int64);
         assert!(statistics_of(message, int64(1, 2, Some(0)), &data_type).is_some());
         assert!(statistics_of(message, int64(1, 2, None), &data_type).is_none());
+    }
+
+    #[test]
+    fn test_statistics_of_another_type_are_not_used() {
+        let decimal = TableDataType::Decimal(DecimalDataType::Decimal128(
+            DecimalSize::new_unchecked(7, 2),
+        ));
+        let bytes = |value: &str| Some(ByteArray::from(value));
+        let stats = || {
+            Statistics::ByteArray(ValueStatistics::new(
+                bytes("1"),
+                bytes("2"),
+                None,
+                Some(0),
+                false,
+            ))
+        };
+        let message = "message m { optional binary d (DECIMAL(7, 2)) = 1; }";
+        assert_eq!(statistics_of(message, stats(), &decimal), None);
+        let message = "message m { optional binary s (STRING) = 1; }";
+        assert_eq!(
+            statistics_of(message, stats(), &TableDataType::String),
+            Some((Scalar::String("1".into()), Scalar::String("2".into())))
+        );
+
+        let message = "message m { optional int32 d (DECIMAL(7, 2)) = 1; }";
+        let stats = Statistics::Int32(ValueStatistics::new(Some(1), Some(2), None, Some(0), false));
+        assert!(statistics_of(message, stats, &decimal).is_some());
     }
 
     #[test]

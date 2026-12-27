@@ -24,7 +24,6 @@ use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TopKSorter;
-use parking_lot::Mutex;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
@@ -38,7 +37,8 @@ use super::policy::ReadPolicyImpl;
 use super::utils::check_num_rows;
 use super::utils::evaluate_topk;
 use super::utils::read_all;
-use crate::parquet_reader::predicate::ParquetPredicate;
+use super::utils::selected_rows;
+use super::utils::split_batches;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
 use crate::parquet_reader::topk::BuiltTopK;
 use crate::parquet_reader::topk::ParquetTopK;
@@ -134,81 +134,63 @@ impl TopkOnlyPolicyBuilder {
     }
 }
 
-#[async_trait::async_trait]
 impl ReadPolicyBuilder for TopkOnlyPolicyBuilder {
-    async fn fetch_and_build(
-        &self,
-        mut row_group: InMemoryRowGroup<'_>,
-        mut selection: Option<RowSelection>,
-        sorter: Option<&Mutex<TopKSorter>>,
-        batch_size: usize,
-        _filter: Option<Arc<ParquetPredicate>>,
-    ) -> Result<Option<ReadPolicyImpl>> {
-        let sorter = sorter
-            .ok_or_else(|| ErrorCode::Internal("the TopK read policy requires a TopK sorter"))?;
-        let mut num_rows = selection
-            .as_ref()
-            .map(|x| x.row_count())
-            .unwrap_or(row_group.row_count());
+    fn filter_projection(&self) -> Option<&ProjectionMask> {
+        Some(self.topk.projection())
+    }
 
-        // Prefetch the topk column.
-        row_group
-            .fetch(self.topk.projection(), selection.as_ref())
-            .await?;
+    fn filter(
+        &self,
+        row_group: &InMemoryRowGroup,
+        selection: &mut Option<RowSelection>,
+        sorter: &mut Option<TopKSorter>,
+    ) -> Result<Option<DataBlock>> {
+        let sorter = sorter
+            .as_mut()
+            .ok_or_else(|| ErrorCode::Internal("the TopK read policy requires a TopK sorter"))?;
         let block = read_all(
             &self.prefetch_schema,
-            &row_group,
+            row_group,
             self.topk.field_levels(),
             selection.clone(),
             self.topk.read_plan(),
-            num_rows,
+            selected_rows(row_group, selection),
         )?;
-        let prefetched = if let Some(block) =
-            evaluate_topk(block, &self.topk, &mut selection, &mut sorter.lock())?
-        {
-            block
-        } else {
-            // All rows are filtered out.
-            return Ok(None);
-        };
+        evaluate_topk(block, &self.topk, selection, sorter)
+    }
 
+    fn output_projection(&self) -> &ProjectionMask {
+        &self.remain_projection
+    }
+
+    fn build(
+        &self,
+        row_group: &InMemoryRowGroup,
+        selection: Option<RowSelection>,
+        prefetched: Option<DataBlock>,
+        batch_size: usize,
+    ) -> Result<ReadPolicyImpl> {
         // Only store the topk column when we need to output it.
-        let prefetched_cols = if self.topk_in_output {
-            // Slice the prefetched block by `batch_size`.
-            num_rows = prefetched.num_rows();
-            let mut prefetched_cols = VecDeque::with_capacity(num_rows.div_ceil(batch_size));
-            if num_rows > batch_size {
-                for i in (0..num_rows).step_by(batch_size) {
-                    let end = std::cmp::min(i + batch_size, num_rows);
-                    let block = prefetched.slice(i..end);
-                    prefetched_cols.push_back(block.columns()[0].clone());
-                }
-            } else {
-                prefetched_cols.push_back(prefetched.columns()[0].clone());
-            }
-            Some(prefetched_cols)
-        } else {
-            None
-        };
-
-        // Fetch remain columns.
-        row_group
-            .fetch(&self.remain_projection, selection.as_ref())
-            .await?;
+        let prefetched = prefetched.filter(|_| self.topk_in_output).map(|block| {
+            split_batches(&block, batch_size)
+                .into_iter()
+                .map(|block| block.columns()[0].clone())
+                .collect()
+        });
         let reader = ParquetRecordBatchReader::try_new_with_row_groups(
             &self.remain_field_levels,
-            &row_group,
+            row_group,
             batch_size,
             selection,
         )?;
-        Ok(Some(Box::new(TopkOnlyPolicy {
-            prefetched: prefetched_cols,
+        Ok(Box::new(TopkOnlyPolicy {
+            prefetched,
             reader,
             remain_read_plan: self.remain_read_plan.clone(),
             remain_schema: self.remain_schema.clone(),
             src_schema: self.src_schema.clone(),
             dst_schema: self.dst_schema.clone(),
-        })))
+        }))
     }
 }
 

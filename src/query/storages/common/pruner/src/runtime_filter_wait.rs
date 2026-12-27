@@ -20,31 +20,14 @@ use databend_common_base::base::WatchNotify;
 use databend_common_catalog::runtime_filter_info::RuntimeFilterReady;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_pipeline::core::OutputPort;
 
 const RUNTIME_FILTER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const RUNTIME_FILTER_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Wait for the runtime filters of a scan, until `is_finished` tells that nobody needs them.
 pub async fn wait_runtime_filters(
     scan_id: usize,
-    output: &Arc<OutputPort>,
-    abort_notify: Arc<WatchNotify>,
-    runtime_filter_ready: &[Arc<RuntimeFilterReady>],
-) -> Result<()> {
-    wait_runtime_filters_inner(scan_id, Some(output), abort_notify, runtime_filter_ready).await
-}
-
-pub async fn wait_runtime_filters_for_pruning(
-    scan_id: usize,
-    abort_notify: Arc<WatchNotify>,
-    runtime_filter_ready: &[Arc<RuntimeFilterReady>],
-) -> Result<()> {
-    wait_runtime_filters_inner(scan_id, None, abort_notify, runtime_filter_ready).await
-}
-
-async fn wait_runtime_filters_inner(
-    scan_id: usize,
-    output: Option<&Arc<OutputPort>>,
+    is_finished: impl Fn() -> bool,
     abort_notify: Arc<WatchNotify>,
     runtime_filter_ready: &[Arc<RuntimeFilterReady>],
 ) -> Result<()> {
@@ -56,7 +39,7 @@ async fn wait_runtime_filters_inner(
 
         let deadline = Instant::now() + RUNTIME_FILTER_WAIT_TIMEOUT;
         loop {
-            if output.is_some_and(|output| output.is_finished()) {
+            if is_finished() {
                 return Ok(());
             }
 
@@ -94,28 +77,31 @@ async fn wait_runtime_filters_inner(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use databend_common_base::base::WatchNotify;
     use databend_common_base::runtime::spawn;
-    use databend_common_pipeline::core::OutputPort;
 
     use super::*;
 
     #[tokio::test]
-    async fn test_wait_runtime_filters_returns_when_output_finished() {
-        let output = OutputPort::create();
+    async fn test_wait_runtime_filters_returns_when_finished() {
+        let finished = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(RuntimeFilterReady::default());
         let abort_notify = Arc::new(WatchNotify::new());
 
-        let output_cloned = output.clone();
+        let finished_cloned = finished.clone();
         spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            output_cloned.finish();
+            finished_cloned.store(true, Ordering::Relaxed);
         });
 
         tokio::time::timeout(
             Duration::from_millis(300),
-            wait_runtime_filters(0, &output, abort_notify, &[ready]),
+            wait_runtime_filters(0, || finished.load(Ordering::Relaxed), abort_notify, &[
+                ready,
+            ]),
         )
         .await
         .expect("runtime filter wait should stop after branch finish")
@@ -124,7 +110,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_runtime_filters_returns_when_query_aborted() {
-        let output = OutputPort::create();
         let ready = Arc::new(RuntimeFilterReady::default());
         let abort_notify = Arc::new(WatchNotify::new());
 
@@ -136,7 +121,7 @@ mod tests {
 
         let err = tokio::time::timeout(
             Duration::from_millis(300),
-            wait_runtime_filters(0, &output, abort_notify, &[ready]),
+            wait_runtime_filters(0, || false, abort_notify, &[ready]),
         )
         .await
         .expect("runtime filter wait should stop after query abort")
@@ -147,7 +132,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_runtime_filters_returns_when_filter_notified() {
-        let output = OutputPort::create();
         let ready = Arc::new(RuntimeFilterReady::default());
         let abort_notify = Arc::new(WatchNotify::new());
 
@@ -162,30 +146,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_millis(300),
-            wait_runtime_filters(0, &output, abort_notify, &[ready]),
-        )
-        .await
-        .expect("runtime filter wait should stop after filter notification")
-        .expect("filter notification should not return an error");
-    }
-
-    #[tokio::test]
-    async fn test_wait_runtime_filters_for_pruning_returns_when_filter_notified() {
-        let ready = Arc::new(RuntimeFilterReady::default());
-        let abort_notify = Arc::new(WatchNotify::new());
-
-        let ready_cloned = ready.clone();
-        spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            ready_cloned
-                .runtime_filter_watcher
-                .send(Some(()))
-                .expect("watcher should stay open");
-        });
-
-        tokio::time::timeout(
-            Duration::from_millis(300),
-            wait_runtime_filters_for_pruning(0, abort_notify, &[ready]),
+            wait_runtime_filters(0, || false, abort_notify, &[ready]),
         )
         .await
         .expect("runtime filter wait should stop after filter notification")

@@ -26,7 +26,7 @@ use databend_common_expression::FunctionContext;
 use databend_common_expression::TableSchemaRef;
 
 use crate::RuntimeStatsPruner;
-use crate::runtime_filter_wait::wait_runtime_filters_for_pruning;
+use crate::runtime_filter_wait::wait_runtime_filters;
 
 #[derive(Clone)]
 pub struct RuntimeFilterPruneContext {
@@ -77,8 +77,9 @@ impl RuntimeFilterPruneContext {
         if !self.runtime_filter_wait_finished.load(Ordering::Acquire)
             && !Self::all_runtime_filters_ready(&self.runtime_filter_ready)
         {
-            wait_runtime_filters_for_pruning(
+            wait_runtime_filters(
                 self.scan_id,
+                || false,
                 self.ctx.get_abort_notify(),
                 &self.runtime_filter_ready,
             )

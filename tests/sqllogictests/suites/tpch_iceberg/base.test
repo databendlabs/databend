@@ -123,6 +123,21 @@ select dt from test_merge_on_read_deletes;
 2023-03-12
 2023-03-30
 
+# Deleted rows do not take the place of others in a TopK.
+query IT
+select number, letter from test_merge_on_read_deletes order by number limit 4;
+----
+1 a
+2 b
+4 d
+6 z
+
+query T
+select letter from test_merge_on_read_deletes where number > 2 order by letter limit 2;
+----
+d
+g
+
 # test_equality_deletes_composite: equality deletes on (id, name) with the rows
 # (1, 'a'), (NULL, 'n') and (4, NULL). A row is deleted only when both columns
 # match, and NULL matches NULL.
@@ -135,6 +150,13 @@ select * from test_equality_deletes_composite;
 4 x r8
 NULL NULL r9
 NULL m r5
+
+query T
+select note from test_equality_deletes_composite order by note limit 3;
+----
+r2
+r3
+r5
 
 # the delete columns are not projected
 query T rowsort

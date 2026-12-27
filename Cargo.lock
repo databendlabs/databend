@@ -5747,7 +5747,6 @@ dependencies = [
  "databend-common-exception",
  "databend-common-expression",
  "databend-common-functions",
- "databend-common-pipeline",
  "databend-storages-common-index",
  "databend-storages-common-table-meta",
  "jsonb",

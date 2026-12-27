@@ -76,6 +76,8 @@ enum State {
         file: OpenedFile,
         guard: OpenGuard,
     },
+    /// Filter the rows of a fetched row group, or start to output them.
+    AdvanceRowGroup,
     ReadRowGroup(FetchedRowGroup),
     /// All rows of a file were added to `file_order`.
     FinishFile,
@@ -313,6 +315,7 @@ impl Processor for ParquetSource {
             None => match &self.state {
                 State::Init => Ok(Event::Async),
                 State::PruneFile { .. }
+                | State::AdvanceRowGroup
                 | State::ReadRowGroup(_)
                 | State::FinishFile
                 | State::ReadFiles { .. } => Ok(Event::Sync),
@@ -336,6 +339,11 @@ impl Processor for ParquetSource {
     fn process(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Init) {
             State::PruneFile { file, guard } => guard.push(self.prune_file(file)),
+            State::AdvanceRowGroup => {
+                if let Some(row_group) = self.prefetcher.advance()? {
+                    self.state = State::ReadRowGroup(row_group);
+                }
+            }
             State::ReadRowGroup(mut row_group) => {
                 if let Some(mut block) = row_group.policy.read_block()? {
                     let location = row_group.location.as_str();
@@ -413,8 +421,8 @@ impl Processor for ParquetSource {
     #[async_backtrace::framed]
     async fn async_process(&mut self) -> Result<()> {
         while !self.output.is_finished() {
-            if let Some(row_group) = self.prefetcher.next().await? {
-                self.state = State::ReadRowGroup(row_group);
+            if self.prefetcher.wait_fetched().await? {
+                self.state = State::AdvanceRowGroup;
                 return Ok(());
             }
             if std::mem::take(&mut self.file_order_reading) {

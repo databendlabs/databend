@@ -49,12 +49,12 @@ impl RowGroupReaderForCopy {
         op: Operator,
         read_settings: &ReadSettings,
         batch_size: usize,
-    ) -> Result<Option<ReadPolicyImpl>> {
-        let row_group =
-            InMemoryRowGroup::new(&part.location, op.clone(), &part.meta, None, *read_settings);
-        self.row_group_reader_builder
-            .fetch_and_build(row_group, None, None, batch_size, None)
-            .await
+    ) -> Result<ReadPolicyImpl> {
+        let mut row_group =
+            InMemoryRowGroup::new(&part.location, op, part.meta.clone(), None, *read_settings);
+        let builder = &self.row_group_reader_builder;
+        row_group.fetch(builder.output_projection(), None).await?;
+        builder.build(&row_group, None, None, batch_size)
     }
 
     pub fn output_projection(&self) -> &[Expr] {

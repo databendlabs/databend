@@ -46,7 +46,6 @@ use futures::StreamExt;
 use futures::future::try_join_all;
 use opendal::Operator;
 use opendal::Reader;
-use parking_lot::Mutex;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
@@ -57,6 +56,8 @@ use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use parquet::schema::types::SchemaDescPtr;
 
+use super::row_group_read::ReadStage;
+use super::row_group_read::RowGroupRead;
 use crate::DeleteType;
 use crate::ParquetFileReader;
 use crate::ParquetReaderBuilder;
@@ -65,7 +66,6 @@ use crate::parquet_part::DeleteTask;
 use crate::parquet_reader::policy::POLICY_PREDICATE_ONLY;
 use crate::parquet_reader::policy::PolicyBuilders;
 use crate::parquet_reader::policy::PolicyType;
-use crate::parquet_reader::policy::ReadPolicyImpl;
 use crate::parquet_reader::predicate::ParquetPredicate;
 use crate::parquet_reader::predicate::build_predicate;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
@@ -118,7 +118,8 @@ enum DeleteResult {
 #[derive(Debug)]
 pub struct DeleteFilter {
     row_selection: RowSelection,
-    predicate: Arc<ParquetPredicate>,
+    /// Passes the rows kept by the equality delete files, if there are any.
+    predicate: Option<Arc<ParquetPredicate>>,
 }
 
 impl DeleteFilter {
@@ -233,8 +234,18 @@ impl RowGroupReader {
                 }
             }
         }
-        let equality_expr =
-            balanced_bool_tree(equality_predicates, local_fn!("and"))?.unwrap_or_else(true_expr);
+        let num_rows = parquet_meta
+            .row_groups()
+            .iter()
+            .map(|row_group| row_group.num_rows() as u64)
+            .sum();
+        let row_selection = Self::build_deletes_row_selection(num_rows, positional_deletes);
+        let Some(equality_expr) = balanced_bool_tree(equality_predicates, local_fn!("and"))? else {
+            return Ok(DeleteFilter {
+                row_selection,
+                predicate: None,
+            });
+        };
         prewhere_columns.sort();
         prewhere_columns.dedup();
 
@@ -245,12 +256,6 @@ impl RowGroupReader {
             filter: equality_expr.as_remote_expr(),
             virtual_column_ids: None,
         };
-        let num_rows = parquet_meta
-            .row_groups()
-            .iter()
-            .map(|row_group| row_group.num_rows() as u64)
-            .sum();
-        let row_selection = Self::build_deletes_row_selection(num_rows, positional_deletes);
         let read_schema = self
             .schema_resolver
             .as_ref()
@@ -265,21 +270,20 @@ impl RowGroupReader {
         )?;
         Ok(DeleteFilter {
             row_selection,
-            predicate,
+            predicate: Some(predicate),
         })
     }
 
-    /// Read a row group and return a reader with certain policy.
-    /// If return [None], it means the whole row group is skipped (by eval push down predicate).
-    pub(crate) async fn create_read_policy(
-        &self,
+    /// Start to read a row group. Returns [None] if the TopK rows so far rule it out.
+    pub(crate) fn start_read(
+        self: &Arc<Self>,
         read_settings: &ReadSettings,
-        part: &ParquetRowGroupPart,
-        topk_sorter: Option<&Mutex<TopKSorter>>,
+        part: ParquetRowGroupPart,
+        topk_sorter: &Option<TopKSorter>,
         deletes: Option<DeleteFilter>,
-    ) -> Result<Option<ReadPolicyImpl>> {
-        if let Some((sorter, min_max)) = topk_sorter.zip(part.sort_min_max.as_ref()) {
-            if sorter.lock().never_match(min_max) {
+    ) -> Result<Option<RowGroupRead>> {
+        if let Some((sorter, min_max)) = topk_sorter.as_ref().zip(part.sort_min_max.as_ref()) {
+            if sorter.never_match(min_max) {
                 return Ok(None);
             }
         }
@@ -289,7 +293,7 @@ impl RowGroupReader {
                 .collect::<Vec<Vec<_>>>()
         });
         let (op, path) = self.operator(&part.location)?;
-        let row_group = InMemoryRowGroup::new(path, op, &part.meta, page_locations, *read_settings);
+        let row_group = InMemoryRowGroup::new(path, op, part.meta, page_locations, *read_settings);
         let mut part_selection = part
             .selectors
             .as_ref()
@@ -307,20 +311,28 @@ impl RowGroupReader {
             metrics_inc_omit_filter_rows(row_group.row_count() as u64);
         }
 
-        let (delete_selection, filter) = deletes
-            .map(|deletes| (deletes.row_selection, deletes.predicate))
-            .unzip();
-        let selections = match (part_selection, delete_selection) {
+        let (delete_selection, delete_predicate) = match deletes {
+            Some(deletes) => (Some(deletes.row_selection), deletes.predicate),
+            None => (None, None),
+        };
+        let selection = match (part_selection, delete_selection) {
             (Some(result_selection), Some(delete_selection)) => {
                 Some(result_selection.intersection(&delete_selection))
             }
             (selection, None) | (None, selection) => selection,
         };
+        let stage = match delete_predicate {
+            Some(predicate) => ReadStage::Delete(predicate),
+            None => RowGroupRead::policy_stage(self.policy_builders[policy as usize].as_ref()),
+        };
 
-        let builder = &self.policy_builders[policy as usize];
-        builder
-            .fetch_and_build(row_group, selections, topk_sorter, self.batch_size, filter)
-            .await
+        Ok(Some(RowGroupRead {
+            reader: self.clone(),
+            policy,
+            row_group,
+            selection,
+            stage,
+        }))
     }
 
     async fn load_position_deletes(

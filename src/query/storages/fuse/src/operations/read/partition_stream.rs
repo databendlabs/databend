@@ -232,7 +232,7 @@ impl Processor for PartitionStreamSource {
 
                 wait_runtime_filters(
                     waiter.scan_id,
-                    &self.output,
+                    || self.output.is_finished(),
                     waiter.ctx.get_abort_notify(),
                     ready,
                 )

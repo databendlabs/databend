@@ -17,8 +17,6 @@ use std::sync::Arc;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_common_expression::DataSchema;
-use databend_common_expression::TopKSorter;
-use parking_lot::Mutex;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
@@ -29,11 +27,8 @@ use parquet::schema::types::SchemaDescriptor;
 use super::policy::ReadPolicy;
 use super::policy::ReadPolicyBuilder;
 use super::policy::ReadPolicyImpl;
-use crate::parquet_reader::predicate::ParquetPredicate;
-use crate::parquet_reader::read_policy::utils::read_all;
 use crate::parquet_reader::row_group::InMemoryRowGroup;
 use crate::parquet_reader::utils::BatchReadPlan;
-use crate::parquet_reader::utils::bitmap_to_boolean_array;
 use crate::parquet_reader::utils::transform_record_batch;
 
 pub struct NoPretchPolicyBuilder {
@@ -43,63 +38,29 @@ pub struct NoPretchPolicyBuilder {
     read_plan: Arc<Option<BatchReadPlan>>,
 }
 
-#[async_trait::async_trait]
 impl ReadPolicyBuilder for NoPretchPolicyBuilder {
-    async fn fetch_and_build(
+    fn output_projection(&self) -> &ProjectionMask {
+        &self.projection
+    }
+
+    fn build(
         &self,
-        mut row_group: InMemoryRowGroup<'_>,
-        mut row_selection: Option<RowSelection>,
-        _sorter: Option<&Mutex<TopKSorter>>,
+        row_group: &InMemoryRowGroup,
+        selection: Option<RowSelection>,
+        _prefetched: Option<DataBlock>,
         batch_size: usize,
-        filter: Option<Arc<ParquetPredicate>>,
-    ) -> Result<Option<ReadPolicyImpl>> {
-        if let Some(predicate) = filter {
-            row_group
-                .fetch(predicate.projection(), row_selection.as_ref())
-                .await?;
-
-            let num_rows = row_selection
-                .as_ref()
-                .map(|x| x.row_count())
-                .unwrap_or(row_group.row_count());
-
-            let block = read_all(
-                &DataSchema::from(predicate.schema()),
-                &row_group,
-                predicate.field_levels(),
-                row_selection.clone(),
-                predicate.read_plan(),
-                num_rows,
-            )?;
-            let filter = predicate.evaluate_block(&block)?;
-            if filter.null_count() == num_rows {
-                // All rows in current row group are filtered out.
-                return Ok(None);
-            }
-            let filter = bitmap_to_boolean_array(filter);
-            let sel = RowSelection::from_filters(&[filter]);
-            match row_selection.as_mut() {
-                Some(selection) => {
-                    *selection = selection.and_then(&sel);
-                }
-                None => {
-                    row_selection = Some(sel);
-                }
-            }
-        }
-
-        row_group.fetch(&self.projection, None).await?;
+    ) -> Result<ReadPolicyImpl> {
         let reader = ParquetRecordBatchReader::try_new_with_row_groups(
             &self.field_levels,
-            &row_group,
+            row_group,
             batch_size,
-            row_selection,
+            selection,
         )?;
-        Ok(Some(Box::new(NoPrefetchPolicy {
+        Ok(Box::new(NoPrefetchPolicy {
             read_plan: self.read_plan.clone(),
             data_schema: self.data_schema.clone(),
             reader,
-        })))
+        }))
     }
 }
 

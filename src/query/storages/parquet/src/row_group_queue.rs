@@ -15,9 +15,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use databend_common_base::runtime::spawn;
+use databend_common_base::runtime::GlobalIORuntime;
 use databend_common_exception::Result;
 use databend_common_expression::TopKSorter;
+use futures::future::select_all;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -26,6 +27,8 @@ use crate::ParquetFileMeta;
 use crate::parquet_reader::RowGroupReader;
 use crate::parquet_reader::policy::ReadPolicyImpl;
 use crate::parquet_reader::reader::DeleteFilter;
+use crate::parquet_reader::reader::ReadTurn;
+use crate::parquet_reader::reader::RowGroupRead;
 use crate::partition::ParquetRowGroupPart;
 use crate::read_settings::ReadSettings;
 
@@ -112,7 +115,7 @@ impl Drop for OpenGuard {
     }
 }
 
-/// A fetched row group, ready to decode.
+/// A row group with rows to output, ready to decode.
 pub(crate) struct FetchedRowGroup {
     pub policy: ReadPolicyImpl,
     pub location: String,
@@ -120,23 +123,41 @@ pub(crate) struct FetchedRowGroup {
     pub file_meta: ParquetFileMeta,
 }
 
-/// Fetches the row groups a source takes from the queue ahead of decoding, in queue order.
+/// Fetches the row groups a source takes from the queue ahead of decoding them. Tasks spawned on
+/// the IO runtime only fetch: the source filters and decodes rows in [`Self::advance`].
+///
+/// Row groups are output in queue order.
 pub(crate) struct RowGroupPrefetcher {
     queue: Arc<RowGroupQueue>,
     read_settings: ReadSettings,
-    topk_sorter: Option<Arc<Mutex<TopKSorter>>>,
+    topk_sorter: Option<TopKSorter>,
     max_fetches: usize,
-    fetches: VecDeque<Fetch>,
-    fetching_bytes: u64,
+    reads: VecDeque<PrefetchRead>,
+    prefetch_bytes: u64,
+    /// The read to advance, taken from the fetch of `reads` at the index.
+    fetched: Option<(usize, RowGroupRead)>,
 }
 
-struct Fetch {
-    task: FetchTask,
+struct PrefetchRead {
+    fetch: FetchTask,
+    is_output: bool,
     bytes: u64,
+    location: String,
+    start_row: u64,
+    file_meta: ParquetFileMeta,
 }
 
 /// Aborts the fetch when it is dropped, as a dropped [`JoinHandle`] would detach it.
-struct FetchTask(JoinHandle<Result<Option<FetchedRowGroup>>>);
+struct FetchTask(JoinHandle<Result<RowGroupRead>>);
+
+impl FetchTask {
+    fn spawn(mut read: RowGroupRead) -> Self {
+        Self(GlobalIORuntime::instance().spawn(async move {
+            read.fetch().await?;
+            Ok(read)
+        }))
+    }
+}
 
 impl Drop for FetchTask {
     fn drop(&mut self) {
@@ -154,83 +175,118 @@ impl RowGroupPrefetcher {
         Self {
             queue,
             read_settings,
-            topk_sorter: topk_sorter.map(|sorter| Arc::new(Mutex::new(sorter))),
+            topk_sorter,
             max_fetches,
-            fetches: VecDeque::new(),
-            fetching_bytes: 0,
+            reads: VecDeque::new(),
+            prefetch_bytes: 0,
+            fetched: None,
         }
     }
 
-    /// The next row group with rows to read. Returns [None] when the queue has no task for now.
-    pub(crate) async fn next(&mut self) -> Result<Option<FetchedRowGroup>> {
-        loop {
-            self.fill();
-            let Some(mut fetch) = self.fetches.pop_front() else {
-                return Ok(None);
-            };
-            let fetched = (&mut fetch.task.0).await?;
-            self.fetching_bytes -= fetch.bytes;
-            if let Some(row_group) = fetched? {
-                // Keep fetching while the caller decodes.
-                self.fill();
-                return Ok(Some(row_group));
+    /// Wait for a fetch, whose read [`Self::advance`] then takes. Returns false when the queue has
+    /// no task for now.
+    pub(crate) async fn wait_fetched(&mut self) -> Result<bool> {
+        self.fill()?;
+        if self.reads.is_empty() {
+            return Ok(false);
+        }
+
+        // Filter the rows of all row groups before decoding the first one to output, so that
+        // their other columns are fetched meanwhile.
+        let (mut indices, mut fetches) = (vec![], vec![]);
+        let mut output = None;
+        for (index, read) in self.reads.iter_mut().enumerate() {
+            if !read.is_output {
+                indices.push(index);
+                fetches.push(&mut read.fetch.0);
+            } else if index == 0 {
+                output = Some(&mut read.fetch.0);
             }
         }
+        if let Some(output) = output {
+            indices.push(0);
+            fetches.push(output);
+        }
+        let (read, index, _) = select_all(fetches).await;
+        self.fetched = Some((indices[index], read??));
+        Ok(true)
+    }
+
+    /// Decode what was fetched. Returns the first row group once all its columns are fetched.
+    pub(crate) fn advance(&mut self) -> Result<Option<FetchedRowGroup>> {
+        let Some((index, read)) = self.fetched.take() else {
+            return Ok(None);
+        };
+        let policy = match read.advance(&mut self.topk_sorter)? {
+            ReadTurn::Fetch(read) => {
+                let slot = &mut self.reads[index];
+                slot.is_output = read.is_output();
+                slot.fetch = FetchTask::spawn(read);
+                return Ok(None);
+            }
+            ReadTurn::Output(policy) => Some(policy),
+            ReadTurn::Skip => None,
+        };
+        let Some(read) = self.reads.remove(index) else {
+            return Ok(None);
+        };
+        self.prefetch_bytes -= read.bytes;
+        // Keep fetching while the caller decodes.
+        self.fill()?;
+        Ok(policy.map(|policy| FetchedRowGroup {
+            policy,
+            location: read.location,
+            start_row: read.start_row,
+            file_meta: read.file_meta,
+        }))
     }
 
     pub(crate) fn clear(&mut self) {
-        self.fetches.clear();
-        self.fetching_bytes = 0;
+        self.reads.clear();
+        self.prefetch_bytes = 0;
+        self.fetched = None;
     }
 
-    fn fill(&mut self) {
-        while self.fetches.len() < self.max_fetches {
+    fn fill(&mut self) -> Result<()> {
+        while self.reads.len() < self.max_fetches {
             let mut bytes = 0;
             let Some(task) = self.queue.pop_if(|task| {
                 bytes = task.reader.read_bytes(&task.part.meta);
-                self.fetches.is_empty() || self.fetching_bytes + bytes <= MAX_PREFETCH_BYTES
+                self.reads.is_empty() || self.prefetch_bytes + bytes <= MAX_PREFETCH_BYTES
             }) else {
-                return;
+                break;
             };
-            self.fetching_bytes += bytes;
-            self.fetches.push_back(Fetch {
-                task: FetchTask(spawn(fetch_row_group(
-                    task,
-                    self.read_settings,
-                    self.topk_sorter.clone(),
-                ))),
+            let RowGroupTask {
+                reader,
+                part,
+                deletes,
+                file_meta,
+            } = task;
+            let (location, start_row) = (part.location.clone(), part.start_row);
+            let Some(read) =
+                reader.start_read(&self.read_settings, part, &self.topk_sorter, deletes)?
+            else {
+                continue;
+            };
+            self.prefetch_bytes += bytes;
+            self.reads.push_back(PrefetchRead {
+                is_output: read.is_output(),
+                fetch: FetchTask::spawn(read),
                 bytes,
+                location,
+                start_row,
+                file_meta,
             });
         }
+        Ok(())
     }
-}
-
-async fn fetch_row_group(
-    task: RowGroupTask,
-    read_settings: ReadSettings,
-    topk_sorter: Option<Arc<Mutex<TopKSorter>>>,
-) -> Result<Option<FetchedRowGroup>> {
-    let RowGroupTask {
-        reader,
-        part,
-        deletes,
-        file_meta,
-    } = task;
-    let policy = reader
-        .create_read_policy(&read_settings, &part, topk_sorter.as_deref(), deletes)
-        .await?;
-    Ok(policy.map(|policy| FetchedRowGroup {
-        policy,
-        location: part.location,
-        start_row: part.start_row,
-        file_meta,
-    }))
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use databend_common_base::runtime::spawn;
     use tokio::time::timeout;
 
     use super::*;

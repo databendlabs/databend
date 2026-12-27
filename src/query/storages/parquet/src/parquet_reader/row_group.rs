@@ -103,24 +103,24 @@ impl ChunkReader for ColumnChunkData {
 ///
 /// It's inspired by `InMemoryRowGroup` in apache `parquet` crate,
 /// but it is a private struct. Therefore, we copied the main codes here and did some optimizations.
-pub struct InMemoryRowGroup<'a> {
-    location: &'a str,
+pub struct InMemoryRowGroup {
+    location: String,
     op: Operator,
 
-    core: RowGroupCore<&'a RowGroupMetaData>,
+    core: RowGroupCore<RowGroupMetaData>,
     read_settings: ReadSettings,
 }
 
-impl<'a> InMemoryRowGroup<'a> {
+impl InMemoryRowGroup {
     pub fn new(
-        location: &'a str,
+        location: &str,
         op: Operator,
-        rg: &'a RowGroupMetaData,
+        rg: RowGroupMetaData,
         page_locations: Option<Vec<Vec<PageLocation>>>,
         read_settings: ReadSettings,
     ) -> Self {
         Self {
-            location,
+            location: location.to_string(),
             op,
             core: RowGroupCore::new(rg, page_locations),
             read_settings,
@@ -142,7 +142,7 @@ impl<'a> InMemoryRowGroup<'a> {
         self.core
             .async_fetch(projection, selection, async |ranges| {
                 let (chunk, _) =
-                    get_ranges(ranges, &self.read_settings, self.location, &self.op).await?;
+                    get_ranges(ranges, &self.read_settings, &self.location, &self.op).await?;
                 Ok(chunk)
             })
             .await
@@ -486,7 +486,7 @@ impl Iterator for ColumnChunkIterator {
 
 impl PageIterator for ColumnChunkIterator {}
 
-impl RowGroups for InMemoryRowGroup<'_> {
+impl RowGroups for InMemoryRowGroup {
     fn num_rows(&self) -> usize {
         self.core.num_rows()
     }
@@ -617,7 +617,7 @@ mod test {
         let meta = RowGroupMetaData::builder(descr.into()).build().unwrap();
 
         // for gap=0;
-        let gap0 = InMemoryRowGroup::new(path, op.clone(), &meta, None, ReadSettings {
+        let gap0 = InMemoryRowGroup::new(path, op.clone(), meta.clone(), None, ReadSettings {
             max_gap_size: 0,
             max_range_size: 0,
             parquet_fast_read_bytes: 1,
@@ -625,7 +625,7 @@ mod test {
         });
 
         // for gap=10
-        let gap10 = InMemoryRowGroup::new(path, op, &meta, None, ReadSettings {
+        let gap10 = InMemoryRowGroup::new(path, op, meta, None, ReadSettings {
             max_gap_size: 10,
             max_range_size: 200,
             parquet_fast_read_bytes: 1,
@@ -635,7 +635,7 @@ mod test {
         let (gap0_chunks, gap0_merged) = get_ranges(
             ranges.as_ref(),
             &gap0.read_settings,
-            gap0.location,
+            &gap0.location,
             &gap0.op,
         )
         .await
@@ -644,7 +644,7 @@ mod test {
         let (gap10_chunks, gap10_merged) = get_ranges(
             ranges.as_ref(),
             &gap10.read_settings,
-            gap10.location,
+            &gap10.location,
             &gap10.op,
         )
         .await
