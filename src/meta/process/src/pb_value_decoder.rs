@@ -754,6 +754,7 @@ mod tests {
                 value: buf,
                 expires_at_ms: Some(9999),
                 ttl_ms: Some(5000),
+                owner: None,
             })),
         };
         let txn = TxnRequest::new(vec![], vec![op]);
