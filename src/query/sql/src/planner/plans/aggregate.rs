@@ -17,6 +17,8 @@ use std::sync::Arc;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::Scalar;
+use databend_common_expression::types::NumberScalar;
 use databend_common_statistics::NdvEstimate;
 use databend_common_statistics::StatCount;
 use databend_common_statistics::TypedHistogram;
@@ -36,6 +38,7 @@ use crate::optimizer::ir::RequiredProperty;
 use crate::optimizer::ir::StatContext;
 use crate::optimizer::ir::StatInfo;
 use crate::optimizer::ir::Statistics;
+use crate::plans::ConstantExpr;
 use crate::plans::Operator;
 use crate::plans::PhysicalOperator;
 use crate::plans::RelOp;
@@ -441,9 +444,24 @@ impl PhysicalAggregate {
                 .map(|(index, item)| item.bound_column_expr(format!("_group_item_{}", index)))
                 .collect()
         } else {
-            Ok(vec![
-                self.aggregate.group_items[0].bound_column_expr("_group_item_0".to_string())?,
-            ])
+            let first = &self.aggregate.group_items[0];
+            // Under `GROUPING SETS ((), ...)` the only group item is `_grouping_id`,
+            // which the expansion before the partial aggregate computes, so the
+            // input cannot be hashed by it. Grouping sets shuffle after the partial
+            // aggregate, by keys the physical plan takes from its output; a constant
+            // stands in here and would keep every row on one node.
+            if let Some(sets) = &self.aggregate.grouping_sets
+                && is_grouping_id_item(first, sets.grouping_id_index)
+            {
+                return Ok(vec![
+                    ConstantExpr {
+                        span: None,
+                        value: Scalar::Number(NumberScalar::UInt32(0)),
+                    }
+                    .into(),
+                ]);
+            }
+            Ok(vec![first.bound_column_expr("_group_item_0".to_string())?])
         }
     }
 

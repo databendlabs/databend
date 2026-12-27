@@ -23,11 +23,14 @@ use databend_common_ast::ast::GroupBy;
 use databend_common_ast::ast::Literal;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
+use databend_common_expression::FromData;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
+use databend_common_expression::types::number::UInt8Type;
 use indexmap::Equivalent;
+use indexmap::IndexMap;
 use itertools::Itertools;
 
 use super::Any;
@@ -65,10 +68,12 @@ use crate::plans::AggregateFunction;
 use crate::plans::AggregateFunctionScalarSortDesc;
 use crate::plans::BoundColumnRef;
 use crate::plans::CastExpr;
+use crate::plans::ConstantExpr;
 use crate::plans::EvalScalar;
 use crate::plans::FunctionCall;
 use crate::plans::GroupingSets;
 use crate::plans::MAX_GROUPING_KEYS;
+use crate::plans::ProjectSet;
 use crate::plans::ScalarExpr;
 use crate::plans::ScalarItem;
 use crate::plans::UDAFCall;
@@ -135,6 +140,8 @@ pub struct GroupingSetsInfo {
     /// pre-aggregate expression. Aggregate arguments and sort keys never read
     /// the output symbols.
     pub sets: Vec<Vec<Symbol>>,
+    /// Number of occurrences of each distinct set, in the same order as `sets`.
+    multiplicities: Vec<usize>,
 }
 
 /// A GROUP BY item, lowered with the other clauses of its SELECT, see
@@ -1365,9 +1372,88 @@ impl Binder {
                 sets: g.sets.clone(),
             }),
         };
-        new_expr = SExpr::create_unary(Arc::new(aggregate_plan.into()), Arc::new(new_expr));
+        let new_expr = new_expr.build_unary(aggregate_plan);
+        let Some(grouping) = &agg_info.grouping_sets else {
+            return Ok(new_expr);
+        };
+        self.repeat_grouping_set_results(
+            grouping,
+            agg_info.group_items.iter().map(|i| i.index),
+            new_expr,
+        )
+    }
 
-        Ok(new_expr)
+    // Aggregate each distinct set once, then emit one row per occurrence. This keeps the
+    // grouping mask unchanged and prevents duplicate input rows from inflating aggregates.
+    fn repeat_grouping_set_results(
+        &mut self,
+        grouping: &GroupingSetsInfo,
+        group_bys: impl IntoIterator<Item = Symbol>,
+        input: SExpr,
+    ) -> Result<SExpr> {
+        if grouping.multiplicities.iter().all(|&n| n == 1) {
+            return Ok(input);
+        }
+        let ids = GroupingSets {
+            grouping_id_index: grouping.grouping_id_column.index,
+            sets: grouping.sets.clone(),
+        }
+        .grouping_ids(group_bys);
+        let copies = |n| {
+            ScalarExpr::from(ConstantExpr {
+                span: None,
+                value: Scalar::Array(UInt8Type::from_data(std::iter::repeat_n(0, n))),
+            })
+        };
+        let mut args = Vec::new();
+        for (id, &n) in ids.into_iter().zip(&grouping.multiplicities) {
+            if n == 1 {
+                continue;
+            }
+            args.push(
+                FunctionCall::new(None, "eq", vec![], vec![
+                    BoundColumnRef {
+                        span: None,
+                        column: grouping.grouping_id_column.clone(),
+                    }
+                    .into(),
+                    ConstantExpr {
+                        span: None,
+                        value: Scalar::Number(NumberScalar::UInt32(id)),
+                    }
+                    .into(),
+                ])?
+                .into(),
+            );
+            args.push(copies(n));
+        }
+        args.push(copies(1));
+        let copies = FunctionCall::new(None, "if", vec![], args)?;
+        let column = self.create_derived_column_binding(
+            "_grouping_set_copies".to_string(),
+            *copies.return_type.clone(),
+        );
+        let index = column.index;
+        let unnest = FunctionCall::new(None, "unnest", vec![], vec![
+            BoundColumnRef { span: None, column }.into(),
+        ])?;
+        let ordinal = self.create_derived_column_binding(
+            "_grouping_set_copy".to_string(),
+            *unnest.return_type.clone(),
+        );
+        Ok(input
+            .build_unary(EvalScalar {
+                items: vec![ScalarItem {
+                    index,
+                    scalar: copies.into(),
+                }],
+            })
+            .build_unary(ProjectSet {
+                srfs: vec![ScalarItem {
+                    index: ordinal.index,
+                    scalar: unnest.into(),
+                }],
+            }))
     }
 
     fn resolve_grouping_sets(
@@ -1394,25 +1480,16 @@ impl Binder {
                 agg_info.group_items.len()
             )));
         }
-        let grouping_sets = build
-            .sets
-            .into_iter()
-            .map(|set| {
-                let mut set = set
-                    .into_iter()
-                    .map(|position| agg_info.group_items[position].index)
-                    .collect::<Vec<_>>();
-                // Grouping sets with the same items should be treated as the same.
-                set.sort();
-                set
-            })
-            .collect::<Vec<_>>();
-
-        // Because we are not using union all to implement grouping sets
-        // We will remove the duplicated grouping sets here.
-        // For example: SELECT  brand, segment,  SUM (quantity) FROM     sales GROUP BY  GROUPING sets(brand, segment),  GROUPING sets(brand, segment);
-        // brand X segment will not appear twice in the result, the results are not standard but acceptable.
-        let grouping_sets = grouping_sets.into_iter().unique().collect();
+        let mut grouping_sets = IndexMap::new();
+        for set in build.sets {
+            let mut set = set
+                .into_iter()
+                .map(|position| agg_info.group_items[position].index)
+                .collect::<Vec<_>>();
+            set.sort_unstable();
+            *grouping_sets.entry(set).or_insert(0) += 1;
+        }
+        let (sets, multiplicities) = grouping_sets.into_iter().unzip();
         // Add a virtual column `_grouping_id` to group items.
         let grouping_id_column = self.create_derived_column_binding(
             GROUPING_ID_COLUMN_NAME.to_string(),
@@ -1435,7 +1512,8 @@ impl Binder {
 
         let grouping_sets_info = GroupingSetsInfo {
             grouping_id_column,
-            sets: grouping_sets,
+            sets,
+            multiplicities,
         };
 
         agg_info.grouping_sets = Some(grouping_sets_info);

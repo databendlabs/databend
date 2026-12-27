@@ -407,17 +407,26 @@ NULL XYZ Premium 100
 
 
 
-## results are deduplicated in grouping sets, the results are not standard but acceptable.
+## Repeated grouping sets keep one result per occurrence: (brand, quantity)
+## appears three times in the product of the clauses.
 query ITTI
 SELECT  quantity, brand, segment, SUM (quantity) FROM sales GROUP BY    brand, rollup(quantity), GROUPING sets(brand, segment, quantity) order by 1,2,3;
 ----
 100 ABC Premium 100
 100 ABC NULL 100
+100 ABC NULL 100
+100 ABC NULL 100
 100 XYZ Premium 100
+100 XYZ NULL 100
+100 XYZ NULL 100
 100 XYZ NULL 100
 200 ABC Basic 200
 200 ABC NULL 200
+200 ABC NULL 200
+200 ABC NULL 200
 300 XYZ Basic 300
+300 XYZ NULL 300
+300 XYZ NULL 300
 300 XYZ NULL 300
 NULL ABC Basic 200
 NULL ABC Premium 100
